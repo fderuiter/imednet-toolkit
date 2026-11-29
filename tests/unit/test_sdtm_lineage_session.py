@@ -845,3 +845,32 @@ def test_cli_export_sdtm_incremental_with_ledger_path(tmp_path: Path) -> None:
     assert spy_cli_lineage.call_count == 0
     df = pd.read_csv(csv_file)
     assert list(df["AESEQ"]) == [1, 2, 3, 4]
+
+
+def test_streaming_export_clears_synced_sdtm_session_id_on_completion(tmp_path: Path) -> None:
+    """_clear_sink_active_context resets _synced_sdtm_session_id when a streaming run exits."""
+    provider = FileStateProvider(tmp_path / "sync_reset.json")
+    cfg = SinkConfig(
+        study_key="S_SYNC_RESET",
+        batch_size=2,
+        incremental=True,
+        as_sdtm=True,
+        mask_phi=False,
+        state_provider=provider,
+        stream_name="ae_stream",
+    )
+
+    class _SessionTrackedSink(_RecordingSdtmSink):
+        def __init__(self, config: SinkConfig) -> None:
+            super().__init__(config)
+            self._synced_sdtm_session_id: int | None = None
+
+        def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
+            counters, _, _ = rehydrate_sdtm_lineage(self)
+            self._synced_sdtm_session_id = id(counters)
+            return super().write_batch(records, batch_id=batch_id)
+
+    sink = _SessionTrackedSink(cfg)
+    sdk = _build_sdk([_ae_record(1, ae_term="AE 1", minute=1)])
+    assert run_streaming_export(sdk, "S_SYNC_RESET", sink, cfg, stream_name="ae_stream") == 1
+    assert sink._synced_sdtm_session_id is None

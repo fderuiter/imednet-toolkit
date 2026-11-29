@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -842,3 +843,46 @@ def test_enrichment_pipeline_exact_first_and_snake_case_fallback_for_prenormaliz
     assert enriched["arm_upper"] == "ExactUpperActive"
     assert enriched["arm_snake"] == "ExactSnakeActive"
     assert enriched["visit_label"] == "Scheduled"
+
+
+def test_enrichment_pipeline_clean_snapshot_handles_mutation_registry_and_ambiguous_eq() -> None:
+    """Empty-rule snapshot cache detects in-place nested mutations, registry updates, and bad __eq__."""
+    from imednet.utils.security import global_sensitivity_registry
+
+    pipeline = EnrichmentPipeline(StudyConfiguration(study_key="STUDY-SNAP-INV"))
+    payload: dict[str, Any] = {
+        "record_id": 1,
+        "items": [{"label": "ok"}],
+        "pair": ({"flag": True},),
+    }
+    assert pipeline.process(payload) is payload
+    assert pipeline.process(payload) is payload
+
+    # 1. In-place nested mutation adding a default PHI key must invalidate snapshot and mask
+    payload["items"][0]["ssn"] = "123-45-6789"
+    masked = pipeline.process(payload)
+    assert masked is not payload
+    assert masked["items"][0]["ssn"] == "***MASKED***"
+
+    # 2. Runtime SensitivityRegistry addition must invalidate snapshot
+    clean_payload: dict[str, Any] = {"record_id": 2, "custom_runtime_phi": "secret-val"}
+    assert pipeline.process(clean_payload) is clean_payload
+    global_sensitivity_registry.add_sensitive_key("custom_runtime_phi")
+    try:
+        masked_rt = pipeline.process(clean_payload)
+        assert masked_rt["custom_runtime_phi"] == "***MASKED***"
+    finally:
+        global_sensitivity_registry.remove_sensitive_key("custom_runtime_phi")
+
+    # 3. Object whose __eq__ raises ValueError (e.g. NumPy-like array comparison) falls back safely
+    class _AmbiguousEq:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __eq__(self, other: object) -> bool:
+            raise ValueError("The truth value of an array is ambiguous")
+
+    assert pipeline.process({"k": 1}) == {"k": 1}
+    weird = {"k": _AmbiguousEq(), "ssn": "999-00-1111"}
+    masked_weird = pipeline.process(weird)
+    assert masked_weird["ssn"] == "***MASKED***"
+    assert isinstance(masked_weird["k"], _AmbiguousEq)

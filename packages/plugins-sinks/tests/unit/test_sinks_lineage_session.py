@@ -418,3 +418,22 @@ def test_async_standalone_sinks_hydrate_once_and_persist_deltas(
     assert provider.get_sdtm_lineage("S_AMONGO", "amongo")["sdtm_lineage"]["402"]["seq_val"] == 2
     assert provider.get_sdtm_lineage("S_ANEO", "aneo")["sdtm_lineage"]["502"]["seq_val"] == 2
     assert provider.get_sdtm_lineage("S_ASF", "asf")["sdtm_lineage"]["602"]["seq_val"] == 2
+
+
+def test_warehouse_preformatted_column_cache_preserves_collision_disambiguation() -> None:
+    """Cached preformatted warehouse column resolution preserves metadata and intra-row collisions."""
+    for idx in (1, 2):
+        row = wh_mod._post_process_warehouse(
+            {
+                "study_key": "S_COLLIDE",
+                "record_id": idx,
+                "record_data": {"record_id": idx * 10, "dup_col": "a", "DUP_COL": "b"},
+            },
+            mask_phi=False,
+            _record_data_validated=True,
+            _keys_already_formatted=True,
+        )
+        assert row["record_id"] == idx
+        assert row["var_record_id"] == idx * 10
+        assert row["dup_col"] == "a"
+        assert row["DUP_COL_2"] == "b"

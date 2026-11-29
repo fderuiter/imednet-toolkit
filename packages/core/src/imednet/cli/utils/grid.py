@@ -445,16 +445,18 @@ class InteractiveDataGrid:
             self.filtered_entries = list(self.all_entries)
         else:
             cache = self._search_cache
-            if len(cache) < len(self.all_entries):
-                cache.extend([None] * (len(self.all_entries) - len(cache)))
-            matches: list[tuple[dict[str, Any], Any]] = []
-            for idx, entry in enumerate(self.all_entries):
-                text = cache[idx]
-                if text is None:
-                    text = self._get_search_text(idx)
-                if query in text:
-                    matches.append(entry)
-            self.filtered_entries = matches
+            all_entries = self.all_entries
+            if len(cache) < len(all_entries):
+                cache.extend([None] * (len(all_entries) - len(cache)))
+            if None in cache:
+                for idx in range(len(all_entries)):
+                    if cache[idx] is None:
+                        self._get_search_text(idx)
+            self.filtered_entries = [
+                entry
+                for entry, text in zip(all_entries, cache, strict=False)
+                if text and query in text
+            ]
 
         total = len(self.filtered_entries)
         if total == 0:
@@ -497,7 +499,10 @@ class InteractiveDataGrid:
 
         self.side_panel_scroll = 0
         self._side_panel_max_scroll = None
-        self.col_offset = max(0, min(self.col_offset, self._max_col_offset()))
+        if self.col_offset > 0:
+            self.col_offset = max(0, min(self.col_offset, self._max_col_offset()))
+        else:
+            self.col_offset = 0
 
     def action_load_all(self) -> None:
         """Load all remaining pages via ``on_load_all`` and re-run ``filter_entries``."""

@@ -180,6 +180,8 @@ def _iter_graphemes(text: str) -> Iterator[tuple[str, int]]:
 
 def _display_width(text: str) -> int:
     """Return terminal display width of text in columns."""
+    if text.isascii() and text.isprintable():
+        return len(text)
     return sum(w for _, w in _iter_graphemes(text))
 
 
@@ -224,6 +226,8 @@ def _center_display_width(text: str, width: int, fillchar: str = " ") -> str:
 
 def _sanitize_cell_text(text: str) -> str:
     """Replace line breaks, tabs, and C* control characters with single spaces."""
+    if text.isascii() and text.isprintable():
+        return text
     normalized = text.replace("\r\n", " ")
     out: list[str] = []
     for ch in normalized:

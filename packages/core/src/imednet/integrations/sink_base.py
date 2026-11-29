@@ -3835,6 +3835,9 @@ def _clear_sink_active_context(sink_target: Any, *, failed: bool = False) -> Non
         ):
             with contextlib.suppress(Exception):
                 setattr(target, attr_name, None)
+        if hasattr(target, "_synced_sdtm_session_id"):
+            with contextlib.suppress(Exception):
+                target._synced_sdtm_session_id = None
         if failed:
             for dict_attr in ("_seq_counters", "_record_seqs"):
                 transient_map = getattr(target, dict_attr, None)
