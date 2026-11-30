@@ -67,6 +67,18 @@ def _is_pure_builtin_tree(value: Any) -> bool:
     return False
 
 
+def _clone_builtin_tree(value: Any) -> Any:
+    """Clone builtin container nodes while sharing immutable scalar leaf references."""
+    vc = value.__class__
+    if vc is dict:
+        return {k: _clone_builtin_tree(v) for k, v in value.items()}
+    if vc is list:
+        return [_clone_builtin_tree(item) for item in value]
+    if vc is tuple:
+        return tuple(_clone_builtin_tree(item) for item in value)
+    return value
+
+
 def _get_key_sens_cache() -> dict[str, bool]:
     global _CACHED_SENS_FS, _CACHED_EXEMPT_FS
     sens = global_sensitivity_registry._sensitive_keys
@@ -598,6 +610,34 @@ class CentralizedMapper:
         """Register an explicit enrichment pipeline for *study_key*."""
         self._pipeline_cache[study_key] = pipeline
 
+    def bind_sdtm_lineage(
+        self,
+        *,
+        domain_seq_counters: dict[str, dict[str, int]] | None = None,
+        seq_overrides: Mapping[str, int] | None = None,
+        seq_counters: dict[str, int] | None = None,
+    ) -> None:
+        """Bind live SDTM sequence counters and overrides without rebuilding the mapper."""
+        if (
+            self._domain_seq_counters is domain_seq_counters
+            and self._seq_overrides is seq_overrides
+            and (seq_counters is None or self._seq_counters is seq_counters)
+        ):
+            return
+        if seq_counters is not None:
+            self._explicit_seq_counters = True
+            self._seq_counters = seq_counters
+        if domain_seq_counters is not None:
+            self._domain_seq_counters = domain_seq_counters
+            if self.sdtm_domain is not None and self._explicit_seq_counters:
+                existing = self._domain_seq_counters.get(self.sdtm_domain)
+                if existing and existing is not self._seq_counters:
+                    for subj, seq_val in existing.items():
+                        self._seq_counters[subj] = max(self._seq_counters.get(subj, 0), seq_val)
+                self._domain_seq_counters[self.sdtm_domain] = self._seq_counters
+        if seq_overrides is not None or not self.as_sdtm:
+            self._seq_overrides = seq_overrides
+
     def _resolve_masked_meta_fields(
         self,
         active_pipeline: Any,
@@ -1119,7 +1159,7 @@ class EnrichmentPipeline:
                         self._form_snake_mappings.setdefault((norm_fk, snake_src), mapping)
 
         self._has_rules = bool(self.phi_keys or self.terminology or self.all_mappings)
-        self._last_clean_repr: str | None = None
+        self._clean_snap: tuple[Any, set[str], set[str], Any] | None = None
 
     @staticmethod
     def _is_empty_input(val: Any) -> bool:
@@ -1310,16 +1350,20 @@ class EnrichmentPipeline:
         if not self._has_rules:
             if not mask_phi or _skip_default_phi or not isinstance(data, _CONTAINER_TYPES):
                 return data
-            if (
-                self._last_clean_repr is not None
-                and repr(data) == self._last_clean_repr
-                and global_sensitivity_registry._sensitive_keys == _CACHED_SENS_FS
-                and global_sensitivity_registry._exempt_keys == _CACHED_EXEMPT_FS
-            ):
-                return data
+            r = global_sensitivity_registry
+            try:
+                if (data.__class__, r._sensitive_keys, r._exempt_keys, data) == self._clean_snap:
+                    return data
+            except (TypeError, ValueError):
+                self._clean_snap = None
             res = _mask_default_phi_cow(data, _get_key_sens_cache())
             if res is data and _is_pure_builtin_tree(data):
-                self._last_clean_repr = repr(data)
+                self._clean_snap = (
+                    data.__class__,
+                    set(_CACHED_SENS_FS),
+                    set(_CACHED_EXEMPT_FS),
+                    _clone_builtin_tree(data),
+                )
             return res
         if not mask_phi and not (self.terminology or self.all_mappings):
             return data
