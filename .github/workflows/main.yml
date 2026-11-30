@@ -20,6 +20,7 @@ jobs:
     name: Semantic PR Title
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: read # Required to inspect PR title metadata via the GitHub API
     steps:
@@ -46,6 +47,7 @@ jobs:
   pre-commit:
     name: Pre-commit Quality Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -82,6 +84,7 @@ jobs:
   plan:
     name: Plan CI Execution
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -139,6 +142,7 @@ jobs:
     name: OpenSSF Scorecard
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       security-events: write # Required to upload Scorecard SARIF results to code scanning
       id-token: write # Required by ossf/scorecard-action for OIDC provenance when publishing on main
@@ -177,6 +181,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.run_quality == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -243,6 +248,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.build_matrix != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -349,6 +355,7 @@ jobs:
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
       needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     strategy:
@@ -452,6 +459,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.run_integration == 'true' && needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -505,6 +513,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -558,6 +567,8 @@ jobs:
       - name: Run Coverage-Guided Fuzzing (25,000 iterations)
         env:
           IMEDNET_FUZZ_RUNS: "25000"
+          IMEDNET_FUZZ_MAX_TOTAL_TIME: "600"
+          IMEDNET_FUZZ_UNIT_TIMEOUT: "10"
         run: pytest tests/core/test_fuzz.py -m fuzzing -v
 
       - name: Aggregate Verification Report
@@ -572,8 +583,18 @@ jobs:
           path: reports/verification/fuzzing_report.json
           if-no-files-found: error
 
+      - name: Upload Fuzzing Crash Artifacts
+        if: always() && hashFiles('.cache/verification/fuzz_artifacts/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzzing-crash-artifacts
+          path: .cache/verification/fuzz_artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Save Fuzzing Corpus Cache
         if: >-
+          always() &&
           github.event_name == 'push' &&
           github.ref == 'refs/heads/main' &&
           hashFiles('.cache/verification/fuzz_corpus/**') != '' &&
@@ -591,6 +612,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.build_matrix != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -639,6 +661,7 @@ jobs:
     name: Build Documentation
     needs: [plan]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -738,6 +761,7 @@ jobs:
       - docs
     if: always() && !cancelled()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     steps:
       - name: Verify Upstream Job Results
@@ -770,6 +794,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write # Required to deploy built HTML documentation to GitHub Pages
       id-token: write # Required for GitHub Pages OIDC deployment attestation

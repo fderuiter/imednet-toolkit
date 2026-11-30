@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import signal
 import tempfile
+import threading
 from pathlib import Path
-from typing import Literal
+from types import FrameType
+from typing import Any, Literal, NoReturn
 
 from imednet.models.verification import (
     VerificationPerformanceMetric,
@@ -91,6 +94,9 @@ class VerificationReporter:
         self.metrics: list[VerificationPerformanceMetric] = []
         self._explicit_summary: str | None = None
         self._failed = False
+        self._terminated_by_sigterm = False
+        self._prev_sigterm_handler: Any = None
+        self._sigterm_installed = False
         self.last_report_path: Path | None = None
 
     def add_violation(self, violation_type: str, message: str) -> None:
@@ -136,18 +142,38 @@ class VerificationReporter:
         )
         return self.last_report_path
 
+    def _handle_sigterm(self, signum: int, _frame: FrameType | None) -> NoReturn:
+        self._terminated_by_sigterm = True
+        raise SystemExit(128 + signum)
+
     def __enter__(self) -> VerificationReporter:
+        self._terminated_by_sigterm = False
+        if threading.current_thread() is threading.main_thread():
+            self._prev_sigterm_handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, self._handle_sigterm)
+            self._sigterm_installed = True
         return self
 
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: object
     ) -> Literal[False]:
-        if exc_type is not None:
-            if exc_type.__name__ == "Skipped" or issubclass(exc_type, KeyboardInterrupt):
-                return False
-            self._failed = True
-            if not self.violations:
-                msg = str(exc_val).strip() if exc_val is not None else ""
-                self.add_violation(exc_type.__name__, msg or exc_type.__name__)
-        self.write()
-        return False
+        try:
+            if exc_type is not None:
+                if exc_type.__name__ == "Skipped":
+                    return False
+                self._failed = True
+                if not self.violations:
+                    if self._terminated_by_sigterm:
+                        self.add_violation(
+                            "SIGTERM",
+                            f"Verification interrupted by SIGTERM (exit {exc_val}).",
+                        )
+                    else:
+                        msg = str(exc_val).strip() if exc_val is not None else ""
+                        self.add_violation(exc_type.__name__, msg or exc_type.__name__)
+            self.write()
+            return False
+        finally:
+            if self._sigterm_installed:
+                signal.signal(signal.SIGTERM, self._prev_sigterm_handler)
+                self._sigterm_installed = False
