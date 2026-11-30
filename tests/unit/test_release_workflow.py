@@ -548,9 +548,15 @@ def test_release_please_manifest_and_config_parity(tmp_path: Path) -> None:
             internal_pkgs[pkg_name]["pyproject_path"]
             == MANIFEST_PATH.parent / pkg_path / "pyproject.toml"
         )
+        expected_bound = f">={manifest_ver},{td.compute_upper_bound(manifest_ver)}"
+        assert td.process_dependency(pkg_name, internal_pkgs) == f"{pkg_name}{expected_bound}"
         assert (
-            td.process_dependency(pkg_name, internal_pkgs)
-            == f"{pkg_name}>={manifest_ver},{td.compute_upper_bound(manifest_ver)}"
+            td.process_dependency(f"{pkg_name}>=1.0.0,<2.0.0", internal_pkgs)
+            == f"{pkg_name}{expected_bound}"
+        )
+        assert (
+            td.process_dependency(f"{pkg_name}[cli]>=1.0.0,!=1.0.1,<2.0.0", internal_pkgs)
+            == f"{pkg_name}[cli]>={manifest_ver},!=1.0.1,{td.compute_upper_bound(manifest_ver)}"
         )
 
     # Verify unreleased packages omitted from a manifest remain unconstrained during wheel tightening
@@ -662,3 +668,38 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
     assert "RELEASE_PLEASE_APP_ID" in contributing_text
     assert "RELEASE_PLEASE_PRIVATE_KEY" in contributing_text
     assert "scripts/wizards/setup-release-please-app.sh" in contributing_text
+
+
+def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_upload(
+    release_workflow: dict,
+) -> None:
+    """Verify build job fetches tags with persist-credentials: false and validates bounds/SPI before upload."""
+    steps = release_workflow["jobs"]["build"]["steps"]
+    step_names = [s.get("name") for s in steps]
+
+    checkout_step = next(s for s in steps if s.get("name") == "Checkout repository")
+    assert checkout_step["with"]["fetch-depth"] == "0"
+    assert checkout_step["with"]["fetch-tags"] == "true"
+    assert checkout_step["with"]["persist-credentials"] == "false"
+
+    restore_idx = step_names.index("Restore Internal Dependencies")
+    verify_idx = step_names.index("Verify Wheel Bounds and SPI Compatibility")
+    upload_idx = step_names.index("Upload Package Artifact")
+    assert restore_idx < upload_idx
+    assert verify_idx < upload_idx
+
+    restore_step = steps[restore_idx]
+    assert restore_step.get("if") == "always()"
+    assert "tighten_dependencies.py --restore" in restore_step["run"]
+
+    verify_step = steps[verify_idx]
+    assert verify_step["env"] == {
+        "PACKAGE": "${{ matrix.package }}",
+        "RELEASING_PACKAGES": "${{ needs.plan.outputs.packages }}",
+    }
+    assert "${{" not in verify_step["run"]
+    assert 'tighten_dependencies.py --verify-wheels "packages/$PACKAGE/dist"' in verify_step["run"]
+    assert "validate_package_consumption.py" in verify_step["run"]
+    assert "--verify-release" in verify_step["run"]
+    assert '--package "$PACKAGE"' in verify_step["run"]
+    assert '--releasing-packages "$RELEASING_PACKAGES"' in verify_step["run"]

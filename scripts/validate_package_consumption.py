@@ -1,24 +1,29 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import email
+import io
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from importlib.util import resolve_name
 from pathlib import Path
 from typing import Any
 
 try:
     from scripts import tighten_dependencies
 except ImportError:
-    import tighten_dependencies  # type: ignore[no-redef]
+    import tighten_dependencies  # type: ignore[no-redef,import-not-found]
 
 ROOT = Path(__file__).parent.parent.resolve()
 PACKAGES_DIR = ROOT / "packages"
@@ -245,6 +250,811 @@ def verify_wheel_py_typed(
                 f"Wheel '{wheel_path.name}' is missing classifier {TYPED_CLASSIFIER!r}"
             )
         print(f"Verified PEP 561 py.typed marker in {wheel_path.name} ({expected_marker}).")
+
+
+_SEMVER_TUPLE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def _parse_semver_tuple(version_str: str) -> tuple[int, int, int] | None:
+    match = _SEMVER_TUPLE_RE.fullmatch(version_str.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _read_wheel_email_metadata(wheel_path: Path) -> email.message.Message:
+    with zipfile.ZipFile(wheel_path) as zf:
+        meta_entries = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+        if len(meta_entries) != 1:
+            raise ConsumptionValidationError(
+                f"Wheel '{wheel_path.name}' is missing .dist-info/METADATA (found {meta_entries})"
+            )
+        return email.message_from_bytes(zf.read(meta_entries[0]))
+
+
+def load_core_sources_from_wheel(wheel_path: Path) -> dict[str, str]:
+    """Load ``imednet`` Python module sources from a built ``imednet`` wheel."""
+    sources: dict[str, str] = {}
+    with zipfile.ZipFile(wheel_path) as zf:
+        for entry in zf.namelist():
+            if not entry.endswith(".py") or not (
+                entry.startswith("imednet/") or entry == "imednet.py"
+            ):
+                continue
+            parts = list(Path(entry).with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            if parts:
+                sources[".".join(parts)] = zf.read(entry).decode("utf-8")
+    return sources
+
+
+def load_core_sources_from_dir(core_src_dir: Path) -> dict[str, str]:
+    """Load ``imednet`` Python module sources from ``packages/core/src``."""
+    imednet_pkg = core_src_dir / "imednet" if (core_src_dir / "imednet").is_dir() else core_src_dir
+    base_parent = imednet_pkg.parent
+    sources: dict[str, str] = {}
+    for py_path in sorted(imednet_pkg.rglob("*.py")):
+        rel = py_path.relative_to(base_parent).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts:
+            sources[".".join(parts)] = py_path.read_text(encoding="utf-8")
+    return sources
+
+
+def _git_tag_exists(tag: str, repo_root: Path = ROOT) -> bool:
+    git_bin = shutil.which("git")
+    if git_bin is None or not (repo_root / ".git").exists():
+        return False
+    proc = subprocess.run(
+        [git_bin, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _list_git_tags(repo_root: Path = ROOT) -> set[str]:
+    git_bin = shutil.which("git")
+    if git_bin is None or not (repo_root / ".git").exists():
+        return set()
+    proc = subprocess.run(
+        [git_bin, "tag", "-l"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def load_core_sources_from_git_ref(ref: str, repo_root: Path = ROOT) -> dict[str, str]:
+    """Load ``imednet`` Python module sources from *ref* via ``git archive``."""
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise ConsumptionValidationError("Required tool 'git' was not found on PATH.")
+    try:
+        proc = subprocess.run(
+            [git_bin, "archive", ref, "packages/core/src/imednet"],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
+        raise ConsumptionValidationError(
+            f"Unable to read 'packages/core/src/imednet' from git ref '{ref}': {stderr.strip()}"
+        ) from exc
+
+    sources: dict[str, str] = {}
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tf:
+        for member in tf.getmembers():
+            if not member.isfile() or not member.name.endswith(".py"):
+                continue
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                continue
+            rel_parts = Path(member.name).parts
+            try:
+                imednet_idx = rel_parts.index("imednet")
+            except ValueError:
+                continue
+            mod_parts = list(Path(*rel_parts[imednet_idx:]).with_suffix("").parts)
+            if mod_parts[-1] == "__init__":
+                mod_parts = mod_parts[:-1]
+            if mod_parts:
+                sources[".".join(mod_parts)] = extracted.read().decode("utf-8")
+    if not sources:
+        raise ConsumptionValidationError(
+            f"Git ref '{ref}' contains no Python modules under packages/core/src/imednet."
+        )
+    return sources
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def build_spi_export_resolver(
+    core_sources: dict[str, str],
+) -> Callable[[str], set[str] | None]:
+    """Build a memoized AST resolver mapping ``imednet.*`` modules to runtime-exported symbols."""
+    cache: dict[str, set[str] | None] = {}
+    spi_aliases: dict[str, str] = {}
+
+    spi_init_src = core_sources.get("imednet.spi")
+    if spi_init_src is not None:
+        spi_tree = ast.parse(spi_init_src, filename="imednet/spi/__init__.py")
+        for node in spi_tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(
+                    isinstance(t, ast.Name) and t.id == "_LAZY_SUBMODULES" for t in targets
+                ) and isinstance(node.value, ast.Dict):
+                    for k, v in zip(node.value.keys, node.value.values, strict=False):
+                        if (
+                            isinstance(k, ast.Constant)
+                            and isinstance(k.value, str)
+                            and isinstance(v, ast.Constant)
+                            and isinstance(v.value, str)
+                        ):
+                            spi_aliases[f"imednet.spi.{k.value}"] = v.value
+        for helper_name, target_mod in (
+            ("export", "imednet.integrations.export"),
+            ("async_export", "imednet.integrations.async_export"),
+        ):
+            if helper_name in spi_init_src and target_mod in core_sources:
+                spi_aliases.setdefault(f"imednet.spi.{helper_name}", target_mod)
+
+    def resolve_exports(mod_name: str, _seen: frozenset[str] = frozenset()) -> set[str] | None:
+        canonical_mod = spi_aliases.get(mod_name, mod_name)
+        if canonical_mod in cache:
+            return cache[canonical_mod]
+        src = core_sources.get(canonical_mod)
+        if src is None:
+            return None
+        if canonical_mod in _seen:
+            return set()
+        next_seen = _seen | {canonical_mod}
+
+        tree = ast.parse(src, filename=canonical_mod)
+        is_pkg = any(k.startswith(canonical_mod + ".") for k in core_sources)
+        base_pkg = canonical_mod if is_pkg else canonical_mod.rsplit(".", 1)[0]
+
+        exports: set[str] = set()
+        has_getattr = False
+        lazy_map: dict[str, tuple[str, str | None]] = {}
+        string_sets: dict[str, set[str]] = {}
+        import_aliases: dict[str, str] = {}
+
+        def walk_runtime_stmts(stmts: Sequence[ast.stmt]) -> None:
+            nonlocal has_getattr
+            for stmt in stmts:
+                if isinstance(stmt, ast.If):
+                    if _is_type_checking_guard(stmt.test):
+                        walk_runtime_stmts(stmt.orelse)
+                    elif (
+                        isinstance(stmt.test, ast.UnaryOp)
+                        and isinstance(stmt.test.op, ast.Not)
+                        and _is_type_checking_guard(stmt.test.operand)
+                    ):
+                        walk_runtime_stmts(stmt.body)
+                    else:
+                        walk_runtime_stmts(stmt.body)
+                        walk_runtime_stmts(stmt.orelse)
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if stmt.name == "__getattr__":
+                        has_getattr = True
+                    else:
+                        exports.add(stmt.name)
+                elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    val = stmt.value
+                    for target in targets:
+                        if not isinstance(target, ast.Name):
+                            continue
+                        exports.add(target.id)
+                        if target.id in ("_LAZY_ATTRS", "_LAZY_SUBMODULES") and isinstance(
+                            val, ast.Dict
+                        ):
+                            for k, v in zip(val.keys, val.values, strict=False):
+                                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                                    if (
+                                        isinstance(v, ast.Tuple)
+                                        and len(v.elts) == 2
+                                        and all(
+                                            isinstance(e, ast.Constant) and isinstance(e.value, str)
+                                            for e in v.elts
+                                        )
+                                    ):
+                                        t_mod_elt, t_sym_elt = v.elts
+                                        assert isinstance(t_mod_elt, ast.Constant)
+                                        assert isinstance(t_sym_elt, ast.Constant)
+                                        lazy_map[k.value] = (
+                                            str(t_mod_elt.value),
+                                            str(t_sym_elt.value),
+                                        )
+                                    elif isinstance(v, ast.Constant) and isinstance(v.value, str):
+                                        lazy_map[k.value] = (v.value, None)
+                        elif target.id == "_MODULE_EXPORTS" and isinstance(val, ast.Dict):
+                            for k, v in zip(val.keys, val.values, strict=False):
+                                if (
+                                    isinstance(k, ast.Constant)
+                                    and isinstance(k.value, str)
+                                    and isinstance(v, (ast.Tuple, ast.List))
+                                ):
+                                    for elt in v.elts:
+                                        if isinstance(elt, ast.Constant) and isinstance(
+                                            elt.value, str
+                                        ):
+                                            lazy_map[elt.value] = (k.value, elt.value)
+
+                        elts: Sequence[ast.expr] | None = None
+                        if isinstance(val, (ast.List, ast.Tuple, ast.Set)):
+                            elts = val.elts
+                        elif (
+                            isinstance(val, ast.Call)
+                            and val.args
+                            and isinstance(val.args[0], (ast.List, ast.Tuple, ast.Set))
+                        ):
+                            elts = val.args[0].elts
+                        if elts is not None and all(
+                            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts
+                        ):
+                            string_sets[target.id] = {
+                                str(e.value) for e in elts if isinstance(e, ast.Constant)
+                            }
+                elif isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        local = alias.asname or alias.name.split(".", 1)[0]
+                        exports.add(local)
+                        import_aliases[local] = alias.name
+                elif isinstance(stmt, ast.ImportFrom):
+                    target_mod = stmt.module or ""
+                    if stmt.level:
+                        target_mod = resolve_name("." * stmt.level + target_mod, base_pkg)
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            sub_exports = resolve_exports(target_mod, next_seen)
+                            if sub_exports is not None:
+                                exports.update(sub_exports)
+                        else:
+                            local = alias.asname or alias.name
+                            exports.add(local)
+                            if target_mod:
+                                import_aliases[local] = f"{target_mod}.{alias.name}"
+
+        walk_runtime_stmts(tree.body)
+
+        for attr_name, (target_mod, target_sym) in lazy_map.items():
+            target_exports = resolve_exports(target_mod, next_seen)
+            if target_exports is not None and (target_sym is None or target_sym in target_exports):
+                exports.add(attr_name)
+
+        if has_getattr:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+                    for sub in ast.walk(node):
+                        if (
+                            isinstance(sub, ast.Compare)
+                            and isinstance(sub.left, ast.Name)
+                            and sub.left.id == "name"
+                        ):
+                            for comp in sub.comparators:
+                                if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                                    exports.add(comp.value)
+                                elif isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                                    for elt in comp.elts:
+                                        if isinstance(elt, ast.Constant) and isinstance(
+                                            elt.value, str
+                                        ):
+                                            exports.add(elt.value)
+                                elif isinstance(comp, ast.Name) and comp.id in string_sets:
+                                    exports.update(string_sets[comp.id])
+                                elif (
+                                    isinstance(comp, ast.Attribute)
+                                    and comp.attr == "__all__"
+                                    and isinstance(comp.value, ast.Name)
+                                ):
+                                    target_m = import_aliases.get(comp.value.id)
+                                    if target_m:
+                                        sub_exports = resolve_exports(target_m, next_seen)
+                                        if sub_exports is not None:
+                                            exports.update(sub_exports)
+
+        cache[canonical_mod] = exports
+        return exports
+
+    return resolve_exports
+
+
+def extract_spi_imports_from_source(
+    source: str,
+    filename: str,
+) -> list[tuple[str, str, str | None]]:
+    """Extract ``(filename, spi_module, symbol_or_None)`` references from an extension file."""
+    tree = ast.parse(source, filename=filename)
+    extracted: list[tuple[str, str, str | None]] = []
+    module_aliases: dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "imednet.spi" or alias.name.startswith("imednet.spi."):
+                    extracted.append((filename, alias.name, None))
+                    module_aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "imednet.spi" or node.module.startswith("imednet.spi."):
+                for alias in node.names:
+                    extracted.append((filename, node.module, alias.name))
+                    if node.module == "imednet.spi" and alias.name != "*":
+                        module_aliases[alias.asname or alias.name] = f"imednet.spi.{alias.name}"
+        elif (
+            isinstance(node, ast.Tuple)
+            and len(node.elts) == 2
+            and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts)
+        ):
+            mod_elt, sym_elt = node.elts
+            assert isinstance(mod_elt, ast.Constant)
+            assert isinstance(sym_elt, ast.Constant)
+            mod_str = str(mod_elt.value)
+            sym_str = str(sym_elt.value)
+            if (
+                mod_str == "imednet.spi" or mod_str.startswith("imednet.spi.")
+            ) and sym_str.isidentifier():
+                extracted.append((filename, mod_str, sym_str))
+
+    if module_aliases:
+        sorted_alias_keys = sorted(module_aliases, key=len, reverse=True)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            parts = [node.attr]
+            curr: ast.expr = node.value
+            while isinstance(curr, ast.Attribute):
+                parts.append(curr.attr)
+                curr = curr.value
+            if not isinstance(curr, ast.Name):
+                continue
+            parts.append(curr.id)
+            dotted = ".".join(reversed(parts))
+            for alias_key in sorted_alias_keys:
+                if dotted.startswith(alias_key + "."):
+                    rest_parts = dotted[len(alias_key) + 1 :].split(".")
+                    base_mod = module_aliases[alias_key]
+                    extracted.append((filename, base_mod, rest_parts[0]))
+                    if len(rest_parts) >= 2 and base_mod == "imednet.spi":
+                        extracted.append((filename, f"{base_mod}.{rest_parts[0]}", rest_parts[1]))
+                    break
+
+    return extracted
+
+
+def extract_wheel_spi_imports(wheel_path: Path) -> list[tuple[str, str, str | None]]:
+    """Extract all ``imednet.spi`` AST imports across packaged ``.py`` files in *wheel_path*."""
+    collected: list[tuple[str, str, str | None]] = []
+    with zipfile.ZipFile(wheel_path) as zf:
+        for entry in sorted(zf.namelist()):
+            if not entry.endswith(".py") or ".dist-info/" in entry:
+                continue
+            source = zf.read(entry).decode("utf-8")
+            collected.extend(extract_spi_imports_from_source(source, f"{wheel_path.name}:{entry}"))
+    return collected
+
+
+def _extract_imednet_lower_bound(wheel_path: Path) -> str | None:
+    """Return the declared ``imednet`` lower bound (without ``>=``) from *wheel_path*, or ``None`` if not dependent."""
+    msg = _read_wheel_email_metadata(wheel_path)
+    pkg_name = tighten_dependencies.normalize_package_name(msg.get("Name") or "")
+    if pkg_name == "imednet":
+        return None
+
+    requires_dist = msg.get_all("Requires-Dist", []) or []
+    lower_bounds: set[str] = set()
+    saw_imednet = False
+
+    for raw_req in requires_dist:
+        norm_name, clauses, _, is_direct_url = tighten_dependencies.parse_requires_dist_entry(
+            raw_req
+        )
+        if norm_name != "imednet":
+            continue
+        saw_imednet = True
+        if is_direct_url:
+            raise ConsumptionValidationError(
+                f"Wheel '{wheel_path.name}' declares a direct URL dependency for 'imednet': {raw_req!r}"
+            )
+        ge_clauses = [c[2:] for c in clauses if c.startswith(">=")]
+        eq_clauses = [
+            c[2:]
+            for c in clauses
+            if c.startswith("==") and not c.startswith("===") and "*" not in c
+        ]
+        if len(ge_clauses) + len(eq_clauses) != 1:
+            raise ConsumptionValidationError(
+                f"Wheel '{wheel_path.name}' must declare an exact '>=' lower bound for 'imednet' "
+                f"(got Requires-Dist {raw_req!r})"
+            )
+        lower_bounds.add(ge_clauses[0] if ge_clauses else eq_clauses[0])
+
+    if not saw_imednet:
+        return None
+    if len(lower_bounds) > 1:
+        raise ConsumptionValidationError(
+            f"Wheel '{wheel_path.name}' declares conflicting 'imednet' lower bounds: "
+            f"{sorted(lower_bounds)}"
+        )
+    return next(iter(lower_bounds))
+
+
+def _resolve_core_sources_for_lower_bound(
+    lower_bound: str,
+    dist_dir: Path,
+    *,
+    packages_dir: Path = PACKAGES_DIR,
+    repo_root: Path = ROOT,
+    require_core_tag: bool = False,
+) -> tuple[str, dict[str, str]]:
+    """Resolve ``(source_label, module_sources)`` for ``imednet`` at *lower_bound*."""
+    tag_name = f"imednet-v{lower_bound}"
+    if require_core_tag:
+        if not _git_tag_exists(tag_name, repo_root):
+            raise ConsumptionValidationError(
+                f"Core package is not co-releasing and git tag '{tag_name}' does not exist in "
+                f"{repo_root}; cannot validate extension SPI compatibility against unreleased "
+                f"imednet>={lower_bound}."
+            )
+        return f"git tag {tag_name}", load_core_sources_from_git_ref(tag_name, repo_root)
+
+    core_wheel = _find_wheel_for_package(dist_dir, "imednet")
+    if core_wheel is not None:
+        core_wheel_ver = (_read_wheel_email_metadata(core_wheel).get("Version") or "").strip()
+        if core_wheel_ver == lower_bound:
+            return f"wheel {core_wheel.name}", load_core_sources_from_wheel(core_wheel)
+
+    core_pyproject = packages_dir / "core" / "pyproject.toml"
+    core_src = packages_dir / "core" / "src"
+    if core_pyproject.is_file() and core_src.is_dir():
+        core_data = tomllib.loads(core_pyproject.read_text(encoding="utf-8"))
+        core_ver = str(core_data.get("project", {}).get("version", "")).strip()
+        if core_ver == lower_bound:
+            return f"workspace packages/core ({core_ver})", load_core_sources_from_dir(core_src)
+
+    if _git_tag_exists(tag_name, repo_root):
+        return f"git tag {tag_name}", load_core_sources_from_git_ref(tag_name, repo_root)
+
+    raise ConsumptionValidationError(
+        f"Cannot resolve imednet=={lower_bound} from built wheels in {dist_dir}, "
+        f"workspace {packages_dir / 'core'}, or git tag '{tag_name}'."
+    )
+
+
+def _check_spi_reference(
+    location: str,
+    mod_name: str,
+    sym_name: str | None,
+    resolve_exports: Callable[[str], set[str] | None],
+) -> str | None:
+    mod_exports = resolve_exports(mod_name)
+    if mod_exports is None:
+        if sym_name is not None and "." in mod_name:
+            parent_mod, candidate_sym = mod_name.rsplit(".", 1)
+            if parent_mod == "imednet.spi" or parent_mod.startswith("imednet.spi."):
+                parent_exports = resolve_exports(parent_mod)
+                if parent_exports is not None:
+                    return None
+        return f"{location}: missing module '{mod_name}'"
+    if sym_name is None or sym_name == "*":
+        return None
+    if sym_name not in mod_exports and resolve_exports(f"{mod_name}.{sym_name}") is None:
+        return f"{location}: missing '{sym_name}' in '{mod_name}'"
+    return None
+
+
+def verify_wheel_spi_compatibility(
+    dist_dir: Path,
+    *,
+    packages_dir: Path = PACKAGES_DIR,
+    repo_root: Path = ROOT,
+    require_core_tag: bool = False,
+    wheel_paths: Sequence[Path] | None = None,
+) -> None:
+    """Verify every built extension/provider wheel's ``imednet.spi`` AST imports resolve against its declared ``imednet`` lower bound."""
+    candidates = list(wheel_paths) if wheel_paths is not None else sorted(dist_dir.glob("*.whl"))
+    if not candidates:
+        raise ConsumptionValidationError(f"No built wheels (.whl) found in {dist_dir}")
+
+    resolver_cache: dict[tuple[str, bool], tuple[str, Callable[[str], set[str] | None]]] = {}
+
+    for wheel_path in candidates:
+        lower_bound = _extract_imednet_lower_bound(wheel_path)
+        if lower_bound is None:
+            continue
+
+        cache_key = (lower_bound, require_core_tag)
+        if cache_key not in resolver_cache:
+            label, core_sources = _resolve_core_sources_for_lower_bound(
+                lower_bound,
+                dist_dir,
+                packages_dir=packages_dir,
+                repo_root=repo_root,
+                require_core_tag=require_core_tag,
+            )
+            resolver_cache[cache_key] = (label, build_spi_export_resolver(core_sources))
+
+        source_label, resolve_exports = resolver_cache[cache_key]
+        spi_imports = extract_wheel_spi_imports(wheel_path)
+
+        missing = [
+            err
+            for location, mod_name, sym_name in spi_imports
+            if (err := _check_spi_reference(location, mod_name, sym_name, resolve_exports))
+            is not None
+        ]
+
+        if missing:
+            preview = "\n  - ".join(sorted(set(missing))[:15])
+            total_missing = len(set(missing))
+            raise ConsumptionValidationError(
+                f"Wheel '{wheel_path.name}' declares 'imednet>={lower_bound}', but "
+                f"{total_missing} imported imednet.spi symbol(s) are missing in {source_label}:\n"
+                f"  - {preview}"
+            )
+        print(
+            f"Verified {len(spi_imports)} imednet.spi AST import reference(s) in "
+            f"{wheel_path.name} against imednet>={lower_bound} ({source_label})."
+        )
+
+
+def _build_tagged_plugin_wheel(
+    uv_bin: str,
+    tag: str,
+    pkg_folder: str,
+    out_dir: Path,
+    repo_root: Path,
+) -> Path:
+    """Extract *pkg_folder* at *tag*, tighten internal bounds using the tag's manifest, and build a wheel."""
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise ConsumptionValidationError("Required tool 'git' was not found on PATH.")
+
+    with tempfile.TemporaryDirectory(prefix="imednet-tag-src-") as tmp_src:
+        src_root = Path(tmp_src)
+        proc = subprocess.run(
+            [git_bin, "archive", tag, ".release-please-manifest.json", "packages"],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+        )
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tf:
+            tf.extractall(path=src_root, filter="data")
+
+        tag_manifest = src_root / ".release-please-manifest.json"
+        if tag_manifest.is_file():
+            tag_internal = tighten_dependencies.get_internal_packages(tag_manifest)
+            target_pyproject = src_root / pkg_folder / "pyproject.toml"
+            if target_pyproject.is_file():
+                tighten_dependencies.tighten_file(target_pyproject, tag_internal)
+
+        pkg_dir = src_root / pkg_folder
+        _build_single_wheel(uv_bin, pkg_dir, out_dir)
+        data = tomllib.loads((pkg_dir / "pyproject.toml").read_text(encoding="utf-8"))
+        built = _find_wheel_for_package(out_dir, data["project"]["name"])
+        if built is None:
+            raise ConsumptionValidationError(
+                f"Failed to build wheel for published tag '{tag}' ({pkg_folder})"
+            )
+        return built
+
+
+def verify_published_plugin_tags_against_core(
+    core_wheel: Path,
+    *,
+    repo_root: Path = ROOT,
+    manifest_path: Path = MANIFEST_PATH,
+    packages_dir: Path = PACKAGES_DIR,
+    uv_lock_path: Path = UV_LOCK_PATH,
+) -> None:
+    """Verify unchanged published plugin tags install and import cleanly against ``HEAD`` ``core``."""
+    if not manifest_path.is_file():
+        return
+    git_tags = _list_git_tags(repo_root)
+    if not git_tags:
+        return
+
+    core_ver_str = (_read_wheel_email_metadata(core_wheel).get("Version") or "").strip()
+    core_ver = _parse_semver_tuple(core_ver_str)
+    if core_ver is None:
+        return
+
+    prior_core_tags = [
+        parsed
+        for tag in git_tags
+        if tag.startswith("imednet-v")
+        and (parsed := _parse_semver_tuple(tag[len("imednet-v") :])) is not None
+        and parsed < core_ver
+    ]
+    if not prior_core_tags:
+        return
+    latest_prior_core = max(prior_core_tags)
+    core_bumped_minor = (latest_prior_core[0], latest_prior_core[1]) < (
+        core_ver[0],
+        core_ver[1],
+    )
+    if not core_bumped_minor:
+        return
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    discovered = discover_workspace_import_packages(packages_dir)
+
+    unchanged_published: list[tuple[str, str, str, str]] = []
+    git_bin = shutil.which("git")
+    for pkg_path, pkg_name, import_pkg in discovered:
+        if pkg_name == "imednet":
+            continue
+        pkg_folder = f"packages/{pkg_path.name}"
+        manifest_ver = manifest.get(pkg_folder)
+        if not manifest_ver:
+            continue
+        plugin_tag = f"{pkg_name}-v{manifest_ver}"
+        if plugin_tag not in git_tags:
+            continue
+
+        if git_bin is not None:
+            tag_manifest_proc = subprocess.run(
+                [git_bin, "show", f"{plugin_tag}:.release-please-manifest.json"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tag_manifest_proc.returncode == 0:
+                tag_manifest_data = json.loads(tag_manifest_proc.stdout)
+                if tag_manifest_data.get("packages/core") == core_ver_str:
+                    continue
+
+        unchanged_published.append((pkg_folder, pkg_name, import_pkg, plugin_tag))
+
+    if not unchanged_published:
+        return
+
+    uv_bin = _resolve_uv()
+    head_core_sources = load_core_sources_from_wheel(core_wheel)
+    resolve_head_exports = build_spi_export_resolver(head_core_sources)
+
+    for pkg_folder, pkg_name, import_pkg, plugin_tag in unchanged_published:
+        print(
+            f"Verifying published plugin tag '{plugin_tag}' compatibility against "
+            f"HEAD imednet=={core_ver_str}..."
+        )
+        with tempfile.TemporaryDirectory(prefix="imednet-tag-compat-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            wheels_dir = tmp_path / "wheels"
+            wheels_dir.mkdir()
+            staged_core = wheels_dir / core_wheel.name
+            shutil.copy2(core_wheel, staged_core)
+            pkg_wheel_prefix = _normalize_wheel_prefix(pkg_name) + "-"
+            for sibling_whl in core_wheel.parent.glob("*.whl"):
+                if sibling_whl != core_wheel and not sibling_whl.name.lower().startswith(
+                    pkg_wheel_prefix
+                ):
+                    shutil.copy2(sibling_whl, wheels_dir / sibling_whl.name)
+
+            tagged_wheel = _build_tagged_plugin_wheel(
+                uv_bin, plugin_tag, pkg_folder, wheels_dir, repo_root
+            )
+
+            for location, mod_name, sym_name in extract_wheel_spi_imports(tagged_wheel):
+                err = _check_spi_reference(location, mod_name, sym_name, resolve_head_exports)
+                if err is not None:
+                    raise ConsumptionValidationError(
+                        f"Published plugin tag '{plugin_tag}' fails imednet.spi compatibility "
+                        f"against HEAD imednet=={core_ver_str}: {err}"
+                    )
+
+            venv_dir = tmp_path / "venv"
+            run([uv_bin, "venv", "--python", sys.executable, str(venv_dir)], cwd=tmpdir)
+            python_bin = (
+                venv_dir / "Scripts" / "python.exe"
+                if os.name == "nt"
+                else venv_dir / "bin" / "python"
+            )
+
+            constraints_file = tmp_path / "constraints.txt"
+            constraints_file.write_text(
+                f"imednet @ {staged_core.resolve().as_uri()}\n"
+                f"{pkg_name} @ {tagged_wheel.resolve().as_uri()}\n",
+                encoding="utf-8",
+            )
+            locked_constraints = _write_locked_registry_constraints(
+                tmp_path / "locked-constraints.txt",
+                {name for _, name, _ in discovered},
+                uv_lock_path=uv_lock_path,
+            )
+            install_specs = [
+                f"imednet @ {staged_core.resolve().as_uri()}",
+                f"{pkg_name} @ {tagged_wheel.resolve().as_uri()}",
+            ]
+            try:
+                _install_into_venv(
+                    uv_bin,
+                    python_bin,
+                    wheels_dir,
+                    constraints_file,
+                    locked_constraints,
+                    install_specs,
+                    tmpdir,
+                )
+            except subprocess.CalledProcessError as exc:
+                output = (exc.stdout or "") + (exc.stderr or "")
+                raise ConsumptionValidationError(
+                    f"Published plugin tag '{plugin_tag}' ({pkg_name}) cannot install cleanly "
+                    f"against HEAD imednet=={core_ver_str} (PyPI skips existing versions; bump "
+                    f"{pkg_folder} alongside minor core releases):\n{output.strip()}"
+                ) from exc
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "MYPYPATH"}}
+            run([str(python_bin), "-c", f"import {import_pkg}"], cwd=tmpdir, env=clean_env)
+            print(
+                f"Verified published tag '{plugin_tag}' installs and imports cleanly "
+                f"against imednet=={core_ver_str}."
+            )
+
+
+def verify_release_distribution(
+    wheel_dir: Path,
+    *,
+    package: str | None = None,
+    releasing_packages: Sequence[str] | None = None,
+    repo_root: Path = ROOT,
+    packages_dir: Path = PACKAGES_DIR,
+    manifest_path: Path = MANIFEST_PATH,
+    uv_lock_path: Path = UV_LOCK_PATH,
+) -> None:
+    """Validate built release wheel metadata, ``Requires-Dist`` bounds, and tag/SPI compatibility."""
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    if not wheels:
+        raise ConsumptionValidationError(f"No built wheels (.whl) found in {wheel_dir}")
+
+    if manifest_path.is_file():
+        internal_packages = tighten_dependencies.get_internal_packages(manifest_path)
+        try:
+            tighten_dependencies.verify_wheels(
+                wheels, internal_packages, base_dir=manifest_path.parent
+            )
+        except ValueError as exc:
+            raise ConsumptionValidationError(str(exc)) from exc
+
+    releasing_set = set(releasing_packages) if releasing_packages is not None else None
+    core_co_releasing = True if releasing_set is None else ("core" in releasing_set)
+
+    if package is None or package != "core":
+        verify_wheel_spi_compatibility(
+            wheel_dir,
+            packages_dir=packages_dir,
+            repo_root=repo_root,
+            require_core_tag=not core_co_releasing,
+            wheel_paths=wheels,
+        )
+
+    if package in (None, "core"):
+        core_wheel = _find_wheel_for_package(wheel_dir, "imednet")
+        if core_wheel is not None:
+            verify_published_plugin_tags_against_core(
+                core_wheel,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                packages_dir=packages_dir,
+                uv_lock_path=uv_lock_path,
+            )
 
 
 def collect_manifest_extras(packages_dir: Path = PACKAGES_DIR) -> dict[str, set[str]]:
@@ -1270,11 +2080,64 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional directory containing prebuilt workspace wheels to reuse.",
     )
+    parser.add_argument(
+        "--verify-release",
+        action="store_true",
+        help="Run preflight release wheel bounds, SPI lower-bound, and tag compatibility checks.",
+    )
+    parser.add_argument(
+        "--package",
+        type=str,
+        default=None,
+        help="Optional workspace package folder name being built (e.g., 'core' or 'plugins-workflows').",
+    )
+    parser.add_argument(
+        "--releasing-packages",
+        type=str,
+        default=None,
+        help="Optional JSON array or comma-separated list of workspace packages in the release plan.",
+    )
     return parser.parse_args(argv)
+
+
+def _parse_releasing_packages_arg(raw: str | None) -> list[str] | None:
+    if raw is None or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise ConsumptionValidationError(
+                f"Expected JSON array of strings for --releasing-packages, got {raw!r}"
+            )
+        return list(parsed)
+    return [part.strip() for part in stripped.split(",") if part.strip()]
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.verify_release:
+        try:
+            if args.wheel_dir is None:
+                raise ConsumptionValidationError(
+                    "--verify-release requires --wheel-dir pointing to built wheel artifacts."
+                )
+            releasing_pkgs = _parse_releasing_packages_arg(args.releasing_packages)
+            verify_release_distribution(
+                args.wheel_dir,
+                package=args.package,
+                releasing_packages=releasing_pkgs,
+                repo_root=ROOT,
+                packages_dir=PACKAGES_DIR,
+                manifest_path=MANIFEST_PATH,
+                uv_lock_path=UV_LOCK_PATH,
+            )
+        except Exception as e:
+            print(f"FAILED release compatibility validation: {e}", file=sys.stderr)
+            sys.exit(1)
+        print("\nRELEASE COMPATIBILITY VALIDATION PASSED")
+        return
+
     scenarios = build_scenarios()
     try:
         verify_manifest_extra_coverage(scenarios, PACKAGES_DIR)
@@ -1283,6 +2146,26 @@ def main(argv: Sequence[str] | None = None) -> None:
             prepare_wheels(dist_dir, args.wheel_dir)
             verify_wheel_metadata(dist_dir, PACKAGES_DIR)
             verify_wheel_py_typed(dist_dir, PACKAGES_DIR)
+            if MANIFEST_PATH.is_file():
+                tighten_dependencies.verify_wheels(
+                    [dist_dir],
+                    tighten_dependencies.get_internal_packages(MANIFEST_PATH),
+                    base_dir=ROOT,
+                )
+            verify_wheel_spi_compatibility(
+                dist_dir,
+                packages_dir=PACKAGES_DIR,
+                repo_root=ROOT,
+            )
+            core_wheel = _find_wheel_for_package(dist_dir, "imednet")
+            if core_wheel is not None:
+                verify_published_plugin_tags_against_core(
+                    core_wheel,
+                    repo_root=ROOT,
+                    manifest_path=MANIFEST_PATH,
+                    packages_dir=PACKAGES_DIR,
+                    uv_lock_path=UV_LOCK_PATH,
+                )
             verify_wheel_mypy_strict(
                 dist_dir,
                 packages_dir=PACKAGES_DIR,
