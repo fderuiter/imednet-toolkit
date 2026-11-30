@@ -30,6 +30,7 @@ jobs:
         (github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'chore: release main'))
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -74,12 +75,7 @@ jobs:
             esac
           elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             echo "Processing release commit on main"
-            DIFF_FILES=$(git diff-tree --no-commit-id --name-only -r HEAD)
-            PLAN=$(echo "$DIFF_FILES" | python3 scripts/ci_plan.py)
-            PACKAGES=$(echo "$PLAN" | jq -c '.build')
-            if [[ -z "$PACKAGES" || "$PACKAGES" == "[]" ]]; then
-              PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
-            fi
+            PACKAGES=$(python3 scripts/release_plan.py --base-ref HEAD~1 --head-ref HEAD)
           else
             PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
           fi
@@ -94,6 +90,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -167,6 +164,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: pypi
     permissions:
       id-token: write # Mandatory for trusted publishing
