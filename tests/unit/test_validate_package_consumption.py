@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -357,6 +359,240 @@ def test_verify_wheel_py_typed_enforces_marker_and_classifier_across_all_five_pa
     )
     with pytest.raises(vpc.ConsumptionValidationError, match="Typing :: Typed"):
         vpc.verify_wheel_py_typed(dist_dir, packages_dir=packages_dir)
+
+
+def _write_typed_sdist(
+    sdist_path: Path,
+    *,
+    dist_name: str,
+    import_pkg: str,
+    version: str = "1.0.0",
+    include_py_typed: bool = True,
+    include_typed_classifier: bool = True,
+    hatchling_req: str = "hatchling>=1.27.0,<2.0.0",
+    extra_files: dict[str, str] | None = None,
+    unsafe_member_name: str | None = None,
+) -> None:
+    top_dir = f"{vpc._normalize_wheel_prefix(dist_name)}-{version}"
+    classifiers = list(vpc.REQUIRED_PYTHON_CLASSIFIERS)
+    if include_typed_classifier:
+        classifiers.append(vpc.TYPED_CLASSIFIER)
+    cls_lines = ",\n".join(f'    "{c}"' for c in classifiers)
+    cls_headers = "".join(f"Classifier: {c}\n" for c in classifiers)
+    pkg_info = (
+        f"Metadata-Version: 2.4\n"
+        f"Name: {dist_name}\n"
+        f"Version: {version}\n"
+        f"License-Expression: MIT\n"
+        f"Description-Content-Type: text/markdown\n"
+        f"{cls_headers}\n"
+        f"# {dist_name}\n\nTyped sample distribution.\n"
+    )
+    pyproject = (
+        f"[project]\n"
+        f'name = "{dist_name}"\n'
+        f'version = "{version}"\n'
+        f'description = "Sample typed package"\n'
+        f'readme = "README.md"\n'
+        f'license = "MIT"\n'
+        f'requires-python = ">=3.11"\n'
+        f"classifiers = [\n{cls_lines}\n]\n\n"
+        f"[build-system]\n"
+        f'requires = ["{hatchling_req}"]\n'
+        f'build-backend = "hatchling.build"\n\n'
+        f"[tool.hatch.build.targets.wheel]\n"
+        f'packages = ["src/{import_pkg}"]\n'
+        f'artifacts = ["src/{import_pkg}/py.typed"]\n'
+    )
+    entries: dict[str, bytes] = {
+        f"{top_dir}/PKG-INFO": pkg_info.encode("utf-8"),
+        f"{top_dir}/pyproject.toml": pyproject.encode("utf-8"),
+        f"{top_dir}/README.md": f"# {dist_name}\n\nTyped sample distribution.\n".encode("utf-8"),
+        f"{top_dir}/src/{import_pkg}/__init__.py": b"VALUE: int = 42\n",
+    }
+    if include_py_typed:
+        entries[f"{top_dir}/src/{import_pkg}/py.typed"] = b""
+    for rel_path, content in (extra_files or {}).items():
+        entries[f"{top_dir}/{rel_path}"] = content.encode("utf-8")
+    if unsafe_member_name is not None:
+        entries[unsafe_member_name] = b"bad"
+
+    with tarfile.open(sdist_path, "w:gz") as tf:
+        for arcname, payload in entries.items():
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+
+def test_prepare_wheels_and_sdists_enforce_require_prebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packages_dir, manifest_path, _ = _write_fake_workspace(tmp_path)
+    prebuilt_dir = tmp_path / "prebuilt"
+    prebuilt_dir.mkdir()
+    (prebuilt_dir / "imednet_tui-1.0.0-py3-none-any.whl").write_bytes(b"tui-whl")
+    (prebuilt_dir / "imednet_tui-1.0.0.tar.gz").write_bytes(b"tui-sdist")
+
+    # Missing directory fails when --require-prebuilt is active
+    with pytest.raises(vpc.ConsumptionValidationError, match="existing wheel directory"):
+        vpc.prepare_wheels(
+            tmp_path / "w1",
+            None,
+            packages_dir=packages_dir,
+            manifest_path=manifest_path,
+            require_prebuilt=True,
+        )
+
+    # Requiring all workspace packages fails when only plugins-tui is prebuilt
+    with pytest.raises(vpc.ConsumptionValidationError, match="Missing required prebuilt wheel"):
+        vpc.prepare_wheels(
+            tmp_path / "w2",
+            prebuilt_dir,
+            packages_dir=packages_dir,
+            manifest_path=manifest_path,
+            require_prebuilt=[],
+        )
+    with pytest.raises(vpc.ConsumptionValidationError, match="Missing required prebuilt sdist"):
+        vpc.prepare_sdists(
+            tmp_path / "s2",
+            prebuilt_dir,
+            packages_dir=packages_dir,
+            manifest_path=manifest_path,
+            require_prebuilt=True,
+        )
+
+    # Unknown package token fails
+    with pytest.raises(vpc.ConsumptionValidationError, match="Unknown workspace package"):
+        vpc.prepare_wheels(
+            tmp_path / "w3",
+            prebuilt_dir,
+            packages_dir=packages_dir,
+            manifest_path=manifest_path,
+            require_prebuilt=["nonexistent-pkg"],
+        )
+
+    # Scoped --require-prebuilt enforces plugins-tui prebuilt bytes and builds missing siblings
+    monkeypatch.setattr(vpc, "_resolve_uv", lambda: "/usr/bin/uv")
+    monkeypatch.setattr(
+        vpc,
+        "_build_single_wheel",
+        lambda uv_bin, pkg_path, out_dir: (
+            out_dir / f"{vpc._normalize_wheel_prefix(pkg_path.name)}-1.0.0-py3-none-any.whl"
+        ).write_bytes(b"built-whl"),
+    )
+    monkeypatch.setattr(
+        vpc,
+        "_build_single_sdist",
+        lambda uv_bin, pkg_path, out_dir: (
+            out_dir / f"{vpc._normalize_wheel_prefix(pkg_path.name)}-1.0.0.tar.gz"
+        ).write_bytes(b"built-sdist"),
+    )
+
+    built_wheels = vpc.prepare_wheels(
+        tmp_path / "w4",
+        prebuilt_dir,
+        packages_dir=packages_dir,
+        manifest_path=manifest_path,
+        require_prebuilt=["plugins-tui"],
+    )
+    built_sdists = vpc.prepare_sdists(
+        tmp_path / "s4",
+        prebuilt_dir,
+        packages_dir=packages_dir,
+        manifest_path=manifest_path,
+        require_prebuilt=["imednet-tui"],
+    )
+    assert "plugins-tui" not in built_wheels
+    assert "plugins-tui" not in built_sdists
+    assert (tmp_path / "w4" / "imednet_tui-1.0.0-py3-none-any.whl").read_bytes() == b"tui-whl"
+    assert (tmp_path / "s4" / "imednet_tui-1.0.0.tar.gz").read_bytes() == b"tui-sdist"
+
+
+def test_verify_sdists_inspects_py_typed_resources_hatchling_bounds_and_tar_safety(
+    tmp_path: Path,
+) -> None:
+    sample_pkg = tmp_path / "packages" / "sample"
+    src_dir = sample_pkg / "src" / "imednet_sample"
+    (src_dir / "__pycache__").mkdir(parents=True)
+    (src_dir / "__init__.py").write_text("VALUE: int = 42\n", encoding="utf-8")
+    (src_dir / "py.typed").write_text("", encoding="utf-8")
+    (src_dir / "schema.json").write_text("{}", encoding="utf-8")
+    (src_dir / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"bytecode")
+    (sample_pkg / "pyproject.toml").write_text(
+        '[project]\nname = "imednet-sample"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/imednet_sample"]\n',
+        encoding="utf-8",
+    )
+
+    sdist_dir = tmp_path / "sdists"
+    sdist_dir.mkdir()
+    sdist_path = sdist_dir / "imednet_sample-1.0.0.tar.gz"
+
+    _write_typed_sdist(
+        sdist_path,
+        dist_name="imednet-sample",
+        import_pkg="imednet_sample",
+        extra_files={"src/imednet_sample/schema.json": "{}"},
+    )
+    vpc.verify_sdists(sdist_dir, packages_dir=tmp_path / "packages")
+
+    # Missing resource fails
+    _write_typed_sdist(sdist_path, dist_name="imednet-sample", import_pkg="imednet_sample")
+    with pytest.raises(vpc.ConsumptionValidationError, match="schema.json"):
+        vpc.verify_sdists(sdist_dir, packages_dir=tmp_path / "packages")
+
+    # Unpinned hatchling in sdist pyproject.toml fails
+    _write_typed_sdist(
+        sdist_path,
+        dist_name="imednet-sample",
+        import_pkg="imednet_sample",
+        hatchling_req="hatchling",
+        extra_files={"src/imednet_sample/schema.json": "{}"},
+    )
+    with pytest.raises(vpc.ConsumptionValidationError, match="hatchling version bounds"):
+        vpc.verify_sdists(sdist_dir, packages_dir=tmp_path / "packages")
+
+    # Unsafe tar member fails
+    _write_typed_sdist(
+        sdist_path,
+        dist_name="imednet-sample",
+        import_pkg="imednet_sample",
+        extra_files={"src/imednet_sample/schema.json": "{}"},
+        unsafe_member_name="../escape.py",
+    )
+    with pytest.raises(vpc.ConsumptionValidationError, match="unsafe tar member"):
+        vpc.verify_sdists(sdist_dir, packages_dir=tmp_path / "packages")
+
+
+def test_verify_sdist_clean_room_rebuilds_validates_rebuilt_wheels(tmp_path: Path) -> None:
+    sample_pkg = tmp_path / "packages" / "sample"
+    sample_pkg.mkdir(parents=True)
+    (sample_pkg / "pyproject.toml").write_text(
+        '[project]\nname = "imednet-sample"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/imednet_sample"]\n',
+        encoding="utf-8",
+    )
+    sdist_dir = tmp_path / "sdists"
+    sdist_dir.mkdir()
+    sdist_path = sdist_dir / "imednet_sample-1.0.0.tar.gz"
+    _write_typed_sdist(sdist_path, dist_name="imednet-sample", import_pkg="imednet_sample")
+
+    valid_consumer = "from imednet_sample import VALUE\n\ndef check() -> int:\n    return VALUE\n"
+    vpc.verify_sdist_clean_room_rebuilds(
+        sdist_dir,
+        packages_dir=tmp_path / "packages",
+        uv_lock_path=tmp_path / "nonexistent.lock",
+        consumer_source=valid_consumer,
+    )
+
+    invalid_consumer = "from imednet_sample import VALUE\n\ndef check() -> str:\n    return VALUE\n"
+    with pytest.raises(vpc.ConsumptionValidationError, match="mypy --strict failed"):
+        vpc.verify_sdist_clean_room_rebuilds(
+            sdist_dir,
+            packages_dir=tmp_path / "packages",
+            uv_lock_path=tmp_path / "nonexistent.lock",
+            consumer_source=invalid_consumer,
+        )
 
 
 def test_verify_wheel_mypy_strict_validates_typed_wheels_and_catches_type_errors(

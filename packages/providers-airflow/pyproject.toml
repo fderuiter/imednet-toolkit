@@ -67,7 +67,7 @@ repository = "https://github.com/fderuiter/imednet-toolkit"
 documentation = "https://fderuiter.github.io/imednet-toolkit/"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0,<2.0.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

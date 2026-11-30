@@ -11,6 +11,7 @@ on:
       - "imednet-plugins-sinks-v*.*.*"
       - "imednet-tui-v*.*.*"
       - "v*.*.*"
+  workflow_dispatch: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,20 +21,31 @@ permissions: {}
 
 jobs:
   # ------------------------------------------------------------------
-  # JOB 1: PLAN RELEASE (Determine packages to build & publish)
+  # JOB 1: PLAN RELEASE (Determine packages to build, verify & publish)
   # ------------------------------------------------------------------
   plan:
     name: Plan Release Execution
     if: |
       (github.repository == 'fderuiter/imednet-toolkit' || !github.event.repository.fork) && (
-        startsWith(github.ref, 'refs/tags/') ||
-        (github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'chore: release main'))
+        startsWith(github.ref, 'refs/tags/imednet-v') ||
+        startsWith(github.ref, 'refs/tags/imednet-workflows-v') ||
+        startsWith(github.ref, 'refs/tags/apache-airflow-providers-imednet-v') ||
+        startsWith(github.ref, 'refs/tags/imednet-plugins-sinks-v') ||
+        startsWith(github.ref, 'refs/tags/imednet-tui-v') ||
+        startsWith(github.ref, 'refs/tags/v') ||
+        (
+          github.ref == 'refs/heads/main' && (
+            github.event_name == 'workflow_dispatch' ||
+            startsWith(github.event.head_commit.message, 'chore: release main')
+          )
+        )
       )
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       packages: ${{ steps.determine-packages.outputs.packages }}
+      test_packages: ${{ steps.determine-packages.outputs.test_packages }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,7 +84,7 @@ jobs:
                 PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
                 ;;
             esac
-          elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]]; then
             echo "Processing release commit on main"
             DIFF_FILES=$(git diff-tree --no-commit-id --name-only -r HEAD)
             PLAN=$(echo "$DIFF_FILES" | python3 scripts/ci_plan.py)
@@ -83,8 +95,26 @@ jobs:
           else
             PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
           fi
+
+          case "$PACKAGES" in
+            *'"core"'*)
+              TEST_PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
+              ;;
+            *'"plugins-workflows"'*)
+              case "$PACKAGES" in
+                *'"providers-airflow"'*) TEST_PACKAGES="$PACKAGES" ;;
+                *) TEST_PACKAGES="${PACKAGES%]}, \"providers-airflow\"]" ;;
+              esac
+              ;;
+            *)
+              TEST_PACKAGES="$PACKAGES"
+              ;;
+          esac
+
           echo "Release packages: $PACKAGES"
+          echo "Test packages: $TEST_PACKAGES"
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "test_packages=$TEST_PACKAGES" >> "$GITHUB_OUTPUT"
 
   # ------------------------------------------------------------------
   # JOB 2: BUILD PACKAGES (Clean environment without cache)
@@ -119,7 +149,7 @@ jobs:
       - name: Tighten Internal Dependencies
         run: python scripts/tighten_dependencies.py --rewrite
 
-      - name: Build Package Distribution
+      - name: Build Package Distribution and Checksums
         env:
           PACKAGE: ${{ matrix.package }}
         run: |
@@ -130,9 +160,23 @@ jobs:
               exit 1
               ;;
           esac
+          printf 'hatchling==1.33.0\n' > "$RUNNER_TEMP/build-constraints.txt"
           cd "packages/$PACKAGE"
-          uv build --out-dir dist
+          uv build --no-create-gitignore --build-constraints "$RUNNER_TEMP/build-constraints.txt" --out-dir dist
           rm -f dist/.gitignore
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
+            echo "Expected exactly one wheel and one sdist in packages/$PACKAGE/dist" >&2
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum ./*.whl ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+            cat SHA256SUMS
+          )
 
       - name: Restore Internal Dependencies
         if: always()
@@ -143,14 +187,265 @@ jobs:
         with:
           name: dist-${{ matrix.package }}
           path: packages/${{ matrix.package }}/dist/
-          retention-days: 1
+          retention-days: 30
+          if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # JOB 3: PUBLISH TO PYPI
+  # JOB 3A: VERIFY STATIC & SECURITY GATES (Cache-free)
+  # ------------------------------------------------------------------
+  verify-quality:
+    name: Verify Workspace Quality & Security
+    needs: [plan]
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: "false"
+
+      - name: Run pre-commit hooks
+        run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
+
+      - name: Install Dependencies
+        run: uv sync --locked --all-packages --all-extras
+
+      - name: Audit locked workspace dependencies
+        run: |
+          uv export --locked --all-packages --all-extras --no-emit-workspace \
+            --no-hashes --format requirements-txt --output-file "$RUNNER_TEMP/imednet-locked.txt"
+          uvx --from "pip-audit==2.10.1" pip-audit -s osv --timeout 60 --disable-pip --no-deps \
+            -r "$RUNNER_TEMP/imednet-locked.txt"
+
+      - name: Run Quality & Security Checks
+        run: |
+          uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
+          uvx --from "vulture==2.16" vulture packages vulture_whitelist.py --min-confidence 80 --exclude "**/tests/**,**/docs/**,**/scripts/**"
+          uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=similarities --min-similarity-lines=20 --ignore-paths='.*/tests/.*,.*/docs/.*,.*/scripts/.*,.*/models/.*,tests/.*,docs/.*,scripts/.*,.*\.json$' --ignore-patterns='.*monitor.*,.*integrations.*,.*sinks.*,.*testing.*' packages
+          uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code packages
+
+      - name: Run Canonical Workspace Verification
+        run: |
+          uv run mypy packages examples tests/typing/endpoint_contracts.py
+
+      - name: Verify Model Type Stubs
+        run: |
+          uv run python -m imednet.models.engine --check
+          uv run python -c "from imednet.models.engine import ModelEngine; ModelEngine.generate_stubs('packages/core/src/imednet/models')"
+          git diff --exit-code packages/core/src/imednet/models/
+
+  # ------------------------------------------------------------------
+  # JOB 3B: VERIFY WHEEL-MODE TEST MATRIX (Python 3.11–3.13, cache-free)
+  # ------------------------------------------------------------------
+  verify-test:
+    name: Verify ${{ matrix.package }} Wheels (Python ${{ matrix.python-version }})
+    needs: [plan, build]
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.test_packages) }}
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Verify Artifact Checksums and Stage Wheels
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          artifact_dirs=(release-artifacts/dist-*)
+          if (( ${#artifact_dirs[@]} == 0 )); then
+            echo "No built release artifacts found under release-artifacts/" >&2
+            exit 1
+          fi
+          for dir in "${artifact_dirs[@]}"; do
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            cp "$dir"/*.whl dist/
+          done
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: "false"
+
+      - name: Install Dependencies
+        run: |
+          uv sync --locked --all-packages --all-extras
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install Built Wheels
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if (( ${#wheels[@]} == 0 )); then
+            echo "No staged release wheels found in dist/" >&2
+            exit 1
+          fi
+          uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+
+      - name: Run Wheel-Mode Tests
+        env:
+          PACKAGE: ${{ matrix.package }}
+          IMEDNET_API_KEY: dummy # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: |
+          if [ "$PACKAGE" = "core" ]; then
+            TEST_ARGS="--ignore-glob=*airflow* --ignore-glob=*workflows* --ignore-glob=*tui/* tests/"
+            COV_ARGS="--cov=imednet"
+          elif [ "$PACKAGE" = "plugins-workflows" ]; then
+            TEST_ARGS="tests/unit/test_workflows*.py tests/integration/test_workflows*.py tests/integration/test_sync_worker_integration.py tests/unit/workflows/ tests/workflows/ tests/unit/test_chunked_pipeline.py tests/unit/cli/ tests/unit/test_config_version_control.py tests/unit/test_duckdb_ingestion_workflow.py tests/unit/test_job_poller.py tests/unit/test_record_mapper.py tests/unit/test_record_mapper_hierarchy.py tests/unit/test_state_ledger.py tests/unit/test_state_ledger_providers.py tests/unit/test_study_structure.py tests/unit/test_sync_worker.py tests/unit/test_cached_records_loader.py tests/unit/test_batch_validation_and_polling.py tests/unit/test_keyed_upserts_and_watermark_recovery.py tests/unit/test_mode_safe_plugin_protocols.py tests/unit/test_tabular_import.py tests/unit/test_airflow_cas_and_wildcards.py tests/unit/test_idempotent_syncs_and_sdtm_lineage.py tests/unit/test_scoped_sdtm_enrichment_standards_contracts.py tests/unit/test_sink_phi_resolution_unification.py tests/unit/test_spi_streaming_checkpoints.py"
+            COV_ARGS="--cov=imednet_workflows"
+          elif [ "$PACKAGE" = "providers-airflow" ]; then
+            TEST_ARGS="tests/unit/test_airflow*.py tests/integration/test_airflow*.py"
+            COV_ARGS="--cov=apache_airflow_providers_imednet"
+          elif [ "$PACKAGE" = "plugins-sinks" ]; then
+            TEST_ARGS="packages/plugins-sinks/tests/"
+            COV_ARGS="--cov=imednet_sinks"
+          elif [ "$PACKAGE" = "plugins-tui" ]; then
+            TEST_ARGS="packages/plugins-tui/tests/ tests/unit/tui/ tests/unit/cli/test_tui_cli.py"
+            COV_ARGS="--cov=imednet_tui"
+          else
+            echo "Unexpected test package: $PACKAGE" >&2
+            exit 1
+          fi
+
+          export IMEDNET_TEST_WHEELS=1
+          .venv/bin/pytest -q $COV_ARGS --cov-report=xml --cov-fail-under=90 -m "not live" --ignore=tests/live/ $TEST_ARGS
+
+  # ------------------------------------------------------------------
+  # JOB 3C: VERIFY ARTIFACT METADATA, SDISTS & CLEAN-ROOM CONSUMPTION
+  # ------------------------------------------------------------------
+  verify-consumption:
+    name: Verify Artifact Metadata & Package Consumption
+    needs: [plan, build]
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Verify Artifact Checksums and Stage Distributions
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
+        run: |
+          mkdir -p dist
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          if (( ${#RELEASE_PACKAGES[@]} == 0 )); then
+            echo "No release packages resolved from plan output." >&2
+            exit 1
+          fi
+          for pkg in "${RELEASE_PACKAGES[@]}"; do
+            dir="release-artifacts/dist-$pkg"
+            if [[ ! -d "$dir" ]]; then
+              echo "Missing artifact directory for planned package '$pkg': $dir" >&2
+              exit 1
+            fi
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            cp "$dir"/*.whl "$dir"/*.tar.gz dist/
+          done
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: "false"
+
+      - name: Validate Distribution Metadata with Twine
+        run: uvx --from "twine==7.0.0" twine check --strict dist/*
+
+      - name: Install Dependencies
+        run: |
+          uv sync --locked --all-packages --all-extras
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Validate Package Consumption and Clean-Room Sdist Rebuilds
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
+        run: |
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          python scripts/validate_package_consumption.py --wheel-dir dist --require-prebuilt "${RELEASE_PACKAGES[@]}"
+
+  # ------------------------------------------------------------------
+  # JOB 3D: RELEASE VERIFICATION GATE (Summarizes all release checks)
+  # ------------------------------------------------------------------
+  verify:
+    name: Release Verification Gate
+    needs:
+      - plan
+      - build
+      - verify-quality
+      - verify-test
+      - verify-consumption
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify Upstream Release Gates
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result != "success")' > /dev/null; then
+            echo "One or more upstream release verification gates did not succeed." >&2
+            exit 1
+          fi
+
+  # ------------------------------------------------------------------
+  # JOB 4: PUBLISH TO PYPI
   # ------------------------------------------------------------------
   publish:
     name: Publish ${{ matrix.package }} to PyPI
-    needs: [plan, build]
+    needs: [plan, build, verify]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
     environment: pypi
@@ -167,14 +462,23 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-${{ matrix.package }}
-          path: dist
+          path: raw-dist
 
-      - name: Generate SHA-256 Checksum Manifest
+      - name: Verify SHA-256 Checksum Manifest and Stage Distributions
         run: |
-          mkdir -p checksums
-          sha256sum dist/* > checksums/SHA256SUMS
-          (cd dist && sha256sum * > ../checksums/checksums.txt)
+          (cd raw-dist && sha256sum --check --strict SHA256SUMS)
+          mkdir -p dist checksums
+          cp raw-dist/*.whl raw-dist/*.tar.gz dist/
+          cp raw-dist/SHA256SUMS checksums/SHA256SUMS
           cat checksums/SHA256SUMS
+
+      - name: Upload Checksum Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums-${{ matrix.package }}
+          path: checksums/SHA256SUMS
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -185,3 +489,78 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
+
+  # ------------------------------------------------------------------
+  # JOB 5: ATTACH CHECKSUM MANIFESTS TO GITHUB RELEASES
+  # ------------------------------------------------------------------
+  release-assets:
+    name: Attach Checksums to GitHub Releases
+    needs: [plan, publish]
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Checksum Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: checksums-*
+          path: checksums
+          merge-multiple: false
+
+      - name: Attach SHA256SUMS to Matching GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
+        run: |
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          if (( ${#RELEASE_PACKAGES[@]} == 0 )); then
+            echo "No release packages resolved from plan output." >&2
+            exit 1
+          fi
+          for pkg in "${RELEASE_PACKAGES[@]}"; do
+            case "$pkg" in
+              core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
+              *)
+                echo "Unexpected release package: $pkg" >&2
+                exit 1
+                ;;
+            esac
+            sum_file="checksums/checksums-$pkg/SHA256SUMS"
+            if [[ ! -s "$sum_file" ]]; then
+              echo "Missing checksum manifest: $sum_file" >&2
+              exit 1
+            fi
+            release_tag=$(python3 - "$pkg" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          pkg = sys.argv[1]
+          data = tomllib.loads(Path("packages", pkg, "pyproject.toml").read_text(encoding="utf-8"))
+          print(f"{data['project']['name']}-v{data['project']['version']}")
+          PY
+            )
+            if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$release_tag" "${sum_file}#SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+              echo "Attached SHA256SUMS to GitHub Release $release_tag"
+            else
+              echo "No GitHub Release found for tag $release_tag; skipping per-package asset upload."
+            fi
+          done
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ref_tag="${GITHUB_REF#refs/tags/}"
+            if gh release view "$ref_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              combined="$RUNNER_TEMP/SHA256SUMS"
+              : > "$combined"
+              for pkg in "${RELEASE_PACKAGES[@]}"; do
+                cat "checksums/checksums-$pkg/SHA256SUMS" >> "$combined"
+              done
+              gh release upload "$ref_tag" "${combined}#SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+              echo "Attached combined SHA256SUMS to GitHub Release $ref_tag"
+            fi
+          fi
