@@ -64,6 +64,7 @@ def _validate_revision_bounds(
         )
 
 
+@ModelEngine.register
 class RecordRevision(ImednetBaseModel):
     """Historical version of a record including change reason and user."""
 
@@ -178,8 +179,6 @@ class RecordRevision(ImednetBaseModel):
         """Validate a chronological sequence of record revisions for monotonicity."""
         return validate_record_revision_chain(revisions, allow_partial=allow_partial)
 
-
-RecordRevision = ModelEngine.get_model('RecordRevision', RecordRevision)
 
 RevisionInput = RecordRevision | dict[str, Any]
 

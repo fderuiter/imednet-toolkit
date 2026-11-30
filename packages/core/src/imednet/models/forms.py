@@ -8,6 +8,7 @@ from imednet.models.base import ImednetBaseModel
 from imednet.models.engine import ModelEngine
 
 
+@ModelEngine.register
 class Form(ImednetBaseModel):
     """Configuration and metadata for a CRF (Case Report Form)."""
 
@@ -15,7 +16,5 @@ class Form(ImednetBaseModel):
     unscheduled_visit: bool | None = Field(default=None, alias="unscheduledVisit")
     disabled: bool | None = Field(default=None, alias="disabled")
 
-
-Form = ModelEngine.get_model('Form', Form)
 
 __all__ = ["Form"]

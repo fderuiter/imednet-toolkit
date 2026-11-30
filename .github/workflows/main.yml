@@ -238,8 +238,7 @@ jobs:
       - name: Verify Model Type Stubs
         run: |
           uv run python -m imednet.models.engine --check
-          uv run python -c "from imednet.models.engine import ModelEngine; ModelEngine.generate_stubs('packages/core/src/imednet/models')"
-          git diff --exit-code packages/core/src/imednet/models/
+          uv run python -m imednet.models.engine --typecheck
 
   # ------------------------------------------------------------------
   # JOB 2: BUILD ARTIFACT (Builds the library)
