@@ -33,6 +33,60 @@ EXPECTED_RUFF_SELECT = {
     "RUF",
 }
 EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
+    "main.yml": {
+        "semantic-pr-title": 5,
+        "pre-commit": 10,
+        "plan": 5,
+        "scorecard": 15,
+        "quality": 15,
+        "build": 10,
+        "test": 20,
+        "integration-sandbox": 15,
+        "fuzzing": 15,
+        "validate-package-consumption": 15,
+        "docs": 25,
+        "ci-gate": 5,
+        "deploy-docs": 10,
+    },
+    "fuzzing-deep.yml": {
+        "deep-fuzzing": 45,
+    },
+    "performance.yml": {
+        "benchmark": 15,
+    },
+    "live-tests.yml": {
+        "live-validation": 30,
+    },
+    "copilot-setup-steps.yml": {
+        "copilot-setup-steps": 15,
+    },
+    "release-please.yml": {
+        "release-please": 10,
+    },
+    "release.yml": {
+        "plan": 5,
+        "build": 15,
+        "publish": 15,
+    },
+}
+
+
+def _assert_job_timeout_minutes(
+    ctx: str,
+    job: dict,
+    *,
+    min_minutes: int = 1,
+    max_minutes: int = 60,
+) -> int:
+    timeout = job.get("timeout-minutes")
+    assert isinstance(timeout, int) and not isinstance(timeout, bool), (
+        f"{ctx} missing integer timeout-minutes: {timeout!r}"
+    )
+    assert min_minutes <= timeout <= max_minutes, (
+        f"{ctx} timeout-minutes={timeout} outside [{min_minutes}, {max_minutes}]"
+    )
+    return timeout
 
 
 def _workflow_triggers(pipeline: dict) -> dict:
@@ -215,6 +269,7 @@ def _assert_guardrail_contract(
     assert "uv run mypy packages examples tests/typing/endpoint_contracts.py" in quality_joined
 
     for job_id, job in jobs.items():
+        _assert_job_timeout_minutes(f"main.yml:{job_id}", job)
         if job_id == "pre-commit":
             continue
         other_runs = "\n".join(s.get("run", "") for s in job.get("steps", []) if "run" in s)
@@ -907,6 +962,30 @@ def _mutate_ci_quality_requirements_txt_audit(
             )
 
 
+def _mutate_missing_job_timeout(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["test"].pop("timeout-minutes", None)
+
+
+def _mutate_zero_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    pipeline["jobs"]["fuzzing"]["timeout-minutes"] = 0
+
+
+def _mutate_excessive_job_timeout(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["test"]["timeout-minutes"] = 61
+
+
+def _mutate_string_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    pipeline["jobs"]["plan"]["timeout-minutes"] = "5"
+
+
+def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    pipeline["jobs"]["ci-gate"]["timeout-minutes"] = True
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -961,6 +1040,11 @@ def _mutate_ci_quality_requirements_txt_audit(
         _mutate_build_selective_upload,
         _mutate_test_hatch_run,
         _mutate_test_exit_code_5_bypass,
+        _mutate_missing_job_timeout,
+        _mutate_zero_job_timeout,
+        _mutate_excessive_job_timeout,
+        _mutate_string_job_timeout,
+        _mutate_bool_job_timeout,
     ],
 )
 def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
@@ -989,91 +1073,112 @@ def test_verification_docs_and_skills_specify_workspace_quality_all() -> None:
         )
 
 
-def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
+def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
     sha_action_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
-    workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) >= 7
 
+    assert "concurrency" in wf, f"{wf_name} missing workflow concurrency"
+    assert "group" in wf["concurrency"], f"{wf_name} missing concurrency.group"
+    cancel_cfg = wf["concurrency"].get("cancel-in-progress")
+    assert isinstance(cancel_cfg, bool) or (
+        cancel_cfg == "${{ github.event_name == 'pull_request' }}"
+    ), f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
+
+    assert "permissions" in wf, f"{wf_name} missing top-level permissions"
+    expected_top_perms = {"contents": "read"} if wf_name == "live-tests.yml" else {}
+    assert wf["permissions"] == expected_top_perms, (
+        f"{wf_name} unexpected top-level permissions: {wf['permissions']}"
+    )
+
+    triggers = wf.get("on") or wf.get(True) or {}
+
+    for job_id, job in wf["jobs"].items():
+        ctx = f"{wf_name}:{job_id}"
+        assert isinstance(job.get("name"), str) and job["name"].strip(), (
+            f"{ctx} missing explicit job name"
+        )
+        assert isinstance(job.get("permissions"), dict), f"{ctx} missing job permissions"
+        _assert_job_timeout_minutes(ctx, job, min_minutes=1, max_minutes=60)
+        if wf_name == "main.yml" and job_id == "scorecard":
+            assert job.get("if") == "github.event_name != 'pull_request'"
+        job_if = " ".join(str(job.get("if", "")).split())
+        if "always()" in job_if:
+            assert "!cancelled()" in job_if, (
+                f"{ctx} uses job-level always() without !cancelled(), "
+                "which overrides concurrency cancel-in-progress"
+            )
+
+        steps = job.get("steps", [])
+        for step in steps:
+            step_label = f"{ctx}:{step.get('name', step.get('uses', 'unnamed'))}"
+            if "uses" in step:
+                uses = str(step["uses"])
+                assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
+                assert not uses.startswith("actions/cache@"), (
+                    f"{step_label} uses combined actions/cache instead of explicit restore/save"
+                )
+                if uses.startswith("actions/checkout@"):
+                    assert step.get("with", {}).get("persist-credentials") is False, (
+                        f"{step_label} must set persist-credentials: false"
+                    )
+                if uses.startswith("actions/cache/restore@") and ".venv" in str(
+                    step.get("with", {}).get("path", "")
+                ):
+                    key = str(step["with"]["key"])
+                    assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
+                    assert key.startswith("uv-venv-${{ runner.os }}-py"), (
+                        f"{step_label} unexpected venv cache key prefix: {key}"
+                    )
+                    assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
+                        f"{step_label} unexpected venv cache key suffix: {key}"
+                    )
+                if uses.startswith("actions/cache/save@"):
+                    cond = str(step.get("if", ""))
+                    if wf_name == "fuzzing-deep.yml":
+                        assert "pull_request" not in triggers, (
+                            f"{step_label} workflow must not run on pull_request"
+                        )
+                    else:
+                        assert (
+                            "github.event_name == 'push'" in cond
+                            and "github.ref == 'refs/heads/main'" in cond
+                        ), f"{step_label} must restrict cache saves to push on refs/heads/main"
+
+            if "run" in step:
+                script = str(step["run"])
+                assert "${{" not in script, (
+                    f"{step_label} contains unsafe template interpolation in run script"
+                )
+                assert not re.search(r"(?<!uv )pip install", script), (
+                    f"{step_label} uses unpinned pip install instead of uv/uvx"
+                )
+                if "GITHUB_PATH" in script:
+                    assert '"$GITHUB_PATH"' in script, f"{step_label} must quote $GITHUB_PATH"
+
+
+def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
+    workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    assert len(workflow_paths) == 7
+    assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
+
+    total_jobs = 0
     for wf_path in workflow_paths:
         wf_name = wf_path.name
         wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        _assert_workflow_security_and_timeouts(wf_name, wf)
 
-        assert "concurrency" in wf, f"{wf_name} missing workflow concurrency"
-        assert "group" in wf["concurrency"], f"{wf_name} missing concurrency.group"
-        cancel_cfg = wf["concurrency"].get("cancel-in-progress")
-        assert isinstance(cancel_cfg, bool) or (
-            cancel_cfg == "${{ github.event_name == 'pull_request' }}"
-        ), f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
-
-        assert "permissions" in wf, f"{wf_name} missing top-level permissions"
-        expected_top_perms = {"contents": "read"} if wf_name == "live-tests.yml" else {}
-        assert wf["permissions"] == expected_top_perms, (
-            f"{wf_name} unexpected top-level permissions: {wf['permissions']}"
-        )
-
-        triggers = wf.get("on") or wf.get(True) or {}
-
-        for job_id, job in wf["jobs"].items():
-            ctx = f"{wf_name}:{job_id}"
-            assert isinstance(job.get("name"), str) and job["name"].strip(), (
-                f"{ctx} missing explicit job name"
+        actual_timeouts = {
+            job_id: _assert_job_timeout_minutes(
+                f"{wf_name}:{job_id}",
+                job,
+                min_minutes=5,
+                max_minutes=45,
             )
-            assert isinstance(job.get("permissions"), dict), f"{ctx} missing job permissions"
-            if wf_name == "main.yml" and job_id == "scorecard":
-                assert job.get("if") == "github.event_name != 'pull_request'"
-            job_if = " ".join(str(job.get("if", "")).split())
-            if "always()" in job_if:
-                assert "!cancelled()" in job_if, (
-                    f"{ctx} uses job-level always() without !cancelled(), "
-                    "which overrides concurrency cancel-in-progress"
-                )
+            for job_id, job in wf["jobs"].items()
+        }
+        assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
+        total_jobs += len(actual_timeouts)
 
-            steps = job.get("steps", [])
-            for step in steps:
-                step_label = f"{ctx}:{step.get('name', step.get('uses', 'unnamed'))}"
-                if "uses" in step:
-                    uses = str(step["uses"])
-                    assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
-                    assert not uses.startswith("actions/cache@"), (
-                        f"{step_label} uses combined actions/cache instead of explicit restore/save"
-                    )
-                    if uses.startswith("actions/checkout@"):
-                        assert step.get("with", {}).get("persist-credentials") is False, (
-                            f"{step_label} must set persist-credentials: false"
-                        )
-                    if uses.startswith("actions/cache/restore@") and ".venv" in str(
-                        step.get("with", {}).get("path", "")
-                    ):
-                        key = str(step["with"]["key"])
-                        assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
-                        assert key.startswith("uv-venv-${{ runner.os }}-py"), (
-                            f"{step_label} unexpected venv cache key prefix: {key}"
-                        )
-                        assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
-                            f"{step_label} unexpected venv cache key suffix: {key}"
-                        )
-                    if uses.startswith("actions/cache/save@"):
-                        cond = str(step.get("if", ""))
-                        if wf_name == "fuzzing-deep.yml":
-                            assert "pull_request" not in triggers, (
-                                f"{step_label} workflow must not run on pull_request"
-                            )
-                        else:
-                            assert (
-                                "github.event_name == 'push'" in cond
-                                and "github.ref == 'refs/heads/main'" in cond
-                            ), f"{step_label} must restrict cache saves to push on refs/heads/main"
-
-                if "run" in step:
-                    script = str(step["run"])
-                    assert "${{" not in script, (
-                        f"{step_label} contains unsafe template interpolation in run script"
-                    )
-                    assert not re.search(r"(?<!uv )pip install", script), (
-                        f"{step_label} uses unpinned pip install instead of uv/uvx"
-                    )
-                    if "GITHUB_PATH" in script:
-                        assert '"$GITHUB_PATH"' in script, f"{step_label} must quote $GITHUB_PATH"
+    assert total_jobs == 21
 
     main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
     test_step_names = [s.get("name", "") for s in main_wf["jobs"]["test"]["steps"]]
@@ -1095,6 +1200,19 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         '"pylint==',
     ):
         assert pinned_tool in quality_runs, f"Missing pinned {pinned_tool} in quality job"
+
+
+@pytest.mark.parametrize("bad_timeout", [None, 0, -5, 61, 360, "15", True, 15.5])
+def test_workflow_contract_rejects_invalid_job_timeouts_across_workflows(bad_timeout) -> None:
+    for wf_path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        first_job_id = next(iter(wf["jobs"]))
+        if bad_timeout is None:
+            wf["jobs"][first_job_id].pop("timeout-minutes", None)
+        else:
+            wf["jobs"][first_job_id]["timeout-minutes"] = bad_timeout
+        with pytest.raises(AssertionError):
+            _assert_workflow_security_and_timeouts(wf_path.name, wf)
 
 
 @pytest.mark.skipif(
