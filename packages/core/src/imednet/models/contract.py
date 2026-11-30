@@ -74,6 +74,10 @@ class ContractBuilder:
         with open(file_path) as f:
             data = json.load(f)
 
+        self.ingest_postman_data(data)
+
+    def ingest_postman_data(self, data: Any) -> None:
+        """Ingest parsed Postman collection JSON data in memory."""
         if not isinstance(data, dict):
             return
 

@@ -2,20 +2,83 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 import yaml
-from tests.core import test_performance
+from tests.core import test_fuzz, test_performance
 from tests.live.test_drift_postman import test_postman_collection_drift as run_drift_check
 from tests.utils.verification_reporter import VerificationReporter
 
+import imednet.models.engine as engine_module
+from imednet.models.contract import ContractBuilder
 from imednet.models.verification import VerificationReport
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
+HAS_ATHERIS = importlib.util.find_spec("atheris") is not None
+_ORIG_RUN_FUZZER = test_fuzz.run_fuzzer
+
+
+def _crashing_target(data: bytes) -> None:
+    if len(data) > 0:
+        raise RuntimeError("simulated fuzz crash")
+
+
+def _crashing_run_fuzzer(
+    runs: int,
+    corpus_dir: str,
+    seed_dir: str,
+    artifact_dir: str,
+    max_total_time: int = 0,
+    unit_timeout: int = 10,
+    reproducer_path: str | None = None,
+) -> None:
+    _ORIG_RUN_FUZZER(
+        runs,
+        corpus_dir,
+        seed_dir,
+        artifact_dir,
+        max_total_time,
+        unit_timeout,
+        reproducer_path,
+        custom_target=_crashing_target,
+        instrument=False,
+    )
+
+
+def _hanging_target(_data: bytes) -> None:
+    time.sleep(5.0)
+
+
+def _hanging_run_fuzzer(
+    runs: int,
+    corpus_dir: str,
+    seed_dir: str,
+    artifact_dir: str,
+    max_total_time: int = 0,
+    unit_timeout: int = 1,
+    reproducer_path: str | None = None,
+) -> None:
+    _ORIG_RUN_FUZZER(
+        runs,
+        corpus_dir,
+        seed_dir,
+        artifact_dir,
+        max_total_time,
+        unit_timeout,
+        reproducer_path,
+        custom_target=_hanging_target,
+        instrument=False,
+    )
 
 
 def test_verification_reporter_emits_report_even_on_assertion_failure(tmp_path: Path) -> None:
@@ -276,6 +339,16 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
         upload_step = next(s for s in steps if s.get("name") == "Save Verification Artifact")
         assert upload_step["if"] == "always()"
 
+        crash_upload = next(s for s in steps if s.get("name") == "Upload Fuzzing Crash Artifacts")
+        assert crash_upload["uses"].startswith("actions/upload-artifact@")
+        assert (
+            crash_upload["if"]
+            == "always() && hashFiles('.cache/verification/fuzz_artifacts/**') != ''"
+        )
+        assert crash_upload["with"]["path"] == ".cache/verification/fuzz_artifacts/"
+        assert crash_upload["with"]["if-no-files-found"] == "error"
+        assert crash_upload["with"]["retention-days"] == 14
+
         restore_corpus = next(s for s in steps if s.get("id") == "restore-fuzz-corpus")
         assert restore_corpus["uses"].startswith("actions/cache/restore@")
         assert restore_corpus["with"]["path"] == ".cache/verification/fuzz_corpus/"
@@ -292,9 +365,15 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
         assert save_corpus["with"]["path"] == ".cache/verification/fuzz_corpus/"
         assert save_corpus["with"]["key"] == expected_save_key
         save_cond = " ".join(str(save_corpus["if"]).split())
+        assert save_cond.startswith("always() &&")
         assert expected_non_empty_digest in save_cond
         assert expected_matched_key_guard in save_cond
         assert "cache-hit" not in save_cond
+
+    main_fuzz_run = next(s for s in fuzz_steps if "25,000 iterations" in s.get("name", ""))
+    assert main_fuzz_run["env"]["IMEDNET_FUZZ_RUNS"] == "25000"
+    assert main_fuzz_run["env"]["IMEDNET_FUZZ_MAX_TOTAL_TIME"] == "600"
+    assert main_fuzz_run["env"]["IMEDNET_FUZZ_UNIT_TIMEOUT"] == "10"
 
     main_save_cond = " ".join(
         str(
@@ -309,7 +388,15 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     assert fuzz_upload["with"]["path"] == "reports/verification/fuzzing_report.json"
     assert fuzz_upload["with"]["if-no-files-found"] == "error"
 
-    assert any(s.get("env", {}).get("IMEDNET_FUZZ_RUNS") == "1000000" for s in deep_steps)
+    fuzz_crash_upload = next(
+        s for s in fuzz_steps if s.get("name") == "Upload Fuzzing Crash Artifacts"
+    )
+    assert fuzz_crash_upload["with"]["name"] == "fuzzing-crash-artifacts"
+
+    deep_fuzz_run = next(s for s in deep_steps if "1,000,000 iterations" in s.get("name", ""))
+    assert deep_fuzz_run["env"]["IMEDNET_FUZZ_RUNS"] == "1000000"
+    assert deep_fuzz_run["env"]["IMEDNET_FUZZ_MAX_TOTAL_TIME"] == "2100"
+    assert deep_fuzz_run["env"]["IMEDNET_FUZZ_UNIT_TIMEOUT"] == "10"
     deep_save_cond = " ".join(
         str(
             next(s for s in deep_steps if s.get("name") == "Save Fuzzing Corpus Cache")["if"]
@@ -322,3 +409,254 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     assert deep_upload["with"]["name"] == "deep-fuzzing-report"
     assert deep_upload["with"]["path"] == "reports/verification/fuzzing_report.json"
     assert deep_upload["with"]["if-no-files-found"] == "error"
+
+    deep_crash_upload = next(
+        s for s in deep_steps if s.get("name") == "Upload Fuzzing Crash Artifacts"
+    )
+    assert deep_crash_upload["with"]["name"] == "deep-fuzzing-crash-artifacts"
+
+
+def test_verification_reporter_flushes_on_sigint_and_sigterm_and_skips_only_skipped(
+    tmp_path: Path,
+) -> None:
+    sigint_dir = tmp_path / "sigint"
+    with pytest.raises(KeyboardInterrupt):
+        with VerificationReporter("fuzzing", report_dir=sigint_dir) as reporter:
+            reporter.add_metric("fuzz_iterations", 10.0, unit="runs")
+            raise KeyboardInterrupt("user interrupt")
+
+    sigint_report = VerificationReport.model_validate_json(
+        (sigint_dir / "fuzzing_report.json").read_text(encoding="utf-8")
+    )
+    assert sigint_report.status == "failed"
+    assert sigint_report.violations[0].violation_type == "KeyboardInterrupt"
+    assert "user interrupt" in sigint_report.violations[0].message
+
+    sigterm_dir = tmp_path / "sigterm"
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as exc_info:
+        with VerificationReporter("fuzzing", report_dir=sigterm_dir):
+            os.kill(os.getpid(), signal.SIGTERM)
+    assert exc_info.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == prev_handler
+
+    sigterm_report = VerificationReport.model_validate_json(
+        (sigterm_dir / "fuzzing_report.json").read_text(encoding="utf-8")
+    )
+    assert sigterm_report.status == "failed"
+    assert sigterm_report.violations[0].violation_type == "SIGTERM"
+
+    skipped_dir = tmp_path / "skipped"
+    with pytest.raises(pytest.skip.Exception):
+        with VerificationReporter("fuzzing", report_dir=skipped_dir):
+            pytest.skip("optional dependency unavailable")
+    assert not (skipped_dir / "fuzzing_report.json").exists()
+
+
+def test_contract_builder_ingest_postman_data_and_zero_disk_dynamic_model(
+    tmp_path: Path,
+) -> None:
+    seed_path = ROOT / "tests" / "core" / "corpora" / "fuzz_seeds" / "postman_contract.json"
+    raw_bytes = seed_path.read_bytes()
+
+    from_file = ContractBuilder()
+    from_file.ingest_postman(str(seed_path))
+
+    from_memory = ContractBuilder()
+    from_memory.ingest_postman_data(json.loads(raw_bytes))
+
+    assert from_memory.contract.model_dump() == from_file.contract.model_dump()
+    assert {"Study", "Record", "Coding"} <= set(from_memory.contract.models)
+
+    non_dict = ContractBuilder()
+    non_dict.ingest_postman_data(["not", "a", "dict"])
+    assert non_dict.contract.models == {}
+
+    prev_cache = engine_module._CONTRACT_CACHE
+    try:
+        test_fuzz._ingest_dynamic_model_bytes(raw_bytes, ContractBuilder, engine_module)
+        assert engine_module._CONTRACT_CACHE is not None
+        assert "Study" in engine_module._CONTRACT_CACHE.models
+        assert not (tmp_path / "fuzz_postman.json").exists()
+    finally:
+        engine_module._CONTRACT_CACHE = prev_cache
+
+
+def test_fuzz_env_resolvers_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IMEDNET_FUZZ_MAX_TOTAL_TIME", raising=False)
+    monkeypatch.delenv("IMEDNET_FUZZ_UNIT_TIMEOUT", raising=False)
+    monkeypatch.delenv("IMEDNET_FUZZ_REPRODUCER", raising=False)
+    assert test_fuzz._resolve_fuzz_max_total_time() == 0
+    assert test_fuzz._resolve_fuzz_unit_timeout() == 10
+    assert test_fuzz._resolve_fuzz_reproducer() is None
+
+    monkeypatch.setenv("IMEDNET_FUZZ_MAX_TOTAL_TIME", "600")
+    monkeypatch.setenv("IMEDNET_FUZZ_UNIT_TIMEOUT", "15")
+    repro_file = tmp_path / "crash-sample"
+    repro_file.write_bytes(b"{}")
+    monkeypatch.setenv("IMEDNET_FUZZ_REPRODUCER", str(repro_file))
+    assert test_fuzz._resolve_fuzz_max_total_time() == 600
+    assert test_fuzz._resolve_fuzz_unit_timeout() == 15
+    assert test_fuzz._resolve_fuzz_reproducer() == repro_file
+
+    monkeypatch.setenv("IMEDNET_FUZZ_MAX_TOTAL_TIME", "-1")
+    with pytest.raises(ValueError, match="IMEDNET_FUZZ_MAX_TOTAL_TIME"):
+        test_fuzz._resolve_fuzz_max_total_time()
+
+    monkeypatch.setenv("IMEDNET_FUZZ_UNIT_TIMEOUT", "0")
+    with pytest.raises(ValueError, match="IMEDNET_FUZZ_UNIT_TIMEOUT"):
+        test_fuzz._resolve_fuzz_unit_timeout()
+
+    monkeypatch.setenv("IMEDNET_FUZZ_REPRODUCER", str(tmp_path / "missing-crash"))
+    with pytest.raises(FileNotFoundError, match="IMEDNET_FUZZ_REPRODUCER"):
+        test_fuzz._resolve_fuzz_reproducer()
+
+
+@pytest.mark.skipif(not HAS_ATHERIS, reason="atheris requires Python >= 3.12 on POSIX")
+def test_fuzzing_crash_and_timeout_write_artifacts_with_sizes_and_replay_reproducer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    crash_cache = tmp_path / "crash_cache"
+    crash_reports = tmp_path / "crash_reports"
+    monkeypatch.setenv("IMEDNET_VERIFICATION_CACHE_DIR", str(crash_cache))
+    monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(crash_reports))
+    monkeypatch.setenv("IMEDNET_FUZZ_RUNS", "5")
+    monkeypatch.setenv("IMEDNET_FUZZ_MAX_TOTAL_TIME", "10")
+    monkeypatch.setenv("IMEDNET_FUZZ_UNIT_TIMEOUT", "2")
+    monkeypatch.delenv("IMEDNET_FUZZ_REPRODUCER", raising=False)
+    monkeypatch.setattr(test_fuzz, "run_fuzzer", _crashing_run_fuzzer)
+
+    with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
+        test_fuzz.test_fuzzing()
+
+    crash_artifacts = list((crash_cache / "fuzz_artifacts").glob("crash-*"))
+    assert len(crash_artifacts) == 1
+    crash_file = crash_artifacts[0]
+    crash_size = crash_file.stat().st_size
+    assert crash_size > 0
+    assert not (crash_cache / "fuzz_postman.json").exists()
+
+    crash_report = VerificationReport.model_validate_json(
+        (crash_reports / "fuzzing_report.json").read_text(encoding="utf-8")
+    )
+    assert crash_report.status == "failed"
+    assert any(
+        f"{crash_file.name} ({crash_size} bytes)" in v.message for v in crash_report.violations
+    )
+
+    # Replay the captured crash artifact locally via IMEDNET_FUZZ_REPRODUCER
+    replay_reports = tmp_path / "replay_reports"
+    monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(replay_reports))
+    monkeypatch.setenv("IMEDNET_FUZZ_REPRODUCER", str(crash_file))
+    with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
+        test_fuzz.test_fuzzing()
+    replay_report = VerificationReport.model_validate_json(
+        (replay_reports / "fuzzing_report.json").read_text(encoding="utf-8")
+    )
+    assert replay_report.status == "failed"
+    assert crash_file.name in replay_report.summary
+
+    # Simulate a per-unit timeout (-timeout=1) and verify timeout-* artifact retention
+    timeout_cache = tmp_path / "timeout_cache"
+    timeout_reports = tmp_path / "timeout_reports"
+    monkeypatch.delenv("IMEDNET_FUZZ_REPRODUCER", raising=False)
+    monkeypatch.setenv("IMEDNET_VERIFICATION_CACHE_DIR", str(timeout_cache))
+    monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(timeout_reports))
+    monkeypatch.setenv("IMEDNET_FUZZ_UNIT_TIMEOUT", "1")
+    monkeypatch.setattr(test_fuzz, "run_fuzzer", _hanging_run_fuzzer)
+
+    with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
+        test_fuzz.test_fuzzing()
+
+    timeout_artifacts = list((timeout_cache / "fuzz_artifacts").glob("timeout-*"))
+    assert len(timeout_artifacts) == 1
+    timeout_file = timeout_artifacts[0]
+    timeout_size = timeout_file.stat().st_size
+    timeout_report = VerificationReport.model_validate_json(
+        (timeout_reports / "fuzzing_report.json").read_text(encoding="utf-8")
+    )
+    assert timeout_report.status == "failed"
+    assert any(
+        f"{timeout_file.name} ({timeout_size} bytes)" in v.message
+        for v in timeout_report.violations
+    )
+
+
+@pytest.mark.skipif(not HAS_ATHERIS, reason="atheris requires Python >= 3.12 on POSIX")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
+    tmp_path: Path,
+    sig: signal.Signals,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    report_dir = tmp_path / "reports"
+    env = {
+        **os.environ,
+        "IMEDNET_VERIFICATION_CACHE_DIR": str(cache_dir),
+        "IMEDNET_VERIFICATION_REPORT_DIR": str(report_dir),
+        "IMEDNET_FUZZ_RUNS": "100000",
+        "IMEDNET_FUZZ_MAX_TOTAL_TIME": "60",
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/core/test_fuzz.py",
+            "-m",
+            "fuzzing",
+            "-o",
+            "addopts=",
+            "-o",
+            "log_cli=false",
+        ],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not (cache_dir / "fuzz_artifacts").is_dir():
+            assert proc.poll() is None, "pytest exited before entering VerificationReporter"
+            assert time.monotonic() < deadline, "Timed out waiting for fuzzer startup"
+            time.sleep(0.05)
+        time.sleep(0.2)
+        proc.send_signal(sig)
+        stdout, stderr = proc.communicate(timeout=15.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+    assert proc.returncode != 0, f"Expected non-zero exit on {sig.name}: {stdout}\n{stderr}"
+    report_path = report_dir / "fuzzing_report.json"
+    assert report_path.is_file(), f"Missing fuzzing_report.json on {sig.name}: {stdout}\n{stderr}"
+    parsed = VerificationReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+    assert parsed.status == "failed"
+    assert parsed.track == "fuzzing"
+    assert any(sig.name in v.message or v.violation_type == sig.name for v in parsed.violations)
+
+    agg = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "aggregate_verification.py"),
+            "--report-dir",
+            str(report_dir),
+            "--expect-track",
+            "fuzzing",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert agg.returncode == 1
+    assert "Detected 1 verification violations." in agg.stdout
+    assert "Missing expected verification track" not in agg.stdout
+    assert "malformed" not in agg.stdout
