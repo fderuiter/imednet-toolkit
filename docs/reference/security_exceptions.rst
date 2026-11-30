@@ -1,11 +1,13 @@
 Security audit policy
 =====================
 
-Run ``uv export --locked --all-packages --all-extras --no-emit-workspace --no-hashes --format requirements-txt``
-followed by ``uvx pip-audit -s osv --timeout 60 --disable-pip --no-deps -r ...``
-(shown below) for the locked workspace dependency audit enforced by the CI
-``quality`` gate in ``.github/workflows/main.yml``.
-Filelock must resolve to version 4.2.1 or newer; no filelock advisory is ignored.
+Run ``uv run python scripts/audit_dependencies.py`` (invoked locally by
+``hatch run lint:all`` and ``uvx hatch run quality:all``, and in CI by the
+``quality`` gate in ``.github/workflows/main.yml``) to export ``uv.lock`` via
+``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``
+into an OS temporary directory and audit every external package with
+``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv --timeout 60 -f json``.
+Filelock must resolve to version 4.2.1 or newer; no workspace advisory is ignored.
 Workspace development and documentation require Python >=3.11.5 so patched
 Soup Sieve releases can install. Published package Python metadata is unchanged.
 
@@ -13,7 +15,8 @@ Patched workspace dependencies
 ------------------------------
 
 The workspace's ``tool.uv.constraint-dependencies`` prevents vulnerable fresh
-resolutions as well as protecting the checked-in ``uv.lock``. These constraints
+resolutions as well as protecting the checked-in ``uv.lock`` and the detached
+Hatch ``lint`` environment across Python 3.11.5+, 3.12, and 3.13. These constraints
 do not add runtime dependencies to the published SDK. The OpenTelemetry API,
 SDK and exporters resolve together using their upstream requirements.
 
@@ -49,25 +52,24 @@ Windows drive-letter traversal. OpenTelemetry API 1.45.1 fixes tracestate parsin
 1.45.2 also fixes traceparent parsing. Apache Airflow SMTP provider 3.2.2 fixes
 SMTP header handling.
 
-Audit the lock independently of the scanner environment, including every
-workspace member and optional extra, with no ignored advisories:
+Audit the universal lock across every workspace member, dependency group,
+optional extra, and PEP 508 platform/Python marker with zero ignored advisories:
 
 .. code-block:: bash
 
-   uv lock --check
-   uv export --locked --all-packages --all-extras --no-emit-workspace \
-     --no-hashes --format requirements-txt --output-file /tmp/imednet-locked.txt
-   uvx pip-audit -s osv --timeout 60 --disable-pip --no-deps \
-     -r /tmp/imednet-locked.txt
+   uv run python scripts/audit_dependencies.py
 
-The export contains exact external pins and platform markers; workspace source
-packages are omitted because they are not registry dependencies. ``--no-deps``
-audits the already resolved graph without re-resolving it. The auditor evaluates
-markers for the current host; inspect the universal lock and run supported
-platform checks as well. Unit regressions check every locked copy of the four
-constrained packages, including copies for other platforms.
-The Pipeline quality job runs this same independent audit before the detached
-scanner gate. It cannot inherit the scanner-only advisory exceptions.
+Under the hood, ``scripts/audit_dependencies.py`` runs ``uv lock --check``,
+exports ``uv.lock`` to PEP 751 ``pylock.toml`` inside an ephemeral temporary
+directory via ``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``,
+executes ``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv --timeout 60 -f json``,
+and verifies that 100% of external ``(name, version)`` entries in ``uv.lock``
+—including marker-gated dependencies such as ``atheris`` (Python >=3.12 non-Windows),
+``pyyaml-ft`` (Python 3.13), ``colorama`` (Windows), and ``httpx2-jsfetch``
+(Pyodide/Emscripten)—appear in the audited JSON records without ``--ignore-vuln``
+flags. Unit regressions also check every locked copy of the four constrained
+packages and verify that vulnerable marker-gated entries fail the audit regardless
+of host OS or Python version.
 
 Maintainer advisories:
 
@@ -82,52 +84,59 @@ Maintainer advisories:
 * `OpenTelemetry traceparent parsing <https://github.com/open-telemetry/opentelemetry-python/security/advisories/GHSA-mf5v-w3w3-f6cg>`_
 * `Airflow SMTP provider header handling <https://github.com/advisories/GHSA-799x-qp47-8qwq>`_
 
-Scanner-only upstream exceptions
---------------------------------
+Isolated Semgrep scanner environment
+------------------------------------
 
 **Owner:** repository maintainer (``fderuiter``).
-**Last verified:** November 16, 2026.
-**Next review:** November 28, 2026, or the next Semgrep release, whichever is earlier.
+**Last verified:** November 30, 2026.
+**Next review:** Next Semgrep release after 1.185.0.
 
-Semgrep 1.185.0 pins ``mcp==1.29.0`` and the OpenTelemetry 1.37 family. These
-published constraints prevent installing the fixed versions below without
-overriding the vendor's requirements. These dependencies belong to the security
-scanner, not the shipped SDK or workflow packages.
-The patched OpenTelemetry family in ``uv.lock`` is a separate resolution;
-the exceptions below do not apply to its independent audit. The latest published
-Semgrep release remains 1.185.0 as of the verification date.
-The detached ``lint`` environment sets ``UV_NO_CONFIG=true`` so its uv installer
-does not apply the incompatible workspace constraints to Semgrep's vendor pins.
-This setting is scoped to that environment; ordinary workspace resolution and
-the independent exported-lock audit continue to enforce the patched floors.
+Semgrep 1.185.0 pins ``mcp==1.29.0`` and ``opentelemetry-api~=1.37.0`` upstream.
+Those vendor pins belong strictly to the static code scanner, not to the shipped
+SDK, workflow plugins, documentation dependencies, or Hatch ``lint`` environment.
+Both local Hatch verification (``semgrep-check`` in ``pyproject.toml``) and the
+CI ``quality`` job isolate Semgrep inside an ephemeral ``uvx`` tool environment:
 
-.. list-table:: Existing upstream constraints
+.. code-block:: bash
+
+   uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
+
+Because ``semgrep==1.185.0`` is excluded from ``[tool.hatch.envs.lint].dependencies``,
+the ``lint`` environment runs on the active Python 3.11.5+, 3.12, or 3.13
+interpreter without ``UV_NO_CONFIG`` and enforces all ``tool.uv.constraint-dependencies``
+security floors (including ``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``,
+``mako>=1.4.2``, and ``apache-airflow-providers-smtp>=3.2.2``) with zero
+``--ignore-vuln`` flags.
+
+.. list-table:: Upstream Semgrep 1.185.0 vendor pins (isolated via ``uvx``)
    :header-rows: 1
    :widths: 30 45 25
 
    * - Scanner dependency
-     - Advisory IDs
+     - Upstream advisory IDs
      - Reported fixed versions
    * - ``mcp==1.29.0``
-     - CVE-2026-116684, CVE-2026-116685, CVE-2026-116686
-     - 1.30.0
+     - CVE-2026-116684, CVE-2026-116685, CVE-2026-116686, CVE-2026-115563
+     - 1.30.0+
    * - ``mcp==1.29.0``
      - CVE-2026-59951
      - 2.2.0
    * - ``opentelemetry-api==1.37.0``
      - CVE-2026-114603, CVE-2026-126360
      - 1.45.1, 1.45.2 respectively
+   * - ``wcmatch==8.5.2``
+     - CVE-2026-132276
+     - Pending upstream Semgrep bump
 
-The six corresponding audit exceptions apply only while these constraints
-remain. Verification invokes ``semgrep scan`` with metrics disabled; it does
-not start an MCP server or enable affected server features. This limits exposure
-and does not claim the vulnerable dependencies are fixed. Do not use the tooling
-environment to host services or deploy application code. An audit success means
-no findings outside the documented exceptions, not absence of all advisories.
+Verification invokes ``semgrep scan`` with metrics disabled; it does not start an
+MCP server or enable affected server features, and never installs Semgrep's
+transitive dependencies into workspace or Hatch environments. Do not use scanner
+tool environments to host services or deploy application code.
 
-Upgrade Semgrep when supported constraints admit the patches, remove the
-matching exceptions, and rerun the complete quality gate. Do not force incompatible
-transitive versions or add blanket exceptions to conceal findings.
+Upgrade the ``semgrep==1.185.0`` pin in ``pyproject.toml`` and
+``.github/workflows/main.yml`` when upstream releases compatible constraints, and
+rerun the complete quality gate. Do not force incompatible transitive versions or
+add ``--ignore-vuln`` flags to workspace audits.
 
 Upstream evidence:
 

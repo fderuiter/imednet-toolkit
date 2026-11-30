@@ -55,7 +55,7 @@ To run the canonical static and coverage verification gate across all five packa
 hatch run verify
 ```
 
-To run the unified quality and security scanner suite (Ruff, MyPy, Vulture, Semgrep, Pylint, etc.):
+To run the unified quality and security scanner suite (Ruff, MyPy, Vulture, `uvx`-isolated Semgrep, universal `uv.lock` `pip-audit` via `scripts/audit_dependencies.py`, Pylint, etc.) on the active Python 3.11.5–3.13 interpreter:
 
 ```bash
 hatch run lint:all
@@ -89,7 +89,7 @@ Issue titles should use the format `<type>(<area>): <concise outcome>`, for exam
 `refactor(core): decouple async and sync client hierarchies`.
 
 ## Validation
-Run before committing:
+Run before committing (works across Python 3.11.5, 3.12, and 3.13 without requiring a separate Python 3.11 installation; `quality:all` shares the exact `scripts/audit_dependencies.py` universal `uv.lock` audit and `uvx`-isolated Semgrep check enforced by CI):
 
 ```bash
 uvx pre-commit run --all-files
@@ -330,9 +330,9 @@ Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/main.yml`) runs `pre-
 - Unit test-only changes skip `build`, `fuzzing` (unless fuzz-harness files changed), and `validate-package-consumption` while still running affected `test` shards and `quality`.
 - Documentation, `.agents/`, or Markdown-only changes skip `quality`, `build`, `test`, `fuzzing`, and `validate-package-consumption`, whereas `examples/` edits still run `quality` (`mypy`) while skipping `build` and `test`.
 - Ensure your tests and linters pass locally before submitting a PR.
-- **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch. To execute Ruff, MyPy, secret scanning, and all security/similarity audits locally, run:
+- **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.11.5–3.13 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
   `hatch run lint:all` (or `uvx hatch run quality:all`)
 - **Adding or Updating Tools:** To add or update a package-scoped linting or security tool, do **not** add it to `.pre-commit-config.yaml` as an external hook or install it manually. Instead:
-  1. Add or update the dependency in the `[tool.hatch.envs.lint]` block in the root `pyproject.toml`.
+  1. Add or update the dependency in the `[tool.hatch.envs.lint]` block in the root `pyproject.toml` (or invoke via pinned `uvx --from "<tool>==<version>"` when upstream vendor pins conflict with `[tool.uv].constraint-dependencies`).
   2. Define or update the command in the `[tool.hatch.envs.lint.scripts]` section.
   3. Ensure your new script is included in the `all` command sequence and `.github/workflows/main.yml` `quality` job so local runs and CI stay aligned.
