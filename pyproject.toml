@@ -206,6 +206,8 @@ verify-static = [
     "ruff format --check .",
     "ruff check .",
     "typos --force-exclude .",
+    "python -m imednet.models.engine --check",
+    "python -m imednet.models.engine --typecheck",
     "mypy packages/core/src/imednet",
     "mypy packages/plugins-workflows/src/imednet_workflows",
     "mypy packages/providers-airflow/src/apache_airflow_providers_imednet",
@@ -269,6 +271,8 @@ dependencies = [
 [tool.hatch.envs.lint.scripts]
 fmt = "ruff format --check {args:.}"
 ruff-check = "ruff check {args:.}"
+model-stubs = "python -m imednet.models.engine --check"
+model-typecheck = "python -m imednet.models.engine --typecheck"
 mypy-check = "mypy {args:packages}"
 typos-check = "typos --force-exclude {args:.}"
 semgrep-check = "semgrep scan --config p/security-audit --metrics off --error {args:packages}"
@@ -281,6 +285,8 @@ symilar-check = "pylint --disable=all --enable=duplicate-code --fail-under=9.0 {
 all = [
     "fmt",
     "ruff-check",
+    "model-stubs",
+    "model-typecheck",
     "mypy-check",
     "typos-check",
     "semgrep-check",
@@ -295,6 +301,7 @@ all = [
 # This detached scanner has vendor pins incompatible with workspace floors.
 # Its exceptions are separate from the unignored exported-lock audit.
 UV_NO_CONFIG = "true"
+PYTHONPATH = "packages/core/src"
 
 [tool.hatch.envs.duplication]
 detached = true

@@ -51,10 +51,10 @@ class User(ImednetBaseModel):
     """A user account in the system."""
 
     roles: list[Role] | None = Field(default_factory=list[Role], alias="roles")
-    user_id: str | None = Field(default=None, alias="userId")
-    login: str | None = Field(default=None, alias="login")
     first_name: str | None = Field(default=None, alias="firstName")
     last_name: str | None = Field(default=None, alias="lastName")
+    user_id: str | None = Field(default=None, alias="userId")
+    login: str | None = Field(default=None, alias="login")
     email: str | None = Field(default=None, alias="email")
     user_active_in_study: bool | None = Field(default=None, alias="userActiveInStudy")
 
@@ -62,13 +62,13 @@ class User(ImednetBaseModel):
         self,
         *,
         roles: list[Role] | None = ...,
-        user_id: str | None = None,
-        userId: str | None = None,
-        login: str | None = None,
         first_name: str | None = None,
         firstName: str | None = None,
         last_name: str | None = None,
         lastName: str | None = None,
+        user_id: str | None = None,
+        userId: str | None = None,
+        login: str | None = None,
         email: str | None = None,
         user_active_in_study: bool | None = None,
         userActiveInStudy: bool | None = None,

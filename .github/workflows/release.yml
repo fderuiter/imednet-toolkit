@@ -41,6 +41,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -86,12 +87,7 @@ jobs:
             esac
           elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]]; then
             echo "Processing release commit on main"
-            DIFF_FILES=$(git diff-tree --no-commit-id --name-only -r HEAD)
-            PLAN=$(echo "$DIFF_FILES" | python3 scripts/ci_plan.py)
-            PACKAGES=$(echo "$PLAN" | jq -c '.build')
-            if [[ -z "$PACKAGES" || "$PACKAGES" == "[]" ]]; then
-              PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
-            fi
+            PACKAGES=$(python3 scripts/release_plan.py --base-ref HEAD~1 --head-ref HEAD)
           else
             PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
           fi
@@ -124,6 +120,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -198,6 +195,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -243,8 +241,7 @@ jobs:
       - name: Verify Model Type Stubs
         run: |
           uv run python -m imednet.models.engine --check
-          uv run python -c "from imednet.models.engine import ModelEngine; ModelEngine.generate_stubs('packages/core/src/imednet/models')"
-          git diff --exit-code packages/core/src/imednet/models/
+          uv run python -m imednet.models.engine --typecheck
 
   # ------------------------------------------------------------------
   # JOB 3B: VERIFY WHEEL-MODE TEST MATRIX (Python 3.11–3.13, cache-free)
@@ -254,6 +251,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     strategy:
@@ -351,6 +349,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -428,6 +427,7 @@ jobs:
       needs.plan.result == 'success' &&
       needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     steps:
       - name: Verify Upstream Release Gates
@@ -448,6 +448,7 @@ jobs:
     needs: [plan, build, verify]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: pypi
     permissions:
       id-token: write # Mandatory for trusted publishing
@@ -498,6 +499,7 @@ jobs:
     needs: [plan, publish]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

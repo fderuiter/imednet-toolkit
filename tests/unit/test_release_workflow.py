@@ -149,51 +149,101 @@ def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflo
     )
 
 
+def _create_release_commit_repo(
+    tmp_path: Path,
+    base_manifest: dict[str, str],
+    head_manifest: dict[str, str],
+    *,
+    base_lockfile: str = "version = 1\n",
+    head_lockfile: str = "version = 2\n",
+    extra_head_files: dict[str, str] | None = None,
+    active_packages: tuple[str, ...] = (
+        "core",
+        "plugins-sinks",
+        "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
+    ),
+) -> Path:
+    repo_dir = tmp_path / "release_repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    real_git = shutil.which("git") or "/usr/bin/git"
+
+    scripts_dir = repo_dir / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "release_plan.py", scripts_dir / "release_plan.py")
+
+    for pkg_dir in active_packages:
+        pkg_toml = repo_dir / "packages" / pkg_dir / "pyproject.toml"
+        pkg_toml.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", pkg_toml)
+
+    subprocess.run([real_git, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [real_git, "config", "user.email", "release-test@example.com"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [real_git, "config", "user.name", "release-test"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    (repo_dir / ".release-please-manifest.json").write_text(
+        json.dumps(base_manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "uv.lock").write_text(base_lockfile, encoding="utf-8")
+    subprocess.run([real_git, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [real_git, "commit", "-m", "chore: baseline before release"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    (repo_dir / ".release-please-manifest.json").write_text(
+        json.dumps(head_manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "uv.lock").write_text(head_lockfile, encoding="utf-8")
+    for rel_path, file_content in (extra_head_files or {}).items():
+        target = repo_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(file_content, encoding="utf-8")
+
+    subprocess.run([real_git, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [real_git, "commit", "--allow-empty", "-m", "chore: release main"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    return repo_dir
+
+
 def _run_determine_packages(
     script: str,
     github_ref: str,
     tmp_path: Path,
     cwd: Path | None = None,
-    diff_files: str | None = None,
-    mock_plan: str | None = None,
 ) -> list[str]:
     output_file = tmp_path / "github_output"
-    output_file.touch()
+    output_file.write_text("", encoding="utf-8")
 
+    python_bin_dir = str(Path(sys.executable).resolve().parent)
     env = {
         **os.environ,
+        "PATH": f"{python_bin_dir}:{os.environ.get('PATH', '')}",
         "GITHUB_REF": github_ref,
         "GITHUB_OUTPUT": str(output_file),
     }
 
-    if diff_files is not None or mock_plan is not None:
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        real_git = shutil.which("git") or "/usr/bin/git"
-        stub_git = bin_dir / "git"
-        stub_diff_file = tmp_path / "stub_diff_files.txt"
-        stub_diff_file.write_text(diff_files or "", encoding="utf-8")
-        stub_git.write_text(
-            f'#!/bin/sh\nif [ "$1" = "diff-tree" ]; then\n  cat "{stub_diff_file}"\n  exit 0\nfi\nexec "{real_git}" "$@"\n',
-            encoding="utf-8",
-        )
-        stub_git.chmod(0o755)
-
-        if mock_plan is not None:
-            real_py = shutil.which("python3") or "/usr/bin/python3"
-            stub_py = bin_dir / "python3"
-            stub_plan_file = tmp_path / "stub_plan.json"
-            stub_plan_file.write_text(mock_plan, encoding="utf-8")
-            stub_py.write_text(
-                f'#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "scripts/ci_plan.py" ]; then\n    cat "{stub_plan_file}"\n    exit 0\n  fi\ndone\nexec "{real_py}" "$@"\n',
-                encoding="utf-8",
-            )
-            stub_py.chmod(0o755)
-
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-
     subprocess.run(
-        ["bash", "-e", "-c", script],
+        ["bash", "-euo", "pipefail", "-c", script],
         cwd=cwd or tmp_path,
         env=env,
         capture_output=True,
@@ -242,68 +292,165 @@ def test_tag_and_fallback_package_resolution(
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
 @pytest.mark.parametrize(
-    "diff_files,mock_plan",
+    "head_lockfile,extra_head_files",
     [
-        ("docs/index.md\n", None),
-        ("README.md\n", None),
-        (None, '{"build": []}'),
-        (None, ""),
+        ("version = 2\n", None),
+        ("version = 2\n", {"docs/index.md": "# Docs\n"}),
+        ("version = 2\n", {"README.md": "# Readme\n"}),
+        ("version = 1\n", {"packages/core/src/imednet/client.py": "# unbumped edit\n"}),
     ],
 )
-def test_main_branch_empty_plan_fallback(
-    determine_packages_script: str, tmp_path: Path, diff_files: str | None, mock_plan: str | None
+def test_main_branch_empty_manifest_diff_emits_empty_array(
+    determine_packages_script: str,
+    tmp_path: Path,
+    head_lockfile: str,
+    extra_head_files: dict[str, str] | None,
 ) -> None:
-    """Verify that refs/heads/main falls back to all 5 packages when ci_plan build is empty."""
+    """Verify refs/heads/main emits [] when zero manifest versions change instead of 5-package fallback."""
+    baseline_manifest = {
+        "packages/core": "1.2.0",
+        "packages/providers-airflow": "1.2.0",
+        "packages/plugins-workflows": "1.2.0",
+        "packages/plugins-sinks": "1.1.0",
+        "packages/plugins-tui": "1.0.0",
+    }
+    repo_dir = _create_release_commit_repo(
+        tmp_path,
+        base_manifest=baseline_manifest,
+        head_manifest=dict(baseline_manifest),
+        head_lockfile=head_lockfile,
+        extra_head_files=extra_head_files,
+    )
     packages = _run_determine_packages(
         determine_packages_script,
         "refs/heads/main",
         tmp_path,
-        cwd=ROOT,
-        diff_files=diff_files,
-        mock_plan=mock_plan,
+        cwd=repo_dir,
     )
-    assert "plugins-tui" in packages
-    assert packages == [
-        "core",
-        "plugins-workflows",
-        "providers-airflow",
-        "plugins-sinks",
-        "plugins-tui",
-    ]
+    assert packages == []
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
 @pytest.mark.parametrize(
-    "diff_files,mock_plan,expected_packages",
+    "base_manifest,head_manifest,expected_packages",
     [
-        ("packages/core/src/imednet/client.py\n", None, ["core"]),
-        ("packages/plugins-tui/src/imednet_tui/app.py\n", None, ["plugins-tui"]),
-        (None, '{"build": ["core"]}', ["core"]),
-        (None, '{"build": ["plugins-tui"]}', ["plugins-tui"]),
         (
-            None,
-            '{"build": ["plugins-workflows", "plugins-sinks"]}',
-            ["plugins-workflows", "plugins-sinks"],
+            {
+                "packages/core": "0.10.0",
+                "packages/providers-airflow": "0.7.0",
+                "packages/plugins-workflows": "0.7.0",
+                "packages/plugins-sinks": "0.2.0",
+            },
+            {
+                "packages/core": "0.10.1",
+                "packages/providers-airflow": "0.7.0",
+                "packages/plugins-workflows": "0.7.0",
+                "packages/plugins-sinks": "0.2.0",
+            },
+            ["core"],
+        ),
+        (
+            {
+                "packages/core": "1.2.0",
+                "packages/providers-airflow": "1.2.0",
+                "packages/plugins-workflows": "1.2.0",
+                "packages/plugins-sinks": "1.1.0",
+                "packages/plugins-tui": "1.0.0",
+            },
+            {
+                "packages/core": "1.2.0",
+                "packages/providers-airflow": "1.2.0",
+                "packages/plugins-workflows": "1.2.0",
+                "packages/plugins-sinks": "1.1.0",
+                "packages/plugins-tui": "1.0.1",
+            },
+            ["plugins-tui"],
+        ),
+        (
+            {
+                "packages/core": "0.10.1",
+                "packages/providers-airflow": "0.7.0",
+                "packages/plugins-workflows": "0.7.0",
+                "packages/plugins-sinks": "0.2.0",
+            },
+            {
+                "packages/core": "0.11.0",
+                "packages/providers-airflow": "0.8.0",
+                "packages/plugins-workflows": "0.8.0",
+                "packages/plugins-sinks": "0.2.0",
+            },
+            ["core", "plugins-workflows", "providers-airflow"],
+        ),
+        (
+            {
+                "packages/core": "1.1.0",
+                "packages/providers-airflow": "1.1.0",
+                "packages/plugins-workflows": "1.1.0",
+                "packages/plugins-sinks": "1.0.1",
+            },
+            {
+                "packages/core": "1.2.0",
+                "packages/providers-airflow": "1.2.0",
+                "packages/plugins-workflows": "1.2.0",
+                "packages/plugins-sinks": "1.1.0",
+                "packages/plugins-tui": "0.1.0",
+            },
+            ["core", "plugins-sinks", "plugins-tui", "plugins-workflows", "providers-airflow"],
+        ),
+        (
+            {
+                "packages/core": "0.9.0",
+                "packages/providers-airflow": "0.7.0",
+                "packages/plugins-workflows": "0.7.0",
+                "packages/plugins-sinks": "0.2.0",
+                "packages/plugins-streamlit": "0.3.0",
+            },
+            {
+                "packages/core": "0.9.1",
+                "packages/providers-airflow": "0.7.0",
+                "packages/plugins-workflows": "0.7.0",
+                "packages/plugins-sinks": "0.2.0",
+                "packages/plugins-streamlit": "0.3.1",
+            },
+            ["core"],
         ),
     ],
 )
-def test_main_branch_nonempty_plan_preservation(
+def test_main_branch_manifest_diff_selects_only_bumped_active_packages(
     determine_packages_script: str,
     tmp_path: Path,
-    diff_files: str | None,
-    mock_plan: str | None,
+    base_manifest: dict[str, str],
+    head_manifest: dict[str, str],
     expected_packages: list[str],
 ) -> None:
-    """Verify that refs/heads/main preserves nonempty planner build output and does not fall back."""
+    """Verify refs/heads/main selects only bumped active packages across .release-please-manifest.json and uv.lock commits."""
+    repo_dir = _create_release_commit_repo(
+        tmp_path,
+        base_manifest=base_manifest,
+        head_manifest=head_manifest,
+        base_lockfile="version = 1\nrevision = 1\n",
+        head_lockfile="version = 1\nrevision = 2\n",
+    )
     packages = _run_determine_packages(
         determine_packages_script,
         "refs/heads/main",
         tmp_path,
-        cwd=ROOT,
-        diff_files=diff_files,
-        mock_plan=mock_plan,
+        cwd=repo_dir,
     )
     assert packages == expected_packages
+
+
+def test_release_workflow_checkout_depth_and_skip_conditions(release_workflow: dict) -> None:
+    """Verify plan checkout keeps fetch-depth: 2 and build/publish skip when packages == '[]'."""
+    plan_steps = release_workflow["jobs"]["plan"]["steps"]
+    checkout_step = next(
+        s for s in plan_steps if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert checkout_step["with"]["fetch-depth"] == "2"
+    assert checkout_step["with"]["persist-credentials"] == "false"
+
+    assert release_workflow["jobs"]["build"]["if"] == "needs.plan.outputs.packages != '[]'"
+    assert release_workflow["jobs"]["publish"]["if"] == "needs.plan.outputs.packages != '[]'"
 
 
 def test_fallback_package_list_matches_workspace() -> None:
@@ -844,7 +991,8 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         'uvx --from "vulture==',
         'uvx --from "pylint==',
         "uv run mypy packages examples tests/typing/endpoint_contracts.py",
-        "ModelEngine.generate_stubs",
+        "uv run python -m imednet.models.engine --check",
+        "uv run python -m imednet.models.engine --typecheck",
     ):
         assert expected_check in quality_runs, f"Missing {expected_check!r} in verify-quality"
 

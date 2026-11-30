@@ -193,3 +193,24 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
     assert shared_test["build"] == []
     assert shared_test["test"] == list(packages.keys())
     assert shared_test["quality"] is True
+
+
+def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_release_planner():
+    packages = {
+        "core": {"name": "imednet", "deps": []},
+        "plugins-sinks": {"name": "imednet-plugins-sinks", "deps": ["imednet"]},
+        "plugins-tui": {"name": "imednet-tui", "deps": ["imednet"]},
+        "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
+        "providers-airflow": {"name": "apache-airflow-providers-imednet", "deps": ["imednet"]},
+    }
+    for root_or_script_path in (
+        "uv.lock",
+        ".release-please-manifest.json",
+        "scripts/release_plan.py",
+    ):
+        plan = plan_ci_impact([root_or_script_path], packages)
+        assert plan == {
+            "test": list(packages.keys()),
+            "build": list(packages.keys()),
+            "quality": True,
+        }

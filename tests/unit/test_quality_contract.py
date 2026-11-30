@@ -33,6 +33,65 @@ EXPECTED_RUFF_SELECT = {
     "RUF",
 }
 EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
+    "main.yml": {
+        "semantic-pr-title": 5,
+        "pre-commit": 10,
+        "plan": 5,
+        "scorecard": 15,
+        "quality": 15,
+        "build": 10,
+        "test": 20,
+        "integration-sandbox": 15,
+        "fuzzing": 15,
+        "validate-package-consumption": 15,
+        "docs": 25,
+        "ci-gate": 5,
+        "deploy-docs": 10,
+    },
+    "fuzzing-deep.yml": {
+        "deep-fuzzing": 45,
+    },
+    "performance.yml": {
+        "benchmark": 15,
+    },
+    "live-tests.yml": {
+        "live-validation": 30,
+    },
+    "copilot-setup-steps.yml": {
+        "copilot-setup-steps": 15,
+    },
+    "release-please.yml": {
+        "release-please": 10,
+    },
+    "release.yml": {
+        "plan": 5,
+        "build": 15,
+        "verify-quality": 20,
+        "verify-test": 20,
+        "verify-consumption": 20,
+        "verify": 5,
+        "publish": 15,
+        "release-assets": 10,
+    },
+}
+
+
+def _assert_job_timeout_minutes(
+    ctx: str,
+    job: dict,
+    *,
+    min_minutes: int = 1,
+    max_minutes: int = 60,
+) -> int:
+    timeout = job.get("timeout-minutes")
+    assert isinstance(timeout, int) and not isinstance(timeout, bool), (
+        f"{ctx} missing integer timeout-minutes: {timeout!r}"
+    )
+    assert min_minutes <= timeout <= max_minutes, (
+        f"{ctx} timeout-minutes={timeout} outside [{min_minutes}, {max_minutes}]"
+    )
+    return timeout
 
 
 def _workflow_triggers(pipeline: dict) -> dict:
@@ -96,6 +155,23 @@ def _assert_guardrail_contract(
     assert [h["id"] for h in secrets_repo["hooks"]] == ["detect-secrets"]
     assert secrets_repo["hooks"][0].get("args") == ["--baseline", ".secrets.baseline"]
 
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
+    assert {"check-root-sanitization", "check-model-stubs"} <= set(local_hooks_by_id)
+    model_stubs_hook = local_hooks_by_id["check-model-stubs"]
+    assert "python -m imednet.models.engine --check" in model_stubs_hook["entry"]
+    assert model_stubs_hook.get("pass_filenames") is False
+    assert model_stubs_hook.get("always_run") is not True
+    hook_files_re = re.compile(str(model_stubs_hook["files"]))
+    assert hook_files_re.search("packages/core/src/imednet/models/study_config.py")
+    assert hook_files_re.search("packages/core/src/imednet/models/studies.pyi")
+    assert hook_files_re.search("imednet.postman_collection.json")
+    assert hook_files_re.search(
+        "packages/core/src/imednet/resources/imednet.postman_collection.json"
+    )
+    assert not hook_files_re.search("packages/core/src/imednet/sdk.py")
+    assert not hook_files_re.search("README.md")
+
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
     per_file_ignores = ruff_lint["per-file-ignores"]
@@ -108,11 +184,17 @@ def _assert_guardrail_contract(
     assert "ruff format --check ." in default_scripts["verify-static"]
     assert "ruff check ." in default_scripts["verify-static"]
     assert "typos --force-exclude ." in default_scripts["verify-static"]
+    assert "python -m imednet.models.engine --check" in default_scripts["verify-static"]
+    assert "python -m imednet.models.engine --typecheck" in default_scripts["verify-static"]
     assert not any("typos" in cmd and "--diff" in cmd for cmd in default_scripts["verify-static"])
 
     lint_scripts = project["tool"]["hatch"]["envs"]["lint"]["scripts"]
     assert lint_scripts["fmt"] == "ruff format --check {args:.}"
     assert lint_scripts["ruff-check"] == "ruff check {args:.}"
+    assert lint_scripts["model-stubs"] == "python -m imednet.models.engine --check"
+    assert lint_scripts["model-typecheck"] == "python -m imednet.models.engine --typecheck"
+    assert "model-stubs" in lint_scripts["all"]
+    assert "model-typecheck" in lint_scripts["all"]
     assert lint_scripts["typos-check"] == "typos --force-exclude {args:.}"
     assert "--diff" not in lint_scripts["typos-check"]
     assert lint_scripts["secrets"] == (
@@ -185,8 +267,15 @@ def _assert_guardrail_contract(
     assert "run_secret_scan.py" not in quality_joined
     assert "pytest" not in quality_joined
     assert "uv run mypy packages examples tests/typing/endpoint_contracts.py" in quality_joined
+    assert "uv run python -m imednet.models.engine --check" in quality_joined
+    assert quality_joined.count("imednet.models.engine --check") == 1
+    assert "uv run python -m imednet.models.engine --typecheck" in quality_joined
+    assert quality_joined.count("imednet.models.engine --typecheck") == 1
+    assert "ModelEngine.generate_stubs" not in quality_joined
+    assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
 
     for job_id, job in jobs.items():
+        _assert_job_timeout_minutes(f"main.yml:{job_id}", job)
         if job_id == "pre-commit":
             continue
         other_runs = "\n".join(s.get("run", "") for s in job.get("steps", []) if "run" in s)
@@ -423,11 +512,16 @@ def test_odm_emitter_uses_only_xml_building_operations():
 def test_ci_quality_job_verifies_model_type_stubs():
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text())
     steps = pipeline["jobs"]["quality"]["steps"]
+    quality_joined = "\n".join(s.get("run", "") for s in steps if "run" in s)
     assert any(
-        "ModelEngine.generate_stubs" in s.get("run", "")
-        and "git diff --exit-code packages/core/src/imednet/models/" in s.get("run", "")
+        "uv run python -m imednet.models.engine --check" in s.get("run", "")
+        and "uv run python -m imednet.models.engine --typecheck" in s.get("run", "")
         for s in steps
     )
+    assert quality_joined.count("imednet.models.engine --check") == 1
+    assert quality_joined.count("imednet.models.engine --typecheck") == 1
+    assert "ModelEngine.generate_stubs" not in quality_joined
+    assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
 
 
 def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
@@ -806,6 +900,97 @@ def _mutate_lint_all_missing_secrets(
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("secrets")
 
 
+def _mutate_missing_verify_static_model_check(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
+        "python -m imednet.models.engine --check"
+    )
+
+
+def _mutate_missing_verify_static_model_typecheck(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
+        "python -m imednet.models.engine --typecheck"
+    )
+
+
+def _mutate_missing_lint_all_model_check(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("model-stubs")
+
+
+def _mutate_missing_lint_all_model_typecheck(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("model-typecheck")
+
+
+def _mutate_missing_pre_commit_model_stubs_hook(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    local_repo["hooks"] = [h for h in local_repo["hooks"] if h["id"] != "check-model-stubs"]
+
+
+def _mutate_unscoped_pre_commit_model_stubs_hook(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    hook = next(h for h in local_repo["hooks"] if h["id"] == "check-model-stubs")
+    hook["files"] = r"^.*\.py$"
+
+
+def _mutate_duplicate_stub_check_in_quality(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["quality"]["steps"].append(
+        {
+            "run": (
+                'uv run python -c "from imednet.models.engine import ModelEngine; '
+                "ModelEngine.generate_stubs('packages/core/src/imednet/models')\"\n"
+                "git diff --exit-code packages/core/src/imednet/models/"
+            )
+        }
+    )
+
+
+def _mutate_missing_quality_model_typecheck(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    for step in pipeline["jobs"]["quality"]["steps"]:
+        if "run" in step and "--typecheck" in step["run"]:
+            step["run"] = step["run"].replace(
+                "uv run python -m imednet.models.engine --typecheck", ""
+            )
+
+
+def _mutate_missing_job_timeout(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["test"].pop("timeout-minutes", None)
+
+
+def _mutate_zero_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    pipeline["jobs"]["fuzzing"]["timeout-minutes"] = 0
+
+
+def _mutate_excessive_job_timeout(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["test"]["timeout-minutes"] = 61
+
+
+def _mutate_string_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    pipeline["jobs"]["plan"]["timeout-minutes"] = "5"
+
+
+def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    pipeline["jobs"]["ci-gate"]["timeout-minutes"] = True
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -818,6 +1003,14 @@ def _mutate_lint_all_missing_secrets(
         _mutate_lint_secrets_raw_hook_directory,
         _mutate_lint_secrets_package_scoped,
         _mutate_lint_all_missing_secrets,
+        _mutate_missing_verify_static_model_check,
+        _mutate_missing_verify_static_model_typecheck,
+        _mutate_missing_lint_all_model_check,
+        _mutate_missing_lint_all_model_typecheck,
+        _mutate_missing_pre_commit_model_stubs_hook,
+        _mutate_unscoped_pre_commit_model_stubs_hook,
+        _mutate_duplicate_stub_check_in_quality,
+        _mutate_missing_quality_model_typecheck,
         _mutate_legacy_ruff_hook_id,
         _mutate_up038_ignore,
         _mutate_mutating_typos_hook,
@@ -850,6 +1043,11 @@ def _mutate_lint_all_missing_secrets(
         _mutate_build_selective_upload,
         _mutate_test_hatch_run,
         _mutate_test_exit_code_5_bypass,
+        _mutate_missing_job_timeout,
+        _mutate_zero_job_timeout,
+        _mutate_excessive_job_timeout,
+        _mutate_string_job_timeout,
+        _mutate_bool_job_timeout,
     ],
 )
 def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
@@ -878,91 +1076,112 @@ def test_verification_docs_and_skills_specify_workspace_quality_all() -> None:
         )
 
 
-def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
+def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
     sha_action_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
-    workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) >= 7
 
+    assert "concurrency" in wf, f"{wf_name} missing workflow concurrency"
+    assert "group" in wf["concurrency"], f"{wf_name} missing concurrency.group"
+    cancel_cfg = wf["concurrency"].get("cancel-in-progress")
+    assert isinstance(cancel_cfg, bool) or (
+        cancel_cfg == "${{ github.event_name == 'pull_request' }}"
+    ), f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
+
+    assert "permissions" in wf, f"{wf_name} missing top-level permissions"
+    expected_top_perms = {"contents": "read"} if wf_name == "live-tests.yml" else {}
+    assert wf["permissions"] == expected_top_perms, (
+        f"{wf_name} unexpected top-level permissions: {wf['permissions']}"
+    )
+
+    triggers = wf.get("on") or wf.get(True) or {}
+
+    for job_id, job in wf["jobs"].items():
+        ctx = f"{wf_name}:{job_id}"
+        assert isinstance(job.get("name"), str) and job["name"].strip(), (
+            f"{ctx} missing explicit job name"
+        )
+        assert isinstance(job.get("permissions"), dict), f"{ctx} missing job permissions"
+        _assert_job_timeout_minutes(ctx, job, min_minutes=1, max_minutes=60)
+        if wf_name == "main.yml" and job_id == "scorecard":
+            assert job.get("if") == "github.event_name != 'pull_request'"
+        job_if = " ".join(str(job.get("if", "")).split())
+        if "always()" in job_if:
+            assert "!cancelled()" in job_if, (
+                f"{ctx} uses job-level always() without !cancelled(), "
+                "which overrides concurrency cancel-in-progress"
+            )
+
+        steps = job.get("steps", [])
+        for step in steps:
+            step_label = f"{ctx}:{step.get('name', step.get('uses', 'unnamed'))}"
+            if "uses" in step:
+                uses = str(step["uses"])
+                assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
+                assert not uses.startswith("actions/cache@"), (
+                    f"{step_label} uses combined actions/cache instead of explicit restore/save"
+                )
+                if uses.startswith("actions/checkout@"):
+                    assert step.get("with", {}).get("persist-credentials") is False, (
+                        f"{step_label} must set persist-credentials: false"
+                    )
+                if uses.startswith("actions/cache/restore@") and ".venv" in str(
+                    step.get("with", {}).get("path", "")
+                ):
+                    key = str(step["with"]["key"])
+                    assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
+                    assert key.startswith("uv-venv-${{ runner.os }}-py"), (
+                        f"{step_label} unexpected venv cache key prefix: {key}"
+                    )
+                    assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
+                        f"{step_label} unexpected venv cache key suffix: {key}"
+                    )
+                if uses.startswith("actions/cache/save@"):
+                    cond = str(step.get("if", ""))
+                    if wf_name == "fuzzing-deep.yml":
+                        assert "pull_request" not in triggers, (
+                            f"{step_label} workflow must not run on pull_request"
+                        )
+                    else:
+                        assert (
+                            "github.event_name == 'push'" in cond
+                            and "github.ref == 'refs/heads/main'" in cond
+                        ), f"{step_label} must restrict cache saves to push on refs/heads/main"
+
+            if "run" in step:
+                script = str(step["run"])
+                assert "${{" not in script, (
+                    f"{step_label} contains unsafe template interpolation in run script"
+                )
+                assert not re.search(r"(?<!uv )pip install", script), (
+                    f"{step_label} uses unpinned pip install instead of uv/uvx"
+                )
+                if "GITHUB_PATH" in script:
+                    assert '"$GITHUB_PATH"' in script, f"{step_label} must quote $GITHUB_PATH"
+
+
+def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
+    workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    assert len(workflow_paths) == 7
+    assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
+
+    total_jobs = 0
     for wf_path in workflow_paths:
         wf_name = wf_path.name
         wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        _assert_workflow_security_and_timeouts(wf_name, wf)
 
-        assert "concurrency" in wf, f"{wf_name} missing workflow concurrency"
-        assert "group" in wf["concurrency"], f"{wf_name} missing concurrency.group"
-        cancel_cfg = wf["concurrency"].get("cancel-in-progress")
-        assert isinstance(cancel_cfg, bool) or (
-            cancel_cfg == "${{ github.event_name == 'pull_request' }}"
-        ), f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
-
-        assert "permissions" in wf, f"{wf_name} missing top-level permissions"
-        expected_top_perms = {"contents": "read"} if wf_name == "live-tests.yml" else {}
-        assert wf["permissions"] == expected_top_perms, (
-            f"{wf_name} unexpected top-level permissions: {wf['permissions']}"
-        )
-
-        triggers = wf.get("on") or wf.get(True) or {}
-
-        for job_id, job in wf["jobs"].items():
-            ctx = f"{wf_name}:{job_id}"
-            assert isinstance(job.get("name"), str) and job["name"].strip(), (
-                f"{ctx} missing explicit job name"
+        actual_timeouts = {
+            job_id: _assert_job_timeout_minutes(
+                f"{wf_name}:{job_id}",
+                job,
+                min_minutes=5,
+                max_minutes=45,
             )
-            assert isinstance(job.get("permissions"), dict), f"{ctx} missing job permissions"
-            if wf_name == "main.yml" and job_id == "scorecard":
-                assert job.get("if") == "github.event_name != 'pull_request'"
-            job_if = " ".join(str(job.get("if", "")).split())
-            if "always()" in job_if:
-                assert "!cancelled()" in job_if, (
-                    f"{ctx} uses job-level always() without !cancelled(), "
-                    "which overrides concurrency cancel-in-progress"
-                )
+            for job_id, job in wf["jobs"].items()
+        }
+        assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
+        total_jobs += len(actual_timeouts)
 
-            steps = job.get("steps", [])
-            for step in steps:
-                step_label = f"{ctx}:{step.get('name', step.get('uses', 'unnamed'))}"
-                if "uses" in step:
-                    uses = str(step["uses"])
-                    assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
-                    assert not uses.startswith("actions/cache@"), (
-                        f"{step_label} uses combined actions/cache instead of explicit restore/save"
-                    )
-                    if uses.startswith("actions/checkout@"):
-                        assert step.get("with", {}).get("persist-credentials") is False, (
-                            f"{step_label} must set persist-credentials: false"
-                        )
-                    if uses.startswith("actions/cache/restore@") and ".venv" in str(
-                        step.get("with", {}).get("path", "")
-                    ):
-                        key = str(step["with"]["key"])
-                        assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
-                        assert key.startswith("uv-venv-${{ runner.os }}-py"), (
-                            f"{step_label} unexpected venv cache key prefix: {key}"
-                        )
-                        assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
-                            f"{step_label} unexpected venv cache key suffix: {key}"
-                        )
-                    if uses.startswith("actions/cache/save@"):
-                        cond = str(step.get("if", ""))
-                        if wf_name == "fuzzing-deep.yml":
-                            assert "pull_request" not in triggers, (
-                                f"{step_label} workflow must not run on pull_request"
-                            )
-                        else:
-                            assert (
-                                "github.event_name == 'push'" in cond
-                                and "github.ref == 'refs/heads/main'" in cond
-                            ), f"{step_label} must restrict cache saves to push on refs/heads/main"
-
-                if "run" in step:
-                    script = str(step["run"])
-                    assert "${{" not in script, (
-                        f"{step_label} contains unsafe template interpolation in run script"
-                    )
-                    assert not re.search(r"(?<!uv )pip install", script), (
-                        f"{step_label} uses unpinned pip install instead of uv/uvx"
-                    )
-                    if "GITHUB_PATH" in script:
-                        assert '"$GITHUB_PATH"' in script, f"{step_label} must quote $GITHUB_PATH"
+    assert total_jobs == 26
 
     main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
     test_step_names = [s.get("name", "") for s in main_wf["jobs"]["test"]["steps"]]
@@ -984,6 +1203,19 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         '"pylint==',
     ):
         assert pinned_tool in quality_runs, f"Missing pinned {pinned_tool} in quality job"
+
+
+@pytest.mark.parametrize("bad_timeout", [None, 0, -5, 61, 360, "15", True, 15.5])
+def test_workflow_contract_rejects_invalid_job_timeouts_across_workflows(bad_timeout) -> None:
+    for wf_path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        first_job_id = next(iter(wf["jobs"]))
+        if bad_timeout is None:
+            wf["jobs"][first_job_id].pop("timeout-minutes", None)
+        else:
+            wf["jobs"][first_job_id]["timeout-minutes"] = bad_timeout
+        with pytest.raises(AssertionError):
+            _assert_workflow_security_and_timeouts(wf_path.name, wf)
 
 
 @pytest.mark.skipif(
