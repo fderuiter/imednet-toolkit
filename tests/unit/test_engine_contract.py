@@ -1258,3 +1258,134 @@ def test_local_fallback_contract_resolution_from_wheel_site_packages_depth_and_m
     contract = get_contract()
     assert "Subject" in contract.models
     assert "Record" in contract.models
+
+
+def test_model_engine_register_decorator_and_zero_reassignments_in_models(tmp_path):
+    """Verify @ModelEngine.register enriches models without class reassignments or .pyi decorator leakage."""
+    import ast
+
+    from imednet.models.base import ImednetBaseModel
+
+    models_dir = ROOT_DIR / "packages" / "core" / "src" / "imednet" / "models"
+    reassignments: list[str] = []
+    for py_file in sorted(models_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for stmt in tree.body:
+            if engine._extract_get_model_call(stmt) is not None:
+                reassignments.append(f"{py_file.name}:{stmt.lineno}")
+    assert reassignments == [], f"Found legacy ModelEngine.get_model reassignments: {reassignments}"
+
+    @ModelEngine.register
+    class Study(ImednetBaseModel):
+        """Registered study model."""
+
+    @ModelEngine.register("Subject")
+    class CustomSubjectClass(ImednetBaseModel):
+        """Explicitly named registered subject model."""
+
+    assert "study_key" in Study.model_fields
+    assert "subject_key" in CustomSubjectClass.model_fields
+
+    sample_py = tmp_path / "registered_sample.py"
+    sample_py.write_text(
+        '''"""Registered model stub sample."""
+
+from __future__ import annotations
+
+from imednet.models.base import ImednetBaseModel
+from imednet.models.engine import ModelEngine
+
+
+@ModelEngine.register
+class Study(ImednetBaseModel):
+    """Sample study."""
+
+
+@ModelEngine.register("Subject")
+class CustomSubject(ImednetBaseModel):
+    """Sample subject."""
+''',
+        encoding="utf-8",
+    )
+    ModelEngine.generate_stubs(str(tmp_path))
+    pyi_text = (tmp_path / "registered_sample.pyi").read_text(encoding="utf-8")
+    assert "@ModelEngine.register" not in pyi_text
+    assert "ModelEngine" not in pyi_text
+    assert "class Study(ImednetBaseModel):" in pyi_text
+    assert "class CustomSubject(ImednetBaseModel):" in pyi_text
+    assert "study_key: str | None" in pyi_text
+    assert "subject_key: str | None" in pyi_text
+
+
+def test_typecheck_cli_parses_all_model_py_files_with_zero_pyi_stubs(capsys, monkeypatch):
+    """Verify `imednet.models.engine --typecheck` stages all model .py files with zero .pyi files under MYPYPATH."""
+    import os
+
+    from mypy import api as mypy_api
+
+    models_dir = ROOT_DIR / "packages" / "core" / "src" / "imednet" / "models"
+    expected_py_names = sorted(p.name for p in models_dir.glob("*.py"))
+    assert len(expected_py_names) >= 24
+
+    captured: dict[str, object] = {}
+    real_run = mypy_api.run
+
+    def spy_mypy_run(args: list[str]) -> tuple[str, str, int]:
+        mypypath = os.environ.get("MYPYPATH", "")
+        overlay_root = mypypath.split(os.pathsep)[0]
+        staged_pkg = Path(overlay_root) / "imednet"
+        captured["args"] = list(args)
+        captured["pyi_files"] = sorted(str(p) for p in staged_pkg.rglob("*.pyi"))
+        captured["models_py"] = sorted(p.name for p in (staged_pkg / "models").glob("*.py"))
+        return real_run(args)
+
+    monkeypatch.setattr(mypy_api, "run", spy_mypy_run)
+    rc = engine._run_cli(["--check", "--typecheck"])
+    out = capsys.readouterr()
+
+    assert rc == 0, f"Unexpected --typecheck failure:\n{out.out}\n{out.err}"
+    assert captured["pyi_files"] == []
+    assert captured["models_py"] == expected_py_names
+    mypy_args = captured["args"]
+    assert isinstance(mypy_args, list)
+    assert "--config-file" in mypy_args
+    assert "--follow-imports=silent" in mypy_args
+    assert f"Success: no issues found in {len(expected_py_names)} source files" in out.out
+
+
+def test_typecheck_cli_catches_injected_int_plus_str_bugs_and_rewrites_paths(
+    tmp_path, capsys, monkeypatch
+):
+    """Verify injecting `int + str` into base.py, reporting.py, study_config.py, or studies.py fails --typecheck."""
+    import shutil
+
+    models_dir = ROOT_DIR / "packages" / "core" / "src" / "imednet" / "models"
+    staged_copy = tmp_path / "models_copy"
+    staged_copy.mkdir()
+    for py_file in sorted(models_dir.glob("*.py")):
+        shutil.copy2(py_file, staged_copy / py_file.name)
+
+    for target_name in ("base.py", "reporting.py", "study_config.py", "studies.py"):
+        target_path = staged_copy / target_name
+        original = target_path.read_text(encoding="utf-8")
+        try:
+            target_path.write_text(
+                original + '\n_injected_type_error: int = 1 + "type_bug"\n',
+                encoding="utf-8",
+            )
+            rc = engine._run_cli(["--typecheck", str(staged_copy)])
+            out = capsys.readouterr()
+            assert rc != 0, f"Expected --typecheck to fail on injected bug in {target_name}"
+            assert f"packages/core/src/imednet/models/{target_name}:" in out.out
+            assert "imednet_models_typecheck_" not in out.out
+            assert "[operator]" in out.out
+        finally:
+            target_path.write_text(original, encoding="utf-8")
+
+    empty_dir = tmp_path / "empty_models"
+    empty_dir.mkdir()
+    monkeypatch.chdir(empty_dir)
+    assert engine._resolve_pyproject_toml(str(models_dir)).endswith("pyproject.toml")
+    assert engine._run_cli(["--typecheck", str(empty_dir)]) == 1
+    err_out = capsys.readouterr()
+    assert "No model `.py` files found" in err_out.err

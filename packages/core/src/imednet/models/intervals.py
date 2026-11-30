@@ -8,6 +8,7 @@ from imednet.models.base import ImednetBaseModel
 from imednet.models.engine import ModelEngine
 
 
+@ModelEngine.register
 class FormSummary(ImednetBaseModel):
     """Minimal form details embedded within an interval definition."""
 
@@ -16,15 +17,11 @@ class FormSummary(ImednetBaseModel):
     form_name: str | None = Field(default=None, alias="formName")
 
 
-FormSummary = ModelEngine.get_model('FormSummary', FormSummary)
-
-
+@ModelEngine.register
 class Interval(ImednetBaseModel):
     """Represents a visit interval or event within the study timeline."""
 
     forms: list[FormSummary] | None = Field(default=None, alias="forms")
 
-
-Interval = ModelEngine.get_model('Interval', Interval)
 
 __all__ = ["FormSummary", "Interval"]
