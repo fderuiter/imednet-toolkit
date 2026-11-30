@@ -163,6 +163,23 @@ def _assert_guardrail_contract(
     assert [h["id"] for h in secrets_repo["hooks"]] == ["detect-secrets"]
     assert secrets_repo["hooks"][0].get("args") == ["--baseline", ".secrets.baseline"]
 
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
+    assert {"check-root-sanitization", "check-model-stubs"} <= set(local_hooks_by_id)
+    model_stubs_hook = local_hooks_by_id["check-model-stubs"]
+    assert "python -m imednet.models.engine --check" in model_stubs_hook["entry"]
+    assert model_stubs_hook.get("pass_filenames") is False
+    assert model_stubs_hook.get("always_run") is not True
+    hook_files_re = re.compile(str(model_stubs_hook["files"]))
+    assert hook_files_re.search("packages/core/src/imednet/models/study_config.py")
+    assert hook_files_re.search("packages/core/src/imednet/models/studies.pyi")
+    assert hook_files_re.search("imednet.postman_collection.json")
+    assert hook_files_re.search(
+        "packages/core/src/imednet/resources/imednet.postman_collection.json"
+    )
+    assert not hook_files_re.search("packages/core/src/imednet/sdk.py")
+    assert not hook_files_re.search("README.md")
+
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
     per_file_ignores = ruff_lint["per-file-ignores"]
@@ -175,11 +192,17 @@ def _assert_guardrail_contract(
     assert "ruff format --check ." in default_scripts["verify-static"]
     assert "ruff check ." in default_scripts["verify-static"]
     assert "typos --force-exclude ." in default_scripts["verify-static"]
+    assert "python -m imednet.models.engine --check" in default_scripts["verify-static"]
+    assert "python -m imednet.models.engine --typecheck" in default_scripts["verify-static"]
     assert not any("typos" in cmd and "--diff" in cmd for cmd in default_scripts["verify-static"])
 
     lint_scripts = project["tool"]["hatch"]["envs"]["lint"]["scripts"]
     assert lint_scripts["fmt"] == "ruff format --check {args:.}"
     assert lint_scripts["ruff-check"] == "ruff check {args:.}"
+    assert lint_scripts["model-stubs"] == "python -m imednet.models.engine --check"
+    assert lint_scripts["model-typecheck"] == "python -m imednet.models.engine --typecheck"
+    assert "model-stubs" in lint_scripts["all"]
+    assert "model-typecheck" in lint_scripts["all"]
     assert lint_scripts["typos-check"] == "typos --force-exclude {args:.}"
     assert "--diff" not in lint_scripts["typos-check"]
     assert lint_scripts["secrets"] == (
@@ -267,6 +290,12 @@ def _assert_guardrail_contract(
     assert "--ignore-vuln" not in quality_joined
     assert "UV_NO_CONFIG" not in quality_joined
     assert "uv run mypy packages examples tests/typing/endpoint_contracts.py" in quality_joined
+    assert "uv run python -m imednet.models.engine --check" in quality_joined
+    assert quality_joined.count("imednet.models.engine --check") == 1
+    assert "uv run python -m imednet.models.engine --typecheck" in quality_joined
+    assert quality_joined.count("imednet.models.engine --typecheck") == 1
+    assert "ModelEngine.generate_stubs" not in quality_joined
+    assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
 
     for job_id, job in jobs.items():
         _assert_job_timeout_minutes(f"main.yml:{job_id}", job)
@@ -506,11 +535,16 @@ def test_odm_emitter_uses_only_xml_building_operations():
 def test_ci_quality_job_verifies_model_type_stubs():
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text())
     steps = pipeline["jobs"]["quality"]["steps"]
+    quality_joined = "\n".join(s.get("run", "") for s in steps if "run" in s)
     assert any(
-        "ModelEngine.generate_stubs" in s.get("run", "")
-        and "git diff --exit-code packages/core/src/imednet/models/" in s.get("run", "")
+        "uv run python -m imednet.models.engine --check" in s.get("run", "")
+        and "uv run python -m imednet.models.engine --typecheck" in s.get("run", "")
         for s in steps
     )
+    assert quality_joined.count("imednet.models.engine --check") == 1
+    assert quality_joined.count("imednet.models.engine --typecheck") == 1
+    assert "ModelEngine.generate_stubs" not in quality_joined
+    assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
 
 
 def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
@@ -962,6 +996,73 @@ def _mutate_ci_quality_requirements_txt_audit(
             )
 
 
+def _mutate_missing_verify_static_model_check(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
+        "python -m imednet.models.engine --check"
+    )
+
+
+def _mutate_missing_verify_static_model_typecheck(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
+        "python -m imednet.models.engine --typecheck"
+    )
+
+
+def _mutate_missing_lint_all_model_check(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("model-stubs")
+
+
+def _mutate_missing_lint_all_model_typecheck(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("model-typecheck")
+
+
+def _mutate_missing_pre_commit_model_stubs_hook(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    local_repo["hooks"] = [h for h in local_repo["hooks"] if h["id"] != "check-model-stubs"]
+
+
+def _mutate_unscoped_pre_commit_model_stubs_hook(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    hook = next(h for h in local_repo["hooks"] if h["id"] == "check-model-stubs")
+    hook["files"] = r"^.*\.py$"
+
+
+def _mutate_duplicate_stub_check_in_quality(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["quality"]["steps"].append(
+        {
+            "run": (
+                'uv run python -c "from imednet.models.engine import ModelEngine; '
+                "ModelEngine.generate_stubs('packages/core/src/imednet/models')\"\n"
+                "git diff --exit-code packages/core/src/imednet/models/"
+            )
+        }
+    )
+
+
+def _mutate_missing_quality_model_typecheck(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    for step in pipeline["jobs"]["quality"]["steps"]:
+        if "run" in step and "--typecheck" in step["run"]:
+            step["run"] = step["run"].replace(
+                "uv run python -m imednet.models.engine --typecheck", ""
+            )
+
+
 def _mutate_missing_job_timeout(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -1008,6 +1109,14 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_lint_audit_ignore_vuln,
         _mutate_lint_all_missing_audit,
         _mutate_ci_quality_requirements_txt_audit,
+        _mutate_missing_verify_static_model_check,
+        _mutate_missing_verify_static_model_typecheck,
+        _mutate_missing_lint_all_model_check,
+        _mutate_missing_lint_all_model_typecheck,
+        _mutate_missing_pre_commit_model_stubs_hook,
+        _mutate_unscoped_pre_commit_model_stubs_hook,
+        _mutate_duplicate_stub_check_in_quality,
+        _mutate_missing_quality_model_typecheck,
         _mutate_legacy_ruff_hook_id,
         _mutate_up038_ignore,
         _mutate_mutating_typos_hook,

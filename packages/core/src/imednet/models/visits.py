@@ -11,6 +11,7 @@ from imednet.models.base import ImednetBaseModel
 from imednet.models.engine import ModelEngine
 
 
+@ModelEngine.register
 class Visit(ImednetBaseModel):
     """A specific instance of a subject visiting a site (or equivalent event)."""
 
@@ -42,7 +43,5 @@ class Visit(ImednetBaseModel):
                 return cleaned
         return data
 
-
-Visit = ModelEngine.get_model('Visit', Visit)
 
 __all__ = ["Visit"]

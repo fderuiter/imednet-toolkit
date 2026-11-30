@@ -118,6 +118,7 @@ def validate_record_transition(
     )
 
 
+@ModelEngine.register
 class Keyword(ImednetBaseModel):
     """A keyword or tag associated with a record."""
 
@@ -127,9 +128,7 @@ class Keyword(ImednetBaseModel):
     date_added: datetime | None = Field(default=None, alias="dateAdded")
 
 
-Keyword = ModelEngine.get_model('Keyword', Keyword)
-
-
+@ModelEngine.register
 class Record(ImednetBaseModel):
     """A data record for a subject, form, and visit."""
 
@@ -193,9 +192,6 @@ class Record(ImednetBaseModel):
             entity_label="Record",
             status_field="record_status",
         )
-
-
-Record = ModelEngine.get_model('Record', Record)
 
 
 class RecordJobResponse(ImednetBaseModel):

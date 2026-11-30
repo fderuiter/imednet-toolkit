@@ -74,7 +74,7 @@ To install the lightweight pre-commit hooks for automatic formatting, lint fixes
 pre-commit install
 ```
 
-Our pre-commit configuration is optimized for developer velocity: hooks execute in <1.5s on staged files only (`ruff-format`, `ruff-check --fix`, non-mutating `typos --force-exclude`, `detect-secrets`, root sanitization). Slower, whole-codebase checks (`mypy`, `pytest`, `pylint-sim`, `vulture`, `pip-audit`) are reserved for pre-PR verification and CI.
+Our pre-commit configuration is optimized for developer velocity: hooks execute in <1.5s on staged files only (`ruff-format`, `ruff-check --fix`, non-mutating `typos --force-exclude`, `detect-secrets`, root sanitization, and model-scoped `python -m imednet.models.engine --check`). Slower, whole-codebase checks (`mypy`, `python -m imednet.models.engine --typecheck`, `pytest`, `pylint-sim`, `vulture`, `pip-audit`) are reserved for pre-PR verification and CI.
 
 ## Issue reporting and triage
 The repository uses a documented issue operating model for intake, prioritization,
@@ -93,6 +93,8 @@ Run before committing (works across Python 3.11.5, 3.12, and 3.13 without requir
 
 ```bash
 uvx pre-commit run --all-files
+uv run python -m imednet.models.engine --check
+uv run python -m imednet.models.engine --typecheck
 hatch run verify
 uvx hatch run quality:all
 hatch run docs
@@ -123,7 +125,7 @@ Strict static typing (`strict = true` in `[tool.mypy]`) is enforced across all f
 
 ### Typing rules
 - Keep `[tool.mypy]` `strict = true` across all five workspace packages, examples, and endpoint contracts (`uv run mypy packages examples tests/typing/endpoint_contracts.py`).
-- `imednet.models.*` and `imednet.errors.*` additionally retain explicit strict overrides and generated `.pyi` stub parity (`uv run python -m imednet.models.engine --check`).
+- `imednet.models.*` and `imednet.errors.*` additionally retain explicit strict overrides, generated `.pyi` stub parity (`uv run python -m imednet.models.engine --check`), and unshadowed stub-free model body checking (`uv run python -m imednet.models.engine --typecheck`).
 - `ignore_missing_imports` must stay scoped only to third-party modules that do not ship complete typing information, and `disallow_subclassing_any = false` is scoped solely to `apache_airflow_providers_imednet.*` for untyped Airflow base classes.
 - CI enforces strict `mypy` across all five packages so typing regressions cannot land.
 

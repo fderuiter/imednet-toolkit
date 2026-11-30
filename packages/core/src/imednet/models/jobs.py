@@ -234,6 +234,7 @@ def validate_job_transition(
     return True
 
 
+@ModelEngine.register
 class Job(ImednetBaseModel):
     """Represents an asynchronous background job."""
 
@@ -278,9 +279,7 @@ class Job(ImednetBaseModel):
         return self.state in FAILED_JOB_STATES if self.state else False
 
 
-Job = ModelEngine.get_model('Job', Job)
-
-
+@ModelEngine.register
 class JobStatus(Job):
     """Extended job information returned when polling."""
 
@@ -551,8 +550,6 @@ class JobStatus(Job):
             self.is_terminal and ((failed is not None and failed > 0) or bool(self.result_error))
         )
 
-
-JobStatus = ModelEngine.get_model('JobStatus', JobStatus)
 
 __all__ = [
     "ACTIVE_JOB_STATES",

@@ -65,6 +65,7 @@ def is_site_enrollment_eligible(value: SiteEnrollmentStatus | str | None) -> boo
     )
 
 
+@ModelEngine.register
 class Site(ImednetBaseModel):
     """A site participating in a study."""
 
@@ -93,8 +94,6 @@ class Site(ImednetBaseModel):
         """Alias for :attr:`is_enrollment_open`."""
         return is_site_enrollment_eligible(self.site_enrollment_status)
 
-
-Site = ModelEngine.get_model('Site', Site)
 
 __all__ = [
     "ELIGIBLE_SITE_ENROLLMENT_STATUSES",

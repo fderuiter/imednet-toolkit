@@ -9,15 +9,20 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import types
+from collections.abc import Callable
 from enum import Enum
-from typing import Any, ClassVar, TypeVar, Union, get_args, get_origin
+from typing import Any, ClassVar, TypeVar, Union, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel, Field, create_model
 
 from imednet.models.base import ImednetBaseModel
 from imednet.models.contract import APIContract, ContractBuilder
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 _CONTRACT_CACHE: APIContract | None = None
 _SKIP_STUB_FILES = frozenset({"__init__.py", "engine.py", "contract.py"})
@@ -190,6 +195,31 @@ def _extract_get_model_call(stmt: ast.stmt) -> tuple[str, str, str | None] | Non
             if kw.arg == "base_cls" and isinstance(kw.value, ast.Name):
                 base_name = kw.value.id
     return (target.id, model_name, base_name)
+
+
+def _is_model_engine_register_decorator(dec: ast.expr) -> bool:
+    """Return True if *dec* represents ``@ModelEngine.register`` or ``@ModelEngine.register(...)``."""
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    return (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "ModelEngine"
+        and target.attr == "register"
+    )
+
+
+def _extract_register_target(cls_node: ast.ClassDef) -> tuple[str, str, str | None] | None:
+    """Extract ``(target_name, model_name, None)`` from a ``@ModelEngine.register`` class."""
+    for dec in cls_node.decorator_list:
+        if not _is_model_engine_register_decorator(dec):
+            continue
+        if isinstance(dec, ast.Call) and dec.args:
+            first_arg = dec.args[0]
+            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                return (cls_node.name, first_arg.value, None)
+            continue
+        return (cls_node.name, cls_node.name, None)
+    return None
 
 
 def _extract_docstring(stmt: ast.stmt) -> str | None:
@@ -936,6 +966,39 @@ class ModelEngine:
 
         return ImednetBaseModel
 
+    @overload
+    @classmethod
+    def register(cls, model_or_name: type[_ModelT]) -> type[_ModelT]: ...
+
+    @overload
+    @classmethod
+    def register(cls, model_or_name: str) -> Callable[[type[_ModelT]], type[_ModelT]]: ...
+
+    @classmethod
+    def register(
+        cls,
+        model_or_name: type[_ModelT] | str,
+    ) -> type[_ModelT] | Callable[[type[_ModelT]], type[_ModelT]]:
+        """Register and enrich a static model class with dynamic contract fields.
+
+        Args:
+            model_or_name: Either the model class being decorated directly or a
+                contract model name string.
+
+        Returns:
+            The dynamically enriched Pydantic model subclass, or a class decorator
+            when ``model_or_name`` is a contract name string.
+        """
+        if isinstance(model_or_name, str):
+            model_name = model_or_name
+
+            def _decorator(target_cls: type[_ModelT]) -> type[_ModelT]:
+                return cast("type[_ModelT]", cls.get_model(model_name, target_cls))
+
+            return _decorator
+
+        return cast("type[_ModelT]", cls.get_model(model_or_name.__name__, model_or_name))
+
     @classmethod
     def get_model(
         cls,
@@ -1048,7 +1111,11 @@ class ModelEngine:
                 bases_list.append(f"**{_format_expr(kw.value)}")
 
         bases_str = f"({', '.join(bases_list)})" if bases_list else ""
-        header_lines = [f"@{_format_expr(dec)}" for dec in cls_node.decorator_list]
+        header_lines = [
+            f"@{_format_expr(dec)}"
+            for dec in cls_node.decorator_list
+            if not _is_model_engine_register_decorator(dec)
+        ]
         header = f"class {cls_node.name}{bases_str}:"
 
         is_enum = _is_enum_class(cls_node)
@@ -1153,6 +1220,10 @@ class ModelEngine:
             extracted = _extract_get_model_call(stmt)
             if extracted is not None:
                 model_targets.append(extracted)
+            elif isinstance(stmt, ast.ClassDef):
+                registered = _extract_register_target(stmt)
+                if registered is not None:
+                    model_targets.append(registered)
 
         class_names_in_ast = {stmt.name for stmt in tree.body if isinstance(stmt, ast.ClassDef)}
         if not model_targets and (
@@ -1307,29 +1378,62 @@ class ResourceRegistry:
         return list(model.model_fields.keys())
 
 
-def _run_cli(argv: list[str] | None = None) -> int:
-    """Generate or verify `.pyi` model stubs from the command line."""
-    import argparse
+def _default_models_dir() -> str:
+    """Resolve default models directory, preferring workspace source checkout when present."""
+    workspace_models = os.path.abspath(os.path.join("packages", "core", "src", "imednet", "models"))
+    if os.path.isdir(workspace_models):
+        return workspace_models
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _resolve_pyproject_toml(target_dir: str) -> str:
+    """Locate the repository ``pyproject.toml`` containing ``[tool.mypy]`` configuration."""
+    if os.path.isfile("pyproject.toml"):
+        with open("pyproject.toml", encoding="utf-8") as f:
+            if "[tool.mypy]" in f.read():
+                return "pyproject.toml"
+
+    seen: set[str] = set()
+    for start in (target_dir, os.path.dirname(os.path.abspath(__file__))):
+        current = os.path.abspath(start)
+        while current and current not in seen:
+            seen.add(current)
+            candidate = os.path.join(current, "pyproject.toml")
+            if os.path.isfile(candidate):
+                with open(candidate, encoding="utf-8") as f:
+                    if "[tool.mypy]" in f.read():
+                        return candidate
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    return "pyproject.toml"
+
+
+def _rewrite_staged_mypy_output(text: str, staged_pkg_dir: str) -> str:
+    """Rewrite staged temporary overlay paths in ``mypy`` diagnostics to repository paths."""
+    if not text:
+        return text
+    rewritten = text
+    candidates: list[str] = []
+    for raw_pkg in (staged_pkg_dir, os.path.realpath(staged_pkg_dir)):
+        for variant in (raw_pkg, raw_pkg.replace("\\", "/")):
+            trimmed = variant.rstrip("/\\")
+            if trimmed and trimmed not in candidates:
+                candidates.append(trimmed)
+
+    for pkg_prefix in candidates:
+        for sep in (os.sep, "/"):
+            models_prefix = f"{pkg_prefix}{sep}models{sep}"
+            rewritten = rewritten.replace(models_prefix, "packages/core/src/imednet/models/")
+            root_prefix = f"{pkg_prefix}{sep}"
+            rewritten = rewritten.replace(root_prefix, "packages/core/src/imednet/")
+    return rewritten
+
+
+def _check_stubs(target_dir: str) -> int:
+    """Verify committed ``.pyi`` stubs in *target_dir* match freshly rendered stubs."""
     import difflib
-
-    parser = argparse.ArgumentParser(description="Generate or verify iMedNet model `.pyi` stubs.")
-    parser.add_argument(
-        "output_dir",
-        nargs="?",
-        default=os.path.dirname(os.path.abspath(__file__)),
-        help="Directory containing dynamic model `.py` modules.",
-    )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Verify committed `.pyi` stubs match freshly generated stubs without modifying files.",
-    )
-    args = parser.parse_args(argv)
-    target_dir = os.path.abspath(args.output_dir)
-
-    if not args.check:
-        ModelEngine.generate_stubs(target_dir)
-        return 0
 
     generated: dict[str, list[str]] = {}
     for py_file in sorted(glob.glob(os.path.join(target_dir, "*.py"))):
@@ -1368,7 +1472,140 @@ def _run_cli(argv: list[str] | None = None) -> int:
             )
             sys.stderr.writelines(diff)
 
-    return 1 if drift else 0
+    if drift:
+        sys.stderr.write(
+            "Model `.pyi` stubs are out of date. "
+            "Run `uv run python -m imednet.models.engine` to regenerate them.\n"
+        )
+        return 1
+    return 0
+
+
+def _typecheck_models(target_dir: str) -> int:
+    """Stage a stub-free ``imednet`` overlay under ``MYPYPATH`` and run strict ``mypy``."""
+    try:
+        from mypy import api as mypy_api
+    except ImportError:
+        sys.stderr.write("mypy is required to run `python -m imednet.models.engine --typecheck`.\n")
+        return 1
+
+    target_abs = os.path.abspath(target_dir)
+    if not os.path.isdir(target_abs) or not glob.glob(os.path.join(target_abs, "*.py")):
+        sys.stderr.write(f"No model `.py` files found in {target_abs}\n")
+        return 1
+
+    candidate_parent = os.path.dirname(target_abs)
+    if (
+        os.path.basename(target_abs) == "models"
+        and os.path.basename(candidate_parent) == "imednet"
+        and os.path.isfile(os.path.join(candidate_parent, "__init__.py"))
+    ):
+        base_pkg_dir = candidate_parent
+        custom_models_overlay = False
+    else:
+        workspace_pkg = os.path.abspath(os.path.join("packages", "core", "src", "imednet"))
+        base_pkg_dir = (
+            workspace_pkg
+            if os.path.isdir(workspace_pkg)
+            else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        )
+        custom_models_overlay = True
+
+    config_file = _resolve_pyproject_toml(target_abs)
+    config_root = os.path.dirname(os.path.abspath(config_file))
+
+    with tempfile.TemporaryDirectory(prefix="imednet_models_typecheck_") as tmp_dir:
+        staged_pkg_dir = os.path.join(tmp_dir, "imednet")
+        shutil.copytree(
+            base_pkg_dir,
+            staged_pkg_dir,
+            ignore=shutil.ignore_patterns("*.pyi", "__pycache__"),
+        )
+        staged_models_dir = os.path.join(staged_pkg_dir, "models")
+        if custom_models_overlay:
+            shutil.rmtree(staged_models_dir)
+            shutil.copytree(
+                target_abs,
+                staged_models_dir,
+                ignore=shutil.ignore_patterns("*.pyi", "__pycache__"),
+            )
+            staged_init = os.path.join(staged_models_dir, "__init__.py")
+            source_init = os.path.join(base_pkg_dir, "models", "__init__.py")
+            if not os.path.isfile(staged_init) and os.path.isfile(source_init):
+                shutil.copy2(source_init, staged_init)
+
+        staged_py_files = sorted(glob.glob(os.path.join(staged_models_dir, "*.py")))
+
+        cache_dir = os.path.join(config_root, ".mypy_cache", "stubfree_models")
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+        except OSError:
+            cache_dir = os.path.join(tmp_dir, ".mypy_cache")
+
+        prev_mypypath = os.environ.get("MYPYPATH")
+        os.environ["MYPYPATH"] = (
+            f"{tmp_dir}{os.pathsep}{prev_mypypath}" if prev_mypypath else tmp_dir
+        )
+        try:
+            stdout, stderr, exit_code = mypy_api.run(
+                [
+                    "--config-file",
+                    config_file,
+                    "--follow-imports=silent",
+                    "--cache-dir",
+                    cache_dir,
+                    *staged_py_files,
+                ]
+            )
+        finally:
+            if prev_mypypath is None:
+                os.environ.pop("MYPYPATH", None)
+            else:
+                os.environ["MYPYPATH"] = prev_mypypath
+
+        if stdout:
+            sys.stdout.write(_rewrite_staged_mypy_output(stdout, staged_pkg_dir))
+        if stderr:
+            sys.stderr.write(_rewrite_staged_mypy_output(stderr, staged_pkg_dir))
+        return exit_code
+
+
+def _run_cli(argv: list[str] | None = None) -> int:
+    """Generate, verify, or type-check iMedNet model modules from the command line."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Generate, verify, or type-check iMedNet model `.pyi` stubs and `.py` bodies."
+    )
+    parser.add_argument(
+        "output_dir",
+        nargs="?",
+        default=None,
+        help="Directory containing dynamic model `.py` modules.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify committed `.pyi` stubs match freshly generated stubs without modifying files.",
+    )
+    parser.add_argument(
+        "--typecheck",
+        action="store_true",
+        help="Stage a stub-free `imednet` overlay under `MYPYPATH` and run strict `mypy` on models.",
+    )
+    args = parser.parse_args(argv)
+    target_dir = os.path.abspath(args.output_dir or _default_models_dir())
+
+    if not args.check and not args.typecheck:
+        ModelEngine.generate_stubs(target_dir)
+        return 0
+
+    exit_code = 0
+    if args.check and _check_stubs(target_dir) != 0:
+        exit_code = 1
+    if args.typecheck and _typecheck_models(target_dir) != 0:
+        exit_code = 1
+    return exit_code
 
 
 if __name__ == "__main__":

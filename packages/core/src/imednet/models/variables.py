@@ -8,6 +8,7 @@ from imednet.models.base import ImednetBaseModel
 from imednet.models.engine import ModelEngine
 
 
+@ModelEngine.register
 class Variable(ImednetBaseModel):
     """Definition of a data field (question) on a form."""
 
@@ -15,7 +16,5 @@ class Variable(ImednetBaseModel):
     variable_oid: str | None = Field(default=None, alias="variableOid")
     required: bool | str | None = Field(default=None, alias="required")
 
-
-Variable = ModelEngine.get_model('Variable', Variable)
 
 __all__ = ["Variable"]
