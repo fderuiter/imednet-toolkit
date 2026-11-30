@@ -20,6 +20,8 @@ Before proposing any code change, execute and pass all CI quality gates locally.
       hatch run ruff format --check .
       hatch run ruff check .
       hatch run typos --force-exclude .
+      hatch run python -m imednet.models.engine --check
+      hatch run python -m imednet.models.engine --typecheck
       hatch run mypy packages/core/src/imednet
       hatch run mypy packages/plugins-workflows/src/imednet_workflows
       hatch run mypy packages/providers-airflow/src/apache_airflow_providers_imednet
@@ -46,8 +48,10 @@ Canonical tasks
 ---------------
 
 ``pyproject.toml`` defines ``hatch run verify-static`` (format, lint,
-non-mutating ``typos --force-exclude .`` spell checking, and the
-typing targets), ``hatch run verify-tests`` (offline workspace tests and
+non-mutating ``typos --force-exclude .`` spell checking, ``ModelEngine``
+``.pyi`` stub parity via ``python -m imednet.models.engine --check``,
+stub-free model body checking via ``python -m imednet.models.engine --typecheck``,
+and the typing targets), ``hatch run verify-tests`` (offline workspace tests and
 90% coverage), ``hatch run docs`` (strict documentation checks), and
 ``hatch run validate-package-consumption`` (isolated clean-venv wheel,
 PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
@@ -63,10 +67,11 @@ no real credentials or live EDC access are required. Run pre-commit first and
 ``uvx hatch run quality:all`` as well for the full-workspace formatting, Ruff,
 non-mutating ``typos --force-exclude``, and ``detect-secrets`` checks alongside the package-scoped
 security, dead-code, and similarity gates. In CI, the ``pre-commit`` job executes
-``ruff-check``, ``ruff-format``, non-mutating ``typos --force-exclude``, and
-``detect-secrets`` once per workflow run; after ``plan``, ``quality`` (``pip-audit``,
-``semgrep``, ``vulture``, ``pylint`` similarity/duplication, strict ``mypy``, and
-``ModelEngine`` stub parity; skipped only on ``docs/``, ``.agents/``, or ``*.md``
+``ruff-check``, ``ruff-format``, non-mutating ``typos --force-exclude``,
+``detect-secrets``, and scoped ``imednet.models.engine --check`` once per workflow run;
+after ``plan``, ``quality`` (``pip-audit``, ``semgrep``, ``vulture``, ``pylint``
+similarity/duplication, strict ``mypy``, and non-mutating ``imednet.models.engine --check``
+plus ``--typecheck``; skipped only on ``docs/``, ``.agents/``, or ``*.md``
 diffs), ``build``, ``docs``, ``fuzzing``, and ``integration-sandbox`` run in
 parallel, followed by ``test`` package/Python matrix shards (covering all non-live
 ``pytest`` items at ``>=90%`` coverage) and ``validate-package-consumption``, with

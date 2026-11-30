@@ -179,6 +179,7 @@ def calculate_legacy_status(query_comments: list[Any] | None) -> QueryStatus:
     return QueryStatus.OPEN
 
 
+@ModelEngine.register
 class QueryComment(ImednetBaseModel):
     """A comment or response within a data query thread."""
 
@@ -190,9 +191,7 @@ class QueryComment(ImednetBaseModel):
     date: str | None = Field(default=None, alias="date")
 
 
-QueryComment = ModelEngine.get_model('QueryComment', QueryComment)
-
-
+@ModelEngine.register
 class Query(ImednetBaseModel):
     """Represents a data query (discrepancy) raised on a record."""
 
@@ -245,8 +244,6 @@ class Query(ImednetBaseModel):
                 return
         super().__setattr__(name, value)
 
-
-Query = ModelEngine.get_model('Query', Query)
 
 __all__ = [
     "ALLOWED_QUERY_TRANSITIONS",

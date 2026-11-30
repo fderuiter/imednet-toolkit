@@ -27,6 +27,7 @@ def _normalize_role_timestamp(v: Any) -> Any:
     return v
 
 
+@ModelEngine.register
 class Role(ImednetBaseModel):
     """A role assigned to a user within a study or community."""
 
@@ -47,13 +48,13 @@ class Role(ImednetBaseModel):
         return _normalize_role_timestamp(v)
 
 
-Role = ModelEngine.get_model('Role', Role)
-
-
+@ModelEngine.register
 class User(ImednetBaseModel):
     """A user account in the system."""
 
     roles: list[Role] | None = Field(default_factory=list[Role], alias="roles")
+    first_name: str | None = Field(default=None, alias="firstName")
+    last_name: str | None = Field(default=None, alias="lastName")
 
     @property
     def name(self) -> str:
@@ -64,7 +65,5 @@ class User(ImednetBaseModel):
         # will strip extra spaces if either is empty
         return " ".join(filter(None, (self.first_name, self.last_name)))
 
-
-User = ModelEngine.get_model('User', User)
 
 __all__ = ["Role", "User"]

@@ -52,3 +52,9 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+      - id: check-model-stubs
+        name: Verify Model Type Stubs
+        entry: uv run --locked --inexact --no-default-groups --package imednet python -m imednet.models.engine --check
+        language: system
+        pass_filenames: false
+        files: ^(packages/core/src/imednet/models/.*\.pyi?|(packages/core/src/imednet/resources/)?imednet\.postman_collection\.json)$

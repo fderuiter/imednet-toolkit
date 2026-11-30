@@ -118,6 +118,7 @@ def validate_subject_transition(
     )
 
 
+@ModelEngine.register
 class SubjectKeyword(ImednetBaseModel):
     """A keyword or tag associated with a subject."""
 
@@ -127,9 +128,7 @@ class SubjectKeyword(ImednetBaseModel):
     date_added: datetime | None = Field(default=None, alias="dateAdded")
 
 
-SubjectKeyword = ModelEngine.get_model('SubjectKeyword', SubjectKeyword)
-
-
+@ModelEngine.register
 class Subject(ImednetBaseModel):
     """A subject (participant) in a study, with status and site info."""
 
@@ -195,8 +194,6 @@ class Subject(ImednetBaseModel):
             status_field="subject_status",
         )
 
-
-Subject = ModelEngine.get_model('Subject', Subject)
 
 __all__ = [
     "ALLOWED_SUBJECT_TRANSITIONS",
