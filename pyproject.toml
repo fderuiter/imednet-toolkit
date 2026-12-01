@@ -295,6 +295,7 @@ all = [
 
 [tool.hatch.envs.lint.env-vars]
 PYTHONPATH = "packages/core/src"
+MYPY_CACHE_DIR = ".mypy_cache/lint"
 
 
 [tool.hatch.envs.duplication]

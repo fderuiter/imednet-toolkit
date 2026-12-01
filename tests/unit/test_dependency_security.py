@@ -386,6 +386,7 @@ def test_workspace_audits_forbid_ignore_vuln_and_uv_no_config(
         wf_text = wf_path.read_text(encoding="utf-8")
         assert "--ignore-vuln" not in wf_text, wf_path
         assert "UV_NO_CONFIG" not in wf_text, wf_path
+        assert "requirements-txt" not in wf_text, wf_path
 
     assert audit_dependencies.main(["--ignore-vuln", "CVE-2026-0001"]) == 1
     assert "--ignore-vuln is forbidden" in capsys.readouterr().err

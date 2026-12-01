@@ -3,7 +3,8 @@ Security audit policy
 
 Run ``uv run python scripts/audit_dependencies.py`` (invoked locally by
 ``hatch run lint:all`` and ``uvx hatch run quality:all``, and in CI by the
-``quality`` gate in ``.github/workflows/main.yml``) to export ``uv.lock`` via
+``quality`` gate in ``.github/workflows/main.yml`` and the ``verify-quality``
+gate in ``.github/workflows/release.yml``) to export ``uv.lock`` via
 ``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``
 into an OS temporary directory and audit every external package with
 ``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv --timeout 60 -f json``.
@@ -94,8 +95,9 @@ Isolated Semgrep scanner environment
 Semgrep 1.185.0 pins ``mcp==1.29.0`` and ``opentelemetry-api~=1.37.0`` upstream.
 Those vendor pins belong strictly to the static code scanner, not to the shipped
 SDK, workflow plugins, documentation dependencies, or Hatch ``lint`` environment.
-Both local Hatch verification (``semgrep-check`` in ``pyproject.toml``) and the
-CI ``quality`` job isolate Semgrep inside an ephemeral ``uvx`` tool environment:
+Local Hatch verification (``semgrep-check`` in ``pyproject.toml``), the CI
+``quality`` job, and the release ``verify-quality`` job isolate Semgrep inside
+an ephemeral ``uvx`` tool environment:
 
 .. code-block:: bash
 
@@ -133,9 +135,9 @@ MCP server or enable affected server features, and never installs Semgrep's
 transitive dependencies into workspace or Hatch environments. Do not use scanner
 tool environments to host services or deploy application code.
 
-Upgrade the ``semgrep==1.185.0`` pin in ``pyproject.toml`` and
-``.github/workflows/main.yml`` when upstream releases compatible constraints, and
-rerun the complete quality gate. Do not force incompatible transitive versions or
+Upgrade the ``semgrep==1.185.0`` pin in ``pyproject.toml``,
+``.github/workflows/main.yml``, and ``.github/workflows/release.yml`` when
+upstream releases compatible constraints, and rerun the complete quality gate. Do not force incompatible transitive versions or
 add ``--ignore-vuln`` flags to workspace audits.
 
 Upstream evidence:

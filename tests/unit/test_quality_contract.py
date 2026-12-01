@@ -117,7 +117,9 @@ def _assert_guardrail_contract(
     lint_deps = lint_env["dependencies"]
 
     assert "python" not in lint_env
-    assert "UV_NO_CONFIG" not in lint_env.get("env-vars", {})
+    lint_env_vars = lint_env.get("env-vars", {})
+    assert "UV_NO_CONFIG" not in lint_env_vars
+    assert lint_env_vars.get("MYPY_CACHE_DIR") == ".mypy_cache/lint"
     assert not any(
         d == "semgrep" or d.startswith(("semgrep==", "semgrep>", "semgrep<", "semgrep~"))
         for d in lint_deps
@@ -1073,6 +1075,12 @@ def _mutate_missing_quality_model_typecheck(
             )
 
 
+def _mutate_lint_shared_mypy_cache(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"].setdefault("env-vars", {}).pop("MYPY_CACHE_DIR", None)
+
+
 def _mutate_missing_job_timeout(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -1139,6 +1147,7 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_quality_all_packages_arg,
         _mutate_widened_mypy_scope,
         _mutate_global_mypy_path,
+        _mutate_lint_shared_mypy_cache,
         _mutate_reintroduced_global_lint,
         _mutate_pre_commit_pip_install,
         _mutate_pre_commit_unpinned_uvx,
@@ -1313,13 +1322,39 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     quality_runs = "\n".join(
         s.get("run", "") for s in main_wf["jobs"]["quality"]["steps"] if "run" in s
     )
-    for pinned_tool in (
-        '"pip-audit==',
-        '"semgrep==',
-        '"vulture==',
-        '"pylint==',
+    release_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    )
+    release_quality_runs = "\n".join(
+        s.get("run", "") for s in release_wf["jobs"]["verify-quality"]["steps"] if "run" in s
+    )
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    pip_audit_pin = next(d for d in lint_deps if d.startswith("pip-audit=="))
+    semgrep_pin_match = re.search(
+        r'"(semgrep==\d+\.\d+\.\d+)"',
+        project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"],
+    )
+    assert semgrep_pin_match is not None
+    semgrep_pin = semgrep_pin_match.group(1)
+
+    for job_label, run_script in (
+        ("main.yml:quality", quality_runs),
+        ("release.yml:verify-quality", release_quality_runs),
     ):
-        assert pinned_tool in quality_runs, f"Missing pinned {pinned_tool} in quality job"
+        assert "scripts/audit_dependencies.py" in run_script, job_label
+        assert f'"{pip_audit_pin}"' in run_script, job_label
+        assert f'"{semgrep_pin}"' in run_script, job_label
+        assert "requirements-txt" not in run_script, job_label
+        assert "--ignore-vuln" not in run_script, job_label
+        assert "UV_NO_CONFIG" not in run_script, job_label
+        for pinned_tool in (
+            '"pip-audit==',
+            '"semgrep==',
+            '"vulture==',
+            '"pylint==',
+        ):
+            assert pinned_tool in run_script, f"Missing pinned {pinned_tool} in {job_label}"
 
 
 @pytest.mark.parametrize("bad_timeout", [None, 0, -5, 61, 360, "15", True, 15.5])
