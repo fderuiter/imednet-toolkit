@@ -220,6 +220,7 @@ def _assert_guardrail_contract(
     assert semgrep_match is not None
     semgrep_version = semgrep_match.group(1)
     assert lint_scripts["mypy-check"] == "mypy {args:packages}"
+    assert "mypy_path" not in project["tool"]["mypy"]
     for pkg_scoped_task in ("semgrep-check", "vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
@@ -740,6 +741,10 @@ def _mutate_widened_mypy_scope(project: dict, hooks: dict, typos_cfg: dict, pipe
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"] = "mypy {args:.}"
 
 
+def _mutate_global_mypy_path(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["mypy"]["mypy_path"] = ["packages/core/src"]
+
+
 def _mutate_reintroduced_global_lint(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -1128,6 +1133,7 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_package_scoped_fmt,
         _mutate_quality_all_packages_arg,
         _mutate_widened_mypy_scope,
+        _mutate_global_mypy_path,
         _mutate_reintroduced_global_lint,
         _mutate_pre_commit_pip_install,
         _mutate_pre_commit_unpinned_uvx,

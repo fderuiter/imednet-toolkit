@@ -78,13 +78,6 @@ strict = true
 warn_unused_ignores = false
 warn_redundant_casts = false
 plugins = []
-mypy_path = [
-    "packages/core/src",
-    "packages/plugins-workflows/src",
-    "packages/providers-airflow/src",
-    "packages/plugins-sinks/src",
-    "packages/plugins-tui/src",
-]
 files = [
     "packages/core/src/imednet",
     "packages/plugins-workflows/src/imednet_workflows",
