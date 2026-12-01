@@ -54,9 +54,14 @@ stub-free model body checking via ``python -m imednet.models.engine --typecheck`
 and the typing targets), ``hatch run verify-tests`` (offline workspace tests and
 90% coverage), ``hatch run docs`` (strict documentation checks), and
 ``hatch run validate-package-consumption`` (isolated clean-venv wheel,
-PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
-optional-dependency smoke checks across all workspace packages and 21 extras;
-pass ``--wheel-dir <dir>`` to reuse prebuilt wheels). Set ``IMEDNET_TEST_WHEELS=1``
+tightened internal ``Requires-Dist`` bounds, ``imednet.spi`` AST lower-bound
+and published plugin tag compatibility, PEP 561 ``py.typed`` /
+``mypy --strict`` consumer typing, and optional-dependency smoke checks across
+all workspace packages and 21 extras; pass ``--wheel-dir <dir>`` to reuse
+prebuilt wheels, or run ``python scripts/tighten_dependencies.py --verify-wheels <dir>``
+and ``python scripts/validate_package_consumption.py --verify-release --wheel-dir <dir>``
+directly to inspect built release wheel ``METADATA`` and ``imednet.spi`` tag
+compatibility). Set ``IMEDNET_TEST_WHEELS=1``
 after installing built wheels into ``.venv`` to replicate CI wheel-mode ``pytest`` runs.
 ``hatch run verify`` runs ``verify-static`` and ``verify-tests`` in order; the
 Pipeline ``docs`` job runs ``uv run python scripts/build_docs.py`` once on the
