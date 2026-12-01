@@ -182,7 +182,7 @@ async def test_async_poll_job_strips_credentials_on_cross_origin_s3_result_url(
         transport=httpx.MockTransport(handler),
     ) as sdk:
         # Default async SDK polling does not fetch unbacked resultUrl
-        default_summary = await sdk.async_poll_jobs("STUDY1", ["BATCH-1"], interval=0, timeout=5)
+        default_summary = await sdk.poll_jobs("STUDY1", ["BATCH-1"], interval=0, timeout=5)
         assert default_summary.all_successful is True
         assert default_summary.results["BATCH-1"].results is None
         assert captured_s3_headers == []
@@ -885,7 +885,7 @@ async def test_external_result_url_503s_and_local_nan_errors_keep_edc_circuit_br
 
         assert async_sdk._async_client._circuit_breaker.state == CircuitState.CLOSED
         assert async_sdk._async_client._circuit_breaker.consecutive_failures == 0
-        async_studies = await async_sdk.async_get_studies()
+        async_studies = await async_sdk.get_studies()
         assert len(async_studies) == 1
         assert async_studies[0].study_key == "STUDY1"
 

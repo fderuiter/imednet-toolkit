@@ -11,8 +11,8 @@ Single-Job Polling
 ------------------
 
 ``ImednetSDK`` provides a convenience method ``poll_job`` that blocks until a
-single ``Job`` finishes. ``AsyncImednetSDK`` exposes ``async_poll_job`` for
-asynchronous callers:
+single ``Job`` finishes. ``AsyncImednetSDK`` exposes ``poll_job`` as an
+awaitable coroutine for asynchronous callers:
 
 .. testcode::
 
@@ -25,7 +25,7 @@ asynchronous callers:
    # Asynchronous single-Job polling
    async def wait_async() -> None:
        async with AsyncImednetSDK() as async_sdk:
-           await async_sdk.async_poll_job("STUDY", "BATCH", interval=0.05, timeout=10)
+           await async_sdk.poll_job("STUDY", "BATCH", interval=0.05, timeout=10)
 
 Chunked Batch Submission and Multi-Job Polling
 ----------------------------------------------
@@ -40,8 +40,8 @@ submission:
   or :class:`~imednet.utils.batch_coordinator.AsyncBatchCoordinator`, returning a
   :class:`~imednet.utils.batch_coordinator.BatchSubmissionSummary`.
 * **SDK convenience orchestration**: ``sdk.create_records_batch(..., wait_for_completion=True)``
-  (and ``await async_sdk.async_create_records_batch(...)``) combines ``BatchCoordinator``
-  chunk submission with ``sdk.poll_jobs`` / ``async_sdk.async_poll_jobs`` so every
+  (and ``await async_sdk.create_records_batch(...)``) combines ``BatchCoordinator``
+  chunk submission with ``sdk.poll_jobs`` / ``await async_sdk.poll_jobs(...)`` so every
   submitted ``batch_id`` is polled to completion and attached to ``summary.poll_summary``.
 * **Direct coordinator control**: Instantiate ``BatchCoordinator(chunk_size=...)`` or
   ``AsyncBatchCoordinator(chunk_size=...)`` directly when wrapping custom chunk
@@ -117,7 +117,7 @@ submission:
                records_payload,
                lambda chunk: async_batch_sdk.records.create("STUDY", chunk),
            )
-           async_poll = await async_batch_sdk.async_poll_jobs("STUDY", summary.batch_ids, interval=0.05)
+           async_poll = await async_batch_sdk.poll_jobs("STUDY", summary.batch_ids, interval=0.05)
            assert async_poll.all_successful is True
 
    asyncio.run(submit_async_batches())
@@ -203,8 +203,8 @@ Typed Endpoint Interface and Terminal Semantics
 ``sdk.jobs.poll(study_key, batch_id, on_progress=callback, resolve_results=False)`` and
 ``sdk.jobs.poll_many(study_key, batch_ids, resolve_results=False)`` use the core pollers
 (isolation of cached terminal ``JobStatus`` entries is keyed by ``(study_key, batch_id)``).
-Pass ``resolve_results=True`` on ``poll``, ``poll_many``, ``poll_job``, ``poll_jobs``,
-``async_poll_job``, or ``async_poll_jobs`` to fetch terminal ``resultUrl`` payloads and
+Pass ``resolve_results=True`` on ``poll``, ``poll_many``, ``poll_job``, or
+``poll_jobs`` to fetch terminal ``resultUrl`` payloads and
 raise or record :class:`~imednet.utils.job_poller.JobFailedError` when individual
 ``Record`` entries fail. Await these
 methods on ``AsyncImednetSDK``. SDK convenience methods accept the same optional

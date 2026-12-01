@@ -1025,7 +1025,7 @@ async def test_simulation_job_lifecycles_open_terminal_and_404():
             with pytest.raises(NotFoundError):
                 await async_sdk.jobs.get("STUDY", "MISSING-ASYNC-BATCH")
             with pytest.raises(NotFoundError):
-                await async_sdk.async_poll_job(
+                await async_sdk.poll_job(
                     "STUDY", "MISSING-ASYNC-BATCH", interval=0.001, timeout=5.0
                 )
 

@@ -281,13 +281,13 @@ async def test_sdk_list_operation_descriptor_metadata_and_callable_inspection():
     assert sync_sig.return_annotation == list[Record]
     assert "<locals>" not in unbound_sync.__qualname__
 
-    raw_async = AsyncSDKConvenienceMixin.__dict__["async_get_studies"]
+    raw_async = AsyncSDKConvenienceMixin.__dict__["get_studies"]
     assert raw_async.__get__(None, None) is raw_async
     assert callable(raw_async)
-    assert raw_async.__name__ == "async_get_studies"
+    assert raw_async.__name__ == "get_studies"
     assert raw_async.__doc__ == "Asynchronously list studies."
 
-    unbound_async = AsyncImednetSDK.async_get_studies
+    unbound_async = AsyncImednetSDK.get_studies
     assert callable(unbound_async)
     assert inspect.iscoroutinefunction(unbound_async)
     async_sig = inspect.signature(unbound_async)
@@ -307,7 +307,7 @@ async def test_sdk_list_operation_descriptor_metadata_and_callable_inspection():
     fake_async_sdk = AsyncMock()
     fake_async_sdk.studies = MagicMock()
     fake_async_sdk.studies.list.return_value = _aiter_studies()
-    assert await AsyncImednetSDK.async_get_studies(fake_async_sdk, "STUDY_1") == ["s1"]
+    assert await AsyncImednetSDK.get_studies(fake_async_sdk, "STUDY_1") == ["s1"]
 
 
 async def test_unbound_sync_and_async_descriptors_execute_correctly(

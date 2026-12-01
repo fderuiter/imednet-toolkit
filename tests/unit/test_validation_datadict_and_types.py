@@ -252,11 +252,11 @@ async def test_async_cold_cache_form_id_refresh_and_unknown_form_id() -> None:
     """AsyncSchemaValidator refreshes cold caches on formId payloads and rejects unknown formId."""
     var = ApiVariable(variable_name="V_AGE", variable_type="Number", form_id=301, form_key="F_DM")
     async_sdk = MagicMock()
-    async_sdk.async_get_variables = AsyncMock(return_value=[var])
+    async_sdk.get_variables = AsyncMock(return_value=[var])
 
     validator = AsyncSchemaValidator(async_sdk)
     await validator.validate_record("STUDY", {"formId": 301, "data": {"V_AGE": 40}})
-    async_sdk.async_get_variables.assert_awaited_once_with(study_key="STUDY")
+    async_sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
 
     with pytest.raises(ValidationError, match="Unknown form ID 404"):
         await validator.validate_record("STUDY", {"formId": 404, "data": {"V_AGE": 40}})
@@ -681,7 +681,7 @@ async def test_retired_deleted_and_disabled_required_variables_skipped_and_form_
     assert async_cache.form_key_from_id(402, study_key="STUDY_RET") == "F_RETIRED_ONLY"
 
     async_sdk = MagicMock()
-    async_sdk.async_get_variables = AsyncMock(return_value=all_vars)
+    async_sdk.get_variables = AsyncMock(return_value=all_vars)
     async_validator = AsyncSchemaValidator(async_sdk)
     await async_validator.validate_record(
         "STUDY_RET", {"formId": 401, "data": {"ACTIVE_NOTES": "ok"}}

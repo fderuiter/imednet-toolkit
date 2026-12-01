@@ -919,9 +919,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once, submit records in bounded chunks, and return a batch summary."""
-        self._ensure_sync_mode(
-            "create_or_update_records_batch", "async_create_or_update_records_batch"
-        )
+        self._ensure_sync_mode("create_or_update_records_batch", "create_or_update_records_batch")
         adapter = self._resolve_async_facade()
         return run_sync_over_async(
             lambda: self._execute_batch_async(
@@ -958,7 +956,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         resolve_results: bool = True,
     ) -> Job:
         """Submit a single-chunk record payload and return its Job."""
-        self._ensure_sync_mode("create_or_update_records", "async_create_or_update_records")
+        self._ensure_sync_mode("create_or_update_records", "create_or_update_records")
         pair = ("create_or_update_records", "create_or_update_records_batch")
         batch_kwargs: dict[str, Any] = {
             "email_notify": email_notify,
@@ -1021,13 +1019,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             _single_job_method=_single_job_method,
         )
 
-    @deprecated(
-        "RecordUpdateWorkflow.async_create_or_update_records() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.create_or_update_records(...) via "
-        "async_sdk.workflows.record_update instead.",
-        category=DeprecationWarning,
-    )
-    async def async_create_or_update_records(
+    async def _create_or_update_records_internal_async(
         self,
         study_key: str,
         records_data: RecordsInput,
@@ -1042,7 +1034,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         collect_errors: bool = False,
         resolve_results: bool = True,
     ) -> Job:
-        """Deprecated asynchronous variant of :meth:`create_or_update_records`."""
+        """Execute a single-chunk async record submission without triggering deprecated shims."""
         pair = ("async_create_or_update_records", "async_create_or_update_records_batch")
         if "async_create_or_update_records_batch" in vars(self):
             batch_kwargs: dict[str, Any] = {
@@ -1081,6 +1073,54 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             )
         return unwrap_single_submitted_job(summary, pair)
 
+    async def _submit_single_record_legacy_async(
+        self,
+        study_key: str,
+        rec: dict[str, Any],
+        opts: tuple[bool, int, int, bool | str | None, ValidationSchemaProtocol | None, bool],
+    ) -> Job:
+        """Delegate legacy single-record shims while preserving ``vars(self)`` overrides."""
+        call_kwargs = build_single_record_call_kwargs(study_key, rec, *opts)
+        if "async_create_or_update_records" in vars(self):
+            return await self.async_create_or_update_records(**call_kwargs)
+        return await self._create_or_update_records_internal_async(**call_kwargs)
+
+    @deprecated(
+        "RecordUpdateWorkflow.async_create_or_update_records() is deprecated; "
+        "use AsyncRecordUpdateWorkflow.create_or_update_records(...) via "
+        "async_sdk.workflows.record_update instead.",
+        category=DeprecationWarning,
+    )
+    async def async_create_or_update_records(
+        self,
+        study_key: str,
+        records_data: RecordsInput,
+        wait_for_completion: bool = False,
+        timeout: int = 300,
+        poll_interval: int = 5,
+        *,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> Job:
+        """Deprecated asynchronous variant of :meth:`create_or_update_records`."""
+        return await self._create_or_update_records_internal_async(
+            study_key,
+            records_data,
+            wait_for_completion,
+            timeout,
+            poll_interval,
+            email_notify=email_notify,
+            schema=schema,
+            on_progress=on_progress,
+            dry_run=dry_run,
+            collect_errors=collect_errors,
+            resolve_results=resolve_results,
+        )
+
     def register_subject(
         self,
         study_key: str,
@@ -1102,7 +1142,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         resolve_results: bool = True,
     ) -> Job:
         """Register a new subject by submitting a single enrollment record."""
-        self._ensure_sync_mode("register_subject", "async_register_subject")
+        self._ensure_sync_mode("register_subject", "register_subject")
         rec = build_record_payload(
             form_identifier,
             form_identifier_type,
@@ -1158,9 +1198,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             reason_for_change=reason_for_change,
         )
         opts = (wait_for_completion, timeout, poll_interval, email_notify, schema, resolve_results)
-        return await self.async_create_or_update_records(
-            **build_single_record_call_kwargs(study_key, rec, *opts)
-        )
+        return await self._submit_single_record_legacy_async(study_key, rec, opts)
 
     def update_scheduled_record(
         self,
@@ -1183,7 +1221,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         resolve_results: bool = True,
     ) -> Job:
         """Update an existing scheduled visit record for a subject."""
-        self._ensure_sync_mode("update_scheduled_record", "async_update_scheduled_record")
+        self._ensure_sync_mode("update_scheduled_record", "update_scheduled_record")
         rec = build_record_payload(
             form_identifier,
             form_identifier_type,
@@ -1239,9 +1277,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             reason_for_change=reason_for_change,
         )
         opts = (wait_for_completion, timeout, poll_interval, email_notify, schema, resolve_results)
-        return await self.async_create_or_update_records(
-            **build_single_record_call_kwargs(study_key, rec, *opts)
-        )
+        return await self._submit_single_record_legacy_async(study_key, rec, opts)
 
     def create_new_record(
         self,
@@ -1262,7 +1298,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         resolve_results: bool = True,
     ) -> Job:
         """Create a new unscheduled record for an existing subject."""
-        self._ensure_sync_mode("create_new_record", "async_create_new_record")
+        self._ensure_sync_mode("create_new_record", "create_new_record")
         rec = build_record_payload(
             form_identifier,
             form_identifier_type,
@@ -1312,9 +1348,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             reason_for_change=reason_for_change,
         )
         opts = (wait_for_completion, timeout, poll_interval, email_notify, schema, resolve_results)
-        return await self.async_create_or_update_records(
-            **build_single_record_call_kwargs(study_key, rec, *opts)
-        )
+        return await self._submit_single_record_legacy_async(study_key, rec, opts)
 
     def update_record(
         self,
@@ -1342,7 +1376,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         resolve_results: bool = True,
     ) -> Job:
         """Update an existing record by recordId, recordOid, visitId, or interval."""
-        self._ensure_sync_mode("update_record", "async_update_record")
+        self._ensure_sync_mode("update_record", "update_record")
         _require_update_record_target(
             record_id=record_id,
             record_oid=record_oid,
@@ -1425,9 +1459,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             reason_for_change=reason_for_change,
         )
         opts = (wait_for_completion, timeout, poll_interval, email_notify, schema, resolve_results)
-        return await self.async_create_or_update_records(
-            **build_single_record_call_kwargs(study_key, rec, *opts)
-        )
+        return await self._submit_single_record_legacy_async(study_key, rec, opts)
 
 
 __all__ = ["AsyncRecordUpdateWorkflow", "RecordUpdateWorkflow"]

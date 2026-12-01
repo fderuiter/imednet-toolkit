@@ -15,7 +15,7 @@ from imednet.models.intervals import Interval
 from imednet.models.sites import Site
 from imednet.models.variables import Variable
 from imednet.sdk import AsyncImednetSDK, ImednetSDK
-from imednet_workflows.uat import StudySchemaInspector, StudySnapshot
+from imednet_workflows.uat import AsyncStudySchemaInspector, StudySchemaInspector, StudySnapshot
 
 
 def test_study_snapshot_builds_indexes_and_filters() -> None:
@@ -203,20 +203,20 @@ async def test_async_inspect_fetches_all_endpoints_concurrently() -> None:
         await release.wait()
         return payload
 
-    sdk.async_get_forms = lambda study_key: delayed_result(
+    sdk.get_forms = lambda study_key: delayed_result(
         "forms", [Form(form_key="F1", form_name="Form 1")]
     )
-    sdk.async_get_variables = lambda study_key: delayed_result(
+    sdk.get_variables = lambda study_key: delayed_result(
         "variables", [Variable(variable_name="V1", form_key="F1")]
     )
-    sdk.async_get_intervals = lambda study_key: delayed_result(
+    sdk.get_intervals = lambda study_key: delayed_result(
         "intervals", [Interval(interval_name="Baseline")]
     )
-    sdk.async_get_sites = lambda study_key: delayed_result("sites", [Site(site_name="Site A")])
+    sdk.get_sites = lambda study_key: delayed_result("sites", [Site(site_name="Site A")])
 
-    inspector = StudySchemaInspector(sdk)
-    snapshot = await asyncio.wait_for(inspector.async_inspect("ST"), timeout=0.5)
-    cached = await inspector.async_inspect("ST")
+    inspector = AsyncStudySchemaInspector(sdk)
+    snapshot = await asyncio.wait_for(inspector.inspect("ST"), timeout=0.5)
+    cached = await inspector.inspect("ST")
 
     assert snapshot is cached
     assert all(value == 1 for value in calls.values())
@@ -231,19 +231,19 @@ async def test_async_inspect_force_refresh_bypasses_cache() -> None:
         """Helper function to empty async gen."""
         return []
 
-    sdk.async_get_forms = MagicMock(side_effect=empty_async_gen)
-    sdk.async_get_variables = MagicMock(side_effect=empty_async_gen)
-    sdk.async_get_intervals = MagicMock(side_effect=empty_async_gen)
-    sdk.async_get_sites = MagicMock(side_effect=empty_async_gen)
+    sdk.get_forms = MagicMock(side_effect=empty_async_gen)
+    sdk.get_variables = MagicMock(side_effect=empty_async_gen)
+    sdk.get_intervals = MagicMock(side_effect=empty_async_gen)
+    sdk.get_sites = MagicMock(side_effect=empty_async_gen)
 
-    inspector = StudySchemaInspector(sdk)
-    await inspector.async_inspect("ST")
-    await inspector.async_inspect("ST", force_refresh=True)
+    inspector = AsyncStudySchemaInspector(sdk)
+    await inspector.inspect("ST")
+    await inspector.inspect("ST", force_refresh=True)
 
-    assert sdk.async_get_forms.call_count == 2
-    assert sdk.async_get_variables.call_count == 2
-    assert sdk.async_get_intervals.call_count == 2
-    assert sdk.async_get_sites.call_count == 2
+    assert sdk.get_forms.call_count == 2
+    assert sdk.get_variables.call_count == 2
+    assert sdk.get_intervals.call_count == 2
+    assert sdk.get_sites.call_count == 2
 
 
 def test_inspect_with_async_sdk_raises_type_error() -> None:
@@ -261,9 +261,15 @@ def test_inspect_with_async_sdk_raises_type_error() -> None:
 async def test_async_inspect_with_sync_sdk_raises_type_error() -> None:
     """Test that async inspect with sync sdk raises type error asynchronously."""
     sdk = ImednetSDK(api_key="k", security_key="s", base_url="https://api.test")
-    inspector = StudySchemaInspector(sdk)
-    with pytest.raises(AttributeError):
-        await inspector.async_inspect("ST")
+    try:
+        inspector = AsyncStudySchemaInspector(sdk)  # type: ignore[arg-type]
+        with pytest.raises(AttributeError):
+            await inspector.inspect("ST")
+        legacy_inspector = StudySchemaInspector(sdk)
+        with pytest.deprecated_call(), pytest.raises(AttributeError):
+            await legacy_inspector.async_inspect("ST")
+    finally:
+        sdk.close()
 
 
 def _form_payload(form_id: int) -> dict[str, object]:

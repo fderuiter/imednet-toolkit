@@ -247,19 +247,21 @@ async def test_register_subjects_single_job_guards_and_empty_batch_id_when_waiti
     assert unpolled_summary.all_successful is False
 
     # Async parity for AC 2 & AC 3
+    from imednet_workflows.register_subjects import AsyncRegisterSubjectsWorkflow
+
     async_sdk = MagicMock()
-    async_sdk.async_get_sites = AsyncMock(return_value=[active_site])
-    async_sdk.async_create_record = AsyncMock(return_value=Job(jobId="2", batchId="", state="OPEN"))
-    async_wf = RegisterSubjectsWorkflow(async_sdk, batch_size=2)
+    async_sdk.get_sites = AsyncMock(return_value=[active_site])
+    async_sdk.create_record = AsyncMock(return_value=Job(jobId="2", batchId="", state="OPEN"))
+    async_wf = AsyncRegisterSubjectsWorkflow(async_sdk, batch_size=2)
 
     with pytest.raises(ValidationError, match="dry_run=True"):
-        await async_wf.async_register_subjects(
+        await async_wf.register_subjects(
             "STUDY",
             [{"formKey": "ENROLL", "siteName": "SITE", "data": {"AGE": 30}}],
             dry_run=True,
         )
     with pytest.raises(ValueError, match="no batch_id received"):
-        await async_wf.async_register_subjects_batch(
+        await async_wf.register_subjects_batch(
             "STUDY",
             [{"formKey": "ENROLL", "siteName": "SITE", "data": {"AGE": 30}}],
             wait_for_completion=True,
@@ -304,12 +306,14 @@ async def test_register_subjects_workflow_offline_dry_run_skips_sites_and_subjec
     sync_sdk.create_record.assert_not_called()
 
     # Async workflow
+    from imednet_workflows.register_subjects import AsyncRegisterSubjectsWorkflow
+
     async_sdk = MagicMock()
-    async_sdk.async_create_record = AsyncMock()
-    async_sdk.async_get_sites = AsyncMock()
-    async_sdk.async_get_subjects = AsyncMock()
-    async_wf = RegisterSubjectsWorkflow(async_sdk, filter_enrolled=True)
-    async_summary = await async_wf.async_register_subjects_batch(
+    async_sdk.create_record = AsyncMock()
+    async_sdk.get_sites = AsyncMock()
+    async_sdk.get_subjects = AsyncMock()
+    async_wf = AsyncRegisterSubjectsWorkflow(async_sdk, filter_enrolled=True)
+    async_summary = await async_wf.register_subjects_batch(
         "STUDY",
         [{"formKey": "F_ENROLL", "siteId": 101, "subjectKey": "SUB-2", "data": {"V_AGE": 44}}],
         skip_existing=True,
@@ -320,6 +324,6 @@ async def test_register_subjects_workflow_offline_dry_run_skips_sites_and_subjec
     assert async_summary.dry_run is True
     assert async_summary.validation_report is not None
     assert async_summary.validation_report.is_valid is True
-    async_sdk.async_get_sites.assert_not_called()
-    async_sdk.async_get_subjects.assert_not_called()
-    async_sdk.async_create_record.assert_not_called()
+    async_sdk.get_sites.assert_not_called()
+    async_sdk.get_subjects.assert_not_called()
+    async_sdk.create_record.assert_not_called()

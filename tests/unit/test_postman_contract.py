@@ -617,85 +617,85 @@ def _build_sdk_operation_matrix() -> list[tuple[str, Any, Any, Any]]:
         (
             "List studies",
             lambda sdk, _r: sdk.get_studies(),
-            lambda sdk, _r: sdk.async_get_studies(),
+            lambda sdk, _r: sdk.get_studies(),
             _check_studies,
         ),
         (
             "List forms",
             lambda sdk, _r: sdk.get_forms("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_forms("STUDY_1"),
+            lambda sdk, _r: sdk.get_forms("STUDY_1"),
             _expect_nonempty_list(Form),
         ),
         (
             "List variables",
             lambda sdk, _r: sdk.get_variables("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_variables("STUDY_1"),
+            lambda sdk, _r: sdk.get_variables("STUDY_1"),
             _expect_nonempty_list(Variable),
         ),
         (
             "List intervals",
             lambda sdk, _r: sdk.get_intervals("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_intervals("STUDY_1"),
+            lambda sdk, _r: sdk.get_intervals("STUDY_1"),
             _check_intervals,
         ),
         (
             "List sites",
             lambda sdk, _r: sdk.get_sites("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_sites("STUDY_1"),
+            lambda sdk, _r: sdk.get_sites("STUDY_1"),
             _expect_nonempty_list(Site),
         ),
         (
             "List subjects",
             lambda sdk, _r: sdk.get_subjects("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_subjects("STUDY_1"),
+            lambda sdk, _r: sdk.get_subjects("STUDY_1"),
             _check_subjects,
         ),
         (
             "List records",
             lambda sdk, _r: sdk.get_records("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_records("STUDY_1"),
+            lambda sdk, _r: sdk.get_records("STUDY_1"),
             _expect_nonempty_list(Record),
         ),
         (
             "Create records",
             lambda sdk, r: sdk.create_record("STUDY_1", r.request_bodies["Create records"]),
-            lambda sdk, r: sdk.async_create_record("STUDY_1", r.request_bodies["Create records"]),
+            lambda sdk, r: sdk.create_record("STUDY_1", r.request_bodies["Create records"]),
             _check_job_created,
         ),
         (
             "List record revisions",
             lambda sdk, _r: sdk.get_record_revisions("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_record_revisions("STUDY_1"),
+            lambda sdk, _r: sdk.get_record_revisions("STUDY_1"),
             _expect_nonempty_list(RecordRevision),
         ),
         (
             "List codings",
             lambda sdk, _r: sdk.get_codings("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_codings("STUDY_1"),
+            lambda sdk, _r: sdk.get_codings("STUDY_1"),
             _expect_nonempty_list(Coding),
         ),
         (
             "List queries",
             lambda sdk, _r: sdk.get_queries("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_queries("STUDY_1"),
+            lambda sdk, _r: sdk.get_queries("STUDY_1"),
             _check_queries,
         ),
         (
             "List visits",
             lambda sdk, _r: sdk.get_visits("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_visits("STUDY_1"),
+            lambda sdk, _r: sdk.get_visits("STUDY_1"),
             _expect_nonempty_list(Visit),
         ),
         (
             "List users",
             lambda sdk, _r: sdk.get_users("STUDY_1"),
-            lambda sdk, _r: sdk.async_get_users("STUDY_1"),
+            lambda sdk, _r: sdk.get_users("STUDY_1"),
             _check_users,
         ),
         (
             "Retrieve job status",
             lambda sdk, _r: sdk.get_job("STUDY_1", "BATCH_1"),
-            lambda sdk, _r: sdk.async_get_job("STUDY_1", "BATCH_1"),
+            lambda sdk, _r: sdk.get_job("STUDY_1", "BATCH_1"),
             _check_job_status,
         ),
     ]
@@ -808,9 +808,7 @@ async def test_sdk_matrix_covers_all_fourteen_postman_operations_and_studies_get
         async_study = await async_sdk.studies.get("PHARMADEMO")
         assert async_study.study_key == "<string>"
         assert async_study.last_updated == "<string>"
-        async_polled = await async_sdk.async_poll_job(
-            "STUDY_1", "BATCH_1", interval=0.01, timeout=1.0
-        )
+        async_polled = await async_sdk.poll_job("STUDY_1", "BATCH_1", interval=0.01, timeout=1.0)
         assert async_polled.state == JobState.COMPLETED
         assert async_polled.total_records is None
     assert set(async_router.matched_operations) == expected_names

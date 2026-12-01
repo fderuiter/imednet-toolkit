@@ -76,7 +76,7 @@ async def test_async_poll_and_poll_many_do_not_fetch_result_url(response_factory
 
 @pytest.mark.asyncio
 async def test_async_poll_and_poll_many_resolve_results_fetches_result_url_and_raises() -> None:
-    """Async poll, poll_many, async_poll_job, and async_poll_jobs inspect resultUrl when resolve_results=True."""
+    """Async poll, poll_many, poll_job, and poll_jobs inspect resultUrl when resolve_results=True."""
     import httpx
 
     from imednet import AsyncImednetSDK
@@ -113,7 +113,7 @@ async def test_async_poll_and_poll_many_resolve_results_fetches_result_url_and_r
             transport=httpx.MockTransport(handler),
         )
     ) as async_sdk:
-        default_status = await async_sdk.async_poll_job("S1", "AB-FAIL", interval=0, timeout=2.0)
+        default_status = await async_sdk.poll_job("S1", "AB-FAIL", interval=0, timeout=2.0)
         assert default_status.state == "COMPLETED"
         assert result_hits == []
 
@@ -122,11 +122,9 @@ async def test_async_poll_and_poll_many_resolve_results_fetches_result_url_and_r
                 "S1", "AB-FAIL", interval=0, timeout=2.0, resolve_results=True
             )
         with pytest.raises(JobFailedError):
-            await async_sdk.async_poll_job(
-                "S1", "AB-FAIL", interval=0, timeout=2.0, resolve_results=True
-            )
+            await async_sdk.poll_job("S1", "AB-FAIL", interval=0, timeout=2.0, resolve_results=True)
 
-        summary = await async_sdk.async_poll_jobs(
+        summary = await async_sdk.poll_jobs(
             "S1", ["AB-FAIL"], interval=0, timeout=2.0, resolve_results=True
         )
         assert summary.all_successful is False
@@ -137,7 +135,7 @@ async def test_async_poll_and_poll_many_resolve_results_fetches_result_url_and_r
                 "S1", ["AB-FAIL"], interval=0, timeout=2.0, fail_fast=True, resolve_results=True
             )
         with pytest.raises(JobFailedError):
-            await async_sdk.async_poll_jobs(
+            await async_sdk.poll_jobs(
                 "S1", ["AB-FAIL"], interval=0, timeout=2.0, fail_fast=True, resolve_results=True
             )
         assert len(result_hits) == 5

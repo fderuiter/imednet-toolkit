@@ -1655,14 +1655,18 @@ async def poll_facade_many_async(
     resolve_results: bool = False,
 ) -> JobPollSummary:
     """Asynchronously poll multiple batch IDs via ``sdk.poll_jobs`` with fallback."""
-    try:
-        inst_dict = object.__getattribute__(sdk, "__dict__")
-    except AttributeError:
-        inst_dict = {}
-    prefer_legacy = "async_poll_jobs" in inst_dict and "poll_jobs" not in inst_dict
-    method_order = (
-        ("async_poll_jobs", "poll_jobs") if prefer_legacy else ("poll_jobs", "async_poll_jobs")
-    )
+    from imednet.sdk_convenience import _is_instance_attr_overridden
+
+    has_legacy_override = _is_instance_attr_overridden(sdk, "async_poll_jobs")
+    has_canonical_override = _is_instance_attr_overridden(sdk, "poll_jobs")
+    prefer_legacy = has_legacy_override and not has_canonical_override
+    method_order: tuple[str, ...]
+    if prefer_legacy:
+        method_order = ("async_poll_jobs", "poll_jobs")
+    elif callable(getattr(sdk, "poll_jobs", None)):
+        method_order = ("poll_jobs",)
+    else:
+        method_order = ("async_poll_jobs",)
     for attr_name in method_order:
         maybe_coro = _call_facade_poll_many(
             sdk,

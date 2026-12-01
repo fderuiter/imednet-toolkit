@@ -94,27 +94,33 @@ Single-Record Convenience Helpers
 ---------------------------------
 
 :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records`
-(and ``async_create_or_update_records``) enforces a strict single-``Job`` contract:
+(and :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.create_or_update_records`
+on ``AsyncImednetSDK``) enforces a strict single-``Job`` contract:
 passing multi-chunk payloads, ``dry_run=True``, empty ``Record`` lists, or invalid
 ``DataDictionary`` inputs raises :class:`~imednet.errors.ValidationError` instead of
 truncating outcomes or fabricating synthetic ``COMPLETED`` states. Use
 :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records_batch`
 for multi-chunk writes or dry-run validation reports.
 
-For targeted operational scripts, ``RecordUpdateWorkflow`` also provides typed
-builders that construct properly aliased ``Record`` dictionaries and return the
-submitted ``Job`` (along with ``async_*`` counterparts for ``AsyncImednetSDK``):
+For targeted operational scripts, ``RecordUpdateWorkflow`` (and
+:class:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow` via
+``async_sdk.workflows.record_update``) also provides typed builders that construct
+properly aliased ``Record`` dictionaries and return the submitted ``Job``:
 
 * :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.register_subject` /
-  :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.async_register_subject`:
+  :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.register_subject`:
   Submits an enrollment ``Form`` ``Record`` at an open ``Site``.
 * :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.update_scheduled_record` /
-  :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.async_update_scheduled_record`:
+  :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.update_scheduled_record`:
   Updates a ``Form`` ``Record`` bound to a scheduled ``Interval`` for an enrolled
   ``Subject``.
 * :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_new_record` /
-  :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.async_create_new_record`:
+  :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.create_new_record`:
   Creates an unscheduled ``Form`` ``Record`` for an enrolled ``Subject``.
+* :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.update_record` /
+  :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.update_record`:
+  Updates an existing ``Record`` by ``record_id``, ``record_oid``, ``visit_id``, or
+  ``interval_identifier``.
 
 .. testcode::
 
@@ -154,7 +160,7 @@ submitted ``Job`` (along with ``async_*`` counterparts for ``AsyncImednetSDK``):
 
    async def run_async_helpers() -> None:
        async with AsyncImednetSDK(simulation_mode=True) as async_sdk:
-           async_reg_job = await async_sdk.workflows.record_update.async_register_subject(
+           async_reg_job = await async_sdk.workflows.record_update.register_subject(
                study_key="STUDY",
                form_identifier="F_DM",
                site_identifier="SITE",

@@ -10,8 +10,9 @@ The :class:`~imednet_workflows.uat.StudySchemaInspector` plugin (registered unde
 Capturing a ``StudySnapshot``
 -----------------------------
 
-``StudySchemaInspector`` supports both synchronous (``inspect``) and concurrent
-asynchronous (``async_inspect`` via ``asyncio.gather``) execution, caching
+``StudySchemaInspector`` (and :class:`~imednet_workflows.uat.AsyncStudySchemaInspector`
+via ``async_sdk.workflows.uat_inspector``) supports both synchronous and concurrent
+asynchronous (``inspect`` via ``asyncio.gather``) execution, caching
 snapshots in memory per ``study_key`` until ``force_refresh=True`` or
 ``clear_cache()`` is called:
 
@@ -44,8 +45,7 @@ snapshots in memory per ``study_key`` until ``force_refresh=True`` or
 
    async def inspect_concurrently() -> None:
        async with AsyncImednetSDK(simulation_mode=True) as async_sdk:
-           async_inspector = StudySchemaInspector(async_sdk)
-           snap = await async_inspector.async_inspect("STUDY", force_refresh=True)
+           snap = await async_sdk.workflows.uat_inspector.inspect("STUDY", force_refresh=True)
            print(list(snap.forms_by_key))
 
 Pairing with ``UATWorkflow``

@@ -418,40 +418,47 @@ async def test_register_subjects_workflow_supports_both_sync_and_async_facades()
     sync_wf = RegisterSubjectsWorkflow(sync_sdk, filter_enrolled=True)
 
     # SUB1 already exists in SimulationState; SUB-NEW-1 and SUB-NEW-2 are new
-    single_res = await sync_wf.async_register_subjects(
-        "STUDY",
-        [
-            {"formKey": "F_DM", "siteName": "SITE", "subjectKey": "SUB1", "data": {"V_AGE": 31}},
-            {
-                "formKey": "F_DM",
-                "siteName": "SITE",
-                "subjectKey": "SUB-NEW-1",
-                "data": {"V_AGE": 32},
-            },
-        ],
-        wait_for_completion=True,
-        timeout=5,
-        poll_interval=0,
-    )
+    with pytest.deprecated_call():
+        single_res = await sync_wf.async_register_subjects(
+            "STUDY",
+            [
+                {
+                    "formKey": "F_DM",
+                    "siteName": "SITE",
+                    "subjectKey": "SUB1",
+                    "data": {"V_AGE": 31},
+                },
+                {
+                    "formKey": "F_DM",
+                    "siteName": "SITE",
+                    "subjectKey": "SUB-NEW-1",
+                    "data": {"V_AGE": 32},
+                },
+            ],
+            wait_for_completion=True,
+            timeout=5,
+            poll_interval=0,
+        )
     assert isinstance(single_res, JobStatus)
     assert single_res.state == "COMPLETED"
 
     progress_events: list[str] = []
-    batch_res = await sync_wf.async_register_subjects_batch(
-        "STUDY",
-        [
-            {
-                "formKey": "F_DM",
-                "siteName": "SITE",
-                "subjectKey": "SUB-NEW-2",
-                "data": {"V_AGE": 33},
-            }
-        ],
-        wait_for_completion=True,
-        timeout=5,
-        poll_interval=0,
-        on_progress=lambda ev: progress_events.append(ev.status.state),
-    )
+    with pytest.deprecated_call():
+        batch_res = await sync_wf.async_register_subjects_batch(
+            "STUDY",
+            [
+                {
+                    "formKey": "F_DM",
+                    "siteName": "SITE",
+                    "subjectKey": "SUB-NEW-2",
+                    "data": {"V_AGE": 33},
+                }
+            ],
+            wait_for_completion=True,
+            timeout=5,
+            poll_interval=0,
+            on_progress=lambda ev: progress_events.append(ev.status.state),
+        )
     assert batch_res.total_records == 1
     assert progress_events == ["COMPLETED"]
 
@@ -471,9 +478,9 @@ async def test_register_subjects_workflow_supports_both_sync_and_async_facades()
             transport=SimpleAsyncSimTransport(),
         )
     )
-    async_wf = RegisterSubjectsWorkflow(async_sdk, filter_enrolled=True)
+    async_wf = async_sdk.workflows.register_subjects
 
-    async_single = await async_wf.async_register_subjects(
+    async_single = await async_wf.register_subjects(
         "STUDY",
         [
             {"formKey": "F_DM", "siteName": "SITE", "subjectKey": "SUB1", "data": {"V_AGE": 40}},
@@ -489,7 +496,7 @@ async def test_register_subjects_workflow_supports_both_sync_and_async_facades()
     assert async_single.batch_id
 
     async_progress: list[str] = []
-    async_batch = await async_wf.async_register_subjects_batch(
+    async_batch = await async_wf.register_subjects_batch(
         "STUDY",
         [
             {
@@ -508,16 +515,18 @@ async def test_register_subjects_workflow_supports_both_sync_and_async_facades()
     assert async_progress == ["COMPLETED"]
 
     # Inactive site rejection works identically in async workflow
+    from imednet_workflows.register_subjects import AsyncRegisterSubjectsWorkflow
+
     mock_async_facade = MagicMock()
-    mock_async_facade.async_get_sites = AsyncMock(
+    mock_async_facade.get_sites = AsyncMock(
         return_value=[Site(site_id=1, site_name="CLOSED_SITE", site_enrollment_status="Closed")]
     )
-    mock_async_facade.async_get_subjects = AsyncMock(return_value=[Subject(subject_key="S0")])
-    mock_async_facade.async_create_record = AsyncMock()
+    mock_async_facade.get_subjects = AsyncMock(return_value=[Subject(subject_key="S0")])
+    mock_async_facade.create_record = AsyncMock()
 
-    closed_wf = RegisterSubjectsWorkflow(mock_async_facade)
+    closed_wf = AsyncRegisterSubjectsWorkflow(mock_async_facade)
     with pytest.raises(ValueError, match="not eligible for enrollment"):
-        await closed_wf.async_register_subjects(
+        await closed_wf.register_subjects(
             "STUDY",
             [{"formKey": "F_DM", "siteName": "CLOSED_SITE", "subjectKey": "S1", "data": {}}],
         )

@@ -117,7 +117,7 @@ async def test_async_studies_list_or_filter_inside_study_context_ignores_ambient
             ]
             assert {s.study_key for s in matched} == {"DEMO-STUDY", "MY_STUDY", "STUDY"}
 
-            by_keys = await sdk.async_get_studies(studyKey=["DEMO-STUDY", "STUDY"])
+            by_keys = await sdk.get_studies(studyKey=["DEMO-STUDY", "STUDY"])
             assert {s.study_key for s in by_keys} == {"DEMO-STUDY", "STUDY"}
 
             df = await sdk.studies.to_dataframe(studyKey=["MY_STUDY", "STUDY"])

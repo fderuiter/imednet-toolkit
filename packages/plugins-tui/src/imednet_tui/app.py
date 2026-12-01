@@ -297,8 +297,7 @@ def _format_subject_row(sub: object) -> tuple[Text, Text, Text, Text]:
 
 async def _fetch_bounded_facade_items(
     sdk: ImednetFacade | AsyncImednetFacade,
-    async_method_name: str,
-    sync_method_name: str,
+    method_name: str,
     *args: Any,
     limit: int | None = None,
     **filters: Any,
@@ -308,24 +307,11 @@ async def _fetch_bounded_facade_items(
     if limit is not None:
         req_filters["limit"] = min(limit + 1, MAX_PAGE_SIZE)
 
-    try:
-        inst_dict = object.__getattribute__(sdk, "__dict__")
-    except AttributeError:
-        inst_dict = {}
-
-    legacy_override = inst_dict.get(async_method_name) if isinstance(inst_dict, dict) else None
-    canonical_fn: Callable[..., Any] | None = getattr(sdk, sync_method_name, None)
-    legacy_fn: Callable[..., Any] | None = getattr(sdk, async_method_name, None)
-
-    if inspect.iscoroutinefunction(legacy_override) and sync_method_name not in inst_dict:
-        raw_items = await legacy_override(*args, **req_filters)
-    elif inspect.iscoroutinefunction(canonical_fn):
-        raw_items = await canonical_fn(*args, **req_filters)
-    elif inspect.iscoroutinefunction(legacy_fn):
-        raw_items = await legacy_fn(*args, **req_filters)
+    facade_fn: Callable[..., Any] = getattr(sdk, method_name)
+    if inspect.iscoroutinefunction(facade_fn):
+        raw_items = await facade_fn(*args, **req_filters)
     else:
-        sync_fn: Callable[..., Any] = getattr(sdk, sync_method_name)
-        raw_items = await asyncio.to_thread(sync_fn, *args, **req_filters)
+        raw_items = await asyncio.to_thread(facade_fn, *args, **req_filters)
 
     items = list(raw_items)
     if limit is None:
@@ -484,7 +470,6 @@ class StudyList(ListView):
         try:
             studies, truncated = await _fetch_bounded_facade_items(
                 self.sdk,
-                "async_get_studies",
                 "get_studies",
                 limit=limit,
             )
@@ -624,7 +609,6 @@ class SiteList(ListView):
 
             sites, truncated = await _fetch_bounded_facade_items(
                 self.sdk,
-                "async_get_sites",
                 "get_sites",
                 study_key,
                 limit=limit,
@@ -752,7 +736,6 @@ class SubjectTable(DataTable[Text]):
                 filters["site_id"] = site_id
             subjects, truncated = await _fetch_bounded_facade_items(
                 self.sdk,
-                "async_get_subjects",
                 "get_subjects",
                 study_key,
                 limit=limit,
@@ -1789,21 +1772,10 @@ class JobMonitor(Container):
 
     async def _fetch_job_status(self, study_key: str, jid: str) -> Any:
         """Retrieve a single job status through the async or sync SPI facade."""
-        try:
-            inst_dict = object.__getattribute__(self.sdk, "__dict__")
-        except AttributeError:
-            inst_dict = {}
-        legacy_override = inst_dict.get("async_get_job") if isinstance(inst_dict, dict) else None
-        canonical_fn: Callable[..., Any] | None = getattr(self.sdk, "get_job", None)
-        legacy_fn: Callable[..., Any] | None = getattr(self.sdk, "async_get_job", None)
-        if inspect.iscoroutinefunction(legacy_override) and "get_job" not in inst_dict:
-            return await legacy_override(study_key, jid)
-        if inspect.iscoroutinefunction(canonical_fn):
-            return await canonical_fn(study_key, jid)
-        if inspect.iscoroutinefunction(legacy_fn):
-            return await legacy_fn(study_key, jid)
-        sync_fn = cast(ImednetFacade, self.sdk).get_job
-        return await asyncio.to_thread(sync_fn, study_key, jid)
+        get_job_fn: Callable[..., Any] = self.sdk.get_job
+        if inspect.iscoroutinefunction(get_job_fn):
+            return await get_job_fn(study_key, jid)
+        return await asyncio.to_thread(get_job_fn, study_key, jid)
 
     def _apply_job_evaluation(self, entry: _TrackedJobEntry, job: Any) -> None:
         """Evaluate ``job`` monotonically via ``evaluate_job_state`` and update ``entry``."""

@@ -31,7 +31,7 @@ def test_poll_job_success(async_mode: bool, monkeypatch: pytest.MonkeyPatch) -> 
             AsyncMock(side_effect=lambda s, b: states.pop(0)),
         )
         monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-        result = asyncio.run(sdk.async_poll_job("STUDY", "1", interval=0, timeout=5))
+        result = asyncio.run(sdk.poll_job("STUDY", "1", interval=0, timeout=5))
     else:
         monkeypatch.setattr(sdk.jobs, "get", lambda s, b: states.pop(0))
         monkeypatch.setattr("time.sleep", lambda *a: None)
@@ -64,7 +64,7 @@ def test_poll_job_timeout(async_mode: bool, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr("time.monotonic", monotonic)
     with pytest.raises(TimeoutError):
         if async_mode:
-            asyncio.run(sdk.async_poll_job("S", "1", interval=0, timeout=2))
+            asyncio.run(sdk.poll_job("S", "1", interval=0, timeout=2))
         else:
             sdk.poll_job("S", "1", interval=0, timeout=2)
 
@@ -90,7 +90,7 @@ def test_poll_job_failed(async_mode: bool, monkeypatch: pytest.MonkeyPatch) -> N
 
     with pytest.raises(JobFailedError) as exc_info:
         if async_mode:
-            asyncio.run(sdk.async_poll_job("S", "1", interval=0, timeout=5))
+            asyncio.run(sdk.poll_job("S", "1", interval=0, timeout=5))
         else:
             sdk.poll_job("S", "1", interval=0, timeout=5)
     assert exc_info.value.status.state == "FAILED"

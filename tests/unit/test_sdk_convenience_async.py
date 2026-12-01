@@ -92,19 +92,19 @@ async def test_async_convenience_methods_delegate_to_endpoints(monkeypatch) -> N
     monkeypatch.setattr(sdk.users, "list", fake_users_async_list)
     monkeypatch.setattr(sdk.jobs, "get", fake_async_get_job)
 
-    assert await sdk.async_get_studies(status="active") == ["STUDY"]
-    assert await sdk.async_get_records("S1", record_data_filter="x") == ["REC"]
-    assert await sdk.async_get_sites("S1", country="US") == ["SITE"]
-    assert await sdk.async_get_subjects("S1", status="new") == ["SUB"]
-    assert await sdk.async_get_forms("S1", page=2) == ["FORM"]
-    assert await sdk.async_get_intervals("S1") == ["INT"]
-    assert await sdk.async_get_variables("S1") == ["VAR"]
-    assert await sdk.async_get_visits("S1") == ["VIS"]
-    assert await sdk.async_get_codings("S1") == ["COD"]
-    assert await sdk.async_get_queries("S1", status="open") == ["QUERY"]
-    assert await sdk.async_get_record_revisions("S1") == ["REV"]
-    assert await sdk.async_get_users("S1", include_inactive=True) == ["USER"]
-    assert await sdk.async_get_job("S1", "B1") == "JOBOBJ"
+    assert await sdk.get_studies(status="active") == ["STUDY"]
+    assert await sdk.get_records("S1", record_data_filter="x") == ["REC"]
+    assert await sdk.get_sites("S1", country="US") == ["SITE"]
+    assert await sdk.get_subjects("S1", status="new") == ["SUB"]
+    assert await sdk.get_forms("S1", page=2) == ["FORM"]
+    assert await sdk.get_intervals("S1") == ["INT"]
+    assert await sdk.get_variables("S1") == ["VAR"]
+    assert await sdk.get_visits("S1") == ["VIS"]
+    assert await sdk.get_codings("S1") == ["COD"]
+    assert await sdk.get_queries("S1", status="open") == ["QUERY"]
+    assert await sdk.get_record_revisions("S1") == ["REV"]
+    assert await sdk.get_users("S1", include_inactive=True) == ["USER"]
+    assert await sdk.get_job("S1", "B1") == "JOBOBJ"
 
     assert calls["studies"] == {"status": "active"}
     assert calls["records"] == ("S1", "x", {})
@@ -143,5 +143,5 @@ async def test_async_poll_job_convenience(monkeypatch) -> None:
 
     monkeypatch.setattr("imednet.utils.job_poller.AsyncJobPoller", FakePoller)
 
-    assert await sdk.async_poll_job("S1", "B1", interval=10, timeout=100) == "JOBOBJ"
+    assert await sdk.poll_job("S1", "B1", interval=10, timeout=100) == "JOBOBJ"
     assert calls["run"] == ("S1", "B1", 10, 100)
