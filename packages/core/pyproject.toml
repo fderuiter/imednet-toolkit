@@ -61,7 +61,7 @@ snowflake = ["imednet-plugins-sinks", "snowflake-connector-python>=3.0.0", "pyar
 tui = ["imednet-tui"]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0,<2.0.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

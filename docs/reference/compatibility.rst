@@ -86,9 +86,15 @@ or publish from a feature PR.
 For each tagged package, record tag/commit, distribution name/version, exact
 wheel and sdist SHA-256, checks run and provenance/attestation verification. Test
 those exact files in clean environments outside the source checkout, inspect
-``py.typed`` and resources, and validate rebuilt sdist behavior. The current
-package-consumption harness is supporting evidence; it does not prove exact
-release-artifact fan-in. Issue #1678 owns that remaining enforcement. Rebuilding
+``py.typed`` and resources, and validate rebuilt sdist behavior. In
+``.github/workflows/release.yml``, ``build`` generates ``SHA256SUMS`` with pinned
+``hatchling`` bounds and retains ``dist-<package>`` artifacts for 30 days;
+cache-free ``verify`` jobs verify those digests, run static/security checks,
+Python 3.11--3.13 wheel-mode ``pytest``, ``twine check --strict``, and
+``scripts/validate_package_consumption.py --wheel-dir dist --require-prebuilt``
+before ``publish`` uploads to PyPI, retains ``checksums-<package>`` for 90 days,
+and attaches ``SHA256SUMS`` to GitHub Releases (with ``workflow_dispatch``
+recovery on ``main`` and release tags). Rebuilding
 a different wheel is not acceptance of the published bytes. A missing artifact,
 failed check or unverifiable provenance blocks acceptance unless the maintainer
 records a specific, dated exception and remediation owner.

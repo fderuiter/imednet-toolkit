@@ -67,7 +67,12 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "release.yml": {
         "plan": 5,
         "build": 15,
+        "verify-quality": 20,
+        "verify-test": 20,
+        "verify-consumption": 20,
+        "verify": 5,
         "publish": 15,
+        "release-assets": 10,
     },
 }
 
@@ -1293,7 +1298,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 21
+    assert total_jobs == 26
 
     main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
     test_step_names = [s.get("name", "") for s in main_wf["jobs"]["test"]["steps"]]
