@@ -72,19 +72,27 @@ synced ``.venv`` workspace. The expanded commands above are useful for diagnosti
 
 Install with ``uv sync --locked --all-packages --all-extras`` or the setup wizard;
 no real credentials or live EDC access are required. Run pre-commit first and
-``uvx hatch run quality:all`` as well for the full-workspace formatting, Ruff,
-non-mutating ``typos --force-exclude``, and ``detect-secrets`` checks alongside the package-scoped
-security, dead-code, and similarity gates. In CI, the ``pre-commit`` job executes
-``ruff-check``, ``ruff-format``, non-mutating ``typos --force-exclude``,
-``detect-secrets``, and scoped ``imednet.models.engine --check`` once per workflow run;
-after ``plan``, ``quality`` (``pip-audit``, ``semgrep``, ``vulture``, ``pylint``
-similarity/duplication, strict ``mypy``, and non-mutating ``imednet.models.engine --check``
-plus ``--typecheck``; skipped only on ``docs/``, ``.agents/``, or ``*.md``
-diffs), ``build``, ``docs``, ``fuzzing``, and ``integration-sandbox`` run in
-parallel, followed by ``test`` package/Python matrix shards (covering all non-live
-``pytest`` items at ``>=90%`` coverage) and ``validate-package-consumption``, with
-``ci-gate`` summarizing upstream job results. The canonical ``lint:pylint-sim`` and
-``duplication:check`` tasks retain their documented scopes and thresholds.
+``uvx hatch run quality:all`` as well (supported across Python 3.11.5, 3.12, and
+3.13 using the active interpreter without requiring a separate Python 3.11 binary)
+for the full-workspace formatting, Ruff, non-mutating ``typos --force-exclude``,
+``detect-secrets``, ``imednet.models.engine`` ``--check`` and ``--typecheck``, and
+universal ``uv.lock`` dependency audit (``scripts/audit_dependencies.py``, which
+exports PEP 751 ``pylock.toml`` and runs
+``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv`` across every external
+package and platform/Python marker with zero ignored advisories) alongside the
+package-scoped ``uvx``-isolated ``semgrep``, dead-code, and similarity gates. In CI,
+the ``pre-commit`` job executes ``ruff-check``, ``ruff-format``, non-mutating
+``typos --force-exclude``, ``detect-secrets``, and scoped
+``imednet.models.engine --check`` once per workflow run; after ``plan``, ``quality``
+(``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
+``semgrep``, ``vulture``, ``pylint`` similarity/duplication, strict ``mypy``, and
+non-mutating ``imednet.models.engine --check`` plus ``--typecheck``; skipped only on
+``docs/``, ``.agents/``, or ``*.md`` diffs), ``build``, ``docs``, ``fuzzing``, and
+``integration-sandbox`` run in parallel, followed by ``test`` package/Python matrix
+shards (covering all non-live ``pytest`` items at ``>=90%`` coverage) and
+``validate-package-consumption``, with ``ci-gate`` summarizing upstream job results.
+The canonical ``lint:pylint-sim`` and ``duplication:check`` tasks retain their
+documented scopes and thresholds.
 
 Fuzzing and performance tracks require their pytest flags and write structured ``VerificationReport`` JSON files under gitignored ``reports/verification/`` (with mutable fuzz corpora and crash/timeout artifacts under ``.cache/verification/``): run ``pytest tests/core/test_performance.py -m performance`` (pass ``--update-perf-baseline`` when intentionally refreshing ``tests/core/baselines/performance_baseline.json``), ``pytest tests/core/test_fuzz.py -m fuzzing`` (controlled by ``IMEDNET_FUZZ_RUNS`` defaulting to ``25000``, ``IMEDNET_FUZZ_MAX_TOTAL_TIME`` defaulting to ``0``, ``IMEDNET_FUZZ_UNIT_TIMEOUT`` defaulting to ``10``, and ``IMEDNET_FUZZ_REPRODUCER`` to replay a downloaded crash or timeout file locally), and ``python scripts/aggregate_verification.py --report-dir reports/verification --expect-track <track>`` (which exits ``1`` on missing tracks, malformed files, or ``status: "failed"``). Container integration
 requires ``IMEDNET_TEST_CONTAINERS=1`` with ``docker compose up -d`` and

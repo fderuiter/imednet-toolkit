@@ -235,11 +235,7 @@ jobs:
         run: uv sync --locked --all-packages --all-extras
 
       - name: Audit locked workspace dependencies
-        run: |
-          uv export --locked --all-packages --all-extras --no-emit-workspace \
-            --no-hashes --format requirements-txt --output-file "$RUNNER_TEMP/imednet-locked.txt"
-          uvx --from "pip-audit==2.10.1" pip-audit -s osv --timeout 60 --disable-pip --no-deps \
-            -r "$RUNNER_TEMP/imednet-locked.txt"
+        run: uv run python scripts/audit_dependencies.py --pip-audit-spec "pip-audit==2.10.1"
 
       - name: Run Quality & Security Checks
         run: |

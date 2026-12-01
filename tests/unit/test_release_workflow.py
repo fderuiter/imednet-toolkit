@@ -992,7 +992,7 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     )
     for expected_check in (
         'uvx --from "pre-commit==',
-        'uvx --from "pip-audit==',
+        'uv run python scripts/audit_dependencies.py --pip-audit-spec "pip-audit==',
         'uvx --from "semgrep==',
         'uvx --from "vulture==',
         'uvx --from "pylint==',
@@ -1001,6 +1001,10 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         "uv run python -m imednet.models.engine --typecheck",
     ):
         assert expected_check in quality_runs, f"Missing {expected_check!r} in verify-quality"
+    for forbidden_token in ("requirements-txt", "--ignore-vuln", "UV_NO_CONFIG"):
+        assert forbidden_token not in quality_runs, (
+            f"Unexpected {forbidden_token!r} in verify-quality"
+        )
 
     verify_test = jobs["verify-test"]
     assert verify_test["strategy"]["matrix"]["python-version"] == ["3.11", "3.12", "3.13"]

@@ -24,11 +24,17 @@ Verification loop
 -----------------
 
 Before proposing or merging changes, run the same checks enforced by repository
-policy:
+policy across Python 3.11.5, 3.12, or 3.13 (``hatch run lint:all`` and
+``uvx hatch run quality:all`` use the active Python interpreter under workspace
+security constraints, isolate ``semgrep`` via ``uvx``, and run
+``scripts/audit_dependencies.py`` to audit 100% of external packages in
+``uv.lock`` with zero ignored advisories, matching CI ``quality``):
 
 .. code-block:: bash
 
+   uvx pre-commit run --all-files
    hatch run lint:all
+   uvx hatch run quality:all
    hatch run test
    hatch run docs
 

@@ -221,6 +221,7 @@ verify = ["verify-static", "verify-tests"]
 test = "pytest --ignore=tests/live/ {args:tests/}"
 docs = "python scripts/build_docs.py"
 build-docs = "python scripts/build_docs.py"
+audit-dependencies = "python scripts/audit_dependencies.py {args}"
 check-root-files = "python scripts/check_root_files.py {args}"
 ci-plan = "python scripts/ci_plan.py {args}"
 aggregate-verification = "python scripts/aggregate_verification.py {args}"
@@ -231,6 +232,7 @@ validate-docs = "python scripts/validate_docs.py {args}"
 validate-package-consumption = "python scripts/validate_package_consumption.py {args}"
 validate-showcases = "python scripts/validate_showcases.py {args}"
 verify-pyodide-tutorials = "python scripts/verify_pyodide_tutorials.py {args}"
+audit_dependencies = "python scripts/audit_dependencies.py {args}"
 check_root_files = "python scripts/check_root_files.py {args}"
 ci_plan = "python scripts/ci_plan.py {args}"
 aggregate_verification = "python scripts/aggregate_verification.py {args}"
@@ -245,26 +247,21 @@ verify_pyodide_tutorials = "python scripts/verify_pyodide_tutorials.py {args}"
 [tool.hatch.envs.lint]
 detached = true
 installer = "uv"
-python = "3.11"
 dependencies = [
-    "vulture>=2.11",
+    "vulture==2.16",
     "ruff==0.15.22",
-    "mypy>=1.15.0,<2.5.0",
+    "mypy==1.15.0",
     "typos==1.30.0",
-    "semgrep==1.185.0",
-    "pip-audit",
+    "pip-audit==2.10.1",
     "detect-secrets==1.5.0",
-    "pandas-stubs",
-    "types-requests",
-    "pydantic",
-    "pylint",
+    "pylint==4.1.4",
     "click>=8.3.3",
-    "pylint>=3.0.0",
-    "vulture",
-    "imednet @ {root:uri}/packages/core",
+    "pandas>=2.2.3,<3.0.0",
+    "pydantic",
+    "imednet[cli,duckdb,export,mongodb,neo4j,snowflake,tui] @ {root:uri}/packages/core",
     "imednet-workflows @ {root:uri}/packages/plugins-workflows",
-    "apache-airflow-providers-imednet @ {root:uri}/packages/providers-airflow",
-    "imednet-plugins-sinks @ {root:uri}/packages/plugins-sinks",
+    "apache-airflow-providers-imednet[all] @ {root:uri}/packages/providers-airflow",
+    "imednet-plugins-sinks[all] @ {root:uri}/packages/plugins-sinks",
     "imednet-tui @ {root:uri}/packages/plugins-tui",
 ]
 
@@ -275,9 +272,8 @@ model-stubs = "python -m imednet.models.engine --check"
 model-typecheck = "python -m imednet.models.engine --typecheck"
 mypy-check = "mypy {args:packages}"
 typos-check = "typos --force-exclude {args:.}"
-semgrep-check = "semgrep scan --config p/security-audit --metrics off --error {args:packages}"
-# Scanner-only upstream exceptions: docs/reference/security_exceptions.rst
-audit = "pip-audit -s osv --timeout 60 --ignore-vuln CVE-2026-116685 --ignore-vuln CVE-2026-59951 --ignore-vuln CVE-2026-116686 --ignore-vuln CVE-2026-116684 --ignore-vuln CVE-2026-126360 --ignore-vuln CVE-2026-114603"
+semgrep-check = 'uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error {args:packages}'
+audit = "python scripts/audit_dependencies.py"
 secrets = "python scripts/run_secret_scan.py {args:.}"  # pragma: allowlist secret
 vulture-check = "vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**"
 pylint-sim = "pylint --disable=all --enable=similarities --min-similarity-lines=20 --ignore-paths='.*/tests/.*,.*/docs/.*,.*/scripts/.*,.*/models/.*,tests/.*,docs/.*,scripts/.*,.*\\.json$' --ignore-patterns='.*monitor.*,.*integrations.*,.*sinks.*,.*testing.*' {args:packages}"
@@ -298,14 +294,14 @@ all = [
 ]
 
 [tool.hatch.envs.lint.env-vars]
-# This detached scanner has vendor pins incompatible with workspace floors.
-# Its exceptions are separate from the unignored exported-lock audit.
-UV_NO_CONFIG = "true"
 PYTHONPATH = "packages/core/src"
+MYPY_CACHE_DIR = ".mypy_cache/lint"
+
 
 [tool.hatch.envs.duplication]
 detached = true
-dependencies = ["pylint>=3.0.0"]
+installer = "uv"
+dependencies = ["pylint==4.1.4"]
 
 [tool.hatch.envs.duplication.scripts]
 check = "pylint --disable=all --enable=duplicate-code {args:packages}"

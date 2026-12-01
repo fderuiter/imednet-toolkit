@@ -113,7 +113,22 @@ def _assert_guardrail_contract(
     pipeline: dict,
 ) -> None:
     dev_deps = project["dependency-groups"]["dev"]
-    lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    lint_env = project["tool"]["hatch"]["envs"]["lint"]
+    lint_deps = lint_env["dependencies"]
+
+    assert "python" not in lint_env
+    lint_env_vars = lint_env.get("env-vars", {})
+    assert "UV_NO_CONFIG" not in lint_env_vars
+    assert lint_env_vars.get("MYPY_CACHE_DIR") == ".mypy_cache/lint"
+    assert not any(
+        d == "semgrep" or d.startswith(("semgrep==", "semgrep>", "semgrep<", "semgrep~"))
+        for d in lint_deps
+    )
+
+    pip_audit_pin = next((d for d in lint_deps if d.startswith("pip-audit==")), None)
+    assert pip_audit_pin is not None
+    pip_audit_version = pip_audit_pin.split("==", 1)[1]
+    assert "pip-audit" not in lint_deps
 
     ruff_pin = next((d for d in dev_deps if d.startswith("ruff==")), None)
     assert ruff_pin is not None
@@ -202,7 +217,17 @@ def _assert_guardrail_contract(
     )
     assert "detect-secrets-hook" not in lint_scripts["secrets"]
     assert "secrets" in lint_scripts["all"]
+    assert lint_scripts["audit"] == "python scripts/audit_dependencies.py"
+    assert "--ignore-vuln" not in lint_scripts["audit"]
+    assert "audit" in lint_scripts["all"]
+    semgrep_match = re.match(
+        r'^uvx --from "semgrep==(\d+\.\d+\.\d+)" semgrep scan --config p/security-audit --metrics off --error \{args:packages\}$',
+        lint_scripts["semgrep-check"],
+    )
+    assert semgrep_match is not None
+    semgrep_version = semgrep_match.group(1)
     assert lint_scripts["mypy-check"] == "mypy {args:packages}"
+    assert "mypy_path" not in project["tool"]["mypy"]
     for pkg_scoped_task in ("semgrep-check", "vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
@@ -266,6 +291,12 @@ def _assert_guardrail_contract(
     assert "detect-secrets" not in quality_joined
     assert "run_secret_scan.py" not in quality_joined
     assert "pytest" not in quality_joined
+    assert "scripts/audit_dependencies.py" in quality_joined
+    assert f'"pip-audit=={pip_audit_version}"' in quality_joined
+    assert f'"semgrep=={semgrep_version}"' in quality_joined
+    assert "requirements-txt" not in quality_joined
+    assert "--ignore-vuln" not in quality_joined
+    assert "UV_NO_CONFIG" not in quality_joined
     assert "uv run mypy packages examples tests/typing/endpoint_contracts.py" in quality_joined
     assert "uv run python -m imednet.models.engine --check" in quality_joined
     assert quality_joined.count("imednet.models.engine --check") == 1
@@ -717,6 +748,10 @@ def _mutate_widened_mypy_scope(project: dict, hooks: dict, typos_cfg: dict, pipe
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"] = "mypy {args:.}"
 
 
+def _mutate_global_mypy_path(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["mypy"]["mypy_path"] = ["packages/core/src"]
+
+
 def _mutate_reintroduced_global_lint(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -900,6 +935,79 @@ def _mutate_lint_all_missing_secrets(
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("secrets")
 
 
+def _mutate_lint_python_pin(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["python"] = "3.11"
+
+
+def _mutate_lint_uv_no_config(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["env-vars"] = {"UV_NO_CONFIG": "true"}
+
+
+def _mutate_lint_bundled_semgrep(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["dependencies"].append("semgrep==1.185.0")
+
+
+def _mutate_unisolated_semgrep_check(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
+        "semgrep scan --config p/security-audit --metrics off --error {args:packages}"
+    )
+
+
+def _mutate_semgrep_version_drift(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
+        'uvx --from "semgrep==1.184.0" semgrep scan --config p/security-audit --metrics off --error {args:packages}'
+    )
+
+
+def _mutate_unpinned_lint_pip_audit(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
+        "pip-audit" if d.startswith("pip-audit==") else d for d in deps
+    ]
+
+
+def _mutate_pip_audit_version_drift(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
+        "pip-audit==2.9.0" if d.startswith("pip-audit==") else d for d in deps
+    ]
+
+
+def _mutate_lint_audit_ignore_vuln(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["audit"] = (
+        "python scripts/audit_dependencies.py --ignore-vuln CVE-2026-0001"
+    )
+
+
+def _mutate_lint_all_missing_audit(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("audit")
+
+
+def _mutate_ci_quality_requirements_txt_audit(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    for step in pipeline["jobs"]["quality"]["steps"]:
+        if step.get("name") == "Audit locked workspace dependencies":
+            step["run"] = (
+                'uv export --locked --format requirements-txt -o /tmp/reqs.txt\n'
+                'uvx --from "pip-audit==2.10.1" pip-audit -r /tmp/reqs.txt'
+            )
+
+
 def _mutate_missing_verify_static_model_check(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -967,6 +1075,12 @@ def _mutate_missing_quality_model_typecheck(
             )
 
 
+def _mutate_lint_shared_mypy_cache(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"].setdefault("env-vars", {}).pop("MYPY_CACHE_DIR", None)
+
+
 def _mutate_missing_job_timeout(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -1003,6 +1117,16 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_lint_secrets_raw_hook_directory,
         _mutate_lint_secrets_package_scoped,
         _mutate_lint_all_missing_secrets,
+        _mutate_lint_python_pin,
+        _mutate_lint_uv_no_config,
+        _mutate_lint_bundled_semgrep,
+        _mutate_unisolated_semgrep_check,
+        _mutate_semgrep_version_drift,
+        _mutate_unpinned_lint_pip_audit,
+        _mutate_pip_audit_version_drift,
+        _mutate_lint_audit_ignore_vuln,
+        _mutate_lint_all_missing_audit,
+        _mutate_ci_quality_requirements_txt_audit,
         _mutate_missing_verify_static_model_check,
         _mutate_missing_verify_static_model_typecheck,
         _mutate_missing_lint_all_model_check,
@@ -1022,6 +1146,8 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_package_scoped_fmt,
         _mutate_quality_all_packages_arg,
         _mutate_widened_mypy_scope,
+        _mutate_global_mypy_path,
+        _mutate_lint_shared_mypy_cache,
         _mutate_reintroduced_global_lint,
         _mutate_pre_commit_pip_install,
         _mutate_pre_commit_unpinned_uvx,
@@ -1196,13 +1322,39 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     quality_runs = "\n".join(
         s.get("run", "") for s in main_wf["jobs"]["quality"]["steps"] if "run" in s
     )
-    for pinned_tool in (
-        '"pip-audit==',
-        '"semgrep==',
-        '"vulture==',
-        '"pylint==',
+    release_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    )
+    release_quality_runs = "\n".join(
+        s.get("run", "") for s in release_wf["jobs"]["verify-quality"]["steps"] if "run" in s
+    )
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    pip_audit_pin = next(d for d in lint_deps if d.startswith("pip-audit=="))
+    semgrep_pin_match = re.search(
+        r'"(semgrep==\d+\.\d+\.\d+)"',
+        project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"],
+    )
+    assert semgrep_pin_match is not None
+    semgrep_pin = semgrep_pin_match.group(1)
+
+    for job_label, run_script in (
+        ("main.yml:quality", quality_runs),
+        ("release.yml:verify-quality", release_quality_runs),
     ):
-        assert pinned_tool in quality_runs, f"Missing pinned {pinned_tool} in quality job"
+        assert "scripts/audit_dependencies.py" in run_script, job_label
+        assert f'"{pip_audit_pin}"' in run_script, job_label
+        assert f'"{semgrep_pin}"' in run_script, job_label
+        assert "requirements-txt" not in run_script, job_label
+        assert "--ignore-vuln" not in run_script, job_label
+        assert "UV_NO_CONFIG" not in run_script, job_label
+        for pinned_tool in (
+            '"pip-audit==',
+            '"semgrep==',
+            '"vulture==',
+            '"pylint==',
+        ):
+            assert pinned_tool in run_script, f"Missing pinned {pinned_tool} in {job_label}"
 
 
 @pytest.mark.parametrize("bad_timeout", [None, 0, -5, 61, 360, "15", True, 15.5])

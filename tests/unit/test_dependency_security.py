@@ -1,5 +1,10 @@
 """Exercise interpreter compatibility and vulnerable dependency exclusion."""
 
+import json
+import os
+import stat
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -8,6 +13,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
+from scripts import audit_dependencies
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -110,3 +116,454 @@ async def test_async_development_client_supports_socks_proxy_configuration(monke
     monkeypatch.delenv("all_proxy", raising=False)
     async with httpx.AsyncClient():
         pass
+
+
+def test_collect_locked_external_packages_covers_universal_lock_and_markers() -> None:
+    """Every external package in uv.lock, including marker-gated entries, must be collected."""
+    locked = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    raw_external = {
+        (audit_dependencies.normalize_package_name(pkg["name"]), pkg["version"])
+        for pkg in locked["package"]
+        if not any(
+            key in pkg.get("source", {}) for key in ("editable", "virtual", "directory", "path")
+        )
+    }
+    collected = audit_dependencies.collect_locked_external_packages(ROOT / "uv.lock")
+    assert collected == raw_external
+    assert len(collected) >= 216
+
+    collected_names = {name for name, _ in collected}
+    for marker_gated in ("atheris", "pyyaml-ft", "colorama", "httpx2-jsfetch"):
+        assert marker_gated in collected_names
+
+    for workspace_member in (
+        "imednet",
+        "imednet-workflows",
+        "apache-airflow-providers-imednet",
+        "imednet-plugins-sinks",
+        "imednet-tui",
+        "imednet-workspace",
+    ):
+        assert workspace_member not in collected_names
+
+
+@pytest.mark.parametrize(
+    ("vulnerable_pkg", "expected_marker_fragment"),
+    [
+        ("atheris", "3.12"),
+        ("colorama", "win32"),
+    ],
+)
+def test_audit_dependencies_fails_on_vulnerable_marker_gated_entries_on_py311_linux(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    vulnerable_pkg: str,
+    expected_marker_fragment: str,
+) -> None:
+    """Vulnerable Python 3.12 or win32 marker-gated entries fail audit_dependencies.py on Python 3.11 Linux."""
+    observed_pylock_markers: dict[str, str] = {}
+
+    def _hybrid_runner(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "uv":
+            return audit_dependencies._default_runner(cmd, cwd, env)
+
+        assert cmd[0] == "uvx"
+        assert "--locked" in cmd
+        assert "-s" in cmd and "osv" in cmd
+        assert "--ignore-vuln" not in cmd
+
+        temp_dir = Path(cmd[-1])
+        pylock_file = temp_dir / "pylock.toml"
+        assert pylock_file.is_file()
+        assert pylock_file.parent != ROOT
+
+        pylock_data = tomllib.loads(pylock_file.read_text(encoding="utf-8"))
+        deps_payload: list[dict[str, object]] = []
+        for pkg in pylock_data["packages"]:
+            pkg_name = pkg["name"]
+            pkg_ver = pkg["version"]
+            if "marker" in pkg:
+                observed_pylock_markers[pkg_name] = pkg["marker"]
+            vulns = []
+            if pkg_name == vulnerable_pkg:
+                vulns.append(
+                    {
+                        "id": f"GHSA-MARKER-{pkg_name.upper()}",
+                        "aliases": [f"CVE-2026-9999-{pkg_name}"],
+                        "fix_versions": ["99.0.0"],
+                    }
+                )
+            deps_payload.append({"name": pkg_name, "version": pkg_ver, "vulns": vulns})
+
+        return subprocess.CompletedProcess(
+            cmd,
+            returncode=1,
+            stdout=json.dumps({"dependencies": deps_payload, "fixes": []}),
+            stderr="Found 1 known vulnerability in 1 package\n",
+        )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+    rc = audit_dependencies.main(
+        ["--repo-root", str(ROOT)],
+        env=clean_env,
+        runner=_hybrid_runner,
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert expected_marker_fragment in observed_pylock_markers[vulnerable_pkg]
+    assert f"GHSA-MARKER-{vulnerable_pkg.upper()}" in captured.err
+    assert not (ROOT / "pylock.toml").exists()
+
+    if os.name != "nt":
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        uvx_shim = bin_dir / "uvx"
+        shim_code = (
+            f"#!{sys.executable}\n"
+            "import json, sys, tomllib\n"
+            "from pathlib import Path\n"
+            "assert '--ignore-vuln' not in sys.argv\n"
+            "pylock = tomllib.loads((Path(sys.argv[-1]) / 'pylock.toml').read_text(encoding='utf-8'))\n"
+            "deps = []\n"
+            "for p in pylock['packages']:\n"
+            f"    vulns = [{{'id': 'OSV-SUBPROC-TEST', 'fix_versions': ['99.0.0']}}] if p['name'] == {vulnerable_pkg!r} else []\n"
+            "    deps.append({'name': p['name'], 'version': p['version'], 'vulns': vulns})\n"
+            "print(json.dumps({'dependencies': deps, 'fixes': []}))\n"
+            "raise SystemExit(1)\n"
+        )
+        uvx_shim.write_text(shim_code, encoding="utf-8")
+        uvx_shim.chmod(uvx_shim.stat().st_mode | stat.S_IXUSR)
+
+        sub_env = {
+            **clean_env,
+            "PATH": f"{bin_dir}{os.pathsep}{clean_env.get('PATH', '')}",
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "audit_dependencies.py"),
+                "--repo-root",
+                str(ROOT),
+            ],
+            cwd=ROOT,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "OSV-SUBPROC-TEST" in proc.stderr
+        assert not (ROOT / "pylock.toml").exists()
+
+
+def test_audit_dependencies_rejects_omitted_packages_versions_and_skips(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Omitting any external package or forked version from pip-audit JSON fails closed."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        """
+version = 1
+requires-python = ">=3.11.5"
+
+[[package]]
+name = "imednet-workspace"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "colorama"
+version = "0.4.6"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "forked-pkg"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "forked-pkg"
+version = "2.0.0"
+source = { registry = "https://pypi.org/simple" }
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    def _make_runner(dependencies_json: list[dict[str, object]]):
+        def _runner(
+            cmd: list[str],
+            cwd: Path,
+            env: audit_dependencies.Mapping[str, str],
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["uv", "lock"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:2] == ["uv", "export"]:
+                out_idx = cmd.index("--output-file") + 1
+                Path(cmd[out_idx]).write_text(
+                    'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+                )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"dependencies": dependencies_json, "fixes": []}),
+                "",
+            )
+
+        return _runner
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+
+    # Clean audit covering all external (name, version) pairs exits 0.
+    full_records: list[dict[str, object]] = [
+        {"name": "colorama", "version": "0.4.6", "vulns": []},
+        {"name": "forked_pkg", "version": "1.0.0", "vulns": []},
+        {"name": "forked-pkg", "version": "2.0.0", "vulns": []},
+    ]
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)],
+            env=clean_env,
+            runner=_make_runner(full_records),
+        )
+        == 0
+    )
+    assert "Audited 3 locked external packages" in capsys.readouterr().out
+
+    # Omitting one forked version fails closed.
+    partial_version_records: list[dict[str, object]] = [
+        {"name": "colorama", "version": "0.4.6", "vulns": []},
+        {"name": "forked-pkg", "version": "1.0.0", "vulns": []},
+    ]
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)],
+            env=clean_env,
+            runner=_make_runner(partial_version_records),
+        )
+        == 1
+    )
+    err_missing_ver = capsys.readouterr().err
+    assert "omitted" in err_missing_ver
+    assert "forked-pkg==2.0.0" in err_missing_ver
+
+    # Skipped dependency entry fails closed.
+    skipped_records: list[dict[str, object]] = [
+        {"name": "colorama", "skip_reason": "no version specified"},
+        {"name": "forked-pkg", "version": "1.0.0", "vulns": []},
+        {"name": "forked-pkg", "version": "2.0.0", "vulns": []},
+    ]
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)],
+            env=clean_env,
+            runner=_make_runner(skipped_records),
+        )
+        == 1
+    )
+    assert "skipped locked dependencies" in capsys.readouterr().err
+
+
+def test_workspace_audits_forbid_ignore_vuln_and_uv_no_config(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Workspace configuration and audit_dependencies.py must reject --ignore-vuln and UV_NO_CONFIG."""
+    pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    project = tomllib.loads(pyproject_text)
+    lint_env = project["tool"]["hatch"]["envs"]["lint"]
+    assert "python" not in lint_env
+    assert "UV_NO_CONFIG" not in lint_env.get("env-vars", {})
+    assert "UV_NO_CONFIG" not in pyproject_text
+    assert "--ignore-vuln" not in pyproject_text
+
+    for wf_path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        wf_text = wf_path.read_text(encoding="utf-8")
+        assert "--ignore-vuln" not in wf_text, wf_path
+        assert "UV_NO_CONFIG" not in wf_text, wf_path
+        assert "requirements-txt" not in wf_text, wf_path
+
+    assert audit_dependencies.main(["--ignore-vuln", "CVE-2026-0001"]) == 1
+    assert "--ignore-vuln is forbidden" in capsys.readouterr().err
+
+    assert audit_dependencies.main(["--ignore-vuln=CVE-2026-0001"]) == 1
+    assert "--ignore-vuln is forbidden" in capsys.readouterr().err
+
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(ROOT)],
+            env={**os.environ, "UV_NO_CONFIG": "true"},
+        )
+        == 1
+    )
+    assert "UV_NO_CONFIG must not be enabled" in capsys.readouterr().err
+
+
+def test_audit_dependencies_error_paths_and_edge_cases(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Malformed lockfiles, invalid CLI options, and subprocess failures fail closed."""
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+
+    with pytest.raises(audit_dependencies.AuditDependencyError, match="Failed executing"):
+        audit_dependencies._default_runner(
+            [str(tmp_path / "nonexistent-binary")],
+            tmp_path,
+            clean_env,
+        )
+
+    missing_lock = tmp_path / "missing.lock"
+    with pytest.raises(audit_dependencies.AuditDependencyError, match="Lockfile not found"):
+        audit_dependencies.collect_locked_external_packages(missing_lock)
+
+    bad_toml = tmp_path / "bad.lock"
+    bad_toml.write_text("not = [valid", encoding="utf-8")
+    with pytest.raises(audit_dependencies.AuditDependencyError, match="Unable to parse"):
+        audit_dependencies.collect_locked_external_packages(bad_toml)
+
+    for bad_lock_body, match_msg in (
+        ("version = 1\n", "No \\[\\[package\\]\\] entries"),
+        ('package = ["bad"]\n', "Malformed \\[\\[package\\]\\] entry"),
+        ("[[package]]\nversion = '1.0.0'\n", "Missing package name"),
+        (
+            '[[package]]\nname = "ext-pkg"\nsource = { registry = "https://pypi.org/simple" }\n',
+            "has no pinned version",
+        ),
+        (
+            '[[package]]\nname = "imednet"\nversion = "0.1.0"\nsource = { editable = "." }\n',
+            "No external packages discovered",
+        ),
+    ):
+        lock_file = tmp_path / "case.lock"
+        lock_file.write_text(bad_lock_body, encoding="utf-8")
+        with pytest.raises(audit_dependencies.AuditDependencyError, match=match_msg):
+            audit_dependencies.collect_locked_external_packages(lock_file)
+
+    expected = {("pkg", "1.0.0")}
+    for bad_json, match_msg in (
+        ("{bad", "Invalid JSON output"),
+        ("[]", "missing a 'dependencies' list"),
+        ('{"dependencies": ["bad"]}', "Malformed dependency record"),
+        ('{"dependencies": [{}]}', "missing a package name"),
+        (
+            '{"dependencies": [{"name": "pkg", "version": "1.0.0", "vulns": "bad"}]}',
+            "Malformed 'vulns' list",
+        ),
+    ):
+        with pytest.raises(audit_dependencies.AuditDependencyError, match=match_msg):
+            audit_dependencies.verify_audit_report(bad_json, expected)
+
+    non_mapping_vulns = audit_dependencies.verify_audit_report(
+        '{"dependencies": [{"name": "pkg", "version": "1.0.0", "vulns": ["RAW-ADV-1"]}]}',
+        expected,
+    )
+    assert non_mapping_vulns == ["pkg==1.0.0: 'RAW-ADV-1'"]
+
+    assert (
+        audit_dependencies.main(["--repo-root", str(tmp_path / "no-such-dir")], env=clean_env) == 1
+    )
+    assert "Repository root does not exist" in capsys.readouterr().err
+
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(ROOT), "--pip-audit-spec", "   "],
+            env=clean_env,
+        )
+        == 1
+    )
+    assert "Invalid pip-audit package specification" in capsys.readouterr().err
+
+    assert audit_dependencies.main(["--repo-root", str(ROOT), "--timeout", "0"], env=clean_env) == 1
+    assert "Timeout must be positive" in capsys.readouterr().err
+
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)],
+            env=clean_env,
+            runner=lambda cmd, cwd, env: subprocess.CompletedProcess(cmd, 2, "", "lock drift"),
+        )
+        == 1
+    )
+    assert "uv lock --check failed: lock drift" in capsys.readouterr().err
+
+    def _fail_export(
+        cmd: list[str], cwd: Path, env: audit_dependencies.Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["uv", "lock"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 2, "", "export error")
+
+    assert (
+        audit_dependencies.main(["--repo-root", str(repo)], env=clean_env, runner=_fail_export) == 1
+    )
+    assert "uv export to pylock.toml failed: export error" in capsys.readouterr().err
+
+    def _no_pylock_written(
+        cmd: list[str], cwd: Path, env: audit_dependencies.Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)], env=clean_env, runner=_no_pylock_written
+        )
+        == 1
+    )
+    assert "uv export did not write" in capsys.readouterr().err
+
+    observed_audit_cmds: list[list[str]] = []
+
+    def _make_audit_stage_runner(returncode: int, stdout: str, stderr: str):
+        def _runner(
+            cmd: list[str], cwd: Path, env: audit_dependencies.Mapping[str, str]
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["uv", "lock"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:2] == ["uv", "export"]:
+                Path(cmd[cmd.index("--output-file") + 1]).write_text(
+                    'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+                )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            observed_audit_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+        return _runner
+
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo), "--osv-url", "http://127.0.0.1:9/v1/query"],
+            env=clean_env,
+            runner=_make_audit_stage_runner(2, "", "network timeout"),
+        )
+        == 1
+    )
+    assert "pip-audit failed without JSON output: network timeout" in capsys.readouterr().err
+    assert "--osv-url" in observed_audit_cmds[-1]
+
+    clean_json = json.dumps(
+        {"dependencies": [{"name": "pkg", "version": "1.0.0", "vulns": []}], "fixes": []}
+    )
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)],
+            env=clean_env,
+            runner=_make_audit_stage_runner(1, clean_json, "unexpected failure"),
+        )
+        == 1
+    )
+    assert (
+        "pip-audit exited non-zero without findings: unexpected failure" in capsys.readouterr().err
+    )
