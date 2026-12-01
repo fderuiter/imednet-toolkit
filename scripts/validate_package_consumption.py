@@ -35,6 +35,52 @@ REQUIRED_PYTHON_CLASSIFIERS = (
     "Programming Language :: Python :: 3.13",
 )
 TYPED_CLASSIFIER = "Typing :: Typed"
+_HATCHLING_NAME_RE = re.compile(r"^hatchling(?![A-Za-z0-9._-])(.*)$", re.IGNORECASE)
+
+
+def has_pinned_hatchling_bounds(build_system: dict[str, Any]) -> bool:
+    """Return True when ``[build-system]`` uses ``hatchling.build`` with explicit version bounds."""
+    if build_system.get("build-backend") != "hatchling.build":
+        return False
+    requires = build_system.get("requires")
+    if not isinstance(requires, list):
+        return False
+    for raw_req in requires:
+        if not isinstance(raw_req, str):
+            continue
+        spec_part = raw_req.split(";", 1)[0].strip()
+        match = _HATCHLING_NAME_RE.match(spec_part)
+        if match is None:
+            continue
+        version_spec = match.group(1).strip()
+        if not version_spec:
+            return False
+        if "==" in version_spec or (
+            any(op in version_spec for op in (">=", ">"))
+            and any(op in version_spec for op in ("<=", "<"))
+        ):
+            return True
+    return False
+
+
+def _iter_expected_package_resources(pkg_path: Path, import_pkg: str) -> list[str]:
+    """Return sorted non-Python resource paths relative to ``src/<import_pkg>``."""
+    src_pkg_dir = pkg_path / "src" / import_pkg
+    if not src_pkg_dir.is_dir():
+        return []
+    resources: list[str] = []
+    for file_path in sorted(src_pkg_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = file_path.relative_to(src_pkg_dir)
+        if "__pycache__" in rel.parts or rel.name.startswith("."):
+            continue
+        if rel.suffix in {".py", ".pyc", ".pyo"}:
+            continue
+        resources.append(rel.as_posix())
+    return resources
+
+
 _CONSUMER_TYPING_CHECK = """from __future__ import annotations
 
 import apache_airflow_providers_imednet
@@ -223,7 +269,7 @@ def verify_wheel_py_typed(
     packages_dir: Path = PACKAGES_DIR,
 ) -> None:
     """Verify every built workspace wheel embeds PEP 561 ``py.typed`` and ``Typing :: Typed``."""
-    for _, pkg_name, import_pkg in discover_workspace_import_packages(packages_dir):
+    for pkg_path, pkg_name, import_pkg in discover_workspace_import_packages(packages_dir):
         wheel_path = _find_wheel_for_package(dist_dir, pkg_name)
         if wheel_path is None:
             raise ConsumptionValidationError(
@@ -231,11 +277,20 @@ def verify_wheel_py_typed(
             )
 
         expected_marker = f"{import_pkg}/py.typed"
+        expected_resources = [
+            f"{import_pkg}/{res_rel}"
+            for res_rel in _iter_expected_package_resources(pkg_path, import_pkg)
+        ]
         with zipfile.ZipFile(wheel_path) as zf:
             names = set(zf.namelist())
             if expected_marker not in names:
                 raise ConsumptionValidationError(
                     f"Wheel '{wheel_path.name}' is missing PEP 561 marker '{expected_marker}'"
+                )
+            missing_resources = [res for res in expected_resources if res not in names]
+            if missing_resources:
+                raise ConsumptionValidationError(
+                    f"Wheel '{wheel_path.name}' is missing package resources: {missing_resources}"
                 )
             meta_entries = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
             if len(meta_entries) != 1:
@@ -1143,9 +1198,27 @@ def verify_manifest_extra_coverage(
         )
 
 
-def _find_wheel_for_package(wheel_dir: Path, pkg_name: str) -> Path | None:
+def _matching_wheels_for_package(wheel_dir: Path, pkg_name: str) -> list[Path]:
     prefix = _normalize_wheel_prefix(pkg_name) + "-"
-    matching = sorted(w for w in wheel_dir.glob("*.whl") if w.name.lower().startswith(prefix))
+    return sorted(w for w in wheel_dir.glob("*.whl") if w.name.lower().startswith(prefix))
+
+
+def _find_wheel_for_package(wheel_dir: Path, pkg_name: str) -> Path | None:
+    matching = _matching_wheels_for_package(wheel_dir, pkg_name)
+    return max(matching) if matching else None
+
+
+def _matching_sdists_for_package(sdist_dir: Path, pkg_name: str) -> list[Path]:
+    prefixes = {_normalize_wheel_prefix(pkg_name) + "-", pkg_name.lower() + "-"}
+    return sorted(
+        s
+        for s in sdist_dir.glob("*.tar.gz")
+        if any(s.name.lower().startswith(prefix) for prefix in prefixes)
+    )
+
+
+def _find_sdist_for_package(sdist_dir: Path, pkg_name: str) -> Path | None:
+    matching = _matching_sdists_for_package(sdist_dir, pkg_name)
     return max(matching) if matching else None
 
 
@@ -1166,12 +1239,64 @@ def _build_single_wheel(uv_bin: str, pkg_path: Path, dist_dir: Path) -> None:
         run(build_cmd)
 
 
+def _build_single_sdist(uv_bin: str, pkg_path: Path, sdist_dir: Path) -> None:
+    print(f"Building sdist for {pkg_path.name}...")
+    build_cmd = [
+        uv_bin,
+        "build",
+        "--sdist",
+        "--no-create-gitignore",
+        "--out-dir",
+        str(sdist_dir),
+        str(pkg_path),
+    ]
+    try:
+        run([*build_cmd, "--offline"])
+    except subprocess.CalledProcessError:
+        run(build_cmd)
+
+
+def _resolve_required_prebuilt_dirs(
+    require_prebuilt: bool | Sequence[str] | None,
+    workspace_packages: Sequence[tuple[Path, str]],
+) -> set[str]:
+    if require_prebuilt is None or require_prebuilt is False:
+        return set()
+
+    all_pkg_dirs = {pkg_path.name for pkg_path, _ in workspace_packages}
+    if require_prebuilt is True:
+        return all_pkg_dirs
+
+    lookup: dict[str, str] = {}
+    for pkg_path, pkg_name in workspace_packages:
+        lookup[pkg_path.name] = pkg_path.name
+        lookup[pkg_path.name.lower()] = pkg_path.name
+        lookup[pkg_name] = pkg_path.name
+        lookup[pkg_name.lower()] = pkg_path.name
+        lookup[_normalize_wheel_prefix(pkg_name)] = pkg_path.name
+
+    tokens = [tok.strip() for tok in require_prebuilt if tok and tok.strip()]
+    if not tokens:
+        return all_pkg_dirs
+
+    resolved: set[str] = set()
+    for token in tokens:
+        matched = lookup.get(token) or lookup.get(token.lower())
+        if matched is None:
+            raise ConsumptionValidationError(
+                f"Unknown workspace package in --require-prebuilt: {token!r}"
+            )
+        resolved.add(matched)
+    return resolved
+
+
 def prepare_wheels(
     dist_dir: Path,
     wheel_dir: Path | None = None,
     *,
     packages_dir: Path = PACKAGES_DIR,
     manifest_path: Path = MANIFEST_PATH,
+    require_prebuilt: bool | Sequence[str] | None = None,
 ) -> list[str]:
     """Populate *dist_dir* from *wheel_dir* and build only missing workspace wheels.
 
@@ -1179,14 +1304,31 @@ def prepare_wheels(
     """
     dist_dir.mkdir(parents=True, exist_ok=True)
     workspace_packages = discover_workspace_packages(packages_dir)
+    required_dirs = _resolve_required_prebuilt_dirs(require_prebuilt, workspace_packages)
+    if required_dirs and (wheel_dir is None or not wheel_dir.is_dir()):
+        raise ConsumptionValidationError(
+            f"--require-prebuilt requires an existing wheel directory (got {wheel_dir})"
+        )
 
     missing_packages: list[tuple[Path, str]] = []
     for pkg_path, pkg_name in workspace_packages:
-        prebuilt = (
-            _find_wheel_for_package(wheel_dir, pkg_name)
+        matches = (
+            _matching_wheels_for_package(wheel_dir, pkg_name)
             if wheel_dir is not None and wheel_dir.is_dir()
-            else None
+            else []
         )
+        if pkg_path.name in required_dirs:
+            if not matches:
+                raise ConsumptionValidationError(
+                    f"Missing required prebuilt wheel for workspace package "
+                    f"'{pkg_name}' ({pkg_path.name}) in {wheel_dir}"
+                )
+            if len(matches) > 1:
+                raise ConsumptionValidationError(
+                    f"Ambiguous prebuilt wheels for workspace package '{pkg_name}' "
+                    f"in {wheel_dir}: {[m.name for m in matches]}"
+                )
+        prebuilt = max(matches) if matches else None
         if prebuilt is not None:
             print(f"Reusing prebuilt wheel for {pkg_path.name}: {prebuilt.name}")
             shutil.copy2(prebuilt, dist_dir / prebuilt.name)
@@ -1223,6 +1365,257 @@ def prepare_wheels(
                 print(f"Restored {pyproject_path} from backup")
 
     return built_names
+
+
+def prepare_sdists(
+    sdist_dir: Path,
+    source_sdist_dir: Path | None = None,
+    *,
+    packages_dir: Path = PACKAGES_DIR,
+    manifest_path: Path = MANIFEST_PATH,
+    require_prebuilt: bool | Sequence[str] | None = None,
+) -> list[str]:
+    """Populate *sdist_dir* from *source_sdist_dir* and build only missing workspace sdists."""
+    sdist_dir.mkdir(parents=True, exist_ok=True)
+    workspace_packages = discover_workspace_packages(packages_dir)
+    required_dirs = _resolve_required_prebuilt_dirs(require_prebuilt, workspace_packages)
+    if required_dirs and (source_sdist_dir is None or not source_sdist_dir.is_dir()):
+        raise ConsumptionValidationError(
+            f"--require-prebuilt requires an existing sdist directory (got {source_sdist_dir})"
+        )
+
+    missing_packages: list[tuple[Path, str]] = []
+    for pkg_path, pkg_name in workspace_packages:
+        matches = (
+            _matching_sdists_for_package(source_sdist_dir, pkg_name)
+            if source_sdist_dir is not None and source_sdist_dir.is_dir()
+            else []
+        )
+        if pkg_path.name in required_dirs:
+            if not matches:
+                raise ConsumptionValidationError(
+                    f"Missing required prebuilt sdist for workspace package "
+                    f"'{pkg_name}' ({pkg_path.name}) in {source_sdist_dir}"
+                )
+            if len(matches) > 1:
+                raise ConsumptionValidationError(
+                    f"Ambiguous prebuilt sdists for workspace package '{pkg_name}' "
+                    f"in {source_sdist_dir}: {[m.name for m in matches]}"
+                )
+        prebuilt = max(matches) if matches else None
+        if prebuilt is not None:
+            print(f"Reusing prebuilt sdist for {pkg_path.name}: {prebuilt.name}")
+            shutil.copy2(prebuilt, sdist_dir / prebuilt.name)
+        else:
+            missing_packages.append((pkg_path, pkg_name))
+
+    if not missing_packages:
+        print("All workspace sdists found; skipping sdist builds.")
+        return []
+
+    uv_bin = _resolve_uv()
+    internal_packages = (
+        tighten_dependencies.get_internal_packages(manifest_path) if manifest_path.exists() else {}
+    )
+
+    built_names: list[str] = []
+    try:
+        if internal_packages:
+            for pkg_path, _ in missing_packages:
+                tighten_dependencies.tighten_file(pkg_path / "pyproject.toml", internal_packages)
+
+        for pkg_path, _ in missing_packages:
+            _build_single_sdist(uv_bin, pkg_path, sdist_dir)
+            built_names.append(pkg_path.name)
+    finally:
+        if internal_packages:
+            tighten_dependencies.restore_files(internal_packages)
+        for pkg_path, _ in missing_packages:
+            pyproject_path = pkg_path / "pyproject.toml"
+            backup_path = pyproject_path.with_suffix(".toml.bak")
+            if backup_path.exists():
+                shutil.copy2(backup_path, pyproject_path)
+                backup_path.unlink()
+                print(f"Restored {pyproject_path} from backup")
+
+    return built_names
+
+
+def verify_sdists(
+    sdist_dir: Path,
+    packages_dir: Path = PACKAGES_DIR,
+) -> None:
+    """Inspect every workspace sdist archive for safe layout, metadata, ``py.typed``, and resources."""
+    for pkg_path, pkg_name, import_pkg in discover_workspace_import_packages(packages_dir):
+        sdist_path = _find_sdist_for_package(sdist_dir, pkg_name)
+        if sdist_path is None:
+            raise ConsumptionValidationError(
+                f"Missing built sdist for workspace package '{pkg_name}' in {sdist_dir}"
+            )
+
+        with tarfile.open(sdist_path, "r:gz") as tf:
+            members = tf.getmembers()
+            if not members:
+                raise ConsumptionValidationError(f"Sdist '{sdist_path.name}' is empty")
+
+            top_dirs: set[str] = set()
+            member_by_name: dict[str, tarfile.TarInfo] = {}
+            for member in members:
+                norm_name = member.name.replace("\\", "/")
+                while norm_name.startswith("./"):
+                    norm_name = norm_name[2:]
+                parts = [p for p in norm_name.split("/") if p]
+                if (
+                    not parts
+                    or member.name.startswith("/")
+                    or ".." in parts
+                    or member.issym()
+                    or member.islnk()
+                ):
+                    raise ConsumptionValidationError(
+                        f"Sdist '{sdist_path.name}' contains unsafe tar member '{member.name}'"
+                    )
+                top_dirs.add(parts[0])
+                member_by_name["/".join(parts)] = member
+
+            if len(top_dirs) != 1:
+                raise ConsumptionValidationError(
+                    f"Sdist '{sdist_path.name}' must have a single top-level directory, "
+                    f"found {sorted(top_dirs)}"
+                )
+            top_dir = next(iter(top_dirs))
+
+            required_entries = [
+                f"{top_dir}/PKG-INFO",
+                f"{top_dir}/pyproject.toml",
+                f"{top_dir}/README.md",
+                f"{top_dir}/src/{import_pkg}/__init__.py",
+                f"{top_dir}/src/{import_pkg}/py.typed",
+            ]
+            for res_rel in _iter_expected_package_resources(pkg_path, import_pkg):
+                required_entries.append(f"{top_dir}/src/{import_pkg}/{res_rel}")
+
+            missing_entries = [
+                entry for entry in dict.fromkeys(required_entries) if entry not in member_by_name
+            ]
+            if missing_entries:
+                raise ConsumptionValidationError(
+                    f"Sdist '{sdist_path.name}' is missing required entries: {missing_entries}"
+                )
+
+            pkg_info_file = tf.extractfile(member_by_name[f"{top_dir}/PKG-INFO"])
+            pyproject_file = tf.extractfile(member_by_name[f"{top_dir}/pyproject.toml"])
+            if pkg_info_file is None or pyproject_file is None:
+                raise ConsumptionValidationError(
+                    f"Sdist '{sdist_path.name}' metadata files are not regular files"
+                )
+            pkg_info_msg = email.message_from_bytes(pkg_info_file.read())
+            sdist_pyproject = tomllib.loads(pyproject_file.read().decode("utf-8"))
+
+        content_type = (
+            (pkg_info_msg.get("Description-Content-Type") or "").split(";")[0].strip().lower()
+        )
+        if content_type != "text/markdown":
+            raise ConsumptionValidationError(
+                f"Sdist '{sdist_path.name}' expected Description-Content-Type 'text/markdown', "
+                f"got {pkg_info_msg.get('Description-Content-Type')!r}"
+            )
+        payload = pkg_info_msg.get_payload()
+        if not isinstance(payload, str) or not payload.strip():
+            raise ConsumptionValidationError(
+                f"Sdist '{sdist_path.name}' has an empty PKG-INFO description body"
+            )
+        license_val = (
+            pkg_info_msg.get("License-Expression") or pkg_info_msg.get("License") or ""
+        ).strip()
+        if license_val != "MIT":
+            raise ConsumptionValidationError(
+                f"Sdist '{sdist_path.name}' expected MIT license metadata, got {license_val!r}"
+            )
+        classifiers = set(pkg_info_msg.get_all("Classifier", []))
+        if TYPED_CLASSIFIER not in classifiers:
+            raise ConsumptionValidationError(
+                f"Sdist '{sdist_path.name}' is missing classifier {TYPED_CLASSIFIER!r}"
+            )
+        missing_classifiers = [c for c in REQUIRED_PYTHON_CLASSIFIERS if c not in classifiers]
+        if missing_classifiers:
+            raise ConsumptionValidationError(
+                f"Sdist '{sdist_path.name}' is missing classifiers: {missing_classifiers}"
+            )
+
+        build_system = sdist_pyproject.get("build-system", {})
+        if not isinstance(build_system, dict) or not has_pinned_hatchling_bounds(build_system):
+            raise ConsumptionValidationError(
+                f"Sdist '{sdist_path.name}' pyproject.toml must pin hatchling version bounds "
+                f"in [build-system], got {build_system!r}"
+            )
+
+        print(f"Verified sdist archive {sdist_path.name} ({top_dir}/src/{import_pkg}/py.typed).")
+
+
+def verify_sdist_clean_room_rebuilds(
+    sdist_dir: Path,
+    *,
+    packages_dir: Path = PACKAGES_DIR,
+    uv_lock_path: Path = UV_LOCK_PATH,
+    consumer_source: str = _CONSUMER_TYPING_CHECK,
+) -> None:
+    """Rebuild wheels from sdists in a clean-room temp directory and validate typed installs."""
+    uv_bin = _resolve_uv()
+    discovered = discover_workspace_import_packages(packages_dir)
+    print("\n>>> Validating Clean-Room Sdist Rebuilds")
+
+    with tempfile.TemporaryDirectory(prefix="imednet-sdist-cleanroom-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        clean_sdists = tmp_root / "sdists"
+        rebuilt_wheels = tmp_root / "rebuilt-wheels"
+        clean_sdists.mkdir(parents=True)
+        rebuilt_wheels.mkdir(parents=True)
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "MYPYPATH"}}
+
+        for _, pkg_name, _ in discovered:
+            sdist_path = _find_sdist_for_package(sdist_dir, pkg_name)
+            if sdist_path is None:
+                raise ConsumptionValidationError(
+                    f"Missing sdist for clean-room rebuild of '{pkg_name}' in {sdist_dir}"
+                )
+            sdist_copy = clean_sdists / sdist_path.name
+            shutil.copy2(sdist_path, sdist_copy)
+            build_cmd = [
+                uv_bin,
+                "build",
+                "--wheel",
+                "--no-config",
+                "--no-create-gitignore",
+                "--out-dir",
+                str(rebuilt_wheels),
+                str(sdist_copy),
+            ]
+            try:
+                run([*build_cmd, "--offline"], cwd=tmpdir, env=clean_env)
+            except subprocess.CalledProcessError:
+                try:
+                    run(build_cmd, cwd=tmpdir, env=clean_env)
+                except subprocess.CalledProcessError as e:
+                    output = (e.stdout or "") + (e.stderr or "")
+                    raise ConsumptionValidationError(
+                        f"Clean-room wheel rebuild failed for sdist '{sdist_path.name}':\n{output}"
+                    ) from e
+
+        try:
+            verify_wheel_metadata(rebuilt_wheels, packages_dir=packages_dir)
+        except ValueError as e:
+            raise ConsumptionValidationError(
+                f"Rebuilt wheel metadata validation failed: {e}"
+            ) from e
+        verify_wheel_py_typed(rebuilt_wheels, packages_dir=packages_dir)
+        verify_wheel_mypy_strict(
+            rebuilt_wheels,
+            packages_dir=packages_dir,
+            uv_lock_path=uv_lock_path,
+            consumer_source=consumer_source,
+        )
 
 
 def _write_locked_registry_constraints(
@@ -2078,7 +2471,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--wheel-dir",
         type=Path,
         default=None,
-        help="Optional directory containing prebuilt workspace wheels to reuse.",
+        help="Optional directory containing prebuilt workspace wheels (and sdists) to reuse.",
+    )
+    parser.add_argument(
+        "--sdist-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing prebuilt workspace sdists (defaults to --wheel-dir).",
+    )
+    parser.add_argument(
+        "--require-prebuilt",
+        nargs="*",
+        default=None,
+        metavar="PACKAGE",
+        help=(
+            "Require prebuilt wheels and sdists instead of rebuilding from source. "
+            "Pass zero arguments to require all workspace packages, or pass specific package names."
+        ),
     )
     parser.add_argument(
         "--verify-release",
@@ -2139,11 +2548,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     scenarios = build_scenarios()
+    effective_sdist_dir = args.sdist_dir if args.sdist_dir is not None else args.wheel_dir
     try:
         verify_manifest_extra_coverage(scenarios, PACKAGES_DIR)
-        with tempfile.TemporaryDirectory(prefix="imednet-consumption-wheels-") as tmp_wheels:
+        with (
+            tempfile.TemporaryDirectory(prefix="imednet-consumption-wheels-") as tmp_wheels,
+            tempfile.TemporaryDirectory(prefix="imednet-consumption-sdists-") as tmp_sdists,
+        ):
             dist_dir = Path(tmp_wheels)
-            prepare_wheels(dist_dir, args.wheel_dir)
+            sdist_dir = Path(tmp_sdists)
+            prepare_wheels(dist_dir, args.wheel_dir, require_prebuilt=args.require_prebuilt)
+            prepare_sdists(sdist_dir, effective_sdist_dir, require_prebuilt=args.require_prebuilt)
             verify_wheel_metadata(dist_dir, PACKAGES_DIR)
             verify_wheel_py_typed(dist_dir, PACKAGES_DIR)
             if MANIFEST_PATH.is_file():
@@ -2166,6 +2581,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                     packages_dir=PACKAGES_DIR,
                     uv_lock_path=UV_LOCK_PATH,
                 )
+            verify_sdists(sdist_dir, PACKAGES_DIR)
+            verify_sdist_clean_room_rebuilds(
+                sdist_dir,
+                packages_dir=PACKAGES_DIR,
+                uv_lock_path=UV_LOCK_PATH,
+            )
             verify_wheel_mypy_strict(
                 dist_dir,
                 packages_dir=PACKAGES_DIR,

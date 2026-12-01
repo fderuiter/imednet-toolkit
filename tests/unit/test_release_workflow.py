@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from scripts.validate_package_consumption import has_pinned_hatchling_bounds
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import tighten_dependencies as td
@@ -48,28 +49,104 @@ def determine_packages_script(release_workflow: dict) -> str:
 
 
 def test_release_workflow_tag_triggers(release_workflow: dict) -> None:
-    """Verify that push tag triggers include imednet-tui-v*.*.* and all packages."""
-    tags = release_workflow["on"]["push"]["tags"]
+    """Verify push tag triggers and workflow_dispatch recovery trigger on release.yml."""
+    on_cfg = release_workflow["on"]
+    tags = on_cfg["push"]["tags"]
     assert "imednet-tui-v*.*.*" in tags
     assert "imednet-v*.*.*" in tags
     assert "imednet-workflows-v*.*.*" in tags
     assert "apache-airflow-providers-imednet-v*.*.*" in tags
     assert "imednet-plugins-sinks-v*.*.*" in tags
     assert "v*.*.*" in tags
+    assert "workflow_dispatch" in on_cfg
 
 
 def test_release_workflow_permissions(release_workflow: dict) -> None:
-    """Verify top-level permissions are empty and job-level permissions are explicitly scoped."""
+    """Verify top-level permissions are empty and job-level permissions are least-privilege."""
     assert release_workflow.get("permissions") == {}
     jobs = release_workflow["jobs"]
     assert jobs["plan"]["permissions"] == {"contents": "read"}
     assert jobs["build"]["permissions"] == {"contents": "read"}
+    assert jobs["verify-quality"]["permissions"] == {"contents": "read"}
+    assert jobs["verify-test"]["permissions"] == {"contents": "read"}
+    assert jobs["verify-consumption"]["permissions"] == {"contents": "read"}
+    assert jobs["verify"]["permissions"] == {}
     assert jobs["publish"]["permissions"] == {
         "id-token": "write",
         "attestations": "write",
         "contents": "read",
     }
+    assert jobs["publish"]["permissions"].get("contents") != "write"
     assert jobs["publish"]["environment"] == "pypi"
+    assert jobs["publish"]["needs"] == ["plan", "build", "verify"]
+    assert jobs["release-assets"]["permissions"] == {"contents": "write"}
+    assert "environment" not in jobs["release-assets"]
+    assert jobs["release-assets"]["needs"] == ["plan", "publish"]
+
+
+def _eval_release_plan_if(
+    expr: str,
+    *,
+    repository: str = "fderuiter/imednet-toolkit",
+    is_fork: bool = False,
+    ref: str = "refs/heads/main",
+    event_name: str = "push",
+    head_commit_message: str = "",
+) -> bool:
+    """Evaluate the boolean guard in release.yml jobs.plan.if against simulated event contexts."""
+    repo_ok = repository == "fderuiter/imednet-toolkit" or not is_fork
+    assert "github.repository == 'fderuiter/imednet-toolkit'" in expr
+    assert "!github.event.repository.fork" in expr
+    assert "github.event_name == 'workflow_dispatch'" in expr
+    assert "startsWith(github.event.head_commit.message, 'chore: release main')" in expr
+    tag_prefixes = (
+        "refs/tags/imednet-v",
+        "refs/tags/imednet-workflows-v",
+        "refs/tags/apache-airflow-providers-imednet-v",
+        "refs/tags/imednet-plugins-sinks-v",
+        "refs/tags/imednet-tui-v",
+        "refs/tags/v",
+    )
+    for prefix in tag_prefixes:
+        assert f"startsWith(github.ref, '{prefix}')" in expr
+
+    is_release_tag = any(ref.startswith(prefix) for prefix in tag_prefixes)
+    is_allowed_main = ref == "refs/heads/main" and (
+        event_name == "workflow_dispatch" or head_commit_message.startswith("chore: release main")
+    )
+    return repo_ok and (is_release_tag or is_allowed_main)
+
+
+def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflow: dict) -> None:
+    """Verify plan.if allows main release pushes, release tags, and workflow_dispatch on main/tags only."""
+    plan_if = " ".join(str(release_workflow["jobs"]["plan"]["if"]).split())
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/heads/main", event_name="push", head_commit_message="chore: release main"
+    )
+    assert not _eval_release_plan_if(
+        plan_if, ref="refs/heads/main", event_name="push", head_commit_message="feat: add endpoint"
+    )
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/heads/main", event_name="workflow_dispatch", head_commit_message=""
+    )
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/tags/imednet-v1.2.0", event_name="workflow_dispatch"
+    )
+    assert _eval_release_plan_if(plan_if, ref="refs/tags/imednet-tui-v1.0.0", event_name="push")
+    assert _eval_release_plan_if(plan_if, ref="refs/tags/v1.2.0", event_name="push")
+    assert not _eval_release_plan_if(
+        plan_if, ref="refs/heads/feature-branch", event_name="workflow_dispatch"
+    )
+    assert not _eval_release_plan_if(
+        plan_if, ref="refs/tags/not-a-release", event_name="workflow_dispatch"
+    )
+    assert not _eval_release_plan_if(
+        plan_if,
+        repository="fork-owner/imednet-toolkit",
+        is_fork=True,
+        ref="refs/tags/imednet-v1.2.0",
+        event_name="push",
+    )
 
 
 def _create_release_commit_repo(
@@ -817,10 +894,310 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
     assert "scripts/wizards/setup-release-please-app.sh" in contributing_text
 
 
+def test_all_six_workspace_manifests_pin_hatchling_bounds() -> None:
+    """Verify root and all five package pyproject.toml files pin hatchling version bounds."""
+    manifests = [
+        ROOT / "pyproject.toml",
+        *sorted((ROOT / "packages").glob("*/pyproject.toml")),
+    ]
+    assert len(manifests) == 6
+    for manifest_path in manifests:
+        data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        build_system = data.get("build-system", {})
+        assert has_pinned_hatchling_bounds(build_system), (
+            f"{manifest_path} must pin hatchling version bounds in [build-system], got {build_system!r}"
+        )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
+    determine_packages_script: str, tmp_path: Path
+) -> None:
+    """Verify workflow_dispatch on main recovers all 5 packages and computes test_packages closure."""
+    out_file = tmp_path / "github_output"
+    out_file.touch()
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", determine_packages_script],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_OUTPUT": str(out_file),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+    assert json.loads(outputs["packages"]) == [
+        "core",
+        "plugins-workflows",
+        "providers-airflow",
+        "plugins-sinks",
+        "plugins-tui",
+    ]
+    assert json.loads(outputs["test_packages"]) == [
+        "core",
+        "plugins-workflows",
+        "providers-airflow",
+        "plugins-sinks",
+        "plugins-tui",
+    ]
+
+    # Single-package workflows tag expands test_packages to include providers-airflow
+    wf_out = tmp_path / "wf_output"
+    wf_out.touch()
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", determine_packages_script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_REF": "refs/tags/imednet-workflows-v1.2.0",
+            "GITHUB_OUTPUT": str(wf_out),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    wf_outputs = dict(
+        line.split("=", 1) for line in wf_out.read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(wf_outputs["packages"]) == ["plugins-workflows"]
+    assert json.loads(wf_outputs["test_packages"]) == ["plugins-workflows", "providers-airflow"]
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are required for script execution",
+)
+def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
+    release_workflow: dict,
+) -> None:
+    """Verify release.yml omits caches, mirrors main.yml quality/test gates, and fails verify on non-success."""
+    jobs = release_workflow["jobs"]
+    for job_id, job in jobs.items():
+        for step in job.get("steps", []):
+            uses = str(step.get("uses", ""))
+            assert not uses.startswith("actions/cache"), (
+                f"release.yml:{job_id} must remain cache-free, found {uses}"
+            )
+            if uses.startswith("astral-sh/setup-uv@"):
+                assert step.get("with", {}).get("enable-cache") == "false", (
+                    f"release.yml:{job_id} setup-uv must set enable-cache: 'false'"
+                )
+
+    quality_runs = "\n".join(
+        s.get("run", "") for s in jobs["verify-quality"]["steps"] if "run" in s
+    )
+    for expected_check in (
+        'uvx --from "pre-commit==',
+        'uvx --from "pip-audit==',
+        'uvx --from "semgrep==',
+        'uvx --from "vulture==',
+        'uvx --from "pylint==',
+        "uv run mypy packages examples tests/typing/endpoint_contracts.py",
+        "uv run python -m imednet.models.engine --check",
+        "uv run python -m imednet.models.engine --typecheck",
+    ):
+        assert expected_check in quality_runs, f"Missing {expected_check!r} in verify-quality"
+
+    verify_test = jobs["verify-test"]
+    assert verify_test["strategy"]["matrix"]["python-version"] == ["3.11", "3.12", "3.13"]
+    test_runs = "\n".join(s.get("run", "") for s in verify_test["steps"] if "run" in s)
+    assert "sha256sum --check --strict SHA256SUMS" in test_runs
+    assert "uv pip install --force-reinstall --no-cache --no-deps" in test_runs
+    assert "IMEDNET_TEST_WHEELS=1" in test_runs
+    assert ".venv/bin/pytest" in test_runs
+    assert "--cov-fail-under=90" in test_runs
+
+    consumption_runs = "\n".join(
+        s.get("run", "") for s in jobs["verify-consumption"]["steps"] if "run" in s
+    )
+    assert "sha256sum --check --strict SHA256SUMS" in consumption_runs
+    assert 'uvx --from "twine==' in consumption_runs and "twine check --strict" in consumption_runs
+    assert "scripts/validate_package_consumption.py --wheel-dir dist --require-prebuilt" in (
+        consumption_runs
+    )
+
+    verify_job = jobs["verify"]
+    assert set(verify_job["needs"]) == {
+        "plan",
+        "build",
+        "verify-quality",
+        "verify-test",
+        "verify-consumption",
+    }
+    gate_script = verify_job["steps"][0]["run"]
+    for needs_payload, expected_rc in (
+        (
+            '{"plan":{"result":"success"},"build":{"result":"success"},'
+            '"verify-quality":{"result":"success"},"verify-test":{"result":"success"},'
+            '"verify-consumption":{"result":"success"}}',
+            0,
+        ),
+        (
+            '{"plan":{"result":"success"},"build":{"result":"success"},'
+            '"verify-quality":{"result":"failure"},"verify-test":{"result":"success"},'
+            '"verify-consumption":{"result":"success"}}',
+            1,
+        ),
+        (
+            '{"plan":{"result":"success"},"build":{"result":"success"},'
+            '"verify-quality":{"result":"success"},"verify-test":{"result":"skipped"},'
+            '"verify-consumption":{"result":"success"}}',
+            1,
+        ),
+        (
+            '{"plan":{"result":"success"},"build":{"result":"cancelled"}}',
+            1,
+        ),
+    ):
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", gate_script],
+            env={**os.environ, "NEEDS_JSON": needs_payload},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == expected_rc
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None or shutil.which("sha256sum") is None,
+    reason="Bash, jq, and sha256sum are required for checksum and release-asset script verification",
+)
+def test_release_checksum_persistence_retentions_and_github_release_upload(
+    release_workflow: dict, tmp_path: Path
+) -> None:
+    """Verify 30d/90d artifact retentions, downstream SHA-256 checks, and post-publish GitHub Release uploads."""
+    jobs = release_workflow["jobs"]
+    build_upload = next(
+        s
+        for s in jobs["build"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert build_upload["with"]["name"] == "dist-${{ matrix.package }}"
+    assert build_upload["with"]["retention-days"] == "30"
+
+    publish_upload = next(
+        s
+        for s in jobs["publish"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert publish_upload["with"]["name"] == "checksums-${{ matrix.package }}"
+    assert publish_upload["with"]["retention-days"] == "90"
+
+    publish_verify_step = next(
+        s for s in jobs["publish"]["steps"] if "sha256sum --check" in s.get("run", "")
+    )
+    work_dir = tmp_path / "publish_run"
+    raw_dist = work_dir / "raw-dist"
+    raw_dist.mkdir(parents=True)
+    whl = raw_dist / "imednet-1.2.0-py3-none-any.whl"
+    sdist = raw_dist / "imednet-1.2.0.tar.gz"
+    whl.write_bytes(b"wheel-bytes")
+    sdist.write_bytes(b"sdist-bytes")
+    subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            "cd raw-dist && sha256sum ./*.whl ./*.tar.gz | sed 's| \\./| |' > SHA256SUMS",
+        ],
+        cwd=work_dir,
+        check=True,
+    )
+
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", publish_verify_step["run"]],
+        cwd=work_dir,
+        check=True,
+    )
+    staged_dist_files = {p.name for p in (work_dir / "dist").iterdir()}
+    assert staged_dist_files == {"imednet-1.2.0-py3-none-any.whl", "imednet-1.2.0.tar.gz"}
+    assert (work_dir / "checksums" / "SHA256SUMS").is_file()
+
+    # Tampered wheel fails downstream digest verification before PyPI publish
+    whl.write_bytes(b"tampered-wheel-bytes")
+    tampered = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", publish_verify_step["run"]],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tampered.returncode != 0
+
+    # Verify post-publish release-assets uploads SHA256SUMS to matching GitHub Releases
+    attach_step = next(
+        s for s in jobs["release-assets"]["steps"] if "gh release upload" in s.get("run", "")
+    )
+    asset_dir = tmp_path / "assets_run"
+    for pkg_dir in ("core", "plugins-tui"):
+        target = asset_dir / "packages" / pkg_dir / "pyproject.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", target)
+        csum_dir = asset_dir / "checksums" / f"checksums-{pkg_dir}"
+        csum_dir.mkdir(parents=True, exist_ok=True)
+        (csum_dir / "SHA256SUMS").write_text(f"deadbeef  {pkg_dir}.whl\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir()
+    uploads_log = tmp_path / "gh_uploads.jsonl"
+    stub_gh = bin_dir / "gh"
+    core_version = tomllib.loads(
+        (ROOT / "packages" / "core" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    existing_tag = f"imednet-v{core_version}"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    sys.exit(0 if tag in {{{existing_tag!r}, "v9.9.9"}} else 1)
+if args[:2] == ["release", "upload"]:
+    with open({str(uploads_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
+        cwd=asset_dir,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "GH_TOKEN": "ephemeral-token",
+            "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+            "GITHUB_REF": "refs/tags/v9.9.9",
+            "RUNNER_TEMP": str(runner_temp),
+            "PACKAGES_JSON": '["core", "plugins-tui"]',
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    logged_calls = [
+        json.loads(line) for line in uploads_log.read_text(encoding="utf-8").splitlines()
+    ]
+    uploaded_tags = [call[2] for call in logged_calls]
+    assert uploaded_tags == [existing_tag, "v9.9.9"]
+    assert all("--clobber" in call for call in logged_calls)
+
+
 def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_upload(
     release_workflow: dict,
 ) -> None:
-    """Verify build job fetches tags with persist-credentials: false and validates bounds/SPI before upload."""
+    """Verify build and verify-consumption fetch tags with persist-credentials: false and validate bounds/SPI."""
     steps = release_workflow["jobs"]["build"]["steps"]
     step_names = [s.get("name") for s in steps]
 
@@ -828,6 +1205,15 @@ def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_
     assert checkout_step["with"]["fetch-depth"] == "0"
     assert checkout_step["with"]["fetch-tags"] == "true"
     assert checkout_step["with"]["persist-credentials"] == "false"
+
+    consumption_checkout = next(
+        s
+        for s in release_workflow["jobs"]["verify-consumption"]["steps"]
+        if s.get("name") == "Checkout repository"
+    )
+    assert consumption_checkout["with"]["fetch-depth"] == "0"
+    assert consumption_checkout["with"]["fetch-tags"] == "true"
+    assert consumption_checkout["with"]["persist-credentials"] == "false"
 
     restore_idx = step_names.index("Restore Internal Dependencies")
     verify_idx = step_names.index("Verify Wheel Bounds and SPI Compatibility")
