@@ -236,9 +236,13 @@ def test_prepare_wheels_partial_wheel_dir_builds_only_missing_and_restores_manif
 
     assert built == ["plugins-sinks", "plugins-tui", "plugins-workflows", "providers-airflow"]
     assert "core" not in tightened_during_build
-    # Internal bounds were tightened before building missing packages
-    assert "<1.2.0" in tightened_during_build["plugins-sinks"]
-    assert "<1.1.0" in tightened_during_build["providers-airflow"]
+    # Internal lower and upper bounds were tightened before building missing packages
+    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["plugins-sinks"]
+    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["plugins-tui"]
+    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["plugins-workflows"]
+    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["providers-airflow"]
+    assert "imednet-workflows>=1.1.0,<1.2.0" in tightened_during_build["providers-airflow"]
+    assert "imednet-plugins-sinks>=1.0.1,<1.1.0" in tightened_during_build["providers-airflow"]
 
     # All manifests restored cleanly afterward
     for k, p in pyprojects.items():
@@ -447,3 +451,318 @@ def test_conftest_wheel_mode_gates_sys_path_and_architecture_resolves_repo_root(
         SimpleNamespace(__file__=str(fake_init)),
     )
     test_architecture.test_extensions_use_spi()
+
+
+def _write_spi_extension_wheel(
+    wheel_path: Path,
+    *,
+    dist_name: str = "imednet-workflows",
+    import_pkg: str = "imednet_workflows",
+    version: str = "1.2.0",
+    requires_dist: list[str],
+    module_source: str,
+) -> Path:
+    dist_info = f"{vpc._normalize_wheel_prefix(dist_name)}-{version}.dist-info"
+    req_block = "".join(f"Requires-Dist: {r}\n" for r in requires_dist)
+    metadata = (
+        f"Metadata-Version: 2.4\n"
+        f"Name: {dist_name}\n"
+        f"Version: {version}\n"
+        f"License-Expression: MIT\n"
+        f"Description-Content-Type: text/markdown\n"
+        f"{req_block}\n"
+        f"# {dist_name}\n"
+    )
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        zf.writestr(f"{dist_info}/METADATA", metadata)
+        zf.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr(f"{dist_info}/RECORD", "")
+        zf.writestr(f"{import_pkg}/__init__.py", module_source)
+        zf.writestr(f"{import_pkg}/py.typed", "")
+    return wheel_path
+
+
+def test_verify_wheel_spi_compatibility_resolves_head_and_rejects_incompatible_bounds(
+    tmp_path: Path,
+) -> None:
+    manifest = json.loads(vpc.MANIFEST_PATH.read_text(encoding="utf-8"))
+    head_core_ver = manifest["packages/core"]
+    head_upper = vpc.tighten_dependencies.compute_upper_bound(head_core_ver)
+
+    ext_src = (
+        "from typing import TYPE_CHECKING\n"
+        "import imednet.spi as spi\n"
+        "from imednet.spi import cli\n"
+        "from imednet.spi.facade import AsyncImednetFacade, ImednetFacade\n"
+        "from imednet.spi.cdisc import OdmAuditRecord, map_revisions_to_audit_records\n"
+        "from imednet.spi.utils import normalize_utc_timestamp_bound\n"
+        "_LAZY_ATTRS = {'is_async_facade': ('imednet.spi.utils', 'is_async_facade')}\n"
+        "def _probe() -> object:\n"
+        "    return (spi.export, cli.write_stdout, AsyncImednetFacade, ImednetFacade, "
+        "OdmAuditRecord, map_revisions_to_audit_records, normalize_utc_timestamp_bound)\n"
+    )
+
+    valid_dir = tmp_path / "valid_head"
+    valid_dir.mkdir()
+    _write_spi_extension_wheel(
+        valid_dir / f"imednet_workflows-{head_core_ver}-py3-none-any.whl",
+        version=head_core_ver,
+        requires_dist=[f"imednet>={head_core_ver},{head_upper}"],
+        module_source=ext_src,
+    )
+    vpc.verify_wheel_spi_compatibility(valid_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT)
+
+    # Stale lower bound >=1.1.0 fails against git tag imednet-v1.1.0 (missing OdmAuditRecord etc.)
+    if vpc._git_tag_exists("imednet-v1.1.0", vpc.ROOT):
+        stale_dir = tmp_path / "stale_110"
+        stale_dir.mkdir()
+        _write_spi_extension_wheel(
+            stale_dir / "imednet_workflows-1.2.0-py3-none-any.whl",
+            requires_dist=["imednet>=1.1.0,<1.2.0"],
+            module_source=ext_src,
+        )
+        with pytest.raises(
+            vpc.ConsumptionValidationError, match="imported imednet.spi symbol\\(s\\) are missing"
+        ):
+            vpc.verify_wheel_spi_compatibility(
+                stale_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT
+            )
+
+    # Importing a nonexistent SPI symbol fails and main(--verify-release) exits non-zero
+    missing_sym_dir = tmp_path / "missing_sym"
+    missing_sym_dir.mkdir()
+    _write_spi_extension_wheel(
+        missing_sym_dir / f"imednet_workflows-{head_core_ver}-py3-none-any.whl",
+        version=head_core_ver,
+        requires_dist=[f"imednet>={head_core_ver},{head_upper}"],
+        module_source="from imednet.spi import NonExistentSpiSymbol\n",
+    )
+    with pytest.raises(vpc.ConsumptionValidationError, match="NonExistentSpiSymbol"):
+        vpc.verify_wheel_spi_compatibility(
+            missing_sym_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT
+        )
+    with pytest.raises(SystemExit) as exc_info:
+        vpc.main(
+            [
+                "--verify-release",
+                "--package",
+                "plugins-workflows",
+                "--releasing-packages",
+                '["core", "plugins-workflows"]',
+                "--wheel-dir",
+                str(missing_sym_dir),
+            ]
+        )
+    assert exc_info.value.code == 1
+
+    # TYPE_CHECKING-only symbols in core are not treated as runtime SPI exports
+    resolver = vpc.build_spi_export_resolver(
+        {
+            "imednet.spi": (
+                "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n"
+                "    from typing import Any as OnlyTypeChecking\n"
+                "RuntimeExport = 1\n"
+            )
+        }
+    )
+    spi_exports = resolver("imednet.spi")
+    assert spi_exports is not None
+    assert "RuntimeExport" in spi_exports
+    assert "OnlyTypeChecking" not in spi_exports
+
+    # Accessing attributes on an exported SPI callable/class (async_export.__name__) succeeds,
+    # whereas accessing a missing symbol on an SPI submodule (cli.nonexistent_cli_helper) fails
+    cls_attr_dir = tmp_path / "cls_attr_ok"
+    cls_attr_dir.mkdir()
+    _write_spi_extension_wheel(
+        cls_attr_dir / f"imednet_workflows-{head_core_ver}-py3-none-any.whl",
+        version=head_core_ver,
+        requires_dist=[f"imednet>={head_core_ver},{head_upper}"],
+        module_source=(
+            "from imednet.spi import async_export\n"
+            "from imednet.spi.sinks import ExportSink\n"
+            "NAMES = (async_export.__name__, ExportSink.__name__)\n"
+        ),
+    )
+    vpc.verify_wheel_spi_compatibility(
+        cls_attr_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT
+    )
+
+    bad_sub_attr_dir = tmp_path / "bad_sub_attr"
+    bad_sub_attr_dir.mkdir()
+    _write_spi_extension_wheel(
+        bad_sub_attr_dir / f"imednet_workflows-{head_core_ver}-py3-none-any.whl",
+        version=head_core_ver,
+        requires_dist=[f"imednet>={head_core_ver},{head_upper}"],
+        module_source="from imednet.spi import cli\nX = cli.nonexistent_cli_helper\n",
+    )
+    with pytest.raises(vpc.ConsumptionValidationError, match="nonexistent_cli_helper"):
+        vpc.verify_wheel_spi_compatibility(
+            bad_sub_attr_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT
+        )
+
+    # Standalone extension release when core does NOT co-release requires git tag imednet-v{lower_bound}
+    untagged_dir = tmp_path / "untagged_core"
+    untagged_dir.mkdir()
+    _write_spi_extension_wheel(
+        untagged_dir / "imednet_workflows-9.9.0-py3-none-any.whl",
+        version="9.9.0",
+        requires_dist=["imednet>=9.9.0,<9.10.0"],
+        module_source="from imednet.spi.facade import ImednetFacade\n",
+    )
+    with pytest.raises(vpc.ConsumptionValidationError, match="imednet-v9.9.0"):
+        vpc.verify_wheel_spi_compatibility(
+            untagged_dir,
+            packages_dir=vpc.PACKAGES_DIR,
+            repo_root=vpc.ROOT,
+            require_core_tag=True,
+        )
+
+
+def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plugin_bump(
+    tmp_path: Path,
+) -> None:
+    git_bin = vpc.shutil.which("git")
+    uv_bin = vpc.shutil.which("uv")
+    assert git_bin is not None and uv_bin is not None
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "config", "user.email", "test@example.com"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [git_bin, "config", "user.name", "Test"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    def _write_pkg(folder: str, dist_name: str, import_pkg: str, ver: str, deps: list[str]) -> Path:
+        pkg_dir = repo_dir / "packages" / folder
+        src_pkg = pkg_dir / "src" / import_pkg
+        src_pkg.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "README.md").write_text(f"# {dist_name}\n", encoding="utf-8")
+        (src_pkg / "py.typed").write_text("", encoding="utf-8")
+        if dist_name == "imednet":
+            spi_dir = src_pkg / "spi"
+            spi_dir.mkdir(exist_ok=True)
+            (src_pkg / "__init__.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
+            (spi_dir / "__init__.py").write_text("class SpiToken:\n    pass\n", encoding="utf-8")
+        else:
+            (src_pkg / "__init__.py").write_text(
+                "from imednet.spi import SpiToken\nTOKEN = SpiToken\n", encoding="utf-8"
+            )
+        (pkg_dir / "pyproject.toml").write_text(
+            "[build-system]\n"
+            'requires = ["hatchling"]\n'
+            'build-backend = "hatchling.build"\n\n'
+            "[project]\n"
+            f'name = "{dist_name}"\n'
+            f'version = "{ver}"\n'
+            'readme = "README.md"\n'
+            'license = "MIT"\n'
+            'requires-python = ">=3.11"\n'
+            f"dependencies = {json.dumps(deps)}\n\n"
+            "[tool.hatch.build.targets.wheel]\n"
+            f'packages = ["src/{import_pkg}"]\n',
+            encoding="utf-8",
+        )
+        return pkg_dir
+
+    core_dir = _write_pkg("core", "imednet", "imednet", "1.0.0", [])
+    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "1.0.0", ["imednet>=1.0.0,<2.0.0"])
+    manifest_path = repo_dir / ".release-please-manifest.json"
+    manifest_path.write_text(
+        json.dumps({"packages/core": "1.0.0", "packages/plugins-tui": "1.0.0"}),
+        encoding="utf-8",
+    )
+    subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "commit", "-m", "chore: release 1.0.0"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([git_bin, "tag", "imednet-v1.0.0"], cwd=repo_dir, check=True)
+
+    _write_pkg("core", "imednet", "imednet", "1.1.0", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "1.1.0", "packages/plugins-tui": "1.0.0"}),
+        encoding="utf-8",
+    )
+    subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "commit", "-m", "chore: release 1.1.0"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([git_bin, "tag", "imednet-v1.1.0"], cwd=repo_dir, check=True)
+    subprocess.run([git_bin, "tag", "imednet-tui-v1.0.0"], cwd=repo_dir, check=True)
+
+    # 1. Patch bump of core (1.1.0 -> 1.1.1) without plugin bump succeeds
+    _write_pkg("core", "imednet", "imednet", "1.1.1", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "1.1.1", "packages/plugins-tui": "1.0.0"}),
+        encoding="utf-8",
+    )
+    patch_dist = tmp_path / "patch_dist"
+    patch_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, patch_dist)
+    patch_core_whl = next(patch_dist.glob("imednet-*.whl"))
+    vpc.verify_published_plugin_tags_against_core(
+        patch_core_whl,
+        repo_root=repo_dir,
+        manifest_path=manifest_path,
+        packages_dir=repo_dir / "packages",
+        uv_lock_path=tmp_path / "none.lock",
+    )
+
+    # 2. Minor bump of core (1.1.0 -> 1.2.0) while published plugin stays at 1.0.0 fails
+    _write_pkg("core", "imednet", "imednet", "1.2.0", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "1.2.0", "packages/plugins-tui": "1.0.0"}),
+        encoding="utf-8",
+    )
+    minor_dist = tmp_path / "minor_dist"
+    minor_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, minor_dist)
+    assert any(minor_dist.glob("imednet-*.whl"))
+    with pytest.raises(
+        vpc.ConsumptionValidationError,
+        match="Published plugin tag 'imednet-tui-v1.0.0'.*cannot install cleanly against HEAD imednet==1.2.0",
+    ):
+        vpc.verify_release_distribution(
+            minor_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+        )
+
+    # 3. Bumping plugins-tui to 1.1.0 alongside minor core 1.2.0 resolves the conflict
+    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "1.1.0", ["imednet>=1.0.0,<2.0.0"])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "1.2.0", "packages/plugins-tui": "1.1.0"}),
+        encoding="utf-8",
+    )
+    vpc.verify_release_distribution(
+        minor_dist,
+        package="core",
+        releasing_packages=["core", "plugins-tui"],
+        repo_root=repo_dir,
+        packages_dir=repo_dir / "packages",
+        manifest_path=manifest_path,
+        uv_lock_path=tmp_path / "none.lock",
+    )
