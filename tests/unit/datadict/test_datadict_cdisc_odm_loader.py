@@ -830,3 +830,117 @@ def test_load_from_cdisc_odm_preserves_external_unprefixed_oids_over_display_nam
         ("VISDAT", "Visit Date Prompt"),
         ("IT.BRTHDAT", "Birth Date Prompt"),
     ]
+
+
+def test_load_odm_archive_strict_catches_dangling_oids_with_empty_containers_and_value_isnull() -> (
+    None
+):
+    """load_odm_archive rejects dangling OIDs even when MetaDataVersion or AdminData is empty and rejects Value + IsNull='Yes'."""
+    from imednet.datadict.loaders.cdisc_odm import load_odm_archive
+
+    dangling_archive_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="OID.DANGLING" CreationDateTime="2026-03-15T00:00:00Z">
+  <Study OID="S_EMPTY">
+    <GlobalVariables>
+      <StudyName>Empty Metadata Study</StudyName>
+      <StudyDescription>Test</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.1" Name="Empty MDV"/>
+  </Study>
+  <ReferenceData StudyOID="S_EMPTY" MetaDataVersionOID="MDV.MISSING">
+    <ItemGroupData ItemGroupOID="IG.MISSING">
+      <ItemData ItemOID="IT.MISSING" Value="1"/>
+    </ItemGroupData>
+  </ReferenceData>
+  <ClinicalData StudyOID="S_EMPTY" MetaDataVersionOID="MDV.MISSING_CLIN">
+    <SubjectData SubjectKey="SUBJ-1">
+      <InvestigatorRef UserOID="USR.MISSING"/>
+      <SiteRef LocationOID="LOC.MISSING"/>
+      <StudyEventData StudyEventOID="SE.MISSING">
+        <FormData FormOID="F.MISSING">
+          <ItemGroupData ItemGroupOID="IG.MISSING_CLIN">
+            <Annotation SeqNum="1" ID="ANN_1">
+              <Comment>Flag ref</Comment>
+              <Flag>
+                <FlagValue CodeListOID="CL.MISSING">Open</FlagValue>
+              </Flag>
+            </Annotation>
+            <ItemData ItemOID="IT.MISSING_CLIN" Value="123" IsNull="Yes" AuditRecordID="AR.MISSING" AnnotationID="ANN.MISSING">
+              <MeasurementUnitRef MeasurementUnitOID="MU.MISSING"/>
+            </ItemData>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+    <AuditRecords>
+      <AuditRecord ID="AR_1">
+        <UserRef UserOID="USR.POOL_MISSING"/>
+        <LocationRef LocationOID="LOC.POOL_MISSING"/>
+        <DateTimeStamp>2026-03-15T00:00:00Z</DateTimeStamp>
+      </AuditRecord>
+    </AuditRecords>
+  </ClinicalData>
+</ODM>
+"""
+    non_strict = load_odm_archive(dangling_archive_xml, strict=False)
+    warnings_text = "\n".join(non_strict.validation_warnings)
+    for expected in (
+        "MDV.MISSING",
+        "MDV.MISSING_CLIN",
+        "USR.MISSING",
+        "LOC.MISSING",
+        "SE.MISSING",
+        "F.MISSING",
+        "IG.MISSING_CLIN",
+        "CL.MISSING",
+        "IT.MISSING_CLIN",
+        "IsNull='Yes'",
+        "MU.MISSING",
+        "AR.MISSING",
+        "ANN.MISSING",
+        "USR.POOL_MISSING",
+        "LOC.POOL_MISSING",
+    ):
+        assert expected in warnings_text
+
+    with pytest.raises(ValueError, match="Strict loading error"):
+        load_odm_archive(dangling_archive_xml, strict=True)
+
+    # Standalone check that <ItemData Value="123" IsNull="Yes"/> alone triggers strict failure
+    value_and_isnull_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="OID.NULL" CreationDateTime="2026-03-15T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>S1</StudyName>
+      <StudyDescription>D</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <StudyEventDef OID="SE.1" Name="Visit 1" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.1" Mandatory="No"/>
+      </StudyEventDef>
+      <FormDef OID="F.1" Name="Form 1" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.1" Mandatory="No"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.1" Name="Group 1" Repeating="No">
+        <ItemRef ItemOID="IT.1" Mandatory="No"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.1" Name="IT1" DataType="integer"/>
+    </MetaDataVersion>
+  </Study>
+  <ClinicalData StudyOID="S1" MetaDataVersionOID="MDV.1">
+    <SubjectData SubjectKey="SUBJ-1">
+      <StudyEventData StudyEventOID="SE.1">
+        <FormData FormOID="F.1">
+          <ItemGroupData ItemGroupOID="IG.1">
+            <ItemData ItemOID="IT.1" Value="123" IsNull="Yes"/>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+  </ClinicalData>
+</ODM>
+"""
+    with pytest.raises(ValueError, match="IsNull='Yes'"):
+        load_odm_archive(value_and_isnull_xml, strict=True)

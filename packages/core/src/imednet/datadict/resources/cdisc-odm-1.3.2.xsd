@@ -73,6 +73,38 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="datetime">
+    <xs:restriction base="xs:dateTime">
+      <xs:pattern value="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+\-][0-9]{2}:[0-9]{2})?"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="date">
+    <xs:restriction base="xs:date">
+      <xs:pattern value="[0-9]{4}-[0-9]{2}-[0-9]{2}"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="comparatorType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="LT"/>
+      <xs:enumeration value="LE"/>
+      <xs:enumeration value="GT"/>
+      <xs:enumeration value="GE"/>
+      <xs:enumeration value="EQ"/>
+      <xs:enumeration value="NE"/>
+      <xs:enumeration value="IN"/>
+      <xs:enumeration value="NOTIN"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="softHardType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="Soft"/>
+      <xs:enumeration value="Hard"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:complexType name="translatedTextContainer">
     <xs:sequence>
       <xs:element name="TranslatedText" minOccurs="1" maxOccurs="unbounded">
@@ -99,7 +131,7 @@
           <xs:attribute name="LocationOID" type="odm:oidType" use="required"/>
         </xs:complexType>
       </xs:element>
-      <xs:element name="DateTimeStamp" type="xs:string"/>
+      <xs:element name="DateTimeStamp" type="odm:datetime"/>
       <xs:element name="ReasonForChange" type="xs:string" minOccurs="0"/>
       <xs:element name="SourceID" type="xs:string" minOccurs="0"/>
     </xs:sequence>
@@ -414,8 +446,8 @@
                                 </xs:element>
                                 <xs:element name="ErrorMessage" type="odm:translatedTextContainer" minOccurs="0"/>
                               </xs:sequence>
-                              <xs:attribute name="Comparator" type="xs:string" use="optional"/>
-                              <xs:attribute name="SoftHard" type="xs:string" use="required"/>
+                              <xs:attribute name="Comparator" type="odm:comparatorType" use="optional"/>
+                              <xs:attribute name="SoftHard" type="odm:softHardType" use="required"/>
                             </xs:complexType>
                           </xs:element>
                           <xs:element name="CodeListRef" minOccurs="0">
@@ -607,7 +639,7 @@
                       <xs:complexType>
                         <xs:attribute name="StudyOID" type="odm:oidType" use="required"/>
                         <xs:attribute name="MetaDataVersionOID" type="odm:oidType" use="required"/>
-                        <xs:attribute name="EffectiveDate" type="xs:string" use="required"/>
+                        <xs:attribute name="EffectiveDate" type="odm:date" use="required"/>
                       </xs:complexType>
                     </xs:element>
                   </xs:sequence>
@@ -674,9 +706,9 @@
       <xs:attribute name="Granularity" type="xs:string" use="optional"/>
       <xs:attribute name="Archival" type="odm:yesOrNo" use="optional"/>
       <xs:attribute name="FileOID" type="odm:oidType" use="required"/>
-      <xs:attribute name="CreationDateTime" type="xs:string" use="required"/>
+      <xs:attribute name="CreationDateTime" type="odm:datetime" use="required"/>
       <xs:attribute name="PriorFileOID" type="odm:oidType" use="optional"/>
-      <xs:attribute name="AsOfDateTime" type="xs:string" use="optional"/>
+      <xs:attribute name="AsOfDateTime" type="odm:datetime" use="optional"/>
       <xs:attribute name="ODMVersion" type="odm:odmVersionType" use="optional"/>
       <xs:attribute name="Originator" type="xs:string" use="optional"/>
       <xs:attribute name="SourceSystem" type="xs:string" use="optional"/>
