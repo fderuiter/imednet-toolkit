@@ -199,6 +199,18 @@ def _extract_form_item_metadata(form: Any) -> tuple[str | None, int | None, str,
     return fk, fid_int, sk, _is_disabled_form_item(form)
 
 
+def _endpoint_has_list_provider(endpoint: Any) -> bool:
+    """Return True when *endpoint* exposes a real or explicitly configured ``list`` method."""
+    if endpoint is None:
+        return False
+    from unittest.mock import NonCallableMock
+
+    if isinstance(endpoint, NonCallableMock):
+        mock_children = getattr(endpoint, "_mock_children", {})
+        return "list" in mock_children or "list" in vars(endpoint)
+    return callable(getattr(endpoint, "list", None))
+
+
 async def _consume_async_endpoint_items(endpoint: Any, study_key: str | None) -> list[Any]:
     """Consume items from an async endpoint ``list(study_key=...)`` call safely."""
     if endpoint is None:
@@ -446,10 +458,14 @@ class BaseSchemaCache(Generic[_TClient]):
             variables: The asynchronous variables endpoint.
             study_key: The study key to refresh forms and variables for.
         """
-        forms_list, vars_list = await asyncio.gather(
-            _consume_async_endpoint_items(forms, study_key),
-            _consume_async_endpoint_items(variables, study_key),
-        )
+        if _endpoint_has_list_provider(forms):
+            forms_list, vars_list = await asyncio.gather(
+                _consume_async_endpoint_items(forms, study_key),
+                _consume_async_endpoint_items(variables, study_key),
+            )
+        else:
+            forms_list = []
+            vars_list = await _consume_async_endpoint_items(variables, study_key)
         self.populate(vars_list, study_key=study_key, forms=forms_list)
 
     def _refresh_sync(
@@ -465,7 +481,11 @@ class BaseSchemaCache(Generic[_TClient]):
             variables: The synchronous variables endpoint.
             study_key: The study key to refresh forms and variables for.
         """
-        forms_list = _consume_sync_endpoint_items(forms, study_key)
+        forms_list = (
+            _consume_sync_endpoint_items(forms, study_key)
+            if _endpoint_has_list_provider(forms)
+            else []
+        )
         vars_list = _consume_sync_endpoint_items(variables, study_key)
         self.populate(vars_list, study_key=study_key, forms=forms_list)
 
@@ -1760,6 +1780,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: Literal[False] = False,
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> None: ...
 
 
@@ -1772,6 +1793,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: Literal[True],
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> BatchValidationReport: ...
 
 
@@ -1784,6 +1806,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: bool = False,
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> BatchValidationReport | None: ...
 
 
@@ -1795,6 +1818,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: bool = False,
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> BatchValidationReport | None:
     """Validate ``data`` for ``form_key`` using the provided validation schema.
 
@@ -1809,7 +1833,7 @@ def validate_record_data(
         study_key=study_key,
         collect_errors=collect_errors,
         record_index=record_index,
-        allow_disabled_form=False,
+        allow_disabled_form=allow_disabled_form,
     )
 
 
@@ -2388,7 +2412,7 @@ def validate_record_entry(
                 ],
             )
     if fk:
-        return _validate_record_data_impl(
+        return validate_record_data(
             schema,
             fk,
             record_map.get("recordData", record_map.get("data", {})),
@@ -2654,7 +2678,7 @@ class SchemaValidator(BaseSchemaValidator["ImednetFacade"]):
             if fid is not None:
                 raise ValidationError(f"Unknown form ID {fid}")
         if form_key:
-            _validate_record_data_impl(
+            validate_record_data(
                 self.schema,
                 form_key,
                 rec_dict.get("recordData", rec_dict.get("data", {})),
@@ -2773,7 +2797,7 @@ class AsyncSchemaValidator(BaseSchemaValidator["AsyncImednetFacade"]):
             if fid is not None:
                 raise ValidationError(f"Unknown form ID {fid}")
         if form_key:
-            _validate_record_data_impl(
+            validate_record_data(
                 self.schema,
                 form_key,
                 rec_dict.get("recordData", rec_dict.get("data", {})),

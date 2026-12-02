@@ -767,3 +767,84 @@ def test_quality_gates_retain_zero_variable_and_historical_disabled_forms(
         )
 
     assert [r["record_id"] for r in kept] == [1, 2]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_validators_and_entry_delegate_to_validate_record_data_and_skip_unconfigured_mock_forms(
+    async_mode: bool,
+) -> None:
+    """validate_record_entry and SchemaValidator delegate to validate_record_data and skip unconfigured mock forms."""
+    from unittest.mock import patch
+
+    from imednet.models.forms import Form
+    from imednet.validation import cache as cache_mod
+    from imednet.validation.cache import AsyncSchemaCache, SchemaCache, validate_record_entry
+
+    retired_form = Form.model_validate(
+        {
+            "studyKey": "STUDY",
+            "formId": 99,
+            "formKey": "F_OLD",
+            "formName": "Old Form",
+            "disabled": True,
+        }
+    )
+    var = Variable(
+        studyKey="STUDY",
+        variable_name="SCORE",
+        variable_type="integer",
+        form_id=99,
+        form_key="F_OLD",
+    )
+
+    if async_mode:
+        unconfigured_forms = MagicMock()
+
+        async def _async_vars(**kwargs: object):
+            yield var
+
+        vars_ep = MagicMock(list=MagicMock(side_effect=_async_vars))
+        async_cache = AsyncSchemaCache()
+        asyncio.run(async_cache.refresh(unconfigured_forms, vars_ep, "STUDY"))
+        unconfigured_forms.list.assert_not_called()
+
+        sdk = MagicMock()
+        sdk.get_forms = AsyncMock(return_value=[retired_form])
+        sdk.get_variables = AsyncMock(return_value=[var])
+        validator = AsyncSchemaValidator(sdk)  # type: ignore[assignment]
+        with patch.object(
+            cache_mod, "validate_record_data", wraps=cache_mod.validate_record_data
+        ) as spy:
+            asyncio.run(
+                validator.validate_record(
+                    "STUDY", {"recordId": 10, "formKey": "F_OLD", "data": {"SCORE": 5}}
+                )
+            )
+            assert spy.call_count == 1
+            assert spy.call_args.kwargs.get("allow_disabled_form") is True
+    else:
+        unconfigured_forms = MagicMock()
+        vars_ep = MagicMock()
+        vars_ep.list.return_value = [var]
+        sync_cache = SchemaCache()
+        sync_cache.refresh(unconfigured_forms, vars_ep, "STUDY")
+        unconfigured_forms.list.assert_not_called()
+
+        sync_cache.populate([var], study_key="STUDY", forms=[retired_form])
+        sdk = MagicMock()
+        sdk.get_forms.return_value = [retired_form]
+        sdk.get_variables.return_value = [var]
+        validator = SchemaValidator(sdk)  # type: ignore[assignment]
+        with patch.object(
+            cache_mod, "validate_record_data", wraps=cache_mod.validate_record_data
+        ) as spy:
+            validate_record_entry(
+                sync_cache,
+                {"recordId": 10, "formKey": "F_OLD", "data": {"SCORE": 5}},
+                study_key="STUDY",
+            )
+            validator.validate_record(
+                "STUDY", {"recordId": 11, "formKey": "F_OLD", "data": {"SCORE": 7}}
+            )
+            assert spy.call_count == 2
+            assert all(c.kwargs.get("allow_disabled_form") is True for c in spy.call_args_list)
