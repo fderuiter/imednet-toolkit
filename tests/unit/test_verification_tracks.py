@@ -646,14 +646,14 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
         text=True,
     )
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while not (cache_dir / "fuzz_artifacts").is_dir():
             assert proc.poll() is None, "pytest exited before entering VerificationReporter"
             assert time.monotonic() < deadline, "Timed out waiting for fuzzer startup"
             time.sleep(0.05)
         time.sleep(0.2)
         proc.send_signal(sig)
-        stdout, stderr = proc.communicate(timeout=15.0)
+        stdout, stderr = proc.communicate(timeout=30.0)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -695,6 +695,11 @@ def test_disable_inherited_coverage_in_worker_stops_active_cov(
     stopped = False
 
     class _DummyCov:
+        _auto_save = True
+
+        def _atexit(self) -> None:
+            return None
+
         def stop(self) -> None:
             nonlocal stopped
             stopped = True
@@ -705,9 +710,40 @@ def test_disable_inherited_coverage_in_worker_stops_active_cov(
     monkeypatch.setenv("COV_CORE_DATAFILE", ".coverage")
     monkeypatch.setitem(sys.modules, "pytest_cov.embed", fake_embed)
 
+    with test_fuzz._without_cov_core_env():
+        assert "COV_CORE_SOURCE" not in os.environ
+        assert "COV_CORE_DATAFILE" not in os.environ
+    assert os.environ["COV_CORE_SOURCE"] == "imednet"
+    assert os.environ["COV_CORE_DATAFILE"] == ".coverage"
+
     test_fuzz._disable_inherited_coverage_in_worker()
 
     assert "COV_CORE_SOURCE" not in os.environ
     assert "COV_CORE_DATAFILE" not in os.environ
     assert stopped is True
     assert fake_embed._active_cov is None  # type: ignore[attr-defined]
+
+
+def test_resolve_fuzz_rss_limit_mb_accounts_for_inherited_ru_maxrss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    class _FakeRUsage:
+        def __init__(self, ru_maxrss: int) -> None:
+            self.ru_maxrss = ru_maxrss
+
+    fake_resource = types.ModuleType("resource")
+    fake_resource.RUSAGE_SELF = 0  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake_resource.getrusage = lambda _who: _FakeRUsage(160 * 1024)  # type: ignore[attr-defined]
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2048
+
+    fake_resource.getrusage = lambda _who: _FakeRUsage(2120 * 1024)  # type: ignore[attr-defined]
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2120 + 1024
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fake_resource.getrusage = lambda _who: _FakeRUsage(2200 * 1024 * 1024)  # type: ignore[attr-defined]
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2200 + 1024

@@ -1,3 +1,4 @@
+import atexit
 import contextlib
 import ctypes
 import json
@@ -6,7 +7,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from multiprocessing import get_context
 from multiprocessing.process import BaseProcess
@@ -25,6 +26,8 @@ DEFAULT_CACHE_ROOT = ROOT_DIR / ".cache" / "verification"
 DEFAULT_FUZZ_RUNS = 25000
 DEFAULT_FUZZ_MAX_TOTAL_TIME = 0
 DEFAULT_FUZZ_UNIT_TIMEOUT = 10
+DEFAULT_FUZZ_RSS_LIMIT_MB = 2048
+DEFAULT_FUZZ_RSS_HEADROOM_MB = 1024
 
 
 def _resolve_fuzz_runs() -> int:
@@ -77,8 +80,37 @@ def _ingest_dynamic_model_bytes(
         engine_module._CONTRACT_CACHE = builder.contract
 
 
+def _resolve_fuzz_rss_limit_mb() -> int:
+    """Compute libFuzzer -rss_limit_mb accounting for inherited POSIX ru_maxrss.
+
+    On Linux, getrusage(RUSAGE_SELF).ru_maxrss is preserved across fork+execve
+    (including multiprocessing 'spawn' and subprocess.Popen), so a worker
+    spawned from a monolithic pytest session whose peak RSS exceeded 2048 MiB
+    would otherwise immediately abort libFuzzer with an OOM artifact despite
+    using <200 MiB of actual resident memory.
+    """
+    inherited_peak_mb = 0
+    with contextlib.suppress(Exception):
+        import resource
+
+        raw_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        inherited_peak_mb = max(0, int(raw_maxrss // divisor))
+    return max(DEFAULT_FUZZ_RSS_LIMIT_MB, inherited_peak_mb + DEFAULT_FUZZ_RSS_HEADROOM_MB)
+
+
+@contextlib.contextmanager
+def _without_cov_core_env() -> Iterator[None]:
+    """Temporarily scrub COV_CORE_* env vars while spawning child processes."""
+    saved = {key: os.environ.pop(key) for key in list(os.environ) if key.startswith("COV_CORE_")}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
 def _disable_inherited_coverage_in_worker() -> None:
-    """Stop inherited pytest-cov tracing in forked Atheris workers to avoid CTracer/SQLite races."""
+    """Stop inherited pytest-cov tracing in Atheris workers to avoid CTracer/SQLite races."""
     for key in list(os.environ):
         if key.startswith("COV_CORE_"):
             os.environ.pop(key, None)
@@ -86,6 +118,9 @@ def _disable_inherited_coverage_in_worker() -> None:
     if cov_embed is not None:
         active_cov = getattr(cov_embed, "_active_cov", None)
         if active_cov is not None:
+            setattr(active_cov, "_auto_save", False)
+            with contextlib.suppress(Exception):
+                atexit.unregister(getattr(active_cov, "_atexit"))
             with contextlib.suppress(Exception):
                 active_cov.stop()
             setattr(cov_embed, "_active_cov", None)
@@ -185,11 +220,13 @@ def run_fuzzer(
 
     Path(artifact_dir).mkdir(parents=True, exist_ok=True)
     artifact_prefix = f"-artifact_prefix={artifact_dir.rstrip('/')}/"
+    rss_limit_flag = f"-rss_limit_mb={_resolve_fuzz_rss_limit_mb()}"
     if reproducer_path is not None:
         fuzzer_args = [
             sys.argv[0],
             f"-max_total_time={max_total_time}",
             f"-timeout={unit_timeout}",
+            rss_limit_flag,
             artifact_prefix,
             reproducer_path,
         ]
@@ -199,6 +236,7 @@ def run_fuzzer(
             f"-runs={runs}",
             f"-max_total_time={max_total_time}",
             f"-timeout={unit_timeout}",
+            rss_limit_flag,
             artifact_prefix,
             corpus_dir,
             seed_dir,
@@ -262,7 +300,8 @@ def test_fuzzing() -> None:
                     str(reproducer) if reproducer is not None else None,
                 ),
             )
-            p.start()
+            with _without_cov_core_env():
+                p.start()
             artifact_dir.mkdir(parents=True, exist_ok=True)
             p.join()
         except BaseException as exc:
