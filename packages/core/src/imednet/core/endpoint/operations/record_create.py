@@ -10,6 +10,11 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from imednet.constants import HEADER_EMAIL_NOTIFY
+from imednet.core.context import (
+    extract_sequence_keywords,
+    get_simulated_record_keywords_context,
+    simulated_record_keywords_context,
+)
 from imednet.core.endpoint.dispatch import Operation
 from imednet.core.protocols import AsyncRequesterProtocol, RequesterProtocol
 from imednet.utils.security import validate_header_value
@@ -68,8 +73,13 @@ class RecordCreateOperation(Operation[T]):
         """
         self.path = path
         raw_items = list(records_data)
+        self._simulated_keywords = (
+            extract_sequence_keywords(raw_items) or get_simulated_record_keywords_context()
+        )
         self.records_data: list[dict[str, Any]] = normalize_record_sequence(
-            raw_items, convert_record_data_alias=True
+            raw_items,
+            convert_record_data_alias=True,
+            skip_validation=skip_validation,
         )
         self.email_notify = email_notify
         self.schema = schema
@@ -156,11 +166,12 @@ class RecordCreateOperation(Operation[T]):
         Returns:
             The parsed response object.
         """
-        response = client.post(
-            self.path,
-            json=self.records_data,
-            headers=self.headers,
-        )
+        with simulated_record_keywords_context(self._simulated_keywords):
+            response = client.post(
+                self.path,
+                json=self.records_data,
+                headers=self.headers,
+            )
         return self._process_response(response, parse_func, client=client)
 
     async def execute_async(
@@ -177,9 +188,10 @@ class RecordCreateOperation(Operation[T]):
         Returns:
             The parsed response object.
         """
-        response = await client.post(
-            self.path,
-            json=self.records_data,
-            headers=self.headers,
-        )
+        with simulated_record_keywords_context(self._simulated_keywords):
+            response = await client.post(
+                self.path,
+                json=self.records_data,
+                headers=self.headers,
+            )
         return self._process_response(response, parse_func, client=client)

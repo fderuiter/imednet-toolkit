@@ -11,6 +11,13 @@ from typing import Any
 
 import pytest
 
+from imednet.models.records import (
+    BaseRecordRequest,
+    CreateNewRecordRequest,
+    RecordStatus,
+    UpdateRecordRequest,
+)
+
 COLLECTION = Path(__file__).resolve().parents[2] / "imednet.postman_collection.json"
 NODE = shutil.which("node")
 
@@ -332,20 +339,7 @@ class UnbackedPostmanRouteError(AssertionError):
 
 
 _VALID_RECORD_BODY_KEYS: frozenset[str] = frozenset(
-    {
-        "formKey",
-        "formId",
-        "subjectKey",
-        "subjectId",
-        "subjectOid",
-        "siteName",
-        "siteId",
-        "intervalName",
-        "intervalId",
-        "recordId",
-        "recordOid",
-        "data",
-    }
+    field.alias or name for name, field in BaseRecordRequest.model_fields.items()
 )
 
 
@@ -508,9 +502,21 @@ class PostmanContractRouter:
                 has_form_id = isinstance(entry.get("formId"), int) and not isinstance(
                     entry.get("formId"), bool
                 )
-                if not (has_form_key or has_form_id):
+                has_record_id = isinstance(entry.get("recordId"), int) and not isinstance(
+                    entry.get("recordId"), bool
+                )
+                has_record_oid = isinstance(entry.get("recordOid"), str) and bool(
+                    entry["recordOid"].strip()
+                )
+                has_visit_id = isinstance(entry.get("visitId"), int) and not isinstance(
+                    entry.get("visitId"), bool
+                )
+                if not (
+                    has_form_key or has_form_id or has_record_id or has_record_oid or has_visit_id
+                ):
                     return self._error_response(
-                        400, "Each record item requires a non-empty formKey or integer formId"
+                        400,
+                        "Each record item requires formKey, formId, recordId, recordOid, or visitId",
                     )
                 if "data" not in entry or not isinstance(entry["data"], dict):
                     return self._error_response(
@@ -902,6 +908,61 @@ async def test_postman_mock_transport_rejects_unbacked_routes_and_invalid_reques
             json=[{"data": {}}],
         )
         assert r_missing_form_key.status_code == 400
+
+        # Canonical BaseRecordRequest write attributes (visitId, recordStatus, reasonForChange)
+        # and direct updates by recordId / recordOid / visitId without formKey or formId -> 202
+        r_visit_and_audit = raw.post(
+            "/api/v1/edc/studies/STUDY_1/records",
+            headers={**auth_headers, "Content-Type": "application/json"},
+            json=[
+                {
+                    "visitId": 301,
+                    "recordStatus": "Record Complete",
+                    "reasonForChange": "Protocol amendment correction",
+                    "data": {"SYSBP": 120},
+                },
+                UpdateRecordRequest(
+                    record_id=9001,
+                    record_status=RecordStatus.RECORD_COMPLETE,
+                    reason_for_change="Investigator review",
+                    data={"SYSBP": 118},
+                ).model_dump(),
+                UpdateRecordRequest(
+                    record_oid="OID-REC-9001",
+                    reason_for_change="Source data verification",
+                    data={"SYSBP": 119},
+                ).model_dump(),
+                CreateNewRecordRequest(
+                    form_key="VITALS",
+                    subject_key="SUBJ-001",
+                    visit_id=301,
+                    record_status=RecordStatus.INCOMPLETE,
+                    reason_for_change="Unscheduled entry",
+                    data={"SYSBP": 121},
+                ).model_dump(),
+            ],
+        )
+        assert r_visit_and_audit.status_code == 202
+
+    with ImednetSDK(
+        api_key="k",
+        security_key="s",
+        strict_mode=True,
+        transport=router.transport(),
+    ) as sdk_updates:
+        job_upd = sdk_updates.create_record(
+            "STUDY_1",
+            [
+                UpdateRecordRequest(
+                    record_id=9001,
+                    record_status=RecordStatus.RECORD_COMPLETE,
+                    reason_for_change="Verified",
+                    data={"SYSBP": 120},
+                ),
+                {"visitId": 301, "recordStatus": "Record Incomplete", "data": {"SYSBP": 122}},
+            ],
+        )
+        assert job_upd.batch_id
 
     # Synthetic operation without Postman response backing must be rejected at router construction
     with pytest.raises(UnbackedPostmanRouteError):

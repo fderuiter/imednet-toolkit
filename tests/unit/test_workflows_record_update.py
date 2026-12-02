@@ -31,9 +31,11 @@ def test_create_or_update_records_no_wait() -> None:
     sdk.create_record.return_value = job
 
     wf = RecordUpdateWorkflow(sdk)
-    result = wf.create_or_update_records("STUDY", [{"a": 1}])
+    result = wf.create_or_update_records("STUDY", [{"recordId": 1, "data": {"a": 1}}])
 
-    sdk.create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
+    sdk.create_record.assert_called_once_with(
+        "STUDY", [{"recordId": 1, "data": {"a": 1}}], schema=wf._schema
+    )
     assert result == job
 
 
@@ -51,13 +53,15 @@ def test_create_or_update_records_wait_for_completion(monkeypatch) -> None:
     monkeypatch.setattr("time.sleep", lambda *args: None)
     result = wf.create_or_update_records(
         "STUDY",
-        [{"a": 1}],
+        [{"recordId": 1, "data": {"a": 1}}],
         wait_for_completion=True,
         poll_interval=0,
         timeout=5,
     )
 
-    sdk.create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
+    sdk.create_record.assert_called_once_with(
+        "STUDY", [{"recordId": 1, "data": {"a": 1}}], schema=wf._schema
+    )
     sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
     assert result.state == "COMPLETED"
 
@@ -349,9 +353,11 @@ async def test_async_create_or_update_records_no_wait() -> None:
     sdk.create_record = AsyncMock(return_value=job)
 
     wf = AsyncRecordUpdateWorkflow(sdk)
-    result = await wf.create_or_update_records("STUDY", [{"a": 1}])
+    result = await wf.create_or_update_records("STUDY", [{"recordId": 1, "data": {"a": 1}}])
 
-    sdk.create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
+    sdk.create_record.assert_called_once_with(
+        "STUDY", [{"recordId": 1, "data": {"a": 1}}], schema=wf._schema
+    )
     assert result == job
 
 
@@ -371,13 +377,15 @@ async def test_async_create_or_update_records_wait_for_completion(monkeypatch) -
     monkeypatch.setattr(anyio, "sleep", AsyncMock())
     result = await wf.create_or_update_records(
         "STUDY",
-        [{"a": 1}],
+        [{"recordId": 1, "data": {"a": 1}}],
         wait_for_completion=True,
         poll_interval=0,
         timeout=5,
     )
 
-    sdk.create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
+    sdk.create_record.assert_called_once_with(
+        "STUDY", [{"recordId": 1, "data": {"a": 1}}], schema=wf._schema
+    )
     sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
     assert result.state == "COMPLETED"
 

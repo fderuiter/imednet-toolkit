@@ -12,7 +12,14 @@ from imednet import AsyncImednetSDK, ImednetSDK, SimulationTransport, constants
 from imednet.core.context import strict_mode_context
 from imednet.errors.validation import PathTraversalValidationError
 from imednet.models import jobs as jobs_models
-from imednet.models.base import ImednetBaseModel, Metadata, Pagination
+from imednet.models.base import (
+    ApiResponse,
+    Error,
+    ErrorField,
+    ImednetBaseModel,
+    Metadata,
+    Pagination,
+)
 from imednet.models.contract import ContractBuilder
 from imednet.models.engine import ModelEngine, ResourceRegistry
 from imednet.models.intervals import FormSummary, Interval
@@ -71,7 +78,8 @@ from imednet.utils import validators
         (Record, {"recordId": 1, "recordData": "not-a-dict"}),
         (Record, {"recordId": 1, "recordData": 123}),
         (Record, {"recordId": 1, "recordData": [{"AGE": 42}]}),
-        (Metadata, {"status": "OK", "timestamp": "2026-05-13T12:00:00Z", "error": [{"code": "E"}]}),
+        (Error, {"code": "1000", "field": [{"attribute": "page"}]}),
+        (Metadata, {"status": "OK", "timestamp": "2026-05-13T12:00:00Z", "error": "invalid"}),
         (Subject, [{"subjectId": 1}]),
         (Subject, []),
         # Scalar-to-list & object-to-list wrapping
@@ -115,6 +123,36 @@ def test_strict_mode_from_json_rejects_invalid_primitives_containers_and_timesta
     with strict_mode_context(True):
         with pytest.raises(ValidationError):
             model_cls.from_json(payload)
+
+
+def test_strict_mode_preserves_multi_error_metadata_and_field_variable(monkeypatch) -> None:
+    """Verify ApiResponse.from_json preserves multi-item metadata.error lists and field.variable."""
+    payload = {
+        "metadata": {
+            "status": "BAD_REQUEST",
+            "method": "POST",
+            "path": "/api/v1/edc/studies/PHARMADEMO/records",
+            "timestamp": "2026-05-13T12:00:00Z",
+            "error": [
+                {
+                    "code": "1000",
+                    "description": "Variable validation error",
+                    "field": {"variable": "AGE", "value": "-5"},
+                },
+                {
+                    "code": "1000",
+                    "description": "Attribute validation error",
+                    "field": {"attribute": "visitId", "value": "999999"},
+                },
+            ],
+        }
+    }
+    monkeypatch.setenv("IMEDNET_STRICT_MODE", "1")
+    resp = ApiResponse[list[Record]].from_json(payload)
+    assert isinstance(resp.metadata.error, list)
+    assert len(resp.metadata.error) == 2
+    assert resp.metadata.error[0].field == ErrorField(variable="AGE", value="-5")
+    assert resp.metadata.error[1].field == ErrorField(attribute="visitId", value="999999")
 
 
 def test_metadata_and_keyword_accept_valid_string_timestamps_in_strict_mode(monkeypatch):

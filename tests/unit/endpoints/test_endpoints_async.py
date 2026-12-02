@@ -211,11 +211,13 @@ async def test_async_create_record(dummy_client, response_factory, monkeypatch):
     dummy_client.post = AsyncMock(return_value=response_factory({"jobId": "1"}))
 
     monkeypatch.setattr(records.Job, "from_json", lambda d: d)
-    job = await ep.create("S1", [{"foo": "bar"}], email_notify="user@test")
+    job = await ep.create(
+        "S1", [{"formKey": "F1", "data": {"foo": "bar"}}], email_notify="user@test"
+    )
 
     dummy_client.post.assert_awaited_once_with(
         "/api/v1/edc/studies/S1/records",
-        json=[{"foo": "bar"}],
+        json=[{"formKey": "F1", "data": {"foo": "bar"}}],
         headers={"x-email-notify": "user@test"},
     )
     assert job == {"jobId": "1"}

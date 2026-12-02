@@ -352,7 +352,9 @@ def test_convenience_methods_delegate_to_endpoints(monkeypatch) -> None:
     assert sdk.get_records("S1", record_data_filter="x") == ["REC"]
     assert sdk.get_sites("S1", country="US") == ["SITE"]
     assert sdk.get_subjects("S1", status="new") == ["SUB"]
-    assert sdk.create_record("S1", [{"a": 1}], email_notify=True) == "JOB"
+    assert (
+        sdk.create_record("S1", [{"formKey": "F1", "data": {"a": 1}}], email_notify=True) == "JOB"
+    )
     assert sdk.get_forms("S1", page=2) == ["FORM"]
     assert sdk.get_intervals("S1") == ["INT"]
     assert sdk.get_variables("S1") == ["VAR"]
@@ -367,7 +369,7 @@ def test_convenience_methods_delegate_to_endpoints(monkeypatch) -> None:
     assert calls["records"] == ("S1", "x", {})
     assert calls["sites"] == ("S1", {"country": "US"})
     assert calls["subjects"] == ("S1", {"status": "new"})
-    assert calls["create"] == ("S1", [{"a": 1}], True)
+    assert calls["create"] == ("S1", [{"formKey": "F1", "data": {"a": 1}}], True)
     assert calls["forms"] == ("S1", {"page": 2})
     assert calls["intervals"] == ("S1", {})
     assert calls["variables"] == ("S1", {})
@@ -377,6 +379,13 @@ def test_convenience_methods_delegate_to_endpoints(monkeypatch) -> None:
     assert calls["record_revisions"] == ("S1", {})
     assert calls["users"] == ("S1", True)
     assert calls["job"] == ("S1", "B1")
+
+    from imednet.errors import ValidationError as ImednetValidationError
+
+    with pytest.raises(ImednetValidationError):
+        sdk.create_record("S1", [{"undeclaredKey": "bad"}])
+    with pytest.raises(ImednetValidationError):
+        sdk.create_record("S1", [{"formKey": "F1", "data": "not-a-dict"}])
 
 
 def test_poll_job_convenience_sync(monkeypatch) -> None:

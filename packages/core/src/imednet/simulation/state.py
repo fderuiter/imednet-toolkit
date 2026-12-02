@@ -1263,11 +1263,14 @@ class SimulationState:
         self, study_key: str, records_data: list[dict[str, Any] | Any]
     ) -> dict[str, Any]:
         """Store or update records in memory, enroll subjects, append revisions, and return a Job."""
+        from imednet.core.context import get_simulated_record_keywords_context
+
+        sim_kw_by_idx = get_simulated_record_keywords_context()
         with self._lock:
             self._materialize_study_fixtures_unlocked(study_key)
             job_results: list[dict[str, Any]] = []
 
-            for raw_item in records_data:
+            for idx, raw_item in enumerate(records_data):
                 item: dict[str, Any] = (
                     raw_item.model_dump(by_alias=True)
                     if hasattr(raw_item, "model_dump")
@@ -1536,6 +1539,13 @@ class SimulationState:
                         )
                         self._next_subject_id = max(self._next_subject_id, max_subj_id) + 1
                         subj_id = self._next_subject_id
+                    item_keywords = item.get("keywords")
+                    if (
+                        item_keywords is None
+                        and sim_kw_by_idx is not None
+                        and idx < len(sim_kw_by_idx)
+                    ):
+                        item_keywords = sim_kw_by_idx[idx]
                     new_subject: dict[str, Any] = {
                         "subjectId": subj_id,
                         "subjectKey": subj_key,
@@ -1544,7 +1554,7 @@ class SimulationState:
                         "siteName": site_name,
                         "subjectStatus": str(item.get("subjectStatus") or "Enrolled"),
                         "deleted": False,
-                        "keywords": copy.deepcopy(item.get("keywords", [])),
+                        "keywords": copy.deepcopy(item_keywords or []),
                         "dateCreated": created_ts,
                         "dateModified": modified_ts,
                         "lastUpdated": updated_ts,

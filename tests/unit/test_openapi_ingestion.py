@@ -2,6 +2,7 @@
 
 import json
 
+from imednet.models.contract import ContractBuilder
 from imednet.models.engine import ModelEngine
 
 
@@ -310,3 +311,128 @@ def test_contract_builder_defensive_branches_and_nested_openapi_refs(tmp_path):
     assert builder.contract.paths["codings"] == "Coding"
     assert builder.contract.paths["records"] == "Record"
     assert builder.contract.paths["record_revisions"] == "RecordRevision"
+
+
+def test_openapi_ref_response_wrappers_and_cycle_guard(tmp_path) -> None:
+    """Verify ContractBuilder.ingest_openapi unwraps $ref response envelopes and guards cycles."""
+    wrapped_openapi = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/api/v1/edc/studies/{studyKey}/records": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/RecordListResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/v1/edc/studies/{studyKey}/subjects": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SubjectEnvelope"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/v1/edc/studies/{studyKey}/visits": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/VisitRecordDataAlias"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/v1/edc/studies/{studyKey}/cyclic": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/CyclicA"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        },
+        "components": {
+            "schemas": {
+                "EnvelopeMetadata": {
+                    "type": "object",
+                    "properties": {"status": {"type": "string"}},
+                },
+                "Record": {
+                    "type": "object",
+                    "properties": {"recordId": {"type": "integer"}},
+                },
+                "RecordListResponse": {
+                    "type": "object",
+                    "properties": {
+                        "metadata": {"$ref": "#/components/schemas/EnvelopeMetadata"},
+                        "data": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/Record"},
+                        },
+                    },
+                },
+                "Subject": {
+                    "type": "object",
+                    "properties": {"subjectKey": {"type": "string"}},
+                },
+                "SubjectEnvelope": {
+                    "allOf": [
+                        {"$ref": "#/components/schemas/EnvelopeMetadata"},
+                        {
+                            "type": "object",
+                            "properties": {"data": {"$ref": "#/components/schemas/Subject"}},
+                        },
+                    ]
+                },
+                "Visit": {
+                    "type": "object",
+                    "properties": {"visitId": {"type": "integer"}},
+                },
+                "VisitRecordDataEnvelope": {
+                    "type": "object",
+                    "properties": {
+                        "recordData": {"$ref": "#/components/schemas/Visit"},
+                    },
+                },
+                "VisitRecordDataAlias": {"$ref": "#/components/schemas/VisitRecordDataEnvelope"},
+                "CyclicA": {
+                    "type": "object",
+                    "properties": {"data": {"$ref": "#/components/schemas/CyclicB"}},
+                },
+                "CyclicB": {
+                    "type": "object",
+                    "properties": {"data": {"$ref": "#/components/schemas/CyclicA"}},
+                },
+            }
+        },
+    }
+    spec_path = tmp_path / "wrapped_openapi.json"
+    spec_path.write_text(json.dumps(wrapped_openapi), encoding="utf-8")
+
+    builder = ContractBuilder()
+    builder.ingest_openapi(str(spec_path))
+
+    assert builder.contract.paths["records"] == "Record"
+    assert builder.contract.paths["subjects"] == "Subject"
+    assert builder.contract.paths["visits"] == "Visit"
+    assert builder.contract.paths["cyclic"] in {"CyclicA", "CyclicB"}

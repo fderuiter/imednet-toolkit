@@ -901,3 +901,65 @@ async def test_multi_origin_study_configuration_phi_isolation_without_record_stu
         reset_study_context(st_tok)
         reset_security_key_context(s_tok)
         reset_base_url_context(b_tok)
+
+
+def test_normalize_record_mapping_strips_read_only_and_none_when_record_data_none() -> None:
+    """Verify Record(record_data=None) and model_dump(by_alias=True) emit only write keys and data={}."""
+    from imednet.models.records import Keyword, RecordStatus
+    from imednet.utils.tabular import normalize_record_mapping, normalize_records_input
+
+    valid_write_keys = frozenset(
+        field.alias or name for name, field in BaseRecordRequest.model_fields.items()
+    )
+
+    rec = Record(
+        study_key="PHARMADEMO",
+        form_id=102,
+        form_key="VITALS",
+        site_id=10,
+        record_id=9001,
+        record_oid="OID-REC-9001",
+        record_type="SUBJECT",
+        record_status=RecordStatus.RECORD_COMPLETE,
+        deleted=False,
+        date_created="2025-01-01 00:00:00",
+        date_modified="2025-01-02 00:00:00",
+        last_updated="2025-01-02 00:00:00",
+        parent_record_id=100,
+        subject_id=501,
+        subject_oid="OID-SUBJ-501",
+        subject_key="SUBJ-001",
+        visit_id=None,
+        keywords=[Keyword(keyword_name="Urgent", keyword_key="URG", keyword_id=1)],
+        record_data=None,
+    )
+
+    normalized_from_model = normalize_record_mapping(rec)
+    assert set(normalized_from_model.keys()) <= valid_write_keys
+    assert all(v is not None for v in normalized_from_model.values())
+    assert normalized_from_model["data"] == {}
+    assert normalized_from_model["recordStatus"] == "Record Complete"
+
+    raw_alias_dump = {
+        **rec.model_dump(by_alias=True),
+        "subjectStatus": "Enrolled",
+        "subject_status": "Enrolled",
+    }
+    normalized_from_dump = normalize_record_mapping(raw_alias_dump)
+    assert normalized_from_dump == normalized_from_model
+
+    batch_normalized = normalize_records_input([rec, raw_alias_dump])
+    assert batch_normalized == [normalized_from_model, normalized_from_model]
+
+    with pytest.raises(ValidationError):
+        normalize_records_input([{"formKey": "VITALS", "unexpectedField": 123}])
+    with pytest.raises(ValidationError):
+        normalize_records_input([{"formKey": "VITALS", "data": ["not", "a", "dict"]}])
+    with pytest.raises(ValidationError):
+        normalize_records_input([{"formKey": "VITALS", "recordData": "not-a-dict"}])
+
+    skipped = normalize_records_input(
+        [{"formKey": "VITALS", "unexpectedField": 123, "visitId": None}],
+        skip_validation=True,
+    )
+    assert skipped == [{"formKey": "VITALS", "unexpectedField": 123, "data": {}}]

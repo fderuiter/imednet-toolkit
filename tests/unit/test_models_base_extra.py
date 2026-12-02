@@ -132,6 +132,52 @@ def test_nested_error_envelope_and_strict_mode(monkeypatch: pytest.MonkeyPatch):
     assert len(parsed_ok_resp.data) == 1
 
 
+def test_multi_error_envelope_and_field_variable_permissive_and_strict(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Test ApiResponse.from_json parses multi-item metadata.error lists and field.variable cleanly."""
+    import logging
+
+    multi_error_envelope = {
+        "metadata": {
+            "status": "BAD_REQUEST",
+            "method": "POST",
+            "path": "/api/v1/edc/studies/PHARMADEMO/records",
+            "timestamp": "2024-05-01T10:30:00Z",
+            "error": [
+                {
+                    "code": "1000",
+                    "description": "Variable validation failed",
+                    "field": {"variable": "SYSBP", "value": "999"},
+                },
+                {
+                    "code": "1001",
+                    "description": "Required variable missing",
+                    "field": {"attribute": "data", "variable": "DIABP", "value": ""},
+                },
+            ],
+        }
+    }
+
+    for strict_flag in ("false", "true"):
+        monkeypatch.setenv("IMEDNET_STRICT_MODE", strict_flag)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            parsed = ApiResponse[list[Study]].from_json(multi_error_envelope)
+        assert caplog.records == []
+        assert isinstance(parsed.metadata.error, list)
+        assert len(parsed.metadata.error) == 2
+        assert parsed.metadata.error[0].code == "1000"
+        assert parsed.metadata.error[0].field is not None
+        assert parsed.metadata.error[0].field.variable == "SYSBP"
+        assert parsed.metadata.error[0].field.value == "999"
+        assert parsed.metadata.error[1].code == "1001"
+        assert parsed.metadata.error[1].field is not None
+        assert parsed.metadata.error[1].field.attribute == "data"
+        assert parsed.metadata.error[1].field.variable == "DIABP"
+
+
 # ---------------------------------------------------------------------------
 # ImednetBaseModel existence
 # ---------------------------------------------------------------------------
