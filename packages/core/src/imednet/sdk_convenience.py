@@ -440,6 +440,36 @@ def _resolve_convenience_schema_adapter(instance: Any, *, is_async: bool) -> Any
     return _build_sync_schema_adapter(raw_client)
 
 
+def _is_instance_attr_overridden(instance: Any, attr_name: str) -> bool:
+    """Return True when ``attr_name`` is genuinely overridden on ``instance``."""
+    import inspect
+
+    if instance is None:
+        return False
+    try:
+        inst_dict = object.__getattribute__(instance, "__dict__")
+    except AttributeError:
+        return False
+    if not isinstance(inst_dict, dict):
+        return False
+    mock_children = inst_dict.get("_mock_children")
+    if isinstance(mock_children, dict) and attr_name in mock_children:
+        return True
+    if attr_name not in inst_dict:
+        return False
+    val = inst_dict[attr_name]
+    cls_attr = inspect.getattr_static(type(instance), attr_name, None)
+    if cls_attr is None:
+        return True
+    if hasattr(cls_attr, "__get__"):
+        try:
+            default_bound = cls_attr.__get__(instance, type(instance))
+        except Exception:
+            return True
+        return bool(val != default_bound)
+    return bool(val is not cls_attr)
+
+
 def _should_prefer_convenience_poll_many(instance: Any, *, is_async: bool) -> bool:
     """Prefer ``poll_jobs`` unless single-job polling was explicitly mocked."""
     from imednet.core.context import _safe_context_attr
@@ -448,20 +478,93 @@ def _should_prefer_convenience_poll_many(instance: Any, *, is_async: bool) -> bo
         not is_async or not callable(_safe_context_attr(instance, "async_poll_jobs"))
     ):
         return False
+    has_many_override = _is_instance_attr_overridden(instance, "poll_jobs") or (
+        is_async and _is_instance_attr_overridden(instance, "async_poll_jobs")
+    )
+    has_single_override = _is_instance_attr_overridden(instance, "poll_job") or (
+        is_async and _is_instance_attr_overridden(instance, "async_poll_job")
+    )
+    if has_single_override and not has_many_override:
+        return False
+    jobs_obj = _safe_context_attr(instance, "jobs")
+    return not (
+        _is_instance_attr_overridden(jobs_obj, "poll")
+        and not _is_instance_attr_overridden(jobs_obj, "poll_many")
+        and not has_many_override
+    )
+
+
+async def _submit_async_convenience_batch(
+    instance: Any,
+    study_key: str,
+    records_data: RecordsInput,
+    email_notify: bool | str | None = None,
+    *,
+    schema: ValidationSchemaProtocol | None = None,
+    chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+    skip_validation: bool = False,
+    wait_for_completion: bool = False,
+    timeout: float = 300.0,
+    interval: float = 5.0,
+    on_progress: JobProgressHandler | None = None,
+    dry_run: bool = False,
+    collect_errors: bool = False,
+    resolve_results: bool = True,
+) -> BatchSubmissionSummary:
+    """Resolve canonical pollers first (honoring instance ``__dict__`` overrides) and submit."""
+    from imednet.core.context import _safe_context_attr
+    from imednet.utils.batch_coordinator import _submit_records_batch_async
+
     try:
         inst_dict = object.__getattribute__(instance, "__dict__")
     except AttributeError:
         inst_dict = {}
-    has_many_override = "poll_jobs" in inst_dict or (is_async and "async_poll_jobs" in inst_dict)
-    has_single_override = "poll_job" in inst_dict or (is_async and "async_poll_job" in inst_dict)
-    if has_single_override and not has_many_override:
-        return False
-    jobs_obj = _safe_context_attr(instance, "jobs")
-    try:
-        jobs_dict = object.__getattribute__(jobs_obj, "__dict__") if jobs_obj is not None else {}
-    except AttributeError:
-        jobs_dict = {}
-    return not ("poll" in jobs_dict and "poll_many" not in jobs_dict and not has_many_override)
+
+    poll_single_fn: Callable[..., Any] | None
+    if _is_instance_attr_overridden(
+        instance, "async_poll_job"
+    ) and not _is_instance_attr_overridden(instance, "poll_job"):
+        poll_single_fn = inst_dict.get("async_poll_job") or instance.async_poll_job
+    elif callable(_safe_context_attr(instance, "poll_job")):
+        poll_single_fn = instance.poll_job
+    elif callable(_safe_context_attr(instance, "async_poll_job")):
+        poll_single_fn = instance.async_poll_job
+    else:
+        poll_single_fn = None
+
+    poll_many_fn: Callable[..., Any] | None
+    if _is_instance_attr_overridden(
+        instance, "async_poll_jobs"
+    ) and not _is_instance_attr_overridden(instance, "poll_jobs"):
+        poll_many_fn = inst_dict.get("async_poll_jobs") or instance.async_poll_jobs
+    elif callable(_safe_context_attr(instance, "poll_jobs")):
+        poll_many_fn = instance.poll_jobs
+    elif callable(_safe_context_attr(instance, "async_poll_jobs")):
+        poll_many_fn = instance.async_poll_jobs
+    else:
+        poll_many_fn = None
+
+    return await _submit_records_batch_async(
+        study_key,
+        records_data,
+        email_notify,
+        validate_study_key_fn=lambda sk: _validate_convenience_study_key(instance.records, sk),
+        create_records_fn=lambda *args, **kwargs: instance.records.create(*args, **kwargs),
+        poll_single_fn=poll_single_fn,
+        poll_many_fn=poll_many_fn,
+        sdk=_resolve_convenience_schema_adapter(instance, is_async=True),
+        prefer_poll_many=_should_prefer_convenience_poll_many(instance, is_async=True),
+        schema=schema,
+        chunk_size=chunk_size,
+        skip_validation=skip_validation,
+        wait_for_completion=wait_for_completion,
+        timeout=timeout,
+        interval=interval,
+        on_progress=on_progress,
+        dry_run=dry_run,
+        collect_errors=collect_errors,
+        resolve_results=resolve_results,
+    )
 
 
 class SyncSDKConvenienceMixin:
@@ -743,44 +846,11 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate once and submit records in bounded chunks."""
-        from imednet.core.context import _safe_context_attr
-        from imednet.utils.batch_coordinator import _submit_records_batch_async
-
-        try:
-            inst_dict = object.__getattribute__(self, "__dict__")
-        except AttributeError:
-            inst_dict = {}
-
-        poll_single_fn: Callable[..., Any] | None
-        if "async_poll_job" in inst_dict and "poll_job" not in inst_dict:
-            poll_single_fn = inst_dict["async_poll_job"]
-        elif callable(_safe_context_attr(self, "poll_job")):
-            poll_single_fn = self.poll_job
-        elif callable(_safe_context_attr(self, "async_poll_job")):
-            poll_single_fn = self.async_poll_job
-        else:
-            poll_single_fn = None
-
-        poll_many_fn: Callable[..., Any] | None
-        if "async_poll_jobs" in inst_dict and "poll_jobs" not in inst_dict:
-            poll_many_fn = inst_dict["async_poll_jobs"]
-        elif callable(_safe_context_attr(self, "poll_jobs")):
-            poll_many_fn = self.poll_jobs
-        elif callable(_safe_context_attr(self, "async_poll_jobs")):
-            poll_many_fn = self.async_poll_jobs
-        else:
-            poll_many_fn = None
-
-        return await _submit_records_batch_async(
+        return await _submit_async_convenience_batch(
+            self,
             study_key,
             records_data,
             email_notify,
-            validate_study_key_fn=lambda sk: _validate_convenience_study_key(self.records, sk),
-            create_records_fn=lambda *args, **kwargs: self.records.create(*args, **kwargs),
-            poll_single_fn=poll_single_fn,
-            poll_many_fn=poll_many_fn,
-            sdk=_resolve_convenience_schema_adapter(self, is_async=True),
-            prefer_poll_many=_should_prefer_convenience_poll_many(self, is_async=True),
             schema=schema,
             chunk_size=chunk_size,
             skip_validation=skip_validation,
@@ -970,44 +1040,11 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`create_records_batch`."""
-        from imednet.core.context import _safe_context_attr
-        from imednet.utils.batch_coordinator import _submit_records_batch_async
-
-        try:
-            inst_dict = object.__getattribute__(self, "__dict__")
-        except AttributeError:
-            inst_dict = {}
-
-        poll_single_fn: Callable[..., Any] | None
-        if "poll_job" in inst_dict and "async_poll_job" not in inst_dict:
-            poll_single_fn = inst_dict["poll_job"]
-        elif callable(_safe_context_attr(self, "async_poll_job")):
-            poll_single_fn = self.async_poll_job
-        elif callable(_safe_context_attr(self, "poll_job")):
-            poll_single_fn = self.poll_job
-        else:
-            poll_single_fn = None
-
-        poll_many_fn: Callable[..., Any] | None
-        if "poll_jobs" in inst_dict and "async_poll_jobs" not in inst_dict:
-            poll_many_fn = inst_dict["poll_jobs"]
-        elif callable(_safe_context_attr(self, "async_poll_jobs")):
-            poll_many_fn = self.async_poll_jobs
-        elif callable(_safe_context_attr(self, "poll_jobs")):
-            poll_many_fn = self.poll_jobs
-        else:
-            poll_many_fn = None
-
-        return await _submit_records_batch_async(
+        return await _submit_async_convenience_batch(
+            self,
             study_key,
             records_data,
             email_notify,
-            validate_study_key_fn=lambda sk: _validate_convenience_study_key(self.records, sk),
-            create_records_fn=lambda *args, **kwargs: self.records.create(*args, **kwargs),
-            poll_single_fn=poll_single_fn,
-            poll_many_fn=poll_many_fn,
-            sdk=_resolve_convenience_schema_adapter(self, is_async=True),
-            prefer_poll_many=_should_prefer_convenience_poll_many(self, is_async=True),
             schema=schema,
             chunk_size=chunk_size,
             skip_validation=skip_validation,

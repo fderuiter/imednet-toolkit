@@ -11,7 +11,8 @@ Single-Submission Example
 
 For small cohorts that fit within a single chunk,
 :meth:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow.register_subjects`
-(and ``async_register_subjects``) submits registration payloads and returns the single
+(and :meth:`~imednet_workflows.register_subjects.AsyncRegisterSubjectsWorkflow.register_subjects`
+on ``AsyncImednetSDK``) submits registration payloads and returns the single
 submitted ``Job``. Passing multi-chunk inputs, ``dry_run=True``, or empty/all-skipped
 cohorts that produce zero ``Job`` objects raises :class:`~imednet.errors.ValidationError`
 rather than returning synthetic ``COMPLETED`` states; use

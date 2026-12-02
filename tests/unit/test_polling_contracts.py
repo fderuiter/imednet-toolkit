@@ -54,7 +54,7 @@ async def test_public_async_native_iterator_and_event_callback():
         def callback(event: JobStatusEvent):
             events.append(event)
 
-        status = await sdk.async_poll_job("S", "B", interval=0, on_progress=callback)
+        status = await sdk.poll_job("S", "B", interval=0, on_progress=callback)
         assert status.is_successful
         assert len(events) == 1 and events[0].is_terminal
         assert (await sdk.jobs.poll_many("S", [])).results == {}

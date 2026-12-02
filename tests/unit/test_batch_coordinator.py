@@ -238,7 +238,7 @@ def test_sdk_create_records_batch_and_poll_jobs_with_transport() -> None:
 
 @pytest.mark.asyncio
 async def test_async_sdk_create_records_batch_and_async_poll_jobs() -> None:
-    """AsyncImednetSDK.async_create_records_batch chunks at 100 and skips resultUrl polling."""
+    """AsyncImednetSDK.create_records_batch chunks at 100 and skips resultUrl polling."""
     post_counts: list[int] = []
     results_fetched = False
 
@@ -276,11 +276,11 @@ async def test_async_sdk_create_records_batch_and_async_poll_jobs() -> None:
         transport=httpx.MockTransport(handler),
     ) as sdk:
         records = [{"formKey": "F1", "data": {"age": i}} for i in range(205)]
-        jobs = await sdk.async_create_records_batch("STUDY", records, skip_validation=True)
+        jobs = await sdk.create_records_batch("STUDY", records, skip_validation=True)
         assert len(jobs) == 3
         assert post_counts == [100, 100, 5]
 
-        summary = await sdk.async_poll_jobs("STUDY", [j.batch_id for j in jobs], interval=0)
+        summary = await sdk.poll_jobs("STUDY", [j.batch_id for j in jobs], interval=0)
         assert summary.all_successful is True
         assert results_fetched is False
         assert summary.results["ABATCH-1"].state == "COMPLETED"
@@ -664,7 +664,7 @@ async def test_async_batch_coordinator_and_poll_facade_retain_partial_summaries(
     # Verify poll_facade_many_async fallback retains AB-1 and AB-3 when AB-2 fails, and
     # AsyncBatchCoordinator attaches all three jobs onto JobFailedError.batch_summary
     class AsyncFacadeStub:
-        async def async_poll_job(self, _study_key: str, batch_id: str, **_kwargs: Any) -> JobStatus:
+        async def poll_job(self, _study_key: str, batch_id: str, **_kwargs: Any) -> JobStatus:
             if batch_id == "AB-2":
                 raise JobFailedError(
                     "AB-2 failed",
@@ -896,8 +896,8 @@ async def test_sibling_job_batches_settle_before_raising_job_failed_error() -> N
         polled_async.append(bid)
         return fake_poll_job(study, bid, **kwargs)
 
-    async_facade = MagicMock(spec=["async_poll_job"])
-    async_facade.async_poll_job = AsyncMock(side_effect=fake_async_poll_job)
+    async_facade = MagicMock(spec=["poll_job"])
+    async_facade.poll_job = AsyncMock(side_effect=fake_async_poll_job)
     async_many = await poll_facade_many_async(
         async_facade, "STUDY", ["B1", "B2", "B3"], timeout=5, poll_interval=0
     )
@@ -1115,7 +1115,7 @@ async def test_sdk_convenience_batch_preserves_nested_spans_and_partial_mocks(
         monkeypatch.setattr(async_sdk.records, "create", acreate_spy)
         monkeypatch.setattr(async_sdk.jobs, "poll_many", apoll_many_spy)
 
-        asummary = await async_sdk.async_create_records_batch(
+        asummary = await async_sdk.create_records_batch(
             "STUDY",
             [{"formKey": "F1", "data": {"age": 31}}],
             skip_validation=True,
@@ -1136,8 +1136,29 @@ async def test_sdk_convenience_batch_preserves_nested_spans_and_partial_mocks(
             resolve_results=True,
         )
         assert span_events == [
+            ("create_records_batch", ("create_records_batch",)),
+            ("poll_jobs", ("create_records_batch", "poll_jobs")),
+        ]
+
+        import warnings
+
+        span_events.clear()
+        with warnings.catch_warnings(record=True) as caught_warns:
+            warnings.simplefilter("always")
+            legacy_summary = await async_sdk.async_create_records_batch(
+                "STUDY",
+                [{"formKey": "F1", "data": {"age": 31}}],
+                skip_validation=True,
+                wait_for_completion=True,
+                timeout=20.0,
+                interval=1.0,
+            )
+        dep_warns = [w for w in caught_warns if issubclass(w.category, DeprecationWarning)]
+        assert len(dep_warns) == 1
+        assert legacy_summary.poll_summary is not None
+        assert span_events == [
             ("async_create_records_batch", ("async_create_records_batch",)),
-            ("async_poll_jobs", ("async_create_records_batch", "async_poll_jobs")),
+            ("poll_jobs", ("async_create_records_batch", "poll_jobs")),
         ]
 
 
@@ -1298,8 +1319,8 @@ async def test_poll_facade_helpers_argument_preparation_and_fallback() -> None:
     assert set(fallback_summary.results) == {"B1", "B2"}
     assert fallback_summary.elapsed_total == 0.0
 
-    async_facade = MagicMock(spec=["async_poll_job"])
-    async_facade.async_poll_job = AsyncMock(
+    async_facade = MagicMock(spec=["poll_job"])
+    async_facade.poll_job = AsyncMock(
         side_effect=lambda _sk, bid, **_kw: JobStatus(
             jobId=f"AJ-{bid}", batchId=bid, state="COMPLETED"
         )
@@ -1308,7 +1329,7 @@ async def test_poll_facade_helpers_argument_preparation_and_fallback() -> None:
         async_facade, "STUDY", "AB1", timeout=12, poll_interval=3, on_progress=None
     )
     assert asingle_res.batch_id == "AB1"
-    async_facade.async_poll_job.assert_awaited_once_with("STUDY", "AB1", timeout=12, interval=3)
+    async_facade.poll_job.assert_awaited_once_with("STUDY", "AB1", timeout=12, interval=3)
 
     afallback_summary = await poll_facade_many_async(
         async_facade, "STUDY", ["AB1", "AB2"], timeout=12, poll_interval=3
@@ -1427,9 +1448,9 @@ async def test_sdk_convenience_batch_validates_study_key_and_dry_run_data_dictio
         with pytest.raises(ConfigurationError):
             sdk.create_records_batch(None, invalid_records, dry_run=True)  # type: ignore[arg-type]
         with pytest.raises(PathTraversalValidationError):
-            await async_sdk.async_create_records_batch("../secret", invalid_records, dry_run=True)
+            await async_sdk.create_records_batch("../secret", invalid_records, dry_run=True)
         with pytest.raises(ConfigurationError):
-            await async_sdk.async_create_records_batch(
+            await async_sdk.create_records_batch(
                 None,
                 invalid_records,
                 dry_run=True,  # type: ignore[arg-type]
@@ -1448,9 +1469,7 @@ async def test_sdk_convenience_batch_validates_study_key_and_dry_run_data_dictio
         assert "POST" not in seen_methods
 
         seen_methods.clear()
-        async_conv = await async_sdk.async_create_records_batch(
-            "STUDY", invalid_records, dry_run=True
-        )
+        async_conv = await async_sdk.create_records_batch("STUDY", invalid_records, dry_run=True)
         async_ep = await async_sdk.records.create_batch("STUDY", invalid_records, dry_run=True)
         assert async_conv.dry_run is True
         assert async_conv.all_successful is False
@@ -1484,18 +1503,33 @@ async def test_sdk_convenience_batch_validates_study_key_and_dry_run_data_dictio
             "create",
             AsyncMock(return_value=Job(jobId="AJ-SINGLE", batchId="AB-SINGLE", state="QUEUED")),
         )
-        mock_apoll_job = AsyncMock(
-            return_value=JobStatus(jobId="AJ-SINGLE", batchId="AB-SINGLE", state="COMPLETED")
-        )
-        monkeypatch.setattr(async_sdk, "async_poll_job", mock_apoll_job)
-        single_async_res = await async_sdk.async_create_records_batch(
-            "STUDY",
-            [{"formKey": "F_DM", "data": {"V_AGE": 42}}],
-            skip_validation=True,
-            wait_for_completion=True,
-        )
-        assert single_async_res.all_successful is True
-        mock_apoll_job.assert_awaited_once()
+        with monkeypatch.context() as mp:
+            mock_apoll_job = AsyncMock(
+                return_value=JobStatus(jobId="AJ-SINGLE", batchId="AB-SINGLE", state="COMPLETED")
+            )
+            mp.setattr(async_sdk, "poll_job", mock_apoll_job)
+            single_async_res = await async_sdk.create_records_batch(
+                "STUDY",
+                [{"formKey": "F_DM", "data": {"V_AGE": 42}}],
+                skip_validation=True,
+                wait_for_completion=True,
+            )
+            assert single_async_res.all_successful is True
+            mock_apoll_job.assert_awaited_once()
+
+        with monkeypatch.context() as mp:
+            mock_legacy_apoll_job = AsyncMock(
+                return_value=JobStatus(jobId="AJ-SINGLE", batchId="AB-SINGLE", state="COMPLETED")
+            )
+            mp.setattr(async_sdk, "async_poll_job", mock_legacy_apoll_job)
+            legacy_single_res = await async_sdk.create_records_batch(
+                "STUDY",
+                [{"formKey": "F_DM", "data": {"V_AGE": 42}}],
+                skip_validation=True,
+                wait_for_completion=True,
+            )
+            assert legacy_single_res.all_successful is True
+            mock_legacy_apoll_job.assert_awaited_once()
 
         # 4. Safe attribute lookup never spawns child MagicMocks on unconfigured mock doubles
         bare_mock = MagicMock()

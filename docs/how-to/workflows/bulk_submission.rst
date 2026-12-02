@@ -53,7 +53,7 @@ If the registration phase fails (i.e. one or more ``Job`` items return a ``FAILE
 Direct Chunked Writes with ``create_or_update_records_batch``
 -------------------------------------------------------------
 
-When ``Subject`` enrollment is already complete and you want schema-validated, chunked ``Record`` writes without ``GeneratedRecordSet`` wrappers, use :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records_batch` (or ``async_create_or_update_records_batch`` for ``AsyncImednetSDK``) via ``sdk.workflows.record_update``:
+When ``Subject`` enrollment is already complete and you want schema-validated, chunked ``Record`` writes without ``GeneratedRecordSet`` wrappers, use :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records_batch` (or :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.create_or_update_records_batch` for ``AsyncImednetSDK``) via ``sdk.workflows.record_update``:
 
 .. testcode::
 

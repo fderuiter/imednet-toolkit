@@ -156,10 +156,10 @@ async def test_async_record_update_550_records_and_distinct_form_refresh() -> No
         base_url="https://mock.imednet.test",
         transport=httpx.MockTransport(handler),
     ) as sdk:
-        wf = RecordUpdateWorkflow(sdk)
+        wf = sdk.workflows.record_update
 
         # Prime cache with F1 only
-        await wf.async_create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 20}}])
+        await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 20}}])
         assert posted_chunks == [1]
         posted_chunks.clear()
 
@@ -173,7 +173,7 @@ async def test_async_record_update_550_records_and_distinct_form_refresh() -> No
             "validate_record_data",
             wraps=validation_cache_mod.validate_record_data,
         ) as spy_validate:
-            summary = await wf.async_create_or_update_records_batch(
+            summary = await wf.create_or_update_records_batch(
                 "STUDY",
                 records,
                 wait_for_completion=True,
@@ -189,7 +189,7 @@ async def test_async_record_update_550_records_and_distinct_form_refresh() -> No
 
         # Unknown second form key in mixed batch raises ValueError
         with pytest.raises(ValueError, match="Form key 'F_MISSING' not found"):
-            await wf.async_create_or_update_records(
+            await wf.create_or_update_records(
                 "STUDY",
                 [
                     {"formKey": "F1", "data": {"age": 20}},
@@ -683,20 +683,22 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
                 )
             return httpx.Response(404)
 
+    from imednet_workflows.record_update import AsyncRecordUpdateWorkflow
+
     async with AsyncImednetSDK(
         api_key="k",
         security_key="s",
         base_url="https://mock.imednet.test",
         transport=PauseFirstPostTransport(),
     ) as sdk:
-        wf = RecordUpdateWorkflow(sdk, batch_size=2)
+        wf = AsyncRecordUpdateWorkflow(sdk, batch_size=2)
         # Prime shared workflow schema cache
-        await wf.async_create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 18}}])
+        await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 18}}])
         posted_batches.clear()
         pause_on_post = True
 
         task1 = asyncio.create_task(
-            wf.async_create_or_update_records_batch(
+            wf.create_or_update_records_batch(
                 "STUDY",
                 [
                     {"formKey": "F1", "data": {"age": 30}},
@@ -709,7 +711,7 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
 
         # Direct SDK call sharing wf._schema while task1 is suspended inside prevalidated(chunk)
         with pytest.raises(ValidationError, match="Value must be an integer"):
-            await sdk.async_create_record(
+            await sdk.create_record(
                 "STUDY",
                 [{"formKey": "F1", "data": {"age": "not-an-int"}}],
                 schema=wf._schema,
@@ -717,7 +719,7 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
 
         # Concurrent workflow call sharing wf._schema also rejects invalid record
         with pytest.raises(ValidationError, match="Value must be an integer"):
-            await wf.async_create_or_update_records(
+            await wf.create_or_update_records(
                 "STUDY",
                 [{"formKey": "F1", "data": {"age": "still-invalid"}}],
             )

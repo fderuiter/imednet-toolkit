@@ -73,12 +73,12 @@ def mock_sdk() -> MagicMock:
     mock_study = MagicMock()
     mock_study.study_name = "Oncology Phase III"
     mock_study.study_key = "STUDY-ONC-01"
-    sdk.async_get_studies = AsyncMock(return_value=[mock_study])
+    sdk.get_studies = AsyncMock(return_value=[mock_study])
 
     mock_site = MagicMock()
     mock_site.site_id = "SITE-101"
     mock_site.site_name = "Memorial Hospital"
-    sdk.async_get_sites = AsyncMock(return_value=[mock_site])
+    sdk.get_sites = AsyncMock(return_value=[mock_site])
 
     mock_subj1 = MagicMock()
     mock_subj1.subject_id = "SUBJ-001"
@@ -101,14 +101,14 @@ def mock_sdk() -> MagicMock:
         limit = filters.get("limit")
         return items[:limit] if limit is not None else items
 
-    sdk.async_get_subjects = AsyncMock(side_effect=_get_subjects)
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
 
     mock_job = JobStatus(
         batch_id="BATCH-DEFAULT-1",
         state=JobState.COMPLETED,
         date_created="2026-01-12T10:00:00Z",
     )
-    sdk.async_get_job = AsyncMock(return_value=mock_job)
+    sdk.get_job = AsyncMock(return_value=mock_job)
 
     return sdk
 
@@ -199,7 +199,7 @@ async def test_app_subtitle_uses_sdk_config_base_url() -> None:
         def _base_url(self) -> str:
             raise AssertionError("Private _base_url accessed")
 
-        async def async_get_studies(self, **filters: Any) -> list[Any]:
+        async def get_studies(self, **filters: Any) -> list[Any]:
             return []
 
     sdk: Any = _StrictAsyncFacade()
@@ -278,7 +278,7 @@ async def test_app_study_and_subject_flow(mock_sdk: MagicMock) -> None:
 
         job_monitor = app.screen.query_one(JobMonitor)
         assert job_monitor.current_study_key == "STUDY-ONC-01"
-        mock_sdk.async_get_job.return_value = JobStatus(
+        mock_sdk.get_job.return_value = JobStatus(
             batch_id="BATCH-Active-1",
             state=JobState.RUNNING,
         )
@@ -290,15 +290,15 @@ async def test_app_study_and_subject_flow(mock_sdk: MagicMock) -> None:
         await _settle(pilot)
 
         assert subject_table.row_count == 1
-        assert mock_sdk.async_get_subjects.await_args_list[-1].kwargs.get("site_id") == "SITE-101"
+        assert mock_sdk.get_subjects.await_args_list[-1].kwargs.get("site_id") == "SITE-101"
 
         # Trigger refresh action
         app.action_refresh_data()
         await _settle(pilot)
-        assert mock_sdk.async_get_studies.await_count >= 2
-        assert mock_sdk.async_get_sites.await_count >= 2
-        assert mock_sdk.async_get_subjects.await_count >= 3
-        assert mock_sdk.async_get_job.await_count >= 2
+        assert mock_sdk.get_studies.await_count >= 2
+        assert mock_sdk.get_sites.await_count >= 2
+        assert mock_sdk.get_subjects.await_count >= 3
+        assert mock_sdk.get_job.await_count >= 2
 
 
 @pytest.mark.asyncio
@@ -391,9 +391,9 @@ async def test_app_sync_sdk_facade_offloads_to_thread() -> None:
 @pytest.mark.asyncio
 async def test_app_error_notifications(mock_sdk: MagicMock) -> None:
     """Test error handling in sites, subjects, and jobs."""
-    mock_sdk.async_get_sites = AsyncMock(side_effect=RuntimeError("Site failure"))
-    mock_sdk.async_get_subjects = AsyncMock(side_effect=RuntimeError("Subject failure"))
-    mock_sdk.async_get_job = AsyncMock(side_effect=RuntimeError("Job failure"))
+    mock_sdk.get_sites = AsyncMock(side_effect=RuntimeError("Site failure"))
+    mock_sdk.get_subjects = AsyncMock(side_effect=RuntimeError("Subject failure"))
+    mock_sdk.get_job = AsyncMock(side_effect=RuntimeError("Job failure"))
 
     app = ImednetTuiApp(mock_sdk)
     async with app.run_test() as pilot:
@@ -412,7 +412,7 @@ async def test_app_error_notifications(mock_sdk: MagicMock) -> None:
 @pytest.mark.asyncio
 async def test_app_handles_study_load_error(mock_sdk: MagicMock) -> None:
     """Test that app gracefully handles study listing errors on mount."""
-    mock_sdk.async_get_studies = AsyncMock(side_effect=RuntimeError("Connection refused"))
+    mock_sdk.get_studies = AsyncMock(side_effect=RuntimeError("Connection refused"))
     app = ImednetTuiApp(mock_sdk)
     async with app.run_test() as pilot:
         await _settle(pilot)
@@ -536,8 +536,8 @@ async def test_subject_table_with_real_sdk_subject_instance() -> None:
     )
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[real_subj])
+    sdk.get_studies = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[real_subj])
 
     app = ImednetTuiApp(sdk)
     async with app.run_test() as pilot:
@@ -601,7 +601,7 @@ async def test_job_monitor_terminal_states_stop_polling_and_ignore_later_updates
             return JobStatus(batch_id=batch_id, state=JobState.RUNNING)
         return JobStatus(batch_id=batch_id, state=JobState.COMPLETED)
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     monitor = JobMonitor(sdk)
     monitor.current_study_key = "STUDY-TERM"
@@ -647,7 +647,7 @@ async def test_job_monitor_terminal_states_stop_polling_and_ignore_later_updates
             return JobStatus(batch_id=batch_id, state=JobState.RUNNING)
         raise RuntimeError("Transient gateway glitch after terminal state")
 
-    race_sdk.async_get_job = AsyncMock(side_effect=_race_get_job)
+    race_sdk.get_job = AsyncMock(side_effect=_race_get_job)
     race_monitor = JobMonitor(race_sdk)
     race_monitor.current_study_key = "STUDY-RACE"
     race_monitor.track_job("JOB-STALE-RACE")
@@ -689,7 +689,7 @@ async def test_job_monitor_set_study_isolates_jobs_and_retains_cached_states() -
             return JobStatus(batch_id=batch_id, state=JobState.QUEUED)
         raise AssertionError(f"Unexpected poll {(study_key, batch_id)}")
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     monitor = JobMonitor(sdk)
     monitor.track_job("JOB-A-DONE", study_key="STUDY-A")
@@ -769,7 +769,7 @@ async def test_job_monitor_missing_invalid_and_backward_transition_states(
         assert study_key == "STUDY-STATES"
         return responses[batch_id].pop(0)
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     monitor = JobMonitor(sdk)
     monitor.current_study_key = "STUDY-STATES"
@@ -1275,7 +1275,7 @@ async def test_job_monitor_bounded_concurrent_polling_duration_and_limit() -> No
         return JobStatus(batch_id=batch_id, state=JobState.COMPLETED)
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_job = _get_job_async
+    sdk.get_job = _get_job_async
 
     monitor = JobMonitor(sdk)
     monitor.current_study_key = "STUDY-CONCURRENT"
@@ -1315,7 +1315,7 @@ async def test_job_monitor_semaphore_bounds_maximum_concurrency() -> None:
         return JobStatus(batch_id=batch_id, state=JobState.RUNNING)
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_job = _get_job_async
+    sdk.get_job = _get_job_async
 
     monitor = JobMonitor(sdk)
     monitor.current_study_key = "STUDY-BOUND"
@@ -1341,7 +1341,7 @@ async def test_job_monitor_partial_network_timeout_does_not_abort_batch(
         return JobStatus(batch_id=batch_id, state=JobState.COMPLETED)
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_job = _get_job_async
+    sdk.get_job = _get_job_async
 
     monitor = JobMonitor(sdk)
     monitor.current_study_key = "STUDY-PARTIAL-FAIL"
@@ -1378,7 +1378,7 @@ async def test_job_monitor_preserves_registration_order() -> None:
         return JobStatus(batch_id=batch_id, state=JobState.COMPLETED)
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_job = _get_job_async
+    sdk.get_job = _get_job_async
 
     monitor = JobMonitor(sdk)
     monitor.current_study_key = "STUDY-ORDER"
@@ -1592,7 +1592,7 @@ async def test_study_list_bounded_truncation_and_load_all() -> None:
         limit = filters.get("limit")
         return many_studies[:limit] if limit is not None else list(many_studies)
 
-    sdk.async_get_studies = AsyncMock(side_effect=_get_studies)
+    sdk.get_studies = AsyncMock(side_effect=_get_studies)
 
     app = ImednetTuiApp(sdk)
     async with app.run_test() as pilot:
@@ -1718,7 +1718,7 @@ async def test_pilot_async_simulation_sdk_selection_logs_refresh_and_zero_to_thr
 
     try:
         async with AsyncImednetSDK(simulation_mode=True) as sdk:
-            created_job = await sdk.async_create_record(
+            created_job = await sdk.create_record(
                 "DEMO-STUDY",
                 [{"formKey": "DEMO_FORM", "siteId": 999, "data": {"AGE": 45}}],
             )
@@ -1812,7 +1812,7 @@ async def test_pilot_simulation_my_study_site_filter_and_cross_study_job_isolati
     transport = SimulationTransport(state=sim_state)
 
     async with AsyncImednetSDK(simulation_mode=True, transport=transport) as sdk:
-        study_batch = await sdk.async_create_record(
+        study_batch = await sdk.create_record(
             "STUDY",
             [{"subjectKey": "SUB1", "formKey": "F_VS", "data": {"V_WEIGHT": 71.0}}],
         )
@@ -2074,9 +2074,9 @@ async def test_jobs_tab_positive_content_height_across_viewports(viewport: tuple
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
     study = MagicMock(study_key="VP-STUDY", study_name="Viewport Study")
-    sdk.async_get_studies = AsyncMock(return_value=[study])
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_studies = AsyncMock(return_value=[study])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     app = ImednetTuiApp(sdk)
     async with app.run_test(size=viewport) as pilot:
@@ -2118,9 +2118,9 @@ async def test_launch_tui_with_initial_study_and_batches_polls_and_renders_table
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
     s1 = MagicMock(study_key="STUDY-ALPHA", study_name="Alpha Study")
     s2 = MagicMock(study_key="STUDY-BETA", study_name="Beta Study")
-    sdk.async_get_studies = AsyncMock(return_value=[s1, s2])
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_studies = AsyncMock(return_value=[s1, s2])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     jobs_by_id = {
         "BATCH-01": JobStatus(
@@ -2140,7 +2140,7 @@ async def test_launch_tui_with_initial_study_and_batches_polls_and_renders_table
             date_created="2026-05-01T09:30:00Z",
         ),
     }
-    sdk.async_get_job = AsyncMock(side_effect=lambda sk, bid: jobs_by_id[bid])
+    sdk.get_job = AsyncMock(side_effect=lambda sk, bid: jobs_by_id[bid])
 
     app = ImednetTuiApp(
         sdk,
@@ -2204,12 +2204,12 @@ async def test_inline_batch_input_suppresses_shortcuts_and_polls_immediately() -
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-INP", study_name="Input Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock(
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
         side_effect=lambda sk, bid: JobStatus(
             batch_id=bid,
             state=JobState.COMPLETED,
@@ -2286,9 +2286,9 @@ async def test_study_switching_isolates_tracked_batches_and_retains_prior_list()
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
     s1 = MagicMock(study_key="STUDY-ONE", study_name="Study One")
     s2 = MagicMock(study_key="STUDY-TWO", study_name="Study Two")
-    sdk.async_get_studies = AsyncMock(return_value=[s1, s2])
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_studies = AsyncMock(return_value=[s1, s2])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     polled_pairs: list[tuple[str, str]] = []
 
@@ -2303,7 +2303,7 @@ async def test_study_switching_isolates_tracked_batches_and_retains_prior_list()
             date_created="2026-06-02T08:00:00Z",
         )
 
-    sdk.async_get_job = mock_get
+    sdk.get_job = mock_get
 
     app = ImednetTuiApp(sdk, study_key="STUDY-ONE")
     async with app.run_test(size=(100, 30)) as pilot:
@@ -2361,11 +2361,11 @@ async def test_terminal_jobs_stop_polling_and_pause_timer() -> None:
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-TERM", study_name="Terminal Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     call_counts = {"BATCH-ACTIVE": 0, "BATCH-FINISHED": 0}
 
@@ -2399,7 +2399,7 @@ async def test_terminal_jobs_stop_polling_and_pause_timer() -> None:
             date_created="2026-06-03T10:05:00Z",
         )
 
-    sdk.async_get_job = mock_get
+    sdk.get_job = mock_get
 
     app = ImednetTuiApp(
         sdk,
@@ -2458,14 +2458,14 @@ async def test_more_than_15_jobs_rendered_and_keyboard_scrollable() -> None:
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-MANY", study_name="Many Jobs Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     batch_ids = [f"BATCH-{idx:02d}" for idx in range(1, 23)]  # 22 jobs (> 15)
-    sdk.async_get_job = AsyncMock(
+    sdk.get_job = AsyncMock(
         side_effect=lambda sk, bid: JobStatus(
             batch_id=bid,
             state=JobState.COMPLETED,
@@ -2519,12 +2519,12 @@ async def test_batch_submission_without_study_stages_queued_and_pending_cli_batc
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-DEFER", study_name="Deferred Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock(
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
         side_effect=lambda sk, bid: JobStatus(batch_id=bid, state=JobState.COMPLETED, progress=100)
     )
 
@@ -2533,7 +2533,7 @@ async def test_batch_submission_without_study_stages_queued_and_pending_cli_batc
         await _settle(pilot)
 
         # Before selecting a study, no poll happens and submitting in Input stages QUEUED entry
-        sdk.async_get_job.assert_not_called()
+        sdk.get_job.assert_not_called()
         batch_input = app.screen.query_one("#batch_id_input", Input)
         job_table = app.screen.query_one("#job_table", JobTable)
         batch_input.focus()
@@ -2542,7 +2542,7 @@ async def test_batch_submission_without_study_stages_queued_and_pending_cli_batc
         await pilot.press("enter")
         await _settle(pilot)
         assert batch_input.value == ""
-        sdk.async_get_job.assert_not_called()
+        sdk.get_job.assert_not_called()
         assert job_table.row_count == 2
         assert [str(c) for c in job_table.get_row_at(0)[:2]] == ["PENDING-BATCH-1", "QUEUED"]
         assert [str(c) for c in job_table.get_row_at(1)[:2]] == ["EARLY-BATCH", "QUEUED"]
@@ -2577,10 +2577,10 @@ async def test_pilot_viewport_geometry_tab_stability_and_unclipped_subject_table
         subject_status="Enrolled",
         date_created="2026-01-10T08:00:00Z",
     )
-    sdk.async_get_studies = AsyncMock(return_value=[study])
-    sdk.async_get_sites = AsyncMock(return_value=[site])
-    sdk.async_get_subjects = AsyncMock(return_value=[subject])
-    sdk.async_get_job = AsyncMock(
+    sdk.get_studies = AsyncMock(return_value=[study])
+    sdk.get_sites = AsyncMock(return_value=[site])
+    sdk.get_subjects = AsyncMock(return_value=[subject])
+    sdk.get_job = AsyncMock(
         return_value=JobStatus(
             batch_id="BATCH-GEO-1",
             state=JobState.RUNNING,
@@ -2654,12 +2654,12 @@ async def test_dynamic_resize_across_compact_threshold_preserves_state_and_scrol
         subject_status="Enrolled",
         date_created="2026-07-01T14:30:00Z",
     )
-    sdk.async_get_studies = AsyncMock(return_value=[study])
-    sdk.async_get_sites = AsyncMock(return_value=[site])
-    sdk.async_get_subjects = AsyncMock(return_value=[subject])
+    sdk.get_studies = AsyncMock(return_value=[study])
+    sdk.get_sites = AsyncMock(return_value=[site])
+    sdk.get_subjects = AsyncMock(return_value=[subject])
 
     batch_ids = [f"BATCH-R-{idx:02d}" for idx in range(1, 19)]
-    sdk.async_get_job = AsyncMock(
+    sdk.get_job = AsyncMock(
         side_effect=lambda sk, bid: JobStatus(
             batch_id=bid,
             state=JobState.COMPLETED,
@@ -2767,12 +2767,12 @@ async def test_high_contrast_compact_truncated_job_table_rows_and_logviewer_cont
         )
         for i in range(DEFAULT_FETCH_LIMIT + 5)
     ]
-    sdk.async_get_studies = AsyncMock(return_value=studies)
-    sdk.async_get_sites = AsyncMock(return_value=sites)
-    sdk.async_get_subjects = AsyncMock(return_value=subjects)
+    sdk.get_studies = AsyncMock(return_value=studies)
+    sdk.get_sites = AsyncMock(return_value=sites)
+    sdk.get_subjects = AsyncMock(return_value=subjects)
 
     batch_ids = [f"BATCH-HC-{i:02d}" for i in range(1, 8)]
-    sdk.async_get_job = AsyncMock(
+    sdk.get_job = AsyncMock(
         side_effect=lambda sk, bid: JobStatus(
             batch_id=bid,
             state=JobState.RUNNING,
@@ -2866,11 +2866,11 @@ async def test_pilot_literal_bracketed_strings_and_error_notifications_across_al
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key=study_key, study_name=study_name)]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[MagicMock(site_id=0, site_name=site_name)])
-    sdk.async_get_subjects = AsyncMock(
+    sdk.get_sites = AsyncMock(return_value=[MagicMock(site_id=0, site_name=site_name)])
+    sdk.get_subjects = AsyncMock(
         return_value=[
             Subject(
                 subject_id=0,
@@ -2902,7 +2902,7 @@ async def test_pilot_literal_bracketed_strings_and_error_notifications_across_al
             )
         return bogus_job
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     app = ImednetTuiApp(sdk, study_key=study_key, batch_ids=[good_batch, bad_batch])
     async with app.run_test(size=(120, 40)) as pilot:
@@ -2950,9 +2950,9 @@ async def test_pilot_literal_bracketed_strings_and_error_notifications_across_al
 
         # Error notify(markup=False) paths with malformed markup
         err_payload = r"Failure [/] [unclosed \[detail]"
-        sdk.async_get_studies = AsyncMock(side_effect=RuntimeError(err_payload))
-        sdk.async_get_sites = AsyncMock(side_effect=RuntimeError(err_payload))
-        sdk.async_get_subjects = AsyncMock(side_effect=RuntimeError(err_payload))
+        sdk.get_studies = AsyncMock(side_effect=RuntimeError(err_payload))
+        sdk.get_sites = AsyncMock(side_effect=RuntimeError(err_payload))
+        sdk.get_subjects = AsyncMock(side_effect=RuntimeError(err_payload))
         app.action_refresh_data()
         await _settle(pilot)
 
@@ -3009,9 +3009,9 @@ async def test_pilot_site_zero_effective_status_and_none_fallbacks() -> None:
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(return_value=[study_zero, study_empty])
-    sdk.async_get_sites = AsyncMock(return_value=[site_zero, site_empty])
-    sdk.async_get_subjects = AsyncMock(side_effect=_get_subjects)
+    sdk.get_studies = AsyncMock(return_value=[study_zero, study_empty])
+    sdk.get_sites = AsyncMock(return_value=[site_zero, site_empty])
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
 
     app = ImednetTuiApp(sdk, study_key="ST-ZERO")
     async with app.run_test(size=(120, 40)) as pilot:
@@ -3045,7 +3045,7 @@ async def test_pilot_site_zero_effective_status_and_none_fallbacks() -> None:
         await pilot.press("enter")
         await _settle(pilot)
         assert dashboard.selected_site_id == "0"
-        assert sdk.async_get_subjects.await_args_list[-1].kwargs.get("site_id") == "0"
+        assert sdk.get_subjects.await_args_list[-1].kwargs.get("site_id") == "0"
         filtered_rows = [
             [str(c) for c in subject_table.get_row_at(i)] for i in range(subject_table.row_count)
         ]
@@ -3154,9 +3154,9 @@ async def test_pilot_study_option_past_100_and_absent_alignment() -> None:
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(side_effect=_get_studies)
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_studies = AsyncMock(side_effect=_get_studies)
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     # Target study ST-125 is beyond the initial 100-study page
     app = ImednetTuiApp(sdk, study_key="ST-125")
@@ -3193,10 +3193,10 @@ async def test_pilot_escape_exits_batch_input_and_clears_site_filter_plus_resele
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="ST-NAV", study_name="Navigation Study")]
     )
-    sdk.async_get_sites = AsyncMock(
+    sdk.get_sites = AsyncMock(
         return_value=[
             MagicMock(site_id=0, site_name="Central Site"),
             MagicMock(site_id=101, site_name="Regional Site"),
@@ -3213,7 +3213,7 @@ async def test_pilot_escape_exits_batch_input_and_clears_site_filter_plus_resele
             return [s for s in subjects if str(s.site_id) == str(site_filter)]
         return list(subjects)
 
-    sdk.async_get_subjects = AsyncMock(side_effect=_get_subjects)
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
 
     app = ImednetTuiApp(sdk, study_key="ST-NAV")
     async with app.run_test(size=(100, 30)) as pilot:
@@ -3274,11 +3274,11 @@ async def test_transient_poll_errors_stay_retryable_and_recover() -> None:
     """Verify transient poll errors remain non-terminal and recover on subsequent polls."""
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-RETRY", study_name="Retry Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     attempts = {"BATCH-FLAKY": 0, "BATCH-ACTIVE-ERR": 0}
 
@@ -3309,7 +3309,7 @@ async def test_transient_poll_errors_stay_retryable_and_recover() -> None:
             record_failure_count=0,
         )
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     app = ImednetTuiApp(
         sdk,
@@ -3350,11 +3350,11 @@ async def test_not_found_placeholder_pauses_timer_retries_on_r_and_untracks_via_
     """Verify 404 batches pause timers, retry on manual r, and untrack only from JobTable."""
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-404", study_name="Study 404")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     calls = {"BATCH-MISTYPED": 0, "BATCH-DONE": 0}
     allow_mistyped_recovery = False
@@ -3379,7 +3379,7 @@ async def test_not_found_placeholder_pauses_timer_retries_on_r_and_untracks_via_
             record_failure_count=0,
         )
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     # Also verify untrack_job behavior on unmounted / unassigned / foreign study entries
     standalone = JobMonitor(sdk)
@@ -3628,7 +3628,7 @@ async def test_result_url_edge_cases_skip_fetch_safely() -> None:
     """Skip resultUrl fetch when inline results exist, URL is empty/<...>, or mock lacks client."""
     # Case 1: Bare MagicMock facade without client or jobs endpoint never auto-creates mocks
     bare_sdk = MagicMock(spec=AsyncImednetFacade)
-    bare_sdk.async_get_job = AsyncMock(
+    bare_sdk.get_job = AsyncMock(
         side_effect=[
             JobStatus(
                 batch_id="B-INLINE",
@@ -3669,7 +3669,7 @@ async def test_result_url_edge_cases_skip_fetch_safely() -> None:
     fetch_spy = AsyncMock(return_value=[{"status": "SUCCESS"}])
     configured_sdk = MagicMock(spec=AsyncImednetFacade)
     configured_sdk.jobs = MagicMock(fetch_result=fetch_spy)
-    configured_sdk.async_get_job = AsyncMock(
+    configured_sdk.get_job = AsyncMock(
         side_effect=[
             JobStatus(
                 batch_id="B-HAS-RESULTS",
@@ -3701,14 +3701,14 @@ async def test_job_transition_guards_and_exclusive_refresh_worker_group() -> Non
     """Guard job cache against state regressions and route refreshes via one exclusive group."""
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[
             MagicMock(study_key="STUDY-GUARD-1", study_name="Guard Study 1"),
             MagicMock(study_key="STUDY-GUARD-2", study_name="Guard Study 2"),
         ]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     # Verify unit-level transition guards against regression and missing states
     poll_step = 0
@@ -3736,7 +3736,7 @@ async def test_job_transition_guards_and_exclusive_refresh_worker_group() -> Non
             record_failure_count=0,
         )
 
-    sdk.async_get_job = AsyncMock(side_effect=_guard_get_job)
+    sdk.get_job = AsyncMock(side_effect=_guard_get_job)
 
     unit_monitor = JobMonitor(sdk)
     unit_monitor.current_study_key = "STUDY-GUARD-1"
@@ -3764,7 +3764,7 @@ async def test_job_transition_guards_and_exclusive_refresh_worker_group() -> Non
 
     # Verify Pilot worker scheduling routes mount, track_jobs, set_study, timer, and 'r'
     # through JobMonitor's single exclusive='True', group='refresh-jobs' worker group.
-    sdk.async_get_job = AsyncMock(
+    sdk.get_job = AsyncMock(
         return_value=JobStatus(batch_id="B-WORK", state=JobState.RUNNING, progress=20)
     )
     app = ImednetTuiApp(sdk, study_key="STUDY-GUARD-1", batch_ids=["B-WORK"])
@@ -3805,18 +3805,18 @@ async def test_log_viewer_captures_imednet_and_tui_logs_redacts_secrets_and_rest
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[MagicMock(study_key="STUDY-LOG", study_name="Log Study")]
     )
-    sdk.async_get_sites = AsyncMock(
+    sdk.get_sites = AsyncMock(
         side_effect=RuntimeError(
             f"Site error for Authorization: Bearer {raw_bearer} url=https://api.example/sites?password={raw_query_pw}"
         )
     )
-    sdk.async_get_subjects = AsyncMock(
+    sdk.get_subjects = AsyncMock(
         side_effect=RuntimeError({"message": "Subject failure", "x-api-key": raw_api_key})
     )
-    sdk.async_get_job = AsyncMock(
+    sdk.get_job = AsyncMock(
         side_effect=RuntimeError(
             f"Job poll failed with api_key={raw_api_key} and token={raw_query_pw}"
         )
@@ -3946,7 +3946,7 @@ async def test_app_env_subtitle_resolution_simulation_client_and_default_fallbac
         def _base_url(self) -> str:
             raise AssertionError("Must not read private _base_url")
 
-        async def async_get_studies(self, **_filters: Any) -> list[Any]:
+        async def get_studies(self, **_filters: Any) -> list[Any]:
             return []
 
     client_sdk: Any = _ClientUrlFacade()
@@ -3961,7 +3961,7 @@ async def test_app_env_subtitle_resolution_simulation_client_and_default_fallbac
         def _base_url(self) -> str:
             raise AssertionError("Must not read private _base_url")
 
-        async def async_get_studies(self, **_filters: Any) -> list[Any]:
+        async def get_studies(self, **_filters: Any) -> list[Any]:
             return []
 
     bare_sdk: Any = _BareFacade()
@@ -3979,7 +3979,7 @@ async def test_job_monitor_facade_only_no_private_probes_and_skips_unbacked_resu
     import re
     from pathlib import Path
 
-    # 1. Verify zero private attribute probe tokens in imednet_tui source
+    # 1. Verify zero private attribute or deprecated async_get_* probe tokens in imednet_tui source
     tui_src_dir = Path(__file__).resolve().parents[1] / "src" / "imednet_tui"
     forbidden_probes = (
         "_fetch_result_url",
@@ -3995,6 +3995,9 @@ async def test_job_monitor_facade_only_no_private_probes_and_skips_unbacked_resu
             assert re.search(pattern, content) is None, (
                 f"Forbidden private probe {probe!r} found in {py_file}"
             )
+        assert re.search(r"(?<![A-Za-z0-9_])async_get_[A-Za-z0-9_]+", content) is None, (
+            f"Deprecated async_get_* probe found in {py_file}"
+        )
 
     # 2. Strict custom AsyncImednetFacade that raises AssertionError on any private attribute probe
     class _StrictAsyncFacade:
@@ -4007,7 +4010,7 @@ async def test_job_monitor_facade_only_no_private_probes_and_skips_unbacked_resu
                 raise AssertionError(f"Private attribute probe {name!r} is forbidden")
             raise AttributeError(name)
 
-        async def async_get_job(self, study_key: str, batch_id: str) -> JobStatus:
+        async def get_job(self, study_key: str, batch_id: str) -> JobStatus:
             assert study_key == "STUDY-STRICT"
             self.get_job_calls += 1
             return JobStatus(
@@ -4021,7 +4024,7 @@ async def test_job_monitor_facade_only_no_private_probes_and_skips_unbacked_resu
     monitor.current_study_key = "STUDY-STRICT"
     monitor.track_jobs(["B-STRICT"], refresh=False)
 
-    # First refresh: polls async_get_job via SPI without private probes or unbacked resultUrl calls
+    # First refresh: polls get_job via SPI without private probes or unbacked resultUrl calls
     await monitor.refresh_jobs()
     assert strict_facade.get_job_calls == 1
     assert strict_facade.fetch_calls == 0
@@ -4047,13 +4050,13 @@ async def test_job_monitor_preserves_failure_warning_and_toggles_inline_detail_p
     from imednet.models.studies import Study
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[Study(study_key="STUDY-DETAIL", study_name="Detail Study")]
     )
-    sdk.async_get_sites = AsyncMock(
+    sdk.get_sites = AsyncMock(
         return_value=[Site(study_key="STUDY-DETAIL", site_id=10, site_name="Site Ten")]
     )
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     res_err_job = JobStatus(
         job_id="BATCH-RES-ERR",
@@ -4103,7 +4106,7 @@ async def test_job_monitor_preserves_failure_warning_and_toggles_inline_detail_p
         "BATCH-REC-ERR": rec_err_job,
         "BATCH-OK": clean_job,
     }
-    sdk.async_get_job = AsyncMock(side_effect=lambda _sk, jid: jobs_by_id[jid])
+    sdk.get_job = AsyncMock(side_effect=lambda _sk, jid: jobs_by_id[jid])
     sdk.async_client = MagicMock()
     sdk.async_client.fetch_external_url = AsyncMock(
         side_effect=RuntimeError(
@@ -4223,12 +4226,12 @@ async def test_batch_input_preflight_validation_and_terminal_path_traversal_erro
     from imednet.spi.utils import PathTraversalValidationError
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[Study(study_key="STUDY-SAFE", study_name="Safe Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock()
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock()
 
     notifications: list[tuple[str, str]] = []
     app = ImednetTuiApp(sdk, study_key="STUDY-SAFE")
@@ -4258,15 +4261,15 @@ async def test_batch_input_preflight_validation_and_terminal_path_traversal_erro
             assert job_table.row_count == 0
             assert "Validation Warning:" in str(notice.render())
             assert any(sev == "warning" for _, sev in notifications)
-            sdk.async_get_job.assert_not_called()
+            sdk.get_job.assert_not_called()
 
         # Also verify _poll_tracked_entry marks PathTraversalValidationError terminal without re-polling
-        sdk.async_get_job = AsyncMock(
+        sdk.get_job = AsyncMock(
             side_effect=PathTraversalValidationError("batch_id must not contain '..'")
         )
         job_monitor.track_jobs(["../forced-bad"], study_key="STUDY-SAFE", refresh=False)
         await job_monitor.refresh_jobs()
-        assert sdk.async_get_job.call_count == 1
+        assert sdk.get_job.call_count == 1
         assert [str(c) for c in job_table.get_row_at(0)[:2]] == ["../forced-bad", "INVALID"]
         assert "batch_id" in str(notice.render())
         assert job_monitor.is_polling_active is False
@@ -4274,7 +4277,7 @@ async def test_batch_input_preflight_validation_and_terminal_path_traversal_erro
         # Neither interval refresh nor manual retry_placeholders refresh re-polls it
         await job_monitor.refresh_jobs()
         await job_monitor.refresh_jobs(retry_placeholders=True)
-        assert sdk.async_get_job.call_count == 1
+        assert sdk.get_job.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -4284,12 +4287,12 @@ async def test_unassigned_cli_batches_render_queued_and_poll_on_study_selection(
     from imednet.models.studies import Study
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[Study(study_key="STUDY-Q", study_name="Queued Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock(
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
         side_effect=lambda _sk, jid: JobStatus(
             job_id=jid,
             batch_id=jid,
@@ -4316,7 +4319,7 @@ async def test_unassigned_cli_batches_render_queued_and_poll_on_study_selection(
         assert "Queued Jobs (2)" in str(notice.render())
         assert "BATCH-01" in str(notice.render())
         assert job_monitor.is_polling_active is False
-        sdk.async_get_job.assert_not_called()
+        sdk.get_job.assert_not_called()
 
         # Inspecting a QUEUED job opens #job_detail_panel cleanly
         job_table.focus()
@@ -4341,7 +4344,7 @@ async def test_unassigned_cli_batches_render_queued_and_poll_on_study_selection(
         await pilot.pause()
         await pilot.pause()
 
-        sdk.async_get_job.assert_called_once_with("STUDY-Q", "BATCH-01")
+        sdk.get_job.assert_called_once_with("STUDY-Q", "BATCH-01")
         assert job_table.row_count == 1
         assert [str(c) for c in job_table.get_row_at(0)[:2]] == ["BATCH-01", "COMPLETED"]
 
@@ -4355,7 +4358,7 @@ async def test_textual_log_handler_and_sanitize_text_mask_phi_and_preserve_relat
     from imednet_tui.app import LogViewer, _sanitize_text
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(return_value=[])
+    sdk.get_studies = AsyncMock(return_value=[])
 
     global_sensitivity_registry.add_sensitive_key("custom_mrn")
     try:
@@ -4439,11 +4442,11 @@ async def test_split_job_detail_panel_80x24_retains_table_rows_and_keyboard_scro
     from imednet_tui.app import JobDetailPanel, JobTable
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[Study(study_key="STUDY-80X24", study_name="Compact Split Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     many_errors = [
         {
@@ -4470,7 +4473,7 @@ async def test_split_job_detail_panel_80x24_retains_table_rows_and_keyboard_scro
             results=many_errors if bid == "BATCH-1" else [],
         )
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     app = ImednetTuiApp(
         sdk,
@@ -4534,11 +4537,11 @@ async def test_job_detail_panel_renders_six_field_metadata_and_explicit_not_foun
     from imednet_tui.app import JobDetailPanel, JobTable
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[Study(study_key="STUDY-META", study_name="Metadata Study")]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
 
     full_job = JobStatus(
         jobId="JOB-9001",
@@ -4571,7 +4574,7 @@ async def test_job_detail_panel_renders_six_field_metadata_and_explicit_not_foun
             raise NotFoundError("", status_code=404)
         return full_job
 
-    sdk.async_get_job = AsyncMock(side_effect=_get_job)
+    sdk.get_job = AsyncMock(side_effect=_get_job)
 
     app = ImednetTuiApp(
         sdk,
@@ -4633,10 +4636,10 @@ async def test_batch_input_stages_queued_before_study_and_preserves_invalid_inpu
     from imednet_tui.app import JobTable
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(return_value=[])
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock()
+    sdk.get_studies = AsyncMock(return_value=[])
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock()
 
     app = ImednetTuiApp(sdk, study_key=None)
     async with app.run_test(size=(100, 28)) as pilot:
@@ -4653,7 +4656,7 @@ async def test_batch_input_stages_queued_before_study_and_preserves_invalid_inpu
         assert job_table.row_count == 2
         assert [str(c) for c in job_table.get_row_at(0)[:2]] == ["BATCH-001", "QUEUED"]
         assert [str(c) for c in job_table.get_row_at(1)[:2]] == ["BATCH-002", "QUEUED"]
-        sdk.async_get_job.assert_not_called()
+        sdk.get_job.assert_not_called()
 
         # Mixed valid + invalid input preserves text in #batch_id_input without adding BATCH-GOOD-1
         batch_input.value = "BATCH-GOOD-1 ../bad"
@@ -4678,14 +4681,14 @@ async def test_escape_on_logs_tab_clears_site_filter_first_while_job_detail_open
     from imednet_tui.app import JobDetailPanel, JobTable
 
     sdk = MagicMock(spec=AsyncImednetFacade)
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[Study(study_key="STUDY-ESC", study_name="Escape Study")]
     )
-    sdk.async_get_sites = AsyncMock(
+    sdk.get_sites = AsyncMock(
         return_value=[Site(study_key="STUDY-ESC", site_id=10, site_name="Site Ten")]
     )
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock(
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
         return_value=JobStatus(batch_id="BATCH-ESC", state=JobState.COMPLETED, progress=100)
     )
 
@@ -4757,15 +4760,15 @@ async def test_tui_sanitizers_delegate_to_core_with_cached_study_phi_fields_with
 
     sdk = MagicMock(spec=AsyncImednetFacade)
     sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
-    sdk.async_get_studies = AsyncMock(
+    sdk.get_studies = AsyncMock(
         return_value=[
             Study(study_key="STUDY-PHI-A", study_name="PHI Study A"),
             Study(study_key="STUDY-PHI-B", study_name="PHI Study B"),
         ]
     )
-    sdk.async_get_sites = AsyncMock(return_value=[])
-    sdk.async_get_subjects = AsyncMock(return_value=[])
-    sdk.async_get_job = AsyncMock(
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
         return_value=JobStatus(
             jobId="J-PHI-1",
             batchId="BATCH-PHI-1",

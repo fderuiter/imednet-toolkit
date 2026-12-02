@@ -416,37 +416,26 @@ async def test_tenant_scoped_study_configuration_phi_masking_across_cdisc_workfl
     async_sdk._async_client = MagicMock(base_url=tenant_url, security_key=tenant_sec)
     async_sdk.auth = MagicMock(security_key=tenant_sec, token=None, api_key="api-tenant-alpha")
     async_sdk.forms.list = AsyncMock(return_value=forms)
-    async_sdk.forms.async_list = AsyncMock(return_value=forms)
-    async_sdk.async_get_forms = AsyncMock(return_value=forms)
+    async_sdk.get_forms = AsyncMock(return_value=forms)
     async_sdk.variables.list = AsyncMock(return_value=variables)
-    async_sdk.variables.async_list = AsyncMock(return_value=variables)
-    async_sdk.async_get_variables = AsyncMock(return_value=variables)
+    async_sdk.get_variables = AsyncMock(return_value=variables)
     async_sdk.visits.list = AsyncMock(return_value=[])
-    async_sdk.visits.async_list = AsyncMock(return_value=[])
-    async_sdk.async_get_visits = AsyncMock(return_value=[])
+    async_sdk.get_visits = AsyncMock(return_value=[])
     async_sdk.sites.list = AsyncMock(return_value=[])
-    async_sdk.sites.async_list = AsyncMock(return_value=[])
-    async_sdk.async_get_sites = AsyncMock(return_value=[])
+    async_sdk.get_sites = AsyncMock(return_value=[])
     async_sdk.intervals.list = AsyncMock(return_value=[])
-    async_sdk.intervals.async_list = AsyncMock(return_value=[])
-    async_sdk.async_get_intervals = AsyncMock(return_value=[])
+    async_sdk.get_intervals = AsyncMock(return_value=[])
     async_sdk.records.iter.side_effect = _async_iter_records
-    async_sdk.records.async_iter.side_effect = _async_iter_records
     async_sdk.records.list = AsyncMock(
         side_effect=lambda *_a, **_k: [r.model_copy(deep=True) for r in records]
     )
-    async_sdk.records.async_list = AsyncMock(
-        side_effect=lambda *_a, **_k: [r.model_copy(deep=True) for r in records]
-    )
-    async_sdk.async_get_records = AsyncMock(
+    async_sdk.get_records = AsyncMock(
         side_effect=lambda *_a, **_k: [r.model_copy(deep=True) for r in records]
     )
     async_sdk.record_revisions.list = AsyncMock(return_value=revisions)
-    async_sdk.record_revisions.async_list = AsyncMock(return_value=revisions)
-    async_sdk.async_get_record_revisions = AsyncMock(return_value=revisions)
+    async_sdk.get_record_revisions = AsyncMock(return_value=revisions)
     async_sdk.queries.list = AsyncMock(return_value=queries)
-    async_sdk.queries.async_list = AsyncMock(return_value=queries)
-    async_sdk.async_get_queries = AsyncMock(return_value=queries)
+    async_sdk.get_queries = AsyncMock(return_value=queries)
 
     store = ConfigVersionStore(sdk=sdk)
     store.commit_config(

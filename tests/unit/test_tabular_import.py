@@ -329,9 +329,9 @@ async def test_multi_input_acceptance_across_endpoints_convenience_and_workflows
     # Async SDK convenience & endpoint
     async_sdk, _astate, _acaptured = _make_async_sim_sdk()
     for inp in inputs:
-        ajob = await async_sdk.async_create_record("STUDY", inp)
+        ajob = await async_sdk.create_record("STUDY", inp)
         assert isinstance(ajob, Job)
-        asummary = await async_sdk.async_create_records_batch("STUDY", inp)
+        asummary = await async_sdk.create_records_batch("STUDY", inp)
         assert asummary.total_records == 1
 
     # RecordUpdateWorkflow sync & async
@@ -341,11 +341,11 @@ async def test_multi_input_acceptance_across_endpoints_convenience_and_workflows
     wf_batch = wf.create_or_update_records_batch("STUDY", csv_path)
     assert wf_batch.total_records == 1
 
-    awf = RecordUpdateWorkflow(async_sdk)
-    res_job = await awf.async_create_or_update_records("STUDY", csv_path)
+    awf = async_sdk.workflows.record_update
+    res_job = await awf.create_or_update_records("STUDY", csv_path)
     assert isinstance(res_job, Job)
     assert res_job.batch_id
-    res_summary = await awf.async_create_or_update_records_batch("STUDY", df)
+    res_summary = await awf.create_or_update_records_batch("STUDY", df)
     assert res_summary.total_records == 1
 
 
@@ -551,11 +551,11 @@ async def test_record_update_workflow_refreshes_schema_cache_per_study_before_cs
     assert isinstance(sync_submitted[1][1][0]["data"]["CODE"], int)  # type: ignore[index]
 
     # Async batch workflow across two studies
+    from imednet_workflows.record_update import AsyncRecordUpdateWorkflow
+
     async_submitted: list[tuple[str, list[dict[str, object]]]] = []
     async_sdk = MagicMock()
-    async_sdk.async_get_variables = AsyncMock(
-        side_effect=lambda study_key, **_: vars_by_study[study_key]
-    )
+    async_sdk.get_variables = AsyncMock(side_effect=lambda study_key, **_: vars_by_study[study_key])
 
     async def _capture_async_create(
         study_key: str, records_data: list[dict[str, object]], **_kw: object
@@ -563,10 +563,10 @@ async def test_record_update_workflow_refreshes_schema_cache_per_study_before_cs
         async_submitted.append((study_key, records_data))
         return Job(jobId=f"AJ-{study_key}", batchId=f"AB-{study_key}", state="COMPLETED")
 
-    async_sdk.async_create_record = AsyncMock(side_effect=_capture_async_create)
-    async_wf = RecordUpdateWorkflow(async_sdk)
-    await async_wf.async_create_or_update_records_batch("STUDY_A", csv_study_a)
-    await async_wf.async_create_or_update_records_batch("STUDY_B", csv_study_b)
+    async_sdk.create_record = AsyncMock(side_effect=_capture_async_create)
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk)
+    await async_wf.create_or_update_records_batch("STUDY_A", csv_study_a)
+    await async_wf.create_or_update_records_batch("STUDY_B", csv_study_b)
 
     assert async_submitted[0][1][0]["data"] == {"CODE": "1.0"}
     assert async_submitted[1][1][0]["data"] == {"CODE": 42}

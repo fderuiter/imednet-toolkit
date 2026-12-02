@@ -40,13 +40,13 @@ def test_get_study_structure_aggregates_related_data(async_mode: bool) -> None:
             """Helper function to async mock return."""
             return items
 
-        sdk.async_get_intervals = MagicMock(return_value=async_mock_return([interval]))
-        sdk.async_get_forms = MagicMock(return_value=async_mock_return([form]))
-        sdk.async_get_variables = MagicMock(return_value=async_mock_return([variable]))
+        sdk.get_intervals = MagicMock(return_value=async_mock_return([interval]))
+        sdk.get_forms = MagicMock(return_value=async_mock_return([form]))
+        sdk.get_variables = MagicMock(return_value=async_mock_return([variable]))
         structure = asyncio.run(async_get_study_structure(sdk, "STUDY"))
-        sdk.async_get_intervals.assert_called_once_with("STUDY")
-        sdk.async_get_forms.assert_called_once_with("STUDY")
-        sdk.async_get_variables.assert_called_once_with("STUDY")
+        sdk.get_intervals.assert_called_once_with("STUDY")
+        sdk.get_forms.assert_called_once_with("STUDY")
+        sdk.get_variables.assert_called_once_with("STUDY")
     else:
         sdk.get_intervals.return_value = [interval]
         sdk.get_forms.return_value = [form]

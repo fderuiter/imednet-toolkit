@@ -78,5 +78,5 @@ async def test_convenience_methods_delegate_to_endpoints_async(monkeypatch) -> N
 
     monkeypatch.setattr(sdk.studies, "list", fake_studies_list)
 
-    assert await sdk.async_get_studies(status="active") == ["STUDY"]
+    assert await sdk.get_studies(status="active") == ["STUDY"]
     assert calls["studies"] == {"status": "active"}

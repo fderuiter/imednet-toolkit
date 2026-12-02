@@ -58,7 +58,7 @@ List studies asynchronously and poll a job:
            studies = [s async for s in sdk.studies.list()]
            for study in studies:
                print(f"{study.study_name} ({study.study_key})")
-           status = await sdk.async_poll_job("STUDY", "BATCH", interval=2, timeout=60)
+           status = await sdk.poll_job("STUDY", "BATCH", interval=2, timeout=60)
            print(status)
 
 

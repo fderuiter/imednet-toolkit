@@ -126,8 +126,8 @@ async def test_register_subject_request_omits_unset_keys_and_batch_rerun_skips_e
         assert len(state.get_subjects("STUDY")) == before + 2
 
     async with AsyncImednetSDK(transport=SimulationTransport(state=state)) as async_sdk:
-        awf = RegisterSubjectsWorkflow(async_sdk)
-        third = await awf.async_register_subjects_batch(
+        awf = async_sdk.workflows.register_subjects
+        third = await awf.register_subjects_batch(
             "STUDY",
             batch_inputs,
             skip_existing=True,

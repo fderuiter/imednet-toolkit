@@ -20,7 +20,7 @@ from imednet.datadict import (
 from imednet.errors import ValidationError
 from imednet.models.jobs import Job
 from imednet.models.variables import Variable
-from imednet_workflows.record_update import RecordUpdateWorkflow
+from imednet_workflows.record_update import AsyncRecordUpdateWorkflow, RecordUpdateWorkflow
 
 
 def test_create_or_update_records_no_wait() -> None:
@@ -346,12 +346,12 @@ async def test_async_create_or_update_records_no_wait() -> None:
     sdk = MagicMock()
     sdk._async_client = True
     job = Job(jobId="1", batchId="1", state="PROCESSING")
-    sdk.async_create_record = AsyncMock(return_value=job)
+    sdk.create_record = AsyncMock(return_value=job)
 
-    wf = RecordUpdateWorkflow(sdk)
-    result = await wf.async_create_or_update_records("STUDY", [{"a": 1}])
+    wf = AsyncRecordUpdateWorkflow(sdk)
+    result = await wf.create_or_update_records("STUDY", [{"a": 1}])
 
-    sdk.async_create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
+    sdk.create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
     assert result == job
 
 
@@ -362,14 +362,14 @@ async def test_async_create_or_update_records_wait_for_completion(monkeypatch) -
     sdk._async_client = True
     initial_job = Job(jobId="1", batchId="1", state="PROCESSING")
     completed_job = Job(jobId="1", batchId="1", state="COMPLETED")
-    sdk.async_create_record = AsyncMock(return_value=initial_job)
-    sdk.async_poll_job = AsyncMock(return_value=completed_job)
+    sdk.create_record = AsyncMock(return_value=initial_job)
+    sdk.poll_job = AsyncMock(return_value=completed_job)
 
-    wf = RecordUpdateWorkflow(sdk)
+    wf = AsyncRecordUpdateWorkflow(sdk)
     import anyio
 
     monkeypatch.setattr(anyio, "sleep", AsyncMock())
-    result = await wf.async_create_or_update_records(
+    result = await wf.create_or_update_records(
         "STUDY",
         [{"a": 1}],
         wait_for_completion=True,
@@ -377,8 +377,8 @@ async def test_async_create_or_update_records_wait_for_completion(monkeypatch) -
         timeout=5,
     )
 
-    sdk.async_create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
-    sdk.async_poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
+    sdk.create_record.assert_called_once_with("STUDY", [{"a": 1}], schema=wf._schema)
+    sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
     assert result.state == "COMPLETED"
 
 
@@ -403,21 +403,19 @@ async def test_async_create_or_update_records_validation() -> None:
         formId=1,
         formKey="F1",
     )
-    sdk.async_get_variables = AsyncMock(return_value=[var])
-    sdk.async_create_record = AsyncMock()
+    sdk.get_variables = AsyncMock(return_value=[var])
+    sdk.create_record = AsyncMock()
 
-    wf = RecordUpdateWorkflow(sdk)
+    wf = AsyncRecordUpdateWorkflow(sdk)
 
     with pytest.raises(ValidationError):
-        await wf.async_create_or_update_records("STUDY", [{"formKey": "F1", "data": {"bad": 1}}])
-    sdk.async_create_record.assert_not_called()
+        await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"bad": 1}}])
+    sdk.create_record.assert_not_called()
 
-    sdk.async_create_record = AsyncMock(
-        return_value=Job(jobId="1", batchId="1", state="PROCESSING")
-    )
-    await wf.async_create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 5}}])
-    sdk.async_get_variables.assert_called_once_with(study_key="STUDY")
-    sdk.async_create_record.assert_called_once_with(
+    sdk.create_record = AsyncMock(return_value=Job(jobId="1", batchId="1", state="PROCESSING"))
+    await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 5}}])
+    sdk.get_variables.assert_called_once_with(study_key="STUDY")
+    sdk.create_record.assert_called_once_with(
         "STUDY", [{"formKey": "F1", "data": {"age": 5}}], schema=wf._schema
     )
 
@@ -428,7 +426,7 @@ async def test_async_create_or_update_records_wait_for_completion_no_batch_id() 
     sdk = MagicMock()
     sdk._async_client = True
     job = Job(jobId="1", batchId="", state="PROCESSING")
-    sdk.async_create_record = AsyncMock(return_value=job)
+    sdk.create_record = AsyncMock(return_value=job)
     var = Variable(
         studyKey="STUDY",
         variableId=1,
@@ -445,12 +443,12 @@ async def test_async_create_or_update_records_wait_for_completion_no_batch_id() 
         formId=1,
         formKey="F1",
     )
-    sdk.async_get_variables = AsyncMock(return_value=[var])
+    sdk.get_variables = AsyncMock(return_value=[var])
 
-    wf = RecordUpdateWorkflow(sdk)
+    wf = AsyncRecordUpdateWorkflow(sdk)
 
     with pytest.raises(ValueError, match="Submission successful but no batch_id received."):
-        await wf.async_create_or_update_records(
+        await wf.create_or_update_records(
             "STUDY",
             [{"formKey": "F1", "data": {"a": 1}}],
             wait_for_completion=True,
@@ -462,12 +460,12 @@ async def test_async_create_or_update_records_form_key_not_found() -> None:
     """Test that async create or update records form key not found asynchronously."""
     sdk = MagicMock()
     sdk._async_client = True
-    sdk.async_get_variables = AsyncMock(return_value=[])
+    sdk.get_variables = AsyncMock(return_value=[])
 
-    wf = RecordUpdateWorkflow(sdk)
+    wf = AsyncRecordUpdateWorkflow(sdk)
 
     with pytest.raises(ValueError, match="Form key 'UNKNOWN_FORM' not found"):
-        await wf.async_create_or_update_records(
+        await wf.create_or_update_records(
             "STUDY",
             [{"formKey": "UNKNOWN_FORM", "data": {"a": 1}}],
         )
@@ -548,26 +546,26 @@ async def test_record_update_workflow_with_datadictionary_sync_and_async() -> No
     # Async per-method schema override
     async_sdk = MagicMock()
     async_sdk._async_client = True
-    async_sdk.async_create_record = AsyncMock(
+    async_sdk.create_record = AsyncMock(
         return_value=Job(jobId="2", batchId="B-ASYNC", state="COMPLETED")
     )
-    async_wf = RecordUpdateWorkflow(async_sdk)
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk)
 
     with pytest.raises(ValidationError, match="Invalid choice"):
-        await async_wf.async_create_or_update_records(
+        await async_wf.create_or_update_records(
             "STUDY",
             [{"formKey": "F_DM", "data": {"SUBJID": "S1", "AGE": 25, "SEX": "BAD"}}],
             schema=dd,
         )
-    async_sdk.async_get_variables.assert_not_called()
+    async_sdk.get_variables.assert_not_called()
 
-    async_res = await async_wf.async_create_or_update_records(
+    async_res = await async_wf.create_or_update_records(
         "STUDY",
         [{"formId": 301, "subjectKey": "SUBJ1", "data": {"SUBJID": "S1", "AGE": 25, "SEX": "M"}}],
         schema=dd,
     )
     assert async_res.batch_id == "B-ASYNC"
-    async_sdk.async_get_variables.assert_not_called()
+    async_sdk.get_variables.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -608,17 +606,15 @@ async def test_record_update_workflow_cold_cache_form_id_refresh_and_unknown_for
     # Async cold cache formId refresh and unknown formId
     async_sdk = MagicMock()
     async_sdk._async_client = True
-    async_sdk.async_get_variables = AsyncMock(return_value=[var])
-    async_sdk.async_create_record = AsyncMock(
+    async_sdk.get_variables = AsyncMock(return_value=[var])
+    async_sdk.create_record = AsyncMock(
         return_value=Job(jobId="2", batchId="B2", state="PROCESSING")
     )
-    async_wf = RecordUpdateWorkflow(async_sdk)
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk)
 
     with pytest.raises(ValidationError, match="Unknown form ID 999"):
-        await async_wf.async_create_or_update_records(
-            "STUDY", [{"formId": 999, "data": {"age": 30}}]
-        )
-    async_sdk.async_get_variables.assert_called_once_with(study_key="STUDY")
+        await async_wf.create_or_update_records("STUDY", [{"formId": 999, "data": {"age": 30}}])
+    async_sdk.get_variables.assert_called_once_with(study_key="STUDY")
 
 
 def test_simulation_mode_f_dm_coded_submission_via_record_update_workflow() -> None:
@@ -706,21 +702,17 @@ async def test_record_update_workflow_multi_study_colliding_forms_isolated() -> 
     async def _async_get_vars(study_key: str):
         return [var_a] if study_key == "STUDY_A" else [var_b]
 
-    async_sdk.async_get_variables = AsyncMock(side_effect=_async_get_vars)
-    async_sdk.async_create_record = AsyncMock(
+    async_sdk.get_variables = AsyncMock(side_effect=_async_get_vars)
+    async_sdk.create_record = AsyncMock(
         return_value=Job(jobId="2", batchId="B2", state="PROCESSING")
     )
-    async_wf = RecordUpdateWorkflow(async_sdk)
-    await async_wf.async_create_or_update_records(
-        "STUDY_A", [{"formKey": "DM", "data": {"age": 29}}]
-    )
-    await async_wf.async_create_or_update_records(
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk)
+    await async_wf.create_or_update_records("STUDY_A", [{"formKey": "DM", "data": {"age": 29}}])
+    await async_wf.create_or_update_records(
         "STUDY_B", [{"formKey": "DM", "data": {"country": "CA"}}]
     )
     with pytest.raises(ValidationError, match="Unknown variables for form DM: age"):
-        await async_wf.async_create_or_update_records(
-            "STUDY_B", [{"formId": 101, "data": {"age": 29}}]
-        )
+        await async_wf.create_or_update_records("STUDY_B", [{"formId": 101, "data": {"age": 29}}])
 
 
 @pytest.mark.asyncio
@@ -807,18 +799,18 @@ async def test_all_record_update_workflow_methods_accept_clinical_variable_types
     assert sync_sdk.create_record.call_count == 5
 
     async_sdk = MagicMock()
-    async_sdk.async_get_variables = AsyncMock(return_value=clinical_variables)
-    async_sdk.async_create_record = AsyncMock(
+    async_sdk.get_variables = AsyncMock(return_value=clinical_variables)
+    async_sdk.create_record = AsyncMock(
         return_value=Job(jobId="11", batchId="B-ASYNC-CLIN", state="PROCESSING")
     )
-    async_wf = RecordUpdateWorkflow(async_sdk)
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk)
 
-    async_summary = await async_wf.async_create_or_update_records_batch(
+    async_summary = await async_wf.create_or_update_records_batch(
         "STUDY", [{"formKey": "F_CLIN", "data": clinical_data}]
     )
     assert async_summary.batch_ids == ["B-ASYNC-CLIN"]
 
-    async_job = await async_wf.async_create_or_update_records(
+    async_job = await async_wf.create_or_update_records(
         "STUDY", [{"formKey": "F_CLIN", "data": clinical_data}]
     )
     assert async_job.batch_id == "B-ASYNC-CLIN"
@@ -876,11 +868,11 @@ async def test_single_job_record_update_rejects_multi_chunk_dry_run_empty_and_in
 
     # Async parity
     async_sdk = MagicMock()
-    async_sdk.async_create_record = AsyncMock()
-    async_wf = RecordUpdateWorkflow(async_sdk, batch_size=2, schema=dd)
+    async_sdk.create_record = AsyncMock()
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk, batch_size=2, schema=dd)
 
-    with pytest.raises(ValidationError, match="async_create_or_update_records_batch"):
-        await async_wf.async_create_or_update_records(
+    with pytest.raises(ValidationError, match="create_or_update_records_batch"):
+        await async_wf.create_or_update_records(
             "STUDY",
             [
                 {"formKey": "F_DM", "data": {"AGE": 20}},
@@ -889,20 +881,20 @@ async def test_single_job_record_update_rejects_multi_chunk_dry_run_empty_and_in
             ],
         )
     with pytest.raises(ValidationError, match="dry_run=True"):
-        await async_wf.async_create_or_update_records(
+        await async_wf.create_or_update_records(
             "STUDY",
             [{"formKey": "F_DM", "data": {"AGE": 20}}],
             dry_run=True,
         )
     with pytest.raises(ValidationError, match="at least one record"):
-        await async_wf.async_create_or_update_records("STUDY", [])
+        await async_wf.create_or_update_records("STUDY", [])
     with pytest.raises(ValidationError):
-        await async_wf.async_create_or_update_records(
+        await async_wf.create_or_update_records(
             "STUDY",
             [{"formKey": "F_DM", "data": {"AGE": "not-an-int"}}],
             collect_errors=True,
         )
-    async_sdk.async_create_record.assert_not_called()
+    async_sdk.create_record.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -990,25 +982,25 @@ async def test_record_update_workflow_email_notify_across_all_ten_methods() -> N
         "alerts@example.com",
     ]
 
-    async_wf = RecordUpdateWorkflow(async_sdk)
-    await async_wf.async_create_or_update_records_batch(
+    async_wf = AsyncRecordUpdateWorkflow(async_sdk)
+    await async_wf.create_or_update_records_batch(
         "STUDY",
         [{"formKey": "F_DM", "subjectKey": "SUB1", "data": {"V_AGE": 41}}],
         email_notify="async-ops@example.com",
     )
-    await async_wf.async_create_or_update_records(
+    await async_wf.create_or_update_records(
         "STUDY",
         [{"formKey": "F_DM", "subjectKey": "SUB1", "data": {"V_AGE": 42}}],
         email_notify=True,
     )
-    await async_wf.async_register_subject(
+    await async_wf.register_subject(
         "STUDY",
         "F_DM",
         "SITE",
         {"V_AGE": 43},
         email_notify="async-enroll@example.com",
     )
-    await async_wf.async_update_scheduled_record(
+    await async_wf.update_scheduled_record(
         "STUDY",
         "F_DM",
         "SUB1",
@@ -1016,7 +1008,7 @@ async def test_record_update_workflow_email_notify_across_all_ten_methods() -> N
         {"V_AGE": 44},
         email_notify=False,
     )
-    await async_wf.async_create_new_record(
+    await async_wf.create_new_record(
         "STUDY",
         "F_VS",
         "SUB1",
@@ -1081,14 +1073,15 @@ async def test_update_record_and_async_workflow_helpers_cover_expanded_attribute
         reason_for_change="Chart fix",
         resolve_results=False,
     )
-    await wf.async_update_record(
-        "STUDY",
-        {"SYSBP": 119},
-        record_id=100,
-        form_identifier="VS",
-        record_status="Record Complete",
-        reason_for_change="Legacy async alias",
-    )
+    with pytest.deprecated_call():
+        await wf.async_update_record(
+            "STUDY",
+            {"SYSBP": 119},
+            record_id=100,
+            form_identifier="VS",
+            record_status="Record Complete",
+            reason_for_change="Legacy async alias",
+        )
 
     async_sdk = MagicMock()
     awf = AsyncRecordUpdateWorkflow(async_sdk)
@@ -1135,13 +1128,14 @@ async def test_update_record_and_async_workflow_helpers_cover_expanded_attribute
         record_status="Record Complete",
         reason_for_change="Async update",
     )
-    await awf.async_update_record(
-        "STUDY",
-        {"SYSBP": 123},
-        visit_id=15,
-        record_status="Record Complete",
-        reason_for_change="Deprecated async update",
-    )
+    with pytest.deprecated_call():
+        await awf.async_update_record(
+            "STUDY",
+            {"SYSBP": 123},
+            visit_id=15,
+            record_status="Record Complete",
+            reason_for_change="Deprecated async update",
+        )
     assert awf.create_or_update_records.await_count == 5
 
 
@@ -1257,3 +1251,82 @@ async def test_record_update_workflow_accepts_typed_base_record_request_sequence
     finally:
         sync_sdk.close()
         await async_sdk.aclose()
+
+
+@pytest.mark.asyncio
+async def test_record_update_legacy_async_shims_single_warning_overrides_and_mode_error() -> None:
+    """Verify single DeprecationWarning on all 4 single-record shims, vars(self) overrides, and unprefixed TypeError."""
+    import warnings
+
+    from imednet import AsyncImednetSDK
+    from imednet.utils.batch_coordinator import BatchSubmissionSummary
+
+    dd = _sample_workflow_data_dictionary()
+    sdk = MagicMock()
+    sdk._async_client = True
+    sdk.create_record = AsyncMock(
+        return_value=Job(jobId="99", batchId="B-LEGACY-SHIM", state="COMPLETED")
+    )
+    wf = RecordUpdateWorkflow(sdk, schema=dd)
+
+    shim_calls = [
+        lambda: wf.async_register_subject(
+            "STUDY", "F_DM", "SITE-1", {"SUBJID": "S1", "AGE": 30, "SEX": "F"}
+        ),
+        lambda: wf.async_update_scheduled_record(
+            "STUDY", "F_DM", "SUBJ1", "Baseline", {"SUBJID": "S1", "AGE": 31, "SEX": "M"}
+        ),
+        lambda: wf.async_create_new_record(
+            "STUDY", "F_DM", "SUBJ1", {"SUBJID": "S1", "AGE": 32, "SEX": "F"}
+        ),
+        lambda: wf.async_update_record(
+            "STUDY", {"SUBJID": "S1", "AGE": 33, "SEX": "M"}, record_id=501, form_identifier="F_DM"
+        ),
+    ]
+    for invoke_shim in shim_calls:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            job = await invoke_shim()
+        dep_warns = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert len(dep_warns) == 1
+        assert job.batch_id == "B-LEGACY-SHIM"
+
+    # Instance-level override on async_create_or_update_records is preserved
+    wf_override_single = RecordUpdateWorkflow(sdk, schema=dd)
+    override_single = AsyncMock(
+        return_value=Job(jobId="100", batchId="B-OVERRIDE-SINGLE", state="COMPLETED")
+    )
+    wf_override_single.async_create_or_update_records = override_single  # type: ignore[method-assign]
+    with pytest.deprecated_call():
+        res_single = await wf_override_single.async_update_record(
+            "STUDY", {"SUBJID": "S1", "AGE": 35, "SEX": "F"}, record_id=777, form_identifier="F_DM"
+        )
+    assert res_single.batch_id == "B-OVERRIDE-SINGLE"
+    override_single.assert_awaited_once()
+
+    # Instance-level override on async_create_or_update_records_batch is also preserved
+    wf_override_batch = RecordUpdateWorkflow(sdk, schema=dd)
+    override_batch = AsyncMock(
+        return_value=BatchSubmissionSummary(
+            study_key="STUDY",
+            jobs=[Job(jobId="101", batchId="B-OVERRIDE-BATCH", state="COMPLETED")],
+            total_records=1,
+            chunk_sizes=[1],
+        )
+    )
+    wf_override_batch.async_create_or_update_records_batch = override_batch  # type: ignore[method-assign]
+    with pytest.deprecated_call():
+        res_batch = await wf_override_batch.async_register_subject(
+            "STUDY", "F_DM", "SITE-1", {"SUBJID": "S1", "AGE": 36, "SEX": "M"}
+        )
+    assert res_batch.batch_id == "B-OVERRIDE-BATCH"
+    override_batch.assert_awaited_once()
+
+    # Sync update_record on AsyncImednetSDK points to await sdk.workflows.record_update.update_record(...)
+    async with AsyncImednetSDK(simulation_mode=True) as real_async_sdk:
+        sync_wf_on_async = RecordUpdateWorkflow(real_async_sdk)
+        with pytest.raises(
+            TypeError,
+            match=r"await sdk\.workflows\.record_update\.update_record\(\.\.\.\)",
+        ):
+            sync_wf_on_async.update_record("STUDY", {"V_AGE": 40}, record_id=1)

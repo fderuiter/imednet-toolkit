@@ -39,7 +39,8 @@ Record Update
 and ``Variable`` schemas once against :class:`~imednet.validation.cache.SchemaValidator`
 before submitting chunked ``Record`` payloads through ``RecordsEndpoint`` and
 polling asynchronous ``Job`` batches via ``JobsEndpoint``. Use
-``create_or_update_records_batch`` (or ``async_create_or_update_records_batch``)
+``create_or_update_records_batch`` (or ``await async_sdk.workflows.record_update.create_or_update_records_batch(...)``
+on ``AsyncImednetSDK``)
 when submitting multi-chunk updates and inspecting :class:`~imednet.utils.batch_coordinator.BatchSubmissionSummary`.
 
 .. mermaid:: /diagrams/workflow_interactions_9.mmd

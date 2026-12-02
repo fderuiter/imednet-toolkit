@@ -2236,7 +2236,7 @@ def _verify_sdk_html(sdk_page: Path) -> bool:
             has_errors = True
 
         for resource in list_resources:
-            method_name = f"async_get_{resource}" if is_async else f"get_{resource}"
+            method_name = f"get_{resource}"
             mid = f"{sdk_qname}.{method_name}"
             if mid not in sdk_parsed.ids:
                 print(f"Error: Convenience method '{mid}' missing from imednet.html.")

@@ -456,7 +456,7 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Validate sites once, optionally filter enrolled subjects, and submit in bounded chunks."""
-        self._ensure_sync_mode("register_subjects_batch", "async_register_subjects_batch")
+        self._ensure_sync_mode("register_subjects_batch", "register_subjects_batch")
         adapter = self._resolve_async_facade()
         return run_sync_over_async(
             lambda: self._execute_registration_batch_async(
@@ -499,7 +499,7 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         resolve_results: bool = True,
     ) -> Job:
         """Register a single-chunk batch of subjects synchronously and return its Job."""
-        self._ensure_sync_mode("register_subjects", "async_register_subjects")
+        self._ensure_sync_mode("register_subjects", "register_subjects")
         pair = ("register_subjects", "register_subjects_batch")
         batch_kwargs: dict[str, Any] = {
             "filter_enrolled": filter_enrolled,
@@ -609,15 +609,27 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         }
         if not resolve_results:
             batch_kwargs["resolve_results"] = False
-        summary = await self.async_register_subjects_batch(
-            study_key,
-            subjects,
-            email_notify,
-            wait_for_completion,
-            timeout,
-            poll_interval,
-            **batch_kwargs,
-        )
+        if "async_register_subjects_batch" in vars(self):
+            summary = await self.async_register_subjects_batch(
+                study_key,
+                subjects,
+                email_notify,
+                wait_for_completion,
+                timeout,
+                poll_interval,
+                **batch_kwargs,
+            )
+        else:
+            summary = await self._execute_registration_batch_async(
+                self._resolve_async_facade(),
+                study_key,
+                subjects,
+                email_notify,
+                wait_for_completion,
+                timeout,
+                poll_interval,
+                **batch_kwargs,
+            )
         return unwrap_single_submitted_job(summary, pair)
 
 

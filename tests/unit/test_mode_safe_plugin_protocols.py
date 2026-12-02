@@ -215,14 +215,29 @@ async def test_register_subjects_sync_class_raises_type_error_and_async_workflow
 ):
     async with AsyncImednetSDK(simulation_mode=True) as async_sdk:
         sync_wf = RegisterSubjectsWorkflow(async_sdk)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="async_register_subjects_batch"):
+        with pytest.raises(
+            TypeError, match=r"sdk\.workflows\.register_subjects\.register_subjects_batch"
+        ):
             sync_wf.register_subjects_batch(
                 "STUDY", [{"formKey": "F_DM", "siteName": "SITE", "data": {}}]
             )
-        with pytest.raises(TypeError, match="async_register_subjects"):
+        with pytest.raises(
+            TypeError, match=r"sdk\.workflows\.register_subjects\.register_subjects"
+        ):
             sync_wf.register_subjects(
                 "STUDY", [{"formKey": "F_DM", "siteName": "SITE", "data": {}}]
             )
+
+        with warnings.catch_warnings(record=True) as reg_warns:
+            warnings.simplefilter("always", DeprecationWarning)
+            sync_legacy_job = await sync_wf.async_register_subjects(
+                "STUDY",
+                [{"formKey": "F_DM", "siteName": "SITE", "subjectKey": "SUBJ-NEW-0", "data": {}}],
+                wait_for_completion=True,
+                poll_interval=1,
+            )
+        assert isinstance(sync_legacy_job, Job)
+        assert len([w for w in reg_warns if issubclass(w.category, DeprecationWarning)]) == 1
 
         wf = async_sdk.workflows.register_subjects
         summary = await wf.register_subjects_batch(
@@ -261,22 +276,32 @@ async def test_record_update_sync_class_raises_type_error_without_runtime_warnin
                 sync_wf._validate_form_key(
                     "STUDY", [{"formKey": "F_VS", "data": {"V_WEIGHT": 70.0}}]
                 )
-            with pytest.raises(TypeError, match="async_create_or_update_records_batch"):
+            with pytest.raises(
+                TypeError, match=r"sdk\.workflows\.record_update\.create_or_update_records_batch"
+            ):
                 sync_wf.create_or_update_records_batch(
                     "STUDY", [{"formKey": "F_VS", "data": {"V_WEIGHT": 70.0}}]
                 )
-            with pytest.raises(TypeError, match="async_create_or_update_records"):
+            with pytest.raises(
+                TypeError, match=r"sdk\.workflows\.record_update\.create_or_update_records"
+            ):
                 sync_wf.create_or_update_records(
                     "STUDY", [{"formKey": "F_VS", "data": {"V_WEIGHT": 70.0}}]
                 )
-            with pytest.raises(TypeError, match="async_register_subject"):
+            with pytest.raises(TypeError, match=r"sdk\.workflows\.record_update\.register_subject"):
                 sync_wf.register_subject("STUDY", "F_DM", "SITE", {"V_AGE": 30})
-            with pytest.raises(TypeError, match="async_update_scheduled_record"):
+            with pytest.raises(
+                TypeError, match=r"sdk\.workflows\.record_update\.update_scheduled_record"
+            ):
                 sync_wf.update_scheduled_record(
                     "STUDY", "F_VS", "SUBJ-001", "Baseline", {"V_WEIGHT": 70}
                 )
-            with pytest.raises(TypeError, match="async_create_new_record"):
+            with pytest.raises(
+                TypeError, match=r"sdk\.workflows\.record_update\.create_new_record"
+            ):
                 sync_wf.create_new_record("STUDY", "F_VS", "SUBJ-001", {"V_WEIGHT": 70})
+            with pytest.raises(TypeError, match=r"sdk\.workflows\.record_update\.update_record"):
+                sync_wf.update_record("STUDY", {"V_WEIGHT": 70}, record_id=601)
 
 
 @pytest.mark.asyncio
@@ -284,7 +309,7 @@ async def test_record_update_async_single_record_helpers_execute_and_poll() -> N
     async with AsyncImednetSDK(simulation_mode=True) as async_sdk:
         wf = async_sdk.workflows.record_update
 
-        reg_job = await wf.async_register_subject(
+        reg_job = await wf.register_subject(
             study_key="STUDY",
             form_identifier="F_DM",
             site_identifier="SITE",
@@ -295,7 +320,7 @@ async def test_record_update_async_single_record_helpers_execute_and_poll() -> N
         assert isinstance(reg_job, Job)
         assert reg_job.batch_id
 
-        sched_job = await wf.async_update_scheduled_record(
+        sched_job = await wf.update_scheduled_record(
             study_key="STUDY",
             form_identifier="F_VS",
             subject_identifier="SUBJ-001",
@@ -307,7 +332,7 @@ async def test_record_update_async_single_record_helpers_execute_and_poll() -> N
         assert isinstance(sched_job, Job)
         assert sched_job.batch_id
 
-        unsched_job = await wf.async_create_new_record(
+        unsched_job = await wf.create_new_record(
             study_key="STUDY",
             form_identifier="F_VS",
             subject_identifier="SUBJ-001",
@@ -341,8 +366,8 @@ async def test_record_update_single_record_helpers_forward_explicit_schema() -> 
             captured.update(kwargs)
             return Job(batch_id="B-ASYNC", state="COMPLETED")
 
-        wf_async.async_create_or_update_records = _fake_async_submit  # type: ignore[method-assign]
-        res = await wf_async.async_create_new_record(
+        wf_async.create_or_update_records = _fake_async_submit  # type: ignore[method-assign]
+        res = await wf_async.create_new_record(
             "STUDY", "F_VS", "SUBJ-001", {"V_WEIGHT": 75.0}, schema=dd
         )
         assert res.batch_id == "B-ASYNC"

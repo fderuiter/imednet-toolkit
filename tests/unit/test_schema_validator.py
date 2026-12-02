@@ -14,7 +14,7 @@ def _build_sdk(variable: Variable, async_mode: bool) -> MagicMock:
     """Helper function to  build sdk."""
     sdk = MagicMock()
     if async_mode:
-        sdk.async_get_variables = AsyncMock(return_value=[variable])
+        sdk.get_variables = AsyncMock(return_value=[variable])
     else:
         sdk.get_variables.return_value = [variable]
     return sdk
@@ -37,7 +37,7 @@ def test_validate_record_unknown_variable(async_mode: bool) -> None:
             validator.validate_record("STUDY", {"formKey": "F1", "data": {"bad": 1}})
 
     if async_mode:
-        sdk.async_get_variables.assert_awaited_once_with(study_key="STUDY")
+        sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
     else:
         sdk.get_variables.assert_called_once_with(study_key="STUDY")
 
@@ -59,7 +59,7 @@ def test_validate_record_wrong_type(async_mode: bool) -> None:
             validator.validate_record("STUDY", {"formKey": "F1", "data": {"age": "x"}})
 
     if async_mode:
-        sdk.async_get_variables.assert_awaited_once_with(study_key="STUDY")
+        sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
     else:
         sdk.get_variables.assert_called_once_with(study_key="STUDY")
 
@@ -81,7 +81,7 @@ def test_validate_record_unknown_form(async_mode: bool) -> None:
             validator.validate_record("STUDY", {"formKey": "BAD", "data": {}})
 
     if async_mode:
-        sdk.async_get_variables.assert_awaited_once_with(study_key="STUDY")
+        sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
     else:
         sdk.get_variables.assert_called_once_with(study_key="STUDY")
 
@@ -96,7 +96,7 @@ def test_refresh_called_when_form_not_cached(async_mode: bool) -> None:
         validator.refresh = AsyncMock(wraps=validator.refresh)  # type: ignore[assignment]
         asyncio.run(validator.validate_record("STUDY", {"formKey": "F1", "data": {"age": 1}}))
         validator.refresh.assert_awaited_once_with("STUDY")
-        sdk.async_get_variables.assert_awaited_once_with(study_key="STUDY")
+        sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
     else:
         validator = SchemaValidator(sdk)  # type: ignore[assignment]
         validator.refresh = MagicMock(wraps=validator.refresh)  # type: ignore[assignment]
@@ -119,7 +119,7 @@ def test_validate_record_cached(async_mode: bool) -> None:
 
     if async_mode:
         asyncio.run(validator.validate_record("STUDY", {"formKey": "F1", "data": {"age": 1}}))
-        sdk.async_get_variables.assert_not_awaited()
+        sdk.get_variables.assert_not_awaited()
     else:
         validator.validate_record("STUDY", {"formKey": "F1", "data": {"age": 1}})
         sdk.get_variables.assert_not_called()
@@ -140,7 +140,7 @@ def test_validate_record_with_form_id_fallback(async_mode: bool) -> None:
 
     if async_mode:
         asyncio.run(validator.validate_record("STUDY", {"formId": 123, "data": {"age": 1}}))
-        sdk.async_get_variables.assert_not_awaited()
+        sdk.get_variables.assert_not_awaited()
     else:
         validator.validate_record("STUDY", {"formId": 123, "data": {"age": 1}})
         sdk.get_variables.assert_not_called()
@@ -161,7 +161,7 @@ def test_validate_record_missing_form_identifier(async_mode: bool) -> None:
     # Missing formKey and formId entirely should just skip validation without error
     if async_mode:
         asyncio.run(validator.validate_record("STUDY", {"data": {"age": "bad"}}))
-        sdk.async_get_variables.assert_not_awaited()
+        sdk.get_variables.assert_not_awaited()
     else:
         validator.validate_record("STUDY", {"data": {"age": "bad"}})
         sdk.get_variables.assert_not_called()
@@ -404,7 +404,7 @@ def test_multi_study_schema_validator_isolates_colliding_form_keys_and_ids(
         async def _async_get_vars(study_key: str):
             return [var_a] if study_key == "STUDY_A" else [var_b]
 
-        sdk.async_get_variables = AsyncMock(side_effect=_async_get_vars)
+        sdk.get_variables = AsyncMock(side_effect=_async_get_vars)
         validator = AsyncSchemaValidator(sdk)  # type: ignore[assignment]
 
         asyncio.run(validator.validate_record("STUDY_A", {"formKey": "DM", "data": {"age": 42}}))

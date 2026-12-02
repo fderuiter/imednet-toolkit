@@ -53,15 +53,33 @@ class WorkflowBatchSpec:
     resolve_results: bool = True
 
 
+_WORKFLOW_NAMESPACE_ATTRS: dict[str, str] = {
+    "DataExtractionWorkflow": "data_extraction",
+    "DuckDBIngestionWorkflow": "duckdb_centralizer",
+    "QueryManagementWorkflow": "query_management",
+    "RecordMapper": "record_mapper",
+    "RecordUpdateWorkflow": "record_update",
+    "RegisterSubjectsWorkflow": "register_subjects",
+    "StudySchemaInspector": "uat_inspector",
+    "SubjectDataWorkflow": "subject_data",
+    "UATWorkflow": "uat",
+}
+
+
 def ensure_sync_workflow_mode(
     is_async: bool, workflow_name: str, method_name: str, async_counterpart: str
 ) -> None:
     """Raise ``TypeError`` when a synchronous workflow method is called on an async SDK."""
     if is_async:
+        if async_counterpart.startswith("_"):
+            target = f"workflow.{async_counterpart}"
+        else:
+            ns_attr = _WORKFLOW_NAMESPACE_ATTRS.get(workflow_name, workflow_name)
+            target = f"sdk.workflows.{ns_attr}.{async_counterpart}"
         raise TypeError(
             f"{workflow_name}.{method_name}() requires a synchronous ImednetSDK "
             f"(ImednetFacade). With AsyncImednetSDK, await "
-            f"workflow.{async_counterpart}(...) instead."
+            f"{target}(...) instead."
         )
 
 
