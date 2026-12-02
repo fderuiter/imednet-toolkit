@@ -1733,6 +1733,7 @@ class JobMonitor(Container):
         self.update(summary_renderable.markup if isinstance(summary, Text) else summary)
         self._summary_renderable = summary_renderable
         if not self.is_mounted:
+            self._sync_job_detail_panel()
             return
         with contextlib.suppress(Exception):
             notice = self.query_one("#job_monitor_notice", Static)
