@@ -694,3 +694,126 @@ def test_cli_from_csv_study_key_and_multiformat_validate_diff_to_odm(
         cap_odm = capsys.readouterr()
         assert "Successfully wrote CDISC ODM XML" in cap_odm.err
         assert "<ODM" in exported_xml.read_text(encoding="utf-8")
+
+
+def test_cli_datadict_validate_odm_13_and_132_xsd_and_strict_oid_gates(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict validate exits 1 in text and json modes on invalid XML and exits 0 on valid ODM 1.3 and 1.3.2 files."""
+    # Valid minimal ODM 1.3 metadata snippet omitting FileOID and CreationDateTime
+    minimal_odm13 = tmp_path / "minimal_13.xml"
+    minimal_odm13.write_text(
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3">'
+        '<Study OID="S1"><MetaDataVersion OID="M1">'
+        '<FormDef OID="F1" Name="Form 1"/></MetaDataVersion></Study></ODM>',
+        encoding="utf-8",
+    )
+
+    # Valid ODM 1.3.2 full archive
+    valid_odm132 = tmp_path / "valid_132.xml"
+    valid_odm132.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="OID.132" CreationDateTime="2026-03-15T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>S1</StudyName>
+      <StudyDescription>D</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <StudyEventDef OID="SE.1" Name="Visit 1" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.DM" Mandatory="Yes"/>
+      </StudyEventDef>
+      <FormDef OID="F.DM" Name="Demographics" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.DM" Mandatory="Yes"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.DM" Name="DM" Repeating="No">
+        <ItemRef ItemOID="IT.SUBJID" Mandatory="Yes"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.SUBJID" Name="SUBJID" DataType="text"/>
+    </MetaDataVersion>
+  </Study>
+  <ClinicalData StudyOID="S1" MetaDataVersionOID="MDV.1">
+    <SubjectData SubjectKey="SUBJ-1">
+      <StudyEventData StudyEventOID="SE.1">
+        <FormData FormOID="F.DM">
+          <ItemGroupData ItemGroupOID="IG.DM">
+            <ItemData ItemOID="IT.SUBJID" Value="001"/>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+  </ClinicalData>
+</ODM>
+""",
+        encoding="utf-8",
+    )
+
+    for valid_path in (minimal_odm13, valid_odm132):
+        app(["datadict", "validate", str(valid_path)])
+        cap_txt = capsys.readouterr()
+        assert "Validation passed" in cap_txt.out
+        assert cap_txt.err == ""
+
+        app(["datadict", "validate", str(valid_path), "--format", "json"])
+        cap_js = capsys.readouterr()
+        assert cap_js.err == ""
+        parsed_js = json.loads(cap_js.out)
+        assert parsed_js["valid"] is True
+        assert parsed_js["error_count"] == 0
+
+    invalid_cases: list[tuple[str, str]] = [
+        (
+            "bad_date_132.xml",
+            valid_odm132.read_text(encoding="utf-8").replace(
+                'CreationDateTime="2026-03-15T00:00:00Z"',
+                'CreationDateTime="03-15-2026"',
+            ),
+        ),
+        (
+            "dangling_oid_132.xml",
+            valid_odm132.read_text(encoding="utf-8").replace(
+                'ItemOID="IT.SUBJID" Value="001"',
+                'ItemOID="IT.DANGLING" Value="001"',
+            ),
+        ),
+        (
+            "value_isnull_132.xml",
+            valid_odm132.read_text(encoding="utf-8").replace(
+                'Value="001"',
+                'Value="001" IsNull="Yes"',
+            ),
+        ),
+        (
+            "dangling_oid_13.xml",
+            '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3">'
+            '<Study OID="S1"><MetaDataVersion OID="M1">'
+            '<FormDef OID="F1" Name="Form 1"><ItemGroupRef ItemGroupOID="IG.MISSING"/></FormDef>'
+            "</MetaDataVersion></Study></ODM>",
+        ),
+        (
+            "xxe_payload.xml",
+            '<?xml version="1.0"?>'
+            '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3">&xxe;</ODM>',
+        ),
+    ]
+
+    for filename, content in invalid_cases:
+        bad_file = tmp_path / filename
+        bad_file.write_text(content, encoding="utf-8")
+
+        with pytest.raises(SystemExit) as exc_txt:
+            app(["datadict", "validate", str(bad_file)])
+        assert exc_txt.value.code == 1
+        cap_bad_txt = capsys.readouterr()
+        assert cap_bad_txt.err != ""
+
+        with pytest.raises(SystemExit) as exc_json:
+            app(["datadict", "validate", str(bad_file), "--format", "json"])
+        assert exc_json.value.code == 1
+        cap_bad_json = capsys.readouterr()
+        payload = json.loads(cap_bad_json.out)
+        assert payload["valid"] is False
+        assert payload["error_count"] >= 1

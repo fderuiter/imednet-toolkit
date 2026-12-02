@@ -24,6 +24,7 @@ from imednet.datadict.cdisc_builders import (
     load_dataset_json,
     make_oid_slug,
     to_dataset_json,
+    validate_odm_xml,
 )
 from imednet.datadict.emit import write_odm_xml_stream
 from imednet.datadict.exchange import (
@@ -234,6 +235,7 @@ def _extract_existing_odm_records(
 ) -> list[dict[str, Any]]:
     """Reconstruct synthetic Record dicts from an existing ``OdmArchive`` for incremental upsert."""
     dd = existing_archive.data_dictionary
+    known_form_keys = {form.formKey for form in dd.forms if form.formKey}
     oid_to_var: dict[tuple[str, str], str] = {}
     ig_oid_to_form_key: dict[str, str] = {}
     for form in dd.forms:
@@ -349,7 +351,19 @@ def _extract_existing_odm_records(
     ) -> None:
         if getattr(fd, "transaction_type", None) == "Remove":
             return
-        form_key = fd.form_oid.removeprefix("F.")
+        if fd.form_oid in known_form_keys:
+            form_key = fd.form_oid
+        elif fd.form_oid.startswith("F.") and fd.form_oid.removeprefix("F.") in known_form_keys:
+            form_key = fd.form_oid.removeprefix("F.")
+        else:
+            form_key = next(
+                (
+                    ig_oid_to_form_key[ig.item_group_oid]
+                    for ig in fd.item_groups
+                    if ig.item_group_oid in ig_oid_to_form_key
+                ),
+                fd.form_oid,
+            )
         _collect_item_groups(
             fd.item_groups,
             form_key=form_key,
@@ -695,6 +709,12 @@ class _OdmArchiveSink(ExportSink):
                         fh,
                         mask_phi=self.config.mask_phi,
                         custom_phi_keys=self._phi_keys or None,
+                        validate_xsd=True,
+                    )
+                xsd_errors = validate_odm_xml(tmp_path)
+                if xsd_errors:
+                    raise ValueError(
+                        f"ODM archive failed XSD validation before commit: {'; '.join(xsd_errors)}"
                     )
                 os.replace(tmp_path, self._path)
             except Exception:
