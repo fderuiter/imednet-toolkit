@@ -12,6 +12,7 @@ from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, TextIO
 
 from imednet.utils.security import (
@@ -67,6 +68,25 @@ def _sort_key_int_then_str(num: int | None, text: str | None) -> tuple[int, int,
     is_none = 1 if num is None else 0
     val = num if num is not None else 0
     return (is_none, val, text or "")
+
+
+def _format_odm_yes_no(value: Any, *, default: str = "No") -> str:
+    """Format a boolean or string scalar into a CDISC ODM ``yesOrNo`` attribute value."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if isinstance(value, int):
+        return "Yes" if value != 0 else "No"
+    text = str(value).strip()
+    if not text:
+        return default
+    lowered = text.lower()
+    if lowered in {"yes", "y", "true", "1"}:
+        return "Yes"
+    if lowered in {"no", "n", "false", "0"}:
+        return "No"
+    return text
 
 
 def sort_data_dictionary(datadict: DataDictionary) -> DataDictionary:
@@ -583,7 +603,7 @@ def _emit_protocol_and_visits(mdv_elem: ET.Element, extra_meta: dict[str, Any]) 
                 ref_attribs: dict[str, str] = {
                     "StudyEventOID": se_oid,
                     "OrderNumber": str(se_ref.get("orderNumber", idx)),
-                    "Mandatory": str(se_ref.get("mandatory") or "No"),
+                    "Mandatory": _format_odm_yes_no(se_ref.get("mandatory"), default="No"),
                 }
                 if cond_oid := se_ref.get("collectionExceptionConditionOid"):
                     ref_attribs["CollectionExceptionConditionOID"] = str(cond_oid)
@@ -600,7 +620,7 @@ def _emit_protocol_and_visits(mdv_elem: ET.Element, extra_meta: dict[str, Any]) 
             se_attribs: dict[str, str] = {
                 "OID": v_oid,
                 "Name": str(visit.get("name") or v_oid),
-                "Repeating": str(visit.get("repeating") or "No"),
+                "Repeating": _format_odm_yes_no(visit.get("repeating"), default="No"),
                 "Type": str(visit.get("type") or "Scheduled"),
             }
             if v_cat := visit.get("category"):
@@ -623,7 +643,7 @@ def _emit_protocol_and_visits(mdv_elem: ET.Element, extra_meta: dict[str, Any]) 
                     fr_attribs: dict[str, str] = {
                         "FormOID": f_oid,
                         "OrderNumber": str(vf.get("orderNumber", f_idx)),
-                        "Mandatory": str(vf.get("mandatory") or "No"),
+                        "Mandatory": _format_odm_yes_no(vf.get("mandatory"), default="No"),
                     }
                     if f_cond := vf.get("collectionExceptionConditionOid"):
                         fr_attribs["CollectionExceptionConditionOID"] = str(f_cond)
@@ -662,35 +682,44 @@ def _emit_native_odm_rules(
 
         rule_elem = ET.SubElement(mdv_elem, f"{{{ODM_NS}}}{target_tag}", attribs)
         desc = logic.get("description") or rule.extraAttributes.get("description")
-        if desc:
-            d_elem = ET.SubElement(rule_elem, f"{{{ODM_NS}}}Description")
-            tt_elem = ET.SubElement(d_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
-            tt_elem.text = str(desc)
+        desc_text = str(desc) if desc else str(rule.name or r_oid)
+        d_elem = ET.SubElement(rule_elem, f"{{{ODM_NS}}}Description")
+        tt_elem = ET.SubElement(d_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
+        tt_elem.text = desc_text
 
         exprs = logic.get("formalExpressions")
         if isinstance(exprs, list):
             for expr in exprs:
                 if not isinstance(expr, dict):
                     continue
-                fe_attribs: dict[str, str] = {}
-                if ctx := expr.get("context"):
-                    fe_attribs["Context"] = str(ctx)
+                ctx_raw = expr.get("context")
+                ctx_val = (
+                    str(ctx_raw).strip()
+                    if ctx_raw is not None and str(ctx_raw).strip()
+                    else "XPath"
+                )
+                fe_attribs: dict[str, str] = {"Context": ctx_val}
                 fe_elem = ET.SubElement(rule_elem, f"{{{ODM_NS}}}FormalExpression", fe_attribs)
                 if body := expr.get("expression"):
                     fe_elem.text = str(body)
 
-        aliases = rule.extraAttributes.get("aliases")
+        aliases = logic.get("aliases") or rule.extraAttributes.get("aliases")
         if isinstance(aliases, list):
             for alias in aliases:
                 if not isinstance(alias, dict):
                     continue
-                alias_attribs: dict[str, str] = {}
-                if a_ctx := alias.get("context"):
-                    alias_attribs["Context"] = str(a_ctx)
-                if a_name := alias.get("name"):
-                    alias_attribs["Name"] = str(a_name)
-                if alias_attribs:
-                    ET.SubElement(rule_elem, f"{{{ODM_NS}}}Alias", alias_attribs)
+                a_name = alias.get("name")
+                if not a_name or not str(a_name).strip():
+                    continue
+                a_ctx = alias.get("context")
+                ctx_str = (
+                    str(a_ctx).strip() if a_ctx is not None and str(a_ctx).strip() else "CDISC"
+                )
+                ET.SubElement(
+                    rule_elem,
+                    f"{{{ODM_NS}}}Alias",
+                    {"Context": ctx_str, "Name": str(a_name).strip()},
+                )
 
 
 def _emit_formal_rules(
@@ -773,6 +802,57 @@ def _emit_formal_rules(
     _emit_native_odm_rules(mdv_elem, scoped_rules, "MethodDef", seen_oids, used_cond_oids)
 
 
+def _scan_annotations_into_flag_codelists(
+    anns: Sequence[OdmAnnotation],
+    flag_codelists: dict[str, list[str]],
+) -> None:
+    """Record referenced ``<Flag>`` CodeList OIDs and coded values from *anns*."""
+    for ann in anns:
+        for flg in ann.flags:
+            bucket = flag_codelists.setdefault(flg.flag_value_codelist_oid, [])
+            if flg.flag_value and flg.flag_value not in bucket:
+                bucket.append(flg.flag_value)
+            if flg.flag_type and flg.flag_type_codelist_oid:
+                tbucket = flag_codelists.setdefault(flg.flag_type_codelist_oid, [])
+                if flg.flag_type not in tbucket:
+                    tbucket.append(flg.flag_type)
+
+
+def _scan_item_groups_into_archive_defs(
+    igs: Sequence[OdmItemGroupData],
+    flag_codelists: dict[str, list[str]],
+    ref_ig_items: dict[str, set[str]] | None = None,
+) -> None:
+    """Scan ``OdmItemGroupData`` entries for flag codelists and reference item OIDs."""
+    for ig in igs:
+        _scan_annotations_into_flag_codelists(ig.annotations, flag_codelists)
+        if ref_ig_items is not None:
+            ref_ig_items.setdefault(ig.item_group_oid, set())
+        for item in ig.items:
+            _scan_annotations_into_flag_codelists(item.annotations, flag_codelists)
+            if ref_ig_items is not None:
+                ref_ig_items[ig.item_group_oid].add(item.item_oid)
+
+
+def _scan_subject_into_archive_defs(
+    subj: OdmSubjectData,
+    event_oids: set[str],
+    flag_codelists: dict[str, list[str]],
+) -> None:
+    """Scan a single ``OdmSubjectData`` record for referenced StudyEventOIDs and Flag CodeLists."""
+    _scan_annotations_into_flag_codelists(subj.annotations, flag_codelists)
+    for se in subj.study_events:
+        event_oids.add(se.study_event_oid)
+        _scan_annotations_into_flag_codelists(se.annotations, flag_codelists)
+        for fd in se.forms:
+            _scan_annotations_into_flag_codelists(fd.annotations, flag_codelists)
+            _scan_item_groups_into_archive_defs(fd.item_groups, flag_codelists)
+    for fd in subj.forms:
+        event_oids.add("SE.UNSCHEDULED")
+        _scan_annotations_into_flag_codelists(fd.annotations, flag_codelists)
+        _scan_item_groups_into_archive_defs(fd.item_groups, flag_codelists)
+
+
 def _collect_referenced_archive_defs(
     clinical_data: Sequence[OdmClinicalData],
     reference_data: Sequence[OdmReferenceData],
@@ -782,44 +862,13 @@ def _collect_referenced_archive_defs(
     flag_codelists: dict[str, list[str]] = {}
     ref_ig_items: dict[str, set[str]] = {}
 
-    def _scan_annotations(anns: Sequence[OdmAnnotation]) -> None:
-        for ann in anns:
-            for flg in ann.flags:
-                bucket = flag_codelists.setdefault(flg.flag_value_codelist_oid, [])
-                if flg.flag_value and flg.flag_value not in bucket:
-                    bucket.append(flg.flag_value)
-                if flg.flag_type and flg.flag_type_codelist_oid:
-                    tbucket = flag_codelists.setdefault(flg.flag_type_codelist_oid, [])
-                    if flg.flag_type not in tbucket:
-                        tbucket.append(flg.flag_type)
-
-    def _scan_item_groups(igs: Sequence[OdmItemGroupData], *, is_ref: bool = False) -> None:
-        for ig in igs:
-            _scan_annotations(ig.annotations)
-            if is_ref:
-                ref_ig_items.setdefault(ig.item_group_oid, set())
-            for item in ig.items:
-                _scan_annotations(item.annotations)
-                if is_ref:
-                    ref_ig_items[ig.item_group_oid].add(item.item_oid)
-
     for ref in reference_data:
-        _scan_item_groups(ref.item_groups, is_ref=True)
+        _scan_item_groups_into_archive_defs(ref.item_groups, flag_codelists, ref_ig_items)
 
     for clin in clinical_data:
-        _scan_annotations(clin.annotations)
+        _scan_annotations_into_flag_codelists(clin.annotations, flag_codelists)
         for subj in clin.subjects:
-            _scan_annotations(subj.annotations)
-            for se in subj.study_events:
-                event_oids.add(se.study_event_oid)
-                _scan_annotations(se.annotations)
-                for fd in se.forms:
-                    _scan_annotations(fd.annotations)
-                    _scan_item_groups(fd.item_groups)
-            for fd in subj.forms:
-                event_oids.add("SE.UNSCHEDULED")
-                _scan_annotations(fd.annotations)
-                _scan_item_groups(fd.item_groups)
+            _scan_subject_into_archive_defs(subj, event_oids, flag_codelists)
 
     return event_oids, flag_codelists, ref_ig_items
 
@@ -914,13 +963,32 @@ def _should_emit_transaction_type(tx_type: str | None, *, allow_remove: bool) ->
     return bool(tx_type) and (tx_type != "Remove" or allow_remove)
 
 
+_EMIT_NCNAME_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _allocate_unique_xml_id(raw_id: str, used_xml_ids: set[str]) -> str:
+    """Return a unique XML ``xs:ID`` NCName token, appending ``_2``, ``_3``, ... on collision."""
+    cleaned = _EMIT_NCNAME_CLEAN_RE.sub("_", raw_id.strip()).strip("_.") or "ID"
+    if not cleaned[0].isalpha() and cleaned[0] != "_":
+        cleaned = f"ID_{cleaned}"
+    candidate = cleaned
+    if candidate in used_xml_ids:
+        suffix = 2
+        while f"{cleaned}_{suffix}" in used_xml_ids:
+            suffix += 1
+        candidate = f"{cleaned}_{suffix}"
+    used_xml_ids.add(candidate)
+    return candidate
+
+
 def _build_audit_record_elem(
     parent: ET.Element,
     audit: OdmAuditRecord,
     *,
     used_xml_ids: set[str],
-    reserved_pool_ids: set[str] | None = None,
-    is_pool_element: bool = False,
+    preallocated_id: str | None = None,
+    audit_id_remap: dict[str, str] | None = None,
+    pool_audit_ids: set[str] | None = None,
     mask_phi: bool,
     registry: SensitivityRegistry,
 ) -> ET.Element:
@@ -929,14 +997,14 @@ def _build_audit_record_elem(
         attribs["EditPoint"] = audit.edit_point
     if audit.used_imputation_method:
         attribs["UsedImputationMethod"] = audit.used_imputation_method
-    can_emit_id = (
-        bool(audit.id)
-        and audit.id not in used_xml_ids
-        and (is_pool_element or not reserved_pool_ids or audit.id not in reserved_pool_ids)
-    )
-    if can_emit_id and audit.id:
-        used_xml_ids.add(audit.id)
-        attribs["ID"] = audit.id
+    if preallocated_id:
+        used_xml_ids.add(preallocated_id)
+        attribs["ID"] = preallocated_id
+    elif audit.id:
+        resolved_id = _allocate_unique_xml_id(audit.id, used_xml_ids)
+        attribs["ID"] = resolved_id
+        if audit_id_remap is not None and (not pool_audit_ids or audit.id not in pool_audit_ids):
+            audit_id_remap[audit.id] = resolved_id
 
     ar_elem = ET.SubElement(parent, f"{{{ODM_NS}}}AuditRecord", attribs)
     ET.SubElement(ar_elem, f"{{{ODM_NS}}}UserRef", {"UserOID": audit.user_oid})
@@ -961,8 +1029,9 @@ def _build_annotation_elem(
     ann: OdmAnnotation,
     *,
     used_xml_ids: set[str],
-    reserved_pool_ids: set[str] | None = None,
-    is_pool_element: bool = False,
+    preallocated_id: str | None = None,
+    ann_id_remap: dict[str, str] | None = None,
+    pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -973,14 +1042,14 @@ def _build_annotation_elem(
         and ann.transaction_type
     ):
         attribs["TransactionType"] = ann.transaction_type
-    can_emit_id = (
-        bool(ann.id)
-        and ann.id not in used_xml_ids
-        and (is_pool_element or not reserved_pool_ids or ann.id not in reserved_pool_ids)
-    )
-    if can_emit_id and ann.id:
-        used_xml_ids.add(ann.id)
-        attribs["ID"] = ann.id
+    if preallocated_id:
+        used_xml_ids.add(preallocated_id)
+        attribs["ID"] = preallocated_id
+    elif ann.id:
+        resolved_id = _allocate_unique_xml_id(ann.id, used_xml_ids)
+        attribs["ID"] = resolved_id
+        if ann_id_remap is not None and (not pool_ann_ids or ann.id not in pool_ann_ids):
+            ann_id_remap[ann.id] = resolved_id
 
     ann_elem = ET.SubElement(parent, f"{{{ODM_NS}}}Annotation", attribs)
     if ann.comment is not None:
@@ -1016,7 +1085,10 @@ def _build_item_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    reserved_pool_ids: set[str] | None = None,
+    audit_id_remap: dict[str, str] | None = None,
+    ann_id_remap: dict[str, str] | None = None,
+    pool_audit_ids: set[str] | None = None,
+    pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1043,13 +1115,52 @@ def _build_item_data_elem(
     else:
         attribs["Value"] = raw_val
 
+    inline_ar_id: str | None = None
+    if item.audit_record is not None and item.audit_record.id:
+        inline_ar_id = _allocate_unique_xml_id(item.audit_record.id, used_xml_ids)
+        if audit_id_remap is not None and (
+            not pool_audit_ids or item.audit_record.id not in pool_audit_ids
+        ):
+            audit_id_remap[item.audit_record.id] = inline_ar_id
+
+    inline_ann_ids: list[str | None] = []
+    local_ann_map: dict[str, str] = {}
+    for ann in item.annotations:
+        if ann.id:
+            res_ann_id = _allocate_unique_xml_id(ann.id, used_xml_ids)
+            inline_ann_ids.append(res_ann_id)
+            local_ann_map[ann.id] = res_ann_id
+            if ann_id_remap is not None and (not pool_ann_ids or ann.id not in pool_ann_ids):
+                ann_id_remap[ann.id] = res_ann_id
+        else:
+            inline_ann_ids.append(None)
+
     valid_idrefs = (
         used_xml_ids if known_target_xml_ids is None else (used_xml_ids | known_target_xml_ids)
     )
-    if item.audit_record_id and item.audit_record_id in valid_idrefs:
-        attribs["AuditRecordID"] = item.audit_record_id
-    if item.annotation_id and item.annotation_id in valid_idrefs:
-        attribs["AnnotationID"] = item.annotation_id
+    if item.audit_record_id:
+        if (
+            item.audit_record is not None
+            and item.audit_record.id == item.audit_record_id
+            and inline_ar_id
+        ):
+            resolved_ar_ref = inline_ar_id
+        elif audit_id_remap is not None and item.audit_record_id in audit_id_remap:
+            resolved_ar_ref = audit_id_remap[item.audit_record_id]
+        else:
+            resolved_ar_ref = item.audit_record_id
+        if resolved_ar_ref in valid_idrefs:
+            attribs["AuditRecordID"] = resolved_ar_ref
+
+    if item.annotation_id:
+        if item.annotation_id in local_ann_map:
+            resolved_ann_ref = local_ann_map[item.annotation_id]
+        elif ann_id_remap is not None and item.annotation_id in ann_id_remap:
+            resolved_ann_ref = ann_id_remap[item.annotation_id]
+        else:
+            resolved_ann_ref = item.annotation_id
+        if resolved_ann_ref in valid_idrefs:
+            attribs["AnnotationID"] = resolved_ann_ref
 
     id_elem = ET.SubElement(parent, f"{{{ODM_NS}}}ItemData", attribs)
     if item.audit_record is not None:
@@ -1057,7 +1168,9 @@ def _build_item_data_elem(
             id_elem,
             item.audit_record,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            preallocated_id=inline_ar_id,
+            audit_id_remap=audit_id_remap,
+            pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1067,12 +1180,14 @@ def _build_item_data_elem(
             f"{{{ODM_NS}}}MeasurementUnitRef",
             {"MeasurementUnitOID": item.measurement_unit_oid},
         )
-    for ann in item.annotations:
+    for ann, pre_ann_id in zip(item.annotations, inline_ann_ids, strict=True):
         _build_annotation_elem(
             id_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            preallocated_id=pre_ann_id,
+            ann_id_remap=ann_id_remap,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1087,7 +1202,10 @@ def _build_item_group_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    reserved_pool_ids: set[str] | None = None,
+    audit_id_remap: dict[str, str] | None = None,
+    ann_id_remap: dict[str, str] | None = None,
+    pool_audit_ids: set[str] | None = None,
+    pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1106,7 +1224,8 @@ def _build_item_group_data_elem(
             ig_elem,
             ig.audit_record,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            audit_id_remap=audit_id_remap,
+            pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1115,7 +1234,8 @@ def _build_item_group_data_elem(
             ig_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            ann_id_remap=ann_id_remap,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1127,7 +1247,10 @@ def _build_item_group_data_elem(
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            audit_id_remap=audit_id_remap,
+            ann_id_remap=ann_id_remap,
+            pool_audit_ids=pool_audit_ids,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1142,7 +1265,10 @@ def _build_form_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    reserved_pool_ids: set[str] | None = None,
+    audit_id_remap: dict[str, str] | None = None,
+    ann_id_remap: dict[str, str] | None = None,
+    pool_audit_ids: set[str] | None = None,
+    pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1161,7 +1287,8 @@ def _build_form_data_elem(
             fd_elem,
             fd.audit_record,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            audit_id_remap=audit_id_remap,
+            pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1170,7 +1297,8 @@ def _build_form_data_elem(
             fd_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            ann_id_remap=ann_id_remap,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1182,7 +1310,10 @@ def _build_form_data_elem(
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            audit_id_remap=audit_id_remap,
+            ann_id_remap=ann_id_remap,
+            pool_audit_ids=pool_audit_ids,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1196,7 +1327,10 @@ def _build_subject_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    reserved_pool_ids: set[str] | None = None,
+    audit_id_remap: dict[str, str] | None = None,
+    ann_id_remap: dict[str, str] | None = None,
+    pool_audit_ids: set[str] | None = None,
+    pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1213,7 +1347,8 @@ def _build_subject_data_elem(
             subj_elem,
             subj.audit_record,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            audit_id_remap=audit_id_remap,
+            pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1234,7 +1369,8 @@ def _build_subject_data_elem(
             subj_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            ann_id_remap=ann_id_remap,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1261,7 +1397,8 @@ def _build_subject_data_elem(
                 se_elem,
                 se.audit_record,
                 used_xml_ids=used_xml_ids,
-                reserved_pool_ids=reserved_pool_ids,
+                audit_id_remap=audit_id_remap,
+                pool_audit_ids=pool_audit_ids,
                 mask_phi=mask_phi,
                 registry=registry,
             )
@@ -1270,7 +1407,8 @@ def _build_subject_data_elem(
                 se_elem,
                 ann,
                 used_xml_ids=used_xml_ids,
-                reserved_pool_ids=reserved_pool_ids,
+                ann_id_remap=ann_id_remap,
+                pool_ann_ids=pool_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1282,7 +1420,10 @@ def _build_subject_data_elem(
                 item_meta_by_oid=item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=known_target_xml_ids,
-                reserved_pool_ids=reserved_pool_ids,
+                audit_id_remap=audit_id_remap,
+                ann_id_remap=ann_id_remap,
+                pool_audit_ids=pool_audit_ids,
+                pool_ann_ids=pool_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1301,7 +1442,10 @@ def _build_subject_data_elem(
                 item_meta_by_oid=item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=known_target_xml_ids,
-                reserved_pool_ids=reserved_pool_ids,
+                audit_id_remap=audit_id_remap,
+                ann_id_remap=ann_id_remap,
+                pool_audit_ids=pool_audit_ids,
+                pool_ann_ids=pool_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1394,7 +1538,10 @@ def _build_reference_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    reserved_pool_ids: set[str] | None = None,
+    audit_id_remap: dict[str, str] | None = None,
+    ann_id_remap: dict[str, str] | None = None,
+    pool_audit_ids: set[str] | None = None,
+    pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1413,7 +1560,10 @@ def _build_reference_data_elem(
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            reserved_pool_ids=reserved_pool_ids,
+            audit_id_remap=audit_id_remap,
+            ann_id_remap=ann_id_remap,
+            pool_audit_ids=pool_audit_ids,
+            pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1537,7 +1687,7 @@ def _build_study_metadata_elem(
         form_attribs: dict[str, str] = {
             "OID": form.formKey,
             "Name": form.formName or form.formKey,
-            "Repeating": str(form.extraAttributes.get("repeating", "No")),
+            "Repeating": _format_odm_yes_no(form.extraAttributes.get("repeating"), default="No"),
         }
         if form.formType:
             form_attribs["FormType"] = form.formType
@@ -1555,7 +1705,7 @@ def _build_study_metadata_elem(
         ig_ref_attribs: dict[str, str] = {
             "ItemGroupOID": ig_oid,
             "OrderNumber": "1",
-            "Mandatory": "No",
+            "Mandatory": _format_odm_yes_no(form.extraAttributes.get("mandatory"), default="No"),
         }
         if (ig_cond := form.extraAttributes.get("collectionExceptionConditionOid")) and str(
             ig_cond
@@ -1583,9 +1733,13 @@ def _build_study_metadata_elem(
         ig_attribs: dict[str, str] = {
             "OID": ig_oid_val,
             "Name": f"{form.formName or form.formKey} Details",
-            "Repeating": str(form.extraAttributes.get("repeating", "No")),
+            "Repeating": _format_odm_yes_no(form.extraAttributes.get("repeating"), default="No"),
         }
-        if ig_oid_val in extra_ref_ig_items or form.extraAttributes.get("isReferenceData") == "Yes":
+        if (
+            ig_oid_val in extra_ref_ig_items
+            or _format_odm_yes_no(form.extraAttributes.get("isReferenceData"), default="No")
+            == "Yes"
+        ):
             ig_attribs["IsReferenceData"] = "Yes"
         domain = _extract_sdtm_attr(form, "Domain")
         sas_dataset = _extract_sdtm_attr(form, "SASDatasetName")
@@ -1981,6 +2135,7 @@ def write_odm_xml_stream(
     subject_stream: Iterable[OdmSubjectData] | None = None,
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
+    validate_xsd: bool = True,
 ) -> None:
     """Stream CDISC ODM XML (1.3 or 1.3.2) incrementally without materializing all SubjectData."""
     ET.register_namespace("", ODM_NS)
@@ -2039,24 +2194,67 @@ def write_odm_xml_stream(
         or getattr(dd.metadata, "metaDataVersionName", None)
         or "Initial Metadata Version"
     )
+    allow_remove = eff_file_type == "Transactional"
 
+    effective_clin_list = list(clin_list)
+    if subject_stream is not None and not effective_clin_list:
+        effective_clin_list = [
+            OdmClinicalData(
+                studyOID=study_key,
+                metaDataVersionOID=eff_mdv_oid,
+            )
+        ]
+
+    # Pre-compute ItemOID -> (variableName, label) before consuming subject_stream
+    sorted_forms_pre = sorted(dd.forms, key=lambda f: f.formKey or "")
+    sorted_vars_pre, oid_by_occ_pre, _ = _allocate_item_oids(sorted_forms_pre)
+    pre_item_meta_by_oid: dict[str, tuple[str, str | None]] = {}
+    for f_idx, _form in enumerate(sorted_forms_pre):
+        for v_idx, var in enumerate(sorted_vars_pre[f_idx]):
+            pre_item_meta_by_oid[oid_by_occ_pre[(f_idx, v_idx)]] = (
+                var.variableName,
+                var.label,
+            )
+
+    # Pre-allocate unique xs:IDs across pool AuditRecords and Annotations
+    used_xml_ids: set[str] = set()
+    pool_ar_ids_by_clin: list[list[str | None]] = []
+    pool_ann_ids_by_clin: list[list[str | None]] = []
+    audit_id_remap: dict[str, str] = {}
+    ann_id_remap: dict[str, str] = {}
+    pool_raw_ar_ids: set[str] = set()
+    pool_raw_ann_ids: set[str] = set()
+    for clin_pre in effective_clin_list:
+        clin_ar_resolved: list[str | None] = []
+        for ar_pre in clin_pre.audit_records:
+            if ar_pre.id:
+                res_id = _allocate_unique_xml_id(ar_pre.id, used_xml_ids)
+                clin_ar_resolved.append(res_id)
+                audit_id_remap[ar_pre.id] = res_id
+                pool_raw_ar_ids.add(ar_pre.id)
+            else:
+                clin_ar_resolved.append(None)
+        pool_ar_ids_by_clin.append(clin_ar_resolved)
+
+        clin_ann_resolved: list[str | None] = []
+        for ann_pre in clin_pre.annotations:
+            if ann_pre.id:
+                res_id = _allocate_unique_xml_id(ann_pre.id, used_xml_ids)
+                clin_ann_resolved.append(res_id)
+                ann_id_remap[ann_pre.id] = res_id
+                pool_raw_ann_ids.add(ann_pre.id)
+            else:
+                clin_ann_resolved.append(None)
+        pool_ann_ids_by_clin.append(clin_ann_resolved)
+
+    reserved_pool_ids: set[str] = set(used_xml_ids)
+    clin_for_scan = (
+        [effective_clin_list[0].model_copy(update={"subjects": ()}), *effective_clin_list[1:]]
+        if (subject_stream is not None and effective_clin_list)
+        else effective_clin_list
+    )
     extra_event_oids, extra_flag_cls, extra_ref_igs = _collect_referenced_archive_defs(
-        clin_list, ref_list
-    )
-    study_elem, item_meta_by_oid = _build_study_metadata_elem(
-        dd,
-        study_key=study_key,
-        meta_data_version_oid=eff_mdv_oid,
-        mdv_name=mdv_name,
-        extra_event_oids=extra_event_oids,
-        extra_flag_codelists=extra_flag_cls,
-        extra_ref_ig_items=extra_ref_igs,
-    )
-
-    study_serialized = ET.tostring(study_elem, encoding="unicode")
-    needs_imednet_ns = (
-        f"{{{IMEDNET_NS}}}" in str([el.attrib for el in study_elem.iter()])
-        or "imednet:" in study_serialized
+        clin_for_scan, ref_list
     )
 
     def _write_chunk(writer: Any, text: str, is_binary: bool) -> None:
@@ -2065,218 +2263,280 @@ def write_odm_xml_stream(
         else:
             writer.write(text)
 
-    def _emit_to_handle(handle: Any, is_binary: bool) -> None:
-        _write_chunk(handle, "<?xml version='1.0' encoding='utf-8'?>\n", is_binary)
-
-        root_attrs: list[tuple[str, str]] = [("xmlns", ODM_NS)]
-        if needs_imednet_ns:
-            root_attrs.append(("xmlns:imednet", IMEDNET_NS))
-        root_attrs.extend(
-            [
-                ("ODMVersion", eff_odm_ver),
-                ("FileType", eff_file_type),
-                ("FileOID", f_oid),
-                ("CreationDateTime", now_iso),
-            ]
-        )
-        if eff_as_of:
-            root_attrs.append(("AsOfDateTime", eff_as_of))
-        if eff_originator:
-            root_attrs.append(("Originator", eff_originator))
-        if eff_source_sys:
-            root_attrs.append(("SourceSystem", eff_source_sys))
-        if eff_source_ver:
-            root_attrs.append(("SourceSystemVersion", eff_source_ver))
-        if eff_desc:
-            root_attrs.append(("Description", eff_desc))
-
-        attrs_str = " ".join(f'{k}="{_xml_escape_attr(v)}"' for k, v in root_attrs)
-        _write_chunk(handle, f"<ODM {attrs_str}>\n", is_binary)
-
-        def _strip_redundant_ns(fragment: str) -> str:
-            cleaned = fragment.replace(f' xmlns="{ODM_NS}"', "")
-            if needs_imednet_ns:
-                cleaned = cleaned.replace(f' xmlns:imednet="{IMEDNET_NS}"', "")
-            return cleaned
-
-        ET.indent(study_elem, space=indent, level=1)
-        _write_chunk(
-            handle,
-            f"{indent}{_strip_redundant_ns(ET.tostring(study_elem, encoding='unicode'))}\n",
-            is_binary,
+    def _strip_all_ns(fragment: str) -> str:
+        return fragment.replace(f' xmlns="{ODM_NS}"', "").replace(
+            f' xmlns:imednet="{IMEDNET_NS}"', ""
         )
 
-        used_xml_ids: set[str] = set()
-        allow_remove = eff_file_type == "Transactional"
-
-        for admin in admin_list:
-            admin_elem = _build_admin_data_elem(
-                admin,
-                default_study_oid=study_key,
-                default_mdv_oid=eff_mdv_oid,
-                mask_phi=mask_phi,
-                registry=registry,
-            )
-            ET.indent(admin_elem, space=indent, level=1)
-            _write_chunk(
-                handle,
-                f"{indent}{_strip_redundant_ns(ET.tostring(admin_elem, encoding='unicode'))}\n",
-                is_binary,
-            )
-
-        effective_clin_list = list(clin_list)
-        if subject_stream is not None and not effective_clin_list:
-            effective_clin_list = [
-                OdmClinicalData(
-                    studyOID=study_key,
-                    metaDataVersionOID=eff_mdv_oid,
-                )
-            ]
-
-        reserved_pool_ids: set[str] = set()
-        for clin_pre in effective_clin_list:
-            for ar_pre in clin_pre.audit_records:
-                if ar_pre.id:
-                    reserved_pool_ids.add(ar_pre.id)
-            for ann_pre in clin_pre.annotations:
-                if ann_pre.id:
-                    reserved_pool_ids.add(ann_pre.id)
-
-        for ref in ref_list:
-            ref_elem = _build_reference_data_elem(
+    def _emit_with_optional_subject_spool(handle: Any, is_binary: bool) -> None:
+        # Build ReferenceData elements first to preserve document-order xs:ID allocation
+        ref_elems: list[ET.Element] = [
+            _build_reference_data_elem(
                 ref,
-                item_meta_by_oid=item_meta_by_oid,
+                item_meta_by_oid=pre_item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=reserved_pool_ids,
-                reserved_pool_ids=reserved_pool_ids,
+                audit_id_remap=audit_id_remap,
+                ann_id_remap=ann_id_remap,
+                pool_audit_ids=pool_raw_ar_ids,
+                pool_ann_ids=pool_raw_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
             )
-            ET.indent(ref_elem, space=indent, level=1)
-            _write_chunk(
-                handle,
-                f"{indent}{_strip_redundant_ns(ET.tostring(ref_elem, encoding='unicode'))}\n",
-                is_binary,
-            )
+            for ref in ref_list
+        ]
 
-        for c_idx, clin in enumerate(effective_clin_list):
-            clin_study = _xml_escape_attr(clin.study_oid)
-            clin_mdv = _xml_escape_attr(clin.metadata_version_oid)
-            subjects_iter: Iterable[OdmSubjectData] = (
-                subject_stream if (c_idx == 0 and subject_stream is not None) else clin.subjects
-            )
-
-            # Pre-register pool AuditRecord and Annotation XML IDs before streaming SubjectData
-            clin_pool_ids: set[str] = set(reserved_pool_ids)
-            for ar_pool in clin.audit_records:
-                if ar_pool.id:
-                    clin_pool_ids.add(ar_pool.id)
-            for ann_pool in clin.annotations:
-                if ann_pool.id:
-                    clin_pool_ids.add(ann_pool.id)
-
-            opened_clin = False
-
-            def _ensure_clin_open(
-                c_study: str = clin_study,
-                c_mdv: str = clin_mdv,
-            ) -> None:
-                nonlocal opened_clin
-                if not opened_clin:
-                    opened_clin = True
-                    _write_chunk(
-                        handle,
-                        f'{indent}<ClinicalData StudyOID="{c_study}" '
-                        f'MetaDataVersionOID="{c_mdv}">\n',
-                        is_binary,
-                    )
-
-            for subj in subjects_iter:
-                _ensure_clin_open()
-                subj_elem = _build_subject_data_elem(
-                    subj,
-                    item_meta_by_oid=item_meta_by_oid,
-                    used_xml_ids=used_xml_ids,
-                    known_target_xml_ids=clin_pool_ids,
-                    reserved_pool_ids=reserved_pool_ids,
-                    allow_remove=allow_remove,
-                    mask_phi=mask_phi,
-                    registry=registry,
-                )
-                ET.indent(subj_elem, space=indent, level=2)
-                _write_chunk(
-                    handle,
-                    f"{indent * 2}"
-                    f"{_strip_redundant_ns(ET.tostring(subj_elem, encoding='unicode'))}\n",
-                    is_binary,
-                )
-
-            if clin.audit_records:
-                _ensure_clin_open()
-                ars_elem = ET.Element(f"{{{ODM_NS}}}AuditRecords")
-                for ar in clin.audit_records:
-                    _build_audit_record_elem(
-                        ars_elem,
-                        ar,
+        with SpooledTemporaryFile(
+            max_size=8 * 1024 * 1024,
+            mode="w+",
+            encoding="utf-8",
+        ) as subj_spool:
+            spooled_subject_count = 0
+            spooled_needs_imednet_ns = False
+            if subject_stream is not None:
+                for subj in subject_stream:
+                    _scan_subject_into_archive_defs(subj, extra_event_oids, extra_flag_cls)
+                    subj_elem = _build_subject_data_elem(
+                        subj,
+                        item_meta_by_oid=pre_item_meta_by_oid,
                         used_xml_ids=used_xml_ids,
-                        reserved_pool_ids=reserved_pool_ids,
-                        is_pool_element=True,
-                        mask_phi=mask_phi,
-                        registry=registry,
-                    )
-                ET.indent(ars_elem, space=indent, level=2)
-                _write_chunk(
-                    handle,
-                    f"{indent * 2}"
-                    f"{_strip_redundant_ns(ET.tostring(ars_elem, encoding='unicode'))}\n",
-                    is_binary,
-                )
-
-            if clin.annotations:
-                _ensure_clin_open()
-                anns_elem = ET.Element(f"{{{ODM_NS}}}Annotations")
-                for ann in clin.annotations:
-                    _build_annotation_elem(
-                        anns_elem,
-                        ann,
-                        used_xml_ids=used_xml_ids,
-                        reserved_pool_ids=reserved_pool_ids,
-                        is_pool_element=True,
+                        known_target_xml_ids=reserved_pool_ids,
+                        audit_id_remap=audit_id_remap,
+                        ann_id_remap=ann_id_remap,
+                        pool_audit_ids=pool_raw_ar_ids,
+                        pool_ann_ids=pool_raw_ann_ids,
                         allow_remove=allow_remove,
                         mask_phi=mask_phi,
                         registry=registry,
                     )
-                ET.indent(anns_elem, space=indent, level=2)
+                    ET.indent(subj_elem, space=indent, level=2)
+                    subj_xml = ET.tostring(subj_elem, encoding="unicode")
+                    if f"{{{IMEDNET_NS}}}" in subj_xml or "imednet:" in subj_xml:
+                        spooled_needs_imednet_ns = True
+                    subj_spool.write(f"{indent * 2}{_strip_all_ns(subj_xml)}\n")
+                    spooled_subject_count += 1
+                subj_spool.seek(0)
+
+            study_elem, item_meta_by_oid = _build_study_metadata_elem(
+                dd,
+                study_key=study_key,
+                meta_data_version_oid=eff_mdv_oid,
+                mdv_name=mdv_name,
+                extra_event_oids=extra_event_oids,
+                extra_flag_codelists=extra_flag_cls,
+                extra_ref_ig_items=extra_ref_igs,
+            )
+            study_serialized = ET.tostring(study_elem, encoding="unicode")
+            needs_imednet_ns = (
+                spooled_needs_imednet_ns
+                or f"{{{IMEDNET_NS}}}" in str([el.attrib for el in study_elem.iter()])
+                or "imednet:" in study_serialized
+            )
+
+            def _strip_redundant_ns(fragment: str) -> str:
+                cleaned = fragment.replace(f' xmlns="{ODM_NS}"', "")
+                if needs_imednet_ns:
+                    cleaned = cleaned.replace(f' xmlns:imednet="{IMEDNET_NS}"', "")
+                return cleaned
+
+            _write_chunk(handle, "<?xml version='1.0' encoding='utf-8'?>\n", is_binary)
+
+            root_attrs: list[tuple[str, str]] = [("xmlns", ODM_NS)]
+            if needs_imednet_ns:
+                root_attrs.append(("xmlns:imednet", IMEDNET_NS))
+            root_attrs.extend(
+                [
+                    ("ODMVersion", eff_odm_ver),
+                    ("FileType", eff_file_type),
+                    ("FileOID", f_oid),
+                    ("CreationDateTime", now_iso),
+                ]
+            )
+            if eff_as_of:
+                root_attrs.append(("AsOfDateTime", eff_as_of))
+            if eff_originator:
+                root_attrs.append(("Originator", eff_originator))
+            if eff_source_sys:
+                root_attrs.append(("SourceSystem", eff_source_sys))
+            if eff_source_ver:
+                root_attrs.append(("SourceSystemVersion", eff_source_ver))
+            if eff_desc:
+                root_attrs.append(("Description", eff_desc))
+
+            attrs_str = " ".join(f'{k}="{_xml_escape_attr(v)}"' for k, v in root_attrs)
+            _write_chunk(handle, f"<ODM {attrs_str}>\n", is_binary)
+
+            ET.indent(study_elem, space=indent, level=1)
+            _write_chunk(
+                handle,
+                f"{indent}{_strip_redundant_ns(ET.tostring(study_elem, encoding='unicode'))}\n",
+                is_binary,
+            )
+
+            for admin in admin_list:
+                admin_elem = _build_admin_data_elem(
+                    admin,
+                    default_study_oid=study_key,
+                    default_mdv_oid=eff_mdv_oid,
+                    mask_phi=mask_phi,
+                    registry=registry,
+                )
+                ET.indent(admin_elem, space=indent, level=1)
                 _write_chunk(
                     handle,
-                    f"{indent * 2}"
-                    f"{_strip_redundant_ns(ET.tostring(anns_elem, encoding='unicode'))}\n",
+                    f"{indent}{_strip_redundant_ns(ET.tostring(admin_elem, encoding='unicode'))}\n",
                     is_binary,
                 )
 
-            if opened_clin:
-                _write_chunk(handle, f"{indent}</ClinicalData>\n", is_binary)
-            else:
+            for ref_elem in ref_elems:
+                ET.indent(ref_elem, space=indent, level=1)
                 _write_chunk(
                     handle,
-                    f'{indent}<ClinicalData StudyOID="{clin_study}" '
-                    f'MetaDataVersionOID="{clin_mdv}" />\n',
+                    f"{indent}{_strip_redundant_ns(ET.tostring(ref_elem, encoding='unicode'))}\n",
                     is_binary,
                 )
 
-        _write_chunk(handle, "</ODM>\n", is_binary)
+            for c_idx, clin in enumerate(effective_clin_list):
+                clin_study = _xml_escape_attr(clin.study_oid)
+                clin_mdv = _xml_escape_attr(clin.metadata_version_oid)
+                opened_clin = False
+
+                def _ensure_clin_open(
+                    c_study: str = clin_study,
+                    c_mdv: str = clin_mdv,
+                ) -> None:
+                    nonlocal opened_clin
+                    if not opened_clin:
+                        opened_clin = True
+                        _write_chunk(
+                            handle,
+                            f'{indent}<ClinicalData StudyOID="{c_study}" '
+                            f'MetaDataVersionOID="{c_mdv}">\n',
+                            is_binary,
+                        )
+
+                if c_idx == 0 and subject_stream is not None:
+                    if spooled_subject_count > 0:
+                        _ensure_clin_open()
+                        while chunk := subj_spool.read(65536):
+                            _write_chunk(handle, chunk, is_binary)
+                else:
+                    for subj in clin.subjects:
+                        _ensure_clin_open()
+                        subj_elem = _build_subject_data_elem(
+                            subj,
+                            item_meta_by_oid=item_meta_by_oid,
+                            used_xml_ids=used_xml_ids,
+                            known_target_xml_ids=reserved_pool_ids,
+                            audit_id_remap=audit_id_remap,
+                            ann_id_remap=ann_id_remap,
+                            pool_audit_ids=pool_raw_ar_ids,
+                            pool_ann_ids=pool_raw_ann_ids,
+                            allow_remove=allow_remove,
+                            mask_phi=mask_phi,
+                            registry=registry,
+                        )
+                        ET.indent(subj_elem, space=indent, level=2)
+                        _write_chunk(
+                            handle,
+                            f"{indent * 2}"
+                            f"{_strip_redundant_ns(ET.tostring(subj_elem, encoding='unicode'))}\n",
+                            is_binary,
+                        )
+
+                if clin.audit_records:
+                    _ensure_clin_open()
+                    ars_elem = ET.Element(f"{{{ODM_NS}}}AuditRecords")
+                    for ar, pre_ar_id in zip(
+                        clin.audit_records,
+                        pool_ar_ids_by_clin[c_idx],
+                        strict=True,
+                    ):
+                        _build_audit_record_elem(
+                            ars_elem,
+                            ar,
+                            used_xml_ids=used_xml_ids,
+                            preallocated_id=pre_ar_id,
+                            mask_phi=mask_phi,
+                            registry=registry,
+                        )
+                    ET.indent(ars_elem, space=indent, level=2)
+                    _write_chunk(
+                        handle,
+                        f"{indent * 2}"
+                        f"{_strip_redundant_ns(ET.tostring(ars_elem, encoding='unicode'))}\n",
+                        is_binary,
+                    )
+
+                if clin.annotations:
+                    _ensure_clin_open()
+                    anns_elem = ET.Element(f"{{{ODM_NS}}}Annotations")
+                    for ann, pre_ann_id in zip(
+                        clin.annotations,
+                        pool_ann_ids_by_clin[c_idx],
+                        strict=True,
+                    ):
+                        _build_annotation_elem(
+                            anns_elem,
+                            ann,
+                            used_xml_ids=used_xml_ids,
+                            preallocated_id=pre_ann_id,
+                            allow_remove=allow_remove,
+                            mask_phi=mask_phi,
+                            registry=registry,
+                        )
+                    ET.indent(anns_elem, space=indent, level=2)
+                    _write_chunk(
+                        handle,
+                        f"{indent * 2}"
+                        f"{_strip_redundant_ns(ET.tostring(anns_elem, encoding='unicode'))}\n",
+                        is_binary,
+                    )
+
+                if opened_clin:
+                    _write_chunk(handle, f"{indent}</ClinicalData>\n", is_binary)
+                else:
+                    _write_chunk(
+                        handle,
+                        f'{indent}<ClinicalData StudyOID="{clin_study}" '
+                        f'MetaDataVersionOID="{clin_mdv}" />\n',
+                        is_binary,
+                    )
+
+            _write_chunk(handle, "</ODM>\n", is_binary)
+
+    if validate_xsd:
+        from .cdisc_builders import validate_odm_xml
+
+        with SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b") as stage_spool:
+            _emit_with_optional_subject_spool(stage_spool, True)
+            stage_spool.seek(0)
+            xml_bytes = stage_spool.read()
+        xsd_errors = validate_odm_xml(xml_bytes)
+        if xsd_errors:
+            raise ValueError(f"ODM XML failed XSD validation: {'; '.join(xsd_errors)}")
+        if isinstance(target, (str, Path)):
+            dest = Path(target)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("w", encoding="utf-8") as fh:
+                fh.write(xml_bytes.decode("utf-8"))
+            return
+        mode = getattr(target, "mode", "")
+        is_bin = "b" in mode or isinstance(target, BinaryIO)
+        _write_chunk(target, xml_bytes.decode("utf-8"), is_bin)
+        return
 
     if isinstance(target, (str, Path)):
         dest = Path(target)
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("w", encoding="utf-8") as fh:
-            _emit_to_handle(fh, False)
+            _emit_with_optional_subject_spool(fh, False)
         return
 
     mode = getattr(target, "mode", "")
     is_bin = "b" in mode or isinstance(target, BinaryIO)
-    _emit_to_handle(target, is_bin)
+    _emit_with_optional_subject_spool(target, is_bin)
 
 
 def to_odm_xml(
@@ -2297,6 +2557,7 @@ def to_odm_xml(
     clinical_data: Sequence[OdmClinicalData] = (),
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
+    validate_xsd: bool = True,
 ) -> str:
     """Serialize DataDictionary or OdmArchive to CDISC ODM 1.3 / 1.3.2 XML format.
 
@@ -2321,6 +2582,7 @@ def to_odm_xml(
         clinical_data=clinical_data,
         mask_phi=mask_phi,
         custom_phi_keys=custom_phi_keys,
+        validate_xsd=validate_xsd,
     )
     return buf.getvalue()
 
@@ -2344,6 +2606,7 @@ def to_odm_file(
     clinical_data: Sequence[OdmClinicalData] = (),
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
+    validate_xsd: bool = True,
 ) -> None:
     """Write CDISC ODM 1.3 / 1.3.2 XML content to a UTF-8 encoded file."""
     write_odm_xml_stream(
@@ -2364,6 +2627,7 @@ def to_odm_file(
         clinical_data=clinical_data,
         mask_phi=mask_phi,
         custom_phi_keys=custom_phi_keys,
+        validate_xsd=validate_xsd,
     )
 
 

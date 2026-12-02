@@ -111,7 +111,11 @@ def make_oid_slug(raw: Any, fallback: str = "UNKNOWN") -> str:
     return cleaned or fallback
 
 
-def make_xml_ncname(prefix: str, *parts: Any) -> str:
+def make_xml_ncname(
+    prefix: str,
+    *parts: Any,
+    used_ids: set[str] | None = None,
+) -> str:
     """Construct a valid XML ``xs:ID`` NCName token starting with an ASCII letter."""
     joined = "_".join(
         _NCNAME_CLEAN_RE.sub("_", str(p).strip()).strip("_.")
@@ -121,6 +125,13 @@ def make_xml_ncname(prefix: str, *parts: Any) -> str:
     token = f"{prefix}_{joined}" if joined else prefix
     if not token[0].isalpha() and token[0] != "_":
         token = f"ID_{token}"
+    if used_ids is not None:
+        if token in used_ids:
+            suffix = 2
+            while f"{token}_{suffix}" in used_ids:
+                suffix += 1
+            token = f"{token}_{suffix}"
+        used_ids.add(token)
     return token
 
 
@@ -171,9 +182,21 @@ def normalize_odm_datetime(value: Any, *, fallback: str = DEFAULT_EPOCH_DATETIME
             return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
         except ValueError:
             continue
+    if re.fullmatch(r"\d{1,2}-\d{1,2}-\d{4}", raw):
+        try:
+            parsed_mdy = datetime.strptime(raw, "%m-%d-%Y").replace(tzinfo=UTC)
+            return parsed_mdy.strftime("%Y-%m-%dT00:00:00Z")
+        except ValueError:
+            pass
     norm_date = normalize_iso_date(raw)
     if norm_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm_date):
         return f"{norm_date}T00:00:00Z"
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", raw):
+        try:
+            parsed_slash = datetime.strptime(raw, "%m/%d/%Y").replace(tzinfo=UTC)
+            return parsed_slash.strftime("%Y-%m-%dT00:00:00Z")
+        except ValueError:
+            pass
     return iso_candidate
 
 
@@ -533,6 +556,7 @@ def map_revisions_to_audit_records(
     site_oid_by_record_id: Mapping[int, str] | None = None,
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
+    used_xml_ids: set[str] | None = None,
 ) -> tuple[dict[int, list[OdmAuditRecord]], list[OdmAuditRecord]]:
     """Map iMednet ``RecordRevision`` items into ODM ``<AuditRecord>`` objects.
 
@@ -540,6 +564,7 @@ def map_revisions_to_audit_records(
     """
     reg = build_study_sensitivity_registry(custom_phi_keys)
     fallback_loc = default_location_oid or make_location_oid("DEFAULT_SITE")
+    active_xml_ids = used_xml_ids if used_xml_ids is not None else set()
     by_record: dict[int, list[tuple[int, int, OdmAuditRecord]]] = {}
     unkeyed: list[OdmAuditRecord] = []
 
@@ -585,9 +610,9 @@ def map_revisions_to_audit_records(
                 reason_str = f"Status: {status_raw}"
 
         ar_id = (
-            make_xml_ncname("AR", rec_id, rev_num)
+            make_xml_ncname("AR", rec_id, rev_num, used_ids=active_xml_ids)
             if rec_id is not None
-            else make_xml_ncname("AR_REV", rev_id_raw or idx)
+            else make_xml_ncname("AR_REV", rev_id_raw or idx, used_ids=active_xml_ids)
         )
         source_id = (
             str(rev_id_raw)
@@ -624,6 +649,7 @@ def map_queries_to_annotations(
     *,
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
+    used_xml_ids: set[str] | None = None,
 ) -> tuple[
     dict[tuple[int, str], list[OdmAnnotation]],
     dict[int, list[OdmAnnotation]],
@@ -635,6 +661,7 @@ def map_queries_to_annotations(
     Returns ``(by_record_and_var, by_record_only, by_subject_only, unattached_annotations)``.
     """
     reg = build_study_sensitivity_registry(custom_phi_keys)
+    active_xml_ids = used_xml_ids if used_xml_ids is not None else set()
     by_rec_var: dict[tuple[int, str], list[OdmAnnotation]] = {}
     by_rec: dict[int, list[OdmAnnotation]] = {}
     by_subj: dict[str, list[OdmAnnotation]] = {}
@@ -721,7 +748,7 @@ def map_queries_to_annotations(
                 emitted_for_query.append(
                     OdmAnnotation(
                         seqNum=seq_counter,
-                        id=make_xml_ncname("ANN", ann_id_raw, c_seq),
+                        id=make_xml_ncname("ANN", ann_id_raw, c_seq, used_ids=active_xml_ids),
                         comment=comment_str,
                         sponsorOrSite=sponsor_or_site,
                         flags=tuple(flags),
@@ -751,7 +778,7 @@ def map_queries_to_annotations(
             emitted_for_query.append(
                 OdmAnnotation(
                     seqNum=seq_counter,
-                    id=make_xml_ncname("ANN", ann_id_raw, 1),
+                    id=make_xml_ncname("ANN", ann_id_raw, 1, used_ids=active_xml_ids),
                     comment=comment_str,
                     sponsorOrSite="Sponsor",
                     flags=tuple(flags),
@@ -1087,17 +1114,20 @@ def build_odm_archive(
     )
     default_loc_oid = admin_data.locations[0].oid
 
+    archive_xml_ids: set[str] = set()
     audits_by_rec, all_audit_records = map_revisions_to_audit_records(
         revisions_list,
         default_location_oid=default_loc_oid,
         site_oid_by_record_id=site_oid_by_record_id,
         mask_phi=mask_phi,
         custom_phi_keys=effective_phi_keys,
+        used_xml_ids=archive_xml_ids,
     )
     ann_by_rec_var, ann_by_rec, ann_by_subj, unattached_anns = map_queries_to_annotations(
         queries_list,
         mask_phi=mask_phi,
         custom_phi_keys=effective_phi_keys,
+        used_xml_ids=archive_xml_ids,
     )
 
     # Group records deterministically:
