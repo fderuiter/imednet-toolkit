@@ -1805,12 +1805,12 @@ def _parse_annotation_elem(
             record_warning("<Flag> inside <Annotation> is missing <FlagValue>.")
             continue
         fv_cl = (_get_attr(fv_elem, "CodeListOID") or "").strip()
-        if fv_cl and known_codelists and fv_cl not in known_codelists:
+        if fv_cl and fv_cl not in known_codelists:
             record_warning(
                 f"FlagValue CodeListOID '{fv_cl}' on <Annotation> was not found in MetaDataVersion."
             )
         ft_cl = (_get_attr(ft_elem, "CodeListOID") or "").strip() if ft_elem is not None else None
-        if ft_cl and known_codelists and ft_cl not in known_codelists:
+        if ft_cl and ft_cl not in known_codelists:
             record_warning(
                 f"FlagType CodeListOID '{ft_cl}' on <Annotation> was not found in MetaDataVersion."
             )
@@ -1840,6 +1840,9 @@ def _parse_item_data_elem(
     known_codelists: set[str],
     known_user_oids: set[str],
     known_loc_oids: set[str],
+    known_mu_oids: set[str],
+    known_audit_xml_ids: set[str],
+    known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmItemData:
     for child in elem:
@@ -1850,25 +1853,40 @@ def _parse_item_data_elem(
     item_oid = (_get_attr(elem, "ItemOID") or "").strip()
     if not item_oid:
         record_warning("<ItemData> is missing required ItemOID attribute.")
-    elif known_item_oids and item_oid not in known_item_oids:
+    elif item_oid not in known_item_oids:
         record_warning(f"ItemData ItemOID '{item_oid}' was not found in MetaDataVersion.")
 
     raw_val = _get_attr(elem, "Value")
     is_null_attr = (_get_attr(elem, "IsNull") or "").strip().lower()
+    if raw_val is not None and is_null_attr == "yes":
+        record_warning(
+            f"ItemData for '{item_oid or 'UNKNOWN'}' cannot specify both Value and IsNull='Yes'."
+        )
     is_null = is_null_attr == "yes" or (raw_val is None and is_null_attr != "no")
 
     ar_elem = _find_first_child(elem, "AuditRecord")
     ar_obj = _parse_audit_record_elem(ar_elem, record_warning) if ar_elem is not None else None
     if ar_obj is not None:
-        if known_user_oids and ar_obj.user_oid not in known_user_oids:
+        if ar_obj.user_oid not in known_user_oids:
             record_warning(f"AuditRecord UserOID '{ar_obj.user_oid}' not found in AdminData.")
-        if known_loc_oids and ar_obj.location_oid not in known_loc_oids:
+        if ar_obj.location_oid not in known_loc_oids:
             record_warning(
                 f"AuditRecord LocationOID '{ar_obj.location_oid}' not found in AdminData."
             )
 
     mu_elem = _find_first_child(elem, "MeasurementUnitRef")
-    mu_oid = _get_attr(mu_elem, "MeasurementUnitOID") if mu_elem is not None else None
+    mu_oid = (
+        (_get_attr(mu_elem, "MeasurementUnitOID") or "").strip() if mu_elem is not None else None
+    )
+    if mu_oid and mu_oid not in known_mu_oids:
+        record_warning(f"ItemData MeasurementUnitOID '{mu_oid}' was not found in BasicDefinitions.")
+
+    ar_id_ref = (_get_attr(elem, "AuditRecordID") or "").strip() or None
+    if ar_id_ref and ar_id_ref not in known_audit_xml_ids:
+        record_warning(f"ItemData AuditRecordID '{ar_id_ref}' does not match any AuditRecord/@ID.")
+    ann_id_ref = (_get_attr(elem, "AnnotationID") or "").strip() or None
+    if ann_id_ref and ann_id_ref not in known_ann_xml_ids:
+        record_warning(f"ItemData AnnotationID '{ann_id_ref}' does not match any Annotation/@ID.")
 
     anns = tuple(
         _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
@@ -1880,9 +1898,9 @@ def _parse_item_data_elem(
         value=None if is_null else raw_val,
         isNull=is_null,
         transactionType=_get_attr(elem, "TransactionType"),
-        auditRecordID=_get_attr(elem, "AuditRecordID"),
-        annotationID=_get_attr(elem, "AnnotationID"),
-        measurementUnitOID=mu_oid,
+        auditRecordID=ar_id_ref,
+        annotationID=ann_id_ref,
+        measurementUnitOID=mu_oid or None,
         auditRecord=ar_obj,
         annotations=anns,
     )
@@ -1896,6 +1914,9 @@ def _parse_item_group_data_elem(
     known_codelists: set[str],
     known_user_oids: set[str],
     known_loc_oids: set[str],
+    known_mu_oids: set[str],
+    known_audit_xml_ids: set[str],
+    known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmItemGroupData:
     for child in elem:
@@ -1906,15 +1927,15 @@ def _parse_item_group_data_elem(
     ig_oid = (_get_attr(elem, "ItemGroupOID") or "").strip()
     if not ig_oid:
         record_warning("<ItemGroupData> is missing required ItemGroupOID attribute.")
-    elif known_ig_oids and ig_oid not in known_ig_oids:
+    elif ig_oid not in known_ig_oids:
         record_warning(f"ItemGroupData ItemGroupOID '{ig_oid}' was not found in MetaDataVersion.")
 
     ar_elem = _find_first_child(elem, "AuditRecord")
     ar_obj = _parse_audit_record_elem(ar_elem, record_warning) if ar_elem is not None else None
     if ar_obj is not None:
-        if known_user_oids and ar_obj.user_oid not in known_user_oids:
+        if ar_obj.user_oid not in known_user_oids:
             record_warning(f"AuditRecord UserOID '{ar_obj.user_oid}' not found in AdminData.")
-        if known_loc_oids and ar_obj.location_oid not in known_loc_oids:
+        if ar_obj.location_oid not in known_loc_oids:
             record_warning(
                 f"AuditRecord LocationOID '{ar_obj.location_oid}' not found in AdminData."
             )
@@ -1930,6 +1951,9 @@ def _parse_item_group_data_elem(
             known_codelists=known_codelists,
             known_user_oids=known_user_oids,
             known_loc_oids=known_loc_oids,
+            known_mu_oids=known_mu_oids,
+            known_audit_xml_ids=known_audit_xml_ids,
+            known_ann_xml_ids=known_ann_xml_ids,
             record_warning=record_warning,
         )
         for it_el in _find_children(elem, "ItemData")
@@ -1954,6 +1978,9 @@ def _parse_form_data_elem(
     known_codelists: set[str],
     known_user_oids: set[str],
     known_loc_oids: set[str],
+    known_mu_oids: set[str],
+    known_audit_xml_ids: set[str],
+    known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmFormData:
     for child in elem:
@@ -1964,11 +1991,18 @@ def _parse_form_data_elem(
     form_oid = (_get_attr(elem, "FormOID") or "").strip()
     if not form_oid:
         record_warning("<FormData> is missing required FormOID attribute.")
-    elif known_form_oids and form_oid not in known_form_oids:
+    elif form_oid not in known_form_oids:
         record_warning(f"FormData FormOID '{form_oid}' was not found in MetaDataVersion.")
 
     ar_elem = _find_first_child(elem, "AuditRecord")
     ar_obj = _parse_audit_record_elem(ar_elem, record_warning) if ar_elem is not None else None
+    if ar_obj is not None:
+        if ar_obj.user_oid not in known_user_oids:
+            record_warning(f"AuditRecord UserOID '{ar_obj.user_oid}' not found in AdminData.")
+        if ar_obj.location_oid not in known_loc_oids:
+            record_warning(
+                f"AuditRecord LocationOID '{ar_obj.location_oid}' not found in AdminData."
+            )
     anns = tuple(
         _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
         for idx, ann_el in enumerate(_find_children(elem, "Annotation"), 1)
@@ -1981,6 +2015,9 @@ def _parse_form_data_elem(
             known_codelists=known_codelists,
             known_user_oids=known_user_oids,
             known_loc_oids=known_loc_oids,
+            known_mu_oids=known_mu_oids,
+            known_audit_xml_ids=known_audit_xml_ids,
+            known_ann_xml_ids=known_ann_xml_ids,
             record_warning=record_warning,
         )
         for ig_el in _find_children(elem, "ItemGroupData")
@@ -2119,15 +2156,20 @@ def load_odm_archive(
     )
     warnings.extend(dd.metadata.validationWarnings)
 
-    # Collect known metadata OIDs from <Study>/<MetaDataVersion> for reference checks
+    # Collect known metadata OIDs from <Study>/<MetaDataVersion> and <BasicDefinitions>
     known_mdv_oids: set[str] = set()
     known_se_oids: set[str] = set()
     known_form_oids: set[str] = set()
     known_ig_oids: set[str] = set()
     known_item_oids: set[str] = set()
     known_codelists: set[str] = set()
+    known_mu_oids: set[str] = set()
     first_mdv_oid = "MDV.001"
     first_mdv_name: str | None = None
+
+    for mu_el in _find_descendants(study_only_root, "MeasurementUnit"):
+        if oid := (_get_attr(mu_el, "OID") or "").strip():
+            known_mu_oids.add(oid)
 
     for idx_m, mdv_el in enumerate(_find_descendants(study_only_root, "MetaDataVersion")):
         m_oid = (_get_attr(mdv_el, "OID") or "").strip()
@@ -2152,6 +2194,15 @@ def load_odm_archive(
             if oid := (_get_attr(cl_el, "OID") or "").strip():
                 known_codelists.add(oid)
 
+    known_audit_xml_ids: set[str] = set()
+    known_ann_xml_ids: set[str] = set()
+    for desc_el in root.iter():
+        dtag = _local_tag(desc_el).lower()
+        if dtag == "auditrecord" and (xid := (_get_attr(desc_el, "ID") or "").strip()):
+            known_audit_xml_ids.add(xid)
+        elif dtag == "annotation" and (xid := (_get_attr(desc_el, "ID") or "").strip()):
+            known_ann_xml_ids.add(xid)
+
     admin_containers: list[OdmAdminData] = []
     known_user_oids: set[str] = set()
     known_loc_oids: set[str] = set()
@@ -2162,15 +2213,18 @@ def load_odm_archive(
             known_user_oids.add(u.oid)
         for loc in parsed_admin.locations:
             known_loc_oids.add(loc.oid)
+
+    for parsed_admin in admin_containers:
+        for loc in parsed_admin.locations:
             for mref in loc.metadata_version_refs:
-                if known_mdv_oids and mref.metadata_version_oid not in known_mdv_oids:
+                if mref.metadata_version_oid not in known_mdv_oids:
                     record_warning(
                         f"Location '{loc.oid}' references unknown MetaDataVersionOID "
                         f"'{mref.metadata_version_oid}'."
                     )
         for u in parsed_admin.users:
             for lref in u.location_refs:
-                if known_loc_oids and lref not in known_loc_oids:
+                if lref not in known_loc_oids:
                     record_warning(
                         f"User '{u.oid}' references unknown LocationOID '{lref}' in AdminData."
                     )
@@ -2183,7 +2237,7 @@ def load_odm_archive(
                 record_warning(f"Unknown child element '<{ctag}>' inside <ReferenceData>.")
         r_study = (_get_attr(ref_el, "StudyOID") or dd.metadata.studyKey or "STUDY_001").strip()
         r_mdv = (_get_attr(ref_el, "MetaDataVersionOID") or first_mdv_oid).strip()
-        if known_mdv_oids and r_mdv not in known_mdv_oids:
+        if r_mdv not in known_mdv_oids:
             record_warning(f"ReferenceData references unknown MetaDataVersionOID '{r_mdv}'.")
         ref_igs = tuple(
             _parse_item_group_data_elem(
@@ -2193,6 +2247,9 @@ def load_odm_archive(
                 known_codelists=known_codelists,
                 known_user_oids=known_user_oids,
                 known_loc_oids=known_loc_oids,
+                known_mu_oids=known_mu_oids,
+                known_audit_xml_ids=known_audit_xml_ids,
+                known_ann_xml_ids=known_ann_xml_ids,
                 record_warning=record_warning,
             )
             for ig_el in _find_children(ref_el, "ItemGroupData")
@@ -2214,7 +2271,7 @@ def load_odm_archive(
 
         c_study = (_get_attr(clin_el, "StudyOID") or dd.metadata.studyKey or "STUDY_001").strip()
         c_mdv = (_get_attr(clin_el, "MetaDataVersionOID") or first_mdv_oid).strip()
-        if known_mdv_oids and c_mdv not in known_mdv_oids:
+        if c_mdv not in known_mdv_oids:
             record_warning(f"ClinicalData references unknown MetaDataVersionOID '{c_mdv}'.")
 
         subjects: list[OdmSubjectData] = []
@@ -2238,7 +2295,7 @@ def load_odm_archive(
 
             inv_el = _find_first_child(subj_el, "InvestigatorRef")
             inv_oid = (_get_attr(inv_el, "UserOID") or "").strip() if inv_el is not None else None
-            if inv_oid and known_user_oids and inv_oid not in known_user_oids:
+            if inv_oid and inv_oid not in known_user_oids:
                 record_warning(
                     f"SubjectData '{sk}' InvestigatorRef '{inv_oid}' not found in AdminData."
                 )
@@ -2247,13 +2304,20 @@ def load_odm_archive(
             site_oid = (
                 (_get_attr(site_el, "LocationOID") or "").strip() if site_el is not None else None
             )
-            if site_oid and known_loc_oids and site_oid not in known_loc_oids:
+            if site_oid and site_oid not in known_loc_oids:
                 record_warning(f"SubjectData '{sk}' SiteRef '{site_oid}' not found in AdminData.")
 
             s_ar_el = _find_first_child(subj_el, "AuditRecord")
             s_ar = (
                 _parse_audit_record_elem(s_ar_el, record_warning) if s_ar_el is not None else None
             )
+            if s_ar is not None:
+                if s_ar.user_oid not in known_user_oids:
+                    record_warning(f"AuditRecord UserOID '{s_ar.user_oid}' not found in AdminData.")
+                if s_ar.location_oid not in known_loc_oids:
+                    record_warning(
+                        f"AuditRecord LocationOID '{s_ar.location_oid}' not found in AdminData."
+                    )
             s_anns = tuple(
                 _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
                 for idx, ann_el in enumerate(_find_children(subj_el, "Annotation"), 1)
@@ -2268,7 +2332,7 @@ def load_odm_archive(
                 se_oid = (_get_attr(se_el, "StudyEventOID") or "").strip()
                 if not se_oid:
                     record_warning("<StudyEventData> is missing required StudyEventOID attribute.")
-                elif known_se_oids and se_oid not in known_se_oids:
+                elif se_oid not in known_se_oids:
                     record_warning(
                         f"StudyEventData StudyEventOID '{se_oid}' was not found in MetaDataVersion."
                     )
@@ -2278,6 +2342,15 @@ def load_odm_archive(
                     if se_ar_el is not None
                     else None
                 )
+                if se_ar is not None:
+                    if se_ar.user_oid not in known_user_oids:
+                        record_warning(
+                            f"AuditRecord UserOID '{se_ar.user_oid}' not found in AdminData."
+                        )
+                    if se_ar.location_oid not in known_loc_oids:
+                        record_warning(
+                            f"AuditRecord LocationOID '{se_ar.location_oid}' not found in AdminData."
+                        )
                 se_anns = tuple(
                     _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
                     for idx, ann_el in enumerate(_find_children(se_el, "Annotation"), 1)
@@ -2291,6 +2364,9 @@ def load_odm_archive(
                         known_codelists=known_codelists,
                         known_user_oids=known_user_oids,
                         known_loc_oids=known_loc_oids,
+                        known_mu_oids=known_mu_oids,
+                        known_audit_xml_ids=known_audit_xml_ids,
+                        known_ann_xml_ids=known_ann_xml_ids,
                         record_warning=record_warning,
                     )
                     for fd_el in _find_children(se_el, "FormData")
@@ -2315,6 +2391,9 @@ def load_odm_archive(
                     known_codelists=known_codelists,
                     known_user_oids=known_user_oids,
                     known_loc_oids=known_loc_oids,
+                    known_mu_oids=known_mu_oids,
+                    known_audit_xml_ids=known_audit_xml_ids,
+                    known_ann_xml_ids=known_ann_xml_ids,
                     record_warning=record_warning,
                 )
                 for fd_el in _find_children(subj_el, "FormData")
@@ -2337,11 +2416,11 @@ def load_odm_archive(
         for ars_el in _find_children(clin_el, "AuditRecords"):
             for ar_el in _find_children(ars_el, "AuditRecord"):
                 parsed_ar = _parse_audit_record_elem(ar_el, record_warning)
-                if known_user_oids and parsed_ar.user_oid not in known_user_oids:
+                if parsed_ar.user_oid not in known_user_oids:
                     record_warning(
                         f"AuditRecord UserOID '{parsed_ar.user_oid}' not found in AdminData."
                     )
-                if known_loc_oids and parsed_ar.location_oid not in known_loc_oids:
+                if parsed_ar.location_oid not in known_loc_oids:
                     record_warning(
                         f"AuditRecord LocationOID '{parsed_ar.location_oid}' not found in AdminData."
                     )
