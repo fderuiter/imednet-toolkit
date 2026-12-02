@@ -40,6 +40,33 @@ def get_model_value(obj: Any, *keys: str, default: Any = None) -> Any:
     return default
 
 
+def _as_operator_tuples(val: Any) -> list[tuple[str, Any]]:
+    """Normalize a filter value into ``(operator, scalar)`` tuples for AND conjunctions."""
+    if isinstance(val, list):
+        return [item if isinstance(item, tuple) else ("==", item) for item in val]
+    if isinstance(val, tuple):
+        return [val]
+    return [("==", val)]
+
+
+def _merge_call_kwargs(
+    extra_kwargs: Mapping[str, Any] | None,
+    req_kwargs: dict[str, Any],
+    multi_bound_attributes: Collection[str] | None,
+) -> dict[str, Any]:
+    """Merge ``extra_kwargs`` and ``req_kwargs``, preserving multi-bound predicates."""
+    if not extra_kwargs:
+        return req_kwargs
+    merged = dict(extra_kwargs)
+    multi_set = frozenset(multi_bound_attributes) if multi_bound_attributes else frozenset()
+    for key, val in req_kwargs.items():
+        if key in merged and key in multi_set:
+            merged[key] = [*_as_operator_tuples(merged[key]), *_as_operator_tuples(val)]
+        else:
+            merged[key] = val
+    return merged
+
+
 def _render_list_results(
     items: list[Any],
     *,
@@ -128,8 +155,11 @@ def register_list_command(
                 resolved_model = getattr(endpoint_cls, "MODEL", None)
             if endpoint_cls is not None:
                 raw_attrs = getattr(endpoint_cls, "FILTER_ATTRIBUTES", None)
+                local_attrs = getattr(endpoint_cls, "LOCAL_FILTER_ATTRIBUTES", None)
                 if isinstance(raw_attrs, frozenset):
-                    allowed_attributes = raw_attrs
+                    allowed_attributes = (
+                        raw_attrs | local_attrs if isinstance(local_attrs, frozenset) else raw_attrs
+                    )
             metadata_resolved = True
         return resolved_model, allowed_attributes
 
@@ -251,7 +281,7 @@ def register_list_command(
                 )
             else:
                 req_kwargs, effective_limit = _prepared_query
-            call_kwargs = {**_extra_kwargs, **req_kwargs} if _extra_kwargs else req_kwargs
+            call_kwargs = _merge_call_kwargs(_extra_kwargs, req_kwargs, multi_bound_attributes)
             with fetching_status(name, study_key):
                 items, truncated, load_remaining = collect_list_items_with_remainder(
                     getattr(sdk, attr).list(study_key, **call_kwargs),
@@ -391,7 +421,7 @@ def register_list_command(
                     disallow_study_key=False,
                 )
             )
-            call_kwargs = {**_extra_kwargs, **req_kwargs} if _extra_kwargs else req_kwargs
+            call_kwargs = _merge_call_kwargs(_extra_kwargs, req_kwargs, multi_bound_attributes)
             with fetching_status(name):
                 items, truncated, load_remaining = collect_list_items_with_remainder(
                     getattr(sdk, attr).list(**call_kwargs),

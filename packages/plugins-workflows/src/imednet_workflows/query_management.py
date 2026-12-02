@@ -346,6 +346,66 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
         """Initialize the asynchronous query management workflow."""
         self._sdk = sdk
 
+    async def list_queries(
+        self,
+        study_key: str,
+        *,
+        status: QueryStatus | str | None = None,
+        unresolved_only: bool = False,
+        subject_key: str | None = None,
+        site_key: str | None = None,
+        additional_filter: dict[str, Any | tuple[str, Any] | list[Any]] | None = None,
+        **kwargs: Any,
+    ) -> list[Query]:
+        """Asynchronously list queries filtered by status, unresolved state, subject, or site."""
+        target_status = (
+            status
+            if isinstance(status, QueryStatus)
+            else (QueryStatus(status) if status is not None else None)
+        )
+        if site_key is not None:
+            queries = await self.get_queries_by_site(
+                study_key,
+                site_key,
+                additional_filter=additional_filter,
+                **kwargs,
+            )
+            if subject_key is not None:
+                queries = [q for q in queries if getattr(q, "subject_key", None) == subject_key]
+        elif subject_key is not None:
+            queries = await self.get_queries_for_subject(
+                study_key,
+                subject_key,
+                additional_filter=additional_filter,
+                **kwargs,
+            )
+        elif unresolved_only:
+            queries = await self.get_unresolved_queries(
+                study_key,
+                additional_filter=additional_filter,
+                **kwargs,
+            )
+        elif target_status == QueryStatus.OPEN:
+            queries = await self.get_open_queries(
+                study_key,
+                additional_filter=additional_filter,
+                include_answered=False,
+                **kwargs,
+            )
+        else:
+            filters = dict(additional_filter) if additional_filter else {}
+            queries = list(
+                await call_async_facade_method(
+                    self._sdk, "get_queries", study_key, **filters, **kwargs
+                )
+            )
+
+        if unresolved_only:
+            queries = [q for q in queries if self._is_query_open(q, include_answered=True)]
+        if target_status is not None:
+            queries = [q for q in queries if self._resolve_query_status(q) == target_status]
+        return queries
+
     async def get_open_queries(
         self,
         study_key: str,
@@ -509,6 +569,36 @@ class QueryManagementWorkflow(_QueryManagementBase):
         """Initialize the query management workflow."""
         self._sdk = sdk
         self._async_core = AsyncQueryManagementWorkflow(SyncToAsyncFacadeAdapter(sdk))
+
+    def list_queries(
+        self,
+        study_key: str,
+        *,
+        status: QueryStatus | str | None = None,
+        unresolved_only: bool = False,
+        subject_key: str | None = None,
+        site_key: str | None = None,
+        additional_filter: dict[str, Any | tuple[str, Any] | list[Any]] | None = None,
+        **kwargs: Any,
+    ) -> list[Query]:
+        """List queries filtered by status, unresolved state, subject, or site."""
+        ensure_sync_workflow_mode(
+            is_async_facade(self._sdk),
+            "QueryManagementWorkflow",
+            "list_queries",
+            "list_queries",
+        )
+        return run_sync_over_async(
+            lambda: self._async_core.list_queries(
+                study_key,
+                status=status,
+                unresolved_only=unresolved_only,
+                subject_key=subject_key,
+                site_key=site_key,
+                additional_filter=additional_filter,
+                **kwargs,
+            )
+        )
 
     def get_open_queries(
         self,

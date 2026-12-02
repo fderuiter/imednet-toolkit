@@ -62,13 +62,15 @@ def test_list_preserves_explicit_size_override(dummy_client):
 def test_queries_endpoint_is_list_only_and_rejects_undocumented_filters(
     dummy_client, paginator_factory
 ):
-    """Test that QueriesEndpoint exposes no get method, accepts annotationId, and rejects status."""
+    """Test QueriesEndpoint has no get method, keeps status out of FILTER_ATTRIBUTES, and rejects unknown attributes."""
     ep = queries.QueriesEndpoint(dummy_client)
     async_ep = queries.AsyncQueriesEndpoint(dummy_client)
 
     assert not hasattr(ep, "get")
     assert not hasattr(async_ep, "get")
     assert not hasattr(queries.QueriesOperationDef, "_id_param")
+    assert "status" not in queries.QueriesEndpoint.FILTER_ATTRIBUTES
+    assert queries.QueriesEndpoint.LOCAL_FILTER_ATTRIBUTES == frozenset({"status"})
 
     capture = paginator_factory(queries, [{"annotationId": 701, "status": "OPEN"}])
     assert len(ep.list("S1", annotationId=701)) == 1
@@ -76,8 +78,84 @@ def test_queries_endpoint_is_list_only_and_rejects_undocumented_filters(
     assert len(ep.list("S1", annotation_id=701)) == 1
     assert capture["params"]["filter"] == "annotationId==701"
 
-    with pytest.raises(ConfigurationError, match="status"):
-        ep.list("S1", status="OPEN")
+    with pytest.raises(ConfigurationError, match="unknownAttr"):
+        ep.list("S1", unknownAttr="OPEN")
+
+
+def test_list_splits_local_status_from_upstream_filters_and_applies_before_limit(
+    dummy_client, paginator_factory
+):
+    """Test sync status filtering never forwards status upstream and evaluates before limit."""
+    ep = queries.QueriesEndpoint(dummy_client)
+    raw_items = [
+        {
+            "annotationId": 1,
+            "subjectKey": "SUBJ-001",
+            "queryComments": [{"sequence": 1, "closed": True, "annotationStatus": "Closed"}],
+        },
+        {
+            "annotationId": 2,
+            "subjectKey": "SUBJ-001",
+            "queryComments": [{"sequence": 1, "closed": False, "annotationStatus": "Answered"}],
+        },
+        {
+            "annotationId": 3,
+            "subjectKey": "SUBJ-001",
+            "queryComments": [{"sequence": 1, "closed": False, "annotationStatus": "Open"}],
+        },
+        {
+            "annotationId": 4,
+            "subjectKey": "SUBJ-001",
+            "status": "OPEN",
+        },
+    ]
+    capture = paginator_factory(queries, raw_items)
+
+    open_only = ep.list("S1", status="open")
+    assert [q.annotation_id for q in open_only] == [3, 4]
+    assert "filter" not in capture["params"]
+
+    compound = ep.list("S1", filter="subjectKey==SUBJ-001;status==OPEN", limit=1)
+    assert [q.annotation_id for q in compound] == [3]
+    assert capture["params"] == {"filter": "subjectKey==SUBJ-001"}
+    assert "limit" not in capture["params"]
+
+    or_statuses = ep.list("S1", filter="status==ANSWERED,status==CLOSED")
+    assert [q.annotation_id for q in or_statuses] == [1, 2]
+    assert "filter" not in capture["params"]
+
+    with pytest.raises(ValueError, match="Invalid status"):
+        ep.list("S1", status="BOGUS")
+
+    with pytest.raises(ValueError, match="Unsupported operator"):
+        ep.list("S1", filter="status>OPEN")
+
+    with pytest.raises(ValueError, match="Cannot combine client-side 'status'"):
+        ep.list("S1", filter="subjectKey==SUBJ-001,status==OPEN")
+
+
+@pytest.mark.asyncio
+async def test_async_list_splits_local_status_and_applies_before_limit(
+    dummy_client, async_paginator_factory
+):
+    """Test async QueriesEndpoint evaluates compound status filters locally before limit."""
+    ep = queries.AsyncQueriesEndpoint(dummy_client)
+    raw_items = [
+        {"annotationId": 10, "subjectKey": "SUBJ-001", "status": "CLOSED"},
+        {"annotationId": 11, "subjectKey": "SUBJ-001", "status": "CANCELLED"},
+        {"annotationId": 12, "subjectKey": "SUBJ-001", "status": "OPEN"},
+        {"annotationId": 13, "subjectKey": "SUBJ-001", "status": "OPEN"},
+    ]
+    capture = async_paginator_factory(queries, raw_items)
+
+    result = [q async for q in ep.list("S1", subjectKey="SUBJ-001", status="OPEN", limit=1)]
+    assert [q.annotation_id for q in result] == [12]
+    assert capture["params"] == {"filter": "subjectKey==SUBJ-001"}
+    assert "status" not in capture["params"].get("filter", "")
+
+    df = await ep.to_dataframe("S1", subjectKey="SUBJ-001", status="OPEN", limit=1)
+    assert list(df["annotation_id"]) == [12]
+    assert capture["params"] == {"filter": "subjectKey==SUBJ-001"}
 
 
 def test_to_dataframe_success(dummy_client, paginator_factory):

@@ -302,6 +302,7 @@ def validate_filter_key(
     *,
     model: type[Any] | None = None,
     allowed_attributes: Collection[str] | None = None,
+    local_attributes: Collection[str] | None = None,
 ) -> None:
     """Validate that a filter key is non-empty, operator-free, and allowed.
 
@@ -311,6 +312,8 @@ def validate_filter_key(
         allowed_attributes: Optional endpoint filter attribute allowlist. When provided,
             takes precedence over ``model`` attribute membership while preserving
             ``snake_case`` and ``camelCase`` forms.
+        local_attributes: Optional client-side filter attributes accepted alongside
+            ``allowed_attributes``.
 
     Raises:
         ValueError: If key is empty, contains whitespace or operator characters, or is
@@ -323,7 +326,12 @@ def validate_filter_key(
     if any(c in _OPERATOR_CHARS for c in key):
         raise ValueError(f"Filter key '{key}' cannot contain operator characters")
     if allowed_attributes is not None:
-        accepted, canonical = _expand_allowed_attributes(allowed_attributes)
+        effective_allowed: Collection[str] = (
+            set(allowed_attributes) | set(local_attributes)
+            if local_attributes
+            else allowed_attributes
+        )
+        accepted, canonical = _expand_allowed_attributes(effective_allowed)
         if key not in accepted:
             valid_display = ", ".join(canonical) if canonical else "none"
             if key in ("study_key", "studyKey") and "studyKey" not in canonical:
@@ -526,6 +534,7 @@ def _parse_single_clause(
     *,
     model: type[Any] | None = None,
     allowed_attributes: Collection[str] | None = None,
+    local_attributes: Collection[str] | None = None,
     allow_regex: bool = False,
 ) -> tuple[str, str, str | bool | int | float, bool]:
     """Parse ``key<op>value`` into ``(key, op, parsed_value, was_quoted)``."""
@@ -564,7 +573,12 @@ def _parse_single_clause(
         )
 
     try:
-        validate_filter_key(raw_key, model=model, allowed_attributes=allowed_attributes)
+        validate_filter_key(
+            raw_key,
+            model=model,
+            allowed_attributes=allowed_attributes,
+            local_attributes=local_attributes,
+        )
     except ValueError as exc:
         raise ValueError(f"Invalid filter format: '{raw_arg}'. {exc}") from exc
 
@@ -589,6 +603,18 @@ def _parse_single_clause(
         field_kind=field_kind,
         field_name=raw_key,
     )
+    if raw_key == "status" and model is not None and getattr(model, "__name__", None) == "Query":
+        if matched_op not in _ALLOWED_QUERY_STATUS_OPERATORS:
+            raise ValueError(
+                f"Invalid filter format: '{raw_arg}'. "
+                f"Unsupported operator '{matched_op}' for Query status; "
+                "allowed operators: ['!=', '=', '==']."
+            )
+        raw_status_token, _ = _unquote_filter_scalar(raw_value, raw_arg or raw_value)
+        try:
+            parsed_scalar = coerce_query_status(raw_status_token).value
+        except ValueError as exc:
+            raise ValueError(f"Invalid filter format: '{raw_arg}'. {exc}") from exc
     if was_quoted and isinstance(parsed_scalar, str):
         parsed_scalar = _QuotedFilterStr(parsed_scalar)
     return raw_key, matched_op, parsed_scalar, was_quoted
@@ -614,6 +640,7 @@ def parse_filter_expression(
     *,
     model: type[Any] | None = None,
     allowed_attributes: Collection[str] | None = None,
+    local_attributes: Collection[str] | None = None,
     allow_regex: bool = False,
 ) -> tuple[str, Any]:
     """Parse a single filter expression string into ``(key, value_or_operator_tuple)``.
@@ -627,6 +654,8 @@ def parse_filter_expression(
         filter_str: Raw filter expression string.
         model: Optional Pydantic model class used for scalar coercion and fallback key checks.
         allowed_attributes: Optional endpoint filter attribute allowlist.
+        local_attributes: Optional client-side filter attributes accepted alongside
+            ``allowed_attributes``.
         allow_regex: Whether to permit ``=~`` (Table 7 ``recordDataFilter`` only).
 
     Returns:
@@ -648,6 +677,7 @@ def parse_filter_expression(
         filter_str,
         model=model,
         allowed_attributes=allowed_attributes,
+        local_attributes=local_attributes,
         allow_regex=allow_regex,
     )
     if matched_op == "=":
@@ -660,6 +690,7 @@ def parse_filter_expressions(
     *,
     model: type[Any] | None = None,
     allowed_attributes: Collection[str] | None = None,
+    local_attributes: Collection[str] | None = None,
     allow_regex: bool = False,
     multi_bound_attributes: Collection[str] | None = None,
 ) -> dict[str, Any]:
@@ -698,6 +729,7 @@ def parse_filter_expressions(
                 raw_arg,
                 model=model,
                 allowed_attributes=allowed_attributes,
+                local_attributes=local_attributes,
                 allow_regex=allow_regex,
             )
             for clause in or_clauses
@@ -724,6 +756,7 @@ def parse_filter_expressions(
                 expr,
                 model=model,
                 allowed_attributes=allowed_attributes,
+                local_attributes=local_attributes,
                 allow_regex=allow_regex,
             )
             canonical_key = _snake_to_camel(key)
@@ -956,6 +989,232 @@ def build_filter_string(
     return result
 
 
+QUERY_STATUS_ATTRIBUTES: frozenset[str] = frozenset({"status"})
+_ALLOWED_QUERY_STATUS_OPERATORS: frozenset[str] = frozenset({"==", "=", "!="})
+
+
+def coerce_query_status(val: Any, *, param_name: str = "status") -> Any:
+    """Coerce *val* into a validated ``QueryStatus`` enum member."""
+    from imednet.models.queries import QueryStatus
+
+    if isinstance(val, QueryStatus):
+        return val
+    if isinstance(val, str) and val.strip():
+        try:
+            return QueryStatus(val)
+        except (ValueError, KeyError) as exc:
+            valid = ", ".join(s.value for s in QueryStatus)
+            raise ValueError(f"Invalid {param_name} '{val}'. Valid statuses: {valid}") from exc
+    valid = ", ".join(s.value for s in QueryStatus)
+    raise ValueError(f"Invalid {param_name} '{val}'. Valid statuses: {valid}")
+
+
+def resolve_query_status(query: Any) -> Any:
+    """Resolve ``QueryStatus`` from explicit model/dict status or ``queryComments``."""
+    from collections.abc import Mapping
+
+    from imednet.models.queries import QueryStatus, calculate_legacy_status
+
+    if isinstance(query, Mapping):
+        raw_status = query.get("status")
+        comments = query.get("query_comments")
+        if comments is None:
+            comments = query.get("queryComments")
+    else:
+        raw_status = getattr(query, "status", None)
+        comments = getattr(query, "query_comments", None)
+        if comments is None:
+            comments = getattr(query, "queryComments", None)
+
+    if isinstance(raw_status, QueryStatus):
+        return raw_status
+    if isinstance(raw_status, str) and raw_status.strip():
+        try:
+            return QueryStatus(raw_status)
+        except ValueError:
+            pass
+    return calculate_legacy_status(comments)
+
+
+def _eval_single_query_status(actual: Any, op: str, target: Any) -> bool:
+    """Evaluate a single ``(op, target)`` status predicate against ``actual``."""
+    if op in ("==", "="):
+        if isinstance(target, tuple):
+            return actual in target
+        return bool(actual == target)
+    if op in ("!=", "<>"):
+        return bool(actual != target)
+    raise ValueError(f"Unsupported status filter operator: {op!r}")
+
+
+def matches_query_status_bounds(
+    item: Any,
+    local_predicates: Sequence[tuple[str, Any]],
+) -> bool:
+    """Return True when *item* satisfies all local ``(op, target)`` status predicates."""
+    if not local_predicates:
+        return True
+    actual = resolve_query_status(item)
+    for op, target in local_predicates:
+        if op == "or":
+            if not any(
+                _eval_single_query_status(actual, sub_op, sub_val) for sub_op, sub_val in target
+            ):
+                return False
+            continue
+        if not _eval_single_query_status(actual, op, target):
+            return False
+    return True
+
+
+def _validate_status_operator(op: str, *, ctx: str | None = None) -> str:
+    """Validate comparison operator for discrete ``QueryStatus`` predicates."""
+    if op != "=":
+        validate_filter_operator(op)
+    if op not in _ALLOWED_QUERY_STATUS_OPERATORS:
+        prefix = f"Invalid filter format: '{ctx}'. " if ctx else ""
+        raise ValueError(
+            f"{prefix}Unsupported operator '{op}' for Query status; "
+            "allowed operators: ['!=', '=', '==']."
+        )
+    return "==" if op == "=" else op
+
+
+def _extract_kwarg_query_status_predicates(raw_val: Any) -> list[tuple[str, Any]]:
+    """Convert a ``status`` keyword argument into local ``(op, target)`` predicates."""
+    if isinstance(raw_val, tuple):
+        if len(raw_val) != 2:
+            raise ValueError(
+                f"Filter tuple for 'status' must have exactly 2 elements "
+                f"(operator, value), got {len(raw_val)}"
+            )
+        op, val = raw_val
+        norm_op = _validate_status_operator(op)
+        return [(norm_op, coerce_query_status(val))]
+    if isinstance(raw_val, list):
+        if not raw_val:
+            raise ValueError("Filter list for 'status' cannot be empty")
+        if any(isinstance(item, tuple) for item in raw_val):
+            if not all(isinstance(item, tuple) for item in raw_val):
+                raise ValueError(
+                    "Filter list for 'status' cannot mix operator tuples and scalar values"
+                )
+            predicates: list[tuple[str, Any]] = []
+            for item in raw_val:
+                if len(item) != 2:
+                    raise ValueError(
+                        f"Filter tuple for 'status' must have exactly 2 elements "
+                        f"(operator, value), got {len(item)}"
+                    )
+                op, val = item
+                norm_op = _validate_status_operator(op)
+                predicates.append((norm_op, coerce_query_status(val)))
+            return predicates
+        coerced_or = tuple(coerce_query_status(item) for item in raw_val)
+        return [("==", coerced_or)]
+    return [("==", coerce_query_status(raw_val))]
+
+
+def split_query_status_filters(
+    filters: dict[str, Any] | Any,
+) -> tuple[dict[str, Any], list[tuple[str, Any]]]:
+    """Split client-side ``status`` predicates from upstream ``QueriesEndpoint`` filters."""
+    working = dict(filters)
+    local_predicates: list[tuple[str, Any]] = []
+
+    if "status" in working:
+        raw_status_kwarg = working.pop("status")
+        if raw_status_kwarg is not None:
+            local_predicates.extend(_extract_kwarg_query_status_predicates(raw_status_kwarg))
+        else:
+            raise ValueError("Filter value cannot be None")
+
+    raw_filter = working.get("filter")
+    has_active_raw_filter = (
+        isinstance(raw_filter, str)
+        and bool(raw_filter.strip())
+        and raw_filter.strip().lower() != "none"
+    )
+    if not has_active_raw_filter or not isinstance(raw_filter, str):
+        return working, local_predicates
+
+    if "status" not in extract_filter_attributes(raw_filter):
+        return working, local_predicates
+
+    has_semi, has_comma, has_ws, in_quotes = _scan_filter_string(raw_filter)
+    if in_quotes:
+        raise ValueError("Filter expression contains unclosed quotation marks")
+    if has_semi and has_comma:
+        raise ValueError("Filter expression cannot combine both ';' (AND) and ',' (OR) connectors")
+    if has_ws:
+        raise ValueError(
+            "Filter expression contains whitespace between attribute, operator, and value"
+        )
+
+    clauses, connector = _split_filter_clauses(raw_filter.strip())
+    if any(not c for c in clauses):
+        raise ValueError("Filter expression contains an empty clause")
+
+    if connector == ",":
+        or_status_pairs: list[tuple[str, Any]] = []
+        has_upstream_or = False
+        for clause in clauses:
+            parsed = _parse_clause_operator(clause)
+            if parsed is None:
+                raise ValueError(f"Invalid filter format: '{clause}'. Missing comparison operator.")
+            attr, op, raw_rhs = parsed
+            if _snake_to_camel(attr) == "status":
+                norm_op = _validate_status_operator(op, ctx=clause)
+                unquoted_rhs, _ = _unquote_filter_scalar(raw_rhs, clause)
+                or_status_pairs.append((norm_op, coerce_query_status(unquoted_rhs)))
+            else:
+                if op not in ALLOWED_OPERATORS:
+                    raise ValueError(
+                        f"Invalid filter operator '{op}'. "
+                        f"Allowed operators: {sorted(ALLOWED_OPERATORS)}"
+                    )
+                has_upstream_or = True
+        if has_upstream_or:
+            raise ValueError(
+                "Cannot combine client-side 'status' filter with upstream attributes "
+                "in an OR (',') expression; use ';' (AND) instead."
+            )
+        working.pop("filter", None)
+        local_predicates.append(("or", tuple(or_status_pairs)))
+        return working, local_predicates
+
+    upstream_clauses: list[str] = []
+    seen_upstream_attrs: set[str] = set()
+    for clause in clauses:
+        parsed = _parse_clause_operator(clause)
+        if parsed is None:
+            upstream_clauses.append(clause)
+            continue
+        attr, op, raw_rhs = parsed
+        camel_attr = _snake_to_camel(attr)
+        if camel_attr == "status":
+            norm_op = _validate_status_operator(op, ctx=clause)
+            unquoted_rhs, _ = _unquote_filter_scalar(raw_rhs, clause)
+            local_predicates.append((norm_op, coerce_query_status(unquoted_rhs)))
+        else:
+            if op not in ALLOWED_OPERATORS:
+                raise ValueError(
+                    f"Invalid filter operator '{op}'. "
+                    f"Allowed operators: {sorted(ALLOWED_OPERATORS)}"
+                )
+            if camel_attr in seen_upstream_attrs:
+                raise ValueError(f"Duplicate filter attribute '{camel_attr}' in AND clause")
+            seen_upstream_attrs.add(camel_attr)
+            upstream_clauses.append(clause)
+
+    if upstream_clauses:
+        working["filter"] = ";".join(upstream_clauses)
+    else:
+        working.pop("filter", None)
+
+    return working, local_predicates
+
+
 from ._revision_filters import (
     REVISION_DATE_ATTRIBUTES,
     matches_revision_date_bound,
@@ -967,15 +1226,20 @@ from ._revision_filters import (
 __all__ = [
     "ALLOWED_OPERATORS",
     "ORDERED_FILTER_OPERATORS",
+    "QUERY_STATUS_ATTRIBUTES",
     "RECORD_DATA_OPERATORS",
     "REVISION_DATE_ATTRIBUTES",
     "build_filter_string",
+    "coerce_query_status",
     "extract_filter_attributes",
+    "matches_query_status_bounds",
     "matches_revision_date_bound",
     "matches_revision_date_bounds",
     "parse_filter_expression",
     "parse_filter_expressions",
     "parse_revision_timestamp_utc",
+    "resolve_query_status",
+    "split_query_status_filters",
     "split_revision_date_bounds",
     "validate_connector_exclusivity",
     "validate_filter_key",
