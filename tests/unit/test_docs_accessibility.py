@@ -1826,8 +1826,13 @@ def test_verify_built_tutorial_html_invariants(tmp_path: Path) -> None:
     assert LEGACY_BINDER_LABEL_PATTERN.search("Activate Interactive Runtime") is None
     assert LEGACY_BINDER_LABEL_PATTERN.search("Pyodide (WebAssembly): ready") is None
 
+    import http.client
+    import threading
+    import urllib.request
+
     from scripts.verify_pyodide_tutorials import (
         PyodideInitializationError,
+        _fetch_upstream_with_retry,
         _is_recoverable_browser_error,
     )
     from scripts.verify_pyodide_tutorials import (
@@ -1836,8 +1841,44 @@ def test_verify_built_tutorial_html_invariants(tmp_path: Path) -> None:
 
     assert _is_recoverable_browser_error(PyodideInitializationError("CDN timeout")) is True
     assert _is_recoverable_browser_error(TimeoutError("wait_for_function timed out")) is True
+    assert _is_recoverable_browser_error(http.client.IncompleteRead(b"part", 128)) is True
     assert _is_recoverable_browser_error(RuntimeError("Page crashed")) is True
     assert _is_recoverable_browser_error(ValueError("assertion failure")) is False
+
+    calls = 0
+    orig_urlopen = urllib.request.urlopen
+
+    class _FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/wasm"}
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise http.client.IncompleteRead(b"trunc", 64)
+            return b"\x00asm"
+
+    urllib.request.urlopen = lambda *_a, **_kw: _FakeResp()  # type: ignore[assignment]
+    try:
+        cached_upstream: dict[str, tuple[int, str, bytes]] = {}
+        fetched = _fetch_upstream_with_retry(
+            "https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.asm.wasm",
+            cached_upstream,
+            threading.Lock(),
+            max_attempts=2,
+        )
+        assert fetched == (200, "application/wasm", b"\x00asm")
+        assert calls == 2
+    finally:
+        urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+
     with _pyodide_cpu_guard():
         pass
 

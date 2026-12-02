@@ -594,8 +594,9 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
 ) -> None:
     cache_dir = tmp_path / "cache"
     report_dir = tmp_path / "reports"
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
     env = {
-        **os.environ,
+        **base_env,
         "IMEDNET_VERIFICATION_CACHE_DIR": str(cache_dir),
         "IMEDNET_VERIFICATION_REPORT_DIR": str(report_dir),
         "IMEDNET_FUZZ_RUNS": "100000",
@@ -660,3 +661,29 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
     assert "Detected 1 verification violations." in agg.stdout
     assert "Missing expected verification track" not in agg.stdout
     assert "malformed" not in agg.stdout
+
+
+def test_disable_inherited_coverage_in_worker_stops_active_cov(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    stopped = False
+
+    class _DummyCov:
+        def stop(self) -> None:
+            nonlocal stopped
+            stopped = True
+
+    fake_embed = types.ModuleType("pytest_cov.embed")
+    fake_embed._active_cov = _DummyCov()  # type: ignore[attr-defined]
+    monkeypatch.setenv("COV_CORE_SOURCE", "imednet")
+    monkeypatch.setenv("COV_CORE_DATAFILE", ".coverage")
+    monkeypatch.setitem(sys.modules, "pytest_cov.embed", fake_embed)
+
+    test_fuzz._disable_inherited_coverage_in_worker()
+
+    assert "COV_CORE_SOURCE" not in os.environ
+    assert "COV_CORE_DATAFILE" not in os.environ
+    assert stopped is True
+    assert fake_embed._active_cov is None  # type: ignore[attr-defined]

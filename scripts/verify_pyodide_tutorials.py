@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import sys
 import threading
 import time
@@ -235,7 +237,16 @@ class PyodideInitializationError(RuntimeError):
 
 def _is_recoverable_browser_error(exc: BaseException) -> bool:
     """Return True when *exc* represents a transient renderer crash, timeout, or CDN init error."""
-    if isinstance(exc, (PyodideInitializationError, TimeoutError)):
+    if isinstance(
+        exc,
+        (
+            PyodideInitializationError,
+            TimeoutError,
+            http.client.HTTPException,
+            urllib.error.URLError,
+            ssl.SSLError,
+        ),
+    ):
         return True
     msg = f"{type(exc).__name__}: {exc}"
     return any(
@@ -246,6 +257,8 @@ def _is_recoverable_browser_error(exc: BaseException) -> bool:
             "TargetClosedError",
             "TimeoutError",
             "Execution context was destroyed",
+            "IncompleteRead",
+            "RemoteDisconnected",
             "net::ERR_",
         )
     )
@@ -286,7 +299,13 @@ def _fetch_upstream_with_retry(
         except urllib.error.HTTPError as exc:
             if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 >= max_attempts:
                 return None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ssl.SSLError,
+            TimeoutError,
+            OSError,
+        ):
             if attempt + 1 >= max_attempts:
                 return None
         time.sleep(0.5 * (2**attempt))
