@@ -744,7 +744,7 @@ class SimulationState:
                     "totalRecords": 1,
                     "successfulRecords": 1,
                     "failedRecords": 0,
-                    "results": {"status": "Completed", "total": 1, "success": 1, "failed": 0},
+                    "_results": {"status": "Completed", "total": 1, "success": 1, "failed": 0},
                     "dateCreated": "2026-01-01T00:00:00Z",
                     "dateStarted": "2026-01-01T00:00:00Z",
                     "dateFinished": "2026-01-01T00:00:00Z",
@@ -757,7 +757,7 @@ class SimulationState:
                     "totalRecords": 10,
                     "successfulRecords": 5,
                     "failedRecords": 0,
-                    "results": {"status": "Running", "total": 10, "success": 5, "failed": 0},
+                    "_results": {"status": "Running", "total": 10, "success": 5, "failed": 0},
                     "dateCreated": "2026-01-02T00:00:00Z",
                     "dateStarted": "2026-01-02T00:00:00Z",
                     "dateFinished": None,
@@ -1618,7 +1618,7 @@ class SimulationState:
                 "successfulRecords": len(records_data),
                 "failedRecords": 0,
                 "resultUrl": f"/api/v1/edc/studies/{study_key}/jobs/{batch_id}/results",
-                "results": job_results,
+                "_results": job_results,
                 "dateCreated": "2026-11-15T00:00:00Z",
                 "dateStarted": "2026-11-15T00:00:00Z",
                 "dateFinished": "2026-11-15T00:00:00Z",
@@ -1664,14 +1664,39 @@ class SimulationState:
         self._study_jobs[(scope, batch_id)] = (id(raw_job), isolated)
         return isolated, scope
 
+    @staticmethod
+    def _format_public_job_status(
+        job: dict[str, Any],
+        *,
+        study_key: str | None,
+        batch_id: str,
+    ) -> dict[str, Any]:
+        """Build a public job status payload without inline ``results`` or private keys."""
+        has_stored_results = "_results" in job or "results" in job
+        effective_study = job.get("_study_key") or study_key
+        public_job = _strip_private_keys(copy.deepcopy(job))
+        public_job.pop("results", None)
+        if has_stored_results and "resultUrl" not in public_job:
+            if effective_study:
+                public_job["resultUrl"] = (
+                    f"/api/v1/edc/studies/{effective_study}/jobs/{batch_id}/results"
+                )
+            else:
+                public_job["resultUrl"] = f"/jobs/{batch_id}/results"
+        return public_job
+
     def get_jobs(self, study_key: str | None = None) -> list[dict[str, Any]]:
-        """Return list of visible jobs for *study_key* with private tracking keys stripped."""
+        """Return list of visible jobs for *study_key* with private tracking keys and inline results stripped."""
         with self._lock:
             visible: list[dict[str, Any]] = []
             for batch_id in self.jobs:
                 resolved = self._resolve_job_view_unlocked(study_key, batch_id)
                 if resolved is not None:
-                    visible.append(_strip_private_keys(copy.deepcopy(resolved[0])))
+                    visible.append(
+                        self._format_public_job_status(
+                            resolved[0], study_key=study_key, batch_id=batch_id
+                        )
+                    )
             return visible
 
     def get_job_results(self, study_key: str | None, batch_id: str) -> Any | None:
@@ -1680,7 +1705,10 @@ class SimulationState:
             resolved = self._resolve_job_view_unlocked(study_key, batch_id)
             if resolved is None:
                 return None
-            return copy.deepcopy(resolved[0].get("results", []))
+            job_dict = resolved[0]
+            if "_results" in job_dict:
+                return copy.deepcopy(job_dict["_results"])
+            return copy.deepcopy(job_dict.get("results", []))
 
     def get_job(self, study_key: str | None, batch_id: str) -> dict[str, Any] | None:
         """Return job status by batch ID, governing per-study state transitions on polling."""
@@ -1745,21 +1773,15 @@ class SimulationState:
                     if not job.get("dateFinished"):
                         job["dateFinished"] = _advance_iso_timestamp(started_ts, seconds=5)
 
-                    raw_results = job.get("results")
+                    from imednet.models.jobs import JobStatus
+
+                    raw_results = job.get("_results") if "_results" in job else job.get("results")
                     if isinstance(raw_results, list):
                         total_rec = len(raw_results)
                         failed_rec = sum(
                             1
                             for entry in raw_results
-                            if isinstance(entry, dict)
-                            and (
-                                str(entry.get("status") or "").upper()
-                                in {"FAIL", "FAILED", "ERROR"}
-                                or (
-                                    not entry.get("status")
-                                    and bool(entry.get("error") or entry.get("errors"))
-                                )
-                            )
+                            if isinstance(entry, dict) and JobStatus._item_has_error(entry)
                         )
                         success_rec = max(0, total_rec - failed_rec)
                         if "totalRecords" in job or job.get("totalRecords") is not None:
@@ -1768,6 +1790,8 @@ class SimulationState:
                             job["successfulRecords"] = success_rec
                         if "failedRecords" in job or job.get("failedRecords") is not None:
                             job["failedRecords"] = failed_rec
+                        job["_results"] = copy.deepcopy(raw_results)
+                        job.pop("results", None)
                     else:
                         existing_dict = raw_results if isinstance(raw_results, dict) else {}
                         raw_total = job.get("totalRecords")
@@ -1795,9 +1819,10 @@ class SimulationState:
                                 "failed": failed_rec,
                             }
                         )
-                        job["results"] = updated_results
+                        job["_results"] = updated_results
+                        job.pop("results", None)
 
-            return _strip_private_keys(copy.deepcopy(job))
+            return self._format_public_job_status(job, study_key=study_key, batch_id=batch_id)
 
     def get_intervals(self, study_key: str | None = None) -> list[dict[str, Any]]:
         """Return list of intervals for a study."""

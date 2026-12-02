@@ -4889,3 +4889,189 @@ async def test_tui_sanitizers_delegate_to_core_with_cached_study_phi_fields_with
         await pilot.press("r")
         await _settle(pilot)
         assert len(resolve_calls) >= calls_before_refresh + 1
+
+
+@pytest.mark.asyncio
+async def test_tui_selective_result_url_resolution_and_unresolved_notice() -> None:
+    """AC 1 & AC 2: Background polling skips resultUrl; inspecting resolves once, extracts REJECTED/variableErrors, and updates Failed/red styling."""
+    import asyncio
+
+    from textual.color import Color
+
+    from imednet import AsyncImednetSDK
+    from imednet.models.jobs import JobState, JobStatus
+    from imednet.models.sites import Site
+    from imednet.models.studies import Study
+    from imednet.simulation import SimulationState, create_simulation_transport
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(
+        return_value=[Study(study_key="STUDY-SEL", study_name="Selective Study")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[Site(study_key="STUDY-SEL", site_id=1, site_name="Site One")]
+    )
+    sdk.get_subjects = AsyncMock(return_value=[])
+
+    unresolved_job = JobStatus(
+        job_id="BATCH-SEL-1",
+        batch_id="BATCH-SEL-1",
+        state=JobState.COMPLETED,
+        progress=100,
+        total_records=3,
+        successful_records=3,
+        failed_records=0,
+        result_url="https://edc.example.test/api/v1/edc/studies/STUDY-SEL/jobs/BATCH-SEL-1/results",
+    )
+    resolved_job = JobStatus(
+        job_id="BATCH-SEL-1",
+        batch_id="BATCH-SEL-1",
+        state=JobState.COMPLETED,
+        progress=100,
+        total_records=3,
+        successful_records=1,
+        failed_records=2,
+        result_url=unresolved_job.result_url,
+        results=[
+            {"recordId": 101, "subjectKey": "SUBJ-01", "formKey": "F_DM", "status": "SUCCESS"},
+            {
+                "recordId": None,
+                "subjectKey": "SUBJ-02",
+                "formKey": "F_AE",
+                "status": "REJECTED",
+                "error": "Onset date invalid for ssn=123-45-6789 api_key=sk-tui-secret",  # pragma: allowlist secret
+            },
+            {
+                "recordId": None,
+                "subjectKey": "SUBJ-03",
+                "formKey": "F_VS",
+                "status": "COMPLETED",
+                "variableErrors": [
+                    {
+                        "variable": "V_SYSBP",
+                        "message": "Out of range email=patient@example.com",
+                    }
+                ],
+            },
+        ],
+    )
+
+    sdk.get_job = AsyncMock(return_value=unresolved_job)
+    gate = asyncio.Event()
+
+    async def _gated_poll_job(
+        study_key: str,
+        batch_id: str,
+        *,
+        interval: int = 5,
+        timeout: int = 300,
+        resolve_results: bool = False,
+    ) -> JobStatus:
+        assert study_key == "STUDY-SEL"
+        assert batch_id == "BATCH-SEL-1"
+        assert resolve_results is True
+        await gate.wait()
+        return resolved_job
+
+    sdk.poll_job = AsyncMock(side_effect=_gated_poll_job)
+
+    app = ImednetTuiApp(sdk, study_key="STUDY-SEL", batch_ids=["BATCH-SEL-1"])
+    async with app.run_test(size=(110, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        job_monitor = dashboard.query_one("#job_monitor", JobMonitor)
+        job_table = dashboard.query_one("#job_table", JobTable)
+        detail_panel = dashboard.query_one("#job_detail_panel", JobDetailPanel)
+
+        # 1. Background polling called get_job ONLY and never fetched resultUrl
+        assert sdk.get_job.await_count == 1
+        assert sdk.poll_job.await_count == 0
+        await job_monitor.refresh_jobs()
+        assert sdk.get_job.await_count == 1
+        assert sdk.poll_job.await_count == 0
+
+        # 2. Opening JobDetailPanel while resultUrl is unresolved never claims "No errors reported."
+        job_table.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        pending_detail = str(detail_panel.render())
+        assert detail_panel.display is True
+        assert "No errors reported." not in pending_detail
+        assert "resultUrl" in pending_detail
+
+        # 3. Release resultUrl resolution: extracts REJECTED + variableErrors, masks PHI/secrets, updates Failed=2 and red state
+        gate.set()
+        await _settle(pilot)
+
+        assert sdk.poll_job.await_count == 1
+        resolved_detail = str(detail_panel.render())
+        assert "No errors reported." not in resolved_detail
+        assert "SUBJ-02" in resolved_detail
+        assert "F_AE" in resolved_detail
+        assert "SUBJ-03" in resolved_detail
+        assert "V_SYSBP: Out of range" in resolved_detail
+        for leaked in ("123-45-6789", "sk-tui-secret", "patient@example.com"):
+            assert leaked not in resolved_detail
+
+        row_cells = job_table.get_row_at(0)
+        state_cell = row_cells[1]
+        failed_cell = row_cells[4]
+        assert str(failed_cell) == "2"
+        assert any(
+            span.style
+            and getattr(job_table.app.get_style(span.style), "color", None) == Color.parse("red")
+            for span in getattr(state_cell, "spans", [])
+        ) or "red" in repr(getattr(state_cell, "style", ""))
+
+        # 4. Re-toggling detail panel does NOT re-fetch resultUrl
+        await pilot.press("enter")
+        await pilot.pause()
+        assert detail_panel.display is False
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert detail_panel.display is True
+        assert sdk.poll_job.await_count == 1
+
+    # 5. End-to-end simulation mode verification: SimulationState omits inline results until TUI inspects
+    sim_state = SimulationState()
+    sim_state.jobs["BATCH-SIM-TUI"] = {
+        "jobId": "BATCH-SIM-TUI",
+        "batchId": "BATCH-SIM-TUI",
+        "studyKey": "STUDY",
+        "state": "COMPLETED",
+        "progress": 100,
+        "totalRecords": 2,
+        "successfulRecords": 2,
+        "failedRecords": 0,
+        "_results": [
+            {"recordId": 801, "subjectKey": "SUB1", "formKey": "F_VS", "status": "SUCCESS"},
+            {
+                "recordId": None,
+                "subjectKey": "SUB1",
+                "formKey": "F_VS",
+                "status": "REJECTED",
+                "variableErrors": [{"variable": "V_WEIGHT", "message": "Must be positive"}],
+            },
+        ],
+    }
+    sim_transport = create_simulation_transport(sim_state)
+    async with AsyncImednetSDK(transport=sim_transport, simulation_mode=True) as sim_sdk:
+        sim_app = ImednetTuiApp(sim_sdk, study_key="STUDY", batch_ids=["BATCH-SIM-TUI"])
+        async with sim_app.run_test(size=(110, 30)) as pilot:
+            await _settle(pilot)
+            sim_dash = sim_app.screen
+            assert isinstance(sim_dash, DashboardScreen)
+            sim_table = sim_dash.query_one("#job_table", JobTable)
+            sim_detail = sim_dash.query_one("#job_detail_panel", JobDetailPanel)
+
+            # Before inspect, inline results were omitted so Failed shows 0
+            assert str(sim_table.get_row_at(0)[4]) == "0"
+            sim_table.focus()
+            await pilot.press("enter")
+            await _settle(pilot)
+
+            assert str(sim_table.get_row_at(0)[4]) == "1"
+            sim_detail_text = str(sim_detail.render())
+            assert "V_WEIGHT: Must be positive" in sim_detail_text
+            assert "No errors reported." not in sim_detail_text

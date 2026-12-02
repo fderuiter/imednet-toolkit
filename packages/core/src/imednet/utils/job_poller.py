@@ -161,41 +161,68 @@ class _ResultPayloadError(ClientError, ValueError):
 def _append_sanitized_error_collection(
     extracted: list[dict[str, Any]],
     collection: Any,
+    *,
+    registry: Any = None,
 ) -> None:
     """Append sanitized error entries from a list, dict, or scalar error value."""
     if isinstance(collection, list):
         for err_item in collection:
             if isinstance(err_item, dict):
-                extracted.append(cast(dict[str, Any], sanitize_diagnostic_payload(err_item)))
+                extracted.append(
+                    cast(dict[str, Any], sanitize_diagnostic_payload(err_item, registry=registry))
+                )
             elif err_item is not None:
-                extracted.append({"error": sanitize_diagnostic_text(str(err_item))})
+                extracted.append(
+                    {"error": sanitize_diagnostic_text(str(err_item), registry=registry)}
+                )
     elif isinstance(collection, dict):
         for var_name, err_val in collection.items():
             extracted.append(
                 cast(
                     dict[str, Any],
-                    sanitize_diagnostic_payload({"variable": str(var_name), "error": err_val}),
+                    sanitize_diagnostic_payload(
+                        {"variable": str(var_name), "error": err_val},
+                        registry=registry,
+                    ),
                 )
             )
     elif collection:
-        extracted.append({"error": sanitize_diagnostic_text(str(collection))})
+        extracted.append({"error": sanitize_diagnostic_text(str(collection), registry=registry)})
 
 
-def _extract_record_errors(status: JobStatus | Any) -> list[dict[str, Any]]:
+def _extract_record_errors(
+    status: JobStatus | Any,
+    *,
+    registry: Any = None,
+) -> list[dict[str, Any]]:
     """Extract sanitized per-record and variable-level error entries from a JobStatus results payload."""
-    results = getattr(status, "results", None)
+    from collections.abc import Mapping
+
+    if isinstance(status, (list, tuple)):
+        results: Any = list(status)
+    elif isinstance(status, Mapping) and "results" in status:
+        results = status.get("results")
+    else:
+        results = getattr(status, "results", None)
     extracted: list[dict[str, Any]] = []
     if isinstance(results, list):
         for item in results:
             if isinstance(item, dict) and JobStatus._item_has_error(item):
-                extracted.append(cast(dict[str, Any], sanitize_diagnostic_payload(item)))
+                extracted.append(
+                    cast(dict[str, Any], sanitize_diagnostic_payload(item, registry=registry))
+                )
     elif isinstance(results, dict):
         for list_key in ("records", "data", "items"):
             nested_records = results.get(list_key)
             if isinstance(nested_records, list):
                 for item in nested_records:
                     if isinstance(item, dict) and JobStatus._item_has_error(item):
-                        extracted.append(cast(dict[str, Any], sanitize_diagnostic_payload(item)))
+                        extracted.append(
+                            cast(
+                                dict[str, Any],
+                                sanitize_diagnostic_payload(item, registry=registry),
+                            )
+                        )
         for err_key in (
             "errors",
             "variableErrors",
@@ -206,10 +233,185 @@ def _extract_record_errors(status: JobStatus | Any) -> list[dict[str, Any]]:
             "validation_errors",
         ):
             if results.get(err_key):
-                _append_sanitized_error_collection(extracted, results.get(err_key))
+                _append_sanitized_error_collection(
+                    extracted,
+                    results.get(err_key),
+                    registry=registry,
+                )
         if not extracted and (results.get("error") or JobStatus._item_has_error(results)):
-            extracted.append(cast(dict[str, Any], sanitize_diagnostic_payload(results)))
+            extracted.append(
+                cast(dict[str, Any], sanitize_diagnostic_payload(results, registry=registry))
+            )
     return extracted
+
+
+def job_item_has_error(item: dict[str, Any]) -> bool:
+    """Return True when a job result item reports record-level or variable-level errors."""
+    return JobStatus._item_has_error(item)
+
+
+def extract_record_errors(
+    status: JobStatus | Any,
+    *,
+    registry: Any = None,
+) -> list[dict[str, Any]]:
+    """Extract sanitized per-record and variable-level error entries from a JobStatus."""
+    return _extract_record_errors(status, registry=registry)
+
+
+def format_record_error_item_detail(
+    sanitized_item: Any,
+    *,
+    registry: Any = None,
+) -> list[str]:
+    """Extract sanitized variable-level and record-level error detail strings from an item."""
+    from collections.abc import Mapping
+
+    if not isinstance(sanitized_item, Mapping):
+        return [sanitize_diagnostic_text(sanitized_item, registry=registry)]
+
+    parts: list[str] = []
+    for var_key in (
+        "variableErrors",
+        "variable_errors",
+        "fieldErrors",
+        "field_errors",
+        "validationErrors",
+        "validation_errors",
+    ):
+        raw_val = sanitized_item.get(var_key)
+        if not raw_val:
+            continue
+        if isinstance(raw_val, Mapping):
+            for v_name, v_err in raw_val.items():
+                parts.append(
+                    f"{sanitize_diagnostic_text(v_name, registry=registry)}: "
+                    f"{sanitize_diagnostic_text(v_err, registry=registry)}"
+                )
+        elif isinstance(raw_val, list):
+            for entry in raw_val:
+                if isinstance(entry, Mapping):
+                    v_name_raw = (
+                        entry.get("variable")
+                        or entry.get("variableName")
+                        or entry.get("variable_name")
+                        or entry.get("field")
+                        or entry.get("name")
+                    )
+                    v_msg_raw = (
+                        entry.get("error")
+                        or entry.get("message")
+                        or entry.get("description")
+                        or entry.get("detail")
+                        or entry
+                    )
+                    clean_msg = sanitize_diagnostic_text(v_msg_raw, registry=registry)
+                    if v_name_raw not in (None, ""):
+                        clean_name = sanitize_diagnostic_text(v_name_raw, registry=registry)
+                        parts.append(f"{clean_name}: {clean_msg}")
+                    else:
+                        parts.append(clean_msg)
+                elif entry is not None:
+                    parts.append(sanitize_diagnostic_text(entry, registry=registry))
+        else:
+            parts.append(sanitize_diagnostic_text(raw_val, registry=registry))
+
+    top_var = (
+        sanitized_item.get("variable")
+        or sanitized_item.get("variableName")
+        or sanitized_item.get("variable_name")
+    )
+    top_msg = (
+        sanitized_item.get("error")
+        or sanitized_item.get("message")
+        or sanitized_item.get("description")
+    )
+    if top_var not in (None, "") and top_msg not in (None, ""):
+        cand = (
+            f"{sanitize_diagnostic_text(top_var, registry=registry)}: "
+            f"{sanitize_diagnostic_text(top_msg, registry=registry)}"
+        )
+        if cand not in parts:
+            parts.append(cand)
+    elif top_msg not in (None, "") and not parts:
+        parts.append(sanitize_diagnostic_text(top_msg, registry=registry))
+
+    raw_errors = sanitized_item.get("errors")
+    if raw_errors and not parts:
+        if isinstance(raw_errors, list):
+            for err_entry in raw_errors:
+                if err_entry is not None:
+                    parts.append(sanitize_diagnostic_text(err_entry, registry=registry))
+        else:
+            parts.append(sanitize_diagnostic_text(raw_errors, registry=registry))
+
+    if not parts:
+        fallback = sanitized_item.get("status") or sanitized_item
+        parts.append(sanitize_diagnostic_text(fallback, registry=registry))
+    return parts
+
+
+def format_record_error_line(
+    item: Any,
+    *,
+    index: int = 1,
+    registry: Any = None,
+    preserve_ident_keys: bool = False,
+) -> str:
+    """Format a single sanitized ``Record (...): detail`` summary line from a record error entry."""
+    from collections.abc import Mapping
+
+    from imednet.utils.url import redact_sensitive_text
+
+    if isinstance(item, Mapping):
+        sanitized_item = cast(
+            dict[str, Any],
+            sanitize_diagnostic_payload(dict(item), registry=registry),
+        )
+        ident_parts: list[str] = []
+        if preserve_ident_keys:
+            for id_key in (
+                "recordId",
+                "record_id",
+                "subjectKey",
+                "subject_key",
+                "formKey",
+                "form_key",
+                "status",
+            ):
+                if id_key in sanitized_item and sanitized_item[id_key] not in (None, ""):
+                    clean_val = redact_sensitive_text(
+                        sanitize_diagnostic_text(sanitized_item[id_key], registry=registry)
+                    )
+                    ident_parts.append(f"{id_key}={clean_val}")
+        else:
+            for key_pair in (
+                ("recordId", "record_id"),
+                ("subjectKey", "subject_key"),
+                ("formKey", "form_key"),
+                ("status", "status"),
+            ):
+                canonical_label = key_pair[0]
+                raw_val = None
+                for k in key_pair:
+                    if k in sanitized_item and sanitized_item[k] not in (None, ""):
+                        raw_val = sanitized_item[k]
+                        break
+                if raw_val is not None:
+                    clean_val = redact_sensitive_text(
+                        sanitize_diagnostic_text(raw_val, registry=registry)
+                    )
+                    ident_parts.append(f"{canonical_label}={clean_val}")
+        detail_parts = [
+            redact_sensitive_text(part)
+            for part in format_record_error_item_detail(sanitized_item, registry=registry)
+        ]
+        detail_str = "; ".join(detail_parts)
+        prefix = f"Record ({', '.join(ident_parts)})" if ident_parts else f"Record #{index}"
+        return redact_sensitive_text(" ".join(f"{prefix}: {detail_str}".splitlines()))
+
+    clean_scalar = redact_sensitive_text(sanitize_diagnostic_text(item, registry=registry))
+    return redact_sensitive_text(" ".join(f"Record #{index}: {clean_scalar}".splitlines()))
 
 
 def _is_fetchable_result_url(url: Any) -> bool:
@@ -220,6 +422,11 @@ def _is_fetchable_result_url(url: Any) -> bool:
     if not stripped:
         return False
     return not (stripped.startswith("<") and stripped.endswith(">"))
+
+
+def is_fetchable_result_url(url: Any) -> bool:
+    """Return True when ``resultUrl`` is a non-empty, non-placeholder string."""
+    return _is_fetchable_result_url(url)
 
 
 def _format_job_failure_details(
@@ -441,6 +648,66 @@ def fetch_terminal_job_result(
     )
     try:
         res = fetch_result(cast(str, result_url))
+        return _attach_fetched_result(status, res)
+    except Exception as exc:
+        _raise_fetch_result_error(resolved_batch_id, status, exc)
+
+
+def resolve_async_sdk_result_fetcher(sdk: Any) -> Callable[[str], Awaitable[Any]] | None:
+    """Resolve an asynchronous ``resultUrl`` fetcher callable from an async SDK or endpoint double."""
+    from unittest.mock import NonCallableMock
+
+    from imednet.endpoints.jobs import AsyncJobsEndpoint
+
+    if isinstance(sdk, NonCallableMock):
+        jobs = (
+            getattr(sdk, "jobs", None)
+            if "jobs" in vars(sdk) or "jobs" in getattr(sdk, "_mock_children", {})
+            else None
+        )
+    else:
+        try:
+            jobs = getattr(sdk, "jobs")  # noqa: B009
+        except AttributeError:
+            jobs = None
+    if isinstance(jobs, AsyncJobsEndpoint):
+        return jobs.fetch_result
+    if jobs is not None:
+        if isinstance(jobs, NonCallableMock):
+            has_fetch = "fetch_result" in vars(jobs) or "fetch_result" in getattr(
+                jobs, "_mock_children", {}
+            )
+            fetch_fn = getattr(jobs, "fetch_result", None) if has_fetch else None
+        else:
+            try:
+                fetch_fn = getattr(jobs, "fetch_result")  # noqa: B009
+            except AttributeError:
+                fetch_fn = None
+        if callable(fetch_fn):
+            return cast(Callable[[str], Awaitable[Any]], fetch_fn)
+    return None
+
+
+async def fetch_terminal_job_result_async(
+    status: JobStatus | Any,
+    fetch_result: Callable[[str], Awaitable[Any]] | None,
+    *,
+    batch_id: str | None = None,
+) -> JobStatus | Any:
+    """Asynchronously fetch and attach ``resultUrl`` output for a terminal ``Job`` status."""
+    if not getattr(status, "is_terminal", False) or not callable(fetch_result):
+        return status
+    if getattr(status, "results", None) is not None:
+        return status
+    result_url = getattr(status, "result_url", None)
+    if not _is_fetchable_result_url(result_url):
+        return status
+
+    resolved_batch_id = batch_id or str(
+        getattr(status, "batch_id", getattr(status, "batchId", "unknown"))
+    )
+    try:
+        res = await fetch_result(cast(str, result_url))
         return _attach_fetched_result(status, res)
     except Exception as exc:
         _raise_fetch_result_error(resolved_batch_id, status, exc)

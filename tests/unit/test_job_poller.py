@@ -917,3 +917,93 @@ async def test_job_poller_and_async_poller_isolate_terminal_cache_across_studies
     assert ares_a_stale.job_id == "AJA-1"
     assert async_poller._terminal_states[("STUDY_A", "BATCH-1")].job_id == "AJA-1"
     assert async_poller._terminal_states[("STUDY_B", "BATCH-1")].job_id == "AJB-1"
+
+
+@pytest.mark.asyncio
+async def test_spi_job_result_helpers_and_async_result_resolution():
+    """Verify SPI exports for job_item_has_error, extract_record_errors, and fetch_terminal_job_result_async."""
+    from imednet.spi.utils import (
+        build_study_sensitivity_registry,
+        extract_record_errors,
+        fetch_terminal_job_result_async,
+        format_record_error_line,
+        is_fetchable_result_url,
+        job_item_has_error,
+        resolve_async_sdk_result_fetcher,
+    )
+
+    assert is_fetchable_result_url("https://edc.example.test/jobs/B1/results") is True
+    assert is_fetchable_result_url("/api/v1/edc/studies/S1/jobs/B1/results") is True
+    assert is_fetchable_result_url("   ") is False
+    assert is_fetchable_result_url(None) is False
+
+    rej_item = {
+        "subjectKey": "SUBJ-1",
+        "formKey": "F_AE",
+        "status": "REJECTED",
+        "customChart": "CHART-SECRET-42",
+        "error": "Edit check failed for customChart=CHART-SECRET-42 api_key=sk-raw-1",  # pragma: allowlist secret
+    }
+    var_err_item = {
+        "subject_key": "SUBJ-2",
+        "form_key": "F_VS",
+        "status": "COMPLETED",
+        "variableErrors": [{"variable": "V_TEMP", "message": "Must be <= 42.0"}],
+    }
+    ok_item = {"subjectKey": "SUBJ-3", "formKey": "F_VS", "status": "SUCCESS"}
+
+    assert job_item_has_error(rej_item) is True
+    assert job_item_has_error(var_err_item) is True
+    assert job_item_has_error(ok_item) is False
+
+    # Single-dict results with REJECTED or variableErrors increment JobStatus.failed_records
+    single_dict_job = JobStatus(
+        batchId="B-SINGLE-DICT",
+        state="COMPLETED",
+        results={"status": "COMPLETED", "variableErrors": [{"variable": "V1", "message": "Bad"}]},
+    )
+    assert single_dict_job.failed_records == 1
+    assert single_dict_job.is_successful is False
+
+    reg = build_study_sensitivity_registry({"customChart"})
+    errs = extract_record_errors([rej_item, var_err_item, ok_item], registry=reg)
+    assert len(errs) == 2
+    detail_0 = format_record_error_line(rej_item, registry=reg)
+    detail_1 = format_record_error_line(var_err_item, registry=reg)
+    assert "subjectKey=SUBJ-1" in detail_0
+    assert "formKey=F_AE" in detail_0
+    assert "CHART-SECRET-42" not in detail_0
+    assert "sk-raw-1" not in detail_0
+    assert "subjectKey=SUBJ-2" in detail_1
+    assert "V_TEMP: Must be <= 42.0" in detail_1
+
+    class _CustomAsyncFacade:
+        def __init__(self) -> None:
+            self.jobs = self
+            self.calls: list[str] = []
+
+        def __getattr__(self, name: str):
+            if name.startswith("_"):
+                raise AssertionError(f"Forbidden private probe: {name}")
+            raise AttributeError(name)
+
+        async def fetch_result(self, url: str):
+            self.calls.append(url)
+            return [rej_item, var_err_item, ok_item]
+
+    facade = _CustomAsyncFacade()
+    fetcher = resolve_async_sdk_result_fetcher(facade)
+    assert fetcher is not None
+
+    unresolved = JobStatus(
+        batchId="B-ASYNC-RES",
+        state="COMPLETED",
+        resultUrl="https://edc.example.test/jobs/B-ASYNC-RES/results",
+    )
+    resolved = await fetch_terminal_job_result_async(unresolved, fetcher)
+    assert facade.calls == ["https://edc.example.test/jobs/B-ASYNC-RES/results"]
+    assert resolved is unresolved
+    assert resolved.results == [rej_item, var_err_item, ok_item]
+    assert resolved.failed_records == 2
+    assert resolved.total_records == 3
+    assert resolved.is_successful is False
