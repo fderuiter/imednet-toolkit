@@ -14,21 +14,28 @@ SchemaCache vs. DataDictionary
 ------------------------------
 
 ``SchemaCache`` and ``DataDictionary`` enforce different scopes of Study metadata checks
-because the REST ``/forms`` and ``/variables`` endpoints expose Form identifiers, scalar
-Variable types, ``required`` policies, and ``deleted`` / ``disabled`` retirement metadata,
-whereas a :doc:`Data Dictionary </how-to/data_dictionary>` additionally carries Choice
-codelists, numeric and length bounds, CDISC ODM ``<RangeCheck>`` definitions, and conditional
-XML business logic rules.
+because the REST ``/forms`` endpoint exposes ``formId``, ``formKey``, and soft-deleted Form
+status (``disabled``), while the REST ``/variables`` endpoint exposes 17 structural Variable
+attributes (including ``variableType`` and ``deleted`` / ``disabled`` retirement metadata)
+without exposing ``required`` policies, Choice codelists, numeric or length bounds, or
+conditional XML rules. By contrast, an offline :doc:`Data Dictionary </how-to/data_dictionary>`
+(CSV, CDISC ODM XML, or REDCap CSV) carries ``required`` policies, Choice codelists, numeric
+and length bounds, CDISC ODM ``<RangeCheck>`` definitions, and conditional XML business logic
+rules.
 
-When :func:`~imednet.validation.cache.validate_record_data` receives a
+When :func:`~imednet.validation.cache.validate_record_data` or
+:func:`~imednet.validation.cache.validate_record_entry` receives a REST-hydrated
 :class:`~imednet.validation.cache.BaseSchemaCache` instance (:class:`~imednet.validation.cache.SchemaCache`
-or :class:`~imednet.validation.cache.AsyncSchemaCache`), it verifies Form existence, rejects
-unknown Variable names, blocks scalar and nested ``***MASKED***`` PHI sentinels
-(``rule_id="masked_phi"``) before type checks, validates scalar Variable types across both
-active and retired Variables, and enforces active Required Variable policies (``Yes`` and
-``Auto Query``)—skipping only Choice membership, numeric/length and ODM ``<RangeCheck>``
-bounds, and XML edit checks. Passing a ``DataDictionary`` executes the full constraint and
-rule pipeline:
+or :class:`~imednet.validation.cache.AsyncSchemaCache`), it verifies Form existence (including
+active zero-Variable Forms hydrated from ``/forms``), rejects new Record writes targeting
+soft-deleted Forms where ``Form.disabled`` is ``True`` (``rule_id="disabled_form"``) while
+permitting updates to existing Records, rejects unknown Variable names, blocks scalar and
+nested ``***MASKED***`` PHI sentinels (``rule_id="masked_phi"``) before type checks, and
+validates scalar Variable types across both active and retired Variables. Because REST
+``/variables`` omits ``required`` attributes, ``BaseSchemaCache`` evaluates Required Variable
+policies (``Yes`` and ``Auto Query``) only when offline callers explicitly pass ``required``
+metadata via ``SchemaCache.populate``. Passing an offline ``DataDictionary`` executes the full
+Study constraint and rule pipeline:
 
 .. list-table:: Validation Coverage by Schema Implementation
    :header-rows: 1
@@ -37,7 +44,10 @@ rule pipeline:
    * - Check
      - ``SchemaCache`` / ``AsyncSchemaCache``
      - ``DataDictionary``
-   * - Form existence & ``formId`` to ``formKey`` resolution
+   * - Form existence (including zero-Variable Forms) & ``formId`` to ``formKey`` resolution
+     - Enforced
+     - Enforced
+   * - Soft-deleted Form rejection on new Record writes (``Form.disabled``, ``rule_id="disabled_form"``)
      - Enforced
      - Enforced
    * - Unknown Variable detection on Form
@@ -50,17 +60,17 @@ rule pipeline:
      - Enforced
      - Enforced
    * - Required Variable policies (``Yes`` raises error; ``Auto Query`` logs warning) on active Variables
-     - Enforced
-     - Enforced
+     - Offline ``populate()`` only (not exposed by REST ``/variables``)
+     - Enforced (offline CSV / ODM XML / REDCap)
    * - Choice codelist membership (``Radio``, ``Single Select``, ``Multi Select``, ``Checkbox``, ``Yes/No``)
      - Skipped
-     - Enforced
+     - Enforced (offline CSV / ODM XML / REDCap)
    * - Numeric (``minValue`` / ``maxValue``), text length (``minLength`` / ``maxLength``), & CDISC ODM :class:`~imednet.datadict.RangeCheckConstraint` bounds
      - Skipped
-     - Enforced
+     - Enforced (offline CSV / ODM XML / REDCap)
    * - Conditional XML business logic rules via :class:`~imednet.datadict.logic.LogicTreeEvaluator`
      - Skipped
-     - Enforced
+     - Enforced (offline CSV / ODM XML)
 
 Masked PHI Sentinels and Retired Variables
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -75,8 +85,13 @@ Study.
 When hydrating :class:`~imednet.validation.cache.BaseSchemaCache`, Variables marked
 ``deleted`` or ``disabled`` are stored in ``_retired_form_variables`` (while still registering
 the Form in ``_known_forms`` and preserving ``formId`` to ``formKey`` links, even when every
-Variable on a Form is retired). During validation:
+Variable on a Form is retired), and soft-deleted Forms (``Form.disabled``) are tracked in
+``_disabled_forms``. During validation:
 
+* Submitting a new Record payload (without an existing ``recordId``, ``recordOid``, or
+  ``visitId``) to a ``disabled`` Form fails immediately with ``rule_id="disabled_form"``,
+  whereas updates to existing Records and historical export quality gates continue to resolve
+  and validate the Form.
 * Omitting a ``deleted`` or ``disabled`` Variable never triggers ``required`` or
   ``required_auto_query`` issues, even if the historical Variable metadata declared
   ``required=True`` or ``required="Yes"``.
@@ -89,13 +104,15 @@ API-Backed Type Checks (``SchemaValidator``)
 
 When no offline Data Dictionary is supplied, :class:`~imednet.validation.cache.SchemaValidator`
 and :class:`~imednet.validation.cache.AsyncSchemaValidator` manage a ``SchemaCache`` or
-``AsyncSchemaCache`` backed by :class:`~imednet.endpoints.forms.FormsEndpoint` and
-:class:`~imednet.endpoints.variables.VariablesEndpoint`. If Variable metadata for a Form is
-not yet cached, the validator refreshes it from the API on demand.
+``AsyncSchemaCache`` hydrated from both :class:`~imednet.endpoints.forms.FormsEndpoint`
+(``get_forms``) and :class:`~imednet.endpoints.variables.VariablesEndpoint`
+(``get_variables``). If Form or Variable metadata for a Study Form is not yet cached, the
+validator refreshes both endpoints from the API on demand so active zero-Variable Forms and
+soft-deleted ``disabled`` Forms are registered alongside Variable types.
 
-:class:`~imednet.validation.cache.BaseSchemaCache` partitions cached Variable definitions by
-``(study_key, form_key)`` and Form ID resolutions by ``(study_key, form_id)``, so
-multi-Study validators and workflows can validate Studies that share identical ``formKey``
+:class:`~imednet.validation.cache.BaseSchemaCache` partitions cached Form and Variable
+definitions by ``(study_key, form_key)`` and Form ID resolutions by ``(study_key, form_id)``,
+so multi-Study validators and workflows can validate Studies that share identical ``formKey``
 or ``formId`` values without cross-Study cache collisions.
 
 The diagram below outlines the API-backed ``SchemaValidator`` flow.

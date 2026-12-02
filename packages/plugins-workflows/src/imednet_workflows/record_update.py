@@ -140,11 +140,12 @@ class _RecordUpdateBase:
         form_ids: list[Any],
     ) -> bool:
         """Return True if any explicit form key or form ID for ``study_key`` is missing from ``cache``."""
-        if any(not cache.variables_for_form(fk, study_key=study_key) for fk in explicit_form_keys):
+        study_forms = cache.forms_for_study(study_key)
+        if any(fk not in study_forms for fk in explicit_form_keys):
             return True
         for fid in form_ids:
             resolved = cache.form_key_from_id(fid, study_key=study_key)
-            if not resolved or not cache.variables_for_form(resolved, study_key=study_key):
+            if not resolved or resolved not in study_forms:
                 return True
         return False
 

@@ -451,3 +451,319 @@ def test_multi_study_schema_validator_isolates_colliding_form_keys_and_ids(
         cache.variables_for_form("DM")
     with pytest.raises(ValidationError, match="Ambiguous form ID"):
         cache.form_key_from_id(101)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_schema_cache_and_validator_hydrate_zero_variable_forms(async_mode: bool) -> None:
+    """SchemaCache and SchemaValidator register active zero-Variable Forms by formKey and formId."""
+    from imednet.models.forms import Form
+    from imednet.validation.cache import (
+        AsyncSchemaCache,
+        SchemaCache,
+        validate_record_data,
+        validate_record_entry,
+    )
+
+    consent_form = Form.model_validate(
+        {
+            "studyKey": "STUDY",
+            "formId": 301,
+            "formKey": "F_CONSENT",
+            "formName": "Informed Consent",
+            "disabled": False,
+        }
+    )
+
+    if async_mode:
+        async_cache = AsyncSchemaCache()
+
+        async def _async_forms_list(**kwargs: object):
+            assert kwargs.get("study_key") == "STUDY"
+            yield consent_form
+
+        async def _async_vars_list(**kwargs: object):
+            assert kwargs.get("study_key") == "STUDY"
+            if False:
+                yield None
+
+        forms_ep = MagicMock(list=MagicMock(side_effect=_async_forms_list))
+        vars_ep = MagicMock(list=MagicMock(side_effect=_async_vars_list))
+        asyncio.run(async_cache.refresh(forms_ep, vars_ep, "STUDY"))
+        assert async_cache.form_key_from_id(301, study_key="STUDY") == "F_CONSENT"
+        assert "F_CONSENT" in async_cache.forms_for_study("STUDY")
+        validate_record_data(async_cache, "F_CONSENT", {}, study_key="STUDY")
+        validate_record_entry(async_cache, {"formId": 301, "data": {}}, study_key="STUDY")
+
+        sdk = MagicMock()
+        sdk.get_forms = AsyncMock(return_value=[consent_form])
+        sdk.get_variables = AsyncMock(return_value=[])
+        validator = AsyncSchemaValidator(sdk)  # type: ignore[assignment]
+        asyncio.run(validator.validate_record("STUDY", {"formKey": "F_CONSENT", "data": {}}))
+        asyncio.run(validator.validate_record("STUDY", {"formId": 301, "data": {}}))
+        sdk.get_forms.assert_awaited_once_with(study_key="STUDY")
+        sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
+
+        with pytest.raises(ValidationError, match="Unknown variables for form F_CONSENT: EXTRA"):
+            asyncio.run(
+                validator.validate_record("STUDY", {"formKey": "F_CONSENT", "data": {"EXTRA": 1}})
+            )
+    else:
+        sync_cache = SchemaCache()
+        forms_ep = MagicMock()
+        forms_ep.list.return_value = [consent_form]
+        vars_ep = MagicMock()
+        vars_ep.list.return_value = []
+        sync_cache.refresh(forms_ep, vars_ep, "STUDY")
+        forms_ep.list.assert_called_once_with(study_key="STUDY")
+        vars_ep.list.assert_called_once_with(study_key="STUDY")
+        assert sync_cache.form_key_from_id(301, study_key="STUDY") == "F_CONSENT"
+        assert "F_CONSENT" in sync_cache.forms_for_study("STUDY")
+        validate_record_data(sync_cache, "F_CONSENT", {}, study_key="STUDY")
+        validate_record_entry(sync_cache, {"formId": 301, "data": {}}, study_key="STUDY")
+
+        sdk = MagicMock()
+        sdk.get_forms.return_value = [consent_form]
+        sdk.get_variables.return_value = []
+        validator = SchemaValidator(sdk)  # type: ignore[assignment]
+        validator.validate_record("STUDY", {"formKey": "F_CONSENT", "data": {}})
+        validator.validate_record("STUDY", {"formId": 301, "data": {}})
+        sdk.get_forms.assert_called_once_with(study_key="STUDY")
+        sdk.get_variables.assert_called_once_with(study_key="STUDY")
+
+        with pytest.raises(ValidationError, match="Unknown variables for form F_CONSENT: EXTRA"):
+            validator.validate_record("STUDY", {"formKey": "F_CONSENT", "data": {"EXTRA": 1}})
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_disabled_form_rejects_new_records_and_allows_existing_updates(async_mode: bool) -> None:
+    """Disabled Forms fail new Record writes with rule_id='disabled_form' and allow updates."""
+    from imednet.models.forms import Form
+    from imednet.models.jobs import Job
+    from imednet_workflows.record_update import AsyncRecordUpdateWorkflow, RecordUpdateWorkflow
+
+    retired_form = Form.model_validate(
+        {
+            "studyKey": "STUDY",
+            "formId": 404,
+            "formKey": "F_RETIRED",
+            "formName": "Retired Instrument",
+            "disabled": True,
+        }
+    )
+    active_var = Variable(
+        studyKey="STUDY",
+        variable_name="SCORE",
+        variable_type="integer",
+        form_id=404,
+        form_key="F_RETIRED",
+    )
+
+    sdk = MagicMock()
+    job = Job.model_validate({"jobId": "job-1", "batchId": "batch-1", "state": "OPEN"})
+    if async_mode:
+        sdk.get_forms = AsyncMock(return_value=[retired_form])
+        sdk.get_variables = AsyncMock(return_value=[active_var])
+        sdk.create_record = AsyncMock(return_value=job)
+        validator = AsyncSchemaValidator(sdk)  # type: ignore[assignment]
+
+        with pytest.raises(ValidationError, match="Form F_RETIRED is disabled"):
+            asyncio.run(validator.validate_record("STUDY", {"formId": 404, "data": {"SCORE": 10}}))
+
+        report = asyncio.run(
+            validator.validate_batch(
+                "STUDY",
+                [{"formId": 404, "data": {"SCORE": 10}}],
+                collect_errors=True,
+            )
+        )
+        assert not report.is_valid
+        assert report.errors[0].rule_id == "disabled_form"
+        assert report.errors[0].form_key == "F_RETIRED"
+
+        # Existing record updates via recordId, recordOid, and visitId remain permitted
+        asyncio.run(
+            validator.validate_record(
+                "STUDY", {"recordId": 9001, "formId": 404, "data": {"SCORE": 10}}
+            )
+        )
+        asyncio.run(
+            validator.validate_record(
+                "STUDY", {"recordOid": "OID-9", "formKey": "F_RETIRED", "data": {"SCORE": 10}}
+            )
+        )
+        asyncio.run(
+            validator.validate_record(
+                "STUDY", {"visitId": 77, "formKey": "F_RETIRED", "data": {"SCORE": 10}}
+            )
+        )
+
+        wf = AsyncRecordUpdateWorkflow(sdk)
+        wf_summary = asyncio.run(
+            wf.create_or_update_records_batch(
+                "STUDY",
+                [{"formKey": "F_RETIRED", "data": {"SCORE": 10}}],
+                dry_run=True,
+                collect_errors=True,
+            )
+        )
+        assert wf_summary.validation_report is not None
+        assert wf_summary.validation_report.errors[0].rule_id == "disabled_form"
+    else:
+        from imednet import ImednetSDK
+
+        sync_sdk = MagicMock(spec=ImednetSDK)
+        sync_sdk.get_forms.return_value = [retired_form]
+        sync_sdk.get_variables.return_value = [active_var]
+        sync_sdk.create_record.return_value = job
+        validator = SchemaValidator(sync_sdk)
+
+        with pytest.raises(ValidationError, match="Form F_RETIRED is disabled"):
+            validator.validate_record("STUDY", {"formId": 404, "data": {"SCORE": 10}})
+
+        report = validator.validate_batch(
+            "STUDY",
+            [{"formId": 404, "data": {"SCORE": 10}}],
+            collect_errors=True,
+        )
+        assert not report.is_valid
+        assert report.errors[0].rule_id == "disabled_form"
+        assert report.errors[0].form_key == "F_RETIRED"
+
+        validator.validate_record("STUDY", {"recordId": 9001, "formId": 404, "data": {"SCORE": 10}})
+        validator.validate_record(
+            "STUDY", {"recordOid": "OID-9", "formKey": "F_RETIRED", "data": {"SCORE": 10}}
+        )
+        validator.validate_record(
+            "STUDY", {"visitId": 77, "formKey": "F_RETIRED", "data": {"SCORE": 10}}
+        )
+
+        wf = RecordUpdateWorkflow(sync_sdk)
+        wf_dry = wf.create_or_update_records_batch(
+            "STUDY",
+            [{"formKey": "F_RETIRED", "data": {"SCORE": 10}}],
+            dry_run=True,
+        )
+        assert wf_dry.validation_report is not None
+        assert wf_dry.validation_report.errors[0].rule_id == "disabled_form"
+
+        with pytest.raises(ValidationError, match="Form F_RETIRED is disabled"):
+            wf.create_or_update_records(
+                "STUDY",
+                [{"formKey": "F_RETIRED", "data": {"SCORE": 10}}],
+            )
+        sync_sdk.create_record.assert_not_called()
+
+
+def test_record_update_workflow_avoids_repeat_refresh_on_cached_zero_variable_form() -> None:
+    """RecordUpdateWorkflow refreshes only once for active zero-Variable Forms."""
+    from imednet import ImednetSDK
+    from imednet.models.forms import Form
+    from imednet.models.jobs import Job
+    from imednet_workflows.record_update import RecordUpdateWorkflow
+
+    zero_var_form = Form.model_validate(
+        {
+            "studyKey": "STUDY",
+            "formId": 555,
+            "formKey": "F_CONSENT",
+            "formName": "Consent",
+            "disabled": False,
+        }
+    )
+    sdk = MagicMock(spec=ImednetSDK)
+    sdk.get_forms.return_value = [zero_var_form]
+    sdk.get_variables.return_value = []
+    sdk.create_record.return_value = Job.model_validate(
+        {"jobId": "j-1", "batchId": "b-1", "state": "OPEN"}
+    )
+
+    wf = RecordUpdateWorkflow(sdk)
+    wf.create_or_update_records_batch("STUDY", [{"formKey": "F_CONSENT", "data": {}}], dry_run=True)
+    wf.create_or_update_records_batch("STUDY", [{"formId": 555, "data": {}}], dry_run=True)
+
+    sdk.get_forms.assert_called_once_with(study_key="STUDY")
+    sdk.get_variables.assert_called_once_with(study_key="STUDY")
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("prefetched", [False, True])
+def test_quality_gates_retain_zero_variable_and_historical_disabled_forms(
+    async_mode: bool, prefetched: bool
+) -> None:
+    """apply_quality_gate and async_apply_quality_gate retain valid zero-var and retired records."""
+    from imednet.integrations.sink_base import (
+        SinkConfig,
+        apply_quality_gate,
+        async_apply_quality_gate,
+    )
+    from imednet.models.forms import Form
+
+    forms = [
+        Form.model_validate(
+            {
+                "studyKey": "STUDY",
+                "formId": 10,
+                "formKey": "F_CONSENT",
+                "formName": "Consent",
+                "disabled": False,
+            }
+        ),
+        Form.model_validate(
+            {
+                "studyKey": "STUDY",
+                "formId": 20,
+                "formKey": "F_OLD_VS",
+                "formName": "Historical Vitals",
+                "disabled": True,
+            }
+        ),
+    ]
+    variables = [
+        Variable(
+            studyKey="STUDY",
+            variable_name="HR",
+            variable_type="integer",
+            form_id=20,
+            form_key="F_OLD_VS",
+        )
+    ]
+    records = [
+        {"record_id": 1, "form_key": "F_CONSENT", "record_data": {}},
+        {"record_id": 2, "form_id": 20, "record_data": {"HR": 72}},
+        {"record_id": 3, "form_key": "F_UNKNOWN", "record_data": {}},
+    ]
+    cfg = SinkConfig("STUDY", quality_gate_enabled=True, min_schema_readiness_score=80.0)
+
+    if async_mode:
+        sdk = MagicMock()
+        sdk.get_forms = AsyncMock(return_value=forms)
+        sdk.get_variables = AsyncMock(return_value=variables)
+
+        async def _collect() -> list[dict[str, object]]:
+            gate_iter = async_apply_quality_gate(
+                sdk,
+                "STUDY",
+                records,
+                cfg,
+                variables=variables if prefetched else None,
+                forms=forms if prefetched else None,
+            )
+            return [r async for r in gate_iter]
+
+        kept = asyncio.run(_collect())
+    else:
+        sdk = MagicMock()
+        sdk.get_forms.return_value = forms
+        sdk.get_variables.return_value = variables
+        kept = list(
+            apply_quality_gate(
+                sdk,
+                "STUDY",
+                records,
+                cfg,
+                variables=variables if prefetched else None,
+                forms=forms if prefetched else None,
+            )
+        )
+
+    assert [r["record_id"] for r in kept] == [1, 2]

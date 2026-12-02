@@ -1828,10 +1828,14 @@ def _populate_quality_gate_schema(
     forms: Iterable[Any] | None,
 ) -> None:
     """Populate a SchemaCache / AsyncSchemaCache from explicit ``variables`` and ``forms``."""
+    forms_list = list(forms) if forms is not None else None
     form_key_by_id: dict[int, str] = {}
-    for form in forms or ():
-        fid = getattr(form, "form_id", None)
-        fk_val = getattr(form, "form_key", None)
+    for form in forms_list or ():
+        fid = getattr(form, "form_id", getattr(form, "formId", None))
+        fk_val = getattr(form, "form_key", getattr(form, "formKey", None))
+        if isinstance(form, Mapping):
+            fid = form.get("form_id") if form.get("form_id") is not None else form.get("formId")
+            fk_val = form.get("form_key") or form.get("formKey")
         if (
             isinstance(fid, int)
             and not isinstance(fid, bool)
@@ -1856,7 +1860,7 @@ def _populate_quality_gate_schema(
                 prepared_var = cloned
         prepared_vars.append(prepared_var)
 
-    schema.populate(prepared_vars, study_key=study_key)
+    schema.populate(prepared_vars, study_key=study_key, forms=forms_list)
     for fid, fk_val in form_key_by_id.items():
         schema._form_id_to_key[(study_key, fid)] = fk_val
 

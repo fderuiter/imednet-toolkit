@@ -3802,6 +3802,14 @@ _STALE_SCHEMA_CACHE_SUBSTRINGS: tuple[tuple[str, str], ...] = (
         "SchemaCache basic scalar types only claim",
         "which only checks form existence, unknown variables, and basic scalar types",
     ),
+    (
+        "REST endpoints expose required policies claim",
+        "endpoints expose form identifiers, scalar variable types, ``required`` policies",
+    ),
+    (
+        "REST-hydrated BaseSchemaCache enforces Required Variable checks claim",
+        "hydrated from rest ``/forms`` and ``/variables`` endpoints, it enforces structural, phi-sentinel, scalar type, and required variable checks",
+    ),
 )
 
 
@@ -3816,20 +3824,25 @@ def _find_stale_schema_cache_claims(guide_text: str) -> list[str]:
     lines = guide_text.splitlines()
     for idx, line in enumerate(lines):
         norm_line = " ".join(line.strip().split()).lower()
-        if (
-            norm_line.startswith("* - required variable policies")
-            and idx + 1 < len(lines)
-            and " ".join(lines[idx + 1].strip().split()).lower().startswith("- skipped")
-        ):
-            claims.append("Required Variable policies marked Skipped in coverage table")
-            break
+        if norm_line.startswith("* - required variable policies") and idx + 1 < len(lines):
+            next_cell = " ".join(lines[idx + 1].strip().split()).lower()
+            if next_cell == "- enforced":
+                claims.append(
+                    "Required Variable policies marked unconditionally Enforced in coverage table"
+                )
+                break
+            if next_cell == "- skipped":
+                claims.append("Required Variable policies marked Skipped in coverage table")
+                break
 
     idx = 0
     while idx < len(lines):
         raw_line = lines[idx]
         stripped = raw_line.lstrip(" \t")
         norm_line = " ".join(stripped.split()).lower()
-        if norm_line.startswith("- **skipped by**"):
+        is_enforced_bullet = norm_line.startswith("- **enforced by**")
+        is_skipped_bullet = norm_line.startswith("- **skipped by**")
+        if is_enforced_bullet or is_skipped_bullet:
             bullet_indent = len(raw_line) - len(stripped)
             bullet_parts = [norm_line]
             idx += 1
@@ -3843,7 +3856,19 @@ def _find_stale_schema_cache_claims(guide_text: str) -> list[str]:
                     break
                 bullet_parts.append(" ".join(cont_stripped.split()).lower())
                 idx += 1
-            if "required variable" in " ".join(bullet_parts):
+            joined_bullet = " ".join(bullet_parts)
+            if is_enforced_bullet and (
+                "required variable" in joined_bullet and "populate" not in joined_bullet
+            ):
+                claims.append(
+                    "Enforced by bullet claiming REST-hydrated BaseSchemaCache enforces Required Variable policies"
+                )
+                break
+            if is_skipped_bullet and (
+                "required variable" in joined_bullet
+                and "/variables" not in joined_bullet
+                and "rest" not in joined_bullet
+            ):
                 claims.append("Skipped by bullet listing Required Variable policies")
                 break
         else:
@@ -3942,6 +3967,8 @@ def check_clinical_guides_parity(repo_root: Path | None = None) -> bool:
         f"``{MASKED_SENTINEL}``",
         "masked_phi",
         "``_retired_form_variables``",
+        "``_disabled_forms``",
+        "disabled_form",
         "``deleted``",
         "``disabled``",
     ):
