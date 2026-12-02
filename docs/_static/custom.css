@@ -632,19 +632,33 @@ body[data-theme="dark"] .role-card:hover {
     color: var(--color-brand-btn-text, #ffffff);
 }
 
-.thebelab-cell {
+.thebelab-cell,
+div.thebelab-cell,
+div[class^="highlight-"].thebelab-cell,
+div[class*=" highlight-"].thebelab-cell {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
     border: 1px solid var(--color-background-border, #e1e4e8);
-    border-radius: 6px;
+    border-radius: 8px;
     background-color: var(--color-background-secondary, #f6f8fa);
     padding: 0.75rem;
     margin: 1.25rem 0;
 }
 
+.thebelab-cell > .highlight {
+    display: none;
+}
+
 .thebelab-input {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
     margin-bottom: 0.5rem;
 }
 
 .thebe-editor {
+    display: block;
     width: 100%;
     box-sizing: border-box;
     font-family: var(--font-stack--monospace, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace);
@@ -654,7 +668,7 @@ body[data-theme="dark"] .role-card:hover {
     color: var(--color-code-foreground, #24292f);
     border: 1px solid var(--color-background-border, #d0d7de);
     border-radius: 6px;
-    padding: 0.75rem;
+    padding: 0.625rem 0.75rem;
     resize: vertical;
 }
 
@@ -670,8 +684,11 @@ body[data-theme="dark"] .role-card:hover {
 
 .thebelab-controls {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
+    width: 100%;
+    box-sizing: border-box;
     margin-top: 0.5rem;
     margin-bottom: 0.5rem;
 }
@@ -692,25 +709,44 @@ body[data-theme="dark"] .role-card:hover {
 .thebelab-run-button:disabled,
 .thebelab-button.thebelab-run-button:disabled {
     opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.thebelab-run-button[data-runtime-status="loading"]:disabled,
+.thebelab-button.thebelab-run-button[data-runtime-status="loading"]:disabled {
     cursor: wait;
 }
 
 .thebelab-clear-button:hover,
-.thebelab-button.thebelab-clear-button:hover:not(:disabled) {
-    background-color: var(--color-background-secondary, #f6f8fa);
+.thebelab-button.thebelab-clear-button:hover:not(:disabled),
+.thebelab-reset-button:hover,
+.thebelab-button.thebelab-reset-button:hover:not(:disabled),
+.thebelab-copy-button:hover,
+.thebelab-button.thebelab-copy-button:hover:not(:disabled) {
+    background-color: var(--color-background-hover, var(--color-background-secondary, #f6f8fa));
     color: var(--color-foreground-primary, #24292f);
 }
 
 .thebelab-cell-status {
+    margin-left: auto;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 0.8125rem;
     color: var(--color-foreground-muted, #57606a);
     font-style: italic;
 }
 
 .thebelab-output {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
     margin-top: 0.75rem;
     border-top: 1px solid var(--color-background-border, #e1e4e8);
     padding-top: 0.5rem;
+}
+
+.thebelab-output:has(.thebe-output-area:empty) {
+    display: none;
 }
 
 .thebe-output-area pre {
@@ -723,10 +759,16 @@ body[data-theme="dark"] .role-card:hover {
     word-break: break-word;
 }
 
+.thebe-log {
+    background-color: var(--color-code-background, #f6f8fa);
+    color: var(--color-foreground-secondary, #57606a);
+    border-left: 3px solid var(--color-foreground-muted, #64748b);
+}
+
 .thebe-stdout {
     background-color: var(--color-code-background, #f6f8fa);
     color: var(--color-code-foreground, #24292f);
-    border-left: 3px solid #2da44e;
+    border-left: 3px solid var(--color-status-success, #2da44e);
 }
 
 .thebe-stderr {
@@ -2204,10 +2246,32 @@ img.toggler:focus-visible,
     .badge-warning,
     .badge-neutral,
     .crf-badge-required,
-    .crf-badge-optional,
-    .thebe-stderr {
+    .crf-badge-optional {
         background-color: var(--color-background-primary) !important;
         border: 1px solid currentColor !important;
+    }
+
+    .thebe-log,
+    .thebe-stdout,
+    .thebe-result {
+        background-color: var(--color-background-primary) !important;
+        border: 1px solid var(--color-background-border) !important;
+        border-left: 3px solid var(--color-foreground-secondary) !important;
+    }
+
+    .thebe-stdout {
+        border-left-color: var(--color-status-success) !important;
+    }
+
+    .thebe-result {
+        border-left-color: var(--color-brand-primary) !important;
+    }
+
+    .thebe-stderr {
+        background-color: var(--color-background-primary) !important;
+        color: var(--color-status-danger) !important;
+        border: 1px solid currentColor !important;
+        border-left: 4px solid currentColor !important;
     }
 
     .thebe-launch-button,
@@ -2474,6 +2538,9 @@ img.toggler:focus-visible,
 
     .thebe-editor,
     .thebelab-cell,
+    .thebe-log,
+    .thebe-stdout,
+    .thebe-result,
     .role-card,
     .explorer-code-pre,
     .explorer-json-wrapper,
@@ -2489,6 +2556,14 @@ img.toggler:focus-visible,
         background-color: Canvas !important;
         color: CanvasText !important;
         border: 1px solid CanvasText !important;
+    }
+
+    .thebe-stderr {
+        forced-color-adjust: none;
+        background-color: Canvas !important;
+        color: CanvasText !important;
+        border: 2px solid CanvasText !important;
+        border-left: 4px solid CanvasText !important;
     }
 
     .explorer-select {

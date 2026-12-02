@@ -2014,6 +2014,391 @@ def test_thebe_cascade_focus_and_forced_colors_css() -> None:
 
 
 @pytest.mark.unit
+def test_thebe_pyodide_vertical_layout_logs_controls_and_retry_recovery() -> None:
+    """Verify vertical cell CSS, INFO log separation, Reset/Copy controls, and failed worker retry."""
+    import ast
+    import asyncio
+    import inspect
+
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+    thebe_js = (REPO_ROOT / "docs/_static/thebe_pyodide.js").read_text(encoding="utf-8")
+
+    # 1. CSS layout, wrapping, cursor, and neutral vs danger log styling
+    cell_block = re.search(
+        r"\.thebelab-cell,\s*div\.thebelab-cell,[\s\S]*?\{([^}]*)\}",
+        css_content,
+    )
+    assert cell_block is not None
+    assert "display: block;" in cell_block.group(1)
+    assert "width: 100%;" in cell_block.group(1)
+
+    hide_highlight = re.search(r"\.thebelab-cell\s*>\s*\.highlight\s*\{([^}]*)\}", css_content)
+    assert hide_highlight is not None
+    assert "display: none;" in hide_highlight.group(1)
+
+    controls_block = re.search(r"\.thebelab-controls\s*\{([^}]*)\}", css_content)
+    assert controls_block is not None
+    assert "flex-wrap: wrap;" in controls_block.group(1)
+
+    disabled_run_block = re.search(
+        r"\.thebelab-run-button:disabled,\s*\.thebelab-button\.thebelab-run-button:disabled\s*\{([^}]*)\}",
+        css_content,
+    )
+    assert disabled_run_block is not None
+    assert "cursor: not-allowed;" in disabled_run_block.group(1)
+    assert "cursor: wait;" not in disabled_run_block.group(1)
+    assert '.thebelab-run-button[data-runtime-status="loading"]:disabled' in css_content
+
+    log_block = re.search(r"\.thebe-log\s*\{([^}]*)\}", css_content)
+    assert log_block is not None
+    assert "--color-status-danger" not in log_block.group(1)
+
+    # 2. Verify Python runner separates INFO logs from ERROR logs and tracebacks
+    extracted_runners = re.findall(r"runnerScript\s*=\s*\\?`([\s\S]*?)\\?`;", thebe_js)
+    assert len(extracted_runners) >= 2
+
+    async def _run_template(runner_template: str, user_code: str) -> dict[str, object]:
+        script = runner_template.strip()
+        script_body, dict_tail = script.rsplit("{", 1)
+        dict_body = "{" + dict_tail
+        env_ns: dict[str, object] = {"__thebe_user_code__": user_code, "__name__": "__main__"}
+        compiled_body = compile(
+            ast.parse(script_body),
+            "<runner>",
+            "exec",
+            flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT,
+        )
+        coro_or_none = eval(compiled_body, env_ns)
+        if inspect.iscoroutine(coro_or_none):
+            await coro_or_none
+        return eval(dict_body, env_ns)  # type: ignore[no-any-return]
+
+    for runner_template in extracted_runners:
+        info_only = asyncio.run(
+            _run_template(
+                runner_template,
+                "import logging\n"
+                "from imednet.utils import configure_json_logging\n"
+                "configure_json_logging()\n"
+                "logging.info('http_request_ok')\n"
+                "print('STUDY_OUT')\n",
+            )
+        )
+        assert info_only["error"] is False
+        assert "http_request_ok" in str(info_only["logs"])
+        assert str(info_only["errorStderr"]) == ""
+        assert "STUDY_OUT" in str(info_only["stdout"])
+
+        mixed_err = asyncio.run(
+            _run_template(
+                runner_template,
+                "import logging\n"
+                "from imednet.utils import configure_json_logging\n"
+                "configure_json_logging()\n"
+                "logging.info('telemetry_before_crash')\n"
+                "logging.error('structured_error_event')\n"
+                "raise RuntimeError('crash_boom')\n",
+            )
+        )
+        assert mixed_err["error"] is True
+        assert "telemetry_before_crash" in str(mixed_err["logs"])
+        assert "structured_error_event" not in str(mixed_err["logs"])
+        assert "structured_error_event" in str(mixed_err["errorStderr"])
+        assert "RuntimeError: crash_boom" in str(mixed_err["errorStderr"])
+
+    # 3. Verify JS height sizing, Reset, Copy (incl. denial), and worker/fallback retry in Node VM
+    node_bin = shutil.which("node")
+    if node_bin:
+        node_test = f"""
+        const fs = require("fs");
+        const vm = require("vm");
+        const thebeSource = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/thebe_pyodide.js"))}, "utf8");
+
+        function makeElement(tag) {{
+            const listeners = {{}};
+            const children = [];
+            const classes = new Set();
+            const attrs = {{}};
+            const el = {{
+                tagName: tag.toUpperCase(),
+                id: "",
+                type: "",
+                value: "",
+                title: "",
+                disabled: false,
+                spellcheck: true,
+                textContent: "",
+                _innerHTML: "",
+                style: {{}},
+                dataset: {{}},
+                parentNode: null,
+                offsetHeight: 0,
+                get children() {{ return children; }},
+                get innerHTML() {{ return this._innerHTML; }},
+                set innerHTML(v) {{
+                    this._innerHTML = v;
+                    if (v === "") children.length = 0;
+                }},
+                classList: {{
+                    add: (...names) => names.forEach((n) => classes.add(n)),
+                    remove: (...names) => names.forEach((n) => classes.delete(n)),
+                    contains: (n) => classes.has(n),
+                }},
+                get className() {{ return Array.from(classes).join(" "); }},
+                set className(v) {{
+                    classes.clear();
+                    String(v || "").split(/\\s+/).filter(Boolean).forEach((n) => classes.add(n));
+                }},
+                setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+                getAttribute: (k) => (k in attrs ? attrs[k] : null),
+                appendChild: (child) => {{
+                    child.parentNode = el;
+                    children.push(child);
+                    return child;
+                }},
+                removeChild: (child) => {{
+                    const idx = children.indexOf(child);
+                    if (idx !== -1) children.splice(idx, 1);
+                    child.parentNode = null;
+                }},
+                remove: () => {{
+                    if (el.parentNode) el.parentNode.removeChild(el);
+                }},
+                addEventListener: (ev, fn) => {{
+                    if (!listeners[ev]) listeners[ev] = [];
+                    listeners[ev].push(fn);
+                }},
+                click: () => {{
+                    (listeners.click || []).forEach((fn) => fn());
+                }},
+                getBoundingClientRect: () => ({{
+                    width: 800,
+                    height: el.style.display === "none" ? 0 : el.offsetHeight,
+                }}),
+                querySelector: (sel) => {{
+                    if (sel === "pre") return children.find((c) => c.tagName === "PRE") || (children[0] && children[0].querySelector("pre")) || null;
+                    if (sel === ".loading-text") return null;
+                    return null;
+                }},
+            }};
+            return el;
+        }}
+
+        (async () => {{
+            const launchBtn = makeElement("button");
+            launchBtn.className = "thebe-launch-button pyodide-launch-button";
+
+            const pre = makeElement("pre");
+            pre.innerText = Array.from({{ length: 40 }}, (_, i) => `print(${{i}})`).join("\\n");
+            pre.offsetHeight = 840;
+
+            const highlightDiv = makeElement("div");
+            highlightDiv.className = "highlight";
+            highlightDiv.offsetHeight = 860;
+            highlightDiv.appendChild(pre);
+
+            const codeBlock = makeElement("div");
+            codeBlock.className = "highlight-python";
+            codeBlock.offsetHeight = 860;
+            codeBlock.appendChild(highlightDiv);
+
+            const headEl = makeElement("head");
+            const bodyEl = makeElement("body");
+            const allButtons = () => {{
+                const found = [];
+                const walk = (node) => {{
+                    (node.children || []).forEach((ch) => {{
+                        found.push(ch);
+                        walk(ch);
+                    }});
+                }};
+                walk(codeBlock);
+                return found;
+            }};
+
+            let workerAttempt = 0;
+            let terminatedCount = 0;
+            let activeWorkerRef = null;
+            let copiedText = null;
+            let denyClipboard = false;
+
+            const sandbox = {{
+                URL: Object.assign(function(u, b) {{ return new URL(u, b); }}, {{
+                    createObjectURL: () => "blob:test-worker",
+                    revokeObjectURL: () => {{}},
+                }}),
+                Blob: function(parts) {{ this.parts = parts; }},
+                Worker: function() {{
+                    workerAttempt += 1;
+                    const selfWorker = this;
+                    activeWorkerRef = this;
+                    this.terminate = () => {{ terminatedCount += 1; }};
+                    this.postMessage = (msg) => {{
+                        if (msg.type === "init") {{
+                            setTimeout(() => {{
+                                if (workerAttempt === 1) {{
+                                    if (selfWorker.onmessage) {{
+                                        selfWorker.onmessage({{ data: {{ type: "status", status: "failed", message: "HTTP 503 wheel fetch error" }} }});
+                                    }}
+                                }} else if (selfWorker.onmessage) {{
+                                    selfWorker.onmessage({{ data: {{ type: "status", status: "ready", message: "ok" }} }});
+                                }}
+                            }}, 5);
+                        }} else {{
+                            setTimeout(() => {{
+                                if (selfWorker.onmessage) {{
+                                    selfWorker.onmessage({{
+                                        data: {{
+                                            id: msg.id,
+                                            type: "result",
+                                            stdout: "[Study(study_key='DEMO')]\\n",
+                                            stderr: '{{"message": "http_request", "status_code": 200}}\\nTraceback (most recent call last):\\nValueError: bad\\n',
+                                            result: null,
+                                            error: true,
+                                        }}
+                                    }});
+                                }}
+                            }}, 5);
+                        }}
+                    }};
+                }},
+                navigator: {{
+                    clipboard: {{
+                        writeText: async (txt) => {{
+                            if (denyClipboard) throw new Error("NotAllowedError");
+                            copiedText = txt;
+                        }}
+                    }}
+                }},
+                console,
+                setTimeout,
+                window: {{ location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }} }},
+                document: {{
+                    readyState: "complete",
+                    head: headEl,
+                    body: bodyEl,
+                    documentElement: {{ getAttribute: (a) => (a === "data-content_root" ? "../" : null) }},
+                    getElementById: () => null,
+                    createElement: makeElement,
+                    querySelectorAll: (sel) => {{
+                        if (sel.includes("pyodide-launch-button")) return [launchBtn];
+                        if (sel === "div.highlight-python") return [codeBlock];
+                        if (sel === ".thebelab-run-button") return allButtons().filter((b) => b.classList.contains("thebelab-run-button"));
+                        if (sel === ".thebelab-cell-status") return allButtons().filter((b) => b.classList.contains("thebelab-cell-status"));
+                        return [];
+                    }}
+                }}
+            }};
+            sandbox.window.document = sandbox.document;
+            vm.runInNewContext(thebeSource, sandbox);
+
+            // Initial launch fails -> worker terminated, status === 'failed', diagnostics surfaced
+            launchBtn.click();
+            await new Promise((r) => setTimeout(r, 20));
+            if (sandbox.window.pyodideRuntime.status() !== "failed") {{
+                throw new Error("Expected failed status, got " + sandbox.window.pyodideRuntime.status());
+            }}
+            if (terminatedCount !== 1) {{
+                throw new Error("Expected failed worker to be terminated, count=" + terminatedCount);
+            }}
+            if (highlightDiv.style.display !== "none" || pre.style.display !== "none") {{
+                throw new Error("Expected both .highlight and pre to be hidden");
+            }}
+            const textarea = allButtons().find((b) => b.classList.contains("thebe-editor"));
+            const runBtn = allButtons().find((b) => b.classList.contains("thebelab-run-button"));
+            const resetBtn = allButtons().find((b) => b.classList.contains("thebelab-reset-button"));
+            const copyBtn = allButtons().find((b) => b.classList.contains("thebelab-copy-button"));
+            const statusSpan = allButtons().find((b) => b.classList.contains("thebelab-cell-status"));
+            if (!textarea || !runBtn || !resetBtn || !copyBtn || !statusSpan) {{
+                throw new Error("Missing expected cell controls");
+            }}
+            if (textarea.rows < 40 || !textarea.style.height) {{
+                throw new Error("Expected uncapped rows and measured height, got rows=" + textarea.rows + " height=" + textarea.style.height);
+            }}
+            if (!statusSpan.textContent.includes("HTTP 503 wheel fetch error")) {{
+                throw new Error("Expected failure detail in cell status, got: " + statusSpan.textContent);
+            }}
+            if (runBtn.dataset.runtimeStatus !== "failed" || runBtn.title.includes("please wait")) {{
+                throw new Error("Expected failed Run button state/tooltip, got: " + runBtn.title);
+            }}
+
+            // Retry via launch button -> fresh worker succeeds
+            launchBtn.click();
+            await new Promise((r) => setTimeout(r, 20));
+            if (sandbox.window.pyodideRuntime.status() !== "ready" || runBtn.disabled !== false) {{
+                throw new Error("Expected ready state after retry");
+            }}
+
+            // Run cell with mixed INFO telemetry + traceback in raw stderr
+            runBtn.click();
+            await new Promise((r) => setTimeout(r, 20));
+            const outputArea = allButtons().find((b) => b.classList.contains("thebe-output-area"));
+            const outClasses = outputArea.children.map((c) => c.className);
+            if (JSON.stringify(outClasses) !== JSON.stringify(["thebe-log", "thebe-stdout", "thebe-stderr"])) {{
+                throw new Error("Unexpected output block order/classes: " + JSON.stringify(outClasses));
+            }}
+            if (statusSpan.textContent !== "Execution completed with errors.") {{
+                throw new Error("Expected error status on mixed output, got: " + statusSpan.textContent);
+            }}
+
+            // Copy success + Copy denial + Reset
+            textarea.value = "x = 99";
+            copyBtn.click();
+            await new Promise((r) => setTimeout(r, 10));
+            if (copiedText !== "x = 99" || !statusSpan.textContent.includes("Copied code")) {{
+                throw new Error("Copy failed: " + statusSpan.textContent);
+            }}
+            denyClipboard = true;
+            copyBtn.click();
+            await new Promise((r) => setTimeout(r, 10));
+            if (!statusSpan.textContent.includes("Clipboard access denied")) {{
+                throw new Error("Expected clipboard denial fallback, got: " + statusSpan.textContent);
+            }}
+            resetBtn.click();
+            if (!textarea.value.startsWith("print(0)") || outputArea.children.length !== 0 || statusSpan.textContent !== "Cell reset to original code.") {{
+                throw new Error("Reset failed: " + statusSpan.textContent);
+            }}
+
+            // Verify fallback script cleanup on CDN script.onerror
+            const fbHead = makeElement("head");
+            const fbSandbox = {{
+                URL,
+                console,
+                window: {{ location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }} }},
+                document: {{
+                    readyState: "complete",
+                    head: fbHead,
+                    body: makeElement("body"),
+                    documentElement: {{ getAttribute: () => "../" }},
+                    getElementById: () => null,
+                    createElement: (t) => {{
+                        const s = makeElement(t);
+                        return s;
+                    }},
+                    querySelectorAll: () => [],
+                }}
+            }};
+            fbSandbox.window.document = fbSandbox.document;
+            fbHead.appendChild = (s) => {{
+                s.parentNode = fbHead;
+                fbHead.children.push(s);
+                if (typeof s.onerror === "function") s.onerror();
+            }};
+            vm.runInNewContext(thebeSource, fbSandbox);
+            fbSandbox.window.initPyodide();
+            if (fbSandbox.window.pyodideRuntime.status() !== "failed" || fbHead.children.length !== 0) {{
+                throw new Error("Expected fallback script cleanup and failed status");
+            }}
+        }})().catch((err) => {{
+            console.error(err);
+            process.exit(1);
+        }});
+        """
+        proc = subprocess.run([node_bin, "-e", node_test], capture_output=True, text=True)
+        assert proc.returncode == 0, f"Node retry/layout test failed:\n{proc.stderr}"
+
+
+@pytest.mark.unit
 def test_diagram_validator_skips_acc_directives_and_verifies_all_15_diagrams() -> None:
     """Verify validate_diagrams skips accTitle/accDescr symbols and confirms 15 titled diagrams."""
     from scripts.validate_diagrams import (
@@ -2807,9 +3192,19 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
                 tut_page.add_script_tag(content=contrast_helper_js)
 
+                pre_transform_scroll_height = int(
+                    tut_page.evaluate("() => document.documentElement.scrollHeight")
+                )
+
                 # Prepend synthetic sphinx-thebe.css hover rule before custom.css to verify override
                 tut_page.evaluate(
                     """() => {
+                        window.__tutUnhandledRejections = [];
+                        window.addEventListener('unhandledrejection', (ev) => {
+                            ev.preventDefault();
+                            window.__tutUnhandledRejections.push(String(ev.reason));
+                        });
+
                         window.pyodideRuntime.transformCodeCells();
 
                         const legacy = document.createElement('style');
@@ -2835,8 +3230,88 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         document.querySelectorAll('.thebelab-cell-status').forEach((s) => {
                             s.textContent = 'Execution completed.';
                         });
+
+                        const firstOutput = document.querySelector('#thebe-codecell-0 .thebe-output-area');
+                        if (firstOutput) {
+                            firstOutput.innerHTML = '';
+                            const logPre = document.createElement('pre');
+                            logPre.className = 'thebe-log';
+                            logPre.textContent = '{"message": "http_request", "status_code": 200}';
+                            const outPre = document.createElement('pre');
+                            outPre.className = 'thebe-stdout';
+                            outPre.textContent = "[Study(study_key='DEMO-STUDY')]";
+                            const errPre = document.createElement('pre');
+                            errPre.className = 'thebe-stderr';
+                            errPre.textContent = 'ValueError: invalid configuration';
+                            firstOutput.appendChild(logPre);
+                            firstOutput.appendChild(outPre);
+                            firstOutput.appendChild(errPre);
+                        }
                     }"""
                 )
+
+                post_transform_scroll_height = int(
+                    tut_page.evaluate("() => document.documentElement.scrollHeight")
+                )
+                assert pre_transform_scroll_height - post_transform_scroll_height <= 150, (
+                    f"quick_start.html scrollHeight collapsed on cell transform: "
+                    f"{pre_transform_scroll_height} -> {post_transform_scroll_height}"
+                )
+
+                cell_geometry = tut_page.evaluate(
+                    """() => {
+                        return Array.from(document.querySelectorAll('.thebelab-cell')).map((cell) => {
+                            const cs = getComputedStyle(cell);
+                            const innerWidth =
+                                cell.clientWidth -
+                                (parseFloat(cs.paddingLeft) || 0) -
+                                (parseFloat(cs.paddingRight) || 0);
+                            const hl = cell.querySelector(':scope > .highlight');
+                            const edRect = cell.querySelector('.thebe-editor').getBoundingClientRect();
+                            const ctrlRect = cell.querySelector('.thebelab-controls').getBoundingClientRect();
+                            return {
+                                display: cs.display,
+                                highlightHidden: !hl || hl.getClientRects().length === 0,
+                                innerWidth,
+                                editorWidth: edRect.width,
+                                controlsBelowEditor: ctrlRect.top >= edRect.bottom - 1
+                            };
+                        });
+                    }"""
+                )
+                assert len(cell_geometry) == 3
+                for c_geom in cell_geometry:
+                    assert c_geom["display"] == "block"
+                    assert c_geom["highlightHidden"] is True
+                    assert c_geom["editorWidth"] >= c_geom["innerWidth"] - 4
+                    assert c_geom["editorWidth"] >= 400
+                    assert c_geom["controlsBelowEditor"] is True
+
+                # Verify 320px narrow viewport wraps .thebelab-controls cleanly without squeeze
+                tut_page.set_viewport_size({"width": 320, "height": 800})
+                narrow_cell_geom = tut_page.evaluate(
+                    """() => {
+                        const cell = document.getElementById('thebe-codecell-0');
+                        const cs = getComputedStyle(cell);
+                        const innerWidth =
+                            cell.clientWidth -
+                            (parseFloat(cs.paddingLeft) || 0) -
+                            (parseFloat(cs.paddingRight) || 0);
+                        const edRect = cell.querySelector('.thebe-editor').getBoundingClientRect();
+                        const controls = cell.querySelector('.thebelab-controls');
+                        return {
+                            innerWidth,
+                            editorWidth: edRect.width,
+                            flexWrap: getComputedStyle(controls).flexWrap,
+                            overflows: controls.scrollWidth > controls.clientWidth + 1
+                        };
+                    }"""
+                )
+                assert narrow_cell_geom["flexWrap"] == "wrap"
+                assert narrow_cell_geom["overflows"] is False
+                assert narrow_cell_geom["editorWidth"] >= narrow_cell_geom["innerWidth"] - 4
+                assert narrow_cell_geom["editorWidth"] >= 200
+                tut_page.set_viewport_size({"width": 1280, "height": 900})
 
                 for theme in ("light", "dark"):
                     tut_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
@@ -2849,16 +3324,44 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                             const ready = document.getElementById('test-ready-launch-btn');
                             const statusSpan = ready.querySelector('span.status');
                             const runBtn = document.querySelector('.thebelab-run-button');
+                            const resetBtn = document.querySelector('.thebelab-reset-button');
+                            const copyBtn = document.querySelector('.thebelab-copy-button');
+                            const logEl = document.querySelector('#thebe-codecell-0 .thebe-log');
+                            const outEl = document.querySelector('#thebe-codecell-0 .thebe-stdout');
+                            const errEl = document.querySelector('#thebe-codecell-0 .thebe-stderr');
                             return {
                                 launch: h.elementContrast(launch),
                                 ready: h.elementContrast(ready),
                                 statusSpan: h.elementContrast(statusSpan),
-                                runHover: h.elementContrast(runBtn)
+                                runHover: h.elementContrast(runBtn),
+                                resetBtn: h.elementContrast(resetBtn),
+                                copyBtn: h.elementContrast(copyBtn),
+                                logBlock: h.elementContrast(logEl),
+                                stdoutBlock: h.elementContrast(outEl),
+                                stderrBlock: h.elementContrast(errEl),
+                                logColor: getComputedStyle(logEl).color,
+                                errColor: getComputedStyle(errEl).color
                             };
                         }"""
                     )
+                    assert ratios["logColor"] != ratios["errColor"], (
+                        f"{theme} mode .thebe-log color {ratios['logColor']} matched danger .thebe-stderr"
+                    )
                     for ctrl_name, val in ratios.items():
+                        if ctrl_name in ("logColor", "errColor"):
+                            continue
                         assert val >= 4.5, f"{theme} mode {ctrl_name} contrast {val:.2f}:1 < 4.5:1"
+
+                    tut_page.locator(".thebelab-reset-button").first.hover()
+                    reset_hover_ratio = tut_page.evaluate(
+                        "() => window.__wcagHelpers.elementContrast(document.querySelector('.thebelab-reset-button'))"
+                    )
+                    assert reset_hover_ratio >= 4.5
+                    tut_page.locator(".thebelab-copy-button").first.hover()
+                    copy_hover_ratio = tut_page.evaluate(
+                        "() => window.__wcagHelpers.elementContrast(document.querySelector('.thebelab-copy-button'))"
+                    )
+                    assert copy_hover_ratio >= 4.5
 
                 # Verify .thebe-editor:focus-visible renders a 2px solid outline
                 editor_loc = tut_page.locator(".thebe-editor").first
@@ -2905,15 +3408,22 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                 ready: h.elementContrast(document.getElementById('test-ready-launch-btn')),
                                 statusSpan: h.elementContrast(document.querySelector('#test-ready-launch-btn span.status')),
                                 runHover: h.elementContrast(document.querySelector('.thebelab-run-button')),
+                                resetBtn: h.elementContrast(document.querySelector('.thebelab-reset-button')),
+                                copyBtn: h.elementContrast(document.querySelector('.thebelab-copy-button')),
+                                logBlock: h.elementContrast(document.querySelector('#thebe-codecell-0 .thebe-log')),
+                                stderrBlock: h.elementContrast(document.querySelector('#thebe-codecell-0 .thebe-stderr')),
                                 cellStatus: h.elementContrast(document.querySelector('.thebelab-cell-status')),
                                 minHighlightToken: tokenRatios.length ? Math.min(...tokenRatios) : 0,
-                                tokenCount: tokenRatios.length
+                                tokenCount: tokenRatios.length,
+                                logColor: getComputedStyle(document.querySelector('#thebe-codecell-0 .thebe-log')).color,
+                                errColor: getComputedStyle(document.querySelector('#thebe-codecell-0 .thebe-stderr')).color
                             };
                         }"""
                     )
                     assert hc_ratios["tokenCount"] > 0
+                    assert hc_ratios["logColor"] != hc_ratios["errColor"]
                     for ctrl_name, val in hc_ratios.items():
-                        if ctrl_name == "tokenCount":
+                        if ctrl_name in ("tokenCount", "logColor", "errColor"):
                             continue
                         assert val >= 7.0, (
                             f"prefers-contrast: more (scheme={color_scheme}, data-theme={theme_attr}) "
@@ -2921,16 +3431,27 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         )
                 tut_page.emulate_media(contrast="no-preference", color_scheme="light")
 
-                # Verify @media (forced-colors: active) preserves button borders & focus rings
+                # Verify @media (forced-colors: active) preserves button, log, stderr borders & focus rings
                 tut_page.emulate_media(forced_colors="active")
                 editor_loc.focus()
                 fc_styles = tut_page.evaluate(
                     """() => {
                         const btn = getComputedStyle(document.querySelector('.thebelab-run-button'));
+                        const resetCs = getComputedStyle(document.querySelector('.thebelab-reset-button'));
+                        const copyCs = getComputedStyle(document.querySelector('.thebelab-copy-button'));
+                        const logCs = getComputedStyle(document.querySelector('#thebe-codecell-0 .thebe-log'));
+                        const errCs = getComputedStyle(document.querySelector('#thebe-codecell-0 .thebe-stderr'));
                         const ed = getComputedStyle(document.querySelector('.thebe-editor'));
                         return {
                             btnBorderStyle: btn.borderTopStyle,
                             btnBorderWidth: parseFloat(btn.borderTopWidth),
+                            resetBorderWidth: parseFloat(resetCs.borderTopWidth),
+                            copyBorderWidth: parseFloat(copyCs.borderTopWidth),
+                            logBorderStyle: logCs.borderTopStyle,
+                            logBorderWidth: parseFloat(logCs.borderTopWidth),
+                            errBorderStyle: errCs.borderTopStyle,
+                            errBorderWidth: parseFloat(errCs.borderTopWidth),
+                            errBorderLeftWidth: parseFloat(errCs.borderLeftWidth),
                             edOutlineStyle: ed.outlineStyle,
                             edOutlineWidth: ed.outlineWidth
                         };
@@ -2938,9 +3459,98 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
                 assert fc_styles["btnBorderStyle"] == "solid"
                 assert fc_styles["btnBorderWidth"] >= 1.0
+                assert fc_styles["resetBorderWidth"] >= 1.0
+                assert fc_styles["copyBorderWidth"] >= 1.0
+                assert fc_styles["logBorderStyle"] == "solid"
+                assert fc_styles["logBorderWidth"] >= 1.0
+                assert fc_styles["errBorderStyle"] == "solid"
+                assert fc_styles["errBorderWidth"] >= 2.0
+                assert fc_styles["errBorderLeftWidth"] >= 4.0
                 assert fc_styles["edOutlineStyle"] == "solid"
                 assert fc_styles["edOutlineWidth"] == "2px"
                 tut_page.emulate_media(forced_colors="none")
+
+                # Verify Copy denial fallback, Reset restoration, and failed-startup retry recovery
+                orig_code0 = tut_page.locator("#thebe-codecell-0 .thebe-editor").input_value()
+                tut_page.locator("#thebe-codecell-0 .thebe-editor").fill("x = 123")
+                tut_page.evaluate(
+                    """() => {
+                        Object.defineProperty(navigator, 'clipboard', {
+                            configurable: true,
+                            value: {
+                                writeText: () => Promise.reject(new DOMException('Denied', 'NotAllowedError'))
+                            }
+                        });
+                    }"""
+                )
+                tut_page.locator("#thebe-codecell-0 .thebelab-copy-button").click()
+                tut_page.wait_for_function(
+                    """() => (document.querySelector('#thebe-codecell-0 .thebelab-cell-status').textContent || '').includes('Clipboard access denied')"""
+                )
+                tut_page.locator("#thebe-codecell-0 .thebelab-reset-button").click()
+                assert (
+                    tut_page.locator("#thebe-codecell-0 .thebe-editor").input_value() == orig_code0
+                )
+                assert (
+                    tut_page.evaluate(
+                        "() => document.querySelector('#thebe-codecell-0 .thebe-output-area').innerHTML"
+                    )
+                    == ""
+                )
+
+                # Simulate worker startup failure and retry recovery via launch button
+                tut_page.evaluate(
+                    """() => {
+                        document.getElementById('test-ready-launch-btn')?.remove();
+                        let attempt = 0;
+                        window.Worker = function () {
+                            attempt += 1;
+                            const self = this;
+                            this.terminate = () => {};
+                            this.postMessage = (msg) => {
+                                if (msg && msg.type === 'init') {
+                                    setTimeout(() => {
+                                        if (attempt === 1) {
+                                            self.onmessage?.({
+                                                data: { type: 'status', status: 'failed', message: 'Network offline' }
+                                            });
+                                        } else {
+                                            self.onmessage?.({
+                                                data: { type: 'status', status: 'ready', message: 'ok' }
+                                            });
+                                        }
+                                    }, 10);
+                                }
+                            };
+                        };
+                    }"""
+                )
+                tut_page.locator(".thebe-launch-button").first.click()
+                tut_page.wait_for_function("() => window.pyodideRuntime.status() === 'failed'")
+                fail_ui = tut_page.evaluate(
+                    """() => {
+                        const runBtn = document.querySelector('#thebe-codecell-0 .thebelab-run-button');
+                        return {
+                            statusText: document.querySelector('#thebe-codecell-0 .thebelab-cell-status').textContent || '',
+                            cursor: getComputedStyle(runBtn).cursor,
+                            title: runBtn.title,
+                            unhandled: window.__tutUnhandledRejections
+                        };
+                    }"""
+                )
+                assert "Network offline" in fail_ui["statusText"]
+                assert fail_ui["cursor"] != "wait"
+                assert "please wait" not in fail_ui["title"].lower()
+                assert fail_ui["unhandled"] == []
+
+                tut_page.locator(".thebe-launch-button").first.click()
+                tut_page.wait_for_function("() => window.pyodideRuntime.status() === 'ready'")
+                assert (
+                    tut_page.evaluate(
+                        "() => document.querySelector('#thebe-codecell-0 .thebelab-run-button').disabled"
+                    )
+                    is False
+                )
                 tut_page.close()
 
                 # --------------------------------------------------------------
