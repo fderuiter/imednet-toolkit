@@ -1242,3 +1242,270 @@ def test_odm_roundtrip_preserves_prefixed_ig_and_item_oids_and_masks_phi() -> No
     assert masked_items["IT.DM.PATNAME"] == "***MASKED***"
     assert masked_items["IT.DM.SSN"] == "***MASKED***"
     assert masked_items["IT.DM.SEX"] == "M"
+
+
+def test_odm_132_xsd_temporal_comparator_softhard_facets_and_mm_dd_yyyy_normalization() -> None:
+    """validate_odm_xml rejects non-ISO dates and invalid Comparator/SoftHard while normalize_odm_datetime parses MM-DD-YYYY."""
+    from imednet.datadict.cdisc_builders import normalize_odm_datetime
+
+    assert normalize_odm_datetime("03-15-2026") == "2026-03-15T00:00:00Z"
+    assert normalize_odm_datetime("03/15/2026") == "2026-03-15T00:00:00Z"
+    assert normalize_odm_datetime("not-a-timestamp") == "not-a-timestamp"
+
+    valid_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="OID.FACET" CreationDateTime="2026-03-15T00:00:00Z" AsOfDateTime="2026-03-15T12:30:00+00:00">
+  <Study OID="S_FACET">
+    <GlobalVariables>
+      <StudyName>S_FACET</StudyName>
+      <StudyDescription>Facet checks</StudyDescription>
+      <ProtocolName>P_FACET</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <StudyEventDef OID="SE.1" Name="Visit 1" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.VS" Mandatory="Yes"/>
+      </StudyEventDef>
+      <FormDef OID="F.VS" Name="Vital Signs" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.VS" Mandatory="Yes"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.VS" Name="VS" Repeating="No">
+        <ItemRef ItemOID="IT.HR" Mandatory="Yes"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.HR" Name="HR" DataType="integer">
+        <RangeCheck Comparator="GE" SoftHard="Soft">
+          <CheckValue>40</CheckValue>
+        </RangeCheck>
+      </ItemDef>
+    </MetaDataVersion>
+  </Study>
+  <AdminData StudyOID="S_FACET">
+    <User OID="USR.1"><FullName>Auditor</FullName></User>
+    <Location OID="LOC.1" Name="Site 1" LocationType="Site">
+      <MetaDataVersionRef StudyOID="S_FACET" MetaDataVersionOID="MDV.1" EffectiveDate="2026-03-15"/>
+    </Location>
+  </AdminData>
+  <ClinicalData StudyOID="S_FACET" MetaDataVersionOID="MDV.1">
+    <AuditRecords>
+      <AuditRecord ID="AR_1">
+        <UserRef UserOID="USR.1"/>
+        <LocationRef LocationOID="LOC.1"/>
+        <DateTimeStamp>2026-03-15T08:00:00Z</DateTimeStamp>
+      </AuditRecord>
+    </AuditRecords>
+  </ClinicalData>
+</ODM>
+"""
+    assert validate_odm_xml(valid_xml) == []
+
+    assert (
+        validate_odm_xml(
+            valid_xml.replace(
+                'CreationDateTime="2026-03-15T00:00:00Z"', 'CreationDateTime="03-15-2026"'
+            )
+        )
+        != []
+    )
+    assert (
+        validate_odm_xml(
+            valid_xml.replace(
+                'AsOfDateTime="2026-03-15T12:30:00+00:00"', 'AsOfDateTime="03-15-2026"'
+            )
+        )
+        != []
+    )
+    assert (
+        validate_odm_xml(
+            valid_xml.replace(
+                "<DateTimeStamp>2026-03-15T08:00:00Z</DateTimeStamp>",
+                "<DateTimeStamp>03-15-2026</DateTimeStamp>",
+            )
+        )
+        != []
+    )
+    assert (
+        validate_odm_xml(
+            valid_xml.replace('EffectiveDate="2026-03-15"', 'EffectiveDate="03-15-2026"')
+        )
+        != []
+    )
+    assert validate_odm_xml(valid_xml.replace('Comparator="GE"', 'Comparator="APPROX"')) != []
+    assert validate_odm_xml(valid_xml.replace('SoftHard="Soft"', 'SoftHard="Medium"')) != []
+
+
+def test_duplicate_xs_id_collision_suffixes_and_reference_updates() -> None:
+    """make_xml_ncname, build_odm_archive, and emit deduplicate colliding xs:IDs and update AuditRecordID/AnnotationID."""
+    from defusedxml.ElementTree import fromstring
+
+    from imednet.datadict.cdisc_builders import make_xml_ncname
+    from imednet.datadict.exchange import (
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmLocation,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+    )
+
+    seen_ids: set[str] = set()
+    assert make_xml_ncname("AR", "10_1", used_ids=seen_ids) == "AR_10_1"
+    assert make_xml_ncname("AR", "10:1", used_ids=seen_ids) == "AR_10_1_2"
+    assert make_xml_ncname("AR", "10/1", used_ids=seen_ids) == "AR_10_1_3"
+
+    # Colliding revisions and queries in build_odm_archive receive unique IDs and matching ItemData refs
+    colliding_archive = build_odm_archive(
+        "COLLIDE_STUDY",
+        records=[
+            {
+                "recordId": 10,
+                "subjectKey": "SUBJ-1",
+                "formKey": "VS",
+                "recordData": {"HR": 70, "BP": 120},
+            }
+        ],
+        revisions=[
+            {
+                "recordRevisionId": 500,
+                "recordId": 10,
+                "recordRevision": 1,
+                "user": "u1",
+                "dateCreated": "03-15-2026",
+            },
+            {
+                "recordRevisionId": 501,
+                "recordId": 10,
+                "recordRevision": 1,
+                "user": "u1",
+                "dateCreated": "03-16-2026",
+            },
+        ],
+        queries=[
+            {
+                "annotationId": "700_1",
+                "recordId": 10,
+                "variable": "HR",
+                "description": "First query",
+            },
+            {
+                "annotationId": "700:1",
+                "recordId": 10,
+                "variable": "BP",
+                "description": "Second query",
+            },
+        ],
+    )
+    xml_built = to_odm_xml(colliding_archive)
+    assert validate_odm_xml(xml_built) == []
+    reloaded_built = load_odm_archive(xml_built, strict=True)
+    pool_ar_ids = [ar.id for ar in reloaded_built.clinical_data[0].audit_records]
+    pool_ann_ids = [ann.id for ann in reloaded_built.clinical_data[0].annotations]
+    assert len(pool_ar_ids) == len(set(pool_ar_ids)) == 2
+    assert len(pool_ann_ids) == len(set(pool_ann_ids)) == 2
+
+    # Direct emission with duplicate pool and inline IDs deduplicates all xs:IDs and updates ItemData pointers
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="DUP_EMIT", source="cdisc_odm"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[
+                    DdVariable(variableName="HR", label="HR", variableType="Integer", sequence=1),
+                    DdVariable(variableName="BP", label="BP", variableType="Integer", sequence=2),
+                ],
+            )
+        ],
+    )
+    dup_arch = OdmArchive(
+        fileOID="OID.DUP",
+        creationDateTime="2026-03-15T00:00:00Z",
+        metaDataVersionOID="MDV.1",
+        dataDictionary=dd,
+        adminData=(
+            OdmAdminData(
+                studyOID="DUP_EMIT",
+                users=(OdmUser(oid="USR.1", fullName="User 1"),),
+                locations=(OdmLocation(oid="LOC.1", name="Site 1"),),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="DUP_EMIT",
+                metaDataVersionOID="MDV.1",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        auditRecord=OdmAuditRecord(
+                            id="AR_DUP",
+                            userOID="USR.1",
+                            locationOID="LOC.1",
+                            dateTimeStamp="2026-03-15T01:00:00Z",
+                        ),
+                        annotations=(
+                            OdmAnnotation(seqNum=1, id="ANN_DUP", comment="Inline subj note"),
+                        ),
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.UNSCHEDULED",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="HR",
+                                                        value="72",
+                                                        auditRecordID="AR_DUP",
+                                                        annotationID="ANN_DUP",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                auditRecords=(
+                    OdmAuditRecord(
+                        id="AR_DUP",
+                        userOID="USR.1",
+                        locationOID="LOC.1",
+                        dateTimeStamp="2026-03-15T02:00:00Z",
+                    ),
+                    OdmAuditRecord(
+                        id="AR_DUP",
+                        userOID="USR.1",
+                        locationOID="LOC.1",
+                        dateTimeStamp="2026-03-15T03:00:00Z",
+                    ),
+                ),
+                annotations=(
+                    OdmAnnotation(seqNum=1, id="ANN_DUP", comment="Pool 1"),
+                    OdmAnnotation(seqNum=2, id="ANN_DUP", comment="Pool 2"),
+                ),
+            ),
+        ),
+    )
+    emitted_dup_xml = to_odm_xml(dup_arch, mask_phi=False)
+    assert validate_odm_xml(emitted_dup_xml) == []
+    root = fromstring(emitted_dup_xml)
+    all_ids = [el.attrib["ID"] for el in root.iter() if "ID" in el.attrib]
+    assert len(all_ids) == len(set(all_ids)) == 6
+    assert {"AR_DUP", "AR_DUP_2", "AR_DUP_3", "ANN_DUP", "ANN_DUP_2", "ANN_DUP_3"} == set(all_ids)
+    hr_el = root.find(".//{http://www.cdisc.org/ns/odm/v1.3}ItemData[@ItemOID='HR']")
+    assert hr_el is not None
+    assert hr_el.attrib["AuditRecordID"] == "AR_DUP_2"
+    assert hr_el.attrib["AnnotationID"] == "ANN_DUP_2"
+    load_odm_archive(emitted_dup_xml, strict=True)
