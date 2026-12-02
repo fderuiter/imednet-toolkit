@@ -8,7 +8,8 @@ import sys
 import time
 from collections.abc import Callable
 from io import BytesIO
-from multiprocessing import Process
+from multiprocessing import get_context
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
@@ -247,9 +248,9 @@ def test_fuzzing() -> None:
     ) as reporter:
         corpus_dir.mkdir(parents=True, exist_ok=True)
         start = time.perf_counter()
-        p: Process | None = None
+        p: BaseProcess | None = None
         try:
-            p = Process(
+            p = get_context("spawn").Process(
                 target=run_fuzzer,
                 args=(
                     runs,
