@@ -76,6 +76,20 @@ def _ingest_dynamic_model_bytes(
         engine_module._CONTRACT_CACHE = builder.contract
 
 
+def _disable_inherited_coverage_in_worker() -> None:
+    """Stop inherited pytest-cov tracing in forked Atheris workers to avoid CTracer/SQLite races."""
+    for key in list(os.environ):
+        if key.startswith("COV_CORE_"):
+            os.environ.pop(key, None)
+    cov_embed = sys.modules.get("pytest_cov.embed")
+    if cov_embed is not None:
+        active_cov = getattr(cov_embed, "_active_cov", None)
+        if active_cov is not None:
+            with contextlib.suppress(Exception):
+                active_cov.stop()
+            setattr(cov_embed, "_active_cov", None)
+
+
 def run_fuzzer(
     runs: int,
     corpus_dir: str,
@@ -89,6 +103,8 @@ def run_fuzzer(
     instrument: bool | None = None,
 ) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    _disable_inherited_coverage_in_worker()
 
     import atheris
 
@@ -166,6 +182,7 @@ def run_fuzzer(
 
         target_fn = TestOneInput
 
+    Path(artifact_dir).mkdir(parents=True, exist_ok=True)
     artifact_prefix = f"-artifact_prefix={artifact_dir.rstrip('/')}/"
     if reproducer_path is not None:
         fuzzer_args = [
@@ -229,27 +246,28 @@ def test_fuzzing() -> None:
         failed_summary=failed_summary,
     ) as reporter:
         corpus_dir.mkdir(parents=True, exist_ok=True)
-        artifact_dir.mkdir(parents=True, exist_ok=True)
         start = time.perf_counter()
-        p = Process(
-            target=run_fuzzer,
-            args=(
-                runs,
-                str(corpus_dir),
-                str(SEED_CORPUS_DIR),
-                str(artifact_dir),
-                max_total_time,
-                unit_timeout,
-                str(reproducer) if reproducer is not None else None,
-            ),
-        )
-        p.start()
+        p: Process | None = None
         try:
+            p = Process(
+                target=run_fuzzer,
+                args=(
+                    runs,
+                    str(corpus_dir),
+                    str(SEED_CORPUS_DIR),
+                    str(artifact_dir),
+                    max_total_time,
+                    unit_timeout,
+                    str(reproducer) if reproducer is not None else None,
+                ),
+            )
+            p.start()
+            artifact_dir.mkdir(parents=True, exist_ok=True)
             p.join()
         except BaseException as exc:
-            if p.is_alive():
+            if p is not None and p.pid is not None and p.is_alive():
                 p.terminate()
-                p.join(timeout=5.0)
+                p.join(timeout=1.0)
                 if p.is_alive():
                     p.kill()
                     p.join(timeout=5.0)
