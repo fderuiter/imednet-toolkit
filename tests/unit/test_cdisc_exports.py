@@ -1133,3 +1133,188 @@ def test_incremental_odm_preserves_scheduled_interval_without_repeat_key_and_fil
     repeat_keys = [ig.item_group_repeat_key for ig in s100_events[0].forms[0].item_groups]
     assert repeat_keys == ["1"]
     assert "999" not in repeat_keys
+
+
+def test_incremental_odm_sink_preserves_f_prefixed_form_keys_unique_ids_and_xsd_gate(
+    tmp_path: Path,
+) -> None:
+    """Incremental _OdmArchiveSink keeps Record items under FormDef OID='F.AE' without synthesizing 'AE', preserves unique xs:IDs, and aborts flush before replacing disk on XSD failure."""
+    from defusedxml.ElementTree import fromstring
+
+    from imednet.integrations.cdisc_export import _OdmArchiveSink
+
+    records: dict[int, Record] = {
+        1: Record(
+            record_id=1,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=103,
+            form_key="F.AE",
+            visit_id=600,
+            interval_id=201,
+            date_modified="2026-02-01T10:00:00Z",
+            record_data={"AETERM": "Nausea"},
+        ),
+    }
+    sdk = _build_stateful_cdisc_sdk(records)
+    custom_forms = [
+        Form(form_id=101, form_key="DM", form_name="Demographics", form_type="Subject"),
+        Form(form_id=103, form_key="F.AE", form_name="Adverse Events", form_type="Visit"),
+    ]
+    custom_vars = [
+        Variable(
+            variable_id=1,
+            variable_name="SUBJID",
+            label="Subject ID",
+            variable_type="text",
+            form_id=101,
+            form_key="DM",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=30,
+            variable_name="AETERM",
+            label="Reported Term for the Adverse Event",
+            variable_type="text",
+            form_id=103,
+            form_key="F.AE",
+            sequence=1,
+        ),
+    ]
+    custom_intervals = [
+        Interval(
+            interval_id=201,
+            interval_name="Visit 1",
+            interval_sequence=1,
+            forms=[FormSummary(form_id=103, form_key="F.AE", form_name="Adverse Events")],
+        )
+    ]
+    custom_revs = [
+        RecordRevision(
+            record_revision_id=9001,
+            record_id=1,
+            record_revision=1,
+            user="inv_jane",
+            reason_for_change="Initial entry",
+            date_created="2026-02-01T10:00:00Z",
+        ),
+        RecordRevision(
+            record_revision_id=9002,
+            record_id=1,
+            record_revision=1,
+            user="inv_jane",
+            reason_for_change="Duplicate revision number",
+            date_created="2026-02-01T10:05:00Z",
+        ),
+    ]
+    custom_queries = [
+        Query(
+            annotation_id=7001,
+            subject_key="SUBJ-100",
+            record_id=1,
+            variable="AETERM",
+            description="Confirm severity",
+            annotation_type="Open",
+        ),
+        Query(
+            annotation_id=7001,
+            subject_key="SUBJ-100",
+            record_id=1,
+            variable="AETERM",
+            description="Follow-up query",
+            annotation_type="Open",
+        ),
+    ]
+    sdk.forms.list.return_value = custom_forms
+    sdk.get_forms.return_value = custom_forms
+    sdk.variables.list.return_value = custom_vars
+    sdk.get_variables.return_value = custom_vars
+    sdk.intervals.list.return_value = custom_intervals
+    sdk.get_intervals.return_value = custom_intervals
+    sdk.record_revisions.list.return_value = custom_revs
+    sdk.get_record_revisions.return_value = custom_revs
+    sdk.queries.list.return_value = custom_queries
+    sdk.get_queries.return_value = custom_queries
+
+    odm_file = tmp_path / "f_ae_incremental.odm.xml"
+    ledger_path = tmp_path / "f_ae_ledger.json"
+
+    # Run 1: initial sync of record 1 on Form(form_key="F.AE")
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        ledger_path=ledger_path,
+        stream_name="f_ae_sync",
+    )
+    assert validate_odm_xml(odm_file) == []
+
+    # Run 2: incremental sync adding record 2 on Form(form_key="F.AE")
+    records[2] = Record(
+        record_id=2,
+        study_key="CDISC_STUDY",
+        subject_id=500,
+        subject_key="SUBJ-100",
+        site_id=1,
+        form_id=103,
+        form_key="F.AE",
+        visit_id=600,
+        interval_id=201,
+        date_modified="2026-02-02T12:00:00Z",
+        record_data={"AETERM": "Fatigue"},
+    )
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        ledger_path=ledger_path,
+        stream_name="f_ae_sync",
+    )
+    xml_after_sync2 = odm_file.read_text(encoding="utf-8")
+    assert validate_odm_xml(xml_after_sync2) == []
+
+    root = fromstring(xml_after_sync2)
+    ns = {"odm": "http://www.cdisc.org/ns/odm/v1.3"}
+    form_def_oids = [el.attrib["OID"] for el in root.findall(".//odm:FormDef", ns)]
+    assert "F.AE" in form_def_oids
+    assert "AE" not in form_def_oids
+
+    form_data_oids = [el.attrib["FormOID"] for el in root.findall(".//odm:FormData", ns)]
+    assert form_data_oids == ["F.AE"]
+    ae_terms = [
+        el.attrib["Value"]
+        for el in root.findall(".//odm:FormData[@FormOID='F.AE']//odm:ItemData", ns)
+        if el.attrib["ItemOID"].endswith("AETERM")
+    ]
+    assert sorted(ae_terms) == ["Fatigue", "Nausea"]
+
+    pool_ar_ids = [
+        el.attrib["ID"]
+        for el in root.findall(".//odm:ClinicalData/odm:AuditRecords/odm:AuditRecord", ns)
+    ]
+    pool_ann_ids = [
+        el.attrib["ID"]
+        for el in root.findall(".//odm:ClinicalData/odm:Annotations/odm:Annotation", ns)
+    ]
+    assert len(pool_ar_ids) == len(set(pool_ar_ids)) == 2
+    assert len(pool_ann_ids) == len(set(pool_ann_ids)) == 2
+
+    # Verify _OdmArchiveSink.flush raises ValueError before replacing target file when XSD validation fails
+    bad_sink = _OdmArchiveSink(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        SinkConfig(study_key="CDISC_STUDY", incremental=True),
+        creation_datetime="not-a-timestamp",
+    )
+    bad_sink.write_batch([records[2]], batch_id="bad-b1")
+    with pytest.raises(ValueError, match="XSD validation"):
+        bad_sink.flush()
+
+    assert odm_file.read_text(encoding="utf-8") == xml_after_sync2
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob(".*.tmp")) == []

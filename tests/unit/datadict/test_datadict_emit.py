@@ -6,6 +6,7 @@ import copy
 import json
 from pathlib import Path
 
+import pytest
 from defusedxml.ElementTree import fromstring
 from tests.unit.datadict.test_datadict_cdisc_odm_loader import SAMPLE_ODM_XML
 
@@ -15,8 +16,9 @@ from imednet.datadict.emit import (
     to_json,
     to_odm_file,
     to_odm_xml,
+    write_odm_xml_stream,
 )
-from imednet.datadict.loaders.cdisc_odm import load_from_cdisc_odm
+from imednet.datadict.loaders.cdisc_odm import load_from_cdisc_odm, load_odm_archive
 from imednet.datadict.models import (
     BusinessLogicRule,
     Choice,
@@ -1513,3 +1515,348 @@ def test_odm_13_full_fidelity_round_trip_types_rules_form_ids_and_metadata() -> 
     reloaded_twice = load_from_cdisc_odm(io.StringIO(to_odm_xml(reloaded)), strict=True)
     report_idempotent = diff(reloaded, reloaded_twice)
     assert not report_idempotent.has_changes, f"Unexpected idempotent diff: {report_idempotent}"
+
+
+def test_emit_booleans_and_native_rules_without_description_or_context_pass_xsd() -> None:
+    """Boolean Repeating/Mandatory/IsReferenceData and native rules omitting description/context emit valid ODM XML."""
+    from imednet.datadict import BusinessLogicRule
+    from imednet.datadict.cdisc_builders import validate_odm_xml
+
+    dd = DataDictionary(
+        metadata=Metadata(
+            studyKey="BOOL_RULES_01",
+            source="cdisc_odm",
+            extraAttributes={
+                "studyName": "Boolean & Rule Defaults Study",
+                "protocolName": "PROTO-BOOL-01",
+                "protocol": {
+                    "studyEventRefs": [
+                        {"studyEventOid": "SE.SCREEN", "orderNumber": 1, "mandatory": True},
+                        {"studyEventOid": "SE.FOLLOWUP", "orderNumber": 2, "mandatory": False},
+                    ]
+                },
+                "visits": [
+                    {
+                        "oid": "SE.SCREEN",
+                        "name": "Screening",
+                        "repeating": False,
+                        "type": "Scheduled",
+                        "forms": [{"formOid": "DM", "orderNumber": 1, "mandatory": True}],
+                    },
+                    {
+                        "oid": "SE.FOLLOWUP",
+                        "name": "Follow-Up",
+                        "repeating": True,
+                        "type": "Scheduled",
+                        "forms": [{"formOid": "AE", "orderNumber": 1, "mandatory": False}],
+                    },
+                ],
+            },
+        ),
+        forms=[
+            Form(
+                formKey="DM",
+                formName="Demographics",
+                extraAttributes={"repeating": False, "isReferenceData": False},
+                variables=[
+                    Variable(
+                        variableName="AGE",
+                        label="Age",
+                        variableType="Integer",
+                        sequence=1,
+                        required="Yes",
+                    )
+                ],
+                businessLogic=[
+                    BusinessLogicRule(
+                        id="COND.ADULT",
+                        name="Adult Check",
+                        type="Form",
+                        status="Active",
+                        form="DM",
+                        sequence=1,
+                        logic={
+                            "odmElement": "ConditionDef",
+                            "formalExpressions": [{"expression": "../DM/AGE >= 18"}],
+                            "aliases": [{"name": "ADULT_COND"}],
+                        },
+                        extraAttributes={"odmElement": "ConditionDef"},
+                    )
+                ],
+            ),
+            Form(
+                formKey="AE",
+                formName="Adverse Events",
+                extraAttributes={
+                    "repeating": True,
+                    "isReferenceData": True,
+                    "collectionExceptionConditionOid": "COND.ADULT",
+                },
+                variables=[
+                    Variable(
+                        variableName="AESCORE",
+                        label="AE Score",
+                        variableType="Float",
+                        sequence=1,
+                        required="No",
+                        extraAttributes={"methodOid": "METH.SCORE"},
+                    )
+                ],
+                businessLogic=[
+                    BusinessLogicRule(
+                        id="METH.SCORE",
+                        name="",
+                        type="Form",
+                        status="Active",
+                        form="AE",
+                        sequence=1,
+                        logic={
+                            "odmElement": "MethodDef",
+                            "methodType": "Computation",
+                            "formalExpressions": [{"context": "", "expression": "1 + 1"}],
+                        },
+                        extraAttributes={"odmElement": "MethodDef"},
+                    )
+                ],
+            ),
+        ],
+    )
+
+    xml_str = to_odm_xml(dd)
+    assert validate_odm_xml(xml_str) == []
+    assert 'Mandatory="True"' not in xml_str
+    assert 'Mandatory="False"' not in xml_str
+    assert 'Repeating="True"' not in xml_str
+    assert 'Repeating="False"' not in xml_str
+    assert 'IsReferenceData="True"' not in xml_str
+    assert 'IsReferenceData="False"' not in xml_str
+
+    root = fromstring(xml_str)
+    ns = {"odm": "http://www.cdisc.org/ns/odm/v1.3"}
+    cond_el = root.find(".//odm:ConditionDef[@OID='COND.ADULT']", ns)
+    assert cond_el is not None
+    cond_desc = cond_el.find("odm:Description/odm:TranslatedText", ns)
+    assert cond_desc is not None and cond_desc.text == "Adult Check"
+    cond_fe = cond_el.find("odm:FormalExpression", ns)
+    assert cond_fe is not None and cond_fe.attrib["Context"] == "XPath"
+    cond_alias = cond_el.find("odm:Alias", ns)
+    assert cond_alias is not None and cond_alias.attrib["Context"] == "CDISC"
+
+    meth_el = root.find(".//odm:MethodDef[@OID='METH.SCORE']", ns)
+    assert meth_el is not None
+    meth_desc = meth_el.find("odm:Description/odm:TranslatedText", ns)
+    assert meth_desc is not None and meth_desc.text == "METH.SCORE"
+    meth_fe = meth_el.find("odm:FormalExpression", ns)
+    assert meth_fe is not None and meth_fe.attrib["Context"] == "XPath"
+
+    reloaded = load_from_cdisc_odm(xml_str, strict=True)
+    assert reloaded.metadata.validationWarnings == []
+
+
+def test_write_odm_xml_stream_spools_subject_stream_and_emits_only_referenced_defs() -> None:
+    """write_odm_xml_stream spools single-pass subject_stream to emit referenced StudyEventDef and Flag CodeList before <Study>."""
+    import io
+    from collections.abc import Iterator
+
+    from imednet.datadict.cdisc_builders import validate_odm_xml
+    from imednet.datadict.exchange import (
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmClinicalData,
+        OdmFlag,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmLocation,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+    )
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="STREAM_STUDY", source="cdisc_odm"),
+        forms=[
+            Form(
+                formKey="AE",
+                formName="Adverse Events",
+                variables=[
+                    Variable(
+                        variableName="AETERM",
+                        label="AE Term",
+                        variableType="Text",
+                        sequence=1,
+                    ),
+                    Variable(
+                        variableName="PATNAME",
+                        label="Patient Legal Name",
+                        variableType="Text",
+                        sequence=2,
+                    ),
+                ],
+            )
+        ],
+    )
+    # Archive pre-populates an unreferenced clinical subject event/flag that subject_stream overrides
+    stale_clin = OdmClinicalData(
+        studyOID="STREAM_STUDY",
+        metaDataVersionOID="MDV.STREAM",
+        subjects=(
+            OdmSubjectData(
+                subjectKey="STALE-SUBJ",
+                studyEvents=(
+                    OdmStudyEventData(
+                        studyEventOID="SE.STALE_UNREFERENCED",
+                        forms=(
+                            OdmFormData(
+                                formOID="AE",
+                                itemGroups=(
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG_AE",
+                                        items=(OdmItemData(itemOID="AETERM", value="Old"),),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                annotations=(
+                    OdmAnnotation(
+                        seqNum=1,
+                        id="ANN_STALE",
+                        comment="Stale",
+                        flags=(
+                            OdmFlag(
+                                flagValue="Stale",
+                                flagValueCodeListOID="CL.STALE_UNREFERENCED",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    archive = OdmArchive(
+        fileOID="OID.STREAM.01",
+        creationDateTime="2026-03-15T12:00:00Z",
+        metaDataVersionOID="MDV.STREAM",
+        dataDictionary=dd,
+        adminData=(
+            OdmAdminData(
+                studyOID="STREAM_STUDY",
+                users=(OdmUser(oid="USR.SYS", fullName="System"),),
+                locations=(OdmLocation(oid="LOC.SITE1", name="Site 1"),),
+            ),
+        ),
+        clinicalData=(stale_clin,),
+    )
+
+    consumed_once = False
+
+    def _single_pass_subjects() -> Iterator[OdmSubjectData]:
+        nonlocal consumed_once
+        assert not consumed_once, "subject_stream must only be consumed once"
+        consumed_once = True
+        yield OdmSubjectData(
+            subjectKey="SUBJ-001",
+            siteLocationOID="LOC.SITE1",
+            forms=(
+                OdmFormData(
+                    formOID="AE",
+                    itemGroups=(
+                        OdmItemGroupData(
+                            itemGroupOID="IG_AE",
+                            itemGroupRepeatKey="1",
+                            items=(
+                                OdmItemData(itemOID="AETERM", value="Headache"),
+                                OdmItemData(itemOID="PATNAME", value="Alice Stream"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            annotations=(
+                OdmAnnotation(
+                    seqNum=1,
+                    id="ANN_STREAM_1",
+                    comment="Check patient Alice Stream",
+                    flags=(
+                        OdmFlag(
+                            flagValue="Open",
+                            flagValueCodeListOID="CL.IMEDNET_QUERY_STATUS",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    out = io.StringIO()
+    write_odm_xml_stream(archive, out, subject_stream=_single_pass_subjects())
+    xml_out = out.getvalue()
+
+    assert consumed_once
+    assert validate_odm_xml(xml_out) == []
+    assert "Alice Stream" not in xml_out
+    assert "***MASKED***" in xml_out
+
+    root = fromstring(xml_out)
+    ns = {"odm": "http://www.cdisc.org/ns/odm/v1.3"}
+    se_oids = {el.attrib["OID"] for el in root.findall(".//odm:StudyEventDef", ns)}
+    cl_oids = {el.attrib["OID"] for el in root.findall(".//odm:CodeList", ns)}
+    assert se_oids == {"SE.UNSCHEDULED"}
+    assert "SE.STALE_UNREFERENCED" not in se_oids
+    assert cl_oids == {"CL.IMEDNET_QUERY_STATUS"}
+    assert "CL.STALE_UNREFERENCED" not in cl_oids
+
+    reloaded = load_odm_archive(xml_out, strict=True)
+    assert len(reloaded.clinical_data[0].subjects) == 1
+    assert reloaded.clinical_data[0].subjects[0].subject_key == "SUBJ-001"
+
+
+def test_odm_emitters_enforce_default_xsd_gate_before_committing_output(tmp_path: Path) -> None:
+    """to_odm_xml, to_odm_file, and write_odm_xml_stream raise ValueError before writing output when XSD validation fails."""
+    import io
+
+    from imednet.datadict.exchange import OdmArchive
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="GATE_STUDY", source="cdisc_odm"),
+        forms=[Form(formKey="DM", formName="Demographics", variables=[])],
+    )
+
+    with pytest.raises(ValueError, match="XSD validation"):
+        to_odm_xml(dd, file_type="InvalidType")
+
+    # Non-existent file must not be created on XSD failure
+    new_target = tmp_path / "should_not_exist.xml"
+    with pytest.raises(ValueError, match="XSD validation"):
+        to_odm_file(dd, new_target, file_type="InvalidType")
+    assert not new_target.exists()
+
+    # Existing file must keep prior content untouched on XSD failure
+    existing_target = tmp_path / "existing.xml"
+    existing_target.write_text("<prior/>", encoding="utf-8")
+    bad_archive = OdmArchive(
+        fileOID="OID.BAD",
+        creationDateTime="03-15-2026",
+        metaDataVersionOID="MDV.1",
+        dataDictionary=dd,
+    )
+    with pytest.raises(ValueError, match="XSD validation"):
+        write_odm_xml_stream(bad_archive, existing_target)
+    assert existing_target.read_text(encoding="utf-8") == "<prior/>"
+
+    # Stream handles (StringIO and BytesIO) must remain untouched when validation fails
+    str_buf = io.StringIO()
+    with pytest.raises(ValueError, match="XSD validation"):
+        write_odm_xml_stream(dd, str_buf, file_type="InvalidType")
+    assert str_buf.getvalue() == ""
+
+    bin_buf = io.BytesIO()
+    with pytest.raises(ValueError, match="XSD validation"):
+        write_odm_xml_stream(dd, bin_buf, file_type="InvalidType")
+    assert bin_buf.getvalue() == b""
+
+    # Explicit validate_xsd=False bypasses XSD gate when requested
+    raw_unvalidated = to_odm_xml(dd, file_type="InvalidType", validate_xsd=False)
+    assert 'FileType="InvalidType"' in raw_unvalidated
