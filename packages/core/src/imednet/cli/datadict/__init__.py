@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
+from typing import Any
+
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 
 from ...datadict import (
     OdmArchive,
@@ -21,7 +27,9 @@ from ...datadict import (
     to_odm_file,
     to_odm_xml,
     validate,
+    validate_odm_xml,
 )
+from ...datadict.emit import ODM_NS
 from ...datadict.models import DataDictionary
 from ...sdk import ImednetSDK
 from ..decorators import redact_cli_secrets, validate_cli_path_segment, with_sdk
@@ -245,6 +253,103 @@ def _emit_validate_json(file_path: str, errors: list[str]) -> None:
         flush_stdout()
 
 
+_CLI_ODM_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+_CLI_ODM_VERSIONS = frozenset({"1.2", "1.3", "1.3.1", "1.3.2"})
+_CLI_ODM_FILE_TYPES = frozenset({"Snapshot", "Transactional"})
+_CLI_ODM_YES_NO = frozenset({"Yes", "No"})
+_CLI_ODM_COMPARATORS = frozenset({"LT", "LE", "GT", "GE", "EQ", "NE", "IN", "NOTIN"})
+_CLI_ODM_SOFT_HARD = frozenset({"Soft", "Hard"})
+_CLI_ARCHIVE_CONTAINERS = frozenset({"admindata", "referencedata", "clinicaldata", "association"})
+
+
+def _is_valid_odm_iso_datetime(val: str) -> bool:
+    if not _CLI_ODM_ISO_DATETIME_RE.fullmatch(val):
+        return False
+    try:
+        datetime.fromisoformat(val)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_odm_xml_cli_file(
+    file_path: Path,
+    raw_arg: str,
+    schema_dict: dict[str, Any] | None,
+) -> list[str]:
+    """Validate an ODM XML file safely via ``defusedxml``, XSD gates, and strict OID checks."""
+    if not file_path.is_file():
+        return [f"FileNotFoundError: Target file '{raw_arg}' does not exist"]
+
+    xml_bytes = file_path.read_bytes()
+    try:
+        root = DefusedET.fromstring(xml_bytes)
+    except DefusedXmlException as exc:
+        return [f"DefusedXmlException ({type(exc).__name__}): {exc}"]
+    except DefusedET.ParseError as exc:
+        return [f"Invalid XML syntax: {exc}"]
+
+    if root.tag not in {f"{{{ODM_NS}}}ODM", "ODM"}:
+        return [f"Root element must be ODM, got '{root.tag}'"]
+
+    odm_ver = (root.attrib.get("ODMVersion") or "").strip()
+    has_archive_containers = any(
+        child.tag.rsplit("}", 1)[-1].lower() in _CLI_ARCHIVE_CONTAINERS for child in root
+    )
+
+    errors: list[str] = []
+    if odm_ver == "1.3.2" or has_archive_containers:
+        errors.extend(validate_odm_xml(xml_bytes))
+        try:
+            archive = load_odm_archive(file_path, strict=True)
+        except Exception as exc:
+            errors.append(str(exc))
+        else:
+            errors.extend(validate(archive.data_dictionary, schema=schema_dict))
+    else:
+        if odm_ver and odm_ver not in _CLI_ODM_VERSIONS:
+            errors.append(f"Invalid ODM/@ODMVersion '{odm_ver}'")
+        if (ft := root.attrib.get("FileType")) is not None and ft not in _CLI_ODM_FILE_TYPES:
+            errors.append(f"Invalid ODM/@FileType '{ft}'")
+        if (arch := root.attrib.get("Archival")) is not None and arch not in _CLI_ODM_YES_NO:
+            errors.append(f"Invalid ODM/@Archival '{arch}'")
+        for dt_attr in ("CreationDateTime", "AsOfDateTime"):
+            if (dt_val := root.attrib.get(dt_attr)) is not None and not _is_valid_odm_iso_datetime(
+                dt_val
+            ):
+                errors.append(f"Invalid ODM/@{dt_attr} '{dt_val}'; expected ISO-8601 datetime")
+        for elem in root.iter():
+            local_name = elem.tag.rsplit("}", 1)[-1]
+            for yn_attr in ("Mandatory", "Repeating", "IsReferenceData"):
+                if (
+                    yn_val := elem.attrib.get(yn_attr)
+                ) is not None and yn_val not in _CLI_ODM_YES_NO:
+                    errors.append(f"Invalid <{local_name}>/@{yn_attr} '{yn_val}'")
+            if local_name == "RangeCheck":
+                if (
+                    comp := elem.attrib.get("Comparator")
+                ) is not None and comp not in _CLI_ODM_COMPARATORS:
+                    errors.append(f"Invalid <RangeCheck>/@Comparator '{comp}'")
+                if (sh := elem.attrib.get("SoftHard")) is not None and sh not in _CLI_ODM_SOFT_HARD:
+                    errors.append(f"Invalid <RangeCheck>/@SoftHard '{sh}'")
+        try:
+            dd = load_from_cdisc_odm(file_path, strict=True)
+        except Exception as exc:
+            errors.append(str(exc))
+        else:
+            errors.extend(validate(dd, schema=schema_dict))
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for err in errors:
+        if err not in seen:
+            seen.add(err)
+            deduped.append(err)
+    return deduped
+
+
 def _handle_validate(args: argparse.Namespace) -> None:
     """Handle `imednet datadict validate` command."""
     output_format = resolve_output_format(getattr(args, "format", None), default="text")
@@ -264,6 +369,8 @@ def _handle_validate(args: argparse.Namespace) -> None:
     file_path = Path(args.file)
     if not file_path.is_dir() and file_path.suffix.lower() == ".json":
         errors = validate(args.file, schema=schema_dict)
+    elif not file_path.is_dir() and file_path.suffix.lower() == ".xml":
+        errors = _validate_odm_xml_cli_file(file_path, args.file, schema_dict)
     else:
         try:
             dd = load_offline_schema(args.file)
