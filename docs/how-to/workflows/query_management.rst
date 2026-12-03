@@ -58,5 +58,37 @@ to resolve enrolled ``Subject`` keys at a ``Site`` and retrieve every associated
    assert len(site_queries) == 2
    print(len(subject_queries), len(site_queries))
 
+CLI Query Filtering and Workflow Commands
+-----------------------------------------
+
+Clinical Data Managers can filter ``Query`` items directly from the terminal
+without writing Python scripts. Because the upstream iMednet Queries REST API
+does not accept top-level ``status`` filters, ``imednet queries list`` splits
+upstream attributes (such as ``subjectKey`` or ``variable``) from local
+:class:`~imednet.models.queries.QueryStatus` predicates while keeping
+``--mask-phi`` enabled by default:
+
+.. code-block:: bash
+
+   # Filter open queries for a study via --status or -f/--filter
+   imednet queries list DEMO-STUDY --status OPEN --simulation
+   imednet queries list DEMO-STUDY -f subjectKey==SUBJ-001 -f status==OPEN --simulation
+
+Use ``imednet workflows queries`` to inspect discrepancy counts grouped by
+``OPEN``, ``ANSWERED``, ``CLOSED``, and ``CANCELLED`` or synchronize unresolved
+queries into a local SQLite review queue:
+
+.. code-block:: bash
+
+   # List open or subject-scoped queries through QueryManagementWorkflow
+   imednet workflows queries list DEMO-STUDY --status OPEN --simulation
+   imednet workflows queries list DEMO-STUDY --subject-key SUBJ-001 --unresolved --simulation
+
+   # Emit QueryStatus state counts as JSON
+   imednet workflows queries counts DEMO-STUDY --simulation --format json
+
+   # Synchronize unresolved queries into the local SQLite TriageStore
+   imednet workflows queries sync DEMO-STUDY --unresolved --simulation
+
 For persistent local review queues, assignment tracking, and transition history,
 pair ``QueryManagementWorkflow`` with :doc:`triage_store`.

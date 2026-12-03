@@ -196,3 +196,73 @@ def test_load_from_api_skips_deleted_and_disabled_variables_and_keeps_forms() ->
 
     validate_record_data(dd, "DM", {"SUBJID": "SUBJ-001"})
     validate_record_data(dd, "LEGACY", {})
+
+
+def test_load_from_api_and_async_load_from_api_warnings_and_disabled_forms() -> None:
+    """load_from_api and async_load_from_api warn about missing required/bounds and reject disabled forms."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import pytest
+
+    from imednet.datadict.loaders.api import async_load_from_api
+    from imednet.errors import ValidationError
+    from imednet.validation.cache import validate_record_data, validate_record_entry
+
+    forms_payload = [
+        {
+            "form_key": "F_CONSENT",
+            "form_name": "Consent",
+            "form_id": 10,
+            "form_type": "Patient",
+            "disabled": False,
+        },
+        {
+            "form_key": "F_SOFT_DEL",
+            "form_name": "Soft Deleted Form",
+            "form_id": 20,
+            "form_type": "Patient",
+            "disabled": True,
+        },
+    ]
+    vars_payload = [
+        {
+            "form_key": "F_SOFT_DEL",
+            "form_id": 20,
+            "variable_name": "V_NOTE",
+            "variable_type": "Text",
+        }
+    ]
+
+    sync_sdk = Mock()
+    sync_sdk.forms.list.return_value = forms_payload
+    sync_sdk.variables.list.return_value = vars_payload
+    sync_dd = load_from_api(sync_sdk, study_key="STUDY_WARN")
+
+    async_sdk = Mock()
+    async_sdk.get_forms = AsyncMock(return_value=forms_payload)
+    async_sdk.get_variables = AsyncMock(return_value=vars_payload)
+    async_dd = asyncio.run(async_load_from_api(async_sdk, study_key="STUDY_WARN"))
+
+    for dd in (sync_dd, async_dd):
+        assert len(dd.metadata.validationWarnings) == 1
+        warning = dd.metadata.validationWarnings[0]
+        assert "required variable policies" in warning
+        assert "bounds" in warning
+
+        # Active zero-variable form passes
+        validate_record_data(dd, "F_CONSENT", {})
+        validate_record_entry(dd, {"formId": 10, "data": {}})
+
+        # Disabled form fails new writes with rule_id="disabled_form" and preserves formId -> formKey
+        with pytest.raises(ValidationError, match="Form F_SOFT_DEL is disabled"):
+            validate_record_data(dd, "F_SOFT_DEL", {"V_NOTE": "text"})
+
+        report = validate_record_entry(
+            dd, {"formId": 20, "data": {"V_NOTE": "text"}}, collect_errors=True
+        )
+        assert [e.rule_id for e in report.errors] == ["disabled_form"]
+        assert report.errors[0].form_key == "F_SOFT_DEL"
+
+        # Existing record updates on disabled form remain allowed
+        validate_record_entry(dd, {"recordId": 77, "formId": 20, "data": {"V_NOTE": "text"}})

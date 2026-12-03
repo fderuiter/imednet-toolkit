@@ -150,8 +150,10 @@ def _build_datadict_from_items(
 ) -> DataDictionary:
     """Construct a canonical DataDictionary from iterable form and variable payloads."""
     warnings: list[str] = [
-        "Business logic rules and choices are not exposed by the standard REST API "
-        "and require a CSV data dictionary export job. Forms and variables loaded successfully."
+        "Business logic rules and choices, required variable policies, and numeric or length "
+        "bounds are not exposed by the standard REST API (/variables) and require an offline "
+        "CSV, CDISC ODM XML, or REDCap data dictionary export. Forms and variables loaded "
+        "successfully."
     ]
 
     forms_map: dict[str, Form] = {}
@@ -161,6 +163,8 @@ def _build_datadict_from_items(
         f_id = _extract_attr(item, "form_id", "formId", "id")
         f_type = _extract_attr(item, "form_type", "formType", "type")
         extra = _extract_extra_attributes(item, _EXCLUDED_FORM_EXTRA_KEYS)
+        if _is_truthy_flag(_extract_attr(item, "disabled")):
+            extra["disabled"] = True
 
         if f_key:
             forms_map[f_key] = Form(

@@ -377,7 +377,7 @@ async def test_mock_transport_skips_live_dns_lookup() -> None:
 
 
 def test_uat_execution_engine_routes_polling_through_facade_poll_jobs() -> None:
-    """UATExecutionEngine delegates batch polling to ImednetFacade.poll_jobs without resultUrl."""
+    """UATExecutionEngine delegates batch polling to ImednetFacade.poll_jobs with resolve_results=True and strips S3 auth."""
     s3_headers_seen: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -394,7 +394,7 @@ def test_uat_execution_engine_routes_polling_through_facade_poll_jobs() -> None:
                         "jobId": "J-UAT-1",
                         "batchId": "B-UAT-1",
                         "state": "COMPLETED",
-                        "failedRecords": 1,
+                        "failedRecords": 0,
                         "resultUrl": S3_RESULT_URL,
                     },
                 )
@@ -410,7 +410,7 @@ def test_uat_execution_engine_routes_polling_through_facade_poll_jobs() -> None:
             s3_headers_seen.append({k.lower(): v for k, v in request.headers.items()})
             return httpx.Response(
                 200,
-                json=[{"status": "FAILED", "error": "AGE must be >= 18"}],
+                json=[{"status": "REJECTED", "error": "AGE must be >= 18"}],
             )
         return httpx.Response(404)
 
@@ -452,10 +452,12 @@ def test_uat_execution_engine_routes_polling_through_facade_poll_jobs() -> None:
         interval=0.0,
         timeout=5.0,
         fail_fast=False,
+        resolve_results=True,
     )
     assert report.passed_rules == 1
     assert report.results[0]["status"] == EditCheckResultStatus.PASS
-    assert s3_headers_seen == []
+    assert len(s3_headers_seen) == 1
+    assert CREDENTIAL_HEADERS.isdisjoint(s3_headers_seen[0].keys())
 
 
 @pytest.mark.asyncio

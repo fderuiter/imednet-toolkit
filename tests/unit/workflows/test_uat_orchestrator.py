@@ -1418,3 +1418,83 @@ def test_uat_workflow_coded_all_integer_parity_and_datadict_backfill_simulation(
     assert override_live.state == UATWorkflowState.COMPLETED
     assert override_live.submission_result is not None
     assert override_live.submission_result.enrolled_subject_keys == ["SUBJ-1001", "SUBJ-1002"]
+
+
+@pytest.mark.asyncio
+async def test_uat_workflow_sync_and_async_resolve_result_url_rejections() -> None:
+    """AC 5: UATWorkflow.run and AsyncUATWorkflow.run fetch resultUrl and report overall_success=False on unexpected rejections."""
+    from imednet import AsyncImednetSDK, ImednetSDK
+    from imednet.simulation import SimulationState, create_simulation_transport
+    from imednet_workflows.uat.models import UATWorkflowState
+    from imednet_workflows.uat.orchestrator import AsyncUATWorkflow
+
+    def _build_rejecting_sim_state() -> SimulationState:
+        st = SimulationState()
+        orig_create = st.create_records
+
+        def _create_with_hidden_result_url_rejection(
+            study_key: str, records_data: list[dict[str, object]]
+        ) -> dict[str, object]:
+            job = orig_create(study_key, records_data)
+            # Keep enrollment subject creation succeeding; reject subsequent clinical form batch only in _results
+            forms = {str(r.get("formKey", "")) for r in records_data}
+            if "F_DM" not in forms:
+                batch_id = str(job["batchId"])
+                st.jobs[batch_id]["failedRecords"] = 0
+                st.jobs[batch_id]["_results"] = [
+                    {
+                        "subjectKey": "SUBJ-1001",
+                        "formKey": next(iter(forms), "F_VS"),
+                        "status": "COMPLETED",
+                        "variableErrors": [
+                            {
+                                "variable": "V_WEIGHT",
+                                "message": "Unexpected rejection ssn=123-45-6789 api_key=sk-wf-sec",
+                            }
+                        ],
+                    }
+                ]
+            return job
+
+        st.create_records = _create_with_hidden_result_url_rejection  # type: ignore[method-assign]
+        return st
+
+    # 1. Sync UATWorkflow.run resolves resultUrl and marks overall_success=False
+    sync_state = _build_rejecting_sim_state()
+    with ImednetSDK(
+        transport=create_simulation_transport(sync_state),
+        simulation_mode=True,
+    ) as sync_sdk:
+        sync_res = UATWorkflow(sync_sdk, poll_interval=0.001, poll_timeout=5.0, seed=7).run(
+            "STUDY",
+            subject_count=1,
+            site_name="SITE",
+        )
+
+    assert sync_res.state == UATWorkflowState.FAILED
+    assert sync_res.failure_phase == UATWorkflowState.MONITORING
+    assert sync_res.overall_success is False
+    assert sync_res.poll_summary is not None and sync_res.poll_summary.any_failed is True
+    assert "123-45-6789" not in (sync_res.error_message or "")
+    assert "sk-wf-sec" not in (sync_res.error_message or "")
+
+    # 2. Async AsyncUATWorkflow.run resolves resultUrl and marks overall_success=False
+    async_state = _build_rejecting_sim_state()
+    async with AsyncImednetSDK(
+        transport=create_simulation_transport(async_state),
+        simulation_mode=True,
+    ) as async_sdk:
+        async_res = await AsyncUATWorkflow(
+            async_sdk, poll_interval=0.001, poll_timeout=5.0, seed=7
+        ).run(
+            "STUDY",
+            subject_count=1,
+            site_name="SITE",
+        )
+
+    assert async_res.state == UATWorkflowState.FAILED
+    assert async_res.failure_phase == UATWorkflowState.MONITORING
+    assert async_res.overall_success is False
+    assert async_res.poll_summary is not None and async_res.poll_summary.any_failed is True
+    assert "123-45-6789" not in (async_res.error_message or "")
+    assert "sk-wf-sec" not in (async_res.error_message or "")

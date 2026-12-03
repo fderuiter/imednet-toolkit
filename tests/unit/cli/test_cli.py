@@ -1856,7 +1856,8 @@ def test_jobs_wait_failed_terminal_state_exit(runner: CliRunner, sdk: MagicMock)
     result = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-FAIL"])
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert "Unexpected error: Job BATCH-FAIL ended in state FAILED" in result.stderr
+    assert "Job Error: Job BATCH-FAIL ended in state FAILED" in result.stderr
+    assert "Unexpected error:" not in result.stderr
 
 
 def test_jobs_wait_cancelled_terminal_state_exit(runner: CliRunner, sdk: MagicMock) -> None:
@@ -1874,7 +1875,8 @@ def test_jobs_wait_cancelled_terminal_state_exit(runner: CliRunner, sdk: MagicMo
     result = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-CANCEL"])
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert "Unexpected error: Job BATCH-CANCEL ended in state CANCELLED" in result.stderr
+    assert "Job Error: Job BATCH-CANCEL ended in state CANCELLED" in result.stderr
+    assert "Unexpected error:" not in result.stderr
 
 
 def test_jobs_wait_timeout_error_exit(runner: CliRunner, sdk: MagicMock) -> None:
@@ -1885,13 +1887,15 @@ def test_jobs_wait_timeout_error_exit(runner: CliRunner, sdk: MagicMock) -> None
     result = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-TIMEOUT"])
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert "Unexpected error: Job BATCH-TIMEOUT timed out after 300 seconds" in result.stderr
+    assert "Job Error: Job BATCH-TIMEOUT timed out after 300 seconds" in result.stderr
+    assert "Unexpected error:" not in result.stderr
 
     sdk.poll_job.side_effect = TimeoutError("Polling exceeded timeout of 300s")
     result2 = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-TIMEOUT2"])
     assert result2.exit_code == 1
     assert result2.stdout == ""
-    assert "Unexpected error: Polling exceeded timeout of 300s" in result2.stderr
+    assert "Job Error: Polling exceeded timeout of 300s" in result2.stderr
+    assert "Unexpected error:" not in result2.stderr
 
 
 def test_jobs_wait_failure_json_mode_atomic_no_stdout(runner: CliRunner, sdk: MagicMock) -> None:
@@ -2418,3 +2422,92 @@ def test_register_list_command_hooks_no_study_and_subparser_reuse(
     payload = json.loads(out_json)
     assert payload["items"] == [study.model_dump(mode="json", by_alias=True)]
     mock_sdk.studies.list.assert_called_once_with(archived=False)
+
+
+def test_jobs_wait_resolve_results_json_and_table_modes_on_failure_and_timeout(
+    runner: CliRunner,
+    sdk: MagicMock,
+) -> None:
+    """AC 3: jobs wait --resolve-results emits status='failed' JSON or extended summary without Unexpected error."""
+    from imednet.utils.job_poller import JobFailedError, JobTimeoutError
+
+    failed_job = JobStatus(
+        batchId="BATCH-RES-FAIL",
+        jobId="JOB-RES-FAIL",
+        state="COMPLETED",
+        progress=100,
+        totalRecords=2,
+        successfulRecords=0,
+        failedRecords=2,
+        results=[
+            {
+                "subjectKey": "SUBJ-01",
+                "formKey": "F_DM",
+                "status": "REJECTED",
+                "error": "Invalid DOB for ssn=123-45-6789 api_key=sk-cli-secret",  # pragma: allowlist secret
+            },
+            {
+                "subjectKey": "SUBJ-02",
+                "formKey": "F_VS",
+                "status": "COMPLETED",
+                "variableErrors": [
+                    {"variable": "V_HR", "message": "Out of bounds email=pat@example.com"}
+                ],
+            },
+        ],
+    )
+    sdk.poll_job.side_effect = JobFailedError(
+        "Job BATCH-RES-FAIL failed with 2 rejected record(s)",
+        failed_job,
+    )
+
+    # 1. --resolve-results --format json on JobFailedError emits status="failed" JSON and exits 1
+    res_json = runner.invoke(
+        cli.app,
+        ["jobs", "wait", "STUDY", "BATCH-RES-FAIL", "--resolve-results", "--format", "json"],
+    )
+    assert res_json.exit_code == 1
+    assert "Unexpected error:" not in res_json.stderr
+    assert "Job Error:" in res_json.stderr
+    parsed_fail = json.loads(res_json.stdout)
+    assert parsed_fail["status"] == "failed"
+    assert parsed_fail["items"][0]["batchId"] == "BATCH-RES-FAIL"
+    assert parsed_fail["items"][0]["failedRecords"] == 2
+    for leaked in ("123-45-6789", "sk-cli-secret", "pat@example.com"):
+        assert leaked not in res_json.stdout
+        assert leaked not in res_json.stderr
+
+    # 2. --resolve-results --format json on JobTimeoutError emits status="failed" JSON and exits 1
+    sdk.poll_job.side_effect = JobTimeoutError(
+        "Job BATCH-RES-TO timed out after 10s token=tok-to-secret"  # pragma: allowlist secret
+    )
+    res_to_json = runner.invoke(
+        cli.app,
+        ["jobs", "wait", "STUDY", "BATCH-RES-TO", "--resolve-results", "--format", "json"],
+    )
+    assert res_to_json.exit_code == 1
+    assert "Unexpected error:" not in res_to_json.stderr
+    assert "Job Error:" in res_to_json.stderr
+    assert "tok-to-secret" not in res_to_json.stdout
+    assert "tok-to-secret" not in res_to_json.stderr
+    parsed_to = json.loads(res_to_json.stdout)
+    assert parsed_to["status"] == "failed"
+    assert parsed_to["items"][0]["batchId"] == "BATCH-RES-TO"
+    assert parsed_to["items"][0]["state"] == "TIMEOUT"
+
+    # 3. --resolve-results in table mode renders extended summary fields and sanitized record errors
+    sdk.poll_job.side_effect = JobFailedError(
+        "Job BATCH-RES-FAIL failed with 2 rejected record(s)",
+        failed_job,
+    )
+    res_table = runner.invoke(
+        cli.app,
+        ["jobs", "wait", "STUDY", "BATCH-RES-FAIL", "--resolve-results"],
+    )
+    assert res_table.exit_code == 1
+    assert "Unexpected error:" not in res_table.stderr
+    assert "SUBJ-01" in res_table.stderr
+    assert "V_HR" in res_table.stderr
+    for leaked in ("123-45-6789", "sk-cli-secret", "pat@example.com"):
+        assert leaked not in res_table.stderr
+        assert leaked not in res_table.stdout

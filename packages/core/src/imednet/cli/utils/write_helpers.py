@@ -37,8 +37,14 @@ from imednet.utils.job_poller import (
     JobPollSummary,
     JobProgressHandler,
     JobTimeoutError,
+    format_record_error_line,
 )
-from imednet.utils.security import sanitize_diagnostic_payload
+from imednet.utils.security import (
+    SensitivityRegistry,
+    build_study_sensitivity_registry,
+    sanitize_diagnostic_payload,
+    sanitize_diagnostic_text,
+)
 from imednet.utils.tabular import (
     _INT_LITERAL_RE,
     _SLASH_SPACE_RE,
@@ -782,7 +788,26 @@ def coerce_batch_summary(
     )
 
 
-_sanitize_job_for_cli = sanitize_job_diagnostics
+def _sanitize_job_for_cli(
+    job: Job,
+    *,
+    study_key: str | None = None,
+    registry: SensitivityRegistry | None = None,
+) -> Job:
+    """Return a copy of ``job`` sanitized for secrets and study-scoped PHI."""
+    sanitized = sanitize_job_diagnostics(job)
+    reg = registry if registry is not None else _resolve_cli_study_registry(study_key)
+    if isinstance(sanitized, JobStatus) and reg is not None:
+        updates: dict[str, Any] = {}
+        if sanitized.results is not None:
+            updates["results"] = sanitize_diagnostic_payload(sanitized.results, registry=reg)
+        if isinstance(sanitized.result_error, str) and sanitized.result_error:
+            updates["result_error"] = _redact_secrets(
+                sanitize_diagnostic_text(sanitized.result_error, registry=reg)
+            )
+        if updates:
+            return sanitized.model_copy(update=updates)
+    return sanitized
 
 
 def summary_from_job_failure(
@@ -801,9 +826,9 @@ def summary_from_job_failure(
             return partial
     committed_jobs = getattr(exc, "jobs", None)
     if isinstance(committed_jobs, list) and committed_jobs:
-        jobs: list[Job] = [_sanitize_job_for_cli(j) for j in committed_jobs]
+        jobs: list[Job] = [_sanitize_job_for_cli(j, study_key=study_key) for j in committed_jobs]
     elif exc.status is not None:
-        jobs = [_sanitize_job_for_cli(exc.status)]
+        jobs = [_sanitize_job_for_cli(exc.status, study_key=study_key)]
     else:
         jobs = []
 
@@ -835,12 +860,21 @@ def summary_from_job_failure(
     )
 
 
-def _serialize_job_for_json(job: Job) -> dict[str, Any]:
+def _serialize_job_for_json(
+    job: Job,
+    *,
+    study_key: str | None = None,
+    registry: SensitivityRegistry | None = None,
+) -> dict[str, Any]:
     """Serialize a sanitized :class:`Job` or :class:`JobStatus` including computed record counts."""
-    sanitized = _sanitize_job_for_cli(job)
+    reg = registry if registry is not None else _resolve_cli_study_registry(study_key)
+    sanitized = _sanitize_job_for_cli(job, study_key=study_key, registry=reg)
     dumped = cast(
         dict[str, Any],
-        sanitize_diagnostic_payload(sanitized.model_dump(mode="json", by_alias=True)),
+        sanitize_diagnostic_payload(
+            sanitized.model_dump(mode="json", by_alias=True),
+            registry=reg,
+        ),
     )
     if isinstance(sanitized, JobStatus):
         dumped["totalRecords"] = sanitized.total_records
@@ -852,11 +886,21 @@ def _serialize_job_for_json(job: Job) -> dict[str, Any]:
 
 
 def _summary_to_json_item(summary: BatchSubmissionSummary) -> dict[str, Any]:
-    sanitized_jobs = [_serialize_job_for_json(j) for j in summary.jobs]
+    reg = _resolve_cli_study_registry(summary.study_key)
+    sanitized_jobs = [
+        _serialize_job_for_json(j, study_key=summary.study_key, registry=reg) for j in summary.jobs
+    ]
     sanitized_report = (
-        cast(dict[str, Any], sanitize_diagnostic_payload(summary.validation_report.to_dict()))
+        cast(
+            dict[str, Any],
+            sanitize_diagnostic_payload(summary.validation_report.to_dict(), registry=reg),
+        )
         if summary.validation_report is not None
         else None
+    )
+    sanitized_record_errors = cast(
+        list[dict[str, Any]],
+        sanitize_diagnostic_payload(summary.record_errors, registry=reg),
     )
     item: dict[str, Any] = {
         "studyKey": summary.study_key,
@@ -867,13 +911,16 @@ def _summary_to_json_item(summary: BatchSubmissionSummary) -> dict[str, Any]:
         "batchIds": summary.batch_ids,
         "createdRecordIds": summary.created_record_ids,
         "enrolledSubjectKeys": summary.enrolled_subject_keys,
-        "recordErrors": summary.record_errors,
+        "recordErrors": sanitized_record_errors,
         "allSuccessful": summary.all_successful,
         "jobs": sanitized_jobs,
         "validationReport": sanitized_report,
     }
     if summary.unsubmitted_chunks:
-        item["unsubmittedChunks"] = sanitize_diagnostic_payload(summary.unsubmitted_chunks)
+        item["unsubmittedChunks"] = sanitize_diagnostic_payload(
+            summary.unsubmitted_chunks,
+            registry=reg,
+        )
     return item
 
 
@@ -885,10 +932,52 @@ def _plain_job_state(state: Any) -> str | None:
     return str(raw_val)
 
 
+MAX_DISPLAYED_RECORD_ERRORS = 10
+
+
+def _resolve_cli_study_registry(study_key: str | None) -> SensitivityRegistry | None:
+    """Build a study-scoped SensitivityRegistry including configured custom PHI fields."""
+    if not study_key or not str(study_key).strip():
+        return None
+    try:
+        from .export import resolve_cli_phi_fields
+
+        phi_fields = resolve_cli_phi_fields(str(study_key).strip())
+        return build_study_sensitivity_registry(phi_fields)
+    except Exception:
+        return None
+
+
+def format_bounded_record_error_lines(
+    record_errors: Sequence[Any],
+    *,
+    study_key: str | None = None,
+    max_lines: int = MAX_DISPLAYED_RECORD_ERRORS,
+) -> list[str]:
+    """Format PHI-sanitized per-record error items bounded to ``max_lines`` plus overflow count."""
+    if not record_errors:
+        return []
+    reg = _resolve_cli_study_registry(study_key)
+    formatted: list[str] = []
+    for idx, raw_item in enumerate(record_errors, start=1):
+        if raw_item is None:
+            continue
+        formatted.append(
+            _redact_secrets(f"  - {format_record_error_line(raw_item, index=idx, registry=reg)}")
+        )
+
+    bounded = formatted[:max_lines]
+    remaining = len(formatted) - len(bounded)
+    if remaining > 0:
+        bounded.append(f"  ... and {remaining} more record error(s) omitted.")
+    return bounded
+
+
 def _format_summary_failure_message(summary: BatchSubmissionSummary) -> str:
+    reg = _resolve_cli_study_registry(summary.study_key)
     details: list[str] = []
     for job in summary.jobs:
-        sanitized = _sanitize_job_for_cli(job)
+        sanitized = _sanitize_job_for_cli(job, study_key=summary.study_key, registry=reg)
         bid = sanitized.batch_id or sanitized.job_id or "unknown"
         failed_count = getattr(sanitized, "failed_records", 0)
         res_err = getattr(sanitized, "result_error", None)
@@ -906,17 +995,25 @@ def _format_summary_failure_message(summary: BatchSubmissionSummary) -> str:
             details.append(part)
     if summary.poll_summary is not None and summary.poll_summary.failures:
         for bid, err in summary.poll_summary.failures.items():
-            err_msg = _redact_secrets(str(err))
+            err_msg = _redact_secrets(sanitize_diagnostic_text(str(err), registry=reg))
             if not any(bid in existing for existing in details):
                 details.append(f"{bid}: {err_msg}")
     if summary.unsubmitted_records:
         details.append(f"unsubmitted_records={len(summary.unsubmitted_records)}")
     suffix = f": {'; '.join(details)}" if details else "."
-    return _redact_secrets(f"Batch write failed for study '{summary.study_key}'{suffix}")
+    return _redact_secrets(
+        sanitize_diagnostic_text(
+            f"Batch write failed for study '{summary.study_key}'{suffix}",
+            registry=reg,
+        )
+    )
 
 
 def _render_committed_jobs_table(summary: BatchSubmissionSummary, *, resource: str) -> None:
-    sanitized_jobs = [_sanitize_job_for_cli(j) for j in summary.jobs]
+    reg = _resolve_cli_study_registry(summary.study_key)
+    sanitized_jobs = [
+        _sanitize_job_for_cli(j, study_key=summary.study_key, registry=reg) for j in summary.jobs
+    ]
     rows = [
         {
             "batch_id": j.batch_id,
@@ -968,8 +1065,12 @@ def _format_cli_write_exception(
             if isinstance(cand, BatchSubmissionSummary):
                 resolved_partial = cand
                 break
+    reg = _resolve_cli_study_registry(
+        resolved_partial.study_key if resolved_partial is not None else None
+    )
+    scrubbed_exc = sanitize_diagnostic_text(str(exc), registry=reg) if reg is not None else str(exc)
     formatted_body = _redact_secrets(
-        _redact_secrets(str(exc)) + _format_exception_batch_context(resolved_partial)
+        _redact_secrets(scrubbed_exc) + _format_exception_batch_context(resolved_partial)
     )
     if isinstance(exc, (ValidationError, ValueError, TypeError)):
         prefix = "Validation Error"
@@ -1010,6 +1111,12 @@ def render_write_summary(
         elif summary.jobs:
             _render_committed_jobs_table(summary, resource=resource)
         print_error(f"Error: {_format_summary_failure_message(summary)}")
+        if resolved_format != "json":
+            for rec_line in format_bounded_record_error_lines(
+                summary.record_errors,
+                study_key=summary.study_key,
+            ):
+                print_error(rec_line)
         sys.exit(1)
 
     if resolved_format == "json":
@@ -1125,6 +1232,12 @@ def execute_cli_write(
                 _render_committed_jobs_table(partial, resource=resource)
             full_line, _ = _format_cli_write_exception(exc, partial=partial)
             print_error(full_line)
+            if resolved_format != "json":
+                for rec_line in format_bounded_record_error_lines(
+                    partial.record_errors,
+                    study_key=partial.study_key,
+                ):
+                    print_error(rec_line)
             sys.exit(1)
 
         if isinstance(exc, PathTraversalValidationError):
@@ -1204,8 +1317,15 @@ def exit_cli_write_error(
     )
     full_line, _ = _format_cli_write_exception(exc, partial=partial)
     print_error(full_line)
+    resolved_out_fmt = resolve_output_format(output_format)
+    if resolved_out_fmt != "json" and partial is not None and partial.record_errors:
+        for rec_line in format_bounded_record_error_lines(
+            partial.record_errors,
+            study_key=partial.study_key,
+        ):
+            print_error(rec_line)
     if (
-        resolve_output_format(output_format) == "json"
+        resolved_out_fmt == "json"
         and partial is not None
         and (partial.jobs or partial.unsubmitted_chunks or partial.validation_report is not None)
     ):

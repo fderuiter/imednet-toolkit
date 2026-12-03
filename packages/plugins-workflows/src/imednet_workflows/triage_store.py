@@ -673,6 +673,25 @@ class TriageStore:
                 for row in rows
             ]
 
+    def get_status_counts(self, study_key: str) -> dict[str, int]:
+        """Count triage items for a study grouped by ``TriageStatus``."""
+        counts = {status.value: 0 for status in TriageStatus}
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS item_count
+                FROM triage_items
+                WHERE study_key = ?
+                GROUP BY status
+                """,
+                (study_key,),
+            ).fetchall()
+        for row in rows:
+            raw_status = str(row["status"])
+            if raw_status in counts:
+                counts[raw_status] = int(row["item_count"])
+        return counts
+
     def assign_item(self, item_id: str, assignee: str) -> None:
         """Assign a triage item to a specific user."""
 

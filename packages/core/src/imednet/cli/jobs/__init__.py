@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from ...sdk import ImednetSDK
-from ..decorators import validate_cli_path_segment, with_sdk
+from ...utils.job_poller import JobFailedError, JobTimeoutError
+from ...utils.security import sanitize_diagnostic_text
+from ..decorators import _redact_secrets, validate_cli_path_segment, with_sdk
 from ..utils import (
     fetching_status,
     simulation_mode_context,
@@ -17,8 +20,14 @@ from ..utils.args import (
     resolve_output_format,
     resolve_study_key,
 )
-from ..utils.output import display_list
-from ..utils.write_helpers import _sanitize_job_for_cli, make_job_progress_callback
+from ..utils.output import display_list, emit_json, print_error
+from ..utils.write_helpers import (
+    _resolve_cli_study_registry,
+    _sanitize_job_for_cli,
+    _serialize_job_for_json,
+    format_bounded_record_error_lines,
+    make_job_progress_callback,
+)
 
 JOB_SUMMARY_FIELDS: list[str] = [
     "batch_id",
@@ -27,6 +36,14 @@ JOB_SUMMARY_FIELDS: list[str] = [
     "date_created",
     "date_started",
     "date_finished",
+]
+
+JOB_RESOLVED_SUMMARY_FIELDS: list[str] = [
+    *JOB_SUMMARY_FIELDS,
+    "total_records",
+    "successful_records",
+    "failed_records",
+    "result_error",
 ]
 
 
@@ -98,30 +115,85 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         resolve_results: bool = False,
     ) -> None:
         resolved_format = resolve_output_format(output_format)
-        with fetching_status("job result", study_key) as status_ctrl:
-            progress_cb = make_job_progress_callback(status_ctrl)
+        try:
+            with fetching_status("job result", study_key) as status_ctrl:
+                progress_cb = make_job_progress_callback(status_ctrl)
+                if resolve_results:
+                    job = sdk.poll_job(
+                        study_key,
+                        batch_id,
+                        interval=interval,
+                        timeout=timeout,
+                        on_progress=progress_cb,
+                        resolve_results=True,
+                    )
+                else:
+                    job = sdk.poll_job(
+                        study_key,
+                        batch_id,
+                        interval=interval,
+                        timeout=timeout,
+                        on_progress=progress_cb,
+                    )
+        except JobFailedError as exc:
+            study_reg = _resolve_cli_study_registry(study_key)
+            redacted_msg = _redact_secrets(sanitize_diagnostic_text(str(exc), registry=study_reg))
             if resolve_results:
-                job = sdk.poll_job(
-                    study_key,
-                    batch_id,
-                    interval=interval,
-                    timeout=timeout,
-                    on_progress=progress_cb,
-                    resolve_results=True,
+                rendered_failed = _sanitize_job_for_cli(
+                    exc.status, study_key=study_key, registry=study_reg
                 )
-            else:
-                job = sdk.poll_job(
-                    study_key,
-                    batch_id,
-                    interval=interval,
-                    timeout=timeout,
-                    on_progress=progress_cb,
+                if resolved_format == "json":
+                    emit_json(
+                        [
+                            _serialize_job_for_json(
+                                rendered_failed, study_key=study_key, registry=study_reg
+                            )
+                        ],
+                        "jobs",
+                        status="failed",
+                    )
+                else:
+                    display_list(
+                        [rendered_failed],
+                        "jobs",
+                        fields=JOB_RESOLVED_SUMMARY_FIELDS,
+                        output_format=resolved_format,
+                        details=[rendered_failed],
+                        interactive=False,
+                    )
+            print_error(f"Job Error: {redacted_msg}")
+            if resolve_results and resolved_format != "json" and exc.record_errors:
+                for rec_line in format_bounded_record_error_lines(
+                    exc.record_errors,
+                    study_key=study_key,
+                ):
+                    print_error(rec_line)
+            sys.exit(1)
+        except (JobTimeoutError, TimeoutError) as exc:
+            study_reg = _resolve_cli_study_registry(study_key)
+            redacted_msg = _redact_secrets(sanitize_diagnostic_text(str(exc), registry=study_reg))
+            if resolve_results and resolved_format == "json":
+                emit_json(
+                    [
+                        {
+                            "studyKey": study_key,
+                            "batchId": batch_id,
+                            "state": "TIMEOUT",
+                            "error": redacted_msg,
+                        }
+                    ],
+                    "jobs",
+                    status="failed",
                 )
-        rendered_job = _sanitize_job_for_cli(job) if resolve_results else job
+            print_error(f"Job Error: {redacted_msg}")
+            sys.exit(1)
+
+        rendered_job = _sanitize_job_for_cli(job, study_key=study_key) if resolve_results else job
+        summary_fields = JOB_RESOLVED_SUMMARY_FIELDS if resolve_results else JOB_SUMMARY_FIELDS
         display_list(
             [rendered_job],
             "jobs",
-            fields=JOB_SUMMARY_FIELDS,
+            fields=summary_fields,
             output_format=resolved_format,
             details=[rendered_job],
             interactive=False,

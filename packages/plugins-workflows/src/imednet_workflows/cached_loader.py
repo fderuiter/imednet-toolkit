@@ -364,23 +364,33 @@ class CachedRecordsLoader:
                                 else:
                                     backfill_records.append(record)
 
+                prepared_delta = (
+                    self._prepare_upsert_rows(
+                        active_delta_records,
+                        default_study_key=study_key,
+                    )
+                    if active_delta_records
+                    else []
+                )
+                prepared_backfill = (
+                    self._prepare_upsert_rows(
+                        backfill_records,
+                        default_study_key=study_key,
+                    )
+                    if backfill_records
+                    else []
+                )
+                candidate_hwm = _max_timestamp(cycle_timestamps)
+
                 with self._acquire_write_lock(lock_timeout_seconds), conn:
                     self._tx_state.in_atomic_commit = True
                     try:
-                        if active_delta_records:
-                            self._upsert_records_unlocked(
-                                conn,
-                                active_delta_records,
-                                default_study_key=study_key,
-                            )
+                        if prepared_delta:
+                            self._upsert_prepared_rows_unlocked(conn, prepared_delta)
                         if voided_delta_ids:
                             self._delete_record_ids_unlocked(conn, study_key, voided_delta_ids)
-                        if backfill_records:
-                            self._upsert_records_unlocked(
-                                conn,
-                                backfill_records,
-                                default_study_key=study_key,
-                            )
+                        if prepared_backfill:
+                            self._upsert_prepared_rows_unlocked(conn, prepared_backfill)
                         if run_reconcile_commit:
                             self.reconcile_cache(
                                 conn,
@@ -388,7 +398,11 @@ class CachedRecordsLoader:
                                 active_record_ids,
                                 max_epoch=pre_reconcile_epoch,
                             )
-                        self._complete_study_sync_unlocked(conn, study_key, cycle_timestamps)
+                        self._complete_study_sync_unlocked(
+                            conn,
+                            study_key,
+                            (candidate_hwm,) if candidate_hwm is not None else (),
+                        )
                     finally:
                         self._tx_state.in_atomic_commit = False
             except Exception as exc:
@@ -1150,14 +1164,13 @@ class CachedRecordsLoader:
 
         return self._execute_with_retry_ownership(_fetch_delta)
 
-    def _upsert_records_unlocked(
-        self,
-        conn: sqlite3.Connection,
+    @staticmethod
+    def _prepare_upsert_rows(
         records: Iterable[Record],
         *,
         default_study_key: str | None = None,
-    ) -> None:
-        """Insert or update active records inside an active lock-held transaction."""
+    ) -> list[tuple[str, int, str, str | None, str]]:
+        """Serialize active records into SQLite row tuples outside any write lock."""
         prepared: list[tuple[str, int, str, str | None, str]] = []
         for record in records:
             if is_record_deleted(record):
@@ -1174,7 +1187,25 @@ class CachedRecordsLoader:
                     json.dumps(record.model_dump(mode="json", by_alias=True), sort_keys=True),
                 )
             )
+        return prepared
 
+    def _upsert_records_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        records: Iterable[Record],
+        *,
+        default_study_key: str | None = None,
+    ) -> None:
+        """Insert or update active records inside an active lock-held transaction."""
+        prepared = self._prepare_upsert_rows(records, default_study_key=default_study_key)
+        self._upsert_prepared_rows_unlocked(conn, prepared)
+
+    def _upsert_prepared_rows_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        prepared: list[tuple[str, int, str, str | None, str]],
+    ) -> None:
+        """Insert or update pre-serialized active records inside an active lock-held transaction."""
         if not prepared:
             return
 

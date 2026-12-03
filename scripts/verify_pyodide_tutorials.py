@@ -428,12 +428,15 @@ def _run_cell_and_wait(page: Any, cell_index: int, timeout_ms: int) -> dict[str,
     )
 
     status_text = (page.locator(status_selector).text_content() or "").strip()
+    log_loc = page.locator(f"{cell_selector} .thebe-log")
     stdout_loc = page.locator(f"{cell_selector} .thebe-stdout")
     stderr_loc = page.locator(f"{cell_selector} .thebe-stderr")
+    log_text = log_loc.text_content() if log_loc.count() > 0 else ""
     stdout_text = stdout_loc.text_content() if stdout_loc.count() > 0 else ""
     stderr_text = stderr_loc.text_content() if stderr_loc.count() > 0 else ""
     return {
         "status": status_text,
+        "log": log_text or "",
         "stdout": stdout_text or "",
         "stderr": stderr_text or "",
     }
@@ -529,6 +532,21 @@ def verify_tutorials_in_browser(
                 qs_wheel_responses: dict[str, int],
                 page_errors: list[str],
             ) -> None:
+                qs_page.evaluate(
+                    """() => {
+                        window.__pyodideUnhandledRejections = [];
+                        window.addEventListener("unhandledrejection", (ev) => {
+                            ev.preventDefault();
+                            window.__pyodideUnhandledRejections.push(
+                                String(ev.reason && (ev.reason.message || ev.reason))
+                            );
+                        });
+                    }"""
+                )
+                pre_launch_scroll_height = int(
+                    qs_page.evaluate("() => document.documentElement.scrollHeight")
+                )
+
                 launch_btn = qs_page.locator(".thebe-launch-button").first
                 initial_label = (launch_btn.text_content() or "").strip()
                 if LEGACY_BINDER_LABEL_PATTERN.search(initial_label):
@@ -547,6 +565,78 @@ def verify_tutorials_in_browser(
                     page_errors.append(
                         f"quick_start.html: Unexpected ready button text '{ready_label}'"
                     )
+
+                post_launch_scroll_height = int(
+                    qs_page.evaluate("() => document.documentElement.scrollHeight")
+                )
+                height_drop = pre_launch_scroll_height - post_launch_scroll_height
+                if height_drop > 150:
+                    page_errors.append(
+                        f"quick_start.html: Page scrollHeight dropped by {height_drop}px "
+                        f"({pre_launch_scroll_height} -> {post_launch_scroll_height})"
+                    )
+
+                geometry_audit = qs_page.evaluate(
+                    """() => {
+                        return Array.from(document.querySelectorAll(".thebelab-cell")).map((cell, idx) => {
+                            const cs = getComputedStyle(cell);
+                            const innerWidth =
+                                cell.clientWidth -
+                                (parseFloat(cs.paddingLeft) || 0) -
+                                (parseFloat(cs.paddingRight) || 0);
+                            const hl = cell.querySelector(":scope > .highlight");
+                            const editor = cell.querySelector(".thebe-editor");
+                            const controls = cell.querySelector(".thebelab-controls");
+                            const edRect = editor.getBoundingClientRect();
+                            const ctrlRect = controls.getBoundingClientRect();
+                            return {
+                                idx,
+                                display: cs.display,
+                                highlightHidden: !hl || hl.getClientRects().length === 0,
+                                innerWidth,
+                                editorWidth: edRect.width,
+                                editorHeight: edRect.height,
+                                controlsBelowEditor: ctrlRect.top >= edRect.bottom - 1,
+                                hasReset: Boolean(controls.querySelector(".thebelab-reset-button")),
+                                hasCopy: Boolean(controls.querySelector(".thebelab-copy-button")),
+                                flexWrap: getComputedStyle(controls).flexWrap
+                            };
+                        });
+                    }"""
+                )
+                for g_item in geometry_audit:
+                    if g_item["display"] != "block":
+                        page_errors.append(
+                            f"quick_start.html cell {g_item['idx']}: Expected display:block, got {g_item['display']!r}"
+                        )
+                    if not g_item["highlightHidden"]:
+                        page_errors.append(
+                            f"quick_start.html cell {g_item['idx']}: Static .highlight remained visible"
+                        )
+                    if (
+                        g_item["editorWidth"] < g_item["innerWidth"] - 4
+                        or g_item["editorWidth"] < 400
+                    ):
+                        page_errors.append(
+                            f"quick_start.html cell {g_item['idx']}: Editor collapsed to "
+                            f"{g_item['editorWidth']:.1f}px (innerWidth={g_item['innerWidth']:.1f}px)"
+                        )
+                    if not g_item["controlsBelowEditor"]:
+                        page_errors.append(
+                            f"quick_start.html cell {g_item['idx']}: Controls did not stack below editor"
+                        )
+                    if not g_item["hasReset"] or not g_item["hasCopy"]:
+                        page_errors.append(
+                            f"quick_start.html cell {g_item['idx']}: Missing Reset or Copy toolbar button"
+                        )
+                    if g_item["flexWrap"] != "wrap":
+                        page_errors.append(
+                            f"quick_start.html cell {g_item['idx']}: Expected flex-wrap:wrap on .thebelab-controls, got {g_item['flexWrap']!r}"
+                        )
+
+                cell0_pre_output_width = (
+                    float(geometry_audit[0]["editorWidth"]) if geometry_audit else 0.0
+                )
 
                 for prefix in EXPECTED_WHEEL_PREFIXES:
                     matched_statuses = [
@@ -578,6 +668,49 @@ def verify_tutorials_in_browser(
                             f"quick_start.html cell {idx}: Unexpected traceback in stderr:\n"
                             f"{outcome['stderr']}"
                         )
+                    if idx == 0:
+                        if "http_request" not in outcome["log"]:
+                            page_errors.append(
+                                f"quick_start.html cell 0: Expected http_request JSON telemetry in pre.thebe-log, got {outcome['log']!r}"
+                            )
+                        if outcome["stderr"].strip():
+                            page_errors.append(
+                                f"quick_start.html cell 0: Non-error telemetry leaked into danger pre.thebe-stderr: {outcome['stderr']!r}"
+                            )
+
+                cell0_post_output = qs_page.evaluate(
+                    """() => {
+                        const cell = document.getElementById("thebe-codecell-0");
+                        const edRect = cell.querySelector(".thebe-editor").getBoundingClientRect();
+                        const ctrlRect = cell.querySelector(".thebelab-controls").getBoundingClientRect();
+                        const outRect = cell.querySelector(".thebelab-output").getBoundingClientRect();
+                        const logEl = cell.querySelector(".thebe-log");
+                        const outEl = cell.querySelector(".thebe-stdout");
+                        return {
+                            editorWidth: edRect.width,
+                            outputBelowControls: outRect.top >= ctrlRect.bottom - 2,
+                            logAboveStdout: Boolean(
+                                logEl &&
+                                outEl &&
+                                logEl.getBoundingClientRect().bottom <= outEl.getBoundingClientRect().top + 2
+                            ),
+                            logColor: logEl ? getComputedStyle(logEl).color : ""
+                        };
+                    }"""
+                )
+                if abs(cell0_post_output["editorWidth"] - cell0_pre_output_width) > 2:
+                    page_errors.append(
+                        "quick_start.html cell 0: Editor width changed after output rendered "
+                        f"({cell0_pre_output_width:.1f}px -> {cell0_post_output['editorWidth']:.1f}px)"
+                    )
+                if not cell0_post_output["outputBelowControls"]:
+                    page_errors.append(
+                        "quick_start.html cell 0: Output container did not stack below controls"
+                    )
+                if not cell0_post_output["logAboveStdout"]:
+                    page_errors.append(
+                        "quick_start.html cell 0: Expected neutral pre.thebe-log above pre.thebe-stdout"
+                    )
 
                 if screenshot_dir is not None:
                     qs_page.screenshot(
@@ -585,9 +718,12 @@ def verify_tutorials_in_browser(
                         full_page=True,
                     )
 
-                # Verify SimulationTransport routing, plugin wheel imports, and SystemExit capture
+                # Verify SimulationTransport routing, plugin wheel imports, mixed INFO+error logs,
+                # SystemExit capture, Copy (including denial fallback), Reset, and 320px wrapping
                 if cell_count >= 3:
                     editor = qs_page.locator("#thebe-codecell-2 .thebe-editor")
+                    original_cell2_code = editor.input_value()
+
                     editor.fill(
                         "import imednet_workflows, imednet_sinks\n"
                         "assert type(sdk._client._transport).__name__ == 'SimulationTransport', "
@@ -601,6 +737,48 @@ def verify_tutorials_in_browser(
                     ):
                         page_errors.append(
                             f"quick_start.html plugin check failed: {plugin_outcome}"
+                        )
+
+                    editor.fill(
+                        "import logging\n"
+                        "from imednet.utils import configure_json_logging\n"
+                        "configure_json_logging()\n"
+                        "logging.info('mixed_telemetry_event')\n"
+                        "raise ValueError('mixed_failure_boom')\n"
+                    )
+                    mixed_outcome = _run_cell_and_wait(qs_page, 2, timeout_ms)
+                    if mixed_outcome["status"] != "Execution completed with errors.":
+                        page_errors.append(
+                            f"quick_start.html mixed INFO+traceback status mismatch: {mixed_outcome}"
+                        )
+                    if "mixed_telemetry_event" not in mixed_outcome["log"]:
+                        page_errors.append(
+                            f"quick_start.html mixed INFO+traceback lost neutral log: {mixed_outcome}"
+                        )
+                    if (
+                        "mixed_telemetry_event" in mixed_outcome["stderr"]
+                        or "ValueError: mixed_failure_boom" not in mixed_outcome["stderr"]
+                    ):
+                        page_errors.append(
+                            f"quick_start.html mixed INFO+traceback misclassified stderr: {mixed_outcome}"
+                        )
+
+                    colors_cmp = qs_page.evaluate(
+                        """() => {
+                            const logEl = document.querySelector("#thebe-codecell-2 .thebe-log");
+                            const errEl = document.querySelector("#thebe-codecell-2 .thebe-stderr");
+                            return {
+                                logColor: logEl ? getComputedStyle(logEl).color : "",
+                                errColor: errEl ? getComputedStyle(errEl).color : ""
+                            };
+                        }"""
+                    )
+                    if (
+                        not colors_cmp["logColor"]
+                        or colors_cmp["logColor"] == colors_cmp["errColor"]
+                    ):
+                        page_errors.append(
+                            f"quick_start.html: Neutral pre.thebe-log color matched danger pre.thebe-stderr ({colors_cmp})"
                         )
 
                     editor.fill(
@@ -625,6 +803,107 @@ def verify_tutorials_in_browser(
                         page_errors.append(
                             f"quick_start.html SystemExit(1) lost stderr/exit status: {exit_outcome}"
                         )
+
+                    # Verify Copy success and clipboard write denial fallback without unhandled rejections
+                    qs_page.evaluate(
+                        """() => {
+                            window.__copiedPayloads = [];
+                            Object.defineProperty(navigator, "clipboard", {
+                                configurable: true,
+                                value: {
+                                    writeText: async (txt) => {
+                                        window.__copiedPayloads.push(txt);
+                                    }
+                                }
+                            });
+                        }"""
+                    )
+                    qs_page.locator("#thebe-codecell-2 .thebelab-copy-button").click()
+                    qs_page.wait_for_function(
+                        """() => (document.querySelector("#thebe-codecell-2 .thebelab-cell-status").textContent || "").includes("Copied code")""",
+                        timeout=5_000,
+                    )
+                    copied_payloads = qs_page.evaluate("() => window.__copiedPayloads")
+                    if not copied_payloads or "sys.exit(1)" not in copied_payloads[-1]:
+                        page_errors.append(
+                            f"quick_start.html Copy button did not copy active editor code: {copied_payloads}"
+                        )
+
+                    qs_page.evaluate(
+                        """() => {
+                            Object.defineProperty(navigator, "clipboard", {
+                                configurable: true,
+                                value: {
+                                    writeText: () => Promise.reject(new DOMException("Denied", "NotAllowedError"))
+                                }
+                            });
+                        }"""
+                    )
+                    qs_page.locator("#thebe-codecell-2 .thebelab-copy-button").click()
+                    qs_page.wait_for_function(
+                        """() => (document.querySelector("#thebe-codecell-2 .thebelab-cell-status").textContent || "").includes("Clipboard access denied")""",
+                        timeout=5_000,
+                    )
+
+                    # Verify Reset restores original code and clears output
+                    qs_page.locator("#thebe-codecell-2 .thebelab-reset-button").click()
+                    reset_state = qs_page.evaluate(
+                        """() => ({
+                            value: document.querySelector("#thebe-codecell-2 .thebe-editor").value,
+                            outputHtml: document.querySelector("#thebe-codecell-2 .thebe-output-area").innerHTML,
+                            status: (document.querySelector("#thebe-codecell-2 .thebelab-cell-status").textContent || "").trim(),
+                            unhandled: window.__pyodideUnhandledRejections || []
+                        })"""
+                    )
+                    if reset_state["value"] != original_cell2_code:
+                        page_errors.append(
+                            "quick_start.html Reset button did not restore original code"
+                        )
+                    if reset_state["outputHtml"] != "":
+                        page_errors.append(
+                            f"quick_start.html Reset button did not clear output: {reset_state['outputHtml']!r}"
+                        )
+                    if reset_state["status"] != "Cell reset to original code.":
+                        page_errors.append(
+                            f"quick_start.html Reset button unexpected status: {reset_state['status']!r}"
+                        )
+                    if reset_state["unhandled"]:
+                        page_errors.append(
+                            f"quick_start.html observed unhandled promise rejections: {reset_state['unhandled']}"
+                        )
+
+                    # Verify 320px narrow viewport wraps toolbar controls cleanly without horizontal squeeze
+                    qs_page.set_viewport_size({"width": 320, "height": 800})
+                    narrow_audit = qs_page.evaluate(
+                        """() => {
+                            const cell = document.getElementById("thebe-codecell-0");
+                            const cs = getComputedStyle(cell);
+                            const innerWidth =
+                                cell.clientWidth -
+                                (parseFloat(cs.paddingLeft) || 0) -
+                                (parseFloat(cs.paddingRight) || 0);
+                            const edRect = cell.querySelector(".thebe-editor").getBoundingClientRect();
+                            const controls = cell.querySelector(".thebelab-controls");
+                            return {
+                                innerWidth,
+                                editorWidth: edRect.width,
+                                controlsOverflow: controls.scrollWidth > controls.clientWidth + 1,
+                                flexWrap: getComputedStyle(controls).flexWrap
+                            };
+                        }"""
+                    )
+                    if (
+                        narrow_audit["editorWidth"] < narrow_audit["innerWidth"] - 4
+                        or narrow_audit["editorWidth"] < 200
+                    ):
+                        page_errors.append(
+                            f"quick_start.html 320px viewport squeezed editor: {narrow_audit}"
+                        )
+                    if narrow_audit["controlsOverflow"] or narrow_audit["flexWrap"] != "wrap":
+                        page_errors.append(
+                            f"quick_start.html 320px viewport overflowed .thebelab-controls: {narrow_audit}"
+                        )
+                    qs_page.set_viewport_size({"width": 1440, "height": 1100})
 
             errors.extend(
                 _run_tutorial_page_with_retry(
@@ -670,6 +949,68 @@ def verify_tutorials_in_browser(
                     )
 
                 async_launch = async_page.locator(".thebe-launch-button").first
+
+                # Simulate transient startup failure on first launch and verify retry recovery
+                injected_wheel_failure = False
+
+                def _fail_first_wheel_once(route: Any) -> None:
+                    nonlocal injected_wheel_failure
+                    if (
+                        not injected_wheel_failure
+                        and "/_static/wheels/imednet-" in route.request.url
+                    ):
+                        injected_wheel_failure = True
+                        route.fulfill(
+                            status=503,
+                            headers={"Content-Type": "text/plain"},
+                            body="Simulated wheel outage",
+                        )
+                        return
+                    route.continue_()
+
+                async_page.route("**/*.whl", _fail_first_wheel_once)
+                async_launch.click()
+                async_page.wait_for_function(
+                    """() => {
+                        const btn = document.querySelector(".thebe-launch-button");
+                        return Boolean(btn && btn.classList.contains("thebe-status-failed"));
+                    }""",
+                    timeout=timeout_ms,
+                )
+                failed_audit = async_page.evaluate(
+                    """() => {
+                        const runBtn = document.querySelector(".thebelab-run-button");
+                        const statusEl = document.querySelector(".thebelab-cell-status");
+                        return {
+                            runtimeStatus: window.pyodideRuntime.status(),
+                            cellStatus: statusEl ? (statusEl.textContent || "").trim() : "",
+                            runDisabled: runBtn ? runBtn.disabled : false,
+                            runCursor: runBtn ? getComputedStyle(runBtn).cursor : "",
+                            runTitle: runBtn ? runBtn.title : ""
+                        };
+                    }"""
+                )
+                if failed_audit["runtimeStatus"] != "failed":
+                    page_errors.append(
+                        f"async_quick_start.html: Expected pyodideRuntime.status() == 'failed', got {failed_audit['runtimeStatus']!r}"
+                    )
+                if "Runtime initialization failed" not in failed_audit["cellStatus"]:
+                    page_errors.append(
+                        f"async_quick_start.html: Missing failure diagnostics in .thebelab-cell-status: {failed_audit['cellStatus']!r}"
+                    )
+                if (
+                    not failed_audit["runDisabled"]
+                    or failed_audit["runCursor"] == "wait"
+                    or "please wait" in failed_audit["runTitle"].lower()
+                ):
+                    page_errors.append(
+                        f"async_quick_start.html: Failed state left waiting cursor/tooltip on Run button: {failed_audit}"
+                    )
+
+                async_page.unroute("**/*.whl", _fail_first_wheel_once)
+                async_wheel_responses.clear()
+
+                # Retry via launch button and verify full recovery
                 async_launch.click()
                 _wait_for_pyodide_ready(async_page, timeout_ms, "async_quick_start.html")
 
@@ -711,6 +1052,14 @@ def verify_tutorials_in_browser(
                         page_errors.append(
                             f"async_quick_start.html cell 0: Unexpected traceback:\n"
                             f"{async_outcome['stderr']}"
+                        )
+                    if "http_request" not in async_outcome["log"]:
+                        page_errors.append(
+                            f"async_quick_start.html cell 0: Expected neutral JSON telemetry in pre.thebe-log, got {async_outcome['log']!r}"
+                        )
+                    if async_outcome["stderr"].strip():
+                        page_errors.append(
+                            f"async_quick_start.html cell 0: Non-error telemetry leaked into danger pre.thebe-stderr: {async_outcome['stderr']!r}"
                         )
                     if (
                         "DEMO-STUDY" not in async_outcome["stdout"]

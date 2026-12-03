@@ -625,9 +625,13 @@ class SimulationTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
                     job_status = self.state.get_job(study_key, sub_id)
                     if job_status is None:
                         return self._not_found_response(request, f"Job {sub_id} not found")
-                    return httpx.Response(200, json=job_status, request=request)
+                    status_body = {k: v for k, v in job_status.items() if k != "results"}
+                    return httpx.Response(200, json=status_body, request=request)
                 # List jobs: JobsEndpoint uses JsonListPaginator which expects a raw JSON list
-                items = self.state.get_jobs(study_key)
+                items = [
+                    {k: v for k, v in item.items() if k != "results"}
+                    for item in self.state.get_jobs(study_key)
+                ]
                 return httpx.Response(200, json=items, request=request)
 
             if resource == "intervals":
@@ -648,7 +652,11 @@ class SimulationTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         # 3. Direct /jobs/{batch_id} path
         if len(segments) >= 1 and segments[0] == "jobs":
             if len(segments) == 1:
-                return httpx.Response(200, json=self.state.get_jobs(None), request=request)
+                items = [
+                    {k: v for k, v in item.items() if k != "results"}
+                    for item in self.state.get_jobs(None)
+                ]
+                return httpx.Response(200, json=items, request=request)
             batch_id = segments[1]
             if len(segments) >= 3 and segments[2] == "results":
                 job_results = self.state.get_job_results(None, batch_id)
@@ -658,7 +666,8 @@ class SimulationTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             job_status = self.state.get_job(None, batch_id)
             if job_status is None:
                 return self._not_found_response(request, f"Job {batch_id} not found")
-            return httpx.Response(200, json=job_status, request=request)
+            status_body = {k: v for k, v in job_status.items() if k != "results"}
+            return httpx.Response(200, json=status_body, request=request)
 
         # Fallback for unrecognized endpoints: return empty paginated response
         return self._filter_and_paginate(request, [], params)

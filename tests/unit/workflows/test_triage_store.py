@@ -769,3 +769,57 @@ def test_triage_store_scrubs_committed_study_phi_and_credentials_on_disk(
         b"CANARY_PATIENT_STATUS",
     ):
         assert forbidden not in raw_bytes
+
+
+def test_triage_store_get_status_counts_groups_by_study_and_lifecycle(tmp_path: Path) -> None:
+    """Verify get_status_counts returns deterministic NEW, UNDER_REVIEW, and RESOLVED counts."""
+    store = TriageStore(tmp_path / "counts.sqlite3")
+    assert store.get_status_counts("STUDY-A") == {
+        "NEW": 0,
+        "UNDER_REVIEW": 0,
+        "RESOLVED": 0,
+    }
+
+    store.upsert_item(
+        TriageItem(
+            item_id="STUDY-A:1",
+            study_key="STUDY-A",
+            status=TriageStatus.NEW,
+            severity="medium",
+        )
+    )
+    store.upsert_item(
+        TriageItem(
+            item_id="STUDY-A:2",
+            study_key="STUDY-A",
+            status=TriageStatus.UNDER_REVIEW,
+            severity="medium",
+        )
+    )
+    store.upsert_item(
+        TriageItem(
+            item_id="STUDY-A:3",
+            study_key="STUDY-A",
+            status=TriageStatus.RESOLVED,
+            severity="medium",
+        )
+    )
+    store.upsert_item(
+        TriageItem(
+            item_id="STUDY-B:1",
+            study_key="STUDY-B",
+            status=TriageStatus.NEW,
+            severity="medium",
+        )
+    )
+
+    assert store.get_status_counts("STUDY-A") == {
+        "NEW": 1,
+        "UNDER_REVIEW": 1,
+        "RESOLVED": 1,
+    }
+    assert store.get_status_counts("STUDY-B") == {
+        "NEW": 1,
+        "UNDER_REVIEW": 0,
+        "RESOLVED": 0,
+    }

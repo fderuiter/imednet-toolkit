@@ -18,10 +18,16 @@ from pydantic import Field, field_serializer
 
 from imednet.spi.models import ImednetBaseModel
 from imednet.spi.utils import (
+    build_study_sensitivity_registry,
     call_async_facade_method,
     is_site_enrollment_eligible,
     normalize_subject_registration_inputs,
+    redact_sensitive_text,
+    resolve_async_sdk_result_fetcher,
+    resolve_sdk_result_fetcher,
+    resolve_study_configuration,
     run_sync_over_async,
+    sanitize_diagnostic_text,
     validate_subject_registration_sites,
 )
 from imednet.spi.validation import (
@@ -55,7 +61,7 @@ from .models import (
     normalize_uat_state,
     validate_uat_transition,
 )
-from .submission import SubmissionResult, is_unconfigured_mock_method
+from .submission import SubmissionResult, _callable_accepts_kwarg, is_unconfigured_mock_method
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -691,9 +697,26 @@ class UATWorkflow:
             registration_poll_interval=self._poll_interval,
         )
 
+    @staticmethod
+    def _scrub_workflow_error(message: str, *, study_key: str | None = None) -> str:
+        """Sanitize UAT workflow error strings with secret redaction and study PHI masking."""
+        reg = None
+        if study_key and str(study_key).strip():
+            try:
+                cfg = resolve_study_configuration(str(study_key).strip())
+                reg = build_study_sensitivity_registry(cfg.phi_fields if cfg is not None else None)
+            except Exception:
+                reg = None
+        return redact_sensitive_text(
+            sanitize_diagnostic_text(redact_sensitive_text(message), registry=reg)
+        )
+
     def _create_poller(self) -> Any:
         from imednet.spi.utils import JobPoller
 
+        fetch_fn = resolve_sdk_result_fetcher(self._sdk)
+        if callable(fetch_fn) and not is_unconfigured_mock_method(fetch_fn):
+            return JobPoller(get_job=self._sdk.get_job, fetch_result=fetch_fn)
         return JobPoller(get_job=self._sdk.get_job)
 
     def run(
@@ -996,11 +1019,12 @@ class UATWorkflow:
 
                 if _poll_summary_failed(poll_summary):
                     failed_batch_ids = _collect_failed_batch_ids(poll_summary)
-                    err_msg = (
+                    raw_err_msg = (
                         f"Monitored job batches failed: {', '.join(failed_batch_ids)}"
                         if failed_batch_ids
                         else "One or more monitored job batches failed."
                     )
+                    err_msg = self._scrub_workflow_error(raw_err_msg, study_key=study_key)
                     self.transition_to(UATWorkflowState.FAILED)
                     result = UATRunResult(
                         study_key=study_key,
@@ -1052,7 +1076,7 @@ class UATWorkflow:
                     state=ctx.state,
                     state_history=list(ctx.state_history),
                     failure_phase=failed_phase,
-                    error_message=str(exc),
+                    error_message=self._scrub_workflow_error(str(exc), study_key=study_key),
                     spec=spec,
                     record_sets=record_sets,
                     submission_result=submission_result,
@@ -1077,7 +1101,7 @@ class UATWorkflow:
                     state=ctx.state,
                     state_history=list(ctx.state_history),
                     failure_phase=failed_phase,
-                    error_message=str(exc),
+                    error_message=self._scrub_workflow_error(str(exc), study_key=study_key),
                     spec=spec,
                     record_sets=record_sets,
                     submission_result=submission_result,
@@ -1186,13 +1210,18 @@ class UATWorkflow:
         from imednet.spi.utils import JobPollSummary
 
         poll_jobs_fn = getattr(self._sdk, "poll_jobs", None)
-        if callable(poll_jobs_fn):
+        if callable(poll_jobs_fn) and not is_unconfigured_mock_method(poll_jobs_fn):
+            poll_kwargs: dict[str, Any] = {
+                "interval": self._poll_interval,
+                "timeout": self._poll_timeout,
+                "on_progress": self._on_progress,
+            }
+            if _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
+                poll_kwargs["resolve_results"] = True
             candidate = poll_jobs_fn(
                 study_key,
                 submission_result.all_batch_ids,
-                interval=self._poll_interval,
-                timeout=self._poll_timeout,
-                on_progress=self._on_progress,
+                **poll_kwargs,
             )
             if isinstance(candidate, JobPollSummary):
                 return candidate
@@ -1258,6 +1287,12 @@ class AsyncUATWorkflow(UATWorkflow):
     def _create_poller(self) -> Any:
         from imednet.spi.utils import AsyncJobPoller
 
+        fetch_fn = resolve_async_sdk_result_fetcher(self._sdk)
+        if callable(fetch_fn) and not is_unconfigured_mock_method(fetch_fn):
+            return AsyncJobPoller(
+                get_job=functools.partial(call_async_facade_method, self._sdk, "get_job"),
+                fetch_result=fetch_fn,
+            )
         return AsyncJobPoller(
             get_job=functools.partial(call_async_facade_method, self._sdk, "get_job")
         )
@@ -1348,17 +1383,23 @@ class AsyncUATWorkflow(UATWorkflow):
             )
         from imednet.spi.utils import JobPollSummary
 
-        if not is_unconfigured_mock_method(
-            getattr(self._sdk, "poll_jobs", None)
-        ) or not is_unconfigured_mock_method(getattr(self._sdk, "async_poll_jobs", None)):
+        poll_fn = getattr(self._sdk, "poll_jobs", None)
+        async_poll_fn = getattr(self._sdk, "async_poll_jobs", None)
+        active_poll_fn = poll_fn if not is_unconfigured_mock_method(poll_fn) else async_poll_fn
+        if not is_unconfigured_mock_method(active_poll_fn):
+            poll_kwargs: dict[str, Any] = {
+                "interval": self._poll_interval,
+                "timeout": self._poll_timeout,
+                "on_progress": self._on_progress,
+            }
+            if _callable_accepts_kwarg(active_poll_fn, "resolve_results"):
+                poll_kwargs["resolve_results"] = True
             candidate = await call_async_facade_method(
                 self._sdk,
                 "poll_jobs",
                 study_key,
                 submission_result.all_batch_ids,
-                interval=self._poll_interval,
-                timeout=self._poll_timeout,
-                on_progress=self._on_progress,
+                **poll_kwargs,
             )
             if isinstance(candidate, JobPollSummary):
                 return candidate

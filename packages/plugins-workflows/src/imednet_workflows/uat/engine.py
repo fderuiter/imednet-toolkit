@@ -30,6 +30,13 @@ from imednet.spi.utils import (
     JobPollSummary,
     JobTimeoutError,
     PathTraversalValidationError,
+    SensitivityRegistry,
+    build_study_sensitivity_registry,
+    extract_record_errors,
+    redact_sensitive_text,
+    resolve_sdk_result_fetcher,
+    resolve_study_configuration,
+    sanitize_diagnostic_text,
     validate_path_segment,
 )
 from imednet.spi.validation import (
@@ -105,7 +112,32 @@ def _is_structural_error_text(text: str | None) -> bool:
     return bool(_STRUCTURAL_ERROR_RE.search(text))
 
 
-def _record_exception_error(result: dict[str, Any], exc: BaseException) -> None:
+def _resolve_uat_study_registry(study_key: str | None) -> SensitivityRegistry | None:
+    """Resolve a study-scoped ``SensitivityRegistry`` when ``study_key`` is configured."""
+    if not study_key or not str(study_key).strip():
+        return None
+    try:
+        cfg = resolve_study_configuration(str(study_key).strip())
+        phi_fields = cfg.phi_fields if cfg is not None else None
+        return build_study_sensitivity_registry(phi_fields)
+    except Exception:
+        return None
+
+
+def _scrub_uat_error_text(value: Any, *, study_key: str | None = None) -> str:
+    """Apply secret redaction and study-scoped ``SensitivityRegistry`` PHI masking."""
+    reg = _resolve_uat_study_registry(study_key)
+    return redact_sensitive_text(
+        sanitize_diagnostic_text(redact_sensitive_text(str(value)), registry=reg)
+    )
+
+
+def _record_exception_error(
+    result: dict[str, Any],
+    exc: BaseException,
+    *,
+    study_key: str | None = None,
+) -> None:
     """Populate ``actual_response``, ``status``, and ``diagnostic_context`` from ``exc``."""
     diag = getattr(exc, "diagnostic_context", None)
     status_code = getattr(exc, "status_code", None)
@@ -127,7 +159,8 @@ def _record_exception_error(result: dict[str, Any], exc: BaseException) -> None:
         if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool):
             details.append(f"retry_after={retry_after}")
     suffix = f" [{' '.join(details)}]" if details else ""
-    result["actual_response"] = f"Error: {exc}{suffix}"
+    safe_exc = _scrub_uat_error_text(exc, study_key=study_key)
+    result["actual_response"] = f"Error: {safe_exc}{suffix}"
     result["status"] = EditCheckResultStatus.ERROR
 
 
@@ -635,17 +668,30 @@ class UATExecutionEngine:
         timeout: float,
     ) -> JobPollSummary:
         """Poll UAT verification batches via ImednetFacade.poll_jobs with Mock fallback."""
-        if callable(getattr(self._sdk, "poll_jobs", None)):
-            summary = self._sdk.poll_jobs(
+        from .submission import _callable_accepts_kwarg, is_unconfigured_mock_method
+
+        poll_jobs_fn = getattr(self._sdk, "poll_jobs", None)
+        if callable(poll_jobs_fn) and not is_unconfigured_mock_method(poll_jobs_fn):
+            poll_kwargs: dict[str, Any] = {
+                "interval": interval,
+                "timeout": timeout,
+                "fail_fast": False,
+            }
+            if _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
+                poll_kwargs["resolve_results"] = True
+            summary = poll_jobs_fn(
                 study_key,
                 batch_ids,
-                interval=interval,
-                timeout=timeout,
-                fail_fast=False,
+                **poll_kwargs,
             )
             if isinstance(summary, JobPollSummary):
                 return summary
-        return JobPoller(get_job=self._sdk.get_job).poll_many(
+        fetch_fn = resolve_sdk_result_fetcher(self._sdk)
+        if callable(fetch_fn) and not is_unconfigured_mock_method(fetch_fn):
+            poller = JobPoller(get_job=self._sdk.get_job, fetch_result=fetch_fn)
+        else:
+            poller = JobPoller(get_job=self._sdk.get_job)
+        return poller.poll_many(
             study_key,
             batch_ids,
             interval=interval,
@@ -684,6 +730,12 @@ class UATExecutionEngine:
                 for key in (
                     "error",
                     "errors",
+                    "variableErrors",
+                    "variable_errors",
+                    "fieldErrors",
+                    "field_errors",
+                    "validationErrors",
+                    "validation_errors",
                     "message",
                     "messages",
                     "description",
@@ -693,7 +745,12 @@ class UATExecutionEngine:
                     "status_description",
                 ):
                     if key in node and node[key] is not None:
-                        _harvest(node[key])
+                        val = node[key]
+                        if isinstance(val, Mapping):
+                            for sub_val in val.values():
+                                _harvest(sub_val)
+                        else:
+                            _harvest(val)
                 for list_key in ("records", "items", "data", "results"):
                     if list_key in node and isinstance(node[list_key], list):
                         _harvest(node[list_key])
@@ -1228,7 +1285,9 @@ class UATExecutionEngine:
         if batch_id in failures:
             exc = failures[batch_id]
             if isinstance(exc, JobTimeoutError):
-                result["actual_response"] = f"Error: {exc}"
+                result["actual_response"] = (
+                    f"Error: {_scrub_uat_error_text(exc, study_key=eff_study_key)}"
+                )
                 result["status"] = EditCheckResultStatus.ERROR
                 report.failed_rules += 1
                 return
@@ -1236,7 +1295,12 @@ class UATExecutionEngine:
                 status = getattr(exc, "status", None)
                 raw_state = str(getattr(status, "state", "") or "").upper()
                 failed_recs = getattr(status, "failed_records", 0)
-                has_failed_recs = isinstance(failed_recs, int) and failed_recs > 0
+                rec_errors = getattr(exc, "record_errors", None) or (
+                    extract_record_errors(status) if status is not None else []
+                )
+                has_failed_recs = (isinstance(failed_recs, int) and failed_recs > 0) or bool(
+                    rec_errors
+                )
                 res_err = getattr(exc, "result_error", None) or getattr(
                     status, "result_error", None
                 )
@@ -1252,13 +1316,17 @@ class UATExecutionEngine:
                     or structural_err is not None
                 ):
                     err_detail = structural_err if structural_err is not None else str(exc)
-                    result["actual_response"] = f"Error: {err_detail}"
+                    result["actual_response"] = (
+                        f"Error: {_scrub_uat_error_text(err_detail, study_key=eff_study_key)}"
+                    )
                     result["status"] = EditCheckResultStatus.ERROR
                     report.failed_rules += 1
                 else:
                     self._record_rejection(result, report)
                 return
-            result["actual_response"] = f"Error: {exc}"
+            result["actual_response"] = (
+                f"Error: {_scrub_uat_error_text(exc, study_key=eff_study_key)}"
+            )
             result["status"] = EditCheckResultStatus.ERROR
             report.failed_rules += 1
             return
@@ -1268,10 +1336,15 @@ class UATExecutionEngine:
             raw_state = str(getattr(status, "state", "") or "").upper()
             failed_recs = getattr(status, "failed_records", 0)
             rec_fail_cnt = getattr(status, "record_failure_count", 0)
-            has_failed_recs = (isinstance(failed_recs, int) and failed_recs > 0) or (
-                isinstance(rec_fail_cnt, int)
-                and not isinstance(rec_fail_cnt, bool)
-                and rec_fail_cnt > 0
+            extracted_rec_errs = extract_record_errors(status)
+            has_failed_recs = (
+                (isinstance(failed_recs, int) and failed_recs > 0)
+                or (
+                    isinstance(rec_fail_cnt, int)
+                    and not isinstance(rec_fail_cnt, bool)
+                    and rec_fail_cnt > 0
+                )
+                or bool(extracted_rec_errs)
             )
             is_failed = getattr(status, "is_failed", None)
             structural_err = self._extract_structural_job_error(status)
@@ -1281,7 +1354,9 @@ class UATExecutionEngine:
                 result["status"] = EditCheckResultStatus.ERROR
                 report.failed_rules += 1
             elif structural_err is not None:
-                result["actual_response"] = f"Error: {structural_err}"
+                result["actual_response"] = (
+                    f"Error: {_scrub_uat_error_text(structural_err, study_key=eff_study_key)}"
+                )
                 result["status"] = EditCheckResultStatus.ERROR
                 report.failed_rules += 1
             elif (

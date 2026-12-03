@@ -426,7 +426,7 @@ class JobStatus(Job):
             elif errors_val:
                 err_count = max(err_count, 1)
 
-        if err_count == 0 and results.get("error"):
+        if err_count == 0 and (results.get("error") or cls._item_has_error(results)):
             err_count = 1
 
         for list_key in ("records", "data", "items"):

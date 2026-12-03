@@ -2630,3 +2630,128 @@ def test_all_four_cli_write_commands_json_emit_unsubmitted_chunks_plain_states_a
             output_format="json",
         )
     assert capsys.readouterr().out == ""
+
+
+def test_records_create_wait_table_mode_renders_bounded_sanitized_record_errors(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    sim_sdk_and_requests: tuple[ImednetSDK, SimulationState, list[httpx.Request]],
+) -> None:
+    """AC 4: imednet records create --wait in table mode prints <=10 PHI-sanitized Record/Variable errors on stderr."""
+    from imednet.cli.utils.write_helpers import render_write_summary
+    from imednet.models.jobs import JobStatus
+    from imednet.utils.batch_coordinator import BatchSubmissionSummary
+    from imednet.utils.job_poller import JobFailedError, JobPollSummary
+    from imednet.utils.security import build_study_sensitivity_registry
+
+    sdk, _state, _requests = sim_sdk_and_requests
+    monkeypatch.setattr(sdk, "close", lambda: None)
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kwargs: sdk)
+    custom_reg = build_study_sensitivity_registry({"customChartId"})
+    monkeypatch.setattr(
+        "imednet.cli.utils.write_helpers._resolve_cli_study_registry",
+        lambda *_a, **_kw: custom_reg,
+    )
+
+    rejected_items = []
+    for idx in range(1, 13):
+        if idx % 2 == 1:
+            rejected_items.append(
+                {
+                    "subjectKey": f"SUBJ-{idx:02d}",
+                    "formKey": "F_DM",
+                    "status": "REJECTED",
+                    "customChartId": f"CHART-RAW-{idx}",
+                    "error": f"Edit check failed customChartId=CHART-RAW-{idx} ssn=123-45-6789 api_key=sk-rec-{idx}",
+                }
+            )
+        else:
+            rejected_items.append(
+                {
+                    "subjectKey": f"SUBJ-{idx:02d}",
+                    "formKey": "F_VS",
+                    "status": "COMPLETED",
+                    "variableErrors": [
+                        {
+                            "variable": "V_AGE",
+                            "message": f"Must be >= 18 for email=subj{idx}@example.com",
+                        }
+                    ],
+                }
+            )
+
+    failed_job = JobStatus(
+        jobId="JOB-WAIT-12",
+        batchId="BATCH-WAIT-12",
+        state="COMPLETED",
+        progress=100,
+        totalRecords=12,
+        successfulRecords=0,
+        failedRecords=12,
+        results=rejected_items,
+    )
+    failed_summary = BatchSubmissionSummary(
+        study_key="STUDY",
+        jobs=[failed_job],
+        chunk_sizes=[12],
+        total_records=12,
+        poll_summary=JobPollSummary(
+            study_key="STUDY",
+            results={},
+            failures={
+                "BATCH-WAIT-12": JobFailedError(
+                    "Job BATCH-WAIT-12 failed with 12 rejected record(s)",
+                    failed_job,
+                )
+            },
+            elapsed_total=0.2,
+        ),
+        wait_for_completion=True,
+    )
+
+    def _raise_wait_failure(*_a: object, **_kw: object) -> BatchSubmissionSummary:
+        raise JobFailedError(
+            "Job BATCH-WAIT-12 failed with 12 rejected record(s)",
+            failed_job,
+            poll_summary=failed_summary.poll_summary,
+            partial_summary=failed_summary,
+        )
+
+    monkeypatch.setattr(sdk.records, "create_batch", _raise_wait_failure)
+    res = _invoke_cli(
+        capsys,
+        [
+            "records",
+            "create",
+            "STUDY",
+            "--json",
+            '{"formKey": "F_DM", "subjectKey": "SUBJ-01", "siteName": "SITE", "data": {"V_AGE": 15}}',
+            "--wait",
+            "--no-interactive",
+        ],
+    )
+    assert res.exit_code == 1
+    bullet_lines = [line for line in res.stderr.splitlines() if line.lstrip().startswith("- ")]
+    assert len(bullet_lines) == 10
+    assert "... and 2 more record error(s) omitted." in res.stderr
+    assert "subjectKey=SUBJ-01" in res.stderr
+    assert "formKey=F_DM" in res.stderr
+    assert "formKey=F_VS" in res.stderr
+    assert "V_AGE: Must be >= 18" in res.stderr
+    for leaked in ("123-45-6789", "CHART-RAW-1", "sk-rec-1", "subj2@example.com"):
+        assert leaked not in res.stderr
+        assert leaked not in res.stdout
+
+    # Also verify render_write_summary directly in table mode enforces the 10-line bound
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as render_exit:
+        render_write_summary(
+            failed_summary,
+            resource="records_create",
+        )
+    assert render_exit.value.code == 1
+    rendered_err = capsys.readouterr().err
+    assert len([ln for ln in rendered_err.splitlines() if ln.lstrip().startswith("- ")]) == 10
+    assert "... and 2 more record error(s) omitted." in rendered_err
+    assert "CHART-RAW-1" not in rendered_err
+    assert "123-45-6789" not in rendered_err

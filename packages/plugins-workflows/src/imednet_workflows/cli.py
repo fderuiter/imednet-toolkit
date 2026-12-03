@@ -49,6 +49,7 @@ from imednet.spi.cli import (
     print_error,
     redact_cli_secrets,
     resolve_cli_schema,
+    resolve_endpoint_filter_attributes,
     resolve_hybrid_study_and_key,
     resolve_output_format,
     resolve_study_key,
@@ -57,7 +58,14 @@ from imednet.spi.cli import (
     with_sdk,
     write_stdout,
 )
-from imednet.spi.models import PROFILE_REGISTRY, StudyConfiguration
+from imednet.spi.models import (
+    PROFILE_REGISTRY,
+    Query,
+    QueryStatus,
+    StudyConfiguration,
+    TriageItem,
+    TriageStatus,
+)
 from imednet.spi.utils import (
     PathTraversalValidationError,
     build_study_sensitivity_registry,
@@ -115,10 +123,12 @@ def _resolve_workflow_phi_fields(
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "DataExtractionWorkflow": ("imednet_workflows.data_extraction", "DataExtractionWorkflow"),
     "DuckDBIngestionWorkflow": ("imednet_workflows.duckdb_centralizer", "DuckDBIngestionWorkflow"),
+    "QueryManagementWorkflow": ("imednet_workflows.query_management", "QueryManagementWorkflow"),
     "SubjectDataWorkflow": ("imednet_workflows.subject_data", "SubjectDataWorkflow"),
     "SyncWorker": ("imednet_workflows.sync_worker", "SyncWorker"),
     "SyncWorkerConfig": ("imednet_workflows.sync_worker", "SyncWorkerConfig"),
     "SyncWorkerState": ("imednet_workflows.sync_worker", "SyncWorkerState"),
+    "TriageStore": ("imednet_workflows.triage_store", "TriageStore"),
     "get_state_provider": ("imednet_workflows.state_ledger", "get_state_provider"),
     "resolve_study_configuration": ("imednet.spi.utils", "resolve_study_configuration"),
 }
@@ -2332,6 +2342,930 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         resolve_phi_fields=_resolve_workflow_phi_fields,
         emit_line=_emit_line,
     )
+    _setup_query_and_triage_parsers(sub)
+
+
+_WORKFLOW_QUERY_STATUS_CHOICES = tuple(s.value for s in QueryStatus)
+_WORKFLOW_TRIAGE_STATUS_CHOICES = tuple(s.value for s in TriageStatus)
+_WORKFLOW_QUERY_SUMMARY_FIELDS = [
+    "annotation_id",
+    "status",
+    "subject_key",
+    "variable",
+    "annotation_type",
+    "description",
+    "date_created",
+]
+_WORKFLOW_TRIAGE_SUMMARY_FIELDS = [
+    "item_id",
+    "study_key",
+    "status",
+    "severity",
+    "assignee",
+]
+
+
+def _parse_workflow_query_status(value: str) -> str:
+    """Normalize a CLI ``--status`` argument into a ``QueryStatus`` string."""
+    try:
+        return QueryStatus(value).value
+    except ValueError as exc:
+        valid = ", ".join(_WORKFLOW_QUERY_STATUS_CHOICES)
+        raise argparse.ArgumentTypeError(
+            f"invalid status value: {value!r} (choose from {valid})"
+        ) from exc
+
+
+def _parse_workflow_triage_status(value: str) -> str:
+    """Normalize a CLI ``--status`` argument into a ``TriageStatus`` string."""
+    if isinstance(value, str) and value.strip():
+        candidate = value.strip().upper()
+        for member in TriageStatus:
+            if member.value == candidate:
+                return member.value
+    valid = ", ".join(_WORKFLOW_TRIAGE_STATUS_CHOICES)
+    raise argparse.ArgumentTypeError(f"invalid status value: {value!r} (choose from {valid})")
+
+
+def _resolve_validated_study_key(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> str:
+    """Resolve required ``study_key`` and validate path segment safety before SDK/SQLite calls."""
+    for raw in (getattr(args, "study_key_flag", None), getattr(args, "study_key", None)):
+        if isinstance(raw, str) and not raw.strip():
+            validate_cli_path_segment(raw, name="study_key")
+    study_key = resolve_study_key(parser, args, required=True)
+    assert study_key is not None
+    validate_cli_path_segment(study_key, name="study_key")
+    return study_key
+
+
+def _resolve_hybrid_item_id(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> str:
+    """Resolve hybrid positional/flag ``item_id`` and validate path segment safety."""
+    flag_val = getattr(args, "item_id_flag", None)
+    pos_val = getattr(args, "item_id", None)
+    for raw in (flag_val, pos_val):
+        if isinstance(raw, str) and not raw.strip():
+            validate_cli_path_segment(raw, name="item_id")
+    if flag_val is not None and pos_val is not None and flag_val != pos_val:
+        parser.error(
+            f"conflicting values provided for item_id: '{flag_val}' (flag) and '{pos_val}' (positional)"
+        )
+    resolved = flag_val if flag_val is not None else pos_val
+    if not resolved:
+        parser.error("the following arguments are required: item_id")
+    validate_cli_path_segment(resolved, name="item_id")
+    return str(resolved)
+
+
+def _query_cli_allowed_attributes() -> frozenset[str] | None:
+    """Return endpoint filter allowlist unioned with client-side ``status`` for ``Query``."""
+    base_attrs = resolve_endpoint_filter_attributes(Query)
+    if base_attrs is None:
+        return None
+    return frozenset(set(base_attrs) | {"status"})
+
+
+def _open_triage_store(db_path: str | None, *, sdk: Any = None) -> Any:
+    """Instantiate ``TriageStore`` preserving origin partitioning and explicit ``--db-path``."""
+    store_cls = _resolve_attr("TriageStore")
+    try:
+        if db_path is not None:
+            return store_cls(db_path)
+        if sdk is not None:
+            return store_cls(sdk=sdk)
+        return store_cls()
+    except (OSError, ValueError) as exc:
+        _emit_line(f"Error: {exc}", err=True)
+        sys.exit(1)
+
+
+def _mask_triage_items_for_cli(
+    items: list[TriageItem],
+    *,
+    study_key: str | None,
+    mask_phi: bool,
+    sdk: Any = None,
+    store: Any = None,
+) -> list[Any]:
+    """Scrub annotations/history comments and apply CLI PHI masking on ``TriageItem`` models."""
+    if not mask_phi or not items:
+        return list(items)
+    resolved_study = study_key or (items[0].study_key if items else None)
+    custom_phi = _resolve_workflow_phi_fields(resolved_study, sdk=sdk)
+    registry = build_study_sensitivity_registry(custom_phi)
+    scrub_fn = getattr(store, "_scrub_comment", None)
+
+    def _scrub_note(text: str, sk: str) -> str:
+        if callable(scrub_fn):
+            return str(scrub_fn(text, study_key=sk, registry=registry))
+        return sanitize_diagnostic_text(text, registry=registry)
+
+    scrubbed_items: list[TriageItem] = []
+    for item in items:
+        item_sk = item.study_key
+        new_anns = [
+            ann.model_copy(update={"comment": _scrub_note(ann.comment, item_sk)})
+            for ann in item.annotations
+        ]
+        new_hist = [
+            entry.model_copy(
+                update={
+                    "comment": (
+                        _scrub_note(entry.comment, item_sk) if entry.comment is not None else None
+                    )
+                }
+            )
+            for entry in item.history
+        ]
+        scrubbed_items.append(
+            item.model_copy(update={"annotations": new_anns, "history": new_hist})
+        )
+    return list(
+        _spi_cli.mask_cli_models(
+            scrubbed_items,
+            study_key=resolved_study,
+            mask_phi=True,
+            sdk=sdk,
+            custom_phi_fields=custom_phi,
+        )
+    )
+
+
+def _render_triage_items(
+    items: list[TriageItem],
+    *,
+    study_key: str | None,
+    mask_phi: bool,
+    resolved_format: str,
+    no_interactive: bool,
+    sdk: Any = None,
+    store: Any = None,
+) -> None:
+    """Render ``TriageItem`` records in table or JSON format with optional PHI masking."""
+    rendered = _mask_triage_items_for_cli(
+        items,
+        study_key=study_key,
+        mask_phi=mask_phi,
+        sdk=sdk,
+        store=store,
+    )
+    if resolved_format == "json":
+        display_list(rendered, "triage_items", output_format="json")
+        return
+    display_list(
+        rendered,
+        "triage items",
+        fields=_WORKFLOW_TRIAGE_SUMMARY_FIELDS,
+        output_format=resolved_format,
+        details=rendered,
+        interactive=False if no_interactive else None,
+    )
+
+
+def _add_triage_sync_args(sync_parser: argparse.ArgumentParser) -> None:
+    """Attach shared CLI arguments for ``workflows queries sync`` and ``workflows triage sync``."""
+    add_study_key_args(sync_parser)
+    sync_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help=(
+            "Optional SQLite triage database path "
+            "(defaults to IMEDNET_TRIAGE_DB_PATH or ~/.imednet/<origin>/triage.sqlite3)."
+        ),
+    )
+    sync_parser.add_argument(
+        "--unresolved",
+        dest="unresolved_only",
+        action="store_true",
+        default=False,
+        help="Synchronize only unresolved (OPEN and ANSWERED) queries.",
+    )
+    sync_parser.add_argument(
+        "--severity",
+        dest="default_severity",
+        default=None,
+        action=UniqueStoreAction,
+        help="Default severity assigned to newly created triage items (default: medium).",
+    )
+    sync_parser.add_argument(
+        "-f",
+        "--filter",
+        dest="filter_args",
+        action="append",
+        help="Filter queries before syncing (e.g., 'subjectKey==SUBJ-001', 'status==OPEN').",
+    )
+    sync_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(sync_parser)
+    add_output_format(sync_parser)
+    add_simulation_arg(sync_parser)
+
+
+def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> None:
+    """Register ``queries`` and ``triage`` workflow subcommands under ``imednet workflows``."""
+    queries_parser = sub.add_parser(
+        "queries",
+        help="Inspect study query discrepancy summaries and synchronize triage queues.",
+    )
+    queries_sub = queries_parser.add_subparsers(dest="queries_command")
+    queries_parser.set_defaults(func=lambda _args: (queries_parser.print_help(), sys.exit(2)))
+
+    q_list_parser = queries_sub.add_parser(
+        "list",
+        help="List study queries filtered by lifecycle status, subject, or site.",
+    )
+    add_study_key_args(q_list_parser)
+    q_list_parser.add_argument(
+        "--status",
+        dest="query_status",
+        type=_parse_workflow_query_status,
+        choices=_WORKFLOW_QUERY_STATUS_CHOICES,
+        action=UniqueStoreAction,
+        default=None,
+        help="Filter queries by lifecycle status (OPEN, ANSWERED, CLOSED, CANCELLED).",
+    )
+    q_list_parser.add_argument(
+        "--unresolved",
+        dest="unresolved_only",
+        action="store_true",
+        default=False,
+        help="Return only unresolved (OPEN and ANSWERED) queries.",
+    )
+    q_list_parser.add_argument(
+        "-k",
+        "--subject-key",
+        "--subject",
+        dest="subject_key",
+        default=None,
+        action=UniqueStoreAction,
+        help="Filter queries attached to a specific subject key.",
+    )
+    q_list_parser.add_argument(
+        "--site-key",
+        "--site",
+        dest="site_key",
+        default=None,
+        action=UniqueStoreAction,
+        help="Filter queries across enrolled subjects at a specific site.",
+    )
+    q_list_parser.add_argument(
+        "-f",
+        "--filter",
+        dest="filter_args",
+        action="append",
+        help="Additional query filter expressions (e.g., 'variable==V_AGE', 'status==OPEN').",
+    )
+    q_list_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(q_list_parser)
+    add_output_format(q_list_parser)
+    add_simulation_arg(q_list_parser)
+
+    @with_sdk
+    def _queries_list_cmd(
+        sdk: ImednetSDK,
+        study_key: str,
+        query_status: str | None = None,
+        unresolved_only: bool = False,
+        subject_key: str | None = None,
+        site_key: str | None = None,
+        parsed_filters: dict[str, Any] | None = None,
+        mask_phi: bool = True,
+        output_format: str | None = None,
+        no_interactive: bool = False,
+    ) -> None:
+        resolved_format = resolve_output_format(output_format)
+        workflow = _resolve_attr("QueryManagementWorkflow")(sdk)
+        if resolved_format == "json" or is_json_output_mode():
+            queries = workflow.list_queries(
+                study_key,
+                status=query_status,
+                unresolved_only=unresolved_only,
+                subject_key=subject_key,
+                site_key=site_key,
+                additional_filter=parsed_filters,
+            )
+        else:
+            with fetching_status("queries", study_key):
+                queries = workflow.list_queries(
+                    study_key,
+                    status=query_status,
+                    unresolved_only=unresolved_only,
+                    subject_key=subject_key,
+                    site_key=site_key,
+                    additional_filter=parsed_filters,
+                )
+        items: list[Any] = list(queries)
+        if mask_phi and items:
+            custom_phi = _resolve_workflow_phi_fields(study_key, sdk=sdk)
+            items = list(
+                _spi_cli.mask_cli_models(
+                    items,
+                    study_key=study_key,
+                    mask_phi=True,
+                    sdk=sdk,
+                    custom_phi_fields=custom_phi,
+                )
+            )
+        display_list(
+            items,
+            "queries",
+            fields=_WORKFLOW_QUERY_SUMMARY_FIELDS,
+            output_format=resolved_format,
+            details=items,
+            interactive=False if no_interactive else None,
+        )
+
+    def _dispatch_queries_list(args: argparse.Namespace) -> None:
+        study_key = _resolve_validated_study_key(q_list_parser, args)
+        if args.subject_key is not None:
+            validate_cli_path_segment(args.subject_key, name="subject_key")
+        if args.site_key is not None:
+            validate_cli_path_segment(args.site_key, name="site_key")
+        parsed_filters = parse_filter_args(
+            args.filter_args,
+            model=Query,
+            allowed_attributes=_query_cli_allowed_attributes(),
+            disallow_study_key=True,
+            multi_bound_attributes=frozenset({"status"}),
+        )
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            _queries_list_cmd(
+                study_key=study_key,
+                query_status=args.query_status,
+                unresolved_only=bool(args.unresolved_only),
+                subject_key=args.subject_key,
+                site_key=args.site_key,
+                parsed_filters=parsed_filters,
+                mask_phi=bool(getattr(args, "mask_phi", True)),
+                output_format=getattr(args, "output_format", None),
+                no_interactive=bool(getattr(args, "no_interactive", False)),
+            )
+
+    q_list_parser.set_defaults(func=_dispatch_queries_list)
+
+    q_counts_parser = queries_sub.add_parser(
+        "counts",
+        help="Count study queries grouped by QueryStatus (OPEN, ANSWERED, CLOSED, CANCELLED).",
+    )
+    add_study_key_args(q_counts_parser)
+    q_counts_parser.add_argument(
+        "-f",
+        "--filter",
+        dest="filter_args",
+        action="append",
+        help="Optional query filter expressions applied before counting.",
+    )
+    add_no_interactive(q_counts_parser)
+    add_output_format(q_counts_parser)
+    add_simulation_arg(q_counts_parser)
+
+    @with_sdk
+    def _queries_counts_cmd(
+        sdk: ImednetSDK,
+        study_key: str,
+        parsed_filters: dict[str, Any] | None = None,
+        output_format: str | None = None,
+    ) -> None:
+        resolved_format = resolve_output_format(output_format)
+        workflow = _resolve_attr("QueryManagementWorkflow")(sdk)
+        filter_kwargs = dict(parsed_filters) if parsed_filters else {}
+        if resolved_format == "json" or is_json_output_mode():
+            raw_counts = workflow.get_query_state_counts(study_key, **filter_kwargs)
+        else:
+            with fetching_status("query counts", study_key):
+                raw_counts = workflow.get_query_state_counts(study_key, **filter_kwargs)
+        ordered = {s.value: int(raw_counts.get(s.value, 0)) for s in QueryStatus}
+        if resolved_format == "json":
+            emit_json(
+                [{"study_key": study_key, **ordered, "total": sum(ordered.values())}],
+                "query_counts",
+            )
+            return
+        rows = [{"status": k, "count": v} for k, v in ordered.items()]
+        display_list(
+            rows,
+            "query counts",
+            fields=["status", "count"],
+            output_format=resolved_format,
+            interactive=False,
+        )
+
+    def _dispatch_queries_counts(args: argparse.Namespace) -> None:
+        study_key = _resolve_validated_study_key(q_counts_parser, args)
+        parsed_filters = parse_filter_args(
+            args.filter_args,
+            model=Query,
+            allowed_attributes=_query_cli_allowed_attributes(),
+            disallow_study_key=True,
+            multi_bound_attributes=frozenset({"status"}),
+        )
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            _queries_counts_cmd(
+                study_key=study_key,
+                parsed_filters=parsed_filters,
+                output_format=getattr(args, "output_format", None),
+            )
+
+    q_counts_parser.set_defaults(func=_dispatch_queries_counts)
+
+    @with_sdk
+    def _sync_queries_to_triage_cmd(
+        sdk: ImednetSDK,
+        study_key: str,
+        db_path: str | None = None,
+        unresolved_only: bool = False,
+        default_severity: str = "medium",
+        parsed_filters: dict[str, Any] | None = None,
+        mask_phi: bool = True,
+        output_format: str | None = None,
+        no_interactive: bool = False,
+    ) -> None:
+        resolved_format = resolve_output_format(output_format)
+        store = _open_triage_store(db_path, sdk=sdk)
+        workflow = _resolve_attr("QueryManagementWorkflow")(sdk)
+        if resolved_format == "json" or is_json_output_mode():
+            items = workflow.sync_queries_to_triage(
+                study_key,
+                store=store,
+                additional_filter=parsed_filters,
+                unresolved_only=unresolved_only,
+                default_severity=default_severity,
+            )
+        else:
+            with fetching_status("triage synchronization", study_key):
+                items = workflow.sync_queries_to_triage(
+                    study_key,
+                    store=store,
+                    additional_filter=parsed_filters,
+                    unresolved_only=unresolved_only,
+                    default_severity=default_severity,
+                )
+        _render_triage_items(
+            items,
+            study_key=study_key,
+            mask_phi=mask_phi,
+            resolved_format=resolved_format,
+            no_interactive=no_interactive,
+            sdk=sdk,
+            store=store,
+        )
+
+    def _make_sync_dispatcher(target_parser: argparse.ArgumentParser) -> Any:
+        def _dispatch_sync(args: argparse.Namespace) -> None:
+            study_key = _resolve_validated_study_key(target_parser, args)
+            raw_severity = getattr(args, "default_severity", None)
+            severity = "medium" if raw_severity is None else str(raw_severity).strip()
+            if not severity:
+                _emit_line("Error: severity must not be empty.", err=True)
+                sys.exit(1)
+            parsed_filters = parse_filter_args(
+                args.filter_args,
+                model=Query,
+                allowed_attributes=_query_cli_allowed_attributes(),
+                disallow_study_key=True,
+                multi_bound_attributes=frozenset({"status"}),
+            )
+            with simulation_mode_context(bool(getattr(args, "simulation", False))):
+                _sync_queries_to_triage_cmd(
+                    study_key=study_key,
+                    db_path=getattr(args, "db_path", None),
+                    unresolved_only=bool(getattr(args, "unresolved_only", False)),
+                    default_severity=severity,
+                    parsed_filters=parsed_filters,
+                    mask_phi=bool(getattr(args, "mask_phi", True)),
+                    output_format=getattr(args, "output_format", None),
+                    no_interactive=bool(getattr(args, "no_interactive", False)),
+                )
+
+        return _dispatch_sync
+
+    q_sync_parser = queries_sub.add_parser(
+        "sync",
+        help="Synchronize study queries into the local SQLite TriageStore queue.",
+    )
+    _add_triage_sync_args(q_sync_parser)
+    q_sync_parser.set_defaults(func=_make_sync_dispatcher(q_sync_parser))
+
+    triage_parser = sub.add_parser(
+        "triage",
+        help="Manage local SQLite query triage queues, reviewer assignments, and transition history.",
+    )
+    triage_sub = triage_parser.add_subparsers(dest="triage_command")
+    triage_parser.set_defaults(func=lambda _args: (triage_parser.print_help(), sys.exit(2)))
+
+    t_sync_parser = triage_sub.add_parser(
+        "sync",
+        help="Pull study queries from iMednet into the local SQLite TriageStore queue.",
+    )
+    _add_triage_sync_args(t_sync_parser)
+    t_sync_parser.set_defaults(func=_make_sync_dispatcher(t_sync_parser))
+
+    t_list_parser = triage_sub.add_parser(
+        "list",
+        help="List queued triage items for a study from the local SQLite TriageStore.",
+    )
+    add_study_key_args(t_list_parser)
+    t_list_parser.add_argument(
+        "--status",
+        dest="triage_status",
+        type=_parse_workflow_triage_status,
+        choices=_WORKFLOW_TRIAGE_STATUS_CHOICES,
+        action=UniqueStoreAction,
+        default=None,
+        help="Filter triage items by status (NEW, UNDER_REVIEW, RESOLVED).",
+    )
+    t_list_parser.add_argument(
+        "-a",
+        "--assignee",
+        dest="assignee",
+        default=None,
+        action=UniqueStoreAction,
+        help="Filter triage items assigned to a specific reviewer user ID.",
+    )
+    t_list_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help="Optional SQLite triage database path.",
+    )
+    t_list_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(t_list_parser)
+    add_output_format(t_list_parser)
+
+    def _dispatch_triage_list(args: argparse.Namespace) -> None:
+        study_key = _resolve_validated_study_key(t_list_parser, args)
+        resolved_format = resolve_output_format(getattr(args, "output_format", None))
+        store = _open_triage_store(getattr(args, "db_path", None))
+        status_enum = TriageStatus(args.triage_status) if args.triage_status else None
+        items = store.get_queue(study_key, status=status_enum)
+        if args.assignee is not None:
+            target_assignee = args.assignee.strip()
+            items = [item for item in items if item.assignee == target_assignee]
+        _render_triage_items(
+            items,
+            study_key=study_key,
+            mask_phi=bool(getattr(args, "mask_phi", True)),
+            resolved_format=resolved_format,
+            no_interactive=bool(getattr(args, "no_interactive", False)),
+            store=store,
+        )
+
+    t_list_parser.set_defaults(func=_dispatch_triage_list)
+
+    t_counts_parser = triage_sub.add_parser(
+        "counts",
+        help="Count local triage queue items grouped by TriageStatus (NEW, UNDER_REVIEW, RESOLVED).",
+    )
+    add_study_key_args(t_counts_parser)
+    t_counts_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help="Optional SQLite triage database path.",
+    )
+    add_no_interactive(t_counts_parser)
+    add_output_format(t_counts_parser)
+
+    def _dispatch_triage_counts(args: argparse.Namespace) -> None:
+        study_key = _resolve_validated_study_key(t_counts_parser, args)
+        resolved_format = resolve_output_format(getattr(args, "output_format", None))
+        store = _open_triage_store(getattr(args, "db_path", None))
+        if hasattr(store, "get_status_counts"):
+            raw_counts = store.get_status_counts(study_key)
+        else:
+            raw_counts = {s.value: 0 for s in TriageStatus}
+            for item in store.get_queue(study_key):
+                raw_counts[item.status.value] = raw_counts.get(item.status.value, 0) + 1
+        ordered = {s.value: int(raw_counts.get(s.value, 0)) for s in TriageStatus}
+        if resolved_format == "json":
+            emit_json(
+                [{"study_key": study_key, **ordered, "total": sum(ordered.values())}],
+                "triage_counts",
+            )
+            return
+        rows = [{"status": k, "count": v} for k, v in ordered.items()]
+        display_list(
+            rows,
+            "triage counts",
+            fields=["status", "count"],
+            output_format=resolved_format,
+            interactive=False,
+        )
+
+    t_counts_parser.set_defaults(func=_dispatch_triage_counts)
+
+    t_assign_parser = triage_sub.add_parser(
+        "assign",
+        help="Assign ownership of a triage item to a reviewer and optionally add a scrubbed note.",
+    )
+    t_assign_parser.add_argument(
+        "--item-id",
+        dest="item_id_flag",
+        default=None,
+        action=UniqueStoreAction,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_assign_parser.add_argument(
+        "item_id",
+        nargs="?",
+        default=None,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_assign_parser.add_argument(
+        "-a",
+        "--assignee",
+        dest="assignee_flag",
+        default=None,
+        action=UniqueStoreAction,
+        help="Reviewer user ID to assign ownership to.",
+    )
+    t_assign_parser.add_argument(
+        "assignee",
+        nargs="?",
+        default=None,
+        help="Reviewer user ID to assign ownership to.",
+    )
+    t_assign_parser.add_argument(
+        "-u",
+        "--user",
+        "--user-id",
+        dest="user_id",
+        default=None,
+        action=UniqueStoreAction,
+        help="Reviewer user ID recorded on optional --comment annotation (defaults to assignee).",
+    )
+    t_assign_parser.add_argument(
+        "-c",
+        "--comment",
+        dest="comment",
+        default=None,
+        help="Optional reviewer note scrubbed for PHI and appended to item annotations.",
+    )
+    t_assign_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help="Optional SQLite triage database path.",
+    )
+    t_assign_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(t_assign_parser)
+    add_output_format(t_assign_parser)
+
+    def _dispatch_triage_assign(args: argparse.Namespace) -> None:
+        flag_item = getattr(args, "item_id_flag", None)
+        flag_assignee = getattr(args, "assignee_flag", None)
+        pos_first = getattr(args, "item_id", None)
+        pos_second = getattr(args, "assignee", None)
+
+        if (
+            flag_item is not None
+            and pos_first is not None
+            and pos_second is None
+            and flag_assignee is None
+        ):
+            resolved_item_id = flag_item
+            resolved_assignee = pos_first
+        else:
+            resolved_item_id = _resolve_hybrid_item_id(t_assign_parser, args)
+            if flag_assignee is not None and pos_second is not None and flag_assignee != pos_second:
+                t_assign_parser.error(
+                    f"conflicting values provided for assignee: '{flag_assignee}' (flag) and '{pos_second}' (positional)"
+                )
+            resolved_assignee = flag_assignee if flag_assignee is not None else pos_second
+
+        validate_cli_path_segment(resolved_item_id, name="item_id")
+        if resolved_assignee is None:
+            t_assign_parser.error("the following arguments are required: assignee")
+        cleaned_assignee = str(resolved_assignee).strip()
+        if not cleaned_assignee:
+            _emit_line("Error: assignee must not be empty.", err=True)
+            sys.exit(1)
+
+        resolved_format = resolve_output_format(getattr(args, "output_format", None))
+        store = _open_triage_store(getattr(args, "db_path", None))
+        try:
+            store.assign_item(resolved_item_id, cleaned_assignee)
+            if args.comment is not None:
+                actor = str(args.user_id).strip() if args.user_id is not None else cleaned_assignee
+                if not actor:
+                    raise ValueError("Reviewer user_id must not be empty")
+                store.add_annotation(resolved_item_id, actor, args.comment)
+        except ValueError as exc:
+            _emit_line(f"Error: {exc}", err=True)
+            sys.exit(1)
+
+        updated = store.get_triage_item(resolved_item_id)
+        if updated is None:
+            _emit_line(f"Error: Unknown triage item: {resolved_item_id}", err=True)
+            sys.exit(1)
+        _render_triage_items(
+            [updated],
+            study_key=updated.study_key,
+            mask_phi=bool(getattr(args, "mask_phi", True)),
+            resolved_format=resolved_format,
+            no_interactive=bool(getattr(args, "no_interactive", False)),
+            store=store,
+        )
+
+    t_assign_parser.set_defaults(func=_dispatch_triage_assign)
+
+    t_resolve_parser = triage_sub.add_parser(
+        "resolve",
+        help="Transition a triage item status (defaults to RESOLVED) and record audit history.",
+    )
+    t_resolve_parser.add_argument(
+        "--item-id",
+        dest="item_id_flag",
+        default=None,
+        action=UniqueStoreAction,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_resolve_parser.add_argument(
+        "item_id",
+        nargs="?",
+        default=None,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_resolve_parser.add_argument(
+        "--status",
+        dest="target_status",
+        type=_parse_workflow_triage_status,
+        choices=_WORKFLOW_TRIAGE_STATUS_CHOICES,
+        action=UniqueStoreAction,
+        default=None,
+        help="Target triage status (NEW, UNDER_REVIEW, RESOLVED; default: RESOLVED).",
+    )
+    t_resolve_parser.add_argument(
+        "-u",
+        "--user",
+        "--user-id",
+        dest="user_id",
+        default=None,
+        action=UniqueStoreAction,
+        help="Reviewer user ID recorded in transition history (defaults to item assignee or 'cli').",
+    )
+    t_resolve_parser.add_argument(
+        "-c",
+        "--comment",
+        dest="comment",
+        default=None,
+        help="Optional transition note scrubbed for PHI before persisting.",
+    )
+    t_resolve_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help="Optional SQLite triage database path.",
+    )
+    t_resolve_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(t_resolve_parser)
+    add_output_format(t_resolve_parser)
+
+    def _dispatch_triage_resolve(args: argparse.Namespace) -> None:
+        item_id = _resolve_hybrid_item_id(t_resolve_parser, args)
+        resolved_format = resolve_output_format(getattr(args, "output_format", None))
+        store = _open_triage_store(getattr(args, "db_path", None))
+        existing = store.get_triage_item(item_id)
+        if existing is None:
+            _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
+            sys.exit(1)
+
+        if args.user_id is not None:
+            actor = str(args.user_id).strip()
+            if not actor:
+                _emit_line("Error: user_id must not be empty.", err=True)
+                sys.exit(1)
+        else:
+            actor = existing.assignee or "cli"
+
+        raw_target = getattr(args, "target_status", None)
+        target_enum = TriageStatus(raw_target) if raw_target is not None else TriageStatus.RESOLVED
+        try:
+            existing.status.validate_transition_to(target_enum)
+            store.update_status(item_id, target_enum, actor, args.comment)
+        except ValueError as exc:
+            _emit_line(f"Error: {exc}", err=True)
+            sys.exit(1)
+
+        updated = store.get_triage_item(item_id)
+        if updated is None:
+            _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
+            sys.exit(1)
+        _render_triage_items(
+            [updated],
+            study_key=updated.study_key,
+            mask_phi=bool(getattr(args, "mask_phi", True)),
+            resolved_format=resolved_format,
+            no_interactive=bool(getattr(args, "no_interactive", False)),
+            store=store,
+        )
+
+    t_resolve_parser.set_defaults(func=_dispatch_triage_resolve)
+
+    t_history_parser = triage_sub.add_parser(
+        "history",
+        help="Inspect ordered status transition history for a triage item.",
+    )
+    t_history_parser.add_argument(
+        "--item-id",
+        dest="item_id_flag",
+        default=None,
+        action=UniqueStoreAction,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_history_parser.add_argument(
+        "item_id",
+        nargs="?",
+        default=None,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_history_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help="Optional SQLite triage database path.",
+    )
+    t_history_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(t_history_parser)
+    add_output_format(t_history_parser)
+
+    def _dispatch_triage_history(args: argparse.Namespace) -> None:
+        item_id = _resolve_hybrid_item_id(t_history_parser, args)
+        resolved_format = resolve_output_format(getattr(args, "output_format", None))
+        store = _open_triage_store(getattr(args, "db_path", None))
+        item = store.get_triage_item(item_id)
+        if item is None:
+            _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
+            sys.exit(1)
+
+        masked_item = _mask_triage_items_for_cli(
+            [item],
+            study_key=item.study_key,
+            mask_phi=bool(getattr(args, "mask_phi", True)),
+            store=store,
+        )[0]
+        history_entries = list(getattr(masked_item, "history", []))
+        if resolved_format == "json":
+            emit_json(history_entries, "triage_history")
+            return
+        display_list(
+            history_entries,
+            "triage history entries",
+            empty_msg=f"No transition history recorded for '{item_id}'.",
+            fields=["transition_id", "from_status", "to_status", "user_id", "comment", "timestamp"],
+            output_format=resolved_format,
+            details=history_entries,
+            interactive=False if getattr(args, "no_interactive", False) else None,
+        )
+
+    t_history_parser.set_defaults(func=_dispatch_triage_history)
 
 
 def setup_subject_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
