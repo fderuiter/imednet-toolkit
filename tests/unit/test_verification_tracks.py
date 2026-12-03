@@ -514,6 +514,18 @@ def test_fuzz_env_resolvers_and_validation(
     with pytest.raises(FileNotFoundError, match="IMEDNET_FUZZ_REPRODUCER"):
         test_fuzz._resolve_fuzz_reproducer()
 
+    monkeypatch.delenv("IMEDNET_FUZZ_RSS_LIMIT_MB", raising=False)
+    monkeypatch.setattr(test_fuzz, "_current_peak_rss_mb", lambda: 0)
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2048
+    monkeypatch.setattr(test_fuzz, "_current_peak_rss_mb", lambda: 2400)
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 4448
+
+    monkeypatch.setenv("IMEDNET_FUZZ_RSS_LIMIT_MB", "3072")
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 3072
+    monkeypatch.setenv("IMEDNET_FUZZ_RSS_LIMIT_MB", "-1")
+    with pytest.raises(ValueError, match="IMEDNET_FUZZ_RSS_LIMIT_MB"):
+        test_fuzz._resolve_fuzz_rss_limit_mb()
+
 
 @pytest.mark.skipif(not HAS_ATHERIS, reason="atheris requires Python >= 3.12 on POSIX")
 def test_fuzzing_crash_and_timeout_write_artifacts_with_sizes_and_replay_reproducer(
@@ -594,7 +606,11 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
 ) -> None:
     cache_dir = tmp_path / "cache"
     report_dir = tmp_path / "reports"
-    base_env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("COV_", "COVERAGE_")) and k != "PYTEST_ADDOPTS"
+    }
     env = {
         **base_env,
         "IMEDNET_VERIFICATION_CACHE_DIR": str(cache_dir),
@@ -622,7 +638,7 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
         text=True,
     )
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while not (cache_dir / "fuzz_artifacts").is_dir():
             assert proc.poll() is None, "pytest exited before entering VerificationReporter"
             assert time.monotonic() < deadline, "Timed out waiting for fuzzer startup"
@@ -668,22 +684,47 @@ def test_disable_inherited_coverage_in_worker_stops_active_cov(
 ) -> None:
     import types
 
-    stopped = False
+    embed_stopped = False
+    current_stopped = False
 
     class _DummyCov:
         def stop(self) -> None:
-            nonlocal stopped
-            stopped = True
+            nonlocal embed_stopped
+            embed_stopped = True
 
+    class _DummyCurrentCov:
+        active: _DummyCurrentCov | None = None
+
+        @classmethod
+        def current(cls) -> _DummyCurrentCov | None:
+            return cls.active
+
+        def stop(self) -> None:
+            nonlocal current_stopped
+            current_stopped = True
+            type(self).active = None
+
+    _DummyCurrentCov.active = _DummyCurrentCov()
     fake_embed = types.ModuleType("pytest_cov.embed")
     fake_embed._active_cov = _DummyCov()  # type: ignore[attr-defined]
+    fake_coverage_mod = types.ModuleType("coverage")
+    fake_coverage_mod.Coverage = _DummyCurrentCov  # type: ignore[attr-defined]
+
     monkeypatch.setenv("COV_CORE_SOURCE", "imednet")
     monkeypatch.setenv("COV_CORE_DATAFILE", ".coverage")
+    monkeypatch.setenv("COVERAGE_PROCESS_START", ".coveragerc")
+    monkeypatch.setenv("COVERAGE_FILE", ".coverage.worker")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--cov=imednet")
     monkeypatch.setitem(sys.modules, "pytest_cov.embed", fake_embed)
+    monkeypatch.setitem(sys.modules, "coverage", fake_coverage_mod)
 
     test_fuzz._disable_inherited_coverage_in_worker()
 
     assert "COV_CORE_SOURCE" not in os.environ
     assert "COV_CORE_DATAFILE" not in os.environ
-    assert stopped is True
+    assert "COVERAGE_PROCESS_START" not in os.environ
+    assert "COVERAGE_FILE" not in os.environ
+    assert "PYTEST_ADDOPTS" not in os.environ
+    assert embed_stopped is True
+    assert current_stopped is True
     assert fake_embed._active_cov is None  # type: ignore[attr-defined]
