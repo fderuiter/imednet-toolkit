@@ -769,8 +769,6 @@ finally:
       activeWorkerUrl = URL.createObjectURL(blob);
       pyodideWorker = new Worker(activeWorkerUrl);
 
-      pyodideWorker.postMessage({ type: "init", config: config });
-
       pyodideWorker.onmessage = function (e) {
         const data = e.data;
         if (data.type === "status") {
@@ -800,6 +798,8 @@ finally:
         cleanupWorker();
         fallbackToMainThread();
       };
+
+      pyodideWorker.postMessage({ type: "init", config: config });
     } catch (e) {
       console.warn("[pyodide-cells] Worker creation failed, falling back to main-thread Pyodide:", e);
       cleanupWorker();

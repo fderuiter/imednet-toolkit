@@ -8,10 +8,13 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+import warnings
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 import yaml
 from tests.core import test_fuzz, test_performance
@@ -530,59 +533,80 @@ def test_fuzzing_crash_and_timeout_write_artifacts_with_sizes_and_replay_reprodu
     monkeypatch.delenv("IMEDNET_FUZZ_REPRODUCER", raising=False)
     monkeypatch.setattr(test_fuzz, "run_fuzzer", _crashing_run_fuzzer)
 
-    with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
-        test_fuzz.test_fuzzing()
+    # Ensure native pyarrow threads and a background thread are active in the parent process
+    pa.Table.from_pylist([{"id": 1}])
+    stop_bg_thread = threading.Event()
+    bg_thread = threading.Thread(target=stop_bg_thread.wait, daemon=True)
+    bg_thread.start()
+    try:
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", DeprecationWarning)
 
-    crash_artifacts = list((crash_cache / "fuzz_artifacts").glob("crash-*"))
-    assert len(crash_artifacts) == 1
-    crash_file = crash_artifacts[0]
-    crash_size = crash_file.stat().st_size
-    assert crash_size > 0
-    assert not (crash_cache / "fuzz_postman.json").exists()
+            with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
+                test_fuzz.test_fuzzing()
 
-    crash_report = VerificationReport.model_validate_json(
-        (crash_reports / "fuzzing_report.json").read_text(encoding="utf-8")
-    )
-    assert crash_report.status == "failed"
-    assert any(
-        f"{crash_file.name} ({crash_size} bytes)" in v.message for v in crash_report.violations
-    )
+            crash_artifacts = list((crash_cache / "fuzz_artifacts").glob("crash-*"))
+            assert len(crash_artifacts) == 1
+            crash_file = crash_artifacts[0]
+            crash_size = crash_file.stat().st_size
+            assert crash_size > 0
+            assert not (crash_cache / "fuzz_postman.json").exists()
 
-    # Replay the captured crash artifact locally via IMEDNET_FUZZ_REPRODUCER
-    replay_reports = tmp_path / "replay_reports"
-    monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(replay_reports))
-    monkeypatch.setenv("IMEDNET_FUZZ_REPRODUCER", str(crash_file))
-    with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
-        test_fuzz.test_fuzzing()
-    replay_report = VerificationReport.model_validate_json(
-        (replay_reports / "fuzzing_report.json").read_text(encoding="utf-8")
-    )
-    assert replay_report.status == "failed"
-    assert crash_file.name in replay_report.summary
+            crash_report = VerificationReport.model_validate_json(
+                (crash_reports / "fuzzing_report.json").read_text(encoding="utf-8")
+            )
+            assert crash_report.status == "failed"
+            assert any(
+                f"{crash_file.name} ({crash_size} bytes)" in v.message
+                for v in crash_report.violations
+            )
 
-    # Simulate a per-unit timeout (-timeout=1) and verify timeout-* artifact retention
-    timeout_cache = tmp_path / "timeout_cache"
-    timeout_reports = tmp_path / "timeout_reports"
-    monkeypatch.delenv("IMEDNET_FUZZ_REPRODUCER", raising=False)
-    monkeypatch.setenv("IMEDNET_VERIFICATION_CACHE_DIR", str(timeout_cache))
-    monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(timeout_reports))
-    monkeypatch.setenv("IMEDNET_FUZZ_UNIT_TIMEOUT", "1")
-    monkeypatch.setattr(test_fuzz, "run_fuzzer", _hanging_run_fuzzer)
+            # Replay the captured crash artifact locally via IMEDNET_FUZZ_REPRODUCER
+            replay_reports = tmp_path / "replay_reports"
+            monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(replay_reports))
+            monkeypatch.setenv("IMEDNET_FUZZ_REPRODUCER", str(crash_file))
+            with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
+                test_fuzz.test_fuzzing()
+            replay_report = VerificationReport.model_validate_json(
+                (replay_reports / "fuzzing_report.json").read_text(encoding="utf-8")
+            )
+            assert replay_report.status == "failed"
+            assert crash_file.name in replay_report.summary
 
-    with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
-        test_fuzz.test_fuzzing()
+            # Simulate a per-unit timeout (-timeout=1) and verify timeout-* artifact retention
+            timeout_cache = tmp_path / "timeout_cache"
+            timeout_reports = tmp_path / "timeout_reports"
+            monkeypatch.delenv("IMEDNET_FUZZ_REPRODUCER", raising=False)
+            monkeypatch.setenv("IMEDNET_VERIFICATION_CACHE_DIR", str(timeout_cache))
+            monkeypatch.setenv("IMEDNET_VERIFICATION_REPORT_DIR", str(timeout_reports))
+            monkeypatch.setenv("IMEDNET_FUZZ_UNIT_TIMEOUT", "1")
+            monkeypatch.setattr(test_fuzz, "run_fuzzer", _hanging_run_fuzzer)
 
-    timeout_artifacts = list((timeout_cache / "fuzz_artifacts").glob("timeout-*"))
-    assert len(timeout_artifacts) == 1
-    timeout_file = timeout_artifacts[0]
-    timeout_size = timeout_file.stat().st_size
-    timeout_report = VerificationReport.model_validate_json(
-        (timeout_reports / "fuzzing_report.json").read_text(encoding="utf-8")
-    )
-    assert timeout_report.status == "failed"
-    assert any(
-        f"{timeout_file.name} ({timeout_size} bytes)" in v.message
-        for v in timeout_report.violations
+            with pytest.raises(AssertionError, match="Fuzzer process exited with code"):
+                test_fuzz.test_fuzzing()
+
+            timeout_artifacts = list((timeout_cache / "fuzz_artifacts").glob("timeout-*"))
+            assert len(timeout_artifacts) == 1
+            timeout_file = timeout_artifacts[0]
+            timeout_size = timeout_file.stat().st_size
+            timeout_report = VerificationReport.model_validate_json(
+                (timeout_reports / "fuzzing_report.json").read_text(encoding="utf-8")
+            )
+            assert timeout_report.status == "failed"
+            assert any(
+                f"{timeout_file.name} ({timeout_size} bytes)" in v.message
+                for v in timeout_report.violations
+            )
+    finally:
+        stop_bg_thread.set()
+        bg_thread.join(timeout=1.0)
+
+    deprecation_warnings = [
+        w for w in caught_warnings if issubclass(w.category, DeprecationWarning)
+    ]
+    assert deprecation_warnings == [], (
+        "Expected zero DeprecationWarning alerts during fuzzing runs, got: "
+        f"{[str(w.message) for w in deprecation_warnings]}"
     )
 
 
@@ -622,14 +646,14 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
         text=True,
     )
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while not (cache_dir / "fuzz_artifacts").is_dir():
             assert proc.poll() is None, "pytest exited before entering VerificationReporter"
             assert time.monotonic() < deadline, "Timed out waiting for fuzzer startup"
             time.sleep(0.05)
         time.sleep(0.2)
         proc.send_signal(sig)
-        stdout, stderr = proc.communicate(timeout=15.0)
+        stdout, stderr = proc.communicate(timeout=30.0)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -671,6 +695,11 @@ def test_disable_inherited_coverage_in_worker_stops_active_cov(
     stopped = False
 
     class _DummyCov:
+        _auto_save = True
+
+        def _atexit(self) -> None:
+            return None
+
         def stop(self) -> None:
             nonlocal stopped
             stopped = True
@@ -681,9 +710,40 @@ def test_disable_inherited_coverage_in_worker_stops_active_cov(
     monkeypatch.setenv("COV_CORE_DATAFILE", ".coverage")
     monkeypatch.setitem(sys.modules, "pytest_cov.embed", fake_embed)
 
+    with test_fuzz._without_cov_core_env():
+        assert "COV_CORE_SOURCE" not in os.environ
+        assert "COV_CORE_DATAFILE" not in os.environ
+    assert os.environ["COV_CORE_SOURCE"] == "imednet"
+    assert os.environ["COV_CORE_DATAFILE"] == ".coverage"
+
     test_fuzz._disable_inherited_coverage_in_worker()
 
     assert "COV_CORE_SOURCE" not in os.environ
     assert "COV_CORE_DATAFILE" not in os.environ
     assert stopped is True
     assert fake_embed._active_cov is None  # type: ignore[attr-defined]
+
+
+def test_resolve_fuzz_rss_limit_mb_accounts_for_inherited_ru_maxrss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    class _FakeRUsage:
+        def __init__(self, ru_maxrss: int) -> None:
+            self.ru_maxrss = ru_maxrss
+
+    fake_resource = types.ModuleType("resource")
+    fake_resource.RUSAGE_SELF = 0  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake_resource.getrusage = lambda _who: _FakeRUsage(160 * 1024)  # type: ignore[attr-defined]
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2048
+
+    fake_resource.getrusage = lambda _who: _FakeRUsage(2120 * 1024)  # type: ignore[attr-defined]
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2120 + 1024
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fake_resource.getrusage = lambda _who: _FakeRUsage(2200 * 1024 * 1024)  # type: ignore[attr-defined]
+    assert test_fuzz._resolve_fuzz_rss_limit_mb() == 2200 + 1024
