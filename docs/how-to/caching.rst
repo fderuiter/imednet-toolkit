@@ -32,31 +32,36 @@ using :class:`~imednet.endpoints.forms.FormsEndpoint` and
 What ``SchemaCache`` Validates vs. Skips
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Because :class:`~imednet.validation.cache.BaseSchemaCache` (``SchemaCache`` and
-``AsyncSchemaCache``) is hydrated from REST ``/forms`` and ``/variables``
-endpoints, it enforces structural, PHI-sentinel, scalar type, and Required
-Variable checks, while skipping codelist and rule metadata not exposed by those
-endpoints:
+When :class:`~imednet.validation.cache.BaseSchemaCache` (``SchemaCache`` and
+``AsyncSchemaCache``) is hydrated from the REST ``/forms`` and ``/variables``
+endpoints, ``/forms`` provides Form identifiers and soft-deleted ``disabled``
+status (including zero-Variable Forms), while ``/variables`` provides structural
+Variable types and retirement metadata without exposing ``required`` policies,
+codelists, value bounds, or XML rules:
 
 - **Enforced by** ``BaseSchemaCache`` (``SchemaCache`` / ``AsyncSchemaCache``):
-  Form existence, ``formId`` to ``formKey`` resolution, unknown Variable
-  rejection, scalar and nested ``***MASKED***`` PHI sentinel rejection
-  (``rule_id="masked_phi"``), scalar Variable type checks (``Number``,
-  ``Integer``, ``Float``, ``Date``, ``Text``—including historical type checks on
-  ``deleted`` and ``disabled`` Variables stored in ``_retired_form_variables``
-  without requiring retired Variables to be populated), and Required Variable
-  policies on active Variables (``Yes`` raises
-  :class:`~imednet.errors.ValidationError` with ``rule_id="required"``;
-  ``Auto Query`` logs a warning with ``rule_id="required_auto_query"``).
-- **Skipped by** ``BaseSchemaCache`` (``SchemaCache`` / ``AsyncSchemaCache``):
-  Choice codelist membership, numeric (``minValue`` / ``maxValue``) and text
-  length (``minLength`` / ``maxLength``) bounds, CDISC ODM
+  Form existence (including active zero-Variable Forms), soft-deleted
+  ``Form.disabled`` rejection on new Record writes (``rule_id="disabled_form"``),
+  ``formId`` to ``formKey`` resolution, unknown Variable rejection, scalar and
+  nested ``***MASKED***`` PHI sentinel rejection (``rule_id="masked_phi"``), and
+  scalar Variable type checks (``Number``, ``Integer``, ``Float``, ``Date``,
+  ``Text``—including historical type checks on ``deleted`` and ``disabled``
+  Variables stored in ``_retired_form_variables`` without requiring retired
+  Variables to be populated). When unit tests or offline callers explicitly pass
+  ``required`` policies via ``SchemaCache.populate``, ``BaseSchemaCache`` also
+  evaluates ``Yes`` (raises :class:`~imednet.errors.ValidationError` with
+  ``rule_id="required"``) and ``Auto Query`` (logs a warning with
+  ``rule_id="required_auto_query"``).
+- **Skipped by** ``BaseSchemaCache`` when hydrated from REST ``/forms`` and
+  ``/variables``: Study-defined Required Variable policies (omitted by REST
+  ``/variables``), Choice codelist membership, numeric (``minValue`` /
+  ``maxValue``) and text length (``minLength`` / ``maxLength``) bounds, CDISC ODM
   :class:`~imednet.datadict.RangeCheckConstraint` checks, and conditional XML
   business logic rules.
 
-When you need offline constraint and edit check enforcement without polling
-``/forms`` or ``/variables``, load a
-:class:`~imednet.datadict.models.DataDictionary` and pass ``schema=data_dictionary``
+When you need Study-level ``required`` policy, constraint, and edit check
+enforcement, load an offline :class:`~imednet.datadict.models.DataDictionary`
+(CSV, CDISC ODM XML, or REDCap CSV) and pass ``schema=data_dictionary``
 to ``sdk.records.create``, ``sdk.records.create_batch``,
 :class:`~imednet_workflows.record_update.RecordUpdateWorkflow`, or
 :class:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow`. See

@@ -1,15 +1,17 @@
 graph TD
     accTitle: Record Schema Validation and Cache Resolution Flow
-    accDescr: Decision flowchart showing SchemaValidator resolving form keys via SchemaCache, refreshing study variables if needed, and validating payloads before submission
+    accDescr: Decision flowchart showing SchemaValidator resolving form keys via SchemaCache, refreshing study forms and variables if needed, and validating payloads before submission
     A[Record payload] --> B[SchemaValidator.validate_record]
     B --> C{formKey or formId}
     C -->|Resolve formKey| D[SchemaCache]
-    D --> E{variables cached?}
+    D --> E{"_has_form(form_key)?"}
     E -- No --> F["refresh(study_key)"]
-    F --> G[sdk.variables.list]
-    G --> D
+    F --> G1["get_forms(study_key)"]
+    F --> G2["get_variables(study_key)"]
+    G1 --> D
+    G2 --> D
     E -- Yes --> H[validate_record_data]
     D --> H
     H --> I{validation passes?}
     I -- Yes --> J[submit to RecordsEndpoint]
-I -- No --> K[raise ValidationError]
+    I -- No --> K[raise ValidationError]

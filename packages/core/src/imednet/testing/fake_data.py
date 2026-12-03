@@ -258,6 +258,7 @@ def fake_forms_for_cache(num_forms: int = 1, study_key: str | None = None) -> li
     forms: list[Form] = []
     for _ in range(num_forms):
         data = fake_form()
+        data["disabled"] = False
         if study_key is not None:
             data["studyKey"] = study_key
         forms.append(Form.from_json(data))

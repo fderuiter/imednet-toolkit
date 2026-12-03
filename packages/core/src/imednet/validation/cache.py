@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import re
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -127,6 +128,142 @@ def _is_retired_variable(var: Any) -> bool:
     return _is_retired_variable_flag(var)
 
 
+def _is_truthy_disabled_value(value: Any) -> bool:
+    """Return True if *value* represents an enabled ``disabled`` flag."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "y", "1"}
+    return False
+
+
+def _is_disabled_form_item(form: Any) -> bool:
+    """Return True if an API or DataDictionary Form is marked ``disabled``."""
+    if form is None:
+        return False
+    from unittest.mock import NonCallableMock
+
+    if isinstance(form, NonCallableMock):
+        mock_children = getattr(form, "_mock_children", {})
+        obj_vars = vars(form)
+        if "disabled" not in mock_children and "disabled" not in obj_vars:
+            return False
+        return _is_truthy_disabled_value(getattr(form, "disabled", False))
+    if isinstance(form, Mapping):
+        if _is_truthy_disabled_value(form.get("disabled")):
+            return True
+        extra = form.get("extraAttributes") or form.get("extra_attributes")
+        if isinstance(extra, Mapping):
+            return _is_truthy_disabled_value(extra.get("disabled"))
+        return False
+    if _is_truthy_disabled_value(getattr(form, "disabled", None)):
+        return True
+    extra = getattr(form, "extraAttributes", getattr(form, "extra_attributes", None))
+    if isinstance(extra, Mapping):
+        return _is_truthy_disabled_value(extra.get("disabled"))
+    return False
+
+
+def _extract_form_item_metadata(form: Any) -> tuple[str | None, int | None, str, bool]:
+    """Extract ``(form_key, form_id_int, study_key, is_disabled)`` from a Form item."""
+    if form is None:
+        return None, None, "", False
+    from unittest.mock import NonCallableMock
+
+    if isinstance(form, NonCallableMock):
+        mock_children = getattr(form, "_mock_children", {})
+        obj_vars = vars(form)
+        if not any(k in mock_children or k in obj_vars for k in ("form_key", "formKey")):
+            return None, None, "", False
+
+    if isinstance(form, Mapping):
+        raw_fk = form.get("form_key") or form.get("formKey")
+        raw_fid = form.get("form_id") if form.get("form_id") is not None else form.get("formId")
+        raw_sk = form.get("study_key") or form.get("studyKey")
+    else:
+        raw_fk = getattr(form, "form_key", None)
+        if not isinstance(raw_fk, str):
+            raw_fk = getattr(form, "formKey", None)
+        raw_fid = getattr(form, "form_id", None)
+        if raw_fid is None or isinstance(raw_fid, NonCallableMock):
+            raw_fid = getattr(form, "formId", None)
+        raw_sk = getattr(form, "study_key", None)
+        if not isinstance(raw_sk, str):
+            raw_sk = getattr(form, "studyKey", None)
+
+    fk = raw_fk.strip() if isinstance(raw_fk, str) and raw_fk.strip() else None
+    fid_int = (
+        BaseSchemaCache._coerce_form_id_int(raw_fid) if isinstance(raw_fid, (int, str)) else None
+    )
+    sk = raw_sk if isinstance(raw_sk, str) else ""
+    return fk, fid_int, sk, _is_disabled_form_item(form)
+
+
+def _endpoint_has_list_provider(endpoint: Any) -> bool:
+    """Return True when *endpoint* exposes a real or explicitly configured ``list`` method."""
+    if endpoint is None:
+        return False
+    from unittest.mock import NonCallableMock
+
+    if isinstance(endpoint, NonCallableMock):
+        mock_children = getattr(endpoint, "_mock_children", {})
+        return "list" in mock_children or "list" in vars(endpoint)
+    return callable(getattr(endpoint, "list", None))
+
+
+async def _consume_async_endpoint_items(endpoint: Any, study_key: str | None) -> list[Any]:
+    """Consume items from an async endpoint ``list(study_key=...)`` call safely."""
+    if endpoint is None:
+        return []
+    list_fn = getattr(endpoint, "list", None)
+    if not callable(list_fn):
+        return []
+    result = list_fn(study_key=study_key)
+    if isinstance(result, AsyncIterable):
+        return [item async for item in result]
+    if inspect.isawaitable(result):
+        awaited = await result
+        return list(awaited) if isinstance(awaited, Iterable) else []
+    if isinstance(result, Iterable):
+        return list(result)
+    return []
+
+
+def _consume_sync_endpoint_items(endpoint: Any, study_key: str | None) -> list[Any]:
+    """Consume items from a sync endpoint ``list(study_key=...)`` call safely."""
+    if endpoint is None:
+        return []
+    list_fn = getattr(endpoint, "list", None)
+    if not callable(list_fn):
+        return []
+    result = list_fn(study_key=study_key)
+    return list(result) if isinstance(result, Iterable) else []
+
+
+def _sdk_has_forms_provider(sdk: Any) -> bool:
+    """Return True when *sdk* exposes ``get_forms``, ``async_get_forms``, or ``forms``."""
+    if sdk is None:
+        return False
+    from unittest.mock import NonCallableMock
+
+    if isinstance(sdk, NonCallableMock):
+        mock_children = getattr(sdk, "_mock_children", {})
+        obj_vars = vars(sdk)
+        return any(
+            k in mock_children or k in obj_vars for k in ("forms", "get_forms", "async_get_forms")
+        )
+    if hasattr(sdk, "sync_sdk"):
+        inner = sdk.sync_sdk
+        if isinstance(inner, NonCallableMock):
+            mock_children = getattr(inner, "_mock_children", {})
+            obj_vars = vars(inner)
+            return any(
+                k in mock_children or k in obj_vars
+                for k in ("forms", "get_forms", "async_get_forms")
+            )
+    return any(hasattr(sdk, attr) for attr in ("get_forms", "async_get_forms", "forms"))
+
+
 class BaseSchemaCache(Generic[_TClient]):
     """Cache of variables partitioned by ``(study_key, form_key)`` and ``(study_key, form_id)``."""
 
@@ -141,6 +278,7 @@ class BaseSchemaCache(Generic[_TClient]):
         self._retired_form_variables: dict[tuple[str, str] | str, dict[str, Variable]] = {}
         self._form_id_to_key: dict[tuple[str, int] | int, str] = {}
         self._known_forms: set[tuple[str, str] | str] = set()
+        self._disabled_forms: set[tuple[str, str] | str] = set()
         self._refreshed_studies: set[str] = set()
 
     @property
@@ -205,6 +343,40 @@ class BaseSchemaCache(Generic[_TClient]):
                 or (study_key == "" and isinstance(k, str))
             ]:
                 known_forms.discard(kf_key)
+        disabled_forms = getattr(self, "_disabled_forms", None)
+        if disabled_forms is not None:
+            for df_key in [
+                k
+                for k in disabled_forms
+                if (isinstance(k, tuple) and k[0] == study_key)
+                or (study_key == "" and isinstance(k, str))
+            ]:
+                disabled_forms.discard(df_key)
+
+    def _register_partition_form_meta(
+        self,
+        sk: str,
+        form_key: str,
+        form_id: int | None,
+        is_disabled: bool,
+    ) -> None:
+        """Register Form existence, ``formId`` mapping, and ``disabled`` state for ``sk``."""
+        known_forms = getattr(self, "_known_forms", None)
+        if known_forms is None:
+            known_forms = set()
+            self._known_forms = known_forms
+        disabled_forms = getattr(self, "_disabled_forms", None)
+        if disabled_forms is None:
+            disabled_forms = set()
+            self._disabled_forms = disabled_forms
+        known_forms.add((sk, form_key))
+        self._form_variables.setdefault((sk, form_key), {})
+        if form_id is not None:
+            self._form_id_to_key[(sk, form_id)] = form_key
+        if is_disabled:
+            disabled_forms.add((sk, form_key))
+        else:
+            disabled_forms.discard((sk, form_key))
 
     def _register_partition_variable(self, sk: str, var: Variable) -> None:
         """Register ``var`` into active or retired form buckets while preserving form ID links."""
@@ -235,25 +407,41 @@ class BaseSchemaCache(Generic[_TClient]):
         self,
         variables: Iterable[Variable],
         study_key: str | None = None,
+        forms: Iterable[Any] | None = None,
     ) -> None:
-        """Populate the cache with active ``variables``, isolated by ``study_key``."""
+        """Populate the cache with ``forms`` and ``variables``, isolated by ``study_key``."""
         vars_list = list(variables)
+        extracted_forms = [
+            meta
+            for meta in (_extract_form_item_metadata(f) for f in (forms or ()))
+            if meta[0] is not None
+        ]
         if getattr(self, "_known_forms", None) is None:
             self._known_forms = set()
+        if getattr(self, "_disabled_forms", None) is None:
+            self._disabled_forms = set()
         if getattr(self, "_retired_form_variables", None) is None:
             self._retired_form_variables = {}
         if study_key is not None:
             self._clear_study_partition(study_key)
             self._refreshed_studies.add(study_key)
+            for fk, fid_int, _, is_disabled in extracted_forms:
+                if fk is not None:
+                    self._register_partition_form_meta(study_key, fk, fid_int, is_disabled)
             for var in vars_list:
                 self._register_partition_variable(study_key, var)
             return
 
-        target_studies = {var.study_key or "" for var in vars_list} or {""}
+        target_studies = (
+            {var.study_key or "" for var in vars_list} | {meta[2] for meta in extracted_forms}
+        ) or {""}
         for sk in target_studies:
             self._clear_study_partition(sk)
             if sk:
                 self._refreshed_studies.add(sk)
+        for fk, fid_int, form_sk, is_disabled in extracted_forms:
+            if fk is not None:
+                self._register_partition_form_meta(form_sk, fk, fid_int, is_disabled)
         for var in vars_list:
             self._register_partition_variable(var.study_key or "", var)
 
@@ -263,16 +451,22 @@ class BaseSchemaCache(Generic[_TClient]):
         variables: AsyncVariablesEndpoint,
         study_key: str | None = None,
     ) -> None:
-        """Refresh the cache asynchronously by fetching all variables for a study.
+        """Refresh the cache asynchronously by fetching forms and variables for a study.
 
         Args:
             forms: The asynchronous forms endpoint.
             variables: The asynchronous variables endpoint.
-            study_key: The study key to refresh variables for.
+            study_key: The study key to refresh forms and variables for.
         """
-        _ = forms
-        vars_list = [v async for v in variables.list(study_key=study_key)]
-        self.populate(vars_list, study_key=study_key)
+        if _endpoint_has_list_provider(forms):
+            forms_list, vars_list = await asyncio.gather(
+                _consume_async_endpoint_items(forms, study_key),
+                _consume_async_endpoint_items(variables, study_key),
+            )
+        else:
+            forms_list = []
+            vars_list = await _consume_async_endpoint_items(variables, study_key)
+        self.populate(vars_list, study_key=study_key, forms=forms_list)
 
     def _refresh_sync(
         self,
@@ -280,16 +474,20 @@ class BaseSchemaCache(Generic[_TClient]):
         variables: VariablesEndpoint,
         study_key: str | None = None,
     ) -> None:
-        """Refresh the cache synchronously by fetching all variables for a study.
+        """Refresh the cache synchronously by fetching forms and variables for a study.
 
         Args:
             forms: The synchronous forms endpoint.
             variables: The synchronous variables endpoint.
-            study_key: The study key to refresh variables for.
+            study_key: The study key to refresh forms and variables for.
         """
-        _ = forms
-        vars_list = variables.list(study_key=study_key)
-        self.populate(vars_list, study_key=study_key)
+        forms_list = (
+            _consume_sync_endpoint_items(forms, study_key)
+            if _endpoint_has_list_provider(forms)
+            else []
+        )
+        vars_list = _consume_sync_endpoint_items(variables, study_key)
+        self.populate(vars_list, study_key=study_key, forms=forms_list)
 
     def refresh(
         self,
@@ -436,6 +634,60 @@ class BaseSchemaCache(Generic[_TClient]):
                 "specify study_key."
             )
         return len(known_studies) == 1
+
+    def _is_disabled_form(self, form_key: str, study_key: str | None = None) -> bool:
+        """Return True if ``form_key`` is soft-deleted (``disabled=True``) for ``study_key``."""
+        refreshed: set[str] = getattr(self, "_refreshed_studies", None) or set()
+        known_forms: set[tuple[str, str] | str] = getattr(self, "_known_forms", None) or set()
+        disabled_forms: set[tuple[str, str] | str] = getattr(self, "_disabled_forms", None) or set()
+        if study_key is not None:
+            if (study_key, form_key) in disabled_forms:
+                return True
+            if (study_key, form_key) in self._form_variables or (
+                study_key,
+                form_key,
+            ) in known_forms:
+                return False
+            if study_key not in refreshed:
+                return ("", form_key) in disabled_forms or form_key in disabled_forms
+            return False
+
+        ctx_study = get_study_context()
+        if ctx_study:
+            if (ctx_study, form_key) in disabled_forms:
+                return True
+            if (
+                (ctx_study, form_key) in self._form_variables
+                or (ctx_study, form_key) in known_forms
+                or ctx_study in refreshed
+            ):
+                return False
+
+        if form_key in disabled_forms or ("", form_key) in disabled_forms:
+            return True
+        if (
+            form_key in self._form_variables
+            or ("", form_key) in self._form_variables
+            or form_key in known_forms
+            or ("", form_key) in known_forms
+        ):
+            return False
+
+        known_studies = {
+            k[0]
+            for k in (*self._form_variables.keys(), *known_forms, *disabled_forms)
+            if isinstance(k, tuple) and k[0] != "" and k[1] == form_key
+        }
+        if len(known_studies) > 1:
+            studies = ", ".join(sorted(known_studies))
+            raise ValidationError(
+                f"Ambiguous form '{form_key}' cached across multiple studies ({studies}); "
+                "specify study_key."
+            )
+        if len(known_studies) == 1:
+            only_sk = next(iter(known_studies))
+            return (only_sk, form_key) in disabled_forms
+        return False
 
     @staticmethod
     def _coerce_form_id_int(form_id: int | str) -> int | None:
@@ -1505,6 +1757,20 @@ def _check_required_variables_only(
                 )
 
 
+def _is_schema_form_disabled(
+    schema: ValidationSchemaProtocol,
+    form_key: str,
+    *,
+    study_key: str | None = None,
+) -> bool:
+    """Return True when ``form_key`` is marked ``disabled`` in ``schema``."""
+    if isinstance(schema, BaseSchemaCache):
+        return schema._is_disabled_form(form_key, study_key=study_key)
+    if isinstance(schema, DataDictionary):
+        return _is_disabled_form_item(schema.form_for_key(form_key))
+    return False
+
+
 @overload
 def validate_record_data(
     schema: ValidationSchemaProtocol,
@@ -1514,6 +1780,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: Literal[False] = False,
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> None: ...
 
 
@@ -1526,6 +1793,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: Literal[True],
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> BatchValidationReport: ...
 
 
@@ -1538,6 +1806,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: bool = False,
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> BatchValidationReport | None: ...
 
 
@@ -1549,6 +1818,7 @@ def validate_record_data(
     study_key: str | None = None,
     collect_errors: bool = False,
     record_index: int = 0,
+    allow_disabled_form: bool = False,
 ) -> BatchValidationReport | None:
     """Validate ``data`` for ``form_key`` using the provided validation schema.
 
@@ -1556,6 +1826,28 @@ def validate_record_data(
         ValidationError: If ``collect_errors=False`` and the form key or data
             fails validation checks.
     """
+    return _validate_record_data_impl(
+        schema,
+        form_key,
+        data,
+        study_key=study_key,
+        collect_errors=collect_errors,
+        record_index=record_index,
+        allow_disabled_form=allow_disabled_form,
+    )
+
+
+def _validate_record_data_impl(
+    schema: ValidationSchemaProtocol,
+    form_key: str,
+    data: dict[str, Any],
+    *,
+    study_key: str | None = None,
+    collect_errors: bool = False,
+    record_index: int = 0,
+    allow_disabled_form: bool = False,
+) -> BatchValidationReport | None:
+    """Internal record data validator supporting disabled-form checks on new writes."""
     errors: list[RecordValidationIssue] = []
     warnings: list[RecordValidationIssue] = []
 
@@ -1612,6 +1904,13 @@ def validate_record_data(
         if unknown_form:
             _record_error(f"Unknown form {form_key}", rule_id="unknown_form")
             return _finish()
+
+    if not allow_disabled_form and _is_schema_form_disabled(schema, form_key, study_key=study_key):
+        _record_error(
+            f"Form {form_key} is disabled and cannot accept new records",
+            rule_id="disabled_form",
+        )
+        return _finish()
 
     resolved_indicators: dict[str, tuple[str, Any, str]] = {}
     unknown: list[str] = []
@@ -2120,6 +2419,7 @@ def validate_record_entry(
             study_key=eff_study_key,
             collect_errors=collect_errors,
             record_index=record_index,
+            allow_disabled_form=_has_existing_record_target(record_map),
         )
     if not _has_existing_record_target(record_map):
         msg = "Record payload must include 'formKey' or 'formId'"
@@ -2280,14 +2580,16 @@ class BaseSchemaValidator(_ValidatorMixin, Generic[_TClient]):
         self,
         variables: Iterable[Variable],
         study_key: str | None = None,
+        forms: Iterable[Any] | None = None,
     ) -> None:
         """Common logic to populate the schema cache.
 
         Args:
             variables: An iterable of variables to populate the cache with.
-            study_key: Optional study key partition for ``variables``.
+            study_key: Optional study key partition for ``variables`` and ``forms``.
+            forms: Optional iterable of forms to populate the cache with.
         """
-        self.schema.populate(variables, study_key=study_key)
+        self.schema.populate(variables, study_key=study_key, forms=forms)
 
     def _needs_refresh(
         self,
@@ -2317,7 +2619,7 @@ class SchemaValidator(BaseSchemaValidator["ImednetFacade"]):
         self.schema = SchemaCache()
 
     def refresh(self, study_key: str) -> None:
-        """Populate the schema cache for ``study_key`` from the Variables endpoint.
+        """Populate the schema cache for ``study_key`` from Forms and Variables endpoints.
 
         This method never raises :class:`~imednet.errors.ValidationError`;
         any API errors bubble up as :class:`~imednet.errors.ApiError`.
@@ -2329,13 +2631,31 @@ class SchemaValidator(BaseSchemaValidator["ImednetFacade"]):
             obj_vars = vars(self._sdk)
             has_vars_ep = "variables" in mock_children or "variables" in obj_vars
             has_get_vars = "get_variables" in mock_children or "get_variables" in obj_vars
+            has_forms_ep = "forms" in mock_children or "forms" in obj_vars
+            has_get_forms = "get_forms" in mock_children or "get_forms" in obj_vars
             if has_vars_ep and not has_get_vars:
+                forms: Iterable[Any] | None = None
+                if has_get_forms:
+                    forms = self._sdk.get_forms(study_key=study_key)
+                elif has_forms_ep:
+                    forms = _consume_sync_endpoint_items(self._sdk.forms, study_key)
                 variables = self._sdk.variables.list(study_key=study_key)
-                self._refresh_common(variables, study_key=study_key)
+                self._refresh_common(variables, study_key=study_key, forms=forms)
                 return
 
+        forms_data: Iterable[Any] | None = None
+        if _sdk_has_forms_provider(self._sdk):
+            if hasattr(self._sdk, "get_forms") and (
+                not isinstance(self._sdk, NonCallableMock)
+                or "get_forms" in getattr(self._sdk, "_mock_children", {})
+                or "get_forms" in vars(self._sdk)
+            ):
+                forms_data = self._sdk.get_forms(study_key=study_key)
+            elif hasattr(self._sdk, "forms"):
+                forms_data = _consume_sync_endpoint_items(self._sdk.forms, study_key)
+
         variables = self._sdk.get_variables(study_key=study_key)
-        self._refresh_common(variables, study_key=study_key)
+        self._refresh_common(variables, study_key=study_key, forms=forms_data)
 
     def validate_record(
         self, study_key: str, record: BaseRecordRequest | Mapping[str, Any]
@@ -2357,11 +2677,14 @@ class SchemaValidator(BaseSchemaValidator["ImednetFacade"]):
             _, fid = _extract_form_ref(rec_dict)
             if fid is not None:
                 raise ValidationError(f"Unknown form ID {fid}")
-        self._validate_cached(
-            form_key,
-            rec_dict.get("recordData", rec_dict.get("data", {})),
-            study_key=study_key,
-        )
+        if form_key:
+            validate_record_data(
+                self.schema,
+                form_key,
+                rec_dict.get("recordData", rec_dict.get("data", {})),
+                study_key=study_key,
+                allow_disabled_form=_has_existing_record_target(rec_dict),
+            )
 
     @overload
     def validate_batch(
@@ -2435,12 +2758,20 @@ class AsyncSchemaValidator(BaseSchemaValidator["AsyncImednetFacade"]):
         self.schema = AsyncSchemaCache()
 
     async def refresh(self, study_key: str) -> None:
-        """Populate the schema cache for ``study_key`` from the Variables endpoint.
+        """Populate the schema cache for ``study_key`` from Forms and Variables endpoints.
 
         This method never raises :class:`~imednet.errors.ValidationError`;
         any API errors bubble up as :class:`~imednet.errors.ApiError`.
         """
         from ..utils.async_bridge import call_async_facade_method
+
+        if _sdk_has_forms_provider(self._sdk):
+            forms, variables = await asyncio.gather(
+                call_async_facade_method(self._sdk, "get_forms", study_key=study_key),
+                call_async_facade_method(self._sdk, "get_variables", study_key=study_key),
+            )
+            self._refresh_common(variables, study_key=study_key, forms=forms)
+            return
 
         variables = await call_async_facade_method(self._sdk, "get_variables", study_key=study_key)
         self._refresh_common(variables, study_key=study_key)
@@ -2465,11 +2796,14 @@ class AsyncSchemaValidator(BaseSchemaValidator["AsyncImednetFacade"]):
             _, fid = _extract_form_ref(rec_dict)
             if fid is not None:
                 raise ValidationError(f"Unknown form ID {fid}")
-        self._validate_cached(
-            form_key,
-            rec_dict.get("recordData", rec_dict.get("data", {})),
-            study_key=study_key,
-        )
+        if form_key:
+            validate_record_data(
+                self.schema,
+                form_key,
+                rec_dict.get("recordData", rec_dict.get("data", {})),
+                study_key=study_key,
+                allow_disabled_form=_has_existing_record_target(rec_dict),
+            )
 
     @overload
     async def validate_batch(

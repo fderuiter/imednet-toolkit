@@ -1709,7 +1709,7 @@ def test_check_clinical_guides_parity_passes_repo_and_rejects_drift(tmp_path: Pa
         finally:
             target.write_text(originals[rel], encoding="utf-8")
 
-    # 1. Stale BaseSchemaCache skip claims fail parity across all three schema guides
+    # 1. Stale BaseSchemaCache skip or unconditional REST-required claims fail parity across all three guides
     _assert_mutation_fails(
         "docs/explanation/schema_validation.rst",
         originals["docs/explanation/schema_validation.rst"]
@@ -1718,9 +1718,21 @@ def test_check_clinical_guides_parity_passes_repo_and_rejects_drift(tmp_path: Pa
     _assert_mutation_fails(
         "docs/explanation/schema_validation.rst",
         originals["docs/explanation/schema_validation.rst"].replace(
+            "   * - Required Variable policies (``Yes`` raises error; ``Auto Query`` logs warning) on active Variables\n     - Offline ``populate()`` only (not exposed by REST ``/variables``)",
             "   * - Required Variable policies (``Yes`` raises error; ``Auto Query`` logs warning) on active Variables\n     - Enforced",
+        ),
+    )
+    _assert_mutation_fails(
+        "docs/explanation/schema_validation.rst",
+        originals["docs/explanation/schema_validation.rst"].replace(
+            "   * - Required Variable policies (``Yes`` raises error; ``Auto Query`` logs warning) on active Variables\n     - Offline ``populate()`` only (not exposed by REST ``/variables``)",
             "   * - Required Variable policies (``Yes`` raises error; ``Auto Query`` logs warning) on active Variables\n     - Skipped",
         ),
+    )
+    _assert_mutation_fails(
+        "docs/how-to/caching.rst",
+        originals["docs/how-to/caching.rst"]
+        + "\n- **Enforced by** ``SchemaCache``: Form existence and Required Variable policies (``Yes`` and ``Auto Query``).\n",
     )
     _assert_mutation_fails(
         "docs/how-to/caching.rst",
@@ -1733,7 +1745,7 @@ def test_check_clinical_guides_parity_passes_repo_and_rejects_drift(tmp_path: Pa
         + "\nUnlike SchemaCache (which only checks Form existence, unknown Variables, and basic scalar types).\n",
     )
 
-    # 2. Removing masked_phi / ***MASKED*** or _retired_form_variables fails parity
+    # 2. Removing masked_phi / ***MASKED***, _retired_form_variables, or disabled_form fails parity
     _assert_mutation_fails(
         "docs/explanation/schema_validation.rst",
         originals["docs/explanation/schema_validation.rst"].replace(
@@ -1744,6 +1756,12 @@ def test_check_clinical_guides_parity_passes_repo_and_rejects_drift(tmp_path: Pa
         "docs/explanation/schema_validation.rst",
         originals["docs/explanation/schema_validation.rst"].replace(
             "``_retired_form_variables``", "``_legacy_vars``"
+        ),
+    )
+    _assert_mutation_fails(
+        "docs/explanation/schema_validation.rst",
+        originals["docs/explanation/schema_validation.rst"].replace(
+            "disabled_form", "retired_instrument"
         ),
     )
 

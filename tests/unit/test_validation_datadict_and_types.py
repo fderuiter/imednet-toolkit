@@ -1123,3 +1123,127 @@ def test_redcap_record_validation_decimals_slider_date_dmy_descriptive_and_check
     for issue in phi_report.errors:
         assert phi_dob_suffix not in issue.message
         assert issue.variable_name == f"DateOfBirth___{MASKED_SENTINEL}"
+
+
+def test_schema_cache_populate_forms_disabled_isolation_and_readiness() -> None:
+    """BaseSchemaCache.populate tracks zero-var & disabled forms per study and preserves offline required checks."""
+    from imednet.models.forms import Form as SdkForm
+    from imednet.models.variables import Variable as SdkVariable
+    from imednet.utils.tabular import MASKED_SENTINEL
+    from imednet.validation.cache import (
+        SchemaCache,
+        calculate_readiness_score,
+        validate_record_data,
+        validate_record_entry,
+    )
+
+    cache = SchemaCache()
+    cache.populate(
+        [
+            SdkVariable.model_validate(
+                {
+                    "studyKey": "STUDY_A",
+                    "formId": 11,
+                    "formKey": "F_REQ",
+                    "variableName": "V_MANDATORY",
+                    "variableType": "Integer",
+                    "required": "Yes",
+                }
+            ),
+            SdkVariable.model_validate(
+                {
+                    "studyKey": "STUDY_A",
+                    "formId": 11,
+                    "formKey": "F_REQ",
+                    "variableName": "V_AUTOQ",
+                    "variableType": "Text",
+                    "required": "Auto Query",
+                }
+            ),
+            SdkVariable.model_validate(
+                {
+                    "studyKey": "STUDY_A",
+                    "formId": 12,
+                    "formKey": "F_DISABLED",
+                    "variableName": "V_OLD_INT",
+                    "variableType": "Integer",
+                    "deleted": True,
+                }
+            ),
+        ],
+        forms=[
+            SdkForm.model_validate(
+                {
+                    "studyKey": "STUDY_A",
+                    "formId": 10,
+                    "formKey": "F_ZERO",
+                    "formName": "Zero Var Consent",
+                    "disabled": False,
+                }
+            ),
+            SdkForm.model_validate(
+                {
+                    "studyKey": "STUDY_A",
+                    "formId": 12,
+                    "formKey": "F_DISABLED",
+                    "formName": "Retired Form",
+                    "disabled": True,
+                }
+            ),
+            SdkForm.model_validate(
+                {
+                    "studyKey": "STUDY_B",
+                    "formId": 12,
+                    "formKey": "F_DISABLED",
+                    "formName": "Active In Study B",
+                    "disabled": False,
+                }
+            ),
+        ],
+    )
+
+    # Active zero-variable form passes and scores 100.0
+    validate_record_data(cache, "F_ZERO", {}, study_key="STUDY_A")
+    assert calculate_readiness_score(cache, "F_ZERO", {}, study_key="STUDY_A") == (100.0, [])
+
+    # Offline populate() still enforces explicit Yes and Auto Query required policies
+    offline_req = validate_record_data(cache, "F_REQ", {}, study_key="STUDY_A", collect_errors=True)
+    assert offline_req is not None
+    assert [e.rule_id for e in offline_req.errors] == ["required"]
+    assert [w.rule_id for w in offline_req.warnings] == ["required_auto_query"]
+
+    # Study-partitioned disabled form rejects new writes in STUDY_A, passes in STUDY_B, and errors on ambiguous lookup
+    dis_report = validate_record_entry(
+        cache, {"formId": 12, "data": {}}, study_key="STUDY_A", collect_errors=True
+    )
+    assert [e.rule_id for e in dis_report.errors] == ["disabled_form"]
+    assert dis_report.errors[0].form_key == "F_DISABLED"
+
+    validate_record_entry(cache, {"formId": 12, "data": {}}, study_key="STUDY_B")
+
+    with pytest.raises(ValidationError, match="Ambiguous form"):
+        validate_record_data(cache, "F_DISABLED", {})
+
+    # Existing-record update on STUDY_A disabled form bypasses disabled_form but enforces masked_phi & retired types
+    validate_record_entry(
+        cache, {"recordId": 55, "formId": 12, "data": {"V_OLD_INT": 99}}, study_key="STUDY_A"
+    )
+    masked_upd = validate_record_entry(
+        cache,
+        {"recordId": 55, "formId": 12, "data": {"V_OLD_INT": MASKED_SENTINEL}},
+        study_key="STUDY_A",
+        collect_errors=True,
+    )
+    assert [e.rule_id for e in masked_upd.errors] == ["masked_phi"]
+    bad_type_upd = validate_record_entry(
+        cache,
+        {"recordId": 55, "formId": 12, "data": {"V_OLD_INT": "not-an-int"}},
+        study_key="STUDY_A",
+        collect_errors=True,
+    )
+    assert [e.rule_id for e in bad_type_upd.errors] == ["type"]
+
+    # Historical readiness score on disabled form remains 100.0 for valid historical data
+    assert calculate_readiness_score(
+        cache, "F_DISABLED", {"V_OLD_INT": 99}, study_key="STUDY_A"
+    ) == (100.0, [])
