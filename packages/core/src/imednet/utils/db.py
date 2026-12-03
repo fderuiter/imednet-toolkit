@@ -63,11 +63,25 @@ def _configure_sqlite_connection(
     return conn
 
 
+def _connect_sqlite(
+    resolved_path: Path,
+    *,
+    timeout: float,
+    check_same_thread: bool,
+) -> sqlite3.Connection:
+    """Open a raw SQLite connection while preserving default call signatures."""
+    if check_same_thread:
+        return sqlite3.connect(resolved_path, timeout=timeout)
+    return sqlite3.connect(resolved_path, timeout=timeout, check_same_thread=False)
+
+
 def get_sqlite_connection(
     db_path: str | Path,
     timeout: float = 30.0,
     busy_timeout_ms: int = 30000,
     foreign_keys: bool = False,
+    *,
+    check_same_thread: bool = True,
 ) -> sqlite3.Connection:
     """Return a SQLite connection configured for concurrent access."""
     resolved_path = Path(db_path).expanduser()
@@ -75,7 +89,11 @@ def get_sqlite_connection(
 
     if _has_persistent_wal_header(resolved_path):
         try:
-            conn = sqlite3.connect(resolved_path, timeout=timeout)
+            conn = _connect_sqlite(
+                resolved_path,
+                timeout=timeout,
+                check_same_thread=check_same_thread,
+            )
         except sqlite3.Error as exc:
             raise sqlite3.OperationalError(f"Unable to open sqlite database: {exc}") from exc
         return _configure_sqlite_connection(
@@ -89,7 +107,11 @@ def get_sqlite_connection(
     with lock:
         already_wal = _has_persistent_wal_header(resolved_path)
         try:
-            conn = sqlite3.connect(resolved_path, timeout=timeout)
+            conn = _connect_sqlite(
+                resolved_path,
+                timeout=timeout,
+                check_same_thread=check_same_thread,
+            )
         except sqlite3.Error as exc:
             raise sqlite3.OperationalError(f"Unable to open sqlite database: {exc}") from exc
         return _configure_sqlite_connection(
@@ -106,6 +128,8 @@ def sqlite_connection(
     timeout: float = 30.0,
     busy_timeout_ms: int = 30000,
     foreign_keys: bool = False,
+    *,
+    check_same_thread: bool = True,
 ) -> Iterator[sqlite3.Connection]:
     """Context manager yielding a safely configured SQLite connection."""
     conn = get_sqlite_connection(
@@ -113,6 +137,7 @@ def sqlite_connection(
         timeout=timeout,
         busy_timeout_ms=busy_timeout_ms,
         foreign_keys=foreign_keys,
+        check_same_thread=check_same_thread,
     )
     try:
         yield conn

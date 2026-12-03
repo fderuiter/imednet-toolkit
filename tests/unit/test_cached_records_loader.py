@@ -1405,12 +1405,16 @@ def test_get_sqlite_connection_skips_redundant_wal_pragma_after_header_persists(
 def test_cached_records_loader_wal_anchor_close_and_gc_emit_no_resource_warnings(
     tmp_path: Path,
 ) -> None:
-    """CachedRecordsLoader closes its WAL anchor cleanly on close(), context exit, and GC."""
+    """CachedRecordsLoader closes its WAL anchor cleanly on close(), context exit, and cross-thread GC."""
     import gc
+    import threading
     import warnings
 
     sdk = MagicMock()
     sdk.get_records.return_value = [_record(1, "2024-01-01 00:00:00+00:00")]
+
+    # Drain any uncollected objects left by earlier tests under Python 3.13 incremental GC.
+    gc.collect()
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
@@ -1434,6 +1438,30 @@ def test_cached_records_loader_wal_anchor_close_and_gc_emit_no_resource_warnings
         assert [r.record_id for r in ephemeral_loader.get_cached_records("STUDY")] == [1]
 
         ephemeral_loader = None
+
+        # Verify loaders created on worker threads close cleanly when closed or GC'd on main thread.
+        cross_thread_holder: list[CachedRecordsLoader] = []
+
+        def _worker_create() -> None:
+            worker_sdk = MagicMock()
+            worker_sdk.get_records.return_value = [_record(1, "2024-01-01 00:00:00+00:00")]
+            closed_cross_thread = CachedRecordsLoader(
+                worker_sdk, cache_dir=tmp_path / "worker-close"
+            )
+            closed_cross_thread.sync_records("STUDY", reconcile=False)
+            cross_thread_holder.append(closed_cross_thread)
+
+            gc_cross_thread = CachedRecordsLoader(worker_sdk, cache_dir=tmp_path / "worker-gc")
+            gc_cross_thread.sync_records("STUDY", reconcile=False)
+            # Create an explicit reference cycle so teardown is deferred to main-thread gc.collect()
+            worker_sdk._cycle_ref = gc_cross_thread
+
+        worker = threading.Thread(target=_worker_create)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+
+        cross_thread_holder.pop().close()
         gc.collect()
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]

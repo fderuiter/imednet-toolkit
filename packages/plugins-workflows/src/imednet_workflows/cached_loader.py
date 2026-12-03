@@ -240,7 +240,6 @@ class CachedRecordsLoader:
             lock if lock is not None else FileLock(str(lock_path), timeout=lock_timeout_seconds)
         )
         self._anchor_lock = threading.Lock()
-        self._wal_anchor_conn: sqlite3.Connection | None = None
         self._wal_anchor_ino: int | None = None
         self._wal_anchor_finalizer: weakref.finalize[..., Any] | None = None
         self._initialise_cache()
@@ -262,14 +261,10 @@ class CachedRecordsLoader:
     def _release_wal_anchor_unlocked(self) -> None:
         """Detach and close any held WAL anchor connection under ``self._anchor_lock``."""
         finalizer = self._wal_anchor_finalizer
-        conn = self._wal_anchor_conn
         self._wal_anchor_finalizer = None
-        self._wal_anchor_conn = None
         self._wal_anchor_ino = None
         if finalizer is not None and finalizer.alive:
             finalizer()
-        elif conn is not None:
-            _close_sqlite_quietly(conn)
 
     def _ensure_wal_anchor(self) -> None:
         """Keep an idle connection open so transient closes avoid WAL exclusive-unlink stalls."""
@@ -280,7 +275,8 @@ class CachedRecordsLoader:
                 current_ino = None
 
             if (
-                self._wal_anchor_conn is not None
+                self._wal_anchor_finalizer is not None
+                and self._wal_anchor_finalizer.alive
                 and current_ino is not None
                 and self._wal_anchor_ino == current_ino
             ):
@@ -291,13 +287,12 @@ class CachedRecordsLoader:
                 return
             anchor: sqlite3.Connection | None = None
             try:
-                anchor = get_sqlite_connection(self.db_path)
+                anchor = _spi_get_sqlite_connection(self.db_path, check_same_thread=False)
                 cursor = anchor.execute("SELECT 1 FROM sqlite_schema LIMIT 1")
                 cursor.close()
             except sqlite3.Error:
                 _close_sqlite_quietly(anchor)
                 return
-            self._wal_anchor_conn = anchor
             self._wal_anchor_ino = current_ino
             self._wal_anchor_finalizer = weakref.finalize(
                 self,
