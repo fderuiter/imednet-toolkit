@@ -34,8 +34,11 @@
   }
 
   let pyodideWorker = null;
+  let activeWorkerUrl = null;
   let pyodideReady = false;
   let pyodideInitializing = false;
+  let pyodideFailed = false;
+  let pyodideFailureMessage = "";
   let mainThreadPyodide = null;
   let mainExecQueue = Promise.resolve();
   let executionId = 0;
@@ -199,13 +202,129 @@
     };
   }
 
+  function getRunButtonStatus() {
+    if (pyodideReady) return "ready";
+    if (pyodideInitializing) return "loading";
+    if (pyodideFailed) return "failed";
+    return "idle";
+  }
+
+  function getRunButtonTooltip() {
+    if (pyodideReady) return "Execute cell (Shift+Enter)";
+    if (pyodideInitializing) return "Runtime initializing, please wait...";
+    if (pyodideFailed) {
+      return "Runtime initialization failed — click the Pyodide button to retry";
+    }
+    return "Activate Interactive Runtime above to execute cell";
+  }
+
   function setCellRunButtonsDisabled(disabled) {
+    if (typeof document === "undefined") return;
+    const runtimeStatus = disabled ? getRunButtonStatus() : "ready";
+    const tooltip = disabled ? getRunButtonTooltip() : "Execute cell (Shift+Enter)";
     document.querySelectorAll(".thebelab-run-button").forEach((btn) => {
       btn.disabled = disabled;
-      btn.title = disabled
-        ? "Runtime initializing, please wait..."
-        : "Execute cell (Shift+Enter)";
+      if (btn.dataset) {
+        btn.dataset.runtimeStatus = runtimeStatus;
+      } else if (typeof btn.setAttribute === "function") {
+        btn.setAttribute("data-runtime-status", runtimeStatus);
+      }
+      btn.title = tooltip;
     });
+  }
+
+  function classifyRawStderr(rawStderr) {
+    const text = String(rawStderr || "");
+    if (!text.trim()) {
+      return { logs: "", errorStderr: "" };
+    }
+
+    let streamPart = text;
+    let tbPart = "";
+    const tbIdx = text.indexOf("Traceback (most recent call last):");
+    if (tbIdx !== -1) {
+      streamPart = text.slice(0, tbIdx);
+      tbPart = text.slice(tbIdx);
+    }
+
+    const logLines = [];
+    const errLines = [];
+    const lines = streamPart.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        if (i < lines.length - 1) {
+          if (errLines.length > 0 && logLines.length === 0) {
+            errLines.push(line);
+          } else if (logLines.length > 0 && errLines.length === 0) {
+            logLines.push(line);
+          }
+        }
+        continue;
+      }
+
+      let isNeutralLog = false;
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const rawLevel = String(
+              parsed.levelname || parsed.level || parsed.severity || ""
+            ).toUpperCase();
+            const isErrorLevel =
+              rawLevel === "ERROR" ||
+              rawLevel === "CRITICAL" ||
+              rawLevel === "FATAL" ||
+              rawLevel === "EXCEPTION";
+            const hasExceptionField = Boolean(
+              parsed.exc_info || parsed.traceback || parsed.exception
+            );
+            const msg = typeof parsed.message === "string" ? parsed.message.trim() : "";
+            const isErrorMessage = /^(?:error|critical|fatal|traceback|systemexit)\b/i.test(msg);
+            if (!isErrorLevel && !hasExceptionField && !isErrorMessage) {
+              isNeutralLog =
+                "message" in parsed ||
+                "event" in parsed ||
+                rawLevel === "INFO" ||
+                rawLevel === "DEBUG" ||
+                rawLevel === "WARNING" ||
+                rawLevel === "WARN";
+            }
+          }
+        } catch (_parseErr) {
+          isNeutralLog = false;
+        }
+      } else if (/^(?:INFO|DEBUG):[A-Za-z0-9_.-]+:/.test(trimmed)) {
+        isNeutralLog = true;
+      }
+
+      if (isNeutralLog) {
+        logLines.push(line);
+      } else {
+        errLines.push(line);
+      }
+    }
+
+    const logs = logLines.length > 0 ? `${logLines.join("\n")}\n` : "";
+    const errPrefix = errLines.length > 0 ? `${errLines.join("\n")}\n` : "";
+    return {
+      logs: logs,
+      errorStderr: `${errPrefix}${tbPart}`,
+    };
+  }
+
+  function splitStderrOutput(res) {
+    if (
+      res &&
+      (typeof res.logs === "string" || typeof res.errorStderr === "string")
+    ) {
+      return {
+        logs: String(res.logs || ""),
+        errorStderr: String(res.errorStderr || ""),
+      };
+    }
+    return classifyRawStderr(res && res.stderr);
   }
 
   // Web Worker script running in background thread to avoid UI freeze
@@ -333,7 +452,7 @@ await micropip.install("\${wheelUrl}", deps=False)
 
     async function executeCellRequest(id, code) {
       if (!ready) {
-        postMessage({ id, type: 'result', stdout: '', stderr: 'Pyodide runtime not ready yet.\\n', result: null, error: true });
+        postMessage({ id, type: 'result', stdout: '', stderr: 'Pyodide runtime not ready yet.\\n', logs: '', errorStderr: 'Pyodide runtime not ready yet.\\n', result: null, error: true });
         return;
       }
 
@@ -342,6 +461,7 @@ await micropip.install("\${wheelUrl}", deps=False)
         const runnerScript = \`
 import ast
 import inspect
+import logging
 import sys
 import traceback
 from io import StringIO
@@ -382,10 +502,44 @@ class _PyodideAsyncioRunRewriter(ast.NodeTransformer):
             )
         return node
 
+_active_thebe_log_level = [None]
+_log_buf = StringIO()
+_err_stream_buf = StringIO()
+
+class _ThebeStderrCapture(StringIO):
+    _thebe_capture = True
+
+    def write(self, _text):
+        if _text:
+            _lvl = _active_thebe_log_level[0]
+            if _lvl is not None and _lvl < logging.ERROR:
+                _log_buf.write(_text)
+            else:
+                _err_stream_buf.write(_text)
+        return super().write(_text)
+
+_orig_handler_handle = logging.Handler.handle
+
+def _thebe_handler_handle(self, record):
+    _prev_lvl = _active_thebe_log_level[0]
+    _active_thebe_log_level[0] = getattr(record, "levelno", logging.INFO)
+    try:
+        return _orig_handler_handle(self, record)
+    finally:
+        _active_thebe_log_level[0] = _prev_lvl
+
 _stdout_buf = StringIO()
-_stderr_buf = StringIO()
+_stderr_buf = _ThebeStderrCapture()
 _old_out = sys.stdout
 _old_err = sys.stderr
+_rebound_handlers = []
+for _h in list(logging.getLogger().handlers):
+    if isinstance(_h, logging.StreamHandler) and (
+        _h.stream is _old_err or getattr(_h.stream, "_thebe_capture", False)
+    ):
+        _rebound_handlers.append((_h, _h.stream))
+        _h.stream = _stderr_buf
+logging.Handler.handle = _thebe_handler_handle
 sys.stdout = _stdout_buf
 sys.stderr = _stderr_buf
 _eval_res = None
@@ -415,12 +569,17 @@ except (Exception, SystemExit) as _exc:
     if not isinstance(_exc, SystemExit) or _exc.code not in (None, 0):
         _tb_str = traceback.format_exc()
 finally:
+    logging.Handler.handle = _orig_handler_handle
+    for _h, _orig_stream in _rebound_handlers:
+        _h.stream = _orig_stream if not getattr(_orig_stream, "_thebe_capture", False) else _old_err
     sys.stdout = _old_out
     sys.stderr = _old_err
 
 {
     "stdout": _stdout_buf.getvalue(),
     "stderr": _stderr_buf.getvalue() + _tb_str,
+    "logs": _log_buf.getvalue(),
+    "errorStderr": _err_stream_buf.getvalue() + _tb_str,
     "result": repr(_eval_res) if _eval_res is not None else None,
     "error": bool(_tb_str)
 }
@@ -434,6 +593,8 @@ finally:
           type: 'result',
           stdout: resObj.get ? resObj.get('stdout') : resObj.stdout,
           stderr: resObj.get ? resObj.get('stderr') : resObj.stderr,
+          logs: resObj.get ? resObj.get('logs') : resObj.logs,
+          errorStderr: resObj.get ? resObj.get('errorStderr') : resObj.errorStderr,
           result: resObj.get ? resObj.get('result') : resObj.result,
           error: resObj.get ? Boolean(resObj.get('error')) : Boolean(resObj.error)
         });
@@ -443,6 +604,8 @@ finally:
           type: 'result',
           stdout: '',
           stderr: err.toString(),
+          logs: '',
+          errorStderr: err.toString(),
           result: null,
           error: true
         });
@@ -465,9 +628,137 @@ finally:
     };
   `;
 
+  function cleanupWorker() {
+    if (pyodideWorker) {
+      try {
+        if (typeof pyodideWorker.terminate === "function") {
+          pyodideWorker.terminate();
+        }
+      } catch (_termErr) {
+        // Ignore worker termination errors
+      }
+      pyodideWorker.onmessage = null;
+      pyodideWorker.onerror = null;
+      pyodideWorker = null;
+    }
+    if (
+      activeWorkerUrl &&
+      typeof URL !== "undefined" &&
+      typeof URL.revokeObjectURL === "function"
+    ) {
+      try {
+        URL.revokeObjectURL(activeWorkerUrl);
+      } catch (_revokeErr) {
+        // Ignore URL revocation errors
+      }
+    }
+    activeWorkerUrl = null;
+  }
+
+  function removeFallbackScript(scriptEl) {
+    if (!scriptEl) return;
+    try {
+      if (typeof scriptEl.remove === "function") {
+        scriptEl.remove();
+      } else if (
+        scriptEl.parentNode &&
+        typeof scriptEl.parentNode.removeChild === "function"
+      ) {
+        scriptEl.parentNode.removeChild(scriptEl);
+      }
+    } catch (_removeErr) {
+      // Ignore script cleanup errors
+    }
+  }
+
+  function clearRuntimeFailureStatuses(nextMessage) {
+    if (typeof document === "undefined") return;
+    document.querySelectorAll(".thebelab-cell-status").forEach((statusEl) => {
+      if (statusEl.dataset && statusEl.dataset.runtimeFailure === "true") {
+        statusEl.textContent = nextMessage || "";
+        if (!nextMessage) {
+          delete statusEl.dataset.runtimeFailure;
+        }
+      }
+    });
+  }
+
+  function formatFailureReason(rawReason) {
+    const text = String(rawReason || "Unknown initialization error").trim();
+    if (!text) return "Unknown initialization error";
+    if (text.includes("Traceback (most recent call last):")) {
+      const lines = text.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const trimmed = lines[i].trim();
+        if (/^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit):/.test(trimmed)) {
+          return trimmed;
+        }
+      }
+      const lastLine = lines
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .pop();
+      if (lastLine) return lastLine;
+    }
+    return text;
+  }
+
+  function handleRuntimeFailure(rawReason) {
+    cleanupWorker();
+    mainThreadPyodide = null;
+    installedMainWheels.clear();
+    pyodideReady = false;
+    pyodideInitializing = false;
+    pyodideFailed = true;
+
+    const detail = formatFailureReason(rawReason);
+    pyodideFailureMessage = detail;
+
+    if (pendingRequests.size > 0) {
+      pendingRequests.forEach((cb) => {
+        try {
+          cb({
+            stdout: "",
+            stderr: `Pyodide runtime failed to initialize: ${detail}`,
+            logs: "",
+            errorStderr: `Pyodide runtime failed to initialize: ${detail}`,
+            result: null,
+            error: true,
+          });
+        } catch (_cbErr) {
+          // Ignore callback error
+        }
+      });
+      pendingRequests.clear();
+    }
+
+    setCellRunButtonsDisabled(true);
+    const launchTitle = detail
+      ? `Pyodide (WebAssembly): failed (${detail}) — click to retry`
+      : "Pyodide (WebAssembly): failed — click to retry";
+    updateLaunchButtons("failed", launchTitle);
+
+    const cellFailureText = detail
+      ? `Runtime initialization failed: ${detail}. Click the Pyodide button above to retry.`
+      : "Runtime initialization failed. Click the Pyodide button above to retry.";
+    if (typeof document !== "undefined") {
+      document.querySelectorAll(".thebelab-cell-status").forEach((statusEl) => {
+        statusEl.textContent = cellFailureText;
+        if (statusEl.dataset) {
+          statusEl.dataset.runtimeFailure = "true";
+        }
+      });
+    }
+
+    trigger("status", { status: "failed", message: detail });
+  }
+
   function initWorker() {
     if (pyodideWorker || pyodideInitializing || pyodideReady) return;
     pyodideInitializing = true;
+    pyodideFailed = false;
+    pyodideFailureMessage = "";
+    clearRuntimeFailureStatuses("Initializing runtime...");
     setCellRunButtonsDisabled(true);
     updateLaunchButtons("loading", "Pyodide (WebAssembly): loading");
 
@@ -475,10 +766,8 @@ finally:
 
     try {
       const blob = new Blob([workerCode], { type: "application/javascript" });
-      const workerUrl = URL.createObjectURL(blob);
-      pyodideWorker = new Worker(workerUrl);
-
-      pyodideWorker.postMessage({ type: "init", config: config });
+      activeWorkerUrl = URL.createObjectURL(blob);
+      pyodideWorker = new Worker(activeWorkerUrl);
 
       pyodideWorker.onmessage = function (e) {
         const data = e.data;
@@ -486,13 +775,14 @@ finally:
           if (data.status === "ready") {
             pyodideReady = true;
             pyodideInitializing = false;
+            pyodideFailed = false;
+            pyodideFailureMessage = "";
+            clearRuntimeFailureStatuses("");
             setCellRunButtonsDisabled(false);
             updateLaunchButtons("ready", "Pyodide (WebAssembly): ready");
             trigger("status", { status: "ready", message: data.message });
           } else {
-            pyodideInitializing = false;
-            updateLaunchButtons("failed", "Pyodide (WebAssembly): failed");
-            trigger("status", { status: "failed", message: data.message });
+            handleRuntimeFailure(data.message);
           }
         } else if (data.type === "result") {
           const cb = pendingRequests.get(data.id);
@@ -505,102 +795,117 @@ finally:
 
       pyodideWorker.onerror = function (err) {
         console.warn("[pyodide-cells] Worker error, falling back to main-thread Pyodide:", err);
-        pyodideWorker = null;
+        cleanupWorker();
         fallbackToMainThread();
       };
+
+      pyodideWorker.postMessage({ type: "init", config: config });
     } catch (e) {
       console.warn("[pyodide-cells] Worker creation failed, falling back to main-thread Pyodide:", e);
-      pyodideWorker = null;
+      cleanupWorker();
       fallbackToMainThread();
     }
   }
 
-  function fallbackToMainThread() {
-    if (pyodideReady) return;
-    setCellRunButtonsDisabled(true);
-    const config = getConfig();
-    const script = document.createElement("script");
-    script.src = PYODIDE_CDN_URL;
-    script.onload = async () => {
-      try {
-        mainThreadPyodide = await window.loadPyodide();
-        const pyodidePackages = config.pyodidePackages || [
-          "micropip",
-          "pydantic",
-          "cryptography",
-          "pandas",
-          "ssl",
-          "sqlite3",
-        ];
-        await mainThreadPyodide.loadPackage(pyodidePackages);
+  async function initMainThreadRuntime(config) {
+    mainThreadPyodide = await window.loadPyodide();
+    const pyodidePackages = config.pyodidePackages || [
+      "micropip",
+      "pydantic",
+      "cryptography",
+      "pandas",
+      "ssl",
+      "sqlite3",
+    ];
+    await mainThreadPyodide.loadPackage(pyodidePackages);
 
-        const envProxy = mainThreadPyodide.toPy(config.env || {});
-        mainThreadPyodide.globals.set("__pyodide_init_env__", envProxy);
-        await mainThreadPyodide.runPythonAsync(`
+    const envProxy = mainThreadPyodide.toPy(config.env || {});
+    mainThreadPyodide.globals.set("__pyodide_init_env__", envProxy);
+    await mainThreadPyodide.runPythonAsync(`
 import os
 for _env_k, _env_v in __pyodide_init_env__.items():
     os.environ[str(_env_k)] = str(_env_v)
 del __pyodide_init_env__
 `);
-        envProxy.destroy();
+    envProxy.destroy();
 
-        if (config.requirements && config.requirements.length > 0) {
-          const reqsProxy = mainThreadPyodide.toPy(config.requirements);
-          mainThreadPyodide.globals.set("__pyodide_init_reqs__", reqsProxy);
-          try {
-            await mainThreadPyodide.runPythonAsync(`
+    if (config.requirements && config.requirements.length > 0) {
+      const reqsProxy = mainThreadPyodide.toPy(config.requirements);
+      mainThreadPyodide.globals.set("__pyodide_init_reqs__", reqsProxy);
+      try {
+        await mainThreadPyodide.runPythonAsync(`
 import micropip
 if "typing-extensions" in micropip.list():
     micropip.uninstall("typing-extensions")
 _reqs = list(dict.fromkeys(["typing-extensions", *[str(_r) for _r in __pyodide_init_reqs__]]))
 await micropip.install(_reqs)
 `);
-          } catch (reqErr) {
-            console.warn("[pyodide-cells] main thread micropip requirements warning:", reqErr);
-            throw reqErr;
-          } finally {
-            mainThreadPyodide.globals.delete("__pyodide_init_reqs__");
-            reqsProxy.destroy();
-          }
-        }
+      } catch (reqErr) {
+        console.warn("[pyodide-cells] main thread micropip requirements warning:", reqErr);
+        throw reqErr;
+      } finally {
+        mainThreadPyodide.globals.delete("__pyodide_init_reqs__");
+        reqsProxy.destroy();
+      }
+    }
 
-        let wheels = Array.isArray(config.wheels)
-          ? config.wheels.filter(isAllowedBrowserWheel)
-          : [];
-        if (wheels.length === 0 && !config.hasInlineWheels) {
-          wheels = await fetchManifestWheels(config);
-        }
+    let wheels = Array.isArray(config.wheels)
+      ? config.wheels.filter(isAllowedBrowserWheel)
+      : [];
+    if (wheels.length === 0 && !config.hasInlineWheels) {
+      wheels = await fetchManifestWheels(config);
+    }
 
-        for (const wheelUrl of wheels) {
-          if (!installedMainWheels.has(wheelUrl)) {
-            try {
-              await mainThreadPyodide.runPythonAsync(`
+    for (const wheelUrl of wheels) {
+      if (!installedMainWheels.has(wheelUrl)) {
+        try {
+          await mainThreadPyodide.runPythonAsync(`
 import micropip
 await micropip.install("${wheelUrl}", deps=False)
 `);
-              installedMainWheels.add(wheelUrl);
-            } catch (whlErr) {
-              console.error("[pyodide-cells] main thread failed installing wheel:", wheelUrl, whlErr);
-              throw whlErr;
-            }
-          }
+          installedMainWheels.add(wheelUrl);
+        } catch (whlErr) {
+          console.error("[pyodide-cells] main thread failed installing wheel:", wheelUrl, whlErr);
+          throw whlErr;
         }
+      }
+    }
 
-        pyodideReady = true;
-        pyodideInitializing = false;
-        setCellRunButtonsDisabled(false);
-        updateLaunchButtons("ready", "Pyodide (WebAssembly): ready");
-        trigger("status", { status: "ready", message: "Pyodide runtime initialized (main thread)" });
+    pyodideReady = true;
+    pyodideInitializing = false;
+    pyodideFailed = false;
+    pyodideFailureMessage = "";
+    clearRuntimeFailureStatuses("");
+    setCellRunButtonsDisabled(false);
+    updateLaunchButtons("ready", "Pyodide (WebAssembly): ready");
+    trigger("status", { status: "ready", message: "Pyodide runtime initialized (main thread)" });
+  }
+
+  function fallbackToMainThread() {
+    if (pyodideReady) return;
+    pyodideInitializing = true;
+    pyodideFailed = false;
+    setCellRunButtonsDisabled(true);
+    const config = getConfig();
+
+    const script = document.createElement("script");
+    script.src = PYODIDE_CDN_URL;
+    if (script.dataset) {
+      script.dataset.pyodideFallback = "true";
+    } else if (typeof script.setAttribute === "function") {
+      script.setAttribute("data-pyodide-fallback", "true");
+    }
+    script.onload = async () => {
+      try {
+        await initMainThreadRuntime(config);
       } catch (err) {
-        pyodideInitializing = false;
-        updateLaunchButtons("failed", "Pyodide (WebAssembly): failed");
-        trigger("status", { status: "failed", message: err.toString() });
+        removeFallbackScript(script);
+        handleRuntimeFailure(err ? err.toString() : "Main-thread initialization failed");
       }
     };
     script.onerror = () => {
-      pyodideInitializing = false;
-      updateLaunchButtons("failed", "Pyodide (WebAssembly): failed");
-      trigger("status", { status: "failed", message: "CDN script load error" });
+      removeFallbackScript(script);
+      handleRuntimeFailure("CDN script load error");
     };
     document.head.appendChild(script);
   }
@@ -627,6 +932,7 @@ await micropip.install("${wheelUrl}", deps=False)
           const runnerScript = `
 import ast
 import inspect
+import logging
 import sys
 import traceback
 from io import StringIO
@@ -667,10 +973,44 @@ class _PyodideAsyncioRunRewriter(ast.NodeTransformer):
             )
         return node
 
+_active_thebe_log_level = [None]
+_log_buf = StringIO()
+_err_stream_buf = StringIO()
+
+class _ThebeStderrCapture(StringIO):
+    _thebe_capture = True
+
+    def write(self, _text):
+        if _text:
+            _lvl = _active_thebe_log_level[0]
+            if _lvl is not None and _lvl < logging.ERROR:
+                _log_buf.write(_text)
+            else:
+                _err_stream_buf.write(_text)
+        return super().write(_text)
+
+_orig_handler_handle = logging.Handler.handle
+
+def _thebe_handler_handle(self, record):
+    _prev_lvl = _active_thebe_log_level[0]
+    _active_thebe_log_level[0] = getattr(record, "levelno", logging.INFO)
+    try:
+        return _orig_handler_handle(self, record)
+    finally:
+        _active_thebe_log_level[0] = _prev_lvl
+
 _stdout_buf = StringIO()
-_stderr_buf = StringIO()
+_stderr_buf = _ThebeStderrCapture()
 _old_out = sys.stdout
 _old_err = sys.stderr
+_rebound_handlers = []
+for _h in list(logging.getLogger().handlers):
+    if isinstance(_h, logging.StreamHandler) and (
+        _h.stream is _old_err or getattr(_h.stream, "_thebe_capture", False)
+    ):
+        _rebound_handlers.append((_h, _h.stream))
+        _h.stream = _stderr_buf
+logging.Handler.handle = _thebe_handler_handle
 sys.stdout = _stdout_buf
 sys.stderr = _stderr_buf
 _eval_res = None
@@ -700,12 +1040,17 @@ except (Exception, SystemExit) as _exc:
     if not isinstance(_exc, SystemExit) or _exc.code not in (None, 0):
         _tb_str = traceback.format_exc()
 finally:
+    logging.Handler.handle = _orig_handler_handle
+    for _h, _orig_stream in _rebound_handlers:
+        _h.stream = _orig_stream if not getattr(_orig_stream, "_thebe_capture", False) else _old_err
     sys.stdout = _old_out
     sys.stderr = _old_err
 
 {
     "stdout": _stdout_buf.getvalue(),
     "stderr": _stderr_buf.getvalue() + _tb_str,
+    "logs": _log_buf.getvalue(),
+    "errorStderr": _err_stream_buf.getvalue() + _tb_str,
     "result": repr(_eval_res) if _eval_res is not None else None,
     "error": bool(_tb_str)
 }
@@ -716,6 +1061,8 @@ finally:
           callback({
             stdout: resObj.get ? resObj.get("stdout") : resObj.stdout,
             stderr: resObj.get ? resObj.get("stderr") : resObj.stderr,
+            logs: resObj.get ? resObj.get("logs") : resObj.logs,
+            errorStderr: resObj.get ? resObj.get("errorStderr") : resObj.errorStderr,
             result: resObj.get ? resObj.get("result") : resObj.result,
             error: resObj.get ? Boolean(resObj.get("error")) : Boolean(resObj.error),
           });
@@ -723,6 +1070,8 @@ finally:
           callback({
             stdout: "",
             stderr: err.toString(),
+            logs: "",
+            errorStderr: err.toString(),
             result: null,
             error: true,
           });
@@ -753,10 +1102,19 @@ finally:
         const statusSpan = document.createElement("span");
         statusSpan.className = "status";
         statusSpan.style.color = "inherit";
-        statusSpan.textContent = status;
+        statusSpan.textContent = status === "failed" ? "failed — click to retry" : status;
         target.appendChild(msgSpan);
         target.appendChild(statusSpan);
       });
+  }
+
+  function measureElementHeight(el) {
+    if (!el) return 0;
+    const rect =
+      typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    const rectHeight = rect && typeof rect.height === "number" ? rect.height : 0;
+    const offsetHeight = typeof el.offsetHeight === "number" ? el.offsetHeight : 0;
+    return Math.max(rectHeight, offsetHeight, 0);
   }
 
   function transformCodeCells() {
@@ -766,13 +1124,27 @@ finally:
     const codeBlocks = document.querySelectorAll(selector);
     codeBlocks.forEach((block, index) => {
       if (block.classList.contains("thebelab-cell")) return;
-      block.classList.add("thebelab-cell", "thebe-cell");
-      block.id = `thebe-codecell-${index}`;
 
       const pre = block.querySelector("pre");
       if (!pre) return;
 
-      const originalCode = pre.innerText.trim();
+      // Measure static block height and capture original source BEFORE hiding .highlight
+      const highlightEl = Array.from(block.children || []).find(
+        (child) => child && child.classList && child.classList.contains("highlight")
+      );
+      const staticBlockHeight = Math.max(
+        measureElementHeight(block),
+        measureElementHeight(highlightEl),
+        measureElementHeight(pre)
+      );
+      const rawSource =
+        typeof pre.innerText === "string" && pre.innerText.length > 0
+          ? pre.innerText
+          : pre.textContent || "";
+      const originalCode = rawSource.trim();
+
+      block.classList.add("thebelab-cell", "thebe-cell");
+      block.id = `thebe-codecell-${index}`;
 
       // Create editor
       const editorWrapper = document.createElement("div");
@@ -784,9 +1156,9 @@ finally:
       textarea.spellcheck = false;
       textarea.setAttribute("aria-label", "Python interactive code cell");
 
-      // Auto-height adjustment
+      // Size rows to full code length so tall blocks do not collapse
       const lineCount = (originalCode.match(/\n/g) || []).length + 1;
-      textarea.rows = Math.max(3, Math.min(lineCount + 1, 25));
+      textarea.rows = Math.max(3, lineCount);
 
       editorWrapper.appendChild(textarea);
 
@@ -799,9 +1171,13 @@ finally:
       runBtn.className = "thebelab-button thebelab-run-button";
       runBtn.innerHTML = "&#9654; Run";
       runBtn.disabled = !pyodideReady;
-      runBtn.title = pyodideReady
-        ? "Execute cell (Shift+Enter)"
-        : "Runtime initializing, please wait...";
+      const initialRuntimeStatus = getRunButtonStatus();
+      if (runBtn.dataset) {
+        runBtn.dataset.runtimeStatus = initialRuntimeStatus;
+      } else if (typeof runBtn.setAttribute === "function") {
+        runBtn.setAttribute("data-runtime-status", initialRuntimeStatus);
+      }
+      runBtn.title = getRunButtonTooltip();
 
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
@@ -809,14 +1185,36 @@ finally:
       clearBtn.textContent = "Clear";
       clearBtn.title = "Clear cell output";
 
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "thebelab-button thebelab-reset-button";
+      resetBtn.textContent = "Reset";
+      resetBtn.title = "Reset cell code and output";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "thebelab-button thebelab-copy-button";
+      copyBtn.textContent = "Copy";
+      copyBtn.title = "Copy cell code";
+
       const cellStatus = document.createElement("span");
       cellStatus.className = "thebelab-cell-status";
       cellStatus.setAttribute("role", "status");
       cellStatus.setAttribute("aria-live", "polite");
       cellStatus.setAttribute("aria-atomic", "true");
+      if (pyodideFailed) {
+        cellStatus.textContent = pyodideFailureMessage
+          ? `Runtime initialization failed: ${pyodideFailureMessage}. Click the Pyodide button above to retry.`
+          : "Runtime initialization failed. Click the Pyodide button above to retry.";
+        if (cellStatus.dataset) {
+          cellStatus.dataset.runtimeFailure = "true";
+        }
+      }
 
       controls.appendChild(runBtn);
       controls.appendChild(clearBtn);
+      controls.appendChild(resetBtn);
+      controls.appendChild(copyBtn);
       controls.appendChild(cellStatus);
 
       // Create output container
@@ -826,18 +1224,39 @@ finally:
       outputContent.className = "thebe-output-area";
       outputArea.appendChild(outputContent);
 
-      // Hide original pre and append new interactive elements
-      pre.style.display = "none";
+      // Hide original .highlight and pre, then mount vertical interactive sections
+      if (highlightEl && highlightEl.style) {
+        highlightEl.style.display = "none";
+      }
+      if (pre.style) {
+        pre.style.display = "none";
+      }
       block.appendChild(editorWrapper);
       block.appendChild(controls);
       block.appendChild(outputArea);
+
+      let initialEditorHeight = "";
+      if (staticBlockHeight > 0 && textarea.style) {
+        const postBlockHeight = measureElementHeight(block);
+        const currentEditorHeight = measureElementHeight(textarea);
+        const chromeHeight = Math.max(0, postBlockHeight - currentEditorHeight);
+        const targetEditorHeight = Math.max(84, Math.round(staticBlockHeight - chromeHeight));
+        initialEditorHeight = `${targetEditorHeight}px`;
+        textarea.style.height = initialEditorHeight;
+      }
 
       // Execution handler
       function runCurrentCell() {
         if (!pyodideReady) return;
         const code = textarea.value;
         runBtn.disabled = true;
+        if (runBtn.dataset) {
+          runBtn.dataset.runtimeStatus = "loading";
+        }
         runBtn.innerHTML = '<span class="thebe-spin">&#8635;</span> Running...';
+        if (cellStatus.dataset) {
+          delete cellStatus.dataset.runtimeFailure;
+        }
         cellStatus.textContent = "Executing...";
 
         executeCode(code, (res) => {
@@ -854,8 +1273,21 @@ finally:
           }
 
           outputContent.innerHTML = "";
+          if (runBtn.dataset) {
+            runBtn.dataset.runtimeStatus = "ready";
+          }
 
+          const classified = splitStderrOutput(res);
           let hasOutput = false;
+
+          if (classified.logs && classified.logs.trim()) {
+            hasOutput = true;
+            const logPre = document.createElement("pre");
+            logPre.className = "thebe-log";
+            logPre.textContent = classified.logs;
+            outputContent.appendChild(logPre);
+          }
+
           if (res.stdout && res.stdout.trim()) {
             hasOutput = true;
             const outPre = document.createElement("pre");
@@ -864,11 +1296,11 @@ finally:
             outputContent.appendChild(outPre);
           }
 
-          if (res.stderr && res.stderr.trim()) {
+          if (classified.errorStderr && classified.errorStderr.trim()) {
             hasOutput = true;
             const errPre = document.createElement("pre");
             errPre.className = "thebe-stderr";
-            errPre.textContent = res.stderr;
+            errPre.textContent = classified.errorStderr;
             outputContent.appendChild(errPre);
           }
 
@@ -889,11 +1321,84 @@ finally:
         });
       }
 
+      async function copyCurrentCell() {
+        const codeToCopy = textarea.value;
+        if (cellStatus.dataset) {
+          delete cellStatus.dataset.runtimeFailure;
+        }
+        if (
+          typeof navigator !== "undefined" &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === "function"
+        ) {
+          try {
+            await navigator.clipboard.writeText(codeToCopy);
+            cellStatus.textContent = "Copied code to clipboard.";
+          } catch (_clipErr) {
+            cellStatus.textContent =
+              "Clipboard access denied. Select code in the editor and press Ctrl+C.";
+          }
+          return;
+        }
+
+        let fallbackCopied = false;
+        try {
+          if (
+            typeof document !== "undefined" &&
+            typeof document.execCommand === "function" &&
+            document.body &&
+            typeof document.body.appendChild === "function"
+          ) {
+            const helper = document.createElement("textarea");
+            helper.value = codeToCopy;
+            if (typeof helper.setAttribute === "function") {
+              helper.setAttribute("readonly", "");
+            }
+            if (helper.style) {
+              helper.style.position = "fixed";
+              helper.style.opacity = "0";
+              helper.style.pointerEvents = "none";
+            }
+            document.body.appendChild(helper);
+            if (typeof helper.select === "function") {
+              helper.select();
+            }
+            fallbackCopied = Boolean(document.execCommand("copy"));
+            removeFallbackScript(helper);
+          }
+        } catch (_execErr) {
+          fallbackCopied = false;
+        }
+
+        cellStatus.textContent = fallbackCopied
+          ? "Copied code to clipboard."
+          : "Clipboard unavailable. Select code in the editor and press Ctrl+C.";
+      }
+
       runBtn.addEventListener("click", runCurrentCell);
 
       clearBtn.addEventListener("click", () => {
         outputContent.innerHTML = "";
+        if (cellStatus.dataset) {
+          delete cellStatus.dataset.runtimeFailure;
+        }
         cellStatus.textContent = "";
+      });
+
+      resetBtn.addEventListener("click", () => {
+        textarea.value = originalCode;
+        if (initialEditorHeight && textarea.style) {
+          textarea.style.height = initialEditorHeight;
+        }
+        outputContent.innerHTML = "";
+        if (cellStatus.dataset) {
+          delete cellStatus.dataset.runtimeFailure;
+        }
+        cellStatus.textContent = "Cell reset to original code.";
+      });
+
+      copyBtn.addEventListener("click", () => {
+        void copyCurrentCell();
       });
 
       // Shift+Enter / Ctrl+Enter shortcut
@@ -909,8 +1414,8 @@ finally:
   }
 
   function bootstrap() {
-    initWorker();
     transformCodeCells();
+    initWorker();
   }
 
   if (typeof window !== "undefined") {
@@ -921,7 +1426,14 @@ finally:
       transformCodeCells: transformCodeCells,
       updateLaunchButtons: updateLaunchButtons,
       getConfig: getConfig,
-      status: () => (pyodideReady ? "ready" : pyodideInitializing ? "loading" : "idle"),
+      status: () =>
+        pyodideReady
+          ? "ready"
+          : pyodideInitializing
+            ? "loading"
+            : pyodideFailed
+              ? "failed"
+              : "idle",
     };
     window.thebelab = window.pyodideRuntime;
 
