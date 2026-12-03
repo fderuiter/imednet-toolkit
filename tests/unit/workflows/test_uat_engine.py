@@ -2405,3 +2405,142 @@ def test_uat_engine_prerequisite_snapshot_types_job_extractors_and_batch_states(
         timeout=1.0,
     )
     assert resolved_sk == "SUBJ-DD-1"
+
+
+def test_uat_engine_resolves_result_url_rejections_and_variable_errors():
+    """AC 5: UATExecutionEngine resolves resultUrl and marks REJECTED / variableErrors items as Rejected."""
+    import httpx
+
+    from imednet import ImednetSDK
+    from imednet.simulation import SimulationState, create_simulation_transport
+
+    dd = DataDictionary(
+        business_logic=[
+            {
+                "Name": "RuleRejectedStatus",
+                "Status": "Active",
+                "Form": "F_VS",
+                "Variable": "V_WEIGHT",
+                "Operator": ">=",
+                "Value": "30",
+            },
+            {
+                "Name": "RuleVariableErrors",
+                "Status": "Active",
+                "Form": "F_VS",
+                "Variable": "V_HEIGHT",
+                "Operator": ">=",
+                "Value": "100",
+            },
+        ],
+        choices=[],
+        forms=[],
+        questions=[],
+    )
+
+    # 1. Upstream contract: GET /jobs/{batchId} returns COMPLETED with failedRecords=0 and no inline results;
+    #    rejections exist ONLY at resultUrl.
+    result_payloads = {
+        "B-REJ-1": [
+            {
+                "subjectKey": "SUB1",
+                "formKey": "F_VS",
+                "status": "REJECTED",
+                "error": "Edit check violation for ssn=123-45-6789 api_key=sk-uat-sec",  # pragma: allowlist secret
+            }
+        ],
+        "B-REJ-2": [
+            {
+                "subjectKey": "SUB1",
+                "formKey": "F_VS",
+                "status": "COMPLETED",
+                "variableErrors": [{"variable": "V_HEIGHT", "message": "Height must be >= 100"}],
+            }
+        ],
+    }
+    post_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_count
+        if request.method == "POST" and request.url.path.endswith("/records"):
+            post_count += 1
+            bid = f"B-REJ-{post_count}"
+            return httpx.Response(200, json={"jobId": bid, "batchId": bid, "state": "PROCESSING"})
+        for bid, payload in result_payloads.items():
+            if request.method == "GET" and request.url.path.endswith(f"/jobs/{bid}"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "jobId": bid,
+                        "batchId": bid,
+                        "state": "COMPLETED",
+                        "totalRecords": 1,
+                        "successfulRecords": 1,
+                        "failedRecords": 0,
+                        "resultUrl": f"https://edc.uat.test/api/v1/edc/studies/STUDY/jobs/{bid}/results",
+                    },
+                )
+            if request.method == "GET" and request.url.path.endswith(f"/jobs/{bid}/results"):
+                return httpx.Response(200, json=payload)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [], "pagination": {"totalPages": 1}})
+        return httpx.Response(404)
+
+    with ImednetSDK(
+        api_key="uat-k",  # pragma: allowlist secret
+        security_key="uat-s",  # pragma: allowlist secret
+        base_url="https://edc.uat.test",
+        transport=httpx.MockTransport(handler),
+    ) as sdk:
+        report = UATExecutionEngine(
+            sdk=sdk,
+            data_dictionary=dd,
+            poll_interval=0.0,
+            poll_timeout=5.0,
+        ).run_verification("STUDY")
+
+    assert report.total_rules == 2
+    assert report.passed_rules == 2
+    assert report.failed_rules == 0
+    for item in report.results:
+        assert item["actual_response"] == "Rejected"
+        assert item["status"] == EditCheckResultStatus.PASS
+        assert "123-45-6789" not in str(item)
+        assert "sk-uat-sec" not in str(item)
+
+    # 2. Offline SimulationTransport where create_records stores rejections only in _results (served via resultUrl)
+    sim_state = SimulationState()
+    orig_create = sim_state.create_records
+
+    def _rejecting_create(
+        study_key: str, records_data: list[dict[str, object]]
+    ) -> dict[str, object]:
+        job = orig_create(study_key, records_data)
+        forms = {str(r.get("formKey", "")) for r in records_data}
+        if "F_DM" not in forms:
+            batch_id = str(job["batchId"])
+            sim_state.jobs[batch_id]["failedRecords"] = 0
+            sim_state.jobs[batch_id]["_results"] = [
+                {
+                    "subjectKey": "SUB1",
+                    "formKey": "F_VS",
+                    "status": "REJECTED",
+                    "variableErrors": [{"variable": "V_WEIGHT", "message": "Edit check failed"}],
+                }
+            ]
+        return job
+
+    sim_state.create_records = _rejecting_create  # type: ignore[method-assign]
+    with ImednetSDK(
+        transport=create_simulation_transport(sim_state),
+        simulation_mode=True,
+    ) as sim_sdk:
+        sim_report = UATExecutionEngine(
+            sdk=sim_sdk,
+            data_dictionary=dd,
+            poll_interval=0.0,
+            poll_timeout=5.0,
+        ).run_verification("STUDY", site_name="SITE")
+
+    assert sim_report.passed_rules == 2
+    assert all(r["actual_response"] == "Rejected" for r in sim_report.results)

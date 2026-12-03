@@ -22,6 +22,7 @@ from imednet.errors import (
     UnauthorizedError,
     ValidationError,
 )
+from imednet.utils.job_poller import JobFailedError, JobTimeoutError
 from imednet.utils.security import sanitize_diagnostic_text
 from imednet.utils.url import validate_path_segment
 
@@ -178,6 +179,10 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
         except ApiError as exc:
             msg = _redact_secrets(str(exc))
             print_error(f"API Error: {msg}")
+            sys.exit(1)
+        except (JobFailedError, JobTimeoutError, TimeoutError) as exc:
+            msg = _redact_secrets(str(exc))
+            print_error(f"Job Error: {msg}")
             sys.exit(1)
         except KeyboardInterrupt:
             clear_line()

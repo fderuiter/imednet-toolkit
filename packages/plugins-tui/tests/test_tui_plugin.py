@@ -4889,3 +4889,532 @@ async def test_tui_sanitizers_delegate_to_core_with_cached_study_phi_fields_with
         await pilot.press("r")
         await _settle(pilot)
         assert len(resolve_calls) >= calls_before_refresh + 1
+
+
+@pytest.mark.asyncio
+async def test_tui_selective_result_url_resolution_and_unresolved_notice() -> None:
+    """AC 1 & AC 2: Background polling skips resultUrl; inspecting resolves once, extracts REJECTED/variableErrors, and updates Failed/red styling."""
+    import asyncio
+
+    from textual.color import Color
+
+    from imednet import AsyncImednetSDK
+    from imednet.models.jobs import JobState, JobStatus
+    from imednet.models.sites import Site
+    from imednet.models.studies import Study
+    from imednet.simulation import SimulationState, create_simulation_transport
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(
+        return_value=[Study(study_key="STUDY-SEL", study_name="Selective Study")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[Site(study_key="STUDY-SEL", site_id=1, site_name="Site One")]
+    )
+    sdk.get_subjects = AsyncMock(return_value=[])
+
+    unresolved_job = JobStatus(
+        job_id="BATCH-SEL-1",
+        batch_id="BATCH-SEL-1",
+        state=JobState.COMPLETED,
+        progress=100,
+        total_records=3,
+        successful_records=3,
+        failed_records=0,
+        result_url="https://edc.example.test/api/v1/edc/studies/STUDY-SEL/jobs/BATCH-SEL-1/results",
+    )
+    resolved_job = JobStatus(
+        job_id="BATCH-SEL-1",
+        batch_id="BATCH-SEL-1",
+        state=JobState.COMPLETED,
+        progress=100,
+        total_records=3,
+        successful_records=1,
+        failed_records=2,
+        result_url=unresolved_job.result_url,
+        results=[
+            {"recordId": 101, "subjectKey": "SUBJ-01", "formKey": "F_DM", "status": "SUCCESS"},
+            {
+                "recordId": None,
+                "subjectKey": "SUBJ-02",
+                "formKey": "F_AE",
+                "status": "REJECTED",
+                "error": "Onset date invalid for ssn=123-45-6789 api_key=sk-tui-secret",  # pragma: allowlist secret
+            },
+            {
+                "recordId": None,
+                "subjectKey": "SUBJ-03",
+                "formKey": "F_VS",
+                "status": "COMPLETED",
+                "variableErrors": [
+                    {
+                        "variable": "V_SYSBP",
+                        "message": "Out of range email=patient@example.com",
+                    }
+                ],
+            },
+        ],
+    )
+
+    sdk.get_job = AsyncMock(return_value=unresolved_job)
+    gate = asyncio.Event()
+
+    async def _gated_poll_job(
+        study_key: str,
+        batch_id: str,
+        *,
+        interval: int = 5,
+        timeout: int = 300,
+        resolve_results: bool = False,
+    ) -> JobStatus:
+        assert study_key == "STUDY-SEL"
+        assert batch_id == "BATCH-SEL-1"
+        assert resolve_results is True
+        await gate.wait()
+        return resolved_job
+
+    sdk.poll_job = AsyncMock(side_effect=_gated_poll_job)
+
+    app = ImednetTuiApp(sdk, study_key="STUDY-SEL", batch_ids=["BATCH-SEL-1"])
+    async with app.run_test(size=(110, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        job_monitor = dashboard.query_one("#job_monitor", JobMonitor)
+        job_table = dashboard.query_one("#job_table", JobTable)
+        detail_panel = dashboard.query_one("#job_detail_panel", JobDetailPanel)
+
+        # 1. Background polling called get_job ONLY and never fetched resultUrl
+        assert sdk.get_job.await_count == 1
+        assert sdk.poll_job.await_count == 0
+        await job_monitor.refresh_jobs()
+        assert sdk.get_job.await_count == 1
+        assert sdk.poll_job.await_count == 0
+
+        # 2. Opening JobDetailPanel while resultUrl is unresolved never claims "No errors reported."
+        job_table.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        pending_detail = str(detail_panel.render())
+        assert detail_panel.display is True
+        assert "No errors reported." not in pending_detail
+        assert "resultUrl" in pending_detail
+
+        # 3. Release resultUrl resolution: extracts REJECTED + variableErrors, masks PHI/secrets, updates Failed=2 and red state
+        gate.set()
+        await _settle(pilot)
+
+        assert sdk.poll_job.await_count == 1
+        resolved_detail = str(detail_panel.render())
+        assert "No errors reported." not in resolved_detail
+        assert "SUBJ-02" in resolved_detail
+        assert "F_AE" in resolved_detail
+        assert "SUBJ-03" in resolved_detail
+        assert "V_SYSBP: Out of range" in resolved_detail
+        for leaked in ("123-45-6789", "sk-tui-secret", "patient@example.com"):
+            assert leaked not in resolved_detail
+
+        row_cells = job_table.get_row_at(0)
+        state_cell = row_cells[1]
+        failed_cell = row_cells[4]
+        assert str(failed_cell) == "2"
+        assert any(
+            span.style
+            and getattr(job_table.app.get_style(span.style), "color", None) == Color.parse("red")
+            for span in getattr(state_cell, "spans", [])
+        ) or "red" in repr(getattr(state_cell, "style", ""))
+
+        # 4. Re-toggling detail panel does NOT re-fetch resultUrl
+        await pilot.press("enter")
+        await pilot.pause()
+        assert detail_panel.display is False
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert detail_panel.display is True
+        assert sdk.poll_job.await_count == 1
+
+    # 5. End-to-end simulation mode verification: SimulationState omits inline results until TUI inspects
+    sim_state = SimulationState()
+    sim_state.jobs["BATCH-SIM-TUI"] = {
+        "jobId": "BATCH-SIM-TUI",
+        "batchId": "BATCH-SIM-TUI",
+        "studyKey": "STUDY",
+        "state": "COMPLETED",
+        "progress": 100,
+        "totalRecords": 2,
+        "successfulRecords": 2,
+        "failedRecords": 0,
+        "_results": [
+            {"recordId": 801, "subjectKey": "SUB1", "formKey": "F_VS", "status": "SUCCESS"},
+            {
+                "recordId": None,
+                "subjectKey": "SUB1",
+                "formKey": "F_VS",
+                "status": "REJECTED",
+                "variableErrors": [{"variable": "V_WEIGHT", "message": "Must be positive"}],
+            },
+        ],
+    }
+    sim_transport = create_simulation_transport(sim_state)
+    async with AsyncImednetSDK(transport=sim_transport, simulation_mode=True) as sim_sdk:
+        sim_app = ImednetTuiApp(sim_sdk, study_key="STUDY", batch_ids=["BATCH-SIM-TUI"])
+        async with sim_app.run_test(size=(110, 30)) as pilot:
+            await _settle(pilot)
+            sim_dash = sim_app.screen
+            assert isinstance(sim_dash, DashboardScreen)
+            sim_table = sim_dash.query_one("#job_table", JobTable)
+            sim_detail = sim_dash.query_one("#job_detail_panel", JobDetailPanel)
+
+            # Before inspect, inline results were omitted so Failed shows 0
+            assert str(sim_table.get_row_at(0)[4]) == "0"
+            sim_table.focus()
+            await pilot.press("enter")
+            await _settle(pilot)
+
+            assert str(sim_table.get_row_at(0)[4]) == "1"
+            sim_detail_text = str(sim_detail.render())
+            assert "V_WEIGHT: Must be positive" in sim_detail_text
+            assert "No errors reported." not in sim_detail_text
+
+
+def test_tui_lazy_package_exports_and_callable_helpers() -> None:
+    """Cover lazy imednet_tui package exports and callable/kwarg resolution helpers."""
+    import imednet_tui
+    from imednet.models.jobs import JobState, JobStatus
+    from imednet_tui.app import (
+        _build_supported_kwargs,
+        _extract_entry_row,
+        _extract_job_record_error_lines,
+        _get_configured_callable,
+        _TrackedJobEntry,
+    )
+
+    saved = imednet_tui.__dict__.pop("JobTable", None)
+    try:
+        resolved_cls = imednet_tui.JobTable
+        assert resolved_cls.__name__ == "JobTable"
+        assert "JobTable" in imednet_tui.__dict__
+    finally:
+        if saved is not None:
+            imednet_tui.__dict__["JobTable"] = saved
+
+    with pytest.raises(AttributeError):
+        _ = imednet_tui.NonExistentTuiSymbol  # type: ignore[attr-defined]
+
+    exported = dir(imednet_tui)
+    assert set(imednet_tui.__all__).issubset(set(exported))
+
+    # _get_configured_callable edge cases across None, mocks, non-callables, and property errors
+    assert _get_configured_callable(None, "poll_job") is None
+
+    mock_sdk = MagicMock(spec=ImednetFacade)
+    # Unconfigured mock child -> ignored
+    assert _get_configured_callable(mock_sdk, "poll_job") is None
+
+    # Configured child mock via return_value
+    sample_status = JobStatus(batch_id="B-1", state=JobState.COMPLETED)
+    mock_sdk_ret = MagicMock(spec=ImednetFacade)
+    mock_sdk_ret.poll_job.return_value = sample_status
+    assert callable(_get_configured_callable(mock_sdk_ret, "poll_job"))
+
+    # Configured child mock via side_effect
+    mock_sdk_se = MagicMock(spec=ImednetFacade)
+    mock_sdk_se.poll_job.side_effect = lambda *_a, **_k: sample_status
+    assert callable(_get_configured_callable(mock_sdk_se, "poll_job"))
+
+    # Non-callable attribute on mock
+    mock_non_callable = MagicMock()
+    type(mock_non_callable).not_a_fn = property(lambda _self: 123)
+    assert _get_configured_callable(mock_non_callable, "not_a_fn") is None
+
+    # Property raising RuntimeError on mock and plain object
+    mock_broken = MagicMock()
+    type(mock_broken).boom = property(
+        lambda _self: (_ for _ in ()).throw(RuntimeError("broken attr"))
+    )
+    assert _get_configured_callable(mock_broken, "boom") is None
+
+    class _MethodMock(MagicMock):
+        def custom_fn(self) -> str:
+            return "ok"
+
+    assert callable(_get_configured_callable(_MethodMock(), "custom_fn"))
+
+    class _BrokenObj:
+        @property
+        def poll_job(self) -> Any:
+            raise RuntimeError("boom")
+
+    assert _get_configured_callable(_BrokenObj(), "poll_job") is None
+
+    # _build_supported_kwargs with uninspectable callable, **kwargs, and fixed kwargs
+    class _UninspectableCallable:
+        __signature__ = "invalid-signature"
+
+        def __call__(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    candidate = {"interval": 0.0, "timeout": 30.0, "resolve_results": True}
+    assert _build_supported_kwargs(_UninspectableCallable(), candidate) == candidate
+    assert _build_supported_kwargs(lambda *_a, **_kw: None, candidate) == candidate
+    assert _build_supported_kwargs(
+        lambda study_key, batch_id, *, resolve_results=False: (
+            study_key,
+            batch_id,
+            resolve_results,
+        ),
+        candidate,
+    ) == {"resolve_results": True}
+
+    # _extract_entry_row failed_records fallback to len(entry.record_errors) & _extract_job_record_error_lines
+    raw_job = JobStatus(batch_id="B-ROW", state=JobState.COMPLETED, failed_records=None)
+    row_entry = _TrackedJobEntry(
+        job_id="B-ROW",
+        last_job=raw_job,
+        last_state=JobState.COMPLETED,
+        is_terminal=True,
+        record_errors=[None, {"subjectKey": "SUBJ-9", "formKey": "F_AE", "error": "Bad date"}],  # type: ignore[list-item]
+    )
+    assert _extract_entry_row(row_entry)[4] == "2"
+    err_lines = _extract_job_record_error_lines(row_entry)
+    assert len(err_lines) == 1
+    assert "SUBJ-9" in err_lines[0]
+
+    # Non-mounted RuntimeError fallback in _schedule_result_resolution_if_needed outside event loop
+    class _SyncFetchFacade:
+        def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            return JobStatus(
+                batch_id=batch_id,
+                state=JobState.COMPLETED,
+                result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+            )
+
+        def poll_job(
+            self,
+            study_key: str,
+            batch_id: str,
+            *,
+            resolve_results: bool = False,
+        ) -> JobStatus:
+            return JobStatus(
+                batch_id=batch_id,
+                state=JobState.COMPLETED,
+                results=[],
+            )
+
+    sync_monitor = JobMonitor(_SyncFetchFacade())
+    sync_monitor.current_study_key = "STUDY-SYNC-LOOP"
+    no_loop_entry = sync_monitor._entries_for_study("STUDY-SYNC-LOOP")["B-NOLOOP"] = (
+        _TrackedJobEntry(
+            job_id="B-NOLOOP",
+            last_job=JobStatus(
+                batch_id="B-NOLOOP",
+                state=JobState.COMPLETED,
+                result_url="https://edc.example.test/STUDY-SYNC-LOOP/B-NOLOOP/results",
+            ),
+            last_state=JobState.COMPLETED,
+            is_terminal=True,
+        )
+    )
+    assert sync_monitor.toggle_job_detail("   ") is False
+    assert sync_monitor.toggle_job_detail("B-NOLOOP") is True
+    assert no_loop_entry.resolving_result is False
+    assert no_loop_entry.result_resolved is False
+
+
+@pytest.mark.asyncio
+async def test_tui_on_demand_resolution_sync_poll_fetch_result_fallbacks_and_errors() -> None:
+    """Exercise sync poll_job, sync/async jobs.fetch_result fallbacks, JobFailedError, and transport errors."""
+    import asyncio
+
+    from imednet.models.jobs import JobState, JobStatus
+    from imednet.spi.utils import JobFailedError
+
+    # 1. Guards: empty study_key, non-terminal job, existing result_error, and unbacked facade
+    class _UnbackedFacade:
+        async def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            if batch_id == "B-PROC":
+                return JobStatus(
+                    batch_id=batch_id,
+                    state=JobState.PROCESSING,
+                    result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+                )
+            if batch_id == "B-RESERR":
+                return JobStatus(
+                    batch_id=batch_id,
+                    state=JobState.COMPLETED,
+                    result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+                    result_error="502 Bad Gateway",
+                )
+            return JobStatus(
+                batch_id=batch_id,
+                state=JobState.COMPLETED,
+                result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+            )
+
+    unbacked_monitor = JobMonitor(_UnbackedFacade())
+    assert await unbacked_monitor.resolve_job_result("B-TERM", study_key="") is False
+    unbacked_monitor.current_study_key = "STUDY-GUARD"
+    unbacked_monitor.track_jobs(["B-PROC", "B-RESERR", "B-TERM"], refresh=False)
+    await unbacked_monitor.refresh_jobs()
+
+    assert await unbacked_monitor.resolve_job_result("B-PROC") is False
+    assert await unbacked_monitor.resolve_job_result("B-RESERR") is False
+    assert await unbacked_monitor.resolve_job_result("B-TERM") is False
+    assert unbacked_monitor.toggle_job_detail("B-TERM") is True
+    assert "Unresolved resultUrl" in unbacked_monitor._detail_text
+
+    # Resolving notice while resolving_result=True
+    term_entry = unbacked_monitor._entries_for_study("STUDY-GUARD")["B-TERM"]
+    term_entry.resolving_result = True
+    unbacked_monitor._sync_job_detail_panel()
+    assert "Resolving resultUrl record diagnostics on demand..." in unbacked_monitor._detail_text
+
+    # 2. Sync poll_job (to_thread) covering clean JobStatus, JobFailedError, and unexpected Exception
+    class _SyncPollFacade:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, bool]] = []
+
+        def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            return JobStatus(
+                batch_id=None if batch_id == "B-NO-ATTR-ID" else batch_id,
+                job_id=None if batch_id == "B-NO-ATTR-ID" else batch_id,
+                state=JobState.COMPLETED,
+                result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+            )
+
+        def poll_job(
+            self,
+            study_key: str,
+            batch_id: str,
+            *,
+            interval: float = 5.0,
+            timeout: float = 300.0,
+            resolve_results: bool = False,
+        ) -> JobStatus:
+            self.calls.append((study_key, batch_id, resolve_results))
+            if batch_id == "B-CLEAN":
+                return JobStatus(
+                    batch_id=batch_id,
+                    state=JobState.COMPLETED,
+                    total_records=1,
+                    successful_records=1,
+                    failed_records=0,
+                    results=[{"recordId": 1, "status": "SUCCESS"}],
+                )
+            if batch_id == "B-NO-ATTR-ID":
+                failed_status = JobStatus(
+                    batch_id=batch_id,
+                    state=JobState.COMPLETED,
+                    total_records=1,
+                    successful_records=0,
+                    failed_records=1,
+                    results=[
+                        {
+                            "subjectKey": "SUBJ-ERR",
+                            "formKey": "F_DM",
+                            "status": "REJECTED",
+                            "error": "Rejected ssn=123-45-6789",
+                        }
+                    ],
+                )
+                raise JobFailedError("Batch failed", failed_status)
+            raise RuntimeError(
+                "Connection reset api_key=sk-transport-secret email=bob@example.com"  # pragma: allowlist secret
+            )
+
+    sync_facade = _SyncPollFacade()
+    sync_mon = JobMonitor(sync_facade)
+    sync_mon.current_study_key = "STUDY-SYNC"
+    sync_mon.track_jobs(["B-CLEAN", "B-NO-ATTR-ID", "B-BOOM"], refresh=False)
+    await sync_mon.refresh_jobs()
+
+    # Unmounted toggle_job_detail schedules background task onto running event loop
+    assert sync_mon.toggle_job_detail("B-CLEAN") is True
+    if sync_mon._detail_tasks:
+        await asyncio.gather(*list(sync_mon._detail_tasks))
+    assert ("STUDY-SYNC", "B-CLEAN", True) in sync_facade.calls
+    assert "No errors reported." in sync_mon._detail_text
+
+    # Sync poll_job raising JobFailedError with batch_id fallback from entry.job_id
+    assert await sync_mon.resolve_job_result("B-NO-ATTR-ID") is True
+    err_entry = sync_mon._entries_for_study("STUDY-SYNC")["B-NO-ATTR-ID"]
+    assert err_entry.result_resolved is True
+    assert err_entry.record_errors is not None
+    assert err_entry.warning is not None
+    assert "123-45-6789" not in err_entry.warning
+
+    # Sync poll_job raising unexpected RuntimeError redacts secrets and PHI into result_error/warning
+    assert await sync_mon.resolve_job_result("B-BOOM") is True
+    boom_entry = sync_mon._entries_for_study("STUDY-SYNC")["B-BOOM"]
+    assert boom_entry.result_resolved is True
+    assert isinstance(boom_entry.last_job, JobStatus)
+    assert boom_entry.last_job.result_error is not None
+    assert "sk-transport-secret" not in boom_entry.last_job.result_error
+    assert "bob@example.com" not in boom_entry.last_job.result_error
+
+    # 3. Fallback jobs.fetch_result (async and sync) when poll_job is absent, plus off-study resolution
+    class _AsyncJobsEndpoint:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        async def fetch_result(self, url: str) -> list[dict[str, Any]]:
+            self.urls.append(url)
+            return [{"recordId": 10, "subjectKey": "SUBJ-10", "status": "SUCCESS"}]
+
+    class _AsyncFetchFacade:
+        def __init__(self) -> None:
+            self.jobs = _AsyncJobsEndpoint()
+
+        async def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            return JobStatus(
+                batch_id=batch_id,
+                state=JobState.COMPLETED,
+                result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+            )
+
+    async_fetch_facade = _AsyncFetchFacade()
+    async_fetch_mon = JobMonitor(async_fetch_facade)
+    async_fetch_mon.current_study_key = "STUDY-AFETCH"
+    async_fetch_mon.track_jobs(["B-AFETCH"], refresh=False)
+    await async_fetch_mon.refresh_jobs()
+    assert await async_fetch_mon.resolve_job_result("B-AFETCH") is True
+    assert len(async_fetch_facade.jobs.urls) == 1
+
+    class _SyncJobsEndpoint:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        def fetch_result(self, url: str) -> list[dict[str, Any]]:
+            self.urls.append(url)
+            return [
+                {
+                    "subjectKey": "SUBJ-SFETCH",
+                    "formKey": "F_VS",
+                    "status": "REJECTED",
+                    "variableErrors": [{"variable": "V_HR", "message": "Too high"}],
+                }
+            ]
+
+    class _SyncFetchOnlyFacade:
+        def __init__(self) -> None:
+            self.jobs = _SyncJobsEndpoint()
+
+        def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            return JobStatus(
+                batch_id=batch_id,
+                state=JobState.COMPLETED,
+                result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+            )
+
+    sync_fetch_facade = _SyncFetchOnlyFacade()
+    sync_fetch_mon = JobMonitor(sync_fetch_facade)
+    sync_fetch_mon.current_study_key = "STUDY-SFETCH"
+    sync_fetch_mon.track_jobs(["B-SFETCH"], refresh=False)
+    await sync_fetch_mon.refresh_jobs()
+    sync_fetch_mon.current_study_key = "OTHER-ACTIVE-STUDY"
+    assert await sync_fetch_mon.resolve_job_result("B-SFETCH", study_key="STUDY-SFETCH") is True
+    sfetch_entry = sync_fetch_mon._entries_for_study("STUDY-SFETCH")["B-SFETCH"]
+    assert sfetch_entry.result_resolved is True
+    assert sfetch_entry.record_errors is not None
+    assert len(sync_fetch_facade.jobs.urls) == 1

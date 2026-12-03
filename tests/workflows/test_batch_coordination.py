@@ -491,7 +491,7 @@ def test_uat_workflow_run_simulation_enrolls_without_subject_key_and_resolves_ph
 
 
 def test_uat_workflow_skips_result_url_and_flags_batch_failures() -> None:
-    """UATWorkflow resolves Subject keys via EDC records/subjects without polling resultUrl."""
+    """UATWorkflow resolves Subject keys via EDC records/subjects and resolves resultUrl on monitor."""
     submitted_batches: list[list[dict[str, Any]]] = []
     enrolled_subjects: list[dict[str, Any]] = []
     stored_records: list[dict[str, Any]] = []
@@ -617,7 +617,13 @@ def test_uat_workflow_skips_result_url_and_flags_batch_failures() -> None:
             result_url_calls.append(str(request.url))
             if "/jobs/B1/" in path:
                 return httpx.Response(200, json=[])
-            return httpx.Response(500, json={"error": "B2 resultUrl should not be polled"})
+            return httpx.Response(
+                200,
+                json=[
+                    {"subjectKey": "ASSIGNED-101", "status": "SUCCESS"},
+                    {"subjectKey": "ASSIGNED-102", "status": "REJECTED", "error": "Invalid visit"},
+                ],
+            )
         return httpx.Response(404)
 
     sdk = ImednetSDK(
@@ -638,10 +644,9 @@ def test_uat_workflow_skips_result_url_and_flags_batch_failures() -> None:
             "ASSIGNED-101",
             "ASSIGNED-102",
         ]
-        assert result_url_calls == [
-            "https://mock.imednet.test/api/v1/edc/studies/S/jobs/B1/results"
-        ]
-        # Because B2 reached FAILED terminal state, overall_success is False
+        assert "https://mock.imednet.test/api/v1/edc/studies/S/jobs/B1/results" in result_url_calls
+        assert "https://mock.imednet.test/api/v1/edc/studies/S/jobs/B2/results" in result_url_calls
+        # Because B2 reached FAILED terminal state with rejected resultUrl record, overall_success is False
         assert res.overall_success is False
         assert res.poll_summary.all_successful is False
         assert "B2" in res.poll_summary.failures

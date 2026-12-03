@@ -969,7 +969,13 @@ async def test_simulation_job_lifecycles_open_terminal_and_404():
         assert completed_open.date_started == "2026-02-01T10:00:00Z"
         assert completed_open.date_finished == "2026-02-01T10:00:05Z"
         assert completed_open.successful_records == 3
-        assert completed_open.results == {
+        assert completed_open.results is None
+        assert completed_open.result_url is not None
+        assert completed_open.result_url.endswith("/jobs/JOB-OPEN/results")
+        resolved_open = sdk.poll_job(
+            "STUDY", "JOB-OPEN", interval=0.001, timeout=5.0, resolve_results=True
+        )
+        assert resolved_open.results == {
             "status": "Completed",
             "total": 3,
             "success": 3,
@@ -1481,3 +1487,106 @@ def test_simulation_workflows_subject_data_and_queries_by_site():
             assert len(main_queries) == 2
             assert all(q.subject_key == "SUB1" for q in main_queries)
             assert {q.type for q in main_queries} == {"record", "question"}
+
+
+def test_simulation_get_job_omits_inline_results_and_serves_result_url_rejections():
+    """AC 6: SimulationState.get_job omits inline results and serves REJECTED/variableErrors via resultUrl."""
+    state = SimulationState()
+    state.jobs["BATCH-REJ-SIM"] = {
+        "jobId": "BATCH-REJ-SIM",
+        "batchId": "BATCH-REJ-SIM",
+        "studyKey": "STUDY",
+        "state": "PROCESSING",
+        "progress": 50,
+        "totalRecords": 3,
+        "successfulRecords": 0,
+        "failedRecords": 0,
+        "_results": [
+            {"recordId": 701, "subjectKey": "SUB1", "formKey": "F_VS", "status": "SUCCESS"},
+            {
+                "recordId": None,
+                "subjectKey": "SUB1",
+                "formKey": "F_VS",
+                "status": "REJECTED",
+                "error": "Edit check failed: V_WEIGHT must be > 0",
+            },
+            {
+                "recordId": None,
+                "subjectKey": "SUB2",
+                "formKey": "F_VS",
+                "status": "COMPLETED",
+                "variableErrors": [{"variable": "V_SYSBP", "message": "Out of range"}],
+            },
+        ],
+    }
+    state.jobs["BATCH-URL-ONLY-SIM"] = {
+        "jobId": "BATCH-URL-ONLY-SIM",
+        "batchId": "BATCH-URL-ONLY-SIM",
+        "studyKey": "STUDY",
+        "state": "COMPLETED",
+        "progress": 100,
+        "_results": [
+            {
+                "recordId": None,
+                "subjectKey": "SUB1",
+                "formKey": "F_VS",
+                "status": "REJECTED",
+                "error": "Edit check failed: V_WEIGHT must be > 0",
+            },
+            {
+                "recordId": None,
+                "subjectKey": "SUB2",
+                "formKey": "F_VS",
+                "status": "COMPLETED",
+                "variableErrors": [{"variable": "V_SYSBP", "message": "Out of range"}],
+            },
+        ],
+    }
+
+    # Poll 1 -> PROCESSING, Poll 2 -> COMPLETED; neither status dict contains inline "results"
+    first_raw = state.get_job("STUDY", "BATCH-REJ-SIM")
+    second_raw = state.get_job("STUDY", "BATCH-REJ-SIM")
+    assert first_raw is not None and "results" not in first_raw
+    assert second_raw is not None and "results" not in second_raw
+    assert second_raw["state"] == JobState.COMPLETED
+    assert second_raw["totalRecords"] == 3
+    assert second_raw["successfulRecords"] == 1
+    assert second_raw["failedRecords"] == 2
+    assert second_raw["resultUrl"].endswith("/studies/STUDY/jobs/BATCH-REJ-SIM/results")
+    assert all("results" not in j for j in state.get_jobs("STUDY"))
+
+    # Direct HTTP GET /jobs/{batchId} omits "results" while GET /jobs/{batchId}/results returns items
+    transport = create_simulation_transport(state)
+    with httpx.Client(transport=transport, base_url="https://edc.prod.imednetapi.com") as client:
+        status_json = client.get("/api/v1/edc/studies/STUDY/jobs/BATCH-REJ-SIM").json()
+        assert "results" not in status_json
+        results_json = client.get("/api/v1/edc/studies/STUDY/jobs/BATCH-REJ-SIM/results").json()
+        assert isinstance(results_json, list) and len(results_json) == 3
+
+    with patch.dict(os.environ, {}, clear=True):
+        with ImednetSDK(transport=transport, simulation_mode=True) as sdk:
+            status_model = sdk.get_job("STUDY", "BATCH-URL-ONLY-SIM")
+            assert status_model.results is None
+            assert status_model.result_url is not None
+
+            # Default resolve_results=False skips resultUrl when status counts are absent
+            unresolved_poll = sdk.poll_job(
+                "STUDY",
+                "BATCH-URL-ONLY-SIM",
+                interval=0.001,
+                timeout=5.0,
+            )
+            assert unresolved_poll.results is None
+
+            # resolve_results=True fetches resultUrl and surfaces REJECTED + variableErrors
+            with pytest.raises(JobFailedError) as exc_info:
+                sdk.poll_job(
+                    "STUDY",
+                    "BATCH-URL-ONLY-SIM",
+                    interval=0.001,
+                    timeout=5.0,
+                    resolve_results=True,
+                )
+            assert len(exc_info.value.status.results) == 2
+            assert "V_WEIGHT" in str(exc_info.value)
+            assert "V_SYSBP" in str(exc_info.value)

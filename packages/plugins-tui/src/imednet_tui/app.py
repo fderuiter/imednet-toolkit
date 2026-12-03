@@ -41,7 +41,7 @@ from textual.widgets import (
 from imednet.spi.constants import DEFAULT_BASE_URL, MAX_PAGE_SIZE
 from imednet.spi.errors import NotFoundError
 from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
-from imednet.spi.models import JobState, Subject, is_valid_job_transition
+from imednet.spi.models import JobState, JobStatus, Subject, is_valid_job_transition
 from imednet.spi.utils import (
     InvalidJobStateError,
     InvalidJobTransitionError,
@@ -49,7 +49,12 @@ from imednet.spi.utils import (
     PathTraversalValidationError,
     SensitivityRegistry,
     evaluate_job_state,
+    extract_record_errors,
+    fetch_terminal_job_result,
+    fetch_terminal_job_result_async,
+    format_record_error_line,
     global_sensitivity_registry,
+    is_fetchable_result_url,
     resolve_study_configuration,
     sanitize_diagnostic_payload,
     sanitize_diagnostic_text,
@@ -175,6 +180,49 @@ def _get_configured_attr(obj: object, name: str) -> Any:
     if isinstance(obj, NonCallableMock):
         return vars(obj).get(name)
     return getattr(obj, name, None)
+
+
+def _get_configured_callable(obj: object, name: str) -> Callable[..., Any] | None:
+    """Resolve a public callable from ``obj`` while ignoring unconfigured mock methods."""
+    if obj is None:
+        return None
+    if isinstance(obj, NonCallableMock):
+        direct = vars(obj).get(name)
+        if callable(direct):
+            return cast(Callable[..., Any], direct)
+        try:
+            cand = getattr(obj, name, None)
+        except Exception:
+            return None
+        if not callable(cand):
+            return None
+        if type(cand).__module__.startswith("unittest.mock"):
+            if getattr(cand, "side_effect", None) is not None:
+                return cast(Callable[..., Any], cand)
+            ret = getattr(cand, "return_value", None)
+            if not type(ret).__module__.startswith("unittest.mock"):
+                return cast(Callable[..., Any], cand)
+            return None
+        return cast(Callable[..., Any], cand)
+    try:
+        cand = getattr(obj, name, None)
+    except Exception:
+        return None
+    return cast(Callable[..., Any], cand) if callable(cand) else None
+
+
+def _build_supported_kwargs(
+    fn: Callable[..., Any], candidate_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """Filter ``candidate_kwargs`` down to parameters accepted by ``fn``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(candidate_kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
 
 
 def _resolve_env_subtitle(sdk: object) -> str:
@@ -816,6 +864,8 @@ class _TrackedJobEntry:
     is_terminal: bool = False
     warning: str | None = None
     record_errors: list[dict[str, Any]] | None = None
+    result_resolved: bool = False
+    resolving_result: bool = False
 
 
 def _extract_entry_row(entry: _TrackedJobEntry) -> tuple[str, str, str, str, str, str]:
@@ -873,6 +923,8 @@ def _extract_entry_row(entry: _TrackedJobEntry) -> tuple[str, str, str, str, str
             else "-"
         )
         raw_failed = getattr(job, "failed_records", getattr(job, "record_failure_count", None))
+        if raw_failed is None and entry.record_errors:
+            raw_failed = len(entry.record_errors)
         failed_str = (
             str(raw_failed)
             if isinstance(raw_failed, int) and not isinstance(raw_failed, bool)
@@ -903,6 +955,7 @@ def _resolve_entry_state_color(entry: _TrackedJobEntry, state_str: str) -> str:
     if (
         getattr(job, "is_failed", False)
         or has_failed_records
+        or bool(entry.record_errors)
         or bool(getattr(job, "result_error", None))
     ):
         return "red"
@@ -918,58 +971,27 @@ def _extract_job_record_error_lines(
     *,
     registry: SensitivityRegistry | None = None,
 ) -> list[str]:
-    """Extract sanitized per-Record error lines from ``entry.last_job.results`` or ``record_errors``."""
+    """Extract sanitized per-Record error lines via canonical SPI ``extract_record_errors``."""
     job = entry.last_job
-    results = getattr(job, "results", None) if job is not None else None
-    raw_items: list[Any] = []
-    if isinstance(results, list):
-        for item in results:
-            if not isinstance(item, dict):
-                continue
-            item_status = str(item.get("status") or "").upper()
-            has_err = bool(item.get("error") or item.get("errors"))
-            if item_status in {"FAIL", "FAILED", "ERROR"} or (not item_status and has_err):
-                raw_items.append(item)
-    elif isinstance(results, dict):
-        nested = results.get("errors")
-        if isinstance(nested, list):
-            raw_items.extend(nested)
-        elif results.get("error"):
-            raw_items.append(results)
+    raw_items: list[Any] = (
+        list(extract_record_errors(job, registry=registry))
+        if job is not None and not isinstance(job, _TrackedJobPlaceholder)
+        else []
+    )
     if not raw_items and entry.record_errors:
         raw_items.extend(entry.record_errors)
 
     lines: list[str] = []
     for idx, item in enumerate(raw_items, start=1):
-        if isinstance(item, dict):
-            sanitized_item = cast(
-                dict[str, Any],
-                _sanitize_structured_payload(item, registry=registry),
-            )
-            ident_parts: list[str] = []
-            for id_key, label in (
-                ("recordId", "recordId"),
-                ("record_id", "record_id"),
-                ("subjectKey", "subjectKey"),
-                ("subject_key", "subject_key"),
-                ("formKey", "formKey"),
-                ("form_key", "form_key"),
-            ):
-                if id_key in sanitized_item and sanitized_item[id_key] not in (None, ""):
-                    ident_parts.append(
-                        f"{label}={_sanitize_text(sanitized_item[id_key], registry=registry)}"
-                    )
-            detail_val = (
-                sanitized_item.get("error")
-                or sanitized_item.get("errors")
-                or sanitized_item.get("message")
-                or sanitized_item.get("description")
-                or sanitized_item
-            )
-            prefix = f"Record ({', '.join(ident_parts)})" if ident_parts else f"Record #{idx}"
-            lines.append(f"- {prefix}: {_sanitize_text(detail_val, registry=registry)}")
-        elif item is not None:
-            lines.append(f"- Record #{idx}: {_sanitize_text(item, registry=registry)}")
+        if item is None:
+            continue
+        line = format_record_error_line(
+            item,
+            index=idx,
+            registry=registry,
+            preserve_ident_keys=True,
+        )
+        lines.append(f"- {_sanitize_text(line, registry=registry)}")
     return lines
 
 
@@ -1226,6 +1248,7 @@ class JobMonitor(Container):
         self._rendered_study_key: str | None = None
         self._inspected_job_id: str | None = None
         self._detail_text: str = ""
+        self._detail_tasks: set[asyncio.Task[Any]] = set()
         self._summary_renderable = Text("Job Monitor: Select a study to view background jobs.")
         self._summary_text = self._summary_renderable.markup
 
@@ -1430,6 +1453,20 @@ class JobMonitor(Container):
 
         if not has_diagnostic:
             upper_state = state_str.upper()
+            raw_result_url = (
+                None
+                if is_placeholder
+                else (
+                    _get_configured_attr(job, "result_url")
+                    or _get_configured_attr(job, "resultUrl")
+                )
+            )
+            has_unresolved_result_url = (
+                not is_placeholder
+                and bool(entry.is_terminal or upper_state in _SUCCESS_STATE_NAMES)
+                and _get_configured_attr(job, "results") is None
+                and is_fetchable_result_url(raw_result_url)
+            )
             if upper_state == "NOT_FOUND" or entry.last_state == "NOT_FOUND":
                 safe_study = _sanitize_text(self.current_study_key, registry=reg)
                 lines.append(
@@ -1439,6 +1476,13 @@ class JobMonitor(Container):
                 getattr(job, "is_failed", False)
             ):
                 lines.append(f"Diagnostic: Job entered terminal state {safe_state}.")
+            elif has_unresolved_result_url:
+                if entry.resolving_result:
+                    lines.append("Notice: Resolving resultUrl record diagnostics on demand...")
+                else:
+                    lines.append(
+                        "Notice: Unresolved resultUrl — per-record diagnostics have not been fetched yet."
+                    )
             else:
                 lines.append("No errors reported.")
         return "\n".join(lines)
@@ -1464,6 +1508,182 @@ class JobMonitor(Container):
             if reset_scroll:
                 panel.scroll_home(animate=False)
 
+    def _resolve_on_demand_strategy(self) -> tuple[str, Callable[..., Any]] | None:
+        """Return ``('poll_job', fn)`` or ``('fetch_result', fn)`` from public facade members."""
+        poll_job_fn = _get_configured_callable(self.sdk, "poll_job")
+        if poll_job_fn is not None:
+            return ("poll_job", poll_job_fn)
+        jobs_ep = _get_configured_attr(self.sdk, "jobs")
+        if jobs_ep is not None:
+            fetch_fn = _get_configured_callable(jobs_ep, "fetch_result")
+            if fetch_fn is not None:
+                return ("fetch_result", fetch_fn)
+        return None
+
+    @staticmethod
+    def _entry_needs_result_resolution(entry: _TrackedJobEntry | None) -> bool:
+        """Return True when ``entry`` is terminal with an unfetched, fetchable ``resultUrl``."""
+        if entry is None or entry.result_resolved or entry.resolving_result:
+            return False
+        job = entry.last_job
+        if job is None or isinstance(job, _TrackedJobPlaceholder):
+            return False
+        if not entry.is_terminal and not bool(getattr(job, "is_terminal", False)):
+            return False
+        if _get_configured_attr(job, "results") is not None:
+            return False
+        if _get_configured_attr(job, "result_error") is not None:
+            return False
+        raw_url = _get_configured_attr(job, "result_url") or _get_configured_attr(job, "resultUrl")
+        return is_fetchable_result_url(raw_url)
+
+    async def resolve_job_result(
+        self,
+        job_id: str,
+        *,
+        study_key: str | None = None,
+    ) -> bool:
+        """Resolve ``resultUrl`` once on demand for a terminal tracked job via the SPI facade."""
+        target_study = study_key if study_key is not None else self.current_study_key
+        if not target_study:
+            return False
+        entry = (
+            self._resolve_entry_for_detail(job_id)
+            if target_study == self.current_study_key
+            else self._entries_for_study(target_study).get(job_id.strip())
+        )
+        if not self._entry_needs_result_resolution(entry):
+            return False
+        assert entry is not None
+        strategy = self._resolve_on_demand_strategy()
+        if strategy is None:
+            return False
+
+        mode, fn = strategy
+        entry.resolving_result = True
+        if target_study == self.current_study_key:
+            self._sync_job_detail_panel()
+
+        reg = self._active_registry(target_study)
+        batch_id = _extract_entry_row(entry)[0]
+        if not batch_id or batch_id == "-":
+            batch_id = entry.job_id.strip()
+
+        try:
+            async with self.semaphore:
+                if mode == "poll_job":
+                    call_kwargs = _build_supported_kwargs(
+                        fn,
+                        {
+                            "interval": 0.0,
+                            "timeout": 30.0,
+                            "resolve_results": True,
+                        },
+                    )
+                    if inspect.iscoroutinefunction(fn):
+                        resolved = await fn(target_study, batch_id, **call_kwargs)
+                    else:
+                        maybe_coro = await asyncio.to_thread(
+                            fn, target_study, batch_id, **call_kwargs
+                        )
+                        resolved = (
+                            await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
+                        )
+                else:
+                    cloned_job = copy.deepcopy(entry.last_job)
+                    if inspect.iscoroutinefunction(fn):
+                        resolved = await fetch_terminal_job_result_async(
+                            cloned_job,
+                            fn,
+                            batch_id=batch_id,
+                        )
+                    else:
+                        resolved = await asyncio.to_thread(
+                            fetch_terminal_job_result,
+                            cloned_job,
+                            fn,
+                            batch_id=batch_id,
+                        )
+                    evaluate_job_state(resolved)
+        except JobFailedError as err:
+            resolved_status = getattr(err, "status", None) or entry.last_job
+            entry.last_job = resolved_status
+            raw_state = getattr(resolved_status, "state", None)
+            if raw_state is not None:
+                entry.last_state = raw_state
+            entry.is_terminal = True
+            entry.result_resolved = True
+            entry.resolving_result = False
+            extracted = (
+                extract_record_errors(resolved_status) if resolved_status is not None else []
+            )
+            entry.record_errors = (
+                extracted if extracted else (list(err.record_errors) if err.record_errors else None)
+            )
+            entry.warning = _sanitize_text(err, registry=reg)
+        except Exception as err:
+            sanitized_err = _sanitize_text(err, registry=reg)
+            entry.result_resolved = True
+            entry.resolving_result = False
+            if entry.last_job is not None and isinstance(entry.last_job, JobStatus):
+                entry.last_job.result_error = sanitized_err
+            entry.warning = sanitized_err
+        else:
+            entry.result_resolved = True
+            entry.resolving_result = False
+            if resolved is not None and not isinstance(resolved, NonCallableMock):
+                entry.last_job = resolved
+                raw_state = getattr(resolved, "state", None)
+                if raw_state is not None:
+                    entry.last_state = raw_state
+                extracted = extract_record_errors(resolved)
+                entry.record_errors = extracted if extracted else None
+                raw_failed = getattr(resolved, "failed_records", 0)
+                res_err = getattr(resolved, "result_error", None)
+                if (isinstance(raw_failed, int) and raw_failed > 0) or extracted or res_err:
+                    synth_err = JobFailedError(
+                        f"Job {batch_id} ended in state {getattr(resolved, 'state', 'COMPLETED')}",
+                        resolved,
+                    )
+                    entry.warning = _sanitize_text(synth_err, registry=reg)
+
+        if target_study == self.current_study_key:
+            self._render_study_entries(target_study, self._entries_for_study(target_study))
+        return True
+
+    def _schedule_result_resolution_if_needed(self, job_id: str) -> None:
+        """Schedule background on-demand ``resultUrl`` resolution when inspecting ``job_id``."""
+        study_key = self.current_study_key
+        if not study_key:
+            return
+        entry = self._resolve_entry_for_detail(job_id)
+        if not self._entry_needs_result_resolution(entry):
+            return
+        if self._resolve_on_demand_strategy() is None:
+            return
+        assert entry is not None
+        entry.resolving_result = True
+        self._sync_job_detail_panel()
+
+        async def _runner() -> None:
+            entry.resolving_result = False
+            await self.resolve_job_result(job_id, study_key=study_key)
+
+        if self.is_mounted:
+            self.run_worker(
+                cast(Any, _runner),
+                exclusive=False,
+                group=f"{self.REFRESH_WORKER_GROUP}_detail",
+            )
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(_runner())
+            self._detail_tasks.add(task)
+            task.add_done_callback(self._detail_tasks.discard)
+        except RuntimeError:
+            entry.resolving_result = False
+
     def toggle_job_detail(self, job_id: str) -> bool:
         """Toggle inline ``#job_detail_panel`` for ``job_id``; return True when open."""
         cleaned = job_id.strip()
@@ -1475,6 +1695,8 @@ class JobMonitor(Container):
             return False
         self._inspected_job_id = cleaned
         self._sync_job_detail_panel(reset_scroll=True)
+        if self._inspected_job_id is not None:
+            self._schedule_result_resolution_if_needed(cleaned)
         return self._inspected_job_id is not None
 
     def close_job_detail(self) -> bool:
@@ -1511,6 +1733,7 @@ class JobMonitor(Container):
         self.update(summary_renderable.markup if isinstance(summary, Text) else summary)
         self._summary_renderable = summary_renderable
         if not self.is_mounted:
+            self._sync_job_detail_panel()
             return
         with contextlib.suppress(Exception):
             notice = self.query_one("#job_monitor_notice", Static)
