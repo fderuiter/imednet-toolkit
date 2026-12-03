@@ -8,6 +8,8 @@ from pathlib import Path
 
 _db_init_locks: dict[str, threading.RLock] = {}
 _db_init_locks_guard = threading.RLock()
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+_SQLITE_WAL_VERSION_BYTES = b"\x02\x02"
 
 
 def _get_db_init_lock(resolved_path: Path) -> threading.RLock:
@@ -22,6 +24,45 @@ def get_db_init_lock(db_path: str | Path) -> threading.RLock:
     return _get_db_init_lock(Path(db_path))
 
 
+def _has_persistent_wal_header(path: Path) -> bool:
+    """Return True when ``path`` is an existing SQLite database already persisted in WAL mode."""
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as handle:
+            header = handle.read(20)
+    except OSError:
+        return False
+    return (
+        len(header) >= 20
+        and header[:16] == _SQLITE_HEADER_MAGIC
+        and header[18:20] == _SQLITE_WAL_VERSION_BYTES
+    )
+
+
+def _configure_sqlite_connection(
+    conn: sqlite3.Connection,
+    *,
+    busy_timeout_ms: int,
+    enable_wal: bool,
+    foreign_keys: bool,
+) -> sqlite3.Connection:
+    """Apply connection-scoped SQLite pragmas and close ``conn`` if setup fails."""
+    try:
+        conn.row_factory = sqlite3.Row
+        if busy_timeout_ms:
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms};")
+        if enable_wal:
+            conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        if foreign_keys:
+            conn.execute("PRAGMA foreign_keys=ON;")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def get_sqlite_connection(
     db_path: str | Path,
     timeout: float = 30.0,
@@ -32,21 +73,31 @@ def get_sqlite_connection(
     resolved_path = Path(db_path).expanduser()
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
-    lock = _get_db_init_lock(resolved_path)
-    with lock:
+    if _has_persistent_wal_header(resolved_path):
         try:
             conn = sqlite3.connect(resolved_path, timeout=timeout)
         except sqlite3.Error as exc:
             raise sqlite3.OperationalError(f"Unable to open sqlite database: {exc}") from exc
+        return _configure_sqlite_connection(
+            conn,
+            busy_timeout_ms=busy_timeout_ms,
+            enable_wal=False,
+            foreign_keys=foreign_keys,
+        )
 
-        conn.row_factory = sqlite3.Row
-        if busy_timeout_ms:
-            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms};")
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        if foreign_keys:
-            conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    lock = _get_db_init_lock(resolved_path)
+    with lock:
+        already_wal = _has_persistent_wal_header(resolved_path)
+        try:
+            conn = sqlite3.connect(resolved_path, timeout=timeout)
+        except sqlite3.Error as exc:
+            raise sqlite3.OperationalError(f"Unable to open sqlite database: {exc}") from exc
+        return _configure_sqlite_connection(
+            conn,
+            busy_timeout_ms=busy_timeout_ms,
+            enable_wal=not already_wal,
+            foreign_keys=foreign_keys,
+        )
 
 
 @contextmanager

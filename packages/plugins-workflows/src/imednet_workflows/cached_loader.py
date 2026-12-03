@@ -6,8 +6,9 @@ import contextvars
 import json
 import sqlite3
 import threading
+import weakref
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -53,6 +54,14 @@ DEFAULT_CACHE_DIR = Path.home() / ".imednet" / "cache"
 _EPOCH_FLOOR_WATERMARK = "1970-01-01T00:00:00Z"
 
 _T = TypeVar("_T")
+
+
+def _close_sqlite_quietly(conn: sqlite3.Connection | None) -> None:
+    """Close a SQLite connection handle without raising teardown errors."""
+    if conn is None:
+        return
+    with suppress(sqlite3.Error):
+        conn.close()
 
 
 class StudySyncStatus(StrEnum):
@@ -230,7 +239,71 @@ class CachedRecordsLoader:
         self._lock = (
             lock if lock is not None else FileLock(str(lock_path), timeout=lock_timeout_seconds)
         )
+        self._anchor_lock = threading.Lock()
+        self._wal_anchor_conn: sqlite3.Connection | None = None
+        self._wal_anchor_ino: int | None = None
+        self._wal_anchor_finalizer: weakref.finalize[..., Any] | None = None
         self._initialise_cache()
+        self._ensure_wal_anchor()
+
+    def close(self) -> None:
+        """Close the loader's background WAL anchor connection if open."""
+        with self._anchor_lock:
+            self._release_wal_anchor_unlocked()
+
+    def __enter__(self) -> CachedRecordsLoader:
+        """Enter runtime context and return ``self``."""
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        """Close the loader's background WAL anchor connection on context exit."""
+        self.close()
+
+    def _release_wal_anchor_unlocked(self) -> None:
+        """Detach and close any held WAL anchor connection under ``self._anchor_lock``."""
+        finalizer = self._wal_anchor_finalizer
+        conn = self._wal_anchor_conn
+        self._wal_anchor_finalizer = None
+        self._wal_anchor_conn = None
+        self._wal_anchor_ino = None
+        if finalizer is not None and finalizer.alive:
+            finalizer()
+        elif conn is not None:
+            _close_sqlite_quietly(conn)
+
+    def _ensure_wal_anchor(self) -> None:
+        """Keep an idle connection open so transient closes avoid WAL exclusive-unlink stalls."""
+        with self._anchor_lock:
+            try:
+                current_ino = self.db_path.stat().st_ino
+            except OSError:
+                current_ino = None
+
+            if (
+                self._wal_anchor_conn is not None
+                and current_ino is not None
+                and self._wal_anchor_ino == current_ino
+            ):
+                return
+
+            self._release_wal_anchor_unlocked()
+            if current_ino is None:
+                return
+            anchor: sqlite3.Connection | None = None
+            try:
+                anchor = get_sqlite_connection(self.db_path)
+                cursor = anchor.execute("SELECT 1 FROM sqlite_schema LIMIT 1")
+                cursor.close()
+            except sqlite3.Error:
+                _close_sqlite_quietly(anchor)
+                return
+            self._wal_anchor_conn = anchor
+            self._wal_anchor_ino = current_ino
+            self._wal_anchor_finalizer = weakref.finalize(
+                self,
+                _close_sqlite_quietly,
+                anchor,
+            )
 
     @property
     def base_url(self) -> str:
@@ -281,6 +354,7 @@ class CachedRecordsLoader:
         lock_timeout_seconds: float | None = None,
     ) -> None:
         """Synchronise the cache for ``study_key`` in a single atomic commit after network I/O."""
+        self._ensure_wal_anchor()
         conn = get_sqlite_connection(self.db_path)
         try:
             sync_state = self.get_study_sync_state(study_key, conn=conn)
@@ -381,6 +455,7 @@ class CachedRecordsLoader:
                     else []
                 )
                 candidate_hwm = _max_timestamp(cycle_timestamps)
+                completed_at_iso = datetime.now(UTC).isoformat()
 
                 with self._acquire_write_lock(lock_timeout_seconds), conn:
                     self._tx_state.in_atomic_commit = True
@@ -402,6 +477,7 @@ class CachedRecordsLoader:
                             conn,
                             study_key,
                             (candidate_hwm,) if candidate_hwm is not None else (),
+                            now_iso=completed_at_iso,
                         )
                     finally:
                         self._tx_state.in_atomic_commit = False
@@ -580,27 +656,29 @@ class CachedRecordsLoader:
         effective_epoch = (
             max_epoch if max_epoch is not None else self._get_sync_epoch(conn, study_key)
         )
-        local_rows = conn.execute(
-            """
-            SELECT record_id
-            FROM record_cache
-            WHERE base_url = ? AND study_key = ? AND upserted_epoch <= ?
-            """,
-            (self._base_url, study_key, effective_epoch),
-        ).fetchall()
-        local_ids = {cast(int, row["record_id"]) for row in local_rows}
-        orphaned_ids = local_ids - active_record_ids
-        if orphaned_ids:
-            conn.executemany(
+        if not active_record_ids:
+            conn.execute(
                 """
                 DELETE FROM record_cache
-                WHERE base_url = ? AND study_key = ? AND record_id = ? AND upserted_epoch <= ?
+                WHERE base_url = ? AND study_key = ? AND upserted_epoch <= ?
                 """,
-                [
-                    (self._base_url, study_key, orphaned_id, effective_epoch)
-                    for orphaned_id in orphaned_ids
-                ],
+                (self._base_url, study_key, effective_epoch),
             )
+            return
+
+        conn.execute(
+            """
+            DELETE FROM record_cache
+            WHERE base_url = ? AND study_key = ? AND upserted_epoch <= ?
+              AND record_id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+            """,
+            (
+                self._base_url,
+                study_key,
+                effective_epoch,
+                json.dumps(sorted(active_record_ids)),
+            ),
+        )
 
     def _delete_record_ids_unlocked(
         self,
@@ -611,12 +689,13 @@ class CachedRecordsLoader:
         """Delete voided record IDs from ``record_cache`` inside an active transaction."""
         if not record_ids:
             return
-        conn.executemany(
+        conn.execute(
             """
             DELETE FROM record_cache
-            WHERE base_url = ? AND study_key = ? AND record_id = ?
+            WHERE base_url = ? AND study_key = ?
+              AND record_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
             """,
-            [(self._base_url, study_key, rec_id) for rec_id in sorted(record_ids)],
+            (self._base_url, study_key, json.dumps(sorted(record_ids))),
         )
 
     def _initialise_cache(self) -> None:
@@ -1021,9 +1100,11 @@ class CachedRecordsLoader:
         conn: sqlite3.Connection,
         study_key: str,
         candidate_timestamps: Iterable[str | None],
+        *,
+        now_iso: str | None = None,
     ) -> None:
         """Advance ``high_water_mark`` monotonically inside an active lock-held transaction."""
-        now_iso = datetime.now(UTC).isoformat()
+        effective_now_iso = now_iso if now_iso is not None else datetime.now(UTC).isoformat()
         candidates = list(candidate_timestamps)
         current_hwm = self._get_high_water_mark(conn, study_key)
         next_hwm = _max_timestamp([current_hwm, *candidates])
@@ -1047,7 +1128,13 @@ class CachedRecordsLoader:
                 last_synced_at = excluded.last_synced_at,
                 error_message = NULL
             """,
-            (self._base_url, study_key, next_hwm, StudySyncStatus.SYNCED.value, now_iso),
+            (
+                self._base_url,
+                study_key,
+                next_hwm,
+                StudySyncStatus.SYNCED.value,
+                effective_now_iso,
+            ),
         )
 
     def _fail_study_sync(
@@ -1212,16 +1299,21 @@ class CachedRecordsLoader:
         distinct_studies = list(dict.fromkeys(item[0] for item in prepared))
         epochs_by_study: dict[str, int] = {}
         for study_key in distinct_studies:
-            conn.execute(
+            epoch_row = conn.execute(
                 """
                 INSERT INTO study_sync_state (base_url, study_key, sync_epoch, status)
                 VALUES (?, ?, 1, ?)
                 ON CONFLICT(base_url, study_key) DO UPDATE SET
                     sync_epoch = study_sync_state.sync_epoch + 1
+                RETURNING sync_epoch
                 """,
                 (self._base_url, study_key, StudySyncStatus.IDLE.value),
+            ).fetchone()
+            epochs_by_study[study_key] = (
+                int(epoch_row[0])
+                if epoch_row is not None
+                else self._get_sync_epoch(conn, study_key)
             )
-            epochs_by_study[study_key] = self._get_sync_epoch(conn, study_key)
 
         payloads = [
             (
