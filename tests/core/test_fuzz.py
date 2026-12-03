@@ -1,3 +1,4 @@
+import atexit
 import contextlib
 import ctypes
 import json
@@ -6,9 +7,10 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO
-from multiprocessing import Process
+from multiprocessing import get_context
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ DEFAULT_FUZZ_RUNS = 25000
 DEFAULT_FUZZ_MAX_TOTAL_TIME = 0
 DEFAULT_FUZZ_UNIT_TIMEOUT = 10
 DEFAULT_FUZZ_RSS_LIMIT_MB = 2048
+DEFAULT_FUZZ_RSS_HEADROOM_MB = 1024
 
 
 def _resolve_fuzz_runs() -> int:
@@ -49,36 +52,6 @@ def _resolve_fuzz_unit_timeout() -> int:
     if unit_timeout < 1:
         raise ValueError(f"IMEDNET_FUZZ_UNIT_TIMEOUT must be >= 1, got {unit_timeout}")
     return unit_timeout
-
-
-def _current_peak_rss_mb() -> int:
-    """Return the current process peak RSS (``ru_maxrss``) in MiB, or ``0`` if unavailable."""
-    try:
-        import resource
-    except ImportError:
-        return 0
-    raw_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if raw_maxrss <= 0:
-        return 0
-    if sys.platform == "darwin":
-        return int((raw_maxrss + (1024 * 1024 - 1)) // (1024 * 1024))
-    return int((raw_maxrss + 1023) // 1024)
-
-
-def _resolve_fuzz_rss_limit_mb(
-    default_headroom_mb: int = DEFAULT_FUZZ_RSS_LIMIT_MB,
-) -> int:
-    """Resolve libFuzzer ``-rss_limit_mb`` accounting for ``ru_maxrss`` inherited across ``fork()``."""
-    raw = os.environ.get("IMEDNET_FUZZ_RSS_LIMIT_MB", "").strip()
-    if raw:
-        rss_limit_mb = int(raw)
-        if rss_limit_mb < 0:
-            raise ValueError(f"IMEDNET_FUZZ_RSS_LIMIT_MB must be >= 0, got {rss_limit_mb}")
-        return rss_limit_mb
-    inherited_mb = _current_peak_rss_mb()
-    if inherited_mb <= 0:
-        return default_headroom_mb
-    return max(default_headroom_mb, inherited_mb + default_headroom_mb)
 
 
 def _resolve_fuzz_reproducer() -> Path | None:
@@ -107,33 +80,50 @@ def _ingest_dynamic_model_bytes(
         engine_module._CONTRACT_CACHE = builder.contract
 
 
+def _resolve_fuzz_rss_limit_mb() -> int:
+    """Compute libFuzzer -rss_limit_mb accounting for inherited POSIX ru_maxrss.
+
+    On Linux, getrusage(RUSAGE_SELF).ru_maxrss is preserved across fork+execve
+    (including multiprocessing 'spawn' and subprocess.Popen), so a worker
+    spawned from a monolithic pytest session whose peak RSS exceeded 2048 MiB
+    would otherwise immediately abort libFuzzer with an OOM artifact despite
+    using <200 MiB of actual resident memory.
+    """
+    inherited_peak_mb = 0
+    with contextlib.suppress(Exception):
+        import resource
+
+        raw_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        inherited_peak_mb = max(0, int(raw_maxrss // divisor))
+    return max(DEFAULT_FUZZ_RSS_LIMIT_MB, inherited_peak_mb + DEFAULT_FUZZ_RSS_HEADROOM_MB)
+
+
+@contextlib.contextmanager
+def _without_cov_core_env() -> Iterator[None]:
+    """Temporarily scrub COV_CORE_* env vars while spawning child processes."""
+    saved = {key: os.environ.pop(key) for key in list(os.environ) if key.startswith("COV_CORE_")}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
 def _disable_inherited_coverage_in_worker() -> None:
-    """Stop inherited pytest-cov/coverage tracing in forked Atheris workers."""
+    """Stop inherited pytest-cov tracing in Atheris workers to avoid CTracer/SQLite races."""
     for key in list(os.environ):
-        if key.upper().startswith(("COV_", "COVERAGE_")) or key == "PYTEST_ADDOPTS":
+        if key.startswith("COV_CORE_"):
             os.environ.pop(key, None)
     cov_embed = sys.modules.get("pytest_cov.embed")
     if cov_embed is not None:
         active_cov = getattr(cov_embed, "_active_cov", None)
         if active_cov is not None:
+            setattr(active_cov, "_auto_save", False)
+            with contextlib.suppress(Exception):
+                atexit.unregister(getattr(active_cov, "_atexit"))
             with contextlib.suppress(Exception):
                 active_cov.stop()
             setattr(cov_embed, "_active_cov", None)
-    coverage_mod = sys.modules.get("coverage")
-    coverage_cls = getattr(coverage_mod, "Coverage", None) if coverage_mod is not None else None
-    current_fn = getattr(coverage_cls, "current", None) if coverage_cls is not None else None
-    if callable(current_fn):
-        for _ in range(8):
-            current_cov = current_fn()
-            if current_cov is None:
-                break
-            with contextlib.suppress(Exception):
-                current_cov.stop()
-            if current_fn() is current_cov:
-                break
-    trace_fn = sys.gettrace()
-    if trace_fn is not None and "coverage" in type(trace_fn).__module__.lower():
-        sys.settrace(None)
 
 
 def run_fuzzer(
@@ -147,12 +137,10 @@ def run_fuzzer(
     *,
     custom_target: Callable[[bytes], None] | None = None,
     instrument: bool | None = None,
-    rss_limit_mb: int | None = None,
 ) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     _disable_inherited_coverage_in_worker()
-    effective_rss_limit_mb = _resolve_fuzz_rss_limit_mb() if rss_limit_mb is None else rss_limit_mb
 
     import atheris
 
@@ -232,13 +220,13 @@ def run_fuzzer(
 
     Path(artifact_dir).mkdir(parents=True, exist_ok=True)
     artifact_prefix = f"-artifact_prefix={artifact_dir.rstrip('/')}/"
-    rss_limit_arg = f"-rss_limit_mb={effective_rss_limit_mb}"
+    rss_limit_flag = f"-rss_limit_mb={_resolve_fuzz_rss_limit_mb()}"
     if reproducer_path is not None:
         fuzzer_args = [
             sys.argv[0],
             f"-max_total_time={max_total_time}",
             f"-timeout={unit_timeout}",
-            rss_limit_arg,
+            rss_limit_flag,
             artifact_prefix,
             reproducer_path,
         ]
@@ -248,7 +236,7 @@ def run_fuzzer(
             f"-runs={runs}",
             f"-max_total_time={max_total_time}",
             f"-timeout={unit_timeout}",
-            rss_limit_arg,
+            rss_limit_flag,
             artifact_prefix,
             corpus_dir,
             seed_dir,
@@ -298,9 +286,9 @@ def test_fuzzing() -> None:
     ) as reporter:
         corpus_dir.mkdir(parents=True, exist_ok=True)
         start = time.perf_counter()
-        p: Process | None = None
+        p: BaseProcess | None = None
         try:
-            p = Process(
+            p = get_context("spawn").Process(
                 target=run_fuzzer,
                 args=(
                     runs,
@@ -312,7 +300,8 @@ def test_fuzzing() -> None:
                     str(reproducer) if reproducer is not None else None,
                 ),
             )
-            p.start()
+            with _without_cov_core_env():
+                p.start()
             artifact_dir.mkdir(parents=True, exist_ok=True)
             p.join()
         except BaseException as exc:
