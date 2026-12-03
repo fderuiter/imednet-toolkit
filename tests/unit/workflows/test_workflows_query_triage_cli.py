@@ -494,18 +494,40 @@ def test_workflows_triage_default_origin_partitioned_store_and_path_validation(
     for invalid_choice_args in (
         ["workflows", "queries", "list", "DEMO-STUDY", "--status", "BAD_STATUS", "--simulation"],
         ["workflows", "triage", "list", "DEMO-STUDY", "--status", "BAD_STATUS"],
+        ["workflows", "triage", "assign"],
+        ["workflows", "triage", "assign", "DEMO-STUDY:701"],
+        [
+            "workflows",
+            "triage",
+            "assign",
+            "--item-id",
+            "DEMO-STUDY:701",
+            "DEMO-STUDY:702",
+            "reviewer",
+        ],
+        [
+            "workflows",
+            "triage",
+            "assign",
+            "DEMO-STUDY:701",
+            "rev_pos",
+            "--assignee",
+            "rev_flag",
+        ],
     ):
         code_choice, _, stderr_choice = _run_wf_cli(capsys, invalid_choice_args)
-        assert code_choice == 2
-        assert "BAD_STATUS" in stderr_choice
+        assert code_choice == 2, f"Expected exit 2 for {invalid_choice_args}, got {code_choice}"
+        assert stderr_choice
 
     # Path traversal segments must fail with exit code 1 before creating new stores
     untouched_db = tmp_path / "never_created" / "triage.sqlite3"
     for bad_args in (
+        ["workflows", "queries", "list", "   ", "--simulation"],
         ["workflows", "queries", "list", "../BAD", "--simulation"],
         ["workflows", "queries", "list", "DEMO-STUDY", "--subject-key", "SUB/../1", "--simulation"],
         ["workflows", "queries", "list", "DEMO-STUDY", "--site-key", "SITE/../1", "--simulation"],
         ["workflows", "triage", "list", "../BAD", "--db-path", str(untouched_db)],
+        ["workflows", "triage", "assign", "   ", "reviewer", "--db-path", str(untouched_db)],
         ["workflows", "triage", "assign", "../BAD:701", "reviewer", "--db-path", str(untouched_db)],
         ["workflows", "triage", "resolve", "../BAD:701", "--db-path", str(untouched_db)],
         ["workflows", "triage", "history", "../BAD:701", "--db-path", str(untouched_db)],
