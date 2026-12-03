@@ -54,6 +54,8 @@ Role-Based Pathways & Interactive Showcase
       * :doc:`how-to/workflows/uat_workflow`
       * :doc:`how-to/register_subjects`
       * :doc:`how-to/workflows/bulk_submission`
+      * :doc:`how-to/workflows/query_management`
+      * :doc:`how-to/workflows/triage_store`
 
    .. container:: role-card role-pathway-section
 
@@ -206,6 +208,8 @@ Role-Based Pathways & Interactive Showcase
                <a href="how-to/workflows/uat_workflow.html">UAT Workflow &rarr;</a>
                <a href="how-to/register_subjects.html">Subject Registration &rarr;</a>
                <a href="how-to/workflows/bulk_submission.html">Bulk Record Creation &rarr;</a>
+               <a href="how-to/workflows/query_management.html">Query Management &rarr;</a>
+               <a href="how-to/workflows/triage_store.html">Triage Queue &rarr;</a>
             </div>
          </div>
       </div>

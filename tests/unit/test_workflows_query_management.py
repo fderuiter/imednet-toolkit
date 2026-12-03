@@ -646,3 +646,51 @@ async def test_async_multi_origin_sync_queries_to_triage_isolation(
     assert [item.item_id for item in queue_b] == ["DEMO:9"]
     assert (tmp_path / "async_triage" / "async-a.edc.example.test" / "triage.sqlite3").exists()
     assert (tmp_path / "async_triage" / "async-b.edc.example.test" / "triage.sqlite3").exists()
+
+
+async def test_list_queries_sync_and_async_filters_by_status_subject_site_and_unresolved() -> None:
+    """Verify sync and async list_queries filter by status, unresolved_only, subject, and site."""
+    from imednet.sdk import AsyncImednetSDK, ImednetSDK
+    from imednet.simulation import SimulationState, create_simulation_transport
+    from imednet_workflows.query_management import AsyncQueryManagementWorkflow
+
+    state = SimulationState()
+    sync_sdk = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        transport=create_simulation_transport(state),
+        simulation_mode=True,
+    )
+    sync_wf = QueryManagementWorkflow(sync_sdk)
+
+    open_queries = sync_wf.list_queries("DEMO-STUDY", status="open")
+    assert len(open_queries) == 2
+    assert all(q.status == QueryStatus.OPEN for q in open_queries)
+
+    closed_queries = sync_wf.list_queries("DEMO-STUDY", status=QueryStatus.CLOSED)
+    assert closed_queries == []
+
+    unresolved_subj = sync_wf.list_queries(
+        "DEMO-STUDY",
+        unresolved_only=True,
+        subject_key="SUBJ-001",
+    )
+    assert {q.annotation_id for q in unresolved_subj} == {701, 702}
+
+    async with AsyncImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        transport=create_simulation_transport(state),
+        simulation_mode=True,
+    ) as async_sdk:
+        async_wf = AsyncQueryManagementWorkflow(async_sdk)
+        site_open = await async_wf.list_queries(
+            "DEMO-STUDY",
+            status=QueryStatus.OPEN,
+            site_key="North Site",
+            subject_key="SUBJ-001",
+        )
+        assert {q.annotation_id for q in site_open} == {701, 702}
+
+        all_queries = await async_wf.list_queries("DEMO-STUDY")
+        assert len(all_queries) == 2

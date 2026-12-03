@@ -67,3 +67,30 @@ Managing a Local Triage Queue
        assert len(resolved_queue[0].annotations) == 1
        assert len(resolved_queue[0].history) == 2
        print(resolved_queue[0].item_id, resolved_queue[0].status.value)
+
+CLI Triage Queue Commands
+-------------------------
+
+Reviewers can synchronize ``Query`` queues into ``TriageStore``, inspect status
+counts, assign ownership, record scrubbed reviewer notes, and inspect audit
+transition history directly from the CLI via ``imednet workflows triage``:
+
+.. code-block:: bash
+
+   # Pull unresolved study queries into the origin-partitioned SQLite TriageStore
+   imednet workflows triage sync DEMO-STUDY --unresolved --simulation
+
+   # Inspect queued items and status counts (NEW, UNDER_REVIEW, RESOLVED)
+   imednet workflows triage list DEMO-STUDY --status NEW
+   imednet workflows triage counts DEMO-STUDY --format json
+
+   # Assign ownership and append a PHI-scrubbed reviewer annotation
+   imednet workflows triage assign DEMO-STUDY:701 cdm_reviewer_1 \
+       --comment "Reviewing Vital Signs Query"
+
+   # Transition status through UNDER_REVIEW to RESOLVED and inspect audit history
+   imednet workflows triage resolve DEMO-STUDY:701 --user cdm_reviewer_1 \
+       --status UNDER_REVIEW --comment "Opened investigation with Site"
+   imednet workflows triage resolve DEMO-STUDY:701 --user cdm_reviewer_1 \
+       --comment "Verified updated Record value"
+   imednet workflows triage history DEMO-STUDY:701 --format json
