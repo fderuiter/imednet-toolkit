@@ -1266,7 +1266,7 @@ def test_cli_sort_validation_word_connectors_and_secret_redaction(
     from imednet.simulation import SimulationTransport, reset_default_simulation_state
 
     # Preflight --sort error exits 1 without calling get_sdk and redacts active security key
-    secret_val = "super-secret-clinical-key-999"
+    secret_val = "super-secret-clinical-key-999"  # pragma: allowlist secret
     monkeypatch.setenv("IMEDNET_SECURITY_KEY", secret_val)
     token = _active_security_key.set(secret_val)
     mock_get_sdk = MagicMock(side_effect=AssertionError("get_sdk must not be called in preflight"))
