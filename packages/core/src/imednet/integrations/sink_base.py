@@ -3573,6 +3573,7 @@ class SdtmLineageSession:
         """Reconcile voided records against staged/committed DM state.
 
         Returns ``(passthrough_voided_records, fully_voided_dm_subjects)`` where:
+
         - Non-DM voided records are always included in ``passthrough_voided_records``.
         - Partially-voided DM subjects (where >=1 other DM Record remains active) are NOT
           included in ``passthrough_voided_records``; instead they are marked dirty so
