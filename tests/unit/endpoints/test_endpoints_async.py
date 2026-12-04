@@ -40,9 +40,9 @@ async def test_async_list_records(dummy_client, async_paginator_factory, patch_b
     ep = records.AsyncRecordsEndpoint(dummy_client)
     captured = async_paginator_factory(records, [{"recordId": 1}])
     filter_capture = patch_build_filter(records)
-    result = await ep.list(study_key="S1", record_data_filter="x", record_status="Open")
+    result = await ep.list(study_key="S1", record_data_filter="x==1", record_status="Open")
     assert captured["path"] == "/api/v1/edc/studies/S1/records"
-    assert captured["params"] == {"filter": "FILTERED", "recordDataFilter": "x"}
+    assert captured["params"] == {"filter": "FILTERED", "recordDataFilter": "x==1"}
     assert filter_capture["filters"] == {"record_status": "Open"}
     assert isinstance(result[0], Record)
 

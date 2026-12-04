@@ -146,9 +146,8 @@ from imednet.utils.async_bridge import (
     run_sync_over_async,
 )
 from imednet.utils.filters import (
-    _parse_clause_operator,
     _snake_to_camel,
-    _split_filter_clauses,
+    normalize_filter_connectors,
     parse_filter_expressions,
     validate_connector_exclusivity,
     validate_filter_key,
@@ -2415,12 +2414,9 @@ def _validate_record_data_filter_input(record_data_filter: str) -> str:
     if not stripped:
         raise ValueError("record_data_filter cannot be empty")
     validate_record_filter(record_data_filter)
-    if stripped.lower() != "none":
-        clauses, _ = _split_filter_clauses(stripped)
-        for clause in clauses:
-            if _parse_clause_operator(clause) is None:
-                raise ValueError(f"Malformed filter clause '{clause}': missing comparison operator")
-    return stripped
+    if stripped.lower() == "none":
+        return stripped
+    return normalize_filter_connectors(stripped)
 
 
 def _split_top_level(expr: str, sep: str) -> list[str]:

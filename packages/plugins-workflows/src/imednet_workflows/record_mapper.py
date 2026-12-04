@@ -901,8 +901,22 @@ class RecordMapper:
             sync_method = getattr(loader, "sync_records", None)
             bound_iter, supports_subject_order = self._resolve_loader_iter_callable(loader)
             is_custom_sort = False
-            if explicit_sort is not None and str(explicit_sort).strip():
-                is_sdtm_subject_sort = explicit_sort == _SDTM_RECORDS_SORT and group_by_subject
+            if explicit_sort is not None and (
+                (isinstance(explicit_sort, (list, tuple)) and bool(explicit_sort))
+                or (
+                    not isinstance(explicit_sort, (list, tuple))
+                    and bool(str(explicit_sort).strip())
+                )
+            ):
+                is_sdtm_subject_sort = (
+                    explicit_sort
+                    in (
+                        _SDTM_RECORDS_SORT,
+                        ["subjectKey,asc", "recordId,asc"],
+                        ("subjectKey,asc", "recordId,asc"),
+                    )
+                    and group_by_subject
+                )
                 is_custom_sort = not is_sdtm_subject_sort
 
             if callable(sync_method) and callable(bound_iter) and not is_custom_sort:

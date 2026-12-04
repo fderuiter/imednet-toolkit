@@ -73,6 +73,7 @@ class RecordsOperationDef:
         }
     )
     FILTER_ATTRIBUTES = RECORDS_FILTER_ATTRIBUTES
+    ALLOW_RECORD_DATA_SORT = True
 
     @execute_operation
     def create(

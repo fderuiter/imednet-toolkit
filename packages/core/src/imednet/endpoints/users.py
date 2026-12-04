@@ -9,6 +9,7 @@ from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEnd
 from imednet.core.endpoint.structs import ParamState
 from imednet.core.protocols import ParamProcessor
 from imednet.models.users import User
+from imednet.utils.filters import compile_sort_parameter, derive_model_sort_attributes
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -56,6 +57,7 @@ class UsersOperationDef:
     MODEL = User
     PARAM_PROCESSOR = UsersParamProcessor()
     FILTER_ATTRIBUTES: frozenset[str] = frozenset()
+    SORT_ATTRIBUTES: frozenset[str] = derive_model_sort_attributes(User)
 
     def _resolve_params(
         self,
@@ -122,6 +124,14 @@ class UsersOperationDef:
             if raw_size <= 0:
                 raise ValueError(f"size must be a positive integer, got {raw_size}")
             params["size"] = min(raw_size, LARGE_PAGE_SIZE)
+
+        if "sort" in params and params["sort"] is not None:
+            params["sort"] = compile_sort_parameter(
+                params["sort"],
+                sort_attributes=self.SORT_ATTRIBUTES,
+                model=self.MODEL,
+                endpoint_name=self.__class__.__name__,
+            )
 
         # Ensure 'filter' is never generated under any circumstances
         params.pop("filter", None)
