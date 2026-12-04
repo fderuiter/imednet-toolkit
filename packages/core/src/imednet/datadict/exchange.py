@@ -322,6 +322,14 @@ class DatasetJsonEnvelope(_FrozenExchangeModel):
                     f"Dataset-JSON dataset '{self.name}' row {row_idx} length ({len(row)}) "
                     f"does not match columns count ({expected_cols})"
                 )
+        from .cdisc_builders import _validate_dataset_json_mapping
+
+        validation_errors = _validate_dataset_json_mapping(self.to_json_dict())
+        if validation_errors:
+            raise ValueError(
+                f"Invalid CDISC Dataset-JSON v1.1 envelope '{self.name}': "
+                f"{'; '.join(validation_errors)}"
+            )
         return self
 
     def to_json_dict(self) -> dict[str, Any]:
