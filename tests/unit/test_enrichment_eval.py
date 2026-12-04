@@ -456,13 +456,15 @@ def test_enrichment_pipeline_evaluator_exception_and_scalar_fallback(
 
     monkeypatch.setattr(
         "imednet.integrations.enrichment.evaluate_expression",
-        MagicMock(side_effect=RuntimeError("unexpected evaluator error")),
+        MagicMock(side_effect=RuntimeError("unexpected evaluator error: SECRET-PHI-VALUE")),
     )
     with caplog.at_level(logging.WARNING):
-        res = pipeline.process({"raw_val": 42})
+        res = pipeline.process({"raw_val": "PATIENT-SSN-999"})
 
-    assert res["computed"] == 42
+    assert res["computed"] == "PATIENT-SSN-999"
     assert any("Business logic evaluation failed" in r.message for r in caplog.records)
+    assert all("PATIENT-SSN-999" not in r.message for r in caplog.records)
+    assert all("SECRET-PHI-VALUE" not in r.message for r in caplog.records)
 
 
 def test_centralized_mapper_masks_default_phi_and_supports_opt_out() -> None:

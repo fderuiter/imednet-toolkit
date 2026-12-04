@@ -15,6 +15,8 @@ from imednet.errors import (
     AuthenticationError,
     AuthorizationError,
     ClientError,
+    ExportConfigurationError,
+    ExportError,
     ForbiddenError,
     NotFoundError,
     PathTraversalValidationError,
@@ -183,6 +185,14 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
         except (JobFailedError, JobTimeoutError, TimeoutError) as exc:
             msg = _redact_secrets(str(exc))
             print_error(f"Job Error: {msg}")
+            sys.exit(1)
+        except ExportConfigurationError as exc:
+            msg = _redact_secrets(str(exc))
+            print_error(f"ExportConfigurationError: {msg}")
+            sys.exit(1)
+        except ExportError as exc:
+            msg = _redact_secrets(str(exc))
+            print_error(f"Export Error: {msg}")
             sys.exit(1)
         except KeyboardInterrupt:
             clear_line()

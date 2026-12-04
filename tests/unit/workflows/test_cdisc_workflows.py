@@ -175,6 +175,27 @@ def test_workflows_record_mapper_audit_and_query_extractors() -> None:
     assert validate_dataset_json(cdash_dj) == []
     assert cdash_dj.item_group_oid == "IG.DM"
 
+    # Unscoped multi-Form calls raise ValueError; form_key scopes cleanly to a single Form
+    with pytest.raises(ValueError, match="datasets"):
+        mapper.to_dataset_json("CDISC_WF")
+    with pytest.raises(ValueError, match="datasets"):
+        transform_records_to_dataset_json(
+            records,
+            study_key="CDISC_WF",
+            forms=sdk.forms.list(),
+            variables=sdk.variables.list(),
+        )
+    scoped_by_key = mapper.to_dataset_json("CDISC_WF", form_key="VS")
+    assert scoped_by_key.item_group_oid == "IG.VS"
+    direct_by_key = transform_records_to_dataset_json(
+        records,
+        study_key="CDISC_WF",
+        forms=sdk.forms.list(),
+        variables=sdk.variables.list(),
+        form_key="VS",
+    )
+    assert direct_by_key.item_group_oid == "IG.VS"
+
     sdtm_dj = mapper.sdtm_dataset_json(
         "CDISC_WF",
         domain="VS",

@@ -230,21 +230,21 @@ def test_multi_form_dm_coalesces_across_all_core_and_warehouse_sinks(
 ) -> None:
     """Two partial DM records coalesce into 1 DM output with SEX='F' and RACE='Asian'."""
     forms = _make_dm_forms()[:2]
-    rec_sex = Record(
+    dm_part1_rec = Record(
         record_id=1001,
         subject_key="SUBJ-DM-01",
         form_id=101,
         form_key="F_DM_1",
         record_data={"SEX": "F"},
     )
-    rec_race = Record(
+    dm_part2_rec = Record(
         record_id=1002,
         subject_key="SUBJ-DM-01",
         form_id=102,
         form_key="F_DM_2",
         record_data={"RACE": "Asian"},
     )
-    records_by_form = {101: [rec_sex], 102: [rec_race]}
+    records_by_form = {101: [dm_part1_rec], 102: [dm_part2_rec]}
     sdk = _make_mock_sdk(forms, records_by_form)
     cfg = SinkConfig(
         study_key="STUDY-DM",
@@ -319,7 +319,7 @@ def test_multi_form_dm_coalesces_across_all_core_and_warehouse_sinks(
 
     # 8. _records_to_arrow_table
     arrow_tbl = _records_to_arrow_table(
-        [rec_sex, rec_race],
+        [dm_part1_rec, dm_part2_rec],
         study_key="STUDY-DM",
         as_sdtm=True,
         sdtm_domain="DM",

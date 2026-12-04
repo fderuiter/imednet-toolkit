@@ -591,7 +591,11 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         help="Export study clinical datasets to CDISC Dataset-JSON v1.1.",
     )
     _add_export_study_args(dsj_parser)
-    dsj_parser.add_argument("path", type=Path, help="Destination Dataset-JSON v1.1 file.")
+    dsj_parser.add_argument(
+        "path",
+        type=Path,
+        help="Destination Dataset-JSON v1.1 directory or single-dataset .json file.",
+    )
     dsj_parser.add_argument(
         "--use-labels",
         action="store_true",
@@ -601,6 +605,12 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "--vars", dest="vars_", help="Comma-separated list of variable names to include."
     )
     dsj_parser.add_argument("--forms", help="Comma-separated list of form IDs to include.")
+    dsj_parser.add_argument(
+        "--form-key",
+        dest="form_key",
+        default=None,
+        help="Optional formKey to export a single CDASH Form dataset.",
+    )
     dsj_parser.add_argument(
         "--file-oid",
         dest="file_oid",
@@ -624,6 +634,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         use_labels: bool = False,
         vars_: str | None = None,
         forms: str | None = None,
+        form_key: str | None = None,
         file_oid: str | None = None,
         creation_datetime: str | None = None,
         **stream_kwargs: Any,
@@ -632,6 +643,8 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
 
         var_list = [v.strip() for v in vars_.split(",")] if vars_ else None
         form_list = [int(f.strip()) for f in forms.split(",")] if forms else None
+        if form_key is not None:
+            stream_kwargs["form_key"] = form_key
         if file_oid is not None:
             stream_kwargs["file_oid"] = file_oid
         if creation_datetime is not None:
@@ -657,6 +670,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 use_labels=args.use_labels,
                 vars_=args.vars_,
                 forms=args.forms,
+                form_key=args.form_key,
                 file_oid=args.file_oid,
                 creation_datetime=args.creation_datetime,
                 **stream_kwargs,

@@ -257,7 +257,7 @@ def resolve_study_configuration(study_key: str | None) -> StudyConfiguration | N
             legacy_store = store_cls()
             return _resolve_from_store_instance(legacy_store, study_key)
     except Exception as exc:
-        logger.debug("Could not resolve StudyConfiguration for %r: %s", study_key, exc)
+        logger.debug("Could not resolve StudyConfiguration (%s)", type(exc).__name__)
     return None
 
 
@@ -1442,7 +1442,10 @@ class EnrichmentPipeline:
             return evaluate_expression(expr, env, default=value, raise_on_error=False)
         except Exception as e:
             logger.warning(
-                f"Business logic evaluation failed for expr '{expr}' with value '{value}': {e}"
+                "Business logic evaluation failed for expr %r (value_type=%s): %s",
+                expr,
+                type(value).__name__,
+                type(e).__name__,
             )
             return value
 

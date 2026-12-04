@@ -17,13 +17,15 @@ from imednet.core.context import sdk_governance_context
 from imednet.datadict.cdisc_builders import (
     UNSCHEDULED_EVENT_OID,
     _coerce_dataset_json_cell,
+    _try_coerce_dataset_json_cell,
     build_datadict_from_sdk_metadata,
     build_dataset_json_bundle,
-    build_dataset_json_envelope,
     build_odm_archive,
     load_dataset_json,
     make_oid_slug,
+    normalize_odm_datetime,
     to_dataset_json,
+    validate_dataset_json,
     validate_odm_xml,
 )
 from imednet.datadict.emit import write_odm_xml_stream
@@ -60,6 +62,7 @@ from imednet.integrations.sink_base import (
     should_preserve_sdtm_record_id,
 )
 from imednet.models.sdtm import build_form_sdtm_domain_map
+from imednet.utils.tabular import MASKED_SENTINEL
 
 if TYPE_CHECKING:
     from imednet.sdk import ImednetSDK
@@ -862,33 +865,27 @@ def _merge_dataset_json_envelopes(
     if is_dm_envelope:
         combined_rows = deduplicate_sdtm_rows(combined_rows, prefer_record_id=True)
 
-    unified_cols_by_name: dict[str, DatasetJsonColumn] = {
+    prior_cols_by_name: dict[str, DatasetJsonColumn] = {
         col.name: col for col in prior_env.columns if col.name != "ITEMGROUPDATASEQ"
     }
+    delta_cols_by_name: dict[str, DatasetJsonColumn] = (
+        {col.name: col for col in delta_env.columns if col.name != "ITEMGROUPDATASEQ"}
+        if delta_env is not None
+        else {}
+    )
     ordered_names = [n for n in prior_col_names if n != "ITEMGROUPDATASEQ"]
     if delta_env is not None:
         for d_col in delta_env.columns:
-            if d_col.name == "ITEMGROUPDATASEQ":
-                continue
-            if d_col.name not in unified_cols_by_name:
-                unified_cols_by_name[d_col.name] = d_col
+            if d_col.name != "ITEMGROUPDATASEQ" and d_col.name not in prior_cols_by_name:
                 ordered_names.append(d_col.name)
-            elif unified_cols_by_name[d_col.name].data_type != d_col.data_type:
-                base_col = unified_cols_by_name[d_col.name]
-                unified_cols_by_name[d_col.name] = DatasetJsonColumn(
-                    itemOID=base_col.item_oid,
-                    name=base_col.name,
-                    label=base_col.label,
-                    dataType="string",
-                    targetDataType=None,
-                    length=base_col.length,
-                    displayFormat=base_col.display_format,
-                    keySequence=base_col.key_sequence,
-                )
     if is_dm_envelope and recomputed_dm_rows:
         for r_dm in recomputed_dm_rows:
             for col_name, cell_val in r_dm.items():
-                if col_name == "ITEMGROUPDATASEQ" or col_name in unified_cols_by_name:
+                if (
+                    col_name == "ITEMGROUPDATASEQ"
+                    or col_name in prior_cols_by_name
+                    or col_name in delta_cols_by_name
+                ):
                     continue
                 inferred_dtype: Literal["integer", "string"] = (
                     "integer"
@@ -896,7 +893,7 @@ def _merge_dataset_json_envelopes(
                     or (isinstance(cell_val, int) and not isinstance(cell_val, bool))
                     else "string"
                 )
-                unified_cols_by_name[col_name] = DatasetJsonColumn(
+                delta_cols_by_name[col_name] = DatasetJsonColumn(
                     itemOID=f"IT.DM.{col_name}",
                     name=col_name,
                     label=col_name,
@@ -904,7 +901,69 @@ def _merge_dataset_json_envelopes(
                 )
                 ordered_names.append(col_name)
 
+    unified_cols_by_name: dict[str, DatasetJsonColumn] = {}
+    for col_name in ordered_names:
+        p_col = prior_cols_by_name.get(col_name)
+        d_col_opt = delta_cols_by_name.get(col_name)
+        if p_col is not None:
+            if p_col.data_type == "string" and not kept_prior and d_col_opt is not None:
+                pref_col = d_col_opt
+            elif (
+                p_col.target_data_type is None
+                and d_col_opt is not None
+                and d_col_opt.data_type == p_col.data_type
+                and d_col_opt.target_data_type is not None
+            ):
+                pref_col = DatasetJsonColumn(
+                    itemOID=p_col.item_oid,
+                    name=p_col.name,
+                    label=p_col.label,
+                    dataType=p_col.data_type,
+                    targetDataType=d_col_opt.target_data_type,
+                    length=p_col.length,
+                    displayFormat=p_col.display_format,
+                    keySequence=p_col.key_sequence,
+                )
+            else:
+                pref_col = p_col
+        else:
+            assert d_col_opt is not None
+            pref_col = d_col_opt
+
+        must_widen = False
+        if pref_col.data_type != "string":
+            for row_map in combined_rows:
+                cell_val = row_map.get(col_name)
+                if cell_val == MASKED_SENTINEL:
+                    must_widen = True
+                    break
+                _, ok = _try_coerce_dataset_json_cell(cell_val, pref_col.data_type)
+                if not ok:
+                    must_widen = True
+                    break
+
+        if must_widen:
+            unified_cols_by_name[col_name] = DatasetJsonColumn(
+                itemOID=pref_col.item_oid,
+                name=pref_col.name,
+                label=pref_col.label,
+                dataType="string",
+                targetDataType=None,
+                length=pref_col.length,
+                displayFormat=pref_col.display_format,
+                keySequence=pref_col.key_sequence,
+            )
+        else:
+            unified_cols_by_name[col_name] = pref_col
+
     final_cols = tuple(unified_cols_by_name[n] for n in ordered_names)
+    for row_map in combined_rows:
+        for col in final_cols:
+            if col.name in row_map:
+                row_map[col.name] = _coerce_dataset_json_cell(
+                    row_map.get(col.name),
+                    col.data_type,
+                )
 
     key_cols = [
         col.name
@@ -929,8 +988,8 @@ def _merge_dataset_json_envelopes(
     )
 
     resolved_dt = (
-        creation_datetime_override
-        if creation_datetime_override
+        normalize_odm_datetime(creation_datetime_override, strict=True)
+        if creation_datetime_override is not None
         else (
             max(prior_env.dataset_json_creation_datetime, delta_env.dataset_json_creation_datetime)
             if delta_env is not None
@@ -986,6 +1045,7 @@ class _DatasetJsonSink(ExportSink):
         *,
         use_labels_as_columns: bool = False,
         form_whitelist: Sequence[int] | None = None,
+        form_key: str | None = None,
         variable_whitelist: Sequence[str] | None = None,
         preserve_record_id: bool | None = None,
         metadata_version_oid: str = "MDV.001",
@@ -1002,6 +1062,9 @@ class _DatasetJsonSink(ExportSink):
         self._path = output_path
         self._use_labels_as_columns = use_labels_as_columns
         self._form_whitelist = list(form_whitelist) if form_whitelist is not None else None
+        self._form_key = (
+            form_key.strip() if isinstance(form_key, str) and form_key.strip() else None
+        )
         self._variable_whitelist = (
             list(variable_whitelist) if variable_whitelist is not None else None
         )
@@ -1086,6 +1149,9 @@ class _DatasetJsonSink(ExportSink):
         if self._flushed:
             return
         self._flushed = True
+
+        if self._creation_datetime is not None:
+            normalize_odm_datetime(self._creation_datetime, strict=True)
 
         is_incremental = is_incremental_sink_config(self.config)
         staged_records = [*self._staged_by_id.values(), *self._unkeyed_records]
@@ -1197,9 +1263,12 @@ class _DatasetJsonSink(ExportSink):
                 return dm_rows, auth_subjs, combined_mutations
 
             if is_dir_target:
-                self._path.mkdir(parents=True, exist_ok=True)
                 prior_by_oid: dict[str, tuple[Path, DatasetJsonEnvelope]] = {}
-                if self.config.idempotent and (is_incremental or has_voided):
+                if (
+                    self.config.idempotent
+                    and (is_incremental or has_voided)
+                    and self._path.exists()
+                ):
                     for existing_file in sorted(self._path.glob("*.json")):
                         try:
                             p_env = load_dataset_json(existing_file)
@@ -1226,6 +1295,7 @@ class _DatasetJsonSink(ExportSink):
                         use_labels_as_columns=self._use_labels_as_columns,
                         variable_whitelist=self._variable_whitelist,
                         form_whitelist=self._form_whitelist,
+                        form_key=self._form_key,
                         naming_convention=self.config.naming_convention,
                         preserve_record_id=effective_preserve_rec_id,
                         include_deleted=self.config.include_deleted,
@@ -1244,6 +1314,7 @@ class _DatasetJsonSink(ExportSink):
                 recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
 
                 all_oids = sorted(set(prior_by_oid) | set(delta_datasets))
+                pending_writes: list[tuple[Path, DatasetJsonEnvelope, str]] = []
                 for ig_oid in all_oids:
                     d_env = delta_datasets.get(ig_oid)
                     if ig_oid in prior_by_oid:
@@ -1276,10 +1347,17 @@ class _DatasetJsonSink(ExportSink):
                             per_dom_env = d_env
                         dest_file = self._path / f"{make_oid_slug(d_env.name).lower()}.json"
 
-                    _atomic_write_text(
-                        dest_file,
-                        to_dataset_json(per_dom_env, indent=self._indent),
-                    )
+                    rendered_dom = to_dataset_json(per_dom_env, indent=self._indent)
+                    dom_errors = validate_dataset_json(rendered_dom)
+                    if dom_errors:
+                        raise ValueError(
+                            "Dataset-JSON v1.1 validation failed: " + "; ".join(dom_errors)
+                        )
+                    pending_writes.append((dest_file, per_dom_env, rendered_dom))
+
+                self._path.mkdir(parents=True, exist_ok=True)
+                for dest_file, per_dom_env, rendered_dom in pending_writes:
+                    _atomic_write_text(dest_file, rendered_dom)
                     _append_file_manifest(
                         self._manifest_path,
                         destination="dataset_json",
@@ -1311,36 +1389,64 @@ class _DatasetJsonSink(ExportSink):
                     )
                     prior_envelope = None
 
+            bundle = build_dataset_json_bundle(
+                self._study_key,
+                records=staged_records,
+                forms=forms,
+                variables=variables,
+                visits=visits,
+                as_sdtm=effective_sdtm,
+                sdtm_domain=self.config.sdtm_domain,
+                use_labels_as_columns=self._use_labels_as_columns,
+                variable_whitelist=self._variable_whitelist,
+                form_whitelist=self._form_whitelist,
+                form_key=self._form_key,
+                naming_convention=self.config.naming_convention,
+                preserve_record_id=effective_preserve_rec_id,
+                include_deleted=self.config.include_deleted,
+                mask_phi=self.config.mask_phi,
+                custom_phi_keys=self._phi_keys or None,
+                enrichment_pipeline=self._pipeline,
+                metadata_version_oid=self._metadata_version_oid,
+                file_oid=self._file_oid,
+                creation_datetime=self._creation_datetime,
+                domain_seq_counters=domain_seq_counters,
+                seq_overrides=seq_overrides,
+                lineage_out=lineage_updates if effective_sdtm else None,
+            )
+            if len(bundle.datasets) > 1:
+                ds_oids = ", ".join(sorted(bundle.datasets))
+                raise ExportConfigurationError(
+                    f"Single-file Dataset-JSON destination '{self._path}' resolved "
+                    f"{len(bundle.datasets)} datasets ({ds_oids}), but CDISC Dataset-JSON v1.1 "
+                    f"permits only one flat dataset per file. Pass a directory path or scope to a "
+                    f"single dataset via form_whitelist/--forms, form_key/--form-key, or "
+                    f"sdtm_domain/--sdtm-domain."
+                )
+
             if prior_envelope is not None:
                 delta_env: DatasetJsonEnvelope | None = None
-                if staged_records:
-                    bundle = build_dataset_json_bundle(
-                        self._study_key,
-                        records=staged_records,
-                        forms=forms,
-                        variables=variables,
-                        visits=visits,
-                        as_sdtm=effective_sdtm,
-                        sdtm_domain=self.config.sdtm_domain,
-                        use_labels_as_columns=self._use_labels_as_columns,
-                        variable_whitelist=self._variable_whitelist,
-                        form_whitelist=self._form_whitelist,
-                        naming_convention=self.config.naming_convention,
-                        preserve_record_id=effective_preserve_rec_id,
-                        include_deleted=self.config.include_deleted,
-                        mask_phi=self.config.mask_phi,
-                        custom_phi_keys=self._phi_keys or None,
-                        enrichment_pipeline=self._pipeline,
-                        metadata_version_oid=self._metadata_version_oid,
-                        file_oid=self._file_oid,
-                        creation_datetime=self._creation_datetime,
-                        domain_seq_counters=domain_seq_counters,
-                        seq_overrides=seq_overrides,
-                        lineage_out=lineage_updates if effective_sdtm else None,
+                if len(bundle.datasets) == 1:
+                    only_env = next(iter(bundle.datasets.values()))
+                    has_explicit_scope_or_data = bool(
+                        staged_records
+                        or forms
+                        or self._form_key
+                        or self._form_whitelist is not None
+                        or (effective_sdtm and self.config.sdtm_domain)
                     )
-                    delta_env = bundle.datasets.get(prior_envelope.item_group_oid)
-                    if delta_env is None and len(bundle.datasets) == 1:
-                        delta_env = next(iter(bundle.datasets.values()))
+                    if (
+                        has_explicit_scope_or_data
+                        and only_env.item_group_oid != prior_envelope.item_group_oid
+                    ):
+                        raise ExportConfigurationError(
+                            f"Single-file Dataset-JSON destination '{self._path}' contains "
+                            f"itemGroupOID '{prior_envelope.item_group_oid}', which mismatches "
+                            f"resolved delta dataset '{only_env.item_group_oid}'. Pass a directory "
+                            f"path or scope the export to match '{prior_envelope.item_group_oid}'."
+                        )
+                    if staged_records and only_env.item_group_oid == prior_envelope.item_group_oid:
+                        delta_env = only_env
                 recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
                 is_dm_prior = prior_envelope.name.strip().upper() == "DM"
                 final_envelope = _merge_dataset_json_envelopes(
@@ -1354,30 +1460,9 @@ class _DatasetJsonSink(ExportSink):
                     file_oid_override=self._file_oid,
                 )
             else:
-                final_envelope = build_dataset_json_envelope(
-                    self._study_key,
-                    records=staged_records,
-                    forms=forms,
-                    variables=variables,
-                    visits=visits,
-                    as_sdtm=effective_sdtm,
-                    sdtm_domain=self.config.sdtm_domain,
-                    use_labels_as_columns=self._use_labels_as_columns,
-                    variable_whitelist=self._variable_whitelist,
-                    form_whitelist=self._form_whitelist,
-                    naming_convention=self.config.naming_convention,
-                    preserve_record_id=effective_preserve_rec_id,
-                    include_deleted=self.config.include_deleted,
-                    mask_phi=self.config.mask_phi,
-                    custom_phi_keys=self._phi_keys or None,
-                    enrichment_pipeline=self._pipeline,
-                    metadata_version_oid=self._metadata_version_oid,
-                    file_oid=self._file_oid,
-                    creation_datetime=self._creation_datetime,
-                    domain_seq_counters=domain_seq_counters,
-                    seq_overrides=seq_overrides,
-                    lineage_out=lineage_updates if effective_sdtm else None,
-                )
+                final_envelope = next(iter(bundle.datasets.values()))
+                if self._file_oid:
+                    final_envelope = final_envelope.model_copy(update={"file_oid": self._file_oid})
                 recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
                 if final_envelope.name.strip().upper() == "DM" and recomputed_dm_rows:
                     final_envelope = _merge_dataset_json_envelopes(
@@ -1392,6 +1477,9 @@ class _DatasetJsonSink(ExportSink):
                     )
 
             rendered = to_dataset_json(final_envelope, indent=self._indent)
+            val_errors = validate_dataset_json(rendered)
+            if val_errors:
+                raise ValueError("Dataset-JSON v1.1 validation failed: " + "; ".join(val_errors))
             _atomic_write_text(self._path, rendered)
 
             if effective_sdtm and lineage_commits:
@@ -1530,6 +1618,7 @@ def export_to_dataset_json(
     use_labels_as_columns: bool = False,
     variable_whitelist: list[str] | None = None,
     form_whitelist: list[int] | None = None,
+    form_key: str | None = None,
     as_sdtm: bool | None = None,
     sdtm_domain: str | None = None,
     naming_convention: str | None = None,
@@ -1545,6 +1634,8 @@ def export_to_dataset_json(
     """Export study clinical datasets to CDISC Dataset-JSON v1.1 for CDASH Forms or SDTM domains."""
     manifest_arg = kwargs.pop("manifest_path", None)
     domain_alias = kwargs.pop("domain", None)
+    kw_form_key = kwargs.pop("form_key", None)
+    resolved_form_key = form_key if form_key is not None else kw_form_key
     resolved_domain = sdtm_domain if sdtm_domain is not None else domain_alias
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
     resolved_cfg = _build_cdisc_sink_config(
@@ -1557,9 +1648,34 @@ def export_to_dataset_json(
         preserve_record_id=preserve_record_id,
         kwargs=kwargs,
     )
+    if resolved_form_key is None and isinstance(resolved_cfg.extra.get("form_key"), str):
+        resolved_form_key = resolved_cfg.extra["form_key"]
+    effective_form_whitelist = (
+        form_whitelist
+        if form_whitelist is not None
+        else getattr(resolved_cfg, "form_whitelist", None)
+    )
+    effective_sdtm = (
+        bool(resolved_cfg.as_sdtm)
+        if getattr(resolved_cfg, "_as_sdtm_explicit", False)
+        else bool(resolved_cfg.as_sdtm or resolved_cfg.sdtm_domain)
+    )
+    single_dataset_scoped = (
+        (effective_form_whitelist is not None and len(set(effective_form_whitelist)) == 1)
+        or bool(resolved_form_key and str(resolved_form_key).strip())
+        or (
+            effective_sdtm
+            and bool(resolved_cfg.sdtm_domain and str(resolved_cfg.sdtm_domain).strip())
+        )
+    )
+    default_output_name = (
+        f"{make_oid_slug(study_key).lower()}.dataset.json"
+        if single_dataset_scoped
+        else f"{make_oid_slug(study_key).lower()}_dataset_json"
+    )
     output_path = _coerce_output_path(
         path,
-        default_name=f"{make_oid_slug(study_key).lower()}.dataset.json",
+        default_name=default_output_name,
     )
     manifest_path = resolve_config_manifest_path(resolved_cfg, manifest_arg)
 
@@ -1577,7 +1693,8 @@ def export_to_dataset_json(
         output_path,
         resolved_cfg,
         use_labels_as_columns=use_labels_as_columns,
-        form_whitelist=form_whitelist,
+        form_whitelist=effective_form_whitelist,
+        form_key=resolved_form_key,
         variable_whitelist=variable_whitelist,
         preserve_record_id=preserve_record_id,
         metadata_version_oid=metadata_version_oid,
