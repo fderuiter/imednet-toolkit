@@ -6,16 +6,15 @@ import json
 import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from defusedxml import ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
-from pydantic import ValidationError
 
 from imednet.models.sdtm import (
     _UNSET_PIPELINE,
@@ -55,6 +54,7 @@ from .exchange import (
     DatasetJsonItemType,
     DatasetJsonScalar,
     DatasetJsonSourceSystem,
+    DatasetJsonTargetDataType,
     OdmAdminData,
     OdmAnnotation,
     OdmArchive,
@@ -157,47 +157,155 @@ def make_study_event_oid(visit_token: Any) -> str:
     return f"SE.{make_oid_slug(raw_str, fallback='VISIT')}"
 
 
-def normalize_odm_datetime(value: Any, *, fallback: str = DEFAULT_EPOCH_DATETIME) -> str:
-    """Format temporal scalars or EDC date strings into deterministic ISO-8601 timestamps."""
-    if value is None:
-        return fallback
+_MDY_OR_YMD_DT_RE = re.compile(
+    r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})[T ]"
+    r"(\d{1,2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?$"
+)
+_YMD_SLASH_DT_RE = re.compile(
+    r"^(\d{4})/(\d{1,2})/(\d{1,2})[T ]"
+    r"(\d{1,2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?$"
+)
+_ISO_DT_CANDIDATE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?$"
+)
+_DATASET_JSON_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+_DATASET_JSON_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATASET_JSON_ISO_TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$")
+_DATASET_JSON_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_SHORT_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$")
+_VALID_DATASET_JSON_DATA_TYPES: frozenset[str] = frozenset(
+    {
+        "string",
+        "integer",
+        "float",
+        "double",
+        "decimal",
+        "boolean",
+        "date",
+        "time",
+        "datetime",
+        "URI",
+    }
+)
+
+
+def _normalize_tz_suffix(tz_raw: str | None) -> str:
+    if not tz_raw or tz_raw == "Z":
+        return "Z"
+    if len(tz_raw) == 5 and ":" not in tz_raw:
+        return f"{tz_raw[:3]}:{tz_raw[3:]}"
+    return tz_raw
+
+
+def _pad_hms(hms_raw: str) -> str:
+    parts = hms_raw.split(":", 1)
+    if len(parts[0]) == 1:
+        return f"0{parts[0]}:{parts[1]}"
+    return hms_raw
+
+
+def _parse_utc_odm_datetime(value: Any) -> str | None:
+    """Parse *value* into a canonical UTC ``YYYY-MM-DDTHH:MM:SSZ`` string or return ``None``."""
+    if isinstance(value, bool):
+        return None
     if isinstance(value, datetime):
         dt_utc = value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
         return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     if isinstance(value, date):
         return f"{value.isoformat()}T00:00:00Z"
-    raw = str(value).strip()
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
     if not raw:
-        return fallback
-    iso_candidate = raw.replace(" ", "T") if " " in raw and "T" not in raw else raw
-    try:
-        parsed = datetime.fromisoformat(iso_candidate)
-        dt_utc = parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
-        pass
-    for fmt in ("%m-%d-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
+        return None
+
+    m_iso = _ISO_DT_CANDIDATE_RE.fullmatch(raw)
+    if m_iso:
+        iso_str = (
+            f"{m_iso.group(1)}T{_pad_hms(m_iso.group(2))}{_normalize_tz_suffix(m_iso.group(3))}"
+        )
         try:
-            parsed = datetime.strptime(raw, fmt).replace(tzinfo=UTC)
-            return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+            parsed = datetime.fromisoformat(iso_str)
+            dt_utc = (
+                parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            )
+            return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         except ValueError:
-            continue
+            return None
+
+    m_mdy_dt = _MDY_OR_YMD_DT_RE.fullmatch(raw)
+    if m_mdy_dt:
+        mo_s, day_s, yr_s, hms_s, tz_s = m_mdy_dt.groups()
+        try:
+            cal_d = date(int(yr_s), int(mo_s), int(day_s))
+            iso_str = f"{cal_d.isoformat()}T{_pad_hms(hms_s)}{_normalize_tz_suffix(tz_s)}"
+            parsed = datetime.fromisoformat(iso_str)
+            dt_utc = (
+                parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            )
+            return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return None
+
+    m_ymd_slash = _YMD_SLASH_DT_RE.fullmatch(raw)
+    if m_ymd_slash:
+        yr_s, mo_s, day_s, hms_s, tz_s = m_ymd_slash.groups()
+        try:
+            cal_d = date(int(yr_s), int(mo_s), int(day_s))
+            iso_str = f"{cal_d.isoformat()}T{_pad_hms(hms_s)}{_normalize_tz_suffix(tz_s)}"
+            parsed = datetime.fromisoformat(iso_str)
+            dt_utc = (
+                parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            )
+            return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return None
+
     if re.fullmatch(r"\d{1,2}-\d{1,2}-\d{4}", raw):
+        mo_i, day_i, yr_i = (int(part) for part in raw.split("-"))
         try:
-            parsed_mdy = datetime.strptime(raw, "%m-%d-%Y").replace(tzinfo=UTC)
-            return parsed_mdy.strftime("%Y-%m-%dT00:00:00Z")
+            cal_d = date(yr_i, mo_i, day_i)
+            return f"{cal_d.isoformat()}T00:00:00Z"
         except ValueError:
-            pass
-    norm_date = normalize_iso_date(raw)
-    if norm_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm_date):
-        return f"{norm_date}T00:00:00Z"
-    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", raw):
+            return None
+
+    norm_date = normalize_iso_date(raw, date_order="MDY")
+    if isinstance(norm_date, str) and _DATASET_JSON_ISO_DATE_RE.fullmatch(norm_date):
         try:
-            parsed_slash = datetime.strptime(raw, "%m/%d/%Y").replace(tzinfo=UTC)
-            return parsed_slash.strftime("%Y-%m-%dT00:00:00Z")
+            date.fromisoformat(norm_date)
+            return f"{norm_date}T00:00:00Z"
         except ValueError:
-            pass
-    return iso_candidate
+            return None
+
+    return None
+
+
+def normalize_odm_datetime(
+    value: Any,
+    *,
+    fallback: str = DEFAULT_EPOCH_DATETIME,
+    strict: bool = False,
+) -> str:
+    """Format temporal scalars or EDC date strings into deterministic UTC ISO-8601 timestamps."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if strict:
+            raise ValueError(
+                f"Invalid explicit creation_datetime {value!r}; expected non-empty ISO-8601 datetime "
+                "(fails xs:dateTime XSD validation)"
+            )
+        return fallback
+    parsed_utc = _parse_utc_odm_datetime(value)
+    if parsed_utc is not None:
+        return parsed_utc
+    if strict:
+        raise ValueError(
+            f"Invalid explicit creation_datetime {value!r}; expected ISO-8601 or MM-DD-YYYY datetime "
+            "(fails xs:dateTime XSD validation)"
+        )
+    raw = str(value).strip()
+    return raw.replace(" ", "T") if " " in raw and "T" not in raw else raw
 
 
 def _collect_max_snapshot_datetime(candidates: Iterable[Any]) -> str:
@@ -1423,8 +1531,8 @@ def build_odm_archive(
     for rev in revisions_list:
         timestamp_candidates.append(_attr_or_key(rev, "date_created", "dateCreated"))
     resolved_creation_dt = (
-        normalize_odm_datetime(creation_datetime)
-        if creation_datetime
+        normalize_odm_datetime(creation_datetime, strict=True)
+        if creation_datetime is not None
         else _collect_max_snapshot_datetime(timestamp_candidates)
     )
 
@@ -1467,13 +1575,32 @@ def build_odm_archive(
 
 
 def _infer_dataset_json_type_from_variable_type(var_type: str | None) -> DatasetJsonItemType:
+    if var_type is None:
+        return "string"
+    raw_clean = str(var_type).strip().lower()
+    if raw_clean == "decimal":
+        return "decimal"
+    if raw_clean == "double":
+        return "double"
+    if raw_clean == "uri":
+        return "URI"
     vt = (normalize_variable_type(var_type) or "").lower()
     if vt == "integer":
         return "integer"
     if vt == "float":
         return "float"
+    if vt == "decimal":
+        return "decimal"
     if vt == "boolean":
         return "boolean"
+    if vt == "date":
+        return "date"
+    if vt == "datetime":
+        return "datetime"
+    if vt == "time":
+        return "time"
+    if vt == "file":
+        return "URI"
     return "string"
 
 
@@ -1490,61 +1617,229 @@ def _infer_dataset_json_type_from_values(values: Sequence[Any]) -> DatasetJsonIt
     return "string"
 
 
-def _coerce_dataset_json_cell(val: Any, target_type: DatasetJsonItemType) -> DatasetJsonScalar:
-    """Coerce a cell scalar to match the declared Dataset-JSON column ``type``."""
+def _normalize_dataset_json_date(val: Any) -> str | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, datetime):
+        dt_utc = val.astimezone(UTC) if val.tzinfo is not None else val
+        return dt_utc.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,2}-\d{1,2}-\d{4}", s):
+        mo_i, day_i, yr_i = (int(part) for part in s.split("-"))
+        try:
+            return date(yr_i, mo_i, day_i).isoformat()
+        except ValueError:
+            return None
+    norm = normalize_iso_date(s, date_order="MDY")
+    if isinstance(norm, str) and _DATASET_JSON_ISO_DATE_RE.fullmatch(norm):
+        try:
+            date.fromisoformat(norm)
+            return norm
+        except ValueError:
+            return None
+    m_mdy_dt = _MDY_OR_YMD_DT_RE.fullmatch(s)
+    if m_mdy_dt:
+        mo_s, day_s, yr_s, _, _ = m_mdy_dt.groups()
+        try:
+            return date(int(yr_s), int(mo_s), int(day_s)).isoformat()
+        except ValueError:
+            return None
+    m_iso_dt = _ISO_DT_CANDIDATE_RE.fullmatch(s)
+    if m_iso_dt:
+        try:
+            return date.fromisoformat(m_iso_dt.group(1)).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_dataset_json_time(val: Any) -> str | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, datetime):
+        dt_ref = val.astimezone(UTC) if val.tzinfo is not None else val
+        return dt_ref.strftime("%H:%M:%S")
+    if isinstance(val, time):
+        if val.tzinfo is not None:
+            return val.isoformat()
+        return val.strftime("%H:%M:%S") if val.microsecond == 0 else val.isoformat()
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    m_short = _SHORT_TIME_RE.fullmatch(s)
+    if m_short:
+        hh_s, mm_s, ss_s, frac_s, tz_s = m_short.groups()
+        tz_norm = ""
+        if tz_s:
+            tz_norm = "Z" if tz_s == "Z" else _normalize_tz_suffix(tz_s)
+        candidate = f"{int(hh_s):02d}:{mm_s}:{ss_s or '00'}{frac_s or ''}{tz_norm}"
+        try:
+            time.fromisoformat(candidate)
+            return candidate
+        except ValueError:
+            return None
+    for fmt in ("%I:%M %p", "%I:%M:%S %p"):
+        try:
+            parsed_t = datetime.strptime(s.upper(), fmt).time()
+            return parsed_t.strftime("%H:%M:%S")
+        except ValueError:
+            continue
+    return None
+
+
+def _try_coerce_dataset_json_cell(
+    val: Any, target_type: DatasetJsonItemType
+) -> tuple[DatasetJsonScalar, bool]:
+    """Attempt to coerce *val* to *target_type*, returning ``(coerced_value, succeeded)``."""
     if val is None:
-        return None
+        return None, True
     if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
-        return None
+        return None, True
+    if isinstance(val, Decimal) and (val.is_nan() or val.is_infinite()):
+        return None, True
     if val == MASKED_SENTINEL:
-        return (
-            MASKED_SENTINEL
-            if target_type in {"string", "date", "time", "datetime", "URI"}
-            else None
-        )
+        if target_type == "string":
+            return MASKED_SENTINEL, True
+        return None, False
+
+    if target_type != "string" and isinstance(val, str) and not val.strip():
+        return None, True
 
     if target_type == "boolean":
         if isinstance(val, bool):
-            return val
+            return val, True
+        if isinstance(val, int) and val in (0, 1):
+            return bool(val), True
         low = str(val).strip().lower()
         if low in {"true", "1", "yes", "y"}:
-            return True
+            return True, True
         if low in {"false", "0", "no", "n"}:
-            return False
-        return None
+            return False, True
+        return None, False
 
     if target_type == "integer":
         if isinstance(val, bool):
-            return int(val)
+            return int(val), True
         if isinstance(val, int):
-            return val
-        if isinstance(val, float) and val.is_integer():
-            return int(val)
-        try:
-            return int(str(val).strip())
-        except ValueError:
-            return None
-
-    if target_type in {"float", "double", "decimal"}:
-        if isinstance(val, bool):
-            return float(int(val))
-        if isinstance(val, (int, float)):
-            return float(val)
+            return val, True
+        if isinstance(val, float):
+            if val.is_integer():
+                return int(val), True
+            return None, False
         if isinstance(val, Decimal):
-            return float(val)
-        try:
-            return float(str(val).strip())
-        except ValueError:
-            return None
+            if val == val.to_integral_value():
+                return int(val), True
+            return None, False
+        if isinstance(val, str):
+            s_num = val.strip()
+            try:
+                return int(s_num), True
+            except ValueError:
+                try:
+                    dec_val = Decimal(s_num)
+                except Exception:
+                    return None, False
+                if dec_val.is_finite() and dec_val == dec_val.to_integral_value():
+                    return int(dec_val), True
+                return None, False
+        return None, False
+
+    if target_type in {"float", "double"}:
+        if isinstance(val, bool):
+            return float(int(val)), True
+        if isinstance(val, (int, float)):
+            f_val = float(val)
+            if math.isnan(f_val) or math.isinf(f_val):
+                return None, False
+            return f_val, True
+        if isinstance(val, Decimal):
+            f_val = float(val)
+            if math.isnan(f_val) or math.isinf(f_val):
+                return None, False
+            return f_val, True
+        if isinstance(val, str):
+            try:
+                f_val = float(val.strip())
+            except ValueError:
+                return None, False
+            if math.isnan(f_val) or math.isinf(f_val):
+                return None, False
+            return f_val, True
+        return None, False
+
+    if target_type == "decimal":
+        if isinstance(val, bool):
+            return str(int(val)), True
+        if isinstance(val, int):
+            return str(val), True
+        if isinstance(val, Decimal):
+            if not val.is_finite():
+                return None, False
+            return format(val, "f"), True
+        if isinstance(val, float):
+            if math.isnan(val) or math.isinf(val):
+                return None, False
+            return format(Decimal(str(val)), "f"), True
+        if isinstance(val, str):
+            s_dec = val.strip()
+            if not _DATASET_JSON_DECIMAL_RE.fullmatch(s_dec):
+                return None, False
+            try:
+                dec = Decimal(s_dec)
+            except Exception:
+                return None, False
+            if not dec.is_finite():
+                return None, False
+            return (format(dec, "f") if ("e" in s_dec or "E" in s_dec) else s_dec), True
+        return None, False
+
+    if target_type == "date":
+        norm_d = _normalize_dataset_json_date(val)
+        return (norm_d, True) if norm_d is not None else (None, False)
+
+    if target_type == "datetime":
+        norm_dt = _parse_utc_odm_datetime(val)
+        return (norm_dt, True) if norm_dt is not None else (None, False)
+
+    if target_type == "time":
+        norm_t = _normalize_dataset_json_time(val)
+        return (norm_t, True) if norm_t is not None else (None, False)
+
+    if target_type == "URI":
+        if isinstance(val, Path):
+            uri_s = val.as_posix().strip()
+        elif isinstance(val, str):
+            uri_s = val.strip()
+        else:
+            return None, False
+        if not uri_s or any(ch.isspace() for ch in uri_s):
+            return None, False
+        return uri_s, True
 
     # target_type == "string"
     if isinstance(val, datetime):
-        return normalize_odm_datetime(val)
+        return normalize_odm_datetime(val), True
     if isinstance(val, date):
-        return val.isoformat()
+        return val.isoformat(), True
+    if isinstance(val, time):
+        return (val.strftime("%H:%M:%S") if val.microsecond == 0 else val.isoformat()), True
     if isinstance(val, (dict, list, tuple)):
-        return json.dumps(val, sort_keys=True, ensure_ascii=False, default=str)
-    return str(val)
+        return json.dumps(val, sort_keys=True, ensure_ascii=False, default=str), True
+    return str(val), True
+
+
+def _coerce_dataset_json_cell(val: Any, target_type: DatasetJsonItemType) -> DatasetJsonScalar:
+    """Coerce a cell scalar to match the declared Dataset-JSON column ``dataType``."""
+    coerced, ok = _try_coerce_dataset_json_cell(val, target_type)
+    return coerced if ok else None
 
 
 def build_dataset_json_bundle(
@@ -1597,13 +1892,18 @@ def build_dataset_json_bundle(
     allowed_vars = set(variable_whitelist) if variable_whitelist is not None else None
     target_form_key = form_key.strip() if isinstance(form_key, str) and form_key.strip() else None
 
+    dd_extra_by_form_var: dict[tuple[str, str], dict[str, Any]] = {}
     if data_dictionary is not None:
         if not forms:
             forms = list(data_dictionary.forms)
-        if not variables:
-            dd_vars: list[Any] = []
-            for df in data_dictionary.forms:
-                for dv in df.variables:
+        dd_vars: list[Any] = []
+        for df in data_dictionary.forms:
+            for dv in df.variables:
+                extra_copy = (
+                    dict(dv.extraAttributes) if isinstance(dv.extraAttributes, Mapping) else {}
+                )
+                dd_extra_by_form_var[(df.formKey, dv.variableName)] = extra_copy
+                if not variables:
                     dd_vars.append(
                         {
                             "variableName": dv.variableName,
@@ -1612,9 +1912,12 @@ def build_dataset_json_bundle(
                             "sequence": dv.sequence,
                             "formKey": df.formKey,
                             "formId": df.formId,
-                            "itemOID": dv.extraAttributes.get("itemOID"),
+                            "itemOID": extra_copy.get("itemOID"),
+                            "targetDataType": extra_copy.get("targetDataType"),
+                            "extraAttributes": extra_copy,
                         }
                     )
+        if not variables:
             variables = dd_vars
 
     visit_meta_by_id: dict[int, tuple[Any, Any]] = {}
@@ -1655,8 +1958,8 @@ def build_dataset_json_bundle(
         timestamp_candidates.append(_attr_or_key(norm_rec, "date_created", "dateCreated"))
 
     resolved_creation_dt = (
-        normalize_odm_datetime(creation_datetime)
-        if creation_datetime
+        normalize_odm_datetime(creation_datetime, strict=True)
+        if creation_datetime is not None
         else _collect_max_snapshot_datetime(timestamp_candidates)
     )
     src_system = DatasetJsonSourceSystem(
@@ -1685,22 +1988,34 @@ def build_dataset_json_bundle(
                 form_key_by_id[fid] = fk_s
 
     var_meta_by_form: dict[
-        str, dict[str, tuple[str, DatasetJsonItemType, int | None, str | None]]
+        str,
+        dict[
+            str,
+            tuple[
+                str,
+                DatasetJsonItemType,
+                int | None,
+                str | None,
+                DatasetJsonTargetDataType | None,
+            ],
+        ],
     ] = {}
-    global_var_meta: dict[str, tuple[str, DatasetJsonItemType, int | None, str | None]] = {}
+    global_var_meta: dict[
+        str,
+        tuple[
+            str,
+            DatasetJsonItemType,
+            int | None,
+            str | None,
+            DatasetJsonTargetDataType | None,
+        ],
+    ] = {}
     for raw_v in variables:
         vn = _attr_or_key(raw_v, "variable_name", "variableName", "name")
         if not vn:
             continue
         vn_s = str(vn).strip()
         vlbl = str(_attr_or_key(raw_v, "label", "description") or vn_s)
-        vtype = _infer_dataset_json_type_from_variable_type(
-            _attr_or_key(raw_v, "variable_type", "variableType")
-        )
-        vseq_raw = _attr_or_key(raw_v, "sequence", "order")
-        vseq = (
-            int(vseq_raw) if isinstance(vseq_raw, int) and not isinstance(vseq_raw, bool) else None
-        )
         vfk = _attr_or_key(raw_v, "form_key", "formKey")
         vfid = _attr_or_key(raw_v, "form_id", "formId")
         fk_resolved = (
@@ -1708,17 +2023,45 @@ def build_dataset_json_bundle(
             if vfk
             else (form_key_by_id.get(vfid) if isinstance(vfid, int) else None)
         )
+        v_extra_raw = _attr_or_key(raw_v, "extraAttributes", "extra_attributes")
+        v_extra: dict[str, Any] = dict(v_extra_raw) if isinstance(v_extra_raw, Mapping) else {}
+        if fk_resolved and (fk_resolved, vn_s) in dd_extra_by_form_var:
+            for ek, ev in dd_extra_by_form_var[(fk_resolved, vn_s)].items():
+                v_extra.setdefault(ek, ev)
+
+        vtype = _infer_dataset_json_type_from_variable_type(
+            _attr_or_key(raw_v, "variable_type", "variableType")
+        )
+        odm_dt_hint = (
+            str(v_extra.get("odmDataType") or v_extra.get("dataType") or "").strip().lower()
+        )
+        if odm_dt_hint == "decimal" and vtype == "float":
+            vtype = "decimal"
+        elif odm_dt_hint == "double" and vtype == "float":
+            vtype = "double"
+
+        vseq_raw = _attr_or_key(raw_v, "sequence", "order")
+        vseq = (
+            int(vseq_raw) if isinstance(vseq_raw, int) and not isinstance(vseq_raw, bool) else None
+        )
         raw_item_oid = _attr_or_key(raw_v, "itemOID", "item_oid")
         if raw_item_oid is None:
-            v_extra = _attr_or_key(raw_v, "extraAttributes", "extra_attributes")
-            if isinstance(v_extra, Mapping):
-                raw_item_oid = v_extra.get("itemOID")
+            raw_item_oid = v_extra.get("itemOID")
         pres_item_oid = (
             str(raw_item_oid).strip()
             if isinstance(raw_item_oid, str) and raw_item_oid.strip()
             else None
         )
-        info = (vlbl, vtype, vseq, pres_item_oid)
+        raw_target_dt = _attr_or_key(raw_v, "targetDataType", "target_data_type")
+        if raw_target_dt is None:
+            raw_target_dt = v_extra.get("targetDataType") or v_extra.get("target_data_type")
+        pres_target_dt: DatasetJsonTargetDataType | None = None
+        if isinstance(raw_target_dt, str) and raw_target_dt.strip().lower() in {
+            "integer",
+            "decimal",
+        }:
+            pres_target_dt = cast(DatasetJsonTargetDataType, raw_target_dt.strip().lower())
+        info = (vlbl, vtype, vseq, pres_item_oid, pres_target_dt)
         global_var_meta.setdefault(vn_s, info)
         if fk_resolved:
             var_meta_by_form.setdefault(fk_resolved, {})[vn_s] = info
@@ -1767,16 +2110,46 @@ def build_dataset_json_bundle(
             dom_code = resolve_sdtm_domain(sdtm_domain) or sdtm_domain.strip().upper()
             target_domains.append(dom_code)
             for rec in filtered_records:
+                if target_form_key is not None:
+                    rfk_chk = _attr_or_key(rec, "form_key", "formKey")
+                    rfid_chk = _attr_or_key(rec, "form_id", "formId")
+                    rec_fk = (
+                        str(rfk_chk).strip()
+                        if rfk_chk
+                        else (form_key_by_id.get(rfid_chk) if isinstance(rfid_chk, int) else None)
+                    )
+                    if rec_fk != target_form_key:
+                        continue
                 rec_dom = _resolve_record_sdtm_domain(rec, default_dom="")
                 if not rec_dom or rec_dom == dom_code:
                     records_by_domain.setdefault(dom_code, []).append(rec)
         else:
             for rec in filtered_records:
+                if target_form_key is not None:
+                    rfk_chk = _attr_or_key(rec, "form_key", "formKey")
+                    rfid_chk = _attr_or_key(rec, "form_id", "formId")
+                    rec_fk = (
+                        str(rfk_chk).strip()
+                        if rfk_chk
+                        else (form_key_by_id.get(rfid_chk) if isinstance(rfid_chk, int) else None)
+                    )
+                    if rec_fk != target_form_key:
+                        continue
                 dom_code = _resolve_record_sdtm_domain(rec, default_dom="DM")
                 records_by_domain.setdefault(dom_code, []).append(rec)
             target_domains = sorted(records_by_domain)
             if not target_domains:
                 for fk_s, raw_f in sorted(form_obj_by_key.items()):
+                    if target_form_key is not None and fk_s != target_form_key:
+                        continue
+                    f_id_val = _attr_or_key(raw_f, "form_id", "formId")
+                    if (
+                        allowed_form_ids is not None
+                        and isinstance(f_id_val, int)
+                        and not isinstance(f_id_val, bool)
+                        and f_id_val not in allowed_form_ids
+                    ):
+                        continue
                     dom_code = (
                         resolve_form_sdtm_domain(
                             raw_f,
@@ -2023,7 +2396,7 @@ def build_dataset_json_bundle(
             for src_var, tgt_var in renamed_pairs.items():
                 src_info = form_vmeta.get(src_var) or global_var_meta.get(src_var)
                 if src_info is not None and tgt_var not in form_vmeta:
-                    form_vmeta[tgt_var] = (tgt_var, src_info[1], src_info[2], None)
+                    form_vmeta[tgt_var] = (tgt_var, src_info[1], src_info[2], None, src_info[4])
                 if mask_phi:
                     src_lbl = src_info[0] if src_info is not None else None
                     if reg.is_sensitive(src_var) or (
@@ -2211,18 +2584,19 @@ def build_dataset_json_bundle(
                 declared_type: DatasetJsonItemType = (
                     v_info[1] if v_info else _infer_dataset_json_type_from_values(col_vals)
                 )
-                if any(v == MASKED_SENTINEL for v in col_vals):
+                target_data_type: DatasetJsonTargetDataType | None = v_info[4] if v_info else None
+                if any(v == MASKED_SENTINEL for v in col_vals) or any(
+                    not _try_coerce_dataset_json_cell(v, declared_type)[1] for v in col_vals
+                ):
                     declared_type = "string"
-                elif row_dicts and declared_type in {"integer", "float", "boolean"}:
-                    inferred = _infer_dataset_json_type_from_values(col_vals)
-                    if inferred == "string" and any(v is not None for v in col_vals):
-                        declared_type = "string"
+                    target_data_type = None
                 items_out.append(
                     DatasetJsonColumn(
                         itemOID=item_oid,
                         name=target_col,
                         label=item_lbl,
                         dataType=declared_type,
+                        targetDataType=target_data_type,
                     )
                 )
 
@@ -2320,24 +2694,35 @@ def build_dataset_json_envelope(
         seq_overrides=seq_overrides,
         lineage_out=lineage_out,
     )
-    if effective_sdtm and sdtm_domain:
+    if effective_sdtm and sdtm_domain and sdtm_domain.strip():
         dom_code = resolve_sdtm_domain(sdtm_domain) or sdtm_domain.strip().upper()
         if dom_code in bundle:
             selected = bundle[dom_code]
             return selected.model_copy(update={"file_oid": file_oid}) if file_oid else selected
-    if form_key and form_key in bundle:
-        selected = bundle[form_key]
+    if form_key and form_key.strip() and form_key.strip() in bundle:
+        selected = bundle[form_key.strip()]
         return selected.model_copy(update={"file_oid": file_oid}) if file_oid else selected
 
-    non_empty = [env for env in bundle.values() if env.records > 0]
-    selected = non_empty[0] if len(non_empty) == 1 else next(iter(bundle.values()))
+    if len(bundle.datasets) != 1:
+        ds_names = ", ".join(sorted(bundle.datasets.keys()))
+        raise ValueError(
+            f"Study '{study_key}' resolved {len(bundle.datasets)} datasets ({ds_names}), "
+            "which cannot be emitted as a single CDISC Dataset-JSON v1.1 envelope. "
+            "Use build_dataset_json_bundle / to_dataset_json_bundle or scope to one dataset "
+            "via form_key, a single-item form_whitelist, or sdtm_domain."
+        )
+
+    selected = next(iter(bundle.values()))
     if file_oid and selected.file_oid != file_oid:
         return selected.model_copy(update={"file_oid": file_oid})
     return selected
 
 
 def to_dataset_json(envelope: DatasetJsonEnvelope, *, indent: int = 2) -> str:
-    """Serialize a :class:`DatasetJsonEnvelope` to deterministic UTF-8 JSON text."""
+    """Serialize a validated :class:`DatasetJsonEnvelope` to deterministic UTF-8 JSON text."""
+    errors = validate_dataset_json(envelope)
+    if errors:
+        raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 envelope: {'; '.join(errors)}")
     return json.dumps(envelope.to_json_dict(), indent=indent, ensure_ascii=False) + "\n"
 
 
@@ -2348,24 +2733,31 @@ def to_dataset_json_file(
     indent: int = 2,
 ) -> None:
     """Write a :class:`DatasetJsonEnvelope` deterministically to *file_path*."""
+    rendered = to_dataset_json(envelope, indent=indent)
     dest = Path(file_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(to_dataset_json(envelope, indent=indent), encoding="utf-8")
+    dest.write_text(rendered, encoding="utf-8")
 
 
 def load_dataset_json(source: str | Path | Mapping[str, Any]) -> DatasetJsonEnvelope:
     """Load and validate a CDISC Dataset-JSON v1.1 envelope from JSON text, path, or dict."""
     if isinstance(source, Mapping):
-        return DatasetJsonEnvelope.model_validate(dict(source))
-    p = Path(source)
-    if _is_file_target(source):
-        if not _safe_is_file(p):
-            raise FileNotFoundError(f"Target file '{source}' does not exist")
-        raw_obj = json.loads(p.read_text(encoding="utf-8"))
-    elif _safe_is_file(p):
-        raw_obj = json.loads(p.read_text(encoding="utf-8"))
+        raw_obj: Any = dict(source)
     else:
-        raw_obj = json.loads(str(source))
+        p = Path(source)
+        if _is_file_target(source):
+            if not _safe_is_file(p):
+                raise FileNotFoundError(f"Target file '{source}' does not exist")
+            raw_obj = json.loads(p.read_text(encoding="utf-8"))
+        elif _safe_is_file(p):
+            raw_obj = json.loads(p.read_text(encoding="utf-8"))
+        else:
+            raw_obj = json.loads(str(source))
+    errors = validate_dataset_json(raw_obj if isinstance(raw_obj, Mapping) else {})
+    if not isinstance(raw_obj, Mapping):
+        raise ValueError("Dataset-JSON root must be a JSON object")
+    if errors:
+        raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 document: {'; '.join(errors)}")
     return DatasetJsonEnvelope.model_validate(raw_obj)
 
 
@@ -2374,39 +2766,73 @@ def get_dataset_json_schema() -> dict[str, Any]:
     return dict(json.loads(DATASET_JSON_110_SCHEMA_PATH.read_text(encoding="utf-8")))
 
 
+def _is_valid_dataset_json_iso_datetime(val: str) -> bool:
+    if not _DATASET_JSON_ISO_DATETIME_RE.fullmatch(val):
+        return False
+    try:
+        datetime.fromisoformat(val)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_valid_dataset_json_iso_date(val: str) -> bool:
+    if not _DATASET_JSON_ISO_DATE_RE.fullmatch(val):
+        return False
+    try:
+        date.fromisoformat(val)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_valid_dataset_json_iso_time(val: str) -> bool:
+    if not _DATASET_JSON_ISO_TIME_RE.fullmatch(val):
+        return False
+    try:
+        time.fromisoformat(val)
+    except ValueError:
+        return False
+    return True
+
+
 def _cell_matches_dataset_json_type(val: Any, item_type: str) -> bool:
     if val is None:
         return True
-    if item_type in {"string", "date", "time", "datetime", "URI"}:
+    if item_type == "string":
         return isinstance(val, str)
+    if item_type == "date":
+        return isinstance(val, str) and _is_valid_dataset_json_iso_date(val)
+    if item_type == "datetime":
+        return isinstance(val, str) and _is_valid_dataset_json_iso_datetime(val)
+    if item_type == "time":
+        return isinstance(val, str) and _is_valid_dataset_json_iso_time(val)
+    if item_type == "URI":
+        return isinstance(val, str) and bool(val) and not any(ch.isspace() for ch in val)
     if item_type == "integer":
         return isinstance(val, int) and not isinstance(val, bool)
-    if item_type in {"float", "double", "decimal"}:
-        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if item_type in {"float", "double"}:
+        return (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and not math.isnan(val)
+            and not math.isinf(val)
+        )
+    if item_type == "decimal":
+        if not isinstance(val, str) or not _DATASET_JSON_DECIMAL_RE.fullmatch(val):
+            return False
+        try:
+            return Decimal(val).is_finite()
+        except Exception:
+            return False
     if item_type == "boolean":
         return isinstance(val, bool)
     return False
 
 
-def validate_dataset_json(
-    target: DatasetJsonEnvelope | Mapping[str, Any] | str | Path,
-) -> list[str]:
-    """Validate a flat CDISC Dataset-JSON v1.1 document against JSON Schema and tuple invariants."""
+def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
+    """Run JSON Schema, timestamp, arity, duplicate column, and cell type checks in one pass."""
     errors: list[str] = []
-    data: Any
-    if isinstance(target, DatasetJsonEnvelope):
-        data = target.to_json_dict()
-    elif isinstance(target, Mapping):
-        data = dict(target)
-    elif isinstance(target, (str, Path)):
-        data, load_err = _parse_json_validation_source(target)
-        if load_err is not None:
-            return [load_err]
-    else:
-        return [f"Unsupported target type: {type(target)}"]
-
-    if not isinstance(data, Mapping):
-        return ["Dataset-JSON root must be a JSON object"]
 
     if "clinicalData" in data or "referenceData" in data:
         errors.append(
@@ -2432,35 +2858,102 @@ def validate_dataset_json(
     except ImportError:
         pass
 
-    if errors:
-        return errors
+    for dt_key in ("datasetJSONCreationDateTime", "dbLastModifiedDateTime"):
+        dt_val = data.get(dt_key)
+        if (
+            isinstance(dt_val, str)
+            and not _is_valid_dataset_json_iso_datetime(dt_val)
+            and not any(e.startswith(f"[{dt_key}]") for e in errors)
+        ):
+            errors.append(
+                f"[{dt_key}] Invalid ISO-8601 datetime {dt_val!r}; expected YYYY-MM-DDTHH:MM:SS"
+            )
 
-    try:
-        envelope = DatasetJsonEnvelope.model_validate(data)
-    except ValidationError as val_err:
-        for verr in val_err.errors():
-            loc = ".".join(str(part) for part in verr.get("loc", ()))
-            errors.append(f"[{loc}] {verr.get('msg', 'Validation error')}")
-        return errors
+    raw_rows = data.get("rows")
+    raw_records = data.get("records")
+    ds_name = str(data.get("name") or "<unnamed>")
+    if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)):
+        if (
+            isinstance(raw_records, int)
+            and not isinstance(raw_records, bool)
+            and raw_records >= 0
+            and raw_records != len(raw_rows)
+        ):
+            errors.append(
+                f"[records] Dataset-JSON dataset '{ds_name}' records ({raw_records}) "
+                f"does not match rows length ({len(raw_rows)})"
+            )
+        if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes)):
+            expected_cols = len(raw_cols)
+            for r_idx, row in enumerate(raw_rows):
+                if (
+                    isinstance(row, Sequence)
+                    and not isinstance(row, (str, bytes))
+                    and len(row) != expected_cols
+                ):
+                    errors.append(
+                        f"[rows.{r_idx}] Dataset-JSON dataset '{ds_name}' row {r_idx} "
+                        f"length ({len(row)}) does not match columns count ({expected_cols})"
+                    )
 
-    seen_col_names: set[str] = set()
-    seen_item_oids: set[str] = set()
-    for c_idx, col_def in enumerate(envelope.columns):
-        if col_def.name in seen_col_names:
-            errors.append(f"[columns.{c_idx}.name] Duplicate column name '{col_def.name}'")
-        seen_col_names.add(col_def.name)
-        if col_def.item_oid in seen_item_oids:
-            errors.append(f"[columns.{c_idx}.itemOID] Duplicate itemOID '{col_def.item_oid}'")
-        seen_item_oids.add(col_def.item_oid)
+    if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes)):
+        seen_col_names: set[str] = set()
+        seen_item_oids: set[str] = set()
+        for c_idx, raw_col in enumerate(raw_cols):
+            if not isinstance(raw_col, Mapping):
+                continue
+            c_name = raw_col.get("name")
+            if isinstance(c_name, str) and c_name:
+                if c_name in seen_col_names:
+                    errors.append(f"[columns.{c_idx}.name] Duplicate column name '{c_name}'")
+                seen_col_names.add(c_name)
+            c_oid = raw_col.get("itemOID")
+            if isinstance(c_oid, str) and c_oid:
+                if c_oid in seen_item_oids:
+                    errors.append(f"[columns.{c_idx}.itemOID] Duplicate itemOID '{c_oid}'")
+                seen_item_oids.add(c_oid)
 
-    for r_idx, row in enumerate(envelope.rows):
-        for c_idx, (col_def, cell) in enumerate(zip(envelope.columns, row, strict=True)):
-            if not _cell_matches_dataset_json_type(cell, col_def.data_type):
-                errors.append(
-                    f"[rows.{r_idx}.{c_idx}] "
-                    f"Value {cell!r} does not match declared dataType '{col_def.data_type}'"
-                )
+        if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)):
+            for r_idx, row in enumerate(raw_rows):
+                if not isinstance(row, Sequence) or isinstance(row, (str, bytes)):
+                    continue
+                for c_idx, (raw_col, cell) in enumerate(zip(raw_cols, row, strict=False)):
+                    if not isinstance(raw_col, Mapping):
+                        continue
+                    c_dt = raw_col.get("dataType")
+                    if (
+                        isinstance(c_dt, str)
+                        and c_dt in _VALID_DATASET_JSON_DATA_TYPES
+                        and not _cell_matches_dataset_json_type(cell, c_dt)
+                    ):
+                        errors.append(
+                            f"[rows.{r_idx}.{c_idx}] "
+                            f"Value {cell!r} does not match declared dataType '{c_dt}'"
+                        )
+
     return errors
+
+
+def validate_dataset_json(
+    target: DatasetJsonEnvelope | Mapping[str, Any] | str | Path,
+) -> list[str]:
+    """Validate a flat CDISC Dataset-JSON v1.1 document against JSON Schema and tuple invariants."""
+    data: Any
+    if isinstance(target, DatasetJsonEnvelope):
+        data = target.to_json_dict()
+    elif isinstance(target, Mapping):
+        data = dict(target)
+    elif isinstance(target, (str, Path)):
+        data, load_err = _parse_json_validation_source(target)
+        if load_err is not None:
+            return [load_err]
+    else:
+        return [f"Unsupported target type: {type(target)}"]
+
+    if not isinstance(data, Mapping):
+        return ["Dataset-JSON root must be a JSON object"]
+
+    return _validate_dataset_json_mapping(data)
 
 
 def validate_odm_xml(source: str | bytes | Path) -> list[str]:

@@ -404,7 +404,11 @@ def test_incremental_only_preserve_record_id_and_explicit_as_sdtm_false(
 
     # RecordMapper.to_dataset_json honors explicit as_sdtm=False with domain="AE"
     rm = RecordMapper(sdk)
-    dj_env = rm.to_dataset_json("S1", as_sdtm=False, domain="AE", naming_convention="sdtm")
+    with pytest.raises(ValueError, match="datasets"):
+        rm.to_dataset_json("S1", as_sdtm=False, domain="AE", naming_convention="sdtm")
+    dj_env = rm.to_dataset_json(
+        "S1", form_whitelist=[20], as_sdtm=False, domain="AE", naming_convention="sdtm"
+    )
     assert dj_env.item_group_oid == "IG.VS"
 
     # Airflow ImednetExportOperator honors explicit as_sdtm=False when sdtm_domain="AE"
