@@ -817,3 +817,81 @@ def test_cli_datadict_validate_odm_13_and_132_xsd_and_strict_oid_gates(
         payload = json.loads(cap_bad_json.out)
         assert payload["valid"] is False
         assert payload["error_count"] >= 1
+
+
+def test_cli_validate_dataset_json_routing_json_output_and_secret_redaction(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """imednet datadict validate detects Dataset-JSON v1.1 files when --schema is omitted, exits 0 on valid files, and exits 1 with redacted diagnostics on invalid files."""
+    api_secret = "cli_dsj_secret_token_9911"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_API_KEY", api_secret)
+
+    valid_dsj = tmp_path / "ae.dataset.json"
+    valid_payload = {
+        "datasetJSONCreationDateTime": "2026-03-15T10:00:00Z",
+        "datasetJSONVersion": "1.1.0",
+        "fileOID": "OID.AE.01",
+        "studyOID": "STUDY_01",
+        "metaDataVersionOID": "MDV.001",
+        "itemGroupOID": "IG.AE",
+        "records": 1,
+        "name": "AE",
+        "label": "Adverse Events",
+        "columns": [
+            {
+                "itemOID": "IT.AE.SEQ",
+                "name": "AESEQ",
+                "label": "Sequence Number",
+                "dataType": "integer",
+            },
+            {
+                "itemOID": "IT.AE.TERM",
+                "name": "AETERM",
+                "label": "Reported Term",
+                "dataType": "string",
+            },
+        ],
+        "rows": [[1, "Mild headache"]],
+    }
+    valid_dsj.write_text(json.dumps(valid_payload, indent=2), encoding="utf-8")
+
+    app(["datadict", "validate", str(valid_dsj)])
+    cap_ok = capsys.readouterr()
+    assert cap_ok.err == ""
+    assert "Validation passed" in cap_ok.out
+    assert "Dataset-JSON" in cap_ok.out
+
+    app(["datadict", "validate", str(valid_dsj), "--format", "json"])
+    cap_ok_json = capsys.readouterr()
+    assert cap_ok_json.err == ""
+    parsed_ok = json.loads(cap_ok_json.out)
+    assert parsed_ok["valid"] is True
+    assert parsed_ok["error_count"] == 0
+
+    # Invalid Dataset-JSON containing secret in bad value + bad timestamp + duplicate column
+    invalid_dsj = tmp_path / "bad_ae.dataset.json"
+    bad_payload = dict(valid_payload)
+    bad_payload["datasetJSONCreationDateTime"] = f"bad-ts-{api_secret}"
+    bad_payload["columns"] = [valid_payload["columns"][0], valid_payload["columns"][0]]
+    bad_payload["rows"] = [["not_an_integer", 2]]
+    invalid_dsj.write_text(json.dumps(bad_payload, indent=2), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc_txt:
+        app(["datadict", "validate", str(invalid_dsj)])
+    assert exc_txt.value.code == 1
+    cap_err_txt = capsys.readouterr()
+    assert cap_err_txt.out == ""
+    assert "Validation failed" in cap_err_txt.err
+    assert api_secret not in cap_err_txt.err
+    assert "********" in cap_err_txt.err
+
+    with pytest.raises(SystemExit) as exc_js:
+        app(["datadict", "validate", str(invalid_dsj), "--format", "json"])
+    assert exc_js.value.code == 1
+    cap_err_js = capsys.readouterr()
+    parsed_err = json.loads(cap_err_js.out)
+    assert parsed_err["valid"] is False
+    assert parsed_err["error_count"] >= 3
+    assert all(api_secret not in err for err in parsed_err["errors"])

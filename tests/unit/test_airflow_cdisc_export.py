@@ -128,3 +128,59 @@ def test_airflow_export_operator_supports_odm_and_dataset_json(
     header = csv_non_sdtm.read_text(encoding="utf-8").splitlines()[0]
     assert "STUDYID" in header
     assert "AESEQ" not in header
+
+    # Multi-Form Study: unscoped .json file raises ExportConfigurationError without committing checkpoints
+    from imednet.errors import ExportConfigurationError
+
+    multi_forms = [
+        Form(form_id=101, form_key="DM", form_name="Demographics", form_type="Subject"),
+        Form(form_id=102, form_key="VS", form_name="Vital Signs", form_type="Visit"),
+    ]
+    sdk.forms.list.return_value = multi_forms
+    sdk.get_forms.return_value = multi_forms
+
+    bad_dj_out = tmp_path / "airflow_multi_bad.json"
+    bad_dj_ledger = tmp_path / "airflow_multi_bad_ledger.json"
+    good_dj_dir = tmp_path / "airflow_multi_dir"
+    good_dj_ledger = tmp_path / "airflow_multi_good_ledger.json"
+
+    with patch("apache_airflow_providers_imednet.operators.export.ImednetHook") as mock_hook_cls:
+        mock_hook_cls.return_value.get_conn.return_value = sdk
+        mock_hook_cls.return_value.get_sdk_client.return_value = sdk
+        op_bad_dj = ImednetExportOperator(
+            task_id="export_dj_multi_bad",
+            study_key="AIRFLOW_CDISC",
+            destination="dataset-json",
+            output_path=str(bad_dj_out),
+            incremental=True,
+            ledger_path=str(bad_dj_ledger),
+        )
+        with pytest.raises(ExportConfigurationError, match="datasets"):
+            op_bad_dj.execute(context={})
+
+        assert not bad_dj_out.exists()
+        if bad_dj_ledger.exists():
+            import json
+
+            bad_state = json.loads(bad_dj_ledger.read_text(encoding="utf-8"))
+            for st in (
+                bad_state.get("studies", {}).get("AIRFLOW_CDISC", {}).get("streams", {}).values()
+            ):
+                assert st["last_timestamp"] is None
+                assert st["last_run_status"] == "failed"
+
+        op_good_dj = ImednetExportOperator(
+            task_id="export_dj_multi_dir",
+            study_key="AIRFLOW_CDISC",
+            destination="dataset-json",
+            output_path=str(good_dj_dir),
+            incremental=True,
+            ledger_path=str(good_dj_ledger),
+        )
+        op_good_dj.execute(context={})
+
+    assert (good_dj_dir / "dm.json").is_file()
+    assert (good_dj_dir / "vs.json").is_file()
+    assert validate_dataset_json(good_dj_dir / "dm.json") == []
+    assert validate_dataset_json(good_dj_dir / "vs.json") == []
+    assert good_dj_ledger.is_file()

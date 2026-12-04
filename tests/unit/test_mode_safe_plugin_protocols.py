@@ -693,23 +693,32 @@ async def test_async_workflows_and_async_export_support_cdisc_odm_and_dataset_js
         assert isinstance(annotations, list)
         assert isinstance(open_annotations, list)
 
-        cdash_env = await async_sdk.workflows.record_mapper.to_dataset_json("STUDY")
-        assert cdash_env.dataset_json_version == "1.1.0"
-        assert cdash_env.item_group_oid.startswith("IG.")
-
         cdash_bundle = await async_sdk.workflows.record_mapper.to_dataset_json_bundle("STUDY")
         assert cdash_bundle.study_oid == "STUDY"
         assert len(cdash_bundle.datasets) >= 1
+
+        first_env = next(iter(cdash_bundle.datasets.values()))
+        if len(cdash_bundle.datasets) > 1:
+            with pytest.raises(ValueError, match="datasets"):
+                await async_sdk.workflows.record_mapper.to_dataset_json("STUDY")
+        cdash_env = await async_sdk.workflows.record_mapper.to_dataset_json(
+            "STUDY",
+            form_key=first_env.name,
+        )
+        assert cdash_env.dataset_json_version == "1.1.0"
+        assert cdash_env.item_group_oid.startswith("IG.")
 
         sdtm_env = await async_sdk.workflows.record_mapper.sdtm_dataset_json("STUDY", "DM")
         assert sdtm_env.dataset_json_version == "1.1.0"
 
         odm_path = tmp_path / "study.odm.xml"
-        dsj_path = tmp_path / "study.dataset.json"
+        dsj_dir = tmp_path / "study_dataset_json"
         await async_export("odm", async_sdk, "STUDY", path=odm_path)
-        await async_export("dataset-json", async_sdk, "STUDY", path=dsj_path)
+        await async_export("dataset-json", async_sdk, "STUDY", path=dsj_dir)
 
         archive = load_odm_archive(odm_path)
         assert archive.data_dictionary.metadata.studyKey == "STUDY"
-        loaded_dsj = load_dataset_json(dsj_path)
+        dsj_files = sorted(dsj_dir.glob("*.json"))
+        assert len(dsj_files) == len(cdash_bundle.datasets)
+        loaded_dsj = load_dataset_json(dsj_files[0])
         assert loaded_dsj.dataset_json_version == "1.1.0"

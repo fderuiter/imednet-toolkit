@@ -396,6 +396,19 @@ def test_exchange_models_are_frozen_and_exposed_on_spi() -> None:
     assert validate_odm_xml(b"<NotODM/>")
     assert validate_dataset_json(Path("/nonexistent/missing.json"))
     assert validate_dataset_json("[]")
+    with pytest.raises(ValidationError, match="does not match declared dataType"):
+        DatasetJsonEnvelope(
+            datasetJSONCreationDateTime="2026-01-01T00:00:00Z",
+            sourceSystem=DatasetJsonSourceSystem(name="imednet-sdk", version="1.0.0"),
+            studyOID="S1",
+            metaDataVersionOID="MDV.1",
+            itemGroupOID="IG.VS",
+            records=1,
+            name="VS",
+            label="Vitals",
+            columns=(dj_item,),
+            rows=(("not_an_int",),),
+        )
     mismatch_dict = DatasetJsonEnvelope(
         datasetJSONCreationDateTime="2026-01-01T00:00:00Z",
         sourceSystem=DatasetJsonSourceSystem(name="imednet-sdk", version="1.0.0"),
@@ -406,8 +419,9 @@ def test_exchange_models_are_frozen_and_exposed_on_spi() -> None:
         name="VS",
         label="Vitals",
         columns=(dj_item,),
-        rows=(("not_an_int",),),
+        rows=((120,),),
     ).to_json_dict()
+    mismatch_dict["rows"] = [["not_an_int"]]
     assert any(
         "does not match declared dataType" in e for e in validate_dataset_json(mismatch_dict)
     )
@@ -1509,3 +1523,243 @@ def test_duplicate_xs_id_collision_suffixes_and_reference_updates() -> None:
     assert hr_el.attrib["AuditRecordID"] == "AR_DUP_2"
     assert hr_el.attrib["AnnotationID"] == "ANN_DUP_2"
     load_odm_archive(emitted_dup_xml, strict=True)
+
+
+def test_dataset_json_scalar_types_coercion_strict_timestamps_and_single_pass_validation(
+    tmp_path: Path,
+) -> None:
+    """Verify Variable type mapping, targetDataType propagation, string scalar coercion, strict creation_datetime, multi-dataset ValueError guards, and single-pass validation."""
+    import json
+    from datetime import time
+
+    from imednet.datadict.cdisc_builders import (
+        _infer_dataset_json_type_from_variable_type,
+        build_dataset_json_bundle,
+        build_dataset_json_envelope,
+        load_dataset_json,
+        normalize_odm_datetime,
+        to_dataset_json,
+        validate_dataset_json,
+    )
+
+    assert _infer_dataset_json_type_from_variable_type("Integer") == "integer"
+    assert _infer_dataset_json_type_from_variable_type("Float") == "float"
+    assert _infer_dataset_json_type_from_variable_type("Boolean") == "boolean"
+    assert _infer_dataset_json_type_from_variable_type("Date") == "date"
+    assert _infer_dataset_json_type_from_variable_type("DateTime") == "datetime"
+    assert _infer_dataset_json_type_from_variable_type("Time") == "time"
+    assert _infer_dataset_json_type_from_variable_type("File") == "URI"
+    assert _infer_dataset_json_type_from_variable_type("Decimal") == "decimal"
+    assert _infer_dataset_json_type_from_variable_type("double") == "double"
+    assert _infer_dataset_json_type_from_variable_type("URI") == "URI"
+
+    # normalize_odm_datetime converts MM-DD-YYYY dates/timestamps and offsets to UTC ISO-8601
+    assert normalize_odm_datetime("03-15-2026") == "2026-03-15T00:00:00Z"
+    assert normalize_odm_datetime("03/15/2026 09:30:15") == "2026-03-15T09:30:15Z"
+    assert normalize_odm_datetime("2026-03-15T16:30:00+02:00") == "2026-03-15T14:30:00Z"
+    assert normalize_odm_datetime("2026-03-15T10:30:00-0400") == "2026-03-15T14:30:00Z"
+    with pytest.raises(ValueError, match="ISO-8601"):
+        normalize_odm_datetime("not-a-timestamp", strict=True)
+    with pytest.raises(ValueError, match="ISO-8601"):
+        normalize_odm_datetime("   ", strict=True)
+    with pytest.raises(ValueError, match="ISO-8601"):
+        build_dataset_json_bundle("S_BAD_DT", creation_datetime="invalid-dt")
+    with pytest.raises(ValueError, match="XSD validation"):
+        build_odm_archive("S_BAD_DT", creation_datetime="invalid-dt")
+
+    forms = [
+        {"formId": 1, "formKey": "EMPTY_F", "formName": "Empty Form"},
+        {"formId": 2, "formKey": "VS", "formName": "Vital Signs"},
+    ]
+    variables = [
+        {
+            "variableName": "HR",
+            "label": "Heart Rate",
+            "variableType": "Integer",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 1,
+        },
+        {
+            "variableName": "TEMP",
+            "label": "Temperature",
+            "variableType": "Float",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 2,
+        },
+        {
+            "variableName": "FASTING",
+            "label": "Fasting",
+            "variableType": "Boolean",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 3,
+        },
+        {
+            "variableName": "VSDAT",
+            "label": "Assessment Date",
+            "variableType": "Date",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 4,
+        },
+        {
+            "variableName": "VSDTM",
+            "label": "Assessment DateTime",
+            "variableType": "DateTime",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 5,
+        },
+        {
+            "variableName": "VSTIM",
+            "label": "Assessment Time",
+            "variableType": "Time",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 6,
+        },
+        {
+            "variableName": "ECG_DOC",
+            "label": "ECG Attachment",
+            "variableType": "File",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 7,
+        },
+        {
+            "variableName": "DOSE_DEC",
+            "label": "Exact Dose",
+            "variableType": "Decimal",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 8,
+            "extraAttributes": {"targetDataType": "decimal"},
+        },
+        {
+            "variableName": "BRTHDAT",
+            "label": "Birth Date",
+            "variableType": "Date",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 9,
+            "extraAttributes": {"targetDataType": "integer"},
+        },
+        {
+            "variableName": "BAD_NUM",
+            "label": "Unparseable Integer",
+            "variableType": "Integer",
+            "formId": 2,
+            "formKey": "VS",
+            "sequence": 10,
+            "extraAttributes": {"targetDataType": "integer"},
+        },
+    ]
+    records = [
+        {
+            "recordId": 100,
+            "subjectKey": "SUBJ-01",
+            "formId": 2,
+            "formKey": "VS",
+            "dateModified": "03-15-2026 14:30:00",
+            "recordData": {
+                "HR": "72",
+                "TEMP": "98.6",
+                "FASTING": "true",
+                "VSDAT": "03-15-2026",
+                "VSDTM": "03-15-2026 08:15:30",
+                "VSTIM": time(8, 15, 30),
+                "ECG_DOC": "https://edc.example/files/ecg-100.pdf",
+                "DOSE_DEC": "12.50",
+                "BRTHDAT": "1980-07-15",
+                "BAD_NUM": "UNKNOWN",
+            },
+        }
+    ]
+
+    # Unscoped multi-Form call to build_dataset_json_envelope must raise ValueError even if first Form is empty
+    with pytest.raises(ValueError, match="datasets"):
+        build_dataset_json_envelope(
+            "S_TYPED",
+            records=records,
+            forms=forms,
+            variables=variables,
+        )
+
+    vs_env = build_dataset_json_envelope(
+        "S_TYPED",
+        records=records,
+        forms=forms,
+        variables=variables,
+        form_key="VS",
+        creation_datetime="03-16-2026",
+    )
+    assert vs_env.dataset_json_creation_datetime == "2026-03-16T00:00:00Z"
+    assert validate_dataset_json(vs_env) == []
+
+    cols_by_name = {c.name: c for c in vs_env.columns}
+    row_dict = dict(zip([c.name for c in vs_env.columns], vs_env.rows[0], strict=True))
+
+    assert cols_by_name["HR"].data_type == "integer"
+    assert row_dict["HR"] == 72
+    assert cols_by_name["TEMP"].data_type == "float"
+    assert row_dict["TEMP"] == 98.6
+    assert cols_by_name["FASTING"].data_type == "boolean"
+    assert row_dict["FASTING"] is True
+    assert cols_by_name["VSDAT"].data_type == "date"
+    assert row_dict["VSDAT"] == "2026-03-15"
+    assert cols_by_name["VSDTM"].data_type == "datetime"
+    assert row_dict["VSDTM"] == "2026-03-15T08:15:30Z"
+    assert cols_by_name["VSTIM"].data_type == "time"
+    assert row_dict["VSTIM"] == "08:15:30"
+    assert cols_by_name["ECG_DOC"].data_type == "URI"
+    assert row_dict["ECG_DOC"] == "https://edc.example/files/ecg-100.pdf"
+    assert cols_by_name["DOSE_DEC"].data_type == "decimal"
+    assert cols_by_name["DOSE_DEC"].target_data_type == "decimal"
+    assert row_dict["DOSE_DEC"] == "12.50"
+
+    # Default PHI masking turns BRTHDAT into ***MASKED*** and widens only that column to string
+    assert cols_by_name["BRTHDAT"].data_type == "string"
+    assert cols_by_name["BRTHDAT"].target_data_type is None
+    assert row_dict["BRTHDAT"] == "***MASKED***"
+
+    # Unparseable integer cell widens BAD_NUM to string and clears targetDataType
+    assert cols_by_name["BAD_NUM"].data_type == "string"
+    assert cols_by_name["BAD_NUM"].target_data_type is None
+    assert row_dict["BAD_NUM"] == "UNKNOWN"
+
+    # Single-pass validate_dataset_json reports schema/timestamp, duplicate column name/itemOID, and mistyped cells together
+    broken_payload = vs_env.to_json_dict()
+    broken_payload["datasetJSONCreationDateTime"] = "03-16-2026"
+    dup_col = dict(broken_payload["columns"][0])
+    broken_payload["columns"].append(dup_col)
+    broken_payload["rows"] = [[*broken_payload["rows"][0], 12345]]
+
+    all_errors = validate_dataset_json(broken_payload)
+    assert any("datasetJSONCreationDateTime" in err for err in all_errors)
+    assert any("Duplicate column name" in err for err in all_errors)
+    assert any("Duplicate itemOID" in err for err in all_errors)
+    assert any("does not match declared dataType" in err for err in all_errors)
+
+    # load_dataset_json and to_dataset_json reject invalid documents
+    broken_file = tmp_path / "broken.dataset.json"
+    broken_file.write_text(json.dumps(broken_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
+        load_dataset_json(broken_file)
+
+    bypassed_env = DatasetJsonEnvelope.model_construct(
+        dataset_json_creation_datetime="not-iso",
+        dataset_json_version="1.1.0",
+        item_group_oid="IG.VS",
+        records=1,
+        name="VS",
+        label="Vital Signs",
+        columns=(
+            DatasetJsonColumn(itemOID="IT.VS.HR", name="HR", label="HR", dataType="integer"),
+            DatasetJsonColumn(itemOID="IT.VS.HR", name="HR", label="HR", dataType="integer"),
+        ),
+        rows=(("bad", "bad"),),
+    )
+    with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
+        to_dataset_json(bypassed_env)
