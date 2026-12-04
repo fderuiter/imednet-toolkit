@@ -1980,6 +1980,8 @@ class MongoDbSinkConfigProtocol(Protocol):
     min_standards_score: float | None
     naming_convention: str | None
     preserve_record_id: bool | None
+    unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None
+    allow_standards_errors: bool
     idempotent: bool
     mask_phi: bool
     include_deleted: bool
@@ -2018,6 +2020,8 @@ class MongoDbSinkConfigFactoryProtocol(Protocol):
         min_standards_score: float | None = None,
         naming_convention: str | None = None,
         preserve_record_id: bool | None = None,
+        unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None = None,
+        allow_standards_errors: bool = False,
         uri: str = "",
         database: str = "",
         collection: str = "",
@@ -2135,6 +2139,8 @@ class Neo4jSinkConfigProtocol(Protocol):
     min_standards_score: float | None
     naming_convention: str | None
     preserve_record_id: bool | None
+    unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None
+    allow_standards_errors: bool
     idempotent: bool
     mask_phi: bool
     include_deleted: bool
@@ -2173,6 +2179,8 @@ class Neo4jSinkConfigFactoryProtocol(Protocol):
         min_standards_score: float | None = None,
         naming_convention: str | None = None,
         preserve_record_id: bool | None = None,
+        unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None = None,
+        allow_standards_errors: bool = False,
         uri: str = "",
         auth: tuple[str, str] = ("", ""),
         database: str = "neo4j",
@@ -2291,6 +2299,8 @@ class SnowflakeSinkConfigProtocol(Protocol):
     min_standards_score: float | None
     naming_convention: str | None
     preserve_record_id: bool | None
+    unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None
+    allow_standards_errors: bool
     idempotent: bool
     mask_phi: bool
     include_deleted: bool
@@ -2329,6 +2339,8 @@ class SnowflakeSinkConfigFactoryProtocol(Protocol):
         min_standards_score: float | None = None,
         naming_convention: str | None = None,
         preserve_record_id: bool | None = None,
+        unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None = None,
+        allow_standards_errors: bool = False,
         account: str = "",
         user: str = "",
         password: str = "",
