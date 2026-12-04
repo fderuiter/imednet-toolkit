@@ -309,3 +309,47 @@ def study_context(study_key: str) -> Iterator[None]:
         yield
     finally:
         reset_study_context(token)
+
+
+_active_simulated_record_keywords: contextvars.ContextVar[list[list[Any] | None] | None] = (
+    contextvars.ContextVar("active_simulated_record_keywords", default=None)
+)
+
+
+def extract_sequence_keywords(records_data: Any) -> list[list[Any] | None] | None:
+    """Extract per-item ``keywords`` lists from mapping sequences for simulation subject tagging."""
+    from collections.abc import Mapping, Sequence
+
+    if not isinstance(records_data, Sequence) or isinstance(records_data, (str, bytes, bytearray)):
+        return None
+    extracted: list[list[Any] | None] = []
+    has_any = False
+    for item in records_data:
+        if isinstance(item, Mapping):
+            raw_kw = item.get("keywords")
+            if isinstance(raw_kw, list) and raw_kw:
+                extracted.append(list(raw_kw))
+                has_any = True
+                continue
+        extracted.append(None)
+    return extracted if has_any else None
+
+
+def get_simulated_record_keywords_context() -> list[list[Any] | None] | None:
+    """Return active per-item simulated enrollment keywords for the current execution context."""
+    return _active_simulated_record_keywords.get()
+
+
+@contextmanager
+def simulated_record_keywords_context(
+    keywords: list[list[Any] | None] | None,
+) -> Iterator[None]:
+    """Bind per-item simulated enrollment keywords without mutating canonical wire JSON."""
+    if keywords is None:
+        yield
+        return
+    token = _active_simulated_record_keywords.set(keywords)
+    try:
+        yield
+    finally:
+        _active_simulated_record_keywords.reset(token)

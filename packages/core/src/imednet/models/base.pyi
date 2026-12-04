@@ -86,6 +86,7 @@ class ErrorField(ImednetBaseModel):
     attribute: str = Field(
         default="", description="Origination request attribute which caused the error"
     )
+    variable: str = Field(default="", description="Origination variable which caused the error")
     value: str = Field(
         default="", description="The value of request attribute passed in the request"
     )
@@ -106,7 +107,7 @@ class Metadata(ImednetBaseModel):
     method: str = Field(default="", description="HTTP method")
     path: str = Field(default="", description="Request path")
     timestamp: datetime
-    error: Error = Field(default_factory=lambda: Error())
+    error: Error | list[Error] | None = Field(default_factory=lambda: Error())
 
 T = TypeVar("T")
 

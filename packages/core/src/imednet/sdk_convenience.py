@@ -612,23 +612,34 @@ class SyncSDKConvenienceMixin:
         skip_validation: bool = False,
     ) -> Job:
         """Create records in the specified study."""
+        from imednet.core.context import (
+            extract_sequence_keywords,
+            simulated_record_keywords_context,
+        )
         from imednet.utils.tabular import normalize_records_input
 
-        normalized = normalize_records_input(records_data, schema=schema, study_key=study_key)
-        if skip_validation:
+        sim_kw = extract_sequence_keywords(records_data)
+        normalized = normalize_records_input(
+            records_data,
+            schema=schema,
+            study_key=study_key,
+            skip_validation=skip_validation,
+        )
+        with simulated_record_keywords_context(sim_kw):
+            if skip_validation:
+                return self.records.create(
+                    study_key,
+                    normalized,
+                    email_notify=email_notify,
+                    schema=schema,
+                    skip_validation=True,
+                )
             return self.records.create(
                 study_key,
                 normalized,
                 email_notify=email_notify,
                 schema=schema,
-                skip_validation=True,
             )
-        return self.records.create(
-            study_key,
-            normalized,
-            email_notify=email_notify,
-            schema=schema,
-        )
 
     @_trace_method
     def create_records_batch(
@@ -809,23 +820,34 @@ class AsyncSDKConvenienceMixin:
         skip_validation: bool = False,
     ) -> Job:
         """Asynchronously create records in the specified study."""
+        from imednet.core.context import (
+            extract_sequence_keywords,
+            simulated_record_keywords_context,
+        )
         from imednet.utils.tabular import normalize_records_input
 
-        normalized = normalize_records_input(records_data, schema=schema, study_key=study_key)
-        if skip_validation:
+        sim_kw = extract_sequence_keywords(records_data)
+        normalized = normalize_records_input(
+            records_data,
+            schema=schema,
+            study_key=study_key,
+            skip_validation=skip_validation,
+        )
+        with simulated_record_keywords_context(sim_kw):
+            if skip_validation:
+                return await self.records.create(
+                    study_key,
+                    normalized,
+                    email_notify=email_notify,
+                    schema=schema,
+                    skip_validation=True,
+                )
             return await self.records.create(
                 study_key,
                 normalized,
                 email_notify=email_notify,
                 schema=schema,
-                skip_validation=True,
             )
-        return await self.records.create(
-            study_key,
-            normalized,
-            email_notify=email_notify,
-            schema=schema,
-        )
 
     @_async_trace_method
     async def create_records_batch(
@@ -1002,23 +1024,34 @@ class AsyncSDKConvenienceMixin:
         skip_validation: bool = False,
     ) -> Job:
         """Deprecated alias for :meth:`create_record`."""
+        from imednet.core.context import (
+            extract_sequence_keywords,
+            simulated_record_keywords_context,
+        )
         from imednet.utils.tabular import normalize_records_input
 
-        normalized = normalize_records_input(records_data, schema=schema, study_key=study_key)
-        if skip_validation:
+        sim_kw = extract_sequence_keywords(records_data)
+        normalized = normalize_records_input(
+            records_data,
+            schema=schema,
+            study_key=study_key,
+            skip_validation=skip_validation,
+        )
+        with simulated_record_keywords_context(sim_kw):
+            if skip_validation:
+                return await self.records.create(
+                    study_key,
+                    normalized,
+                    email_notify=email_notify,
+                    schema=schema,
+                    skip_validation=True,
+                )
             return await self.records.create(
                 study_key,
                 normalized,
                 email_notify=email_notify,
                 schema=schema,
-                skip_validation=True,
             )
-        return await self.records.create(
-            study_key,
-            normalized,
-            email_notify=email_notify,
-            schema=schema,
-        )
 
     @deprecated("Use 'await sdk.create_records_batch(...)' instead.")
     @_async_trace_method

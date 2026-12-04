@@ -9,7 +9,7 @@ from imednet.core.endpoint.operations.filter_get import FilterGetOperation
 from imednet.core.endpoint.operations.get import PathGetOperation
 from imednet.core.endpoint.operations.list import ListOperation
 from imednet.core.endpoint.operations.record_create import RecordCreateOperation
-from imednet.errors import ClientError, NotFoundError
+from imednet.errors import ClientError, NotFoundError, ValidationError
 
 
 def dummy_parse_func(data):
@@ -231,7 +231,7 @@ def test_record_create_operation_sync():
 
     operation = RecordCreateOperation(
         path="/create",
-        records_data=[{"field1": "val1"}],
+        records_data=[{"formKey": "F1", "data": {"field1": "val1"}}],
         email_notify=True,
     )
 
@@ -239,7 +239,9 @@ def test_record_create_operation_sync():
 
     assert result == {"status": "created"}
     client.post.assert_called_once_with(
-        "/create", json=[{"field1": "val1"}], headers={HEADER_EMAIL_NOTIFY: "true"}
+        "/create",
+        json=[{"formKey": "F1", "data": {"field1": "val1"}}],
+        headers={HEADER_EMAIL_NOTIFY: "true"},
     )
 
 
@@ -248,7 +250,7 @@ def test_record_create_operation_header_validation_failure():
     with pytest.raises(ClientError, match="Header value must not contain newlines"):
         RecordCreateOperation(
             path="/create",
-            records_data=[{"field1": "val1"}],
+            records_data=[{"formKey": "F1", "data": {"field1": "val1"}}],
             email_notify="test@example.com\n",
         )
 
@@ -265,8 +267,35 @@ def test_record_create_operation_schema_validation_failure():
 
         with pytest.raises(ClientError, match="Invalid record data"):
             RecordCreateOperation(
-                path="/create", records_data=[{"invalid": "data"}], schema=schema_mock
+                path="/create",
+                records_data=[{"formKey": "F1", "data": {"invalid": "data"}}],
+                schema=schema_mock,
             )
+
+
+def test_record_create_operation_base_request_validation_without_schema():
+    """Test RecordCreateOperation rejects undeclared keys and non-dict data when schema is None."""
+    with pytest.raises(ValidationError):
+        RecordCreateOperation(
+            path="/create",
+            records_data=[{"undeclaredKey": "val1"}],
+            schema=None,
+        )
+
+    with pytest.raises(ValidationError):
+        RecordCreateOperation(
+            path="/create",
+            records_data=[{"formKey": "F1", "data": "not-a-dict"}],
+            schema=None,
+        )
+
+    skipped_op = RecordCreateOperation(
+        path="/create",
+        records_data=[{"undeclaredKey": "val1"}],
+        schema=None,
+        skip_validation=True,
+    )
+    assert skipped_op.records_data == [{"undeclaredKey": "val1", "data": {}}]
 
 
 @pytest.mark.asyncio
@@ -279,7 +308,7 @@ async def test_record_create_operation_async():
 
     operation = RecordCreateOperation(
         path="/create",
-        records_data=[{"field1": "val1"}],
+        records_data=[{"formKey": "F1", "data": {"field1": "val1"}}],
         email_notify="user@example.com",
     )
 
@@ -288,6 +317,6 @@ async def test_record_create_operation_async():
     assert result == {"status": "created"}
     client.post.assert_called_once_with(
         "/create",
-        json=[{"field1": "val1"}],
+        json=[{"formKey": "F1", "data": {"field1": "val1"}}],
         headers={HEADER_EMAIL_NOTIFY: "user@example.com"},
     )

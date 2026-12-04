@@ -1343,3 +1343,126 @@ def test_sync_preflight_runs_full_scan_on_count_increase_or_local_untimestamped_
         active_records[3] = _null_timestamp_record(3).model_dump(mode="json", by_alias=True)
         loader.sync_records("STUDY", reconcile=True)
         assert [r.record_id for r in loader.get_cached_records("STUDY")] == [1, 3]
+
+
+def test_get_sqlite_connection_skips_redundant_wal_pragma_after_header_persists(
+    tmp_path: Path,
+) -> None:
+    """Subsequent connections skip PRAGMA journal_mode=WAL while recreated DBs re-enable WAL."""
+    import sqlite3
+    from unittest.mock import patch
+
+    db_file = tmp_path / "wal_fastpath" / "records.sqlite3"
+    first_conn = get_sqlite_connection(db_file)
+    try:
+        first_conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        first_conn.commit()
+    finally:
+        first_conn.close()
+
+    real_connect = sqlite3.connect
+    executed_statements: list[str] = []
+
+    def _traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        conn.set_trace_callback(executed_statements.append)
+        return conn
+
+    with patch("imednet.utils.db.sqlite3.connect", side_effect=_traced_connect):
+        second_conn = get_sqlite_connection(db_file)
+        try:
+            mode = str(second_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            assert mode == "wal"
+        finally:
+            second_conn.close()
+
+    assert not any("journal_mode=wal" in stmt.lower() for stmt in executed_statements)
+
+    # Unlinking and recreating the DB file must re-run PRAGMA journal_mode=WAL
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(f"{db_file}{suffix}")
+        if candidate.exists():
+            candidate.unlink()
+
+    recreated_statements: list[str] = []
+
+    def _traced_recreated(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        conn.set_trace_callback(recreated_statements.append)
+        return conn
+
+    with patch("imednet.utils.db.sqlite3.connect", side_effect=_traced_recreated):
+        third_conn = get_sqlite_connection(db_file)
+        try:
+            mode = str(third_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            assert mode == "wal"
+        finally:
+            third_conn.close()
+
+    assert any("journal_mode=wal" in stmt.lower() for stmt in recreated_statements)
+
+
+def test_cached_records_loader_wal_anchor_close_and_gc_emit_no_resource_warnings(
+    tmp_path: Path,
+) -> None:
+    """CachedRecordsLoader closes its WAL anchor cleanly on close(), context exit, and cross-thread GC."""
+    import gc
+    import threading
+    import warnings
+
+    sdk = MagicMock()
+    sdk.get_records.return_value = [_record(1, "2024-01-01 00:00:00+00:00")]
+
+    # Drain any uncollected objects left by earlier tests under Python 3.13 incremental GC.
+    gc.collect()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+
+        with CachedRecordsLoader(sdk, cache_dir=tmp_path / "ctx") as ctx_loader:
+            ctx_loader.sync_records("STUDY", reconcile=False)
+        ctx_loader.close()  # Idempotent second close
+
+        ephemeral_loader: CachedRecordsLoader | None = CachedRecordsLoader(
+            sdk, cache_dir=tmp_path / "gc"
+        )
+        assert ephemeral_loader is not None
+        ephemeral_loader.sync_records("STUDY", reconcile=False)
+        # Simulate external DB replacement while loader is alive
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{ephemeral_loader.db_path}{suffix}")
+            if p.exists():
+                p.unlink()
+        ephemeral_loader._initialise_cache()
+        ephemeral_loader.sync_records("STUDY", reconcile=False)
+        assert [r.record_id for r in ephemeral_loader.get_cached_records("STUDY")] == [1]
+
+        ephemeral_loader = None
+
+        # Verify loaders created on worker threads close cleanly when closed or GC'd on main thread.
+        cross_thread_holder: list[CachedRecordsLoader] = []
+
+        def _worker_create() -> None:
+            worker_sdk = MagicMock()
+            worker_sdk.get_records.return_value = [_record(1, "2024-01-01 00:00:00+00:00")]
+            closed_cross_thread = CachedRecordsLoader(
+                worker_sdk, cache_dir=tmp_path / "worker-close"
+            )
+            closed_cross_thread.sync_records("STUDY", reconcile=False)
+            cross_thread_holder.append(closed_cross_thread)
+
+            gc_cross_thread = CachedRecordsLoader(worker_sdk, cache_dir=tmp_path / "worker-gc")
+            gc_cross_thread.sync_records("STUDY", reconcile=False)
+            # Create an explicit reference cycle so teardown is deferred to main-thread gc.collect()
+            worker_sdk._cycle_ref = gc_cross_thread
+
+        worker = threading.Thread(target=_worker_create)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+
+        cross_thread_holder.pop().close()
+        gc.collect()
+
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == []

@@ -1410,16 +1410,38 @@ def _prepare_records_batch_execution(
     if validate_study_key_fn is not None:
         validate_study_key_fn(study_key)
     schema = options.get("schema")
+    skip_val = options.get("skip_validation", False)
     wait = options.get("wait_for_completion", False)
     timeout = options.get("timeout", 300.0)
     interval = options.get("interval", 5.0)
     resolve_results = options.get("resolve_results", True)
-    normalized = normalize_records_input(records_data, schema=schema, study_key=study_key)
+    from imednet.core.context import extract_sequence_keywords, simulated_record_keywords_context
+
+    sim_kw = extract_sequence_keywords(records_data)
+    normalized = normalize_records_input(
+        records_data,
+        schema=schema,
+        study_key=study_key,
+        skip_validation=skip_val,
+    )
+    chunk_offset = 0
 
     def _submit_chunk(chunk: list[dict[str, Any]]) -> Any:
-        return create_records_fn(
-            study_key, chunk, email_notify=email_notify, schema=schema, skip_validation=True
-        )
+        nonlocal chunk_offset
+        chunk_kw = sim_kw[chunk_offset : chunk_offset + len(chunk)] if sim_kw is not None else None
+        chunk_offset += len(chunk)
+        with simulated_record_keywords_context(chunk_kw):
+            res = create_records_fn(
+                study_key, chunk, email_notify=email_notify, schema=schema, skip_validation=True
+            )
+        if chunk_kw is not None and inspect.isawaitable(res):
+
+            async def _await_chunk(awaitable: Any, bound_kw: list[list[Any] | None]) -> Any:
+                with simulated_record_keywords_context(bound_kw):
+                    return await awaitable
+
+            return _await_chunk(res, chunk_kw)
+        return res
 
     submit_kwargs: dict[str, Any] = {
         "schema": schema,

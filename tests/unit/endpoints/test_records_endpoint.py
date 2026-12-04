@@ -122,11 +122,11 @@ def test_create_sends_headers_and_parses_job(dummy_client, response_factory, mon
 
     monkeypatch.setattr(records.Job, "from_json", staticmethod(fake_from_json))
 
-    res = ep.create("S1", [{"foo": "bar"}], email_notify=True)
+    res = ep.create("S1", [{"formKey": "F1", "data": {"foo": "bar"}}], email_notify=True)
 
     dummy_client.post.assert_called_once_with(
         "/api/v1/edc/studies/S1/records",
-        json=[{"foo": "bar"}],
+        json=[{"formKey": "F1", "data": {"foo": "bar"}}],
         headers={"x-email-notify": "true"},
     )
     assert called["data"] == {"jobId": "1"}

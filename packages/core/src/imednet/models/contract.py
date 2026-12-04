@@ -257,25 +257,16 @@ class ContractBuilder:
         return schema
 
     @classmethod
-    def _extract_schema_ref(cls, schema: Any) -> str | None:
-        """Extract component `$ref` from direct, array, nullable-union, or envelope schemas."""
-        if not isinstance(schema, dict):
-            return None
-        ref_val = schema.get("$ref")
-        if isinstance(ref_val, str):
-            return ref_val
-
-        for combiner in ("allOf", "anyOf", "oneOf"):
-            branches = schema.get(combiner)
-            if isinstance(branches, list):
-                for branch in branches:
-                    found = cls._extract_schema_ref(branch)
-                    if found:
-                        return found
-
+    def _unwrap_wrapper_schema_ref(
+        cls,
+        schema: dict[str, Any],
+        root: dict[str, Any] | None,
+        visited: set[str],
+    ) -> str | None:
+        """Unwrap array items, envelope properties (`data`/`recordData`), or combiner wrappers."""
         schema_type = cls._unwrap_nullable_type(schema.get("type"))
         if schema_type == "array" and isinstance(schema.get("items"), dict):
-            found = cls._extract_schema_ref(schema["items"])
+            found = cls._extract_schema_ref(schema["items"], root, visited)
             if found:
                 return found
 
@@ -283,7 +274,93 @@ class ContractBuilder:
         if isinstance(props, dict):
             for envelope_key in ("data", "recordData"):
                 if envelope_key in props:
-                    found = cls._extract_schema_ref(props[envelope_key])
+                    found = cls._extract_schema_ref(props[envelope_key], root, visited)
+                    if found:
+                        return found
+
+        for combiner in ("allOf", "anyOf", "oneOf"):
+            branches = schema.get(combiner)
+            if isinstance(branches, list):
+                non_null_branches = [
+                    b for b in branches if isinstance(b, dict) and b.get("type") != "null"
+                ]
+                for branch in non_null_branches:
+                    branch_target = branch
+                    branch_visited = visited
+                    branch_ref = branch.get("$ref")
+                    if (
+                        isinstance(branch_ref, str)
+                        and isinstance(root, dict)
+                        and branch_ref.startswith("#/")
+                    ):
+                        if branch_ref in visited:
+                            continue
+                        resolved_branch: Any = root
+                        for part in branch_ref[2:].split("/"):
+                            if isinstance(resolved_branch, dict) and part in resolved_branch:
+                                resolved_branch = resolved_branch[part]
+                            else:
+                                resolved_branch = None
+                                break
+                        if isinstance(resolved_branch, dict):
+                            branch_target = resolved_branch
+                            branch_visited = visited | {branch_ref}
+                    unwrapped = cls._unwrap_wrapper_schema_ref(branch_target, root, branch_visited)
+                    if unwrapped:
+                        return unwrapped
+                if len(non_null_branches) == 1:
+                    found = cls._extract_schema_ref(non_null_branches[0], root, visited)
+                    if found:
+                        return found
+
+        return None
+
+    @classmethod
+    def _extract_schema_ref(
+        cls,
+        schema: Any,
+        root: dict[str, Any] | None = None,
+        seen: set[str] | None = None,
+    ) -> str | None:
+        """Extract component `$ref` from direct, array, nullable-union, or envelope schemas."""
+        if not isinstance(schema, dict):
+            return None
+        visited = set() if seen is None else set(seen)
+
+        ref_val = schema.get("$ref")
+        if isinstance(ref_val, str):
+            if ref_val in visited:
+                return None
+            if isinstance(root, dict) and ref_val.startswith("#/"):
+                target: Any = root
+                for part in ref_val[2:].split("/"):
+                    if isinstance(target, dict) and part in target:
+                        target = target[part]
+                    else:
+                        target = None
+                        break
+                if isinstance(target, dict):
+                    next_visited = visited | {ref_val}
+                    direct_alias = target.get("$ref")
+                    if isinstance(direct_alias, str):
+                        if direct_alias in next_visited:
+                            return ref_val
+                        resolved_alias = cls._extract_schema_ref(target, root, next_visited)
+                        return resolved_alias or ref_val
+                    unwrapped = cls._unwrap_wrapper_schema_ref(target, root, next_visited)
+                    if unwrapped:
+                        return unwrapped
+            return ref_val
+
+        unwrapped = cls._unwrap_wrapper_schema_ref(schema, root, visited)
+        if unwrapped:
+            return unwrapped
+
+        for combiner in ("allOf", "anyOf", "oneOf"):
+            branches = schema.get(combiner)
+            if isinstance(branches, list):
+                for branch in branches:
+                    found = cls._extract_schema_ref(branch, root, visited)
                     if found:
                         return found
         return None
@@ -384,7 +461,7 @@ class ContractBuilder:
                             continue
                         for content_obj in content.values():
                             if isinstance(content_obj, dict):
-                                ref = self._extract_schema_ref(content_obj.get("schema", {}))
+                                ref = self._extract_schema_ref(content_obj.get("schema", {}), data)
                                 if ref:
                                     break
                         if ref:
@@ -396,7 +473,7 @@ class ContractBuilder:
                     if isinstance(req_content, dict):
                         for content_obj in req_content.values():
                             if isinstance(content_obj, dict):
-                                ref = self._extract_schema_ref(content_obj.get("schema", {}))
+                                ref = self._extract_schema_ref(content_obj.get("schema", {}), data)
                                 if ref:
                                     break
 

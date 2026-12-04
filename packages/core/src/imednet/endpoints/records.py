@@ -96,17 +96,30 @@ class RecordsOperationDef:
         Returns:
             The background job for the creation operation.
         """
+        from imednet.core.context import (
+            extract_sequence_keywords,
+            get_simulated_record_keywords_context,
+            simulated_record_keywords_context,
+        )
+
         self._validate_study_key(study_key)  # type: ignore
-        normalized = normalize_records_input(records_data, schema=schema, study_key=study_key)
-        path = self._get_endpoint_path(study_key)  # type: ignore
-        return RecordCreateOperation[Job](
-            path=path,
-            records_data=normalized,
-            email_notify=email_notify,
+        sim_kw = extract_sequence_keywords(records_data) or get_simulated_record_keywords_context()
+        normalized = normalize_records_input(
+            records_data,
             schema=schema,
             study_key=study_key,
             skip_validation=skip_validation,
         )
+        path = self._get_endpoint_path(study_key)  # type: ignore
+        with simulated_record_keywords_context(sim_kw):
+            return RecordCreateOperation[Job](
+                path=path,
+                records_data=normalized,
+                email_notify=email_notify,
+                schema=schema,
+                study_key=study_key,
+                skip_validation=skip_validation,
+            )
 
 
 class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # type: ignore[misc]
