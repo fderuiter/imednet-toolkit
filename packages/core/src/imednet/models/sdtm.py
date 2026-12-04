@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import math
 import re
+import warnings
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
@@ -17,7 +18,7 @@ from collections.abc import (
     Set as AbstractSet,
 )
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from pydantic import BaseModel
@@ -38,6 +39,11 @@ _SDTM_RECORDS_SORT = "subjectKey,asc;recordId,asc"
 _ISO_YEAR_RE = re.compile(r"^\d{4}$")
 _ISO_YEAR_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 _PARTIAL_UNKNOWN_YEAR_RE = re.compile(r"^(\d{4})-(?:UN|UNK|-)", re.IGNORECASE)
+_MM_DD_YYYY_PATTERN = re.compile(
+    r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])-([0-9]{4})"
+    r"(?:[ T]([0-2][0-9]):([0-5][0-9]):([0-5][0-9])(?:\.[0-9]+)?)?"
+    r"(?:Z|[+-][0-9]{2}:?[0-9]{2})?$"
+)
 _NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
 _UNSET_PIPELINE: Any = object()
 
@@ -79,7 +85,10 @@ def _parse_dtc_string(val_str: str) -> tuple[str, int | None]:
     # Try fast ISO datetime parsing (handles YYYY-MM-DDTHH:MM:SS, space-separated, fractional seconds, tz)
     try:
         dt = datetime.fromisoformat(val_str)
-        return dt.isoformat(), dt.year
+        iso_out = dt.isoformat()
+        if val_str[-1] in ("Z", "z") and iso_out.endswith("+00:00"):
+            iso_out = f"{iso_out[:-6]}Z"
+        return iso_out, dt.year
     except ValueError:
         pass
 
@@ -110,10 +119,20 @@ def _parse_dtc_string(val_str: str) -> tuple[str, int | None]:
                 except ValueError:
                     pass
     elif "-" in val_str:
-        if len(val_str) == 10 and val_str[2] == "-" and val_str[5] == "-":
+        mdy_match = _MM_DD_YYYY_PATTERN.match(val_str)
+        if mdy_match:
+            month_s, day_s, year_s = mdy_match.group(1), mdy_match.group(2), mdy_match.group(3)
+            rest = val_str[10:]
             try:
-                parsed_dt = datetime.strptime(val_str, "%m-%d-%Y")
-                return parsed_dt.strftime("%Y-%m-%d"), parsed_dt.year
+                if not rest:
+                    parsed_d = date(int(year_s), int(month_s), int(day_s))
+                    return parsed_d.isoformat(), parsed_d.year
+                iso_cand = f"{year_s}-{month_s}-{day_s}T{rest[1:]}"
+                parsed_dt = datetime.fromisoformat(iso_cand)
+                iso_out = parsed_dt.isoformat()
+                if rest[-1] in ("Z", "z") and iso_out.endswith("+00:00"):
+                    iso_out = f"{iso_out[:-6]}Z"
+                return iso_out, parsed_dt.year
             except ValueError:
                 pass
         elif len(val_str) == 11 and val_str[2] == "-" and val_str[6] == "-":
@@ -187,6 +206,32 @@ def format_iso8601_dtc(
     if not isinstance(val, (list, tuple, dict, set)) and pd is not None and bool(pd.isna(val)):
         return None
     return None if should_redact else str(val)
+
+
+def _format_sdtm_spid(val: Any) -> str | None:
+    """Coerce sponsor-defined identifier (--SPID) values to CDISC character strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        stripped = val.strip()
+        return stripped if stripped else None
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return str(int(val)) if val.is_integer() else str(val)
+    if not isinstance(val, (list, tuple, dict, set)) and pd is not None and bool(pd.isna(val)):
+        return None
+    text = str(val).strip()
+    return text if text else None
+
+
+def _format_sdtm_dvstat(val: Any) -> str | None:
+    """Restrict Events --STAT (DVSTAT) to 'NOT DONE' or None per CDISC SDTM v1.7."""
+    if isinstance(val, str) and val.strip().upper() == "NOT DONE":
+        return "NOT DONE"
+    return None
 
 
 def _format_sdtm_flag(val: Any) -> str | None:
@@ -305,6 +350,67 @@ SDTM_DOMAIN_SPECS: dict[str, dict[str, Any]] = {
         "primary_dtc": "DVSTDTC",
         "topic_vars": ("DVTERM",),
     },
+    "DE": {
+        "domain": "DE",
+        "variables": [
+            "STUDYID",
+            "DOMAIN",
+            "USUBJID",
+            "DESEQ",
+            "DETERM",
+            "DECAT",
+            "DESER",
+            "DESPID",
+            "DESTDTC",
+        ],
+        "aliases": {
+            "DETERM": [
+                "deTerm",
+                "de_term",
+                "DETERM",
+                "determ",
+                "ddTerm",
+                "dd_term",
+                "deficiency_term",
+                "device_deficiency",
+                "term",
+            ],
+            "DECAT": [
+                "deCategory",
+                "de_category",
+                "DECAT",
+                "decat",
+                "ddCategory",
+                "dd_category",
+                "category",
+            ],
+            "DESER": [
+                "deSerious",
+                "de_serious",
+                "DESER",
+                "deser",
+                "ddSerious",
+                "dd_serious",
+                "serious",
+            ],
+            "DESPID": ["deSpid", "de_spid", "DESPID", "despid", "ddSpid", "dd_spid", "spid"],
+            "DESTDTC": [
+                "deDate",
+                "de_date",
+                "DESTDTC",
+                "destdtc",
+                "ddDate",
+                "dd_date",
+                "deficiency_date",
+                "start_date",
+                "date",
+            ],
+        },
+        "flags": {"DESER"},
+        "dtc": {"DESTDTC"},
+        "primary_dtc": "DESTDTC",
+        "topic_vars": ("DETERM",),
+    },
     "DD": {
         "domain": "DD",
         "variables": [
@@ -312,21 +418,42 @@ SDTM_DOMAIN_SPECS: dict[str, dict[str, Any]] = {
             "DOMAIN",
             "USUBJID",
             "DDSEQ",
-            "DDTERM",
-            "DDCAT",
-            "DDSER",
-            "DDSTDTC",
+            "DDTESTCD",
+            "DDTEST",
+            "DDORRES",
+            "DDDTC",
+            "DDSPID",
         ],
         "aliases": {
-            "DDTERM": ["ddTerm", "dd_term", "DDTERM", "ddterm", "deficiency_term", "term"],
-            "DDCAT": ["ddCategory", "dd_category", "DDCAT", "ddcat", "category"],
-            "DDSER": ["ddSerious", "dd_serious", "DDSER", "ddser", "DDSPID", "ddspid", "serious"],
-            "DDSTDTC": ["ddDate", "dd_date", "DDSTDTC", "ddstdtc", "deficiency_date", "date"],
+            "DDTESTCD": [
+                "ddTestCd",
+                "ddTestcd",
+                "dd_test_cd",
+                "dd_testcd",
+                "DDTESTCD",
+                "ddtestcd",
+                "test_code",
+                "test_cd",
+                "testcd",
+            ],
+            "DDTEST": ["ddTest", "dd_test", "DDTEST", "ddtest", "test_name", "test"],
+            "DDORRES": [
+                "ddOrres",
+                "dd_orres",
+                "ddResult",
+                "dd_result",
+                "DDORRES",
+                "ddorres",
+                "result",
+                "value",
+            ],
+            "DDDTC": ["ddDtc", "dd_dtc", "DDDTC", "dddtc", "death_date", "date"],
+            "DDSPID": ["ddSpid", "dd_spid", "DDSPID", "ddspid", "spid"],
         },
-        "flags": {"DDSER"},
-        "dtc": {"DDSTDTC"},
-        "primary_dtc": "DDSTDTC",
-        "topic_vars": ("DDTERM",),
+        "flags": set(),
+        "dtc": {"DDDTC"},
+        "primary_dtc": "DDDTC",
+        "topic_vars": ("DDTESTCD", "DDTEST"),
     },
     "CM": {
         "domain": "CM",
@@ -531,6 +658,31 @@ SDTM_DOMAIN_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
+_LEGACY_DD_DEVICE_SPEC: dict[str, Any] = {
+    "domain": "DD",
+    "variables": [
+        "STUDYID",
+        "DOMAIN",
+        "USUBJID",
+        "DDSEQ",
+        "DDTERM",
+        "DDCAT",
+        "DDSER",
+        "DDSTDTC",
+    ],
+    "aliases": {
+        "DDTERM": ["ddTerm", "dd_term", "DDTERM", "ddterm", "deficiency_term", "term"],
+        "DDCAT": ["ddCategory", "dd_category", "DDCAT", "ddcat", "category"],
+        "DDSER": ["ddSerious", "dd_serious", "DDSER", "ddser", "serious"],
+        "DDSTDTC": ["ddDate", "dd_date", "DDSTDTC", "ddstdtc", "deficiency_date", "date"],
+        "DDSPID": ["ddSpid", "dd_spid", "DDSPID", "ddspid", "spid"],
+    },
+    "flags": {"DDSER"},
+    "dtc": {"DDSTDTC"},
+    "primary_dtc": "DDSTDTC",
+    "topic_vars": ("DDTERM",),
+}
+
 _DOMAIN_NAME_ALIASES: dict[str, str] = {
     "AE": "AE",
     "ADVERSEEVENTS": "AE",
@@ -539,9 +691,14 @@ _DOMAIN_NAME_ALIASES: dict[str, str] = {
     "DV": "DV",
     "PROTOCOLDEVIATIONS": "DV",
     "PROTOCOLDEVIATION": "DV",
+    "DE": "DE",
+    "DEVICEEVENTS": "DE",
+    "DEVICEEVENT": "DE",
+    "DEVICEDEFICIENCIES": "DE",
+    "DEVICEDEFICIENCY": "DE",
     "DD": "DD",
-    "DEVICEDEFICIENCIES": "DD",
-    "DEVICEDEFICIENCY": "DD",
+    "DEATHDETAILS": "DD",
+    "DEATHDETAIL": "DD",
     "CM": "CM",
     "CONCOMITANTMEDICATIONS": "CM",
     "CONMEDS": "CM",
@@ -674,6 +831,9 @@ def normalize_naming_convention(convention: str | None) -> str | None:
 
 
 _SDTM_DOMAIN_NON_ALNUM_RE = re.compile(r"[^A-Z0-9]+")
+_SDTM_FORM_AFFIX_TOKENS: frozenset[str] = frozenset(
+    {"F", "FORM", "FORMS", "CRF", "ECRF", "LOG", "PAGE"}
+)
 
 
 def _match_known_sdtm_domain(text: str | None) -> str:
@@ -688,17 +848,35 @@ def _match_known_sdtm_domain(text: str | None) -> str:
         return _DOMAIN_NAME_ALIASES[compact]
     if compact in SDTM_DOMAIN_SPECS:
         return compact
-    tokens = [tok for tok in _SDTM_DOMAIN_NON_ALNUM_RE.split(upper) if tok and tok != "F"]
-    for tok in tokens:
-        if tok in _DOMAIN_NAME_ALIASES:
-            return _DOMAIN_NAME_ALIASES[tok]
-        if tok in SDTM_DOMAIN_SPECS:
-            return tok
+
+    raw_tokens = [tok for tok in _SDTM_DOMAIN_NON_ALNUM_RE.split(upper) if tok]
+    core_tokens = [
+        tok for tok in raw_tokens if tok not in _SDTM_FORM_AFFIX_TOKENS and not tok.isdigit()
+    ]
+    if not core_tokens:
+        return ""
+
+    joined_core = "".join(core_tokens)
+    if joined_core in _DOMAIN_NAME_ALIASES:
+        return _DOMAIN_NAME_ALIASES[joined_core]
+    if joined_core in SDTM_DOMAIN_SPECS:
+        return joined_core
+
+    if len(core_tokens) == 1:
+        tok = core_tokens[0]
         stripped_digits = tok.rstrip("0123456789")
-        if stripped_digits and stripped_digits in _DOMAIN_NAME_ALIASES:
-            return _DOMAIN_NAME_ALIASES[stripped_digits]
-        if stripped_digits and stripped_digits in SDTM_DOMAIN_SPECS:
-            return stripped_digits
+        if stripped_digits:
+            if stripped_digits in _DOMAIN_NAME_ALIASES:
+                return _DOMAIN_NAME_ALIASES[stripped_digits]
+            if stripped_digits in SDTM_DOMAIN_SPECS:
+                return stripped_digits
+        return ""
+
+    # Multi-token forms only match full multi-letter (>2 char) domain names, never 2-letter codes/aliases.
+    for tok in core_tokens:
+        cand = tok.rstrip("0123456789") or tok
+        if len(cand) > 2 and cand in _DOMAIN_NAME_ALIASES:
+            return _DOMAIN_NAME_ALIASES[cand]
     return ""
 
 
@@ -887,6 +1065,19 @@ def resolve_form_sdtm_domain(
         known = _match_known_sdtm_domain(cand)
         if known:
             return known
+
+    if isinstance(form, BaseModel):
+        model_dom_map = {
+            "AdverseEvent": "AE",
+            "ProtocolDeviation": "DV",
+            "DeviceDeficiency": "DE",
+            "Demographics": "DM",
+            "VitalSign": "VS",
+            "VitalSigns": "VS",
+        }
+        mapped_model_dom = model_dom_map.get(type(form).__name__)
+        if mapped_model_dom:
+            return mapped_model_dom
 
     return fallback
 
@@ -1262,15 +1453,77 @@ def extract_sdtm_composite_key(
     return (str(study_id), dom_str, usubjid_str, seq_col, seq_val)
 
 
-def deduplicate_sdtm_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate transformed SDTM rows by composite key ``(STUDYID, DOMAIN, USUBJID[, <DOM>SEQ])``."""
+def _is_missing_sdtm_value(val: Any) -> bool:
+    """Return True when *val* represents a null/missing scalar in an SDTM row."""
+    if val is None:
+        return True
+    if isinstance(val, float):
+        return math.isnan(val)
+    if isinstance(val, (str, int, bool, list, tuple, dict, set)):
+        return False
+    if pd is not None:
+        if val is pd.NA:
+            return True
+        try:
+            return bool(pd.isna(val))
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def coalesce_sdtm_dm_row(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+    *,
+    prefer_record_id: bool = False,
+) -> dict[str, Any]:
+    """Coalesce non-null Subject attributes across two SDTM ``DM`` row mappings."""
+    merged: dict[str, Any] = {
+        k: (None if _is_missing_sdtm_value(v) else v) for k, v in existing.items()
+    }
+    for k, v in incoming.items():
+        if not _is_missing_sdtm_value(v):
+            merged[k] = v
+        elif k not in merged and (prefer_record_id or k not in {"RECORD_ID", "record_id"}):
+            merged[k] = None
+    return merged
+
+
+def deduplicate_sdtm_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    prefer_record_id: bool = False,
+) -> list[dict[str, Any]]:
+    """Deduplicate transformed SDTM rows and coalesce non-null ``DM`` attributes per Subject."""
     if len(rows) <= 1:
         return list(rows)
     dedup_index: dict[tuple[Any, ...], int] = {}
     ordered_rows: list[dict[str, Any] | None] = []
     for row in rows:
         comp = extract_sdtm_composite_key(row)
-        if comp is None or (comp[1] != "DM" and comp[4] is None):
+        if comp is not None and comp[1] == "DM":
+            dm_key: tuple[Any, ...] = ("__DM__", comp[0], comp[2])
+            if dm_key in dedup_index:
+                prev_idx = dedup_index[dm_key]
+                prev_row = ordered_rows[prev_idx]
+                merged_dm = (
+                    coalesce_sdtm_dm_row(prev_row, row) if prev_row is not None else dict(row)
+                )
+                ordered_rows[prev_idx] = None
+                dedup_index[dm_key] = len(ordered_rows)
+                ordered_rows.append(merged_dm)
+            else:
+                dedup_index[dm_key] = len(ordered_rows)
+                ordered_rows.append(row)
+            continue
+        if prefer_record_id and "RECORD_ID" in row and row.get("RECORD_ID") is not None:
+            rec_key: tuple[Any, ...] = ("__REC__", row.get("STUDYID"), row.get("RECORD_ID"))
+            if rec_key in dedup_index:
+                ordered_rows[dedup_index[rec_key]] = None
+            dedup_index[rec_key] = len(ordered_rows)
+            ordered_rows.append(row)
+            continue
+        if comp is None or comp[4] is None:
             ordered_rows.append(row)
             continue
         if comp in dedup_index:
@@ -1497,11 +1750,20 @@ def _record_id_sort_key(raw_id: Any) -> tuple[int, int, str]:
     return (1, 0, str(raw_id))
 
 
-def _dtc_sort_key(canonical_dtc: str | None) -> tuple[int, str]:
-    """Place present canonical ISO 8601 timestamps before missing values."""
-    if canonical_dtc:
-        return (0, canonical_dtc)
-    return (1, "")
+def _dtc_sort_key(canonical_dtc: str | None) -> tuple[int, str, str]:
+    """Place present canonical ISO 8601 timestamps before missing values using UTC instant order."""
+    if not canonical_dtc:
+        return (1, "", "")
+    if len(canonical_dtc) > 10:
+        try:
+            dt = datetime.fromisoformat(canonical_dtc)
+            if dt.tzinfo is not None:
+                utc_iso = dt.astimezone(UTC).replace(tzinfo=None).isoformat()
+                return (0, utc_iso, canonical_dtc)
+            return (0, dt.isoformat(), canonical_dtc)
+        except ValueError:
+            pass
+    return (0, canonical_dtc, canonical_dtc)
 
 
 def _single_topic_sort_entry(v: Any) -> tuple[int, str]:
@@ -1579,7 +1841,7 @@ class _PreparedSdtmRow:
     """Normalized SDTM row prior to final per-subject sequence number assignment."""
 
     usubjid: str | None
-    sort_key: tuple[tuple[int, str], tuple[tuple[int, str], ...], tuple[int, int, str], int]
+    sort_key: tuple[tuple[int, str, str], tuple[tuple[int, str], ...], tuple[int, int, str], int]
     row: dict[str, Any]
     record_id: Any = None
     record_id_key: str | None = None
@@ -1599,6 +1861,7 @@ class _SdtmNormalizer:
         phi_keys: Iterable[str] | None = None,
         registry: SensitivityRegistry | None = None,
         preserve_record_id: bool = False,
+        _spec_override: Mapping[str, Any] | None = None,
     ) -> None:
         domain_clean = resolve_sdtm_domain(domain)
         self.domain_clean = domain_clean
@@ -1613,7 +1876,9 @@ class _SdtmNormalizer:
         self.include_seq = domain_clean != "DM"
         self.seq_var = f"{domain_clean}SEQ"
 
-        spec = SDTM_DOMAIN_SPECS.get(domain_clean)
+        spec: Mapping[str, Any] | None = (
+            _spec_override if _spec_override is not None else SDTM_DOMAIN_SPECS.get(domain_clean)
+        )
         if spec:
             self.std_vars: list[str] = list(spec["variables"])
             self.alias_map: dict[str, list[str]] = spec["aliases"]
@@ -2004,6 +2269,20 @@ class _SdtmNormalizer:
                     if (should_mask_var and formatted_flag is not None)
                     else formatted_flag
                 )
+            elif var_name == "DVSTAT":
+                formatted_dvstat = _format_sdtm_dvstat(val)
+                row[var_name] = (
+                    _MASKED_SENTINEL
+                    if (should_mask_var and formatted_dvstat is not None)
+                    else formatted_dvstat
+                )
+            elif var_name.endswith("SPID"):
+                formatted_spid = _format_sdtm_spid(val)
+                row[var_name] = (
+                    _MASKED_SENTINEL
+                    if (should_mask_var and formatted_spid is not None)
+                    else formatted_spid
+                )
             elif should_mask_var:
                 row[var_name] = (
                     _MASKED_SENTINEL if (val is not None or found_key is not None) else None
@@ -2048,9 +2327,13 @@ class _SdtmNormalizer:
                         collapsed_phi_keys=self.collapsed_phi_keys,
                     )
             k_lower = k.lower()
-            if "date" in k_lower or "time" in k_lower or "dtc" in k_lower:
+            k_upper = k.upper()
+            if self.domain_clean == "DV" and k_upper == "DVSTAT":
+                row[k] = _format_sdtm_dvstat(extra_val)
+            elif k_upper.endswith("SPID") and len(k_upper) == 6:
+                row[k] = _format_sdtm_spid(extra_val)
+            elif "date" in k_lower or "time" in k_lower or "dtc" in k_lower:
                 formatted_extra_dtc = format_iso8601_dtc(extra_val, mask_phi=False)
-                k_upper = k.upper()
                 if k_upper == self.primary_dtc or (
                     canonical_dtc_for_sort is None
                     and k_upper.endswith("DTC")
@@ -2274,13 +2557,18 @@ class _SdtmNormalizer:
                     record_seqs_has_scoped = True
                 item.row[self.seq_var] = assigned_seq
             if lineage_out is not None and rec_id_key is not None:
-                lineage_out[rec_id_key] = {
+                entry_payload: dict[str, Any] = {
                     "study_id": self.study_key,
                     "domain": self.domain_clean,
                     "usubjid": item.usubjid,
                     "seq_col": self.seq_var if self.include_seq else None,
                     "seq_val": assigned_seq if self.include_seq else None,
                 }
+                if self.domain_clean == "DM":
+                    entry_payload["dm_row"] = {
+                        k: v for k, v in item.row.items() if k != "RECORD_ID"
+                    }
+                lineage_out[rec_id_key] = entry_payload
             rows.append(item.row)
         if self.domain_clean == "DM":
             return deduplicate_sdtm_rows(rows)
@@ -2786,6 +3074,89 @@ def get_sdtm_domain_variables(domain: str) -> list[str]:
     return ["STUDYID", "DOMAIN", "USUBJID", f"{domain_clean}SEQ"]
 
 
+_LEGACY_DD_DEVICE_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "ddterm",
+        "dd_term",
+        "ddcategory",
+        "dd_category",
+        "ddcat",
+        "ddserious",
+        "dd_serious",
+        "ddser",
+        "dddate",
+        "dd_date",
+        "ddstdtc",
+    }
+)
+_FINDINGS_DD_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "ddtestcd",
+        "dd_test_cd",
+        "dd_testcd",
+        "ddtest",
+        "dd_test",
+        "ddorres",
+        "dd_orres",
+        "ddresult",
+        "dd_result",
+        "dddtc",
+        "dd_dtc",
+    }
+)
+
+
+def _resolve_dd_legacy_spec_if_needed(
+    domain: str,
+    records: Sequence[Any],
+    *,
+    include_deleted: bool,
+) -> Mapping[str, Any] | None:
+    """Detect legacy device-deficiency inputs passed to ``domain='DD'`` and emit a deprecation warning."""
+    if not isinstance(domain, str) or domain.strip().upper() != "DD":
+        return None
+    has_legacy_device = False
+    has_spid = False
+    for rec in records:
+        if not include_deleted and _is_deleted_record(rec):
+            continue
+        if type(rec).__name__ == "DeviceDeficiency":
+            has_legacy_device = True
+            continue
+        payload: Mapping[str, Any] | None = None
+        if isinstance(rec, Mapping):
+            rd = rec.get("record_data") or rec.get("recordData")
+            payload = rd if isinstance(rd, Mapping) else rec
+        else:
+            rd_attr = getattr(rec, "record_data", None)
+            if isinstance(rd_attr, Mapping):
+                payload = rd_attr
+            elif isinstance(rec, BaseModel):
+                payload = rec.__dict__
+        if isinstance(payload, Mapping):
+            low_keys = {str(k).lower() for k in payload}
+            if low_keys & _FINDINGS_DD_KEYS_LOWER:
+                return None
+            if low_keys & _LEGACY_DD_DEVICE_KEYS_LOWER:
+                has_legacy_device = True
+            if low_keys & {"ddspid", "dd_spid", "spid"}:
+                has_spid = True
+    if not has_legacy_device:
+        return None
+    warnings.warn(
+        "Passing legacy device deficiency inputs (ddTerm/ddSerious/DeviceDeficiency) to SDTM "
+        "domain 'DD' is deprecated; use domain 'DE' (Device Events) because 'DD' is the Death "
+        "Details Findings domain in CDISC SDTMIG v3.3.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    if has_spid:
+        spec_with_spid = dict(_LEGACY_DD_DEVICE_SPEC)
+        spec_with_spid["variables"] = [*_LEGACY_DD_DEVICE_SPEC["variables"], "DDSPID"]
+        return spec_with_spid
+    return _LEGACY_DD_DEVICE_SPEC
+
+
 def transform_records_to_sdtm_rows(
     records: Iterable[Any],
     domain: str,
@@ -2812,6 +3183,17 @@ def transform_records_to_sdtm_rows(
     ``DM``, and maintains per-``USUBJID`` sequence counters across streaming batches
     when ``seq_counters`` is supplied.
     """
+    records_seq: Iterable[Any] = records
+    spec_override: Mapping[str, Any] | None = None
+    if isinstance(domain, str) and domain.strip().upper() == "DD":
+        materialized = records if isinstance(records, Sequence) else list(records)
+        records_seq = materialized
+        spec_override = _resolve_dd_legacy_spec_if_needed(
+            domain,
+            materialized,
+            include_deleted=include_deleted,
+        )
+
     resolved_pipeline = _resolve_sdtm_pipeline(study_key, pipeline, enrichment_pipeline)
     normalizer = _SdtmNormalizer(
         domain=domain,
@@ -2822,11 +3204,12 @@ def transform_records_to_sdtm_rows(
         phi_keys=phi_keys,
         registry=registry,
         preserve_record_id=preserve_record_id,
+        _spec_override=spec_override,
     )
     counters = seq_counters if seq_counters is not None else {}
 
     grouped: dict[str, list[_PreparedSdtmRow]] = {}
-    for idx, rec in enumerate(records):
+    for idx, rec in enumerate(records_seq):
         prepared = normalizer.prepare_record(rec, idx)
         if prepared is not None:
             grouped.setdefault(prepared.usubjid or "", []).append(prepared)
@@ -2878,6 +3261,17 @@ def transform_records_to_sdtm(
             "'pip install \"imednet[export]\"'."
         )
 
+    records_seq: Iterable[Any] = records
+    spec_override: Mapping[str, Any] | None = None
+    if isinstance(domain, str) and domain.strip().upper() == "DD":
+        materialized = records if isinstance(records, Sequence) else list(records)
+        records_seq = materialized
+        spec_override = _resolve_dd_legacy_spec_if_needed(
+            domain,
+            materialized,
+            include_deleted=include_deleted,
+        )
+
     resolved_pipeline = _resolve_sdtm_pipeline(study_key, pipeline, enrichment_pipeline)
     normalizer = _SdtmNormalizer(
         domain=domain,
@@ -2888,11 +3282,12 @@ def transform_records_to_sdtm(
         phi_keys=phi_keys,
         registry=registry,
         preserve_record_id=preserve_record_id,
+        _spec_override=spec_override,
     )
     counters = seq_counters if seq_counters is not None else {}
 
     grouped: dict[str, list[_PreparedSdtmRow]] = {}
-    for idx, rec in enumerate(records):
+    for idx, rec in enumerate(records_seq):
         prepared = normalizer.prepare_record(rec, idx)
         if prepared is not None:
             grouped.setdefault(prepared.usubjid or "", []).append(prepared)
@@ -2925,6 +3320,7 @@ __all__ = [
     "_iter_sorted_sdtm_frames",
     "async_iter_subject_ordered_sdtm_records",
     "build_form_sdtm_domain_map",
+    "coalesce_sdtm_dm_row",
     "deduplicate_sdtm_rows",
     "extract_record_form_ref",
     "extract_sdtm_composite_key",

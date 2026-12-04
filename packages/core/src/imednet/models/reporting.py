@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from imednet.models.base import ImednetBaseModel
 
@@ -71,19 +71,63 @@ class ProtocolDeviation(ImednetBaseModel):
 
 
 class DeviceDeficiency(ImednetBaseModel):
-    """Canonical CDISC-aligned Device Deficiency (DD) reporting model."""
+    """Canonical CDISC-aligned Device Deficiency (DE; legacy DD) reporting model."""
 
     subject_key: str = Field(..., alias="subjectKey", description="Unique subject identifier")
-    dd_term: str = Field(..., alias="ddTerm", description="Deficiency term (DDTERM)")
-    dd_category: str = Field(..., alias="ddCategory", description="Category of deficiency (DDCAT)")
+    dd_term: str = Field(..., alias="ddTerm", description="Deficiency term (DETERM; legacy DDTERM)")
+    dd_category: str = Field(
+        ..., alias="ddCategory", description="Category of deficiency (DECAT; legacy DDCAT)"
+    )
     dd_serious: bool = Field(
         False,
         alias="ddSerious",
-        description="Serious Adverse Event relation flag (DDSPID)",
+        description="Serious Adverse Event relation flag (DESER; legacy DDSER)",
     )
     dd_date: datetime = Field(
-        ..., alias="ddDate", description="Date/time of deficiency occurrence (DDSTDTC)"
+        ...,
+        alias="ddDate",
+        description="Date/time of deficiency occurrence (DESTDTC; legacy DDSTDTC)",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_de_aliases(cls, values: Any) -> Any:
+        if not isinstance(values, dict):
+            return values
+        mapped = dict(values)
+        alias_pairs = (
+            (("dd_term", "ddTerm"), ("de_term", "deTerm", "DETERM", "DDTERM")),
+            (("dd_category", "ddCategory"), ("de_category", "deCategory", "DECAT", "DDCAT")),
+            (("dd_serious", "ddSerious"), ("de_serious", "deSerious", "DESER", "DDSER")),
+            (("dd_date", "ddDate"), ("de_date", "deDate", "DESTDTC", "DDSTDTC")),
+        )
+        for target_keys, source_keys in alias_pairs:
+            if not any(k in mapped and mapped[k] is not None for k in target_keys):
+                for src_k in source_keys:
+                    if src_k in mapped and mapped[src_k] is not None:
+                        mapped[target_keys[1]] = mapped[src_k]
+                        break
+        return mapped
+
+    @property
+    def de_term(self) -> str:
+        """Canonical DE domain term (DETERM)."""
+        return self.dd_term
+
+    @property
+    def de_category(self) -> str:
+        """Canonical DE domain category (DECAT)."""
+        return self.dd_category
+
+    @property
+    def de_serious(self) -> bool:
+        """Canonical DE domain seriousness flag (DESER)."""
+        return self.dd_serious
+
+    @property
+    def de_date(self) -> datetime:
+        """Canonical DE domain start date/time (DESTDTC)."""
+        return self.dd_date
 
 
 class SubjectLevelAnalysis(ImednetBaseModel):

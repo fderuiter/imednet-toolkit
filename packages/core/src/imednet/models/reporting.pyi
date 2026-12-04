@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from imednet.models.base import ImednetBaseModel
 
@@ -104,16 +104,22 @@ class ProtocolDeviation(ImednetBaseModel):
     ) -> None: ...
 
 class DeviceDeficiency(ImednetBaseModel):
-    """Canonical CDISC-aligned Device Deficiency (DD) reporting model."""
+    """Canonical CDISC-aligned Device Deficiency (DE; legacy DD) reporting model."""
 
     subject_key: str = Field(..., alias="subjectKey", description="Unique subject identifier")
-    dd_term: str = Field(..., alias="ddTerm", description="Deficiency term (DDTERM)")
-    dd_category: str = Field(..., alias="ddCategory", description="Category of deficiency (DDCAT)")
+    dd_term: str = Field(..., alias="ddTerm", description="Deficiency term (DETERM; legacy DDTERM)")
+    dd_category: str = Field(
+        ..., alias="ddCategory", description="Category of deficiency (DECAT; legacy DDCAT)"
+    )
     dd_serious: bool = Field(
-        False, alias="ddSerious", description="Serious Adverse Event relation flag (DDSPID)"
+        False,
+        alias="ddSerious",
+        description="Serious Adverse Event relation flag (DESER; legacy DDSER)",
     )
     dd_date: datetime = Field(
-        ..., alias="ddDate", description="Date/time of deficiency occurrence (DDSTDTC)"
+        ...,
+        alias="ddDate",
+        description="Date/time of deficiency occurrence (DESTDTC; legacy DDSTDTC)",
     )
 
     def __init__(
@@ -130,6 +136,17 @@ class DeviceDeficiency(ImednetBaseModel):
         dd_date: datetime = ...,
         ddDate: datetime = ...,
     ) -> None: ...
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_de_aliases(cls, values: Any) -> Any: ...
+    @property
+    def de_term(self) -> str: ...
+    @property
+    def de_category(self) -> str: ...
+    @property
+    def de_serious(self) -> bool: ...
+    @property
+    def de_date(self) -> datetime: ...
 
 class SubjectLevelAnalysis(ImednetBaseModel):
     """Subject-Level Analysis Dataset (ADSL)."""

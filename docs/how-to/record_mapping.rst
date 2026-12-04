@@ -274,7 +274,7 @@ CDISC SDTM Domain Transformations
 
 Use :func:`~imednet.spi.models.transform_records_to_sdtm_rows` (or
 :func:`~imednet.models.sdtm.transform_records_to_sdtm`) to project clinical
-``Record`` payloads into standardized CDISC SDTM domain rows across all 9
+``Record`` payloads into standardized CDISC SDTM domain rows across all 10
 domains defined in ``SDTM_DOMAIN_SPECS``:
 
 .. list-table:: Supported CDISC SDTM Domains
@@ -289,16 +289,19 @@ domains defined in ``SDTM_DOMAIN_SPECS``:
      - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``AESEQ``, ``AETERM``, ``AEDECOD``, ``AEBODSYS``, ``AESEV``, ``AESER``, ``AESTDTC``, ``AEENDTC``
    * - ``DV``
      - Protocol Deviations
-     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``DVSEQ``, ``DVTERM``, ``DVDECOD``, ``DVCAT``, ``DVSCAT``, ``DVSTDTC``, ``DVENDTC``
+     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``DVSEQ``, ``DVTERM``, ``DVCAT``, ``DVSEV``, ``DVSTDTC``, ``DVSTAT`` (restricted to ``"NOT DONE"`` or ``None`` per CDISC SDTM v1.7 Events ``--STAT``)
+   * - ``DE``
+     - Device Events
+     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``DESEQ``, ``DETERM``, ``DECAT``, ``DESER``, ``DESPID``, ``DESTDTC``
    * - ``DD``
-     - Device Deficiencies
-     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``DDSEQ``, ``DDTERM``, ``DDDECOD``, ``DDCAT``, ``DDSCAT``, ``DDSTDTC``, ``DDENDTC``
+     - Death Details
+     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``DDSEQ``, ``DDTESTCD``, ``DDTEST``, ``DDORRES``, ``DDDTC``, ``DDSPID`` (Findings Death Details per CDISC SDTMIG v3.3; legacy ``ddTerm``/``ddSerious`` device inputs emit a ``DeprecationWarning`` advising ``DE``)
    * - ``CM``
      - Concomitant Medications
      - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``CMSEQ``, ``CMTRT``, ``CMDECOD``, ``CMCAT``, ``CMDOSE``, ``CMDOSU``, ``CMROUTE``, ``CMSTDTC``, ``CMENDTC``
    * - ``DM``
      - Demographics
-     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``SUBJID``, ``SITEID``, ``BRTHDTC`` (4-digit ``YYYY`` or ``None`` under ``mask_phi=True``), ``AGE``, ``AGEU``, ``SEX``, ``RACE``, ``ETHNIC``, ``ARMCD``, ``ARM``, ``COUNTRY`` (omits ``DMSEQ`` per CDISC SDTM)
+     - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``SUBJID``, ``SITEID``, ``BRTHDTC`` (4-digit ``YYYY`` or ``None`` under ``mask_phi=True``), ``AGE``, ``AGEU``, ``SEX``, ``RACE``, ``ETHNIC``, ``ARMCD``, ``ARM``, ``COUNTRY`` (omits ``DMSEQ`` per CDISC SDTM and coalesces non-null Subject attributes per ``(STUDYID, USUBJID)`` after PHI redaction)
    * - ``VS``
      - Vital Signs
      - ``STUDYID``, ``DOMAIN``, ``USUBJID``, ``VSSEQ``, ``VSTESTCD``, ``VSTEST``, ``VSORRES``, ``VSORRESU``, ``VSSTRESC``, ``VSSTRESN``, ``VSSTRESU``, ``VSPOS``, ``VSDTC``, ``VISIT``, ``VISITNUM``
@@ -329,7 +332,7 @@ for SDTM projection, readiness gating, and field naming:
   via :func:`~imednet.spi.models.transform_records_to_sdtm_rows` (automatically
   enabled when ``sdtm_domain`` is set).
 * ``sdtm_domain`` — target 2-character SDTM domain code (``"AE"``, ``"DV"``,
-  ``"DD"``, ``"CM"``, ``"DM"``, ``"VS"``, ``"LB"``, ``"EX"``, or ``"MH"``).
+  ``"DE"``, ``"DD"``, ``"CM"``, ``"DM"``, ``"VS"``, ``"LB"``, ``"EX"``, or ``"MH"``).
 * ``standards_profile`` — ``"general"``, ``"drug"``, ``"device"``, or a custom
   :class:`~imednet.models.standards.StandardsProfile` evaluated before sink
   writes.
