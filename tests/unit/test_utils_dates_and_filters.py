@@ -705,3 +705,192 @@ def test_duplicate_and_attribute_normalization_across_casing_and_syntax() -> Non
     validate_record_filter("age>=18;AGE<=65")
     with pytest.raises(ValueError, match="Duplicate filter attribute 'AGE'"):
         validate_record_filter("AGE>=18;AGE<=65")
+
+
+def test_word_connectors_and_or_quote_aware_and_operatorless_rejection() -> None:
+    """Req 1, 2, 3 & AC 2: word connectors pass validators while operator-less clauses fail."""
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock
+
+    from imednet.endpoints.records import RecordsEndpoint
+    from imednet.models.records import Record
+    from imednet.utils._revision_filters import split_revision_date_bounds
+    from imednet.utils.filters import (
+        normalize_filter_connectors,
+        split_query_status_filters,
+        validate_connector_exclusivity,
+        validate_filter_syntax,
+        validate_record_filter,
+    )
+
+    and_built = build_filter_string(
+        {"form_key": "DM", "record_id": (">=", 10)},
+        and_connector=" and ",
+        model=Record,
+    )
+    assert and_built == "formKey==DM and recordId>=10"
+    validate_filter_syntax(and_built)
+    validate_record_filter(and_built)
+
+    or_built = build_filter_string(
+        {"form_key": ["DM", "VS"]},
+        or_connector=" or ",
+        model=Record,
+    )
+    assert or_built == "formKey==DM or formKey==VS"
+    validate_filter_syntax(or_built)
+    validate_record_filter(or_built)
+
+    rev_built = build_filter_string(
+        {
+            "form_key": "DM",
+            "date_created": (">=", datetime(2026, 1, 10, 0, 0, tzinfo=UTC)),
+        },
+        and_connector=" and ",
+    )
+    upstream_dict, local_bounds = split_revision_date_bounds(
+        {"filter": rev_built},
+        end_date=datetime(2026, 1, 15, 23, 59, 59, tzinfo=UTC),
+    )
+    assert upstream_dict == {"filter": "formKey==DM;dateCreated>=2026-01-10T00:00:00Z"}
+    assert local_bounds == [
+        ("date_created", ">=", "2026-01-10T00:00:00Z"),
+        ("date_created", "<=", "2026-01-15T23:59:59Z"),
+    ]
+
+    ep = RecordsEndpoint(MagicMock())
+    state = ep._resolve_params("STUDY", {"filter": and_built}, {})
+    assert state.params["filter"] == "formKey==DM;recordId>=10"
+    state_or = ep._resolve_params("STUDY", {"filter": or_built}, {})
+    assert state_or.params["filter"] == "formKey==DM,formKey==VS"
+
+    # Quoted 'and'/'or' remain literal values
+    quoted = 'AETERM==" nausea and vomiting " and AESER=="yes or no"'
+    validate_record_filter(quoted)
+    assert (
+        normalize_filter_connectors(quoted) == 'AETERM==" nausea and vomiting ";AESER=="yes or no"'
+    )
+
+    # Mixed AND/OR connectors and intra-clause whitespace fail
+    for bad in (
+        "formKey==DM and recordId==1,recordId==2",
+        "formKey==DM or formKey==VS;recordId==1",
+        "formKey==DM and recordId==1 or subjectKey==S1",
+        "formKey == DM",
+        "recordId",
+        "formKey==DM;recordId",
+    ):
+        with pytest.raises(ValueError):
+            validate_filter_syntax(bad)
+        with pytest.raises(ValueError):
+            validate_record_filter(bad)
+
+    with pytest.raises(ValueError, match="missing comparison operator"):
+        split_query_status_filters({"filter": "recordId"})
+    with pytest.raises(ValueError, match="missing comparison operator"):
+        split_revision_date_bounds({"filter": "recordId"})
+
+    # Standalone 'none' bypass remains intact
+    for none_token in ("none", "NONE", "  none  "):
+        validate_connector_exclusivity(none_token)
+        validate_filter_syntax(none_token)
+        validate_record_filter(none_token)
+
+
+def test_compile_sort_parameter_normalization_repeated_and_errors() -> None:
+    """Req 4 & 5: compile_sort_parameter normalizes snake_case, emits repeated sorts, and rejects bad keys."""
+    from imednet.endpoints.records import RecordsEndpoint
+    from imednet.endpoints.visits import VisitsEndpoint
+    from imednet.errors.validation import ConfigurationError
+    from imednet.models.sdtm import _SDTM_RECORDS_SORT
+    from imednet.utils.filters import compile_sort_parameter
+
+    assert (
+        compile_sort_parameter(
+            "subject_key,DESC",
+            sort_attributes=RecordsEndpoint.SORT_ATTRIBUTES,
+            allow_record_data=True,
+        )
+        == "subjectKey,desc"
+    )
+    assert (
+        compile_sort_parameter(
+            "record_data.V_AGE,ASC",
+            sort_attributes=RecordsEndpoint.SORT_ATTRIBUTES,
+            allow_record_data=True,
+        )
+        == "recordData.V_AGE,asc"
+    )
+    assert compile_sort_parameter(
+        _SDTM_RECORDS_SORT,
+        sort_attributes=RecordsEndpoint.SORT_ATTRIBUTES,
+        allow_record_data=True,
+    ) == ["subjectKey,asc", "recordId,asc"]
+
+    for invalid_sort in (
+        "",
+        "   ",
+        "recordId",
+        "recordId:asc",
+        "recordId,sideways",
+        "nonExistentField,asc",
+        "recordData.,asc",
+    ):
+        with pytest.raises(ConfigurationError):
+            compile_sort_parameter(
+                invalid_sort,
+                sort_attributes=RecordsEndpoint.SORT_ATTRIBUTES,
+                allow_record_data=True,
+            )
+
+    with pytest.raises(ConfigurationError):
+        compile_sort_parameter(
+            "recordData.V_AGE,asc",
+            sort_attributes=VisitsEndpoint.SORT_ATTRIBUTES,
+            allow_record_data=False,
+        )
+
+
+def test_attribute_date_compilation_utc_and_visit_schedule() -> None:
+    """Req 6 & Constraint 2: model-less dates stay YYYY-MM-DD while UTC and Visit rules enforce strict formats."""
+    from datetime import UTC, date, datetime
+
+    from imednet.models.records import Record
+    from imednet.models.visits import Visit
+    from imednet.utils.filters import compile_raw_filter_expression
+
+    # Model-less non-UTC attributes retain YYYY-MM-DD formatting
+    assert build_filter_string({"custom_date": date(2026, 1, 10)}) == "customDate==2026-01-10"
+
+    # Canonical UTC attributes expand date bounds and reject partial years
+    assert (
+        build_filter_string(
+            {
+                "date_created": date(2026, 1, 10),
+                "last_updated": ("<=", date(2026, 1, 15)),
+            },
+            model=Record,
+        )
+        == "dateCreated==2026-01-10T00:00:00Z;lastUpdated<=2026-01-15T23:59:59Z"
+    )
+    with pytest.raises(ValueError, match="Partial-year"):
+        compile_raw_filter_expression("dateCreated>2018", model=Record)
+
+    # Visit schedule attributes emit YYYY-MM-DD for date or midnight datetime and reject non-midnight
+    assert (
+        build_filter_string(
+            {
+                "start_date": datetime(2026, 1, 10, 0, 0, tzinfo=UTC),
+                "due_date": date(2026, 1, 20),
+            },
+            model=Visit,
+        )
+        == "startDate==2026-01-10;dueDate==2026-01-20"
+    )
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        build_filter_string(
+            {"start_date": datetime(2026, 1, 10, 14, 30, tzinfo=UTC)},
+            model=Visit,
+        )
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        compile_raw_filter_expression("visitDate==2026-01-10T14:30:00Z", model=Visit)

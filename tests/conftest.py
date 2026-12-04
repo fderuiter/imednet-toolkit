@@ -380,9 +380,11 @@ def patch_build_filter(monkeypatch):
         """
         captured = {}
 
-        def fake(filters):
+        def fake(filters, **kwargs):
             """Fake filter builder that captures filters and returns a constant."""
             captured["filters"] = filters
+            if kwargs:
+                captured.update(kwargs)
             return "FILTERED"
 
         if hasattr(module, "build_filter_string"):

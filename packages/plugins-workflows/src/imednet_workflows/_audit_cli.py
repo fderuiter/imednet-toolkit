@@ -32,6 +32,7 @@ from imednet.spi.cli import (
 from imednet.spi.utils import (
     REVISION_DATE_ATTRIBUTES,
     build_study_sensitivity_registry,
+    compile_sort_parameter,
     normalize_utc_timestamp_bound,
     redact_sensitive_text,
     sanitize_csv_formula,
@@ -162,10 +163,23 @@ def setup_audit_parsers(
             disallow_study_key=True,
             multi_bound_attributes=REVISION_DATE_ATTRIBUTES,
         )
-        effective_sort = (
+        raw_effective_sort = (
             sort if sort is not None else ("recordRevision,asc" if validate_chain else None)
         )
-        sort_kwargs: dict[str, Any] = {"sort": effective_sort} if effective_sort else {}
+        compiled_sort: str | list[str] | None = None
+        if raw_effective_sort is not None:
+            try:
+                compiled_sort = compile_sort_parameter(raw_effective_sort, model=RecordRevision)
+            except ValueError as exc:
+                sanitized_err = redact_cli_secrets(
+                    sanitize_diagnostic_text(
+                        redact_sensitive_text(str(exc), registry=study_reg),
+                        registry=study_reg,
+                    )
+                )
+                print_error(f"Error: {sanitized_err}")
+                sys.exit(1)
+        sort_kwargs: dict[str, Any] = {"sort": compiled_sort} if compiled_sort is not None else {}
 
         workflow = resolve_attr("DataExtractionWorkflow")(sdk)
         if resolved_format == "json" or is_json_output_mode() or output:
@@ -301,6 +315,22 @@ def setup_audit_parsers(
             sys.exit(1)
 
         from imednet.spi.models import RecordRevision
+
+        if args.sort is not None:
+            if not args.sort.strip():
+                print_error("Error: --sort cannot be empty.")
+                sys.exit(1)
+            try:
+                compile_sort_parameter(args.sort, model=RecordRevision)
+            except ValueError as exc:
+                sanitized_err = redact_cli_secrets(
+                    sanitize_diagnostic_text(
+                        redact_sensitive_text(str(exc), registry=study_reg),
+                        registry=study_reg,
+                    )
+                )
+                print_error(f"Error: {sanitized_err}")
+                sys.exit(1)
 
         parse_filter_args(
             args.filter,

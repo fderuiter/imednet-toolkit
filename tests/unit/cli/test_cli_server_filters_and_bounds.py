@@ -212,7 +212,12 @@ def test_all_eleven_filterable_list_commands_accept_filter_sort_limit_and_all(
 
     assert route.call_count == 1
     params = dict(route.calls[0].request.url.params)
-    assert params["filter"] == filter_expr
+    expected_filter = (
+        "studyKey==S1,lastUpdated>=2025-01-01T00:00:00Z"
+        if not needs_study
+        else "lastUpdated>=2025-01-01T00:00:00Z,lastUpdated<=2025-12-31T23:59:59Z"
+    )
+    assert params["filter"] == expected_filter
     assert params["sort"] == "lastUpdated,asc"
     assert params["size"] == "25"
     assert params["page"] == "0"
@@ -1250,3 +1255,72 @@ def test_records_list_rejects_duplicate_and_attributes_in_preflight(
     captured = capfd.readouterr()
     assert captured.out == ""
     assert "Duplicate filter attribute 'recordId'" in captured.err
+
+
+def test_cli_sort_validation_word_connectors_and_secret_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Req 1, 5 & Constraint 5: CLI validates --sort in preflight, emits repeated sort, and redacts secrets."""
+    from imednet.core.context import _active_security_key
+    from imednet.simulation import SimulationTransport, reset_default_simulation_state
+
+    # Preflight --sort error exits 1 without calling get_sdk and redacts active security key
+    secret_val = "super-secret-clinical-key-999"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", secret_val)
+    token = _active_security_key.set(secret_val)
+    mock_get_sdk = MagicMock(side_effect=AssertionError("get_sdk must not be called in preflight"))
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", mock_get_sdk)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.app(["records", "list", "STUDY", "--sort", f"{secret_val},sideways"])
+        assert exc_info.value.code == 1
+        mock_get_sdk.assert_not_called()
+        err = capfd.readouterr().err
+        assert secret_val not in err
+
+        with pytest.raises(SystemExit) as phi_exc:
+            cli.app(["records", "list", "STUDY", "-f", "ssn==123-45-6789"])
+        assert phi_exc.value.code == 1
+        phi_err = capfd.readouterr().err
+        assert "123-45-6789" not in phi_err
+        assert "***MASKED***" in phi_err
+    finally:
+        _active_security_key.reset(token)
+
+    # Multi-property --sort and word-connected filters emit canonical wire parameters
+    reset_default_simulation_state()
+    monkeypatch.undo()
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    seen_params: list[httpx.QueryParams] = []
+    orig_handle = SimulationTransport.handle_request
+
+    def _spy(self: SimulationTransport, request: httpx.Request) -> httpx.Response:
+        seen_params.append(request.url.params)
+        return orig_handle(self, request)
+
+    with patch.object(SimulationTransport, "handle_request", _spy):
+        cli.app(
+            [
+                "records",
+                "list",
+                "STUDY",
+                "-f",
+                "form_key==F_DM and record_id>=600",
+                "--record-data-filter",
+                "V_AGE>=30 or V_AGE<=20",
+                "--sort",
+                "subject_key,asc;record_data.V_AGE,desc",
+                "--format",
+                "json",
+            ]
+        )
+
+    capfd.readouterr()
+    assert len(seen_params) == 1
+    assert seen_params[0].get("filter") == "formKey==F_DM;recordId>=600"
+    assert seen_params[0].get("recordDataFilter") == "V_AGE>=30,V_AGE<=20"
+    assert seen_params[0].get_list("sort") == ["subjectKey,asc", "recordData.V_AGE,desc"]

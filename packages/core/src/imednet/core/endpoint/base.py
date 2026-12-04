@@ -34,7 +34,11 @@ from imednet.utils.filters import (
     _camel_to_snake,
     _snake_to_camel,
     build_filter_string,
+    compile_raw_filter_expression,
+    compile_sort_parameter,
+    derive_model_sort_attributes,
     extract_filter_attributes,
+    normalize_filter_connectors,
     validate_filter_key,
     validate_filter_syntax,
     validate_record_filter,
@@ -168,6 +172,18 @@ class _ListEndpointBase(GenericEndpoint[T]):
     PARAM_PROCESSOR_CLS: type[ParamProcessor] = DefaultParamProcessor
     STUDY_KEY_STRATEGY: StudyKeyStrategy | None = None
     FILTER_ATTRIBUTES: frozenset[str] | None = None
+    LOCAL_FILTER_ATTRIBUTES: frozenset[str] | None = None
+    SORT_ATTRIBUTES: frozenset[str] | None = None
+    ALLOW_RECORD_DATA_SORT: bool = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        model_cls = getattr(cls, "MODEL", None)
+        if cls.SORT_ATTRIBUTES is None and isinstance(model_cls, type):
+            cls.SORT_ATTRIBUTES = derive_model_sort_attributes(
+                model_cls,
+                local_attributes=cls.LOCAL_FILTER_ATTRIBUTES,
+            )
 
     @property
     def study_key_strategy(self) -> StudyKeyStrategy:
@@ -256,39 +272,49 @@ class _ListEndpointBase(GenericEndpoint[T]):
 
         other_filters = {k: v for k, v in processed_filters.items() if k != "studyKey"}
 
+        raw_model = getattr(self, "MODEL", None)
+        model_cls = raw_model if isinstance(raw_model, type) else None
         raw_filter = extra_params.get("filter") if extra_params else None
+        compiled_raw_filter: str | None = None
         if raw_filter is not None:
-            if self.FILTER_ATTRIBUTES is not None and not self.FILTER_ATTRIBUTES:
-                validate_filter_syntax(raw_filter)
-                extracted = extract_filter_attributes(raw_filter)
-                if extracted:
-                    self._validate_filter_attributes(extracted, normalize_snake=False)
-                raise ConfigurationError(
-                    f"Unsupported filter attribute(s) for {self.__class__.__name__}: "
-                    "filter. Allowed filter attributes: none."
-                )
-            validate_filter_syntax(raw_filter)
-            self._validate_filter_attributes(
-                extract_filter_attributes(raw_filter),
-                normalize_snake=False,
+            is_blank_or_none = isinstance(raw_filter, str) and (
+                not raw_filter.strip() or raw_filter.strip().lower() == "none"
             )
+            if not is_blank_or_none:
+                if self.FILTER_ATTRIBUTES is not None and not self.FILTER_ATTRIBUTES:
+                    validate_filter_syntax(raw_filter)
+                    extracted = extract_filter_attributes(raw_filter)
+                    if extracted:
+                        self._validate_filter_attributes(extracted, normalize_snake=False)
+                    raise ConfigurationError(
+                        f"Unsupported filter attribute(s) for {self.__class__.__name__}: "
+                        "filter. Allowed filter attributes: none."
+                    )
+                validate_filter_syntax(raw_filter)
+                self._validate_filter_attributes(
+                    extract_filter_attributes(raw_filter),
+                    normalize_snake=False,
+                )
+                compiled_raw_filter = compile_raw_filter_expression(
+                    raw_filter,
+                    model=model_cls,
+                )
 
         params: dict[str, Any] = {}
         if extra_params:
             params.update(extra_params)
+        params.pop("filter", None)
 
         if processed_filters:
-            built_filter = build_filter_string(processed_filters)
-            if (
-                isinstance(raw_filter, str)
-                and raw_filter.strip()
-                and raw_filter.strip().lower() != "none"
-            ):
-                combined_filter = f"{raw_filter};{built_filter}"
+            built_filter = build_filter_string(processed_filters, model=model_cls)
+            if compiled_raw_filter:
+                combined_filter = f"{compiled_raw_filter};{built_filter}"
                 validate_filter_syntax(combined_filter)
                 params["filter"] = combined_filter
-            else:
+            elif built_filter:
                 params["filter"] = built_filter
+        elif compiled_raw_filter:
+            params["filter"] = compiled_raw_filter
 
         if "size" in params and params["size"] is not None:
             from imednet.core.paginator import _parse_int_param
@@ -298,11 +324,32 @@ class _ListEndpointBase(GenericEndpoint[T]):
                 raise ValueError(f"size must be a positive integer, got {raw_size}")
             params["size"] = min(raw_size, LARGE_PAGE_SIZE)
 
+        if "sort" in params and params["sort"] is not None:
+            params["sort"] = compile_sort_parameter(
+                params["sort"],
+                sort_attributes=self.SORT_ATTRIBUTES,
+                model=model_cls,
+                allow_record_data=self.ALLOW_RECORD_DATA_SORT,
+                endpoint_name=self.__class__.__name__,
+            )
+
         record_data_filter = params.get("recordDataFilter")
         if record_data_filter is None:
             record_data_filter = params.get("record_data_filter")
         if record_data_filter is not None:
             validate_record_filter(record_data_filter)
+            if isinstance(record_data_filter, str):
+                stripped_rdf = record_data_filter.strip()
+                if stripped_rdf.lower() == "none":
+                    normalized_rdf = stripped_rdf
+                elif stripped_rdf:
+                    normalized_rdf = normalize_filter_connectors(stripped_rdf)
+                else:
+                    normalized_rdf = record_data_filter
+                if "recordDataFilter" in params:
+                    params["recordDataFilter"] = normalized_rdf
+                elif "record_data_filter" in params:
+                    params["record_data_filter"] = normalized_rdf
 
         return ParamState(study=study, params=params, other_filters=other_filters)
 
