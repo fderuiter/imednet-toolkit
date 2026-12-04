@@ -1801,21 +1801,19 @@ def build_dataset_json_bundle(
                 if domain_seq_counters is not None
                 else seq_counters
             )
-            sdtm_rows = deduplicate_sdtm_rows(
-                transform_records_to_sdtm_rows(
-                    dom_recs,
-                    domain=dom,
-                    study_key=study_key,
-                    include_deleted=include_deleted,
-                    mask_phi=mask_phi,
-                    seq_counters=dom_counters,
-                    seq_overrides=seq_overrides,
-                    lineage_out=lineage_out,
-                    phi_keys=effective_phi_keys,
-                    registry=reg,
-                    enrichment_pipeline=effective_pipeline,
-                    preserve_record_id=preserve_record_id,
-                )
+            sdtm_rows = transform_records_to_sdtm_rows(
+                dom_recs,
+                domain=dom,
+                study_key=study_key,
+                include_deleted=include_deleted,
+                mask_phi=mask_phi,
+                seq_counters=dom_counters,
+                seq_overrides=seq_overrides,
+                lineage_out=lineage_out,
+                phi_keys=effective_phi_keys,
+                registry=reg,
+                enrichment_pipeline=effective_pipeline,
+                preserve_record_id=preserve_record_id,
             )
             columns: list[str] = list(get_sdtm_domain_variables(dom))
             if preserve_record_id and "RECORD_ID" not in columns:
@@ -1842,7 +1840,7 @@ def build_dataset_json_bundle(
                         as_sdtm=True,
                     )
                 processed_rows.append(clean_row)
-            processed_rows = deduplicate_sdtm_rows(processed_rows)
+            processed_rows = deduplicate_sdtm_rows(processed_rows, prefer_record_id=True)
 
             seq_col = f"{dom}SEQ"
             processed_rows.sort(

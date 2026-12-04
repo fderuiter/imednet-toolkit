@@ -10,7 +10,7 @@ import os
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import NonCallableMock
 
 from imednet.core.context import sdk_governance_context
@@ -45,7 +45,9 @@ from imednet.integrations.enrichment import (
 )
 from imednet.integrations.sink_base import (
     ExportSink,
+    SdtmLineageSession,
     SinkConfig,
+    _get_or_create_sdtm_lineage_session,
     apply_quality_gate,
     commit_sdtm_lineage,
     deduplicate_sdtm_rows,
@@ -771,6 +773,8 @@ def _merge_dataset_json_envelopes(
     *,
     voided_record_ids: set[str],
     voided_sdtm_keys: set[tuple[Any, ...]],
+    recomputed_dm_rows: Sequence[Mapping[str, Any]] | None = None,
+    authoritative_dm_subjects: Collection[tuple[str, str]] | None = None,
     creation_datetime_override: str | None = None,
     file_oid_override: str | None = None,
 ) -> DatasetJsonEnvelope:
@@ -784,6 +788,31 @@ def _merge_dataset_json_envelopes(
     if delta_env is not None:
         delta_col_names = [col.name for col in delta_env.columns]
         delta_rows = [dict(zip(delta_col_names, row, strict=False)) for row in delta_env.rows]
+
+    is_dm_envelope = prior_env.name.strip().upper() == "DM"
+    if is_dm_envelope and recomputed_dm_rows:
+        recomputed_by_subj: dict[tuple[str, str], dict[str, Any]] = {}
+        for r_dm in recomputed_dm_rows:
+            st_val = str(r_dm.get("STUDYID") or "").strip()
+            usub_val = str(r_dm.get("USUBJID") or "").strip()
+            if st_val and usub_val:
+                recomputed_by_subj[(st_val, usub_val)] = dict(r_dm)
+        updated_delta: list[dict[str, Any]] = []
+        seen_recomputed: set[tuple[str, str]] = set()
+        for d_row in delta_rows:
+            d_key = (
+                str(d_row.get("STUDYID") or "").strip(),
+                str(d_row.get("USUBJID") or "").strip(),
+            )
+            if d_key in recomputed_by_subj:
+                updated_delta.append(recomputed_by_subj[d_key])
+                seen_recomputed.add(d_key)
+            else:
+                updated_delta.append(d_row)
+        for r_key, r_dict in recomputed_by_subj.items():
+            if r_key not in seen_recomputed:
+                updated_delta.append(r_dict)
+        delta_rows = updated_delta
 
     def _row_rec_id(row: Mapping[str, Any]) -> str | None:
         for k in ("recordId", "record_id", "RECORD_ID"):
@@ -808,9 +837,16 @@ def _merge_dataset_json_envelopes(
     superseded_ids = {
         rid for r in delta_rows if (rid := _row_rec_id(r)) is not None
     } | voided_record_ids
-    superseded_sdtm = {
-        sig for r in delta_rows if (sig := _row_sdtm_sig(r)) is not None
-    } | voided_sdtm_keys
+    auth_dm_sigs = {
+        (str(st_id), "DM", str(usubjid), None, None)
+        for st_id, usubjid in (authoritative_dm_subjects or ())
+    }
+    if is_dm_envelope:
+        superseded_sdtm = voided_sdtm_keys | auth_dm_sigs
+    else:
+        superseded_sdtm = {
+            sig for r in delta_rows if (sig := _row_sdtm_sig(r)) is not None
+        } | voided_sdtm_keys
 
     kept_prior: list[dict[str, Any]] = []
     for prow in prior_rows:
@@ -823,8 +859,8 @@ def _merge_dataset_json_envelopes(
         kept_prior.append(prow)
 
     combined_rows = [*kept_prior, *delta_rows]
-    if prior_env.name.strip().upper() == "DM":
-        combined_rows = deduplicate_sdtm_rows(combined_rows)
+    if is_dm_envelope:
+        combined_rows = deduplicate_sdtm_rows(combined_rows, prefer_record_id=True)
 
     unified_cols_by_name: dict[str, DatasetJsonColumn] = {
         col.name: col for col in prior_env.columns if col.name != "ITEMGROUPDATASEQ"
@@ -849,6 +885,24 @@ def _merge_dataset_json_envelopes(
                     displayFormat=base_col.display_format,
                     keySequence=base_col.key_sequence,
                 )
+    if is_dm_envelope and recomputed_dm_rows:
+        for r_dm in recomputed_dm_rows:
+            for col_name, cell_val in r_dm.items():
+                if col_name == "ITEMGROUPDATASEQ" or col_name in unified_cols_by_name:
+                    continue
+                inferred_dtype: Literal["integer", "string"] = (
+                    "integer"
+                    if col_name in {"AGE", "RECORD_ID"}
+                    or (isinstance(cell_val, int) and not isinstance(cell_val, bool))
+                    else "string"
+                )
+                unified_cols_by_name[col_name] = DatasetJsonColumn(
+                    itemOID=f"IT.DM.{col_name}",
+                    name=col_name,
+                    label=col_name,
+                    dataType=inferred_dtype,
+                )
+                ordered_names.append(col_name)
 
     final_cols = tuple(unified_cols_by_name[n] for n in ordered_names)
 
@@ -1013,6 +1067,8 @@ class _DatasetJsonSink(ExportSink):
                     study_key=self._study_key,
                     sdtm_domain=self.config.sdtm_domain,
                 ):
+                    if str(entry.get("domain") or "").strip().upper() == "DM":
+                        continue
                     sig = (
                         entry.get("study_id"),
                         entry.get("domain"),
@@ -1072,6 +1128,7 @@ class _DatasetJsonSink(ExportSink):
 
             domain_seq_counters: dict[str, dict[str, int]] | None = None
             seq_overrides: dict[str, int] | None = None
+            sdtm_session: SdtmLineageSession | None = None
             lineage_updates: dict[str, dict[str, Any]] = {}
 
             if effective_sdtm:
@@ -1084,23 +1141,60 @@ class _DatasetJsonSink(ExportSink):
                     self,
                     study_key=self._study_key,
                 )
+                sdtm_session = _get_or_create_sdtm_lineage_session(
+                    self,
+                    study_key=self._study_key,
+                )[0]
                 if self._voided_records:
-                    for entry in resolve_voided_sdtm_keys(
+                    passthrough_voided, fully_voided_dm = sdtm_session.reconcile_voided_dm(
                         self._voided_records,
-                        self,
                         study_key=self._study_key,
                         sdtm_domain=self.config.sdtm_domain,
                         form_domain_map=form_domain_map,
-                    ):
-                        self._voided_sdtm_keys.add(
-                            (
-                                entry.get("study_id"),
-                                entry.get("domain"),
-                                entry.get("usubjid"),
-                                entry.get("seq_col"),
-                                entry.get("seq_val"),
+                    )
+                    for st_id, usubjid in fully_voided_dm:
+                        self._voided_sdtm_keys.add((st_id, "DM", usubjid, None, None))
+                    if passthrough_voided:
+                        for entry in resolve_voided_sdtm_keys(
+                            passthrough_voided,
+                            self,
+                            study_key=self._study_key,
+                            sdtm_domain=self.config.sdtm_domain,
+                            form_domain_map=form_domain_map,
+                        ):
+                            self._voided_sdtm_keys.add(
+                                (
+                                    entry.get("study_id"),
+                                    entry.get("domain"),
+                                    entry.get("usubjid"),
+                                    entry.get("seq_col"),
+                                    entry.get("seq_val"),
+                                )
                             )
-                        )
+
+            def _finalize_dm_session() -> tuple[
+                list[dict[str, Any]],
+                set[tuple[str, str]],
+                dict[str, dict[str, Any] | None],
+            ]:
+                if not effective_sdtm or sdtm_session is None:
+                    return [], set(), {}
+                if lineage_updates:
+                    sdtm_session.stage_dm_rows([], lineage_entries=lineage_updates)
+                if not sdtm_session.has_pending_dm_work():
+                    return (
+                        [],
+                        set(),
+                        {k: dict(v) for k, v in lineage_updates.items()},
+                    )
+                dm_rows, dm_mutations, auth_subjs = sdtm_session.flush_dm_rows(
+                    preserve_record_id=effective_preserve_rec_id
+                )
+                combined_mutations: dict[str, dict[str, Any] | None] = {
+                    k: dict(v) for k, v in lineage_updates.items()
+                }
+                combined_mutations.update(dm_mutations)
+                return dm_rows, auth_subjs, combined_mutations
 
             if is_dir_target:
                 self._path.mkdir(parents=True, exist_ok=True)
@@ -1147,22 +1241,39 @@ class _DatasetJsonSink(ExportSink):
                     )
                     delta_datasets = dict(bundle.datasets)
 
+                recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
+
                 all_oids = sorted(set(prior_by_oid) | set(delta_datasets))
                 for ig_oid in all_oids:
                     d_env = delta_datasets.get(ig_oid)
                     if ig_oid in prior_by_oid:
                         dest_file, p_env = prior_by_oid[ig_oid]
+                        is_dm_env = p_env.name.strip().upper() == "DM"
                         per_dom_env = _merge_dataset_json_envelopes(
                             p_env,
                             d_env if (d_env is not None and d_env.records > 0) else None,
                             voided_record_ids=self._voided_ids,
                             voided_sdtm_keys=self._voided_sdtm_keys,
+                            recomputed_dm_rows=recomputed_dm_rows if is_dm_env else None,
+                            authoritative_dm_subjects=auth_dm_subjects if is_dm_env else None,
                             creation_datetime_override=self._creation_datetime,
                             file_oid_override=self._file_oid,
                         )
                     else:
                         assert d_env is not None
-                        per_dom_env = d_env
+                        if d_env.name.strip().upper() == "DM" and recomputed_dm_rows:
+                            per_dom_env = _merge_dataset_json_envelopes(
+                                d_env,
+                                None,
+                                voided_record_ids=self._voided_ids,
+                                voided_sdtm_keys=self._voided_sdtm_keys,
+                                recomputed_dm_rows=recomputed_dm_rows,
+                                authoritative_dm_subjects=auth_dm_subjects,
+                                creation_datetime_override=self._creation_datetime,
+                                file_oid_override=self._file_oid,
+                            )
+                        else:
+                            per_dom_env = d_env
                         dest_file = self._path / f"{make_oid_slug(d_env.name).lower()}.json"
 
                     _atomic_write_text(
@@ -1177,8 +1288,8 @@ class _DatasetJsonSink(ExportSink):
                         file_path=dest_file,
                     )
 
-                if effective_sdtm and lineage_updates:
-                    commit_sdtm_lineage(self, lineage_updates, study_key=self._study_key)
+                if effective_sdtm and lineage_commits:
+                    commit_sdtm_lineage(self, lineage_commits, study_key=self._study_key)
                 return
 
             prior_envelope: DatasetJsonEnvelope | None = None
@@ -1230,11 +1341,15 @@ class _DatasetJsonSink(ExportSink):
                     delta_env = bundle.datasets.get(prior_envelope.item_group_oid)
                     if delta_env is None and len(bundle.datasets) == 1:
                         delta_env = next(iter(bundle.datasets.values()))
+                recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
+                is_dm_prior = prior_envelope.name.strip().upper() == "DM"
                 final_envelope = _merge_dataset_json_envelopes(
                     prior_envelope,
                     delta_env if (delta_env is not None and delta_env.records > 0) else None,
                     voided_record_ids=self._voided_ids,
                     voided_sdtm_keys=self._voided_sdtm_keys,
+                    recomputed_dm_rows=recomputed_dm_rows if is_dm_prior else None,
+                    authoritative_dm_subjects=auth_dm_subjects if is_dm_prior else None,
                     creation_datetime_override=self._creation_datetime,
                     file_oid_override=self._file_oid,
                 )
@@ -1263,12 +1378,24 @@ class _DatasetJsonSink(ExportSink):
                     seq_overrides=seq_overrides,
                     lineage_out=lineage_updates if effective_sdtm else None,
                 )
+                recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
+                if final_envelope.name.strip().upper() == "DM" and recomputed_dm_rows:
+                    final_envelope = _merge_dataset_json_envelopes(
+                        final_envelope,
+                        None,
+                        voided_record_ids=self._voided_ids,
+                        voided_sdtm_keys=self._voided_sdtm_keys,
+                        recomputed_dm_rows=recomputed_dm_rows,
+                        authoritative_dm_subjects=auth_dm_subjects,
+                        creation_datetime_override=self._creation_datetime,
+                        file_oid_override=self._file_oid,
+                    )
 
             rendered = to_dataset_json(final_envelope, indent=self._indent)
             _atomic_write_text(self._path, rendered)
 
-            if effective_sdtm and lineage_updates:
-                commit_sdtm_lineage(self, lineage_updates, study_key=self._study_key)
+            if effective_sdtm and lineage_commits:
+                commit_sdtm_lineage(self, lineage_commits, study_key=self._study_key)
 
             _append_file_manifest(
                 self._manifest_path,

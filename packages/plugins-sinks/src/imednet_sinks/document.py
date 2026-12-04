@@ -102,6 +102,7 @@ from imednet.spi.sinks import (
     async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_sink_mapper,
+    coalesce_sdtm_dm_row,
     commit_sdtm_lineage,
     extract_record_id,
     extract_sdtm_composite_key,
@@ -250,9 +251,19 @@ def _dedupe_sdtm_mongo_docs(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         comp = extract_sdtm_composite_key(doc)
         if comp is not None and comp[1] == "DM":
             if comp in index_by_key:
-                ordered[index_by_key[comp]] = None
-            index_by_key[comp] = len(ordered)
-            ordered.append(doc)
+                prev_idx = index_by_key[comp]
+                prev_doc = ordered[prev_idx]
+                merged_dm = (
+                    coalesce_sdtm_dm_row(prev_doc, doc, prefer_record_id=True)
+                    if prev_doc is not None
+                    else dict(doc)
+                )
+                ordered[prev_idx] = None
+                index_by_key[comp] = len(ordered)
+                ordered.append(merged_dm)
+            else:
+                index_by_key[comp] = len(ordered)
+                ordered.append(doc)
             continue
         if "_id" in doc and "RECORD_ID" in doc and doc.get("RECORD_ID") is not None:
             comp_id: tuple[Any, ...] = ("_id", doc["_id"])

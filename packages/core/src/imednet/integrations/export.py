@@ -45,12 +45,15 @@ from imednet.integrations.sink_base import (
     StateProviderProtocol,
     TabularBatchStamp,
     _enforce_batch_standards_readiness,
+    _evict_uncommitted_dm_from_target,
     _extract_safe_config_options,
+    _get_or_create_sdtm_lineage_session,
     _is_bound_real_records_endpoint,
     _try_fetch_study_forms,
     apply_quality_gate,
     bind_sdtm_stream_metadata,
     build_form_sdtm_domain_map,
+    coalesce_sdtm_dm_row,
     commit_sdtm_lineage,
     extract_record_form_ref,
     extract_record_id,
@@ -66,7 +69,6 @@ from imednet.integrations.sink_base import (
     normalize_watermark_datetime,
     record_matches_sdtm_domain,
     redact_batch_records,
-    rehydrate_sdtm_lineage,
     resolve_form_sdtm_domain,
     resolve_voided_sdtm_keys,
     run_streaming_export,
@@ -79,11 +81,13 @@ from imednet.models.sdtm import (
     prefix_colliding_variable_name,
 )
 from imednet.models.standards import (
+    SDTM_DOMAIN_SPECS,
     format_variable_name,
     get_sdtm_domain_variables,
     normalize_naming_convention,
     resolve_sdtm_domain,
     transform_records_to_sdtm,
+    transform_records_to_sdtm_rows,
 )
 
 try:
@@ -1066,6 +1070,7 @@ def _dedupe_df_by_record_id(
     has_sdtm_cols = {"STUDYID", "DOMAIN", "USUBJID"} <= set(df.columns)
     row_sdtm_keys = _df_sdtm_keys(df) if has_sdtm_cols else None
     seen_composite: set[tuple[Any, ...]] = set()
+    dm_indices_by_comp: dict[tuple[Any, ...], list[int]] = {}
     seen_cids_for_study: set[str] = set()
     kept_rev: list[int] = []
     for idx in range(len(raw_ids) - 1, -1, -1):
@@ -1077,6 +1082,7 @@ def _dedupe_df_by_record_id(
         if cid is None:
             if is_dm_row:
                 dm_comp: tuple[Any, ...] = ("__SDTM_DM__", skey)
+                dm_indices_by_comp.setdefault(dm_comp, []).append(idx)
                 if dm_comp in seen_composite:
                     continue
                 seen_composite.add(dm_comp)
@@ -1091,15 +1097,38 @@ def _dedupe_df_by_record_id(
         if cid in excluded and matches_target_study:
             continue
         comp_key: tuple[Any, ...] = ("__SDTM_DM__", skey) if is_dm_row else (row_study or "", cid)
+        if is_dm_row:
+            dm_indices_by_comp.setdefault(comp_key, []).append(idx)
+        if matches_target_study:
+            seen_cids_for_study.add(cid)
         if comp_key in seen_composite:
             continue
         seen_composite.add(comp_key)
-        if matches_target_study:
-            seen_cids_for_study.add(cid)
         kept_rev.append(idx)
 
     kept_rev.reverse()
-    deduped = _preserve_df_stamp_and_sdtm_attr(df, df.iloc[kept_rev].reset_index(drop=True))
+    has_duplicate_dm = any(len(idxs) > 1 for idxs in dm_indices_by_comp.values())
+    if not has_duplicate_dm:
+        deduped = _preserve_df_stamp_and_sdtm_attr(df, df.iloc[kept_rev].reset_index(drop=True))
+        return deduped, seen_cids_for_study
+
+    row_dicts = df.to_dict(orient="records")
+    coalesced_by_last_idx: dict[int, dict[str, Any]] = {}
+    for idxs_rev in dm_indices_by_comp.values():
+        if len(idxs_rev) > 1:
+            idxs_fwd = list(reversed(idxs_rev))
+            merged = dict(row_dicts[idxs_fwd[0]])
+            for next_i in idxs_fwd[1:]:
+                merged = coalesce_sdtm_dm_row(merged, row_dicts[next_i], prefer_record_id=True)
+            coalesced_by_last_idx[idxs_rev[0]] = merged
+
+    out_rows = [coalesced_by_last_idx.get(i, row_dicts[i]) for i in kept_rev]
+    rebuilt = pd.DataFrame(out_rows, columns=df.columns)
+    for col_name in df.columns:
+        with contextlib.suppress(Exception):
+            if df[col_name].dtype != rebuilt[col_name].dtype:
+                rebuilt[col_name] = rebuilt[col_name].astype(df[col_name].dtype)
+    deduped = _preserve_df_stamp_and_sdtm_attr(df, rebuilt.reset_index(drop=True))
     return deduped, seen_cids_for_study
 
 
@@ -1233,19 +1262,45 @@ def _dedupe_df_by_sdtm_key(
 
     excluded = exclude_keys or set()
     seen: set[SdtmKeyTuple] = set()
+    dm_indices_by_key: dict[SdtmKeyTuple, list[int]] = {}
     kept_rev: list[int] = []
     for idx in range(len(row_keys) - 1, -1, -1):
         skey = row_keys[idx]
         if skey is None:
             kept_rev.append(idx)
             continue
-        if skey in excluded or skey in seen:
+        if skey in excluded:
+            continue
+        if skey[1] == "DM":
+            dm_indices_by_key.setdefault(skey, []).append(idx)
+        if skey in seen:
             continue
         seen.add(skey)
         kept_rev.append(idx)
 
     kept_rev.reverse()
-    out = _preserve_df_stamp_and_sdtm_attr(df, df.iloc[kept_rev].reset_index(drop=True))
+    has_duplicate_dm = any(len(idxs) > 1 for idxs in dm_indices_by_key.values())
+    if not has_duplicate_dm:
+        out = _preserve_df_stamp_and_sdtm_attr(df, df.iloc[kept_rev].reset_index(drop=True))
+        return out, seen
+
+    row_dicts = df.to_dict(orient="records")
+    coalesced_by_last_idx: dict[int, dict[str, Any]] = {}
+    for idxs_rev in dm_indices_by_key.values():
+        if len(idxs_rev) > 1:
+            idxs_fwd = list(reversed(idxs_rev))
+            merged = dict(row_dicts[idxs_fwd[0]])
+            for next_i in idxs_fwd[1:]:
+                merged = coalesce_sdtm_dm_row(merged, row_dicts[next_i], prefer_record_id=True)
+            coalesced_by_last_idx[idxs_rev[0]] = merged
+
+    out_rows = [coalesced_by_last_idx.get(i, row_dicts[i]) for i in kept_rev]
+    rebuilt = pd.DataFrame(out_rows, columns=df.columns)
+    for col_name in df.columns:
+        with contextlib.suppress(Exception):
+            if df[col_name].dtype != rebuilt[col_name].dtype:
+                rebuilt[col_name] = rebuilt[col_name].astype(df[col_name].dtype)
+    out = _preserve_df_stamp_and_sdtm_attr(df, rebuilt.reset_index(drop=True))
     return out, seen
 
 
@@ -3845,6 +3900,7 @@ class _TabularTransformSink(ExportSink):
         self._record_seqs: dict[str, int] = {}
         self._sdtm_lineage_session: dict[tuple[str, str, int], Any] = {}
         self._synced_sdtm_session_id: int | None = None
+        self._dm_flush_batch_counter: int = 0
         self._form_domain_map: dict[Any, str] = dict(form_domain_map) if form_domain_map else {}
         self._meta_cols = {name for name, _ in _RECORD_META_CONTRACT_TYPES}
 
@@ -3917,6 +3973,25 @@ class _TabularTransformSink(ExportSink):
         )
         return resolve_sdtm_domain(raw_domain, fallback="AE")
 
+    def _finalize_sdtm_df_for_inner(self, df: pd.DataFrame) -> pd.DataFrame:
+        if _find_df_record_id_col(df) is not None:
+            df, _ = _dedupe_df_by_record_id(df, study_key=self._cfg.study_key)
+        else:
+            df, _ = _dedupe_df_by_sdtm_key(df)
+        if df.empty:
+            return df
+        if self._cfg.mask_phi:
+            df.attrs["imednet_sdtm_redacted"] = True
+        stamp_tabular_batch(
+            df,
+            mask_phi=self._cfg.mask_phi,
+            phi_keys=self._phi_keys,
+            sanitized=False,
+        )
+        if self._sanitize:
+            df = _sanitize_df(df)
+        return df
+
     def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
         self._sync_active_context_to_inner()
         if self._cfg.as_sdtm:
@@ -3927,7 +4002,9 @@ class _TabularTransformSink(ExportSink):
                 if self._cfg.variable_whitelist is not None
                 else records
             )
-            rehydrated_counters, seq_overrides, _ = rehydrate_sdtm_lineage(self)
+            session, *_ = _get_or_create_sdtm_lineage_session(self)
+            rehydrated_counters = session.domain_seq_counters
+            seq_overrides = session.seq_overrides
             session_id = id(rehydrated_counters)
             is_new_session = self._synced_sdtm_session_id != session_id
             has_active_tx = isinstance(getattr(self, "_active_tx", None), dict)
@@ -3961,13 +4038,32 @@ class _TabularTransformSink(ExportSink):
             preserve_rec_id = should_preserve_sdtm_record_id(self._cfg)
             domain_frames: list[pd.DataFrame] = []
             lineage_out: dict[str, dict[str, Any]] = {}
+            dm_staged_written = 0
             for dom, dom_records in grouped_by_domain.items():
+                if dom == "DM":
+                    dm_lineage_out: dict[str, dict[str, Any]] = {}
+                    dm_rows = transform_records_to_sdtm_rows(
+                        dom_records,
+                        domain="DM",
+                        study_key=self._cfg.study_key or "UNKNOWN",
+                        include_deleted=self._cfg.include_deleted,
+                        mask_phi=self._cfg.mask_phi,
+                        preserve_record_id=preserve_rec_id,
+                        phi_keys=self._phi_keys,
+                        pipeline=self._pipeline,
+                        lineage_out=dm_lineage_out,
+                    )
+                    if dm_rows or dm_lineage_out:
+                        dm_staged_written += session.stage_dm_rows(
+                            dm_rows, lineage_entries=dm_lineage_out
+                        )
+                    continue
+
                 dom_counters = rehydrated_counters.setdefault(dom, {})
                 if (
                     is_new_session
                     and single_explicit_domain
                     and self._seq_counters
-                    and dom != "DM"
                     and dom_counters is not self._seq_counters
                 ):
                     for subj_key, wm_val in self._seq_counters.items():
@@ -3986,7 +4082,7 @@ class _TabularTransformSink(ExportSink):
                     seq_overrides=seq_overrides,
                     lineage_out=lineage_out,
                 )
-                if not dom_df.empty and "USUBJID" in dom_df.columns and dom != "DM":
+                if not dom_df.empty and "USUBJID" in dom_df.columns:
                     batch_subjects = [str(s) for s in dom_df["USUBJID"].unique() if s is not None]
                     if (
                         self._cfg.sdtm_domain or len(rehydrated_counters) == 1
@@ -4005,27 +4101,13 @@ class _TabularTransformSink(ExportSink):
                     domain_frames.append(dom_df)
 
             if not domain_frames:
-                return 0
-            df = _concat_tabular_frames(domain_frames)
-            if _find_df_record_id_col(df) is not None:
-                df, _ = _dedupe_df_by_record_id(df, study_key=self._cfg.study_key)
-            else:
-                df, _ = _dedupe_df_by_sdtm_key(df)
+                return dm_staged_written
+            df = self._finalize_sdtm_df_for_inner(_concat_tabular_frames(domain_frames))
             if df.empty:
-                return 0
-            if self._cfg.mask_phi:
-                df.attrs["imednet_sdtm_redacted"] = True
-            stamp_tabular_batch(
-                df,
-                mask_phi=self._cfg.mask_phi,
-                phi_keys=self._phi_keys,
-                sanitized=False,
-            )
-            if self._sanitize:
-                df = _sanitize_df(df)
+                return dm_staged_written
             commit_sdtm_lineage(self, lineage_out)
             self._sync_active_context_to_inner()
-            return self._inner.write_batch(cast(Any, df), batch_id=batch_id)
+            return self._inner.write_batch(cast(Any, df), batch_id=batch_id) + dm_staged_written
 
         self._maybe_refresh_added_variables(records)
         _seed_mapper_enrichment(
@@ -4081,9 +4163,45 @@ class _TabularTransformSink(ExportSink):
 
     def reconcile_deleted(self, records: Sequence[Any], *, batch_id: str) -> int:
         self._sync_active_context_to_inner()
+        if self._cfg.as_sdtm and self._cfg.idempotent and records:
+            session, *_ = _get_or_create_sdtm_lineage_session(self)
+            active_map = getattr(self, "_active_form_domain_map", None) or self._form_domain_map
+            passthrough, _ = session.reconcile_voided_dm(
+                records,
+                study_key=self._cfg.study_key,
+                sdtm_domain=self._cfg.sdtm_domain,
+                form_domain_map=active_map if isinstance(active_map, Mapping) else None,
+            )
+            reconciled = (
+                self._inner.reconcile_deleted(passthrough, batch_id=batch_id) if passthrough else 0
+            )
+            return reconciled + max(0, len(records) - len(passthrough))
         return self._inner.reconcile_deleted(records, batch_id=batch_id)
 
     def flush(self) -> None:
+        self._sync_active_context_to_inner()
+        if self._cfg.as_sdtm:
+            session, *_ = _get_or_create_sdtm_lineage_session(self)
+            if session.has_pending_dm_work():
+                preserve_rec_id = should_preserve_sdtm_record_id(self._cfg)
+                dm_rows, dm_lineage_mutations, _ = session.flush_dm_rows(
+                    preserve_record_id=preserve_rec_id
+                )
+                if dm_rows:
+                    raw_dm_df = pd.DataFrame(dm_rows)
+                    std_vars = list(SDTM_DOMAIN_SPECS["DM"]["variables"])
+                    cols = [c for c in std_vars if c in raw_dm_df.columns]
+                    extra_cols = [c for c in raw_dm_df.columns if c not in std_vars]
+                    ordered_dm_df = raw_dm_df[cols + extra_cols]
+                    dm_df = self._finalize_sdtm_df_for_inner(ordered_dm_df)
+                    if not dm_df.empty:
+                        self._dm_flush_batch_counter += 1
+                        study_prefix = self._cfg.study_key or "UNKNOWN"
+                        dm_batch_id = f"{study_prefix}/DM/flush/{self._dm_flush_batch_counter}"
+                        self._sync_active_context_to_inner()
+                        self._inner.write_batch(cast(Any, dm_df), batch_id=dm_batch_id)
+                if dm_lineage_mutations:
+                    commit_sdtm_lineage(self, dm_lineage_mutations)
         self._inner.flush()
 
     def close(self) -> None:
@@ -6527,6 +6645,8 @@ def _stream_records_across_forms(
         raise
     finally:
         for ctx in contexts:
+            if stream_failed:
+                _evict_uncommitted_dm_from_target(ctx)
             ctx.tx = None
             ctx._active_tx = None
             ctx._active_state_provider = None
@@ -6540,6 +6660,8 @@ def _stream_records_across_forms(
             if ctx.sink is not None:
                 for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
                     if target_obj is not None:
+                        if stream_failed:
+                            _evict_uncommitted_dm_from_target(target_obj)
                         for attr_name in (
                             "_active_tx",
                             "_active_state_provider",

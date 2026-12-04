@@ -840,21 +840,41 @@ class CentralizedMapper:
                     grouped.setdefault(prepared.usubjid or "", []).append(prepared)
             dom_pairs: list[tuple[Any, dict[str, Any]]] = []
             for usubjid in sorted(grouped):
+                subj_group = grouped[usubjid]
                 finalized_rows = normalizer.finalize_subject_group(
-                    grouped[usubjid],
+                    subj_group,
                     counters,
                     record_seqs=self._record_seqs,
                     seq_overrides=self._seq_overrides,
                     lineage_out=self._lineage_out,
                 )
+                fallback_src = source_by_row_id.get(id(subj_group[-1].row)) if subj_group else None
                 for row_dict in finalized_rows:
-                    src = source_by_row_id.get(id(row_dict))
+                    src = source_by_row_id.get(id(row_dict), fallback_src)
                     dom_pairs.append((src, row_dict))
             if dom == "DM" and len(dom_pairs) > 1:
-                from imednet.models.sdtm import deduplicate_sdtm_rows
+                from imednet.models.sdtm import deduplicate_sdtm_rows, extract_sdtm_composite_key
 
-                kept_ids = {id(r) for r in deduplicate_sdtm_rows([r for _, r in dom_pairs])}
-                dom_pairs = [(s, r) for s, r in dom_pairs if id(r) in kept_ids]
+                src_by_dm_key: dict[tuple[str, str, str, str | None, int | None], Any] = {}
+                src_by_obj_id: dict[int, Any] = {}
+                for src_item, r_item in dom_pairs:
+                    src_by_obj_id[id(r_item)] = src_item
+                    dm_sig = extract_sdtm_composite_key(r_item)
+                    if dm_sig is not None:
+                        src_by_dm_key[dm_sig] = src_item
+                coalesced_dm = deduplicate_sdtm_rows(
+                    [r for _, r in dom_pairs], prefer_record_id=True
+                )
+                new_dom_pairs: list[tuple[Any, dict[str, Any]]] = []
+                for r_item in coalesced_dm:
+                    dm_sig = extract_sdtm_composite_key(r_item)
+                    paired_src = (
+                        src_by_dm_key.get(dm_sig)
+                        if dm_sig is not None
+                        else src_by_obj_id.get(id(r_item))
+                    )
+                    new_dom_pairs.append((paired_src, r_item))
+                dom_pairs = new_dom_pairs
             for src, row_dict in dom_pairs:
                 out_row = self.post_processor(row_dict) if self.post_processor else row_dict
                 results.append((src, out_row))
