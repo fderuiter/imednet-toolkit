@@ -8,7 +8,7 @@ import pytest
 
 from imednet import AsyncImednetSDK, ImednetSDK
 from imednet.config import load_config
-from imednet.errors import BadRequestError, NotFoundError, ValidationError
+from imednet.errors import BadRequestError, ConfigurationError, NotFoundError, ValidationError
 from imednet.models.base import ApiResponse
 from imednet.models.jobs import JobState, JobStatus
 from imednet.models.record_revisions import validate_record_revision_chain
@@ -536,12 +536,12 @@ def test_simulation_invalid_filters_and_regex_return_400():
     )
     assert bad_regex_resp.status_code == 400
 
-    # SDK surfaces ValidationError / BadRequestError on invalid regex or invalid sort
+    # SDK surfaces ValidationError / BadRequestError on invalid regex and ConfigurationError locally on invalid sort
     with patch.dict(os.environ, {}, clear=True):
         sdk = ImednetSDK(transport=transport, simulation_mode=True)
         with pytest.raises((BadRequestError, ValidationError)):
             list(sdk.records.list(study_key="STUDY", record_data_filter="V_GENDER=~[unclosed"))
-        with pytest.raises((BadRequestError, ValidationError)):
+        with pytest.raises(ConfigurationError):
             list(sdk.users.list(study_key="STUDY", sort="lastName,sideways"))
 
 
@@ -763,10 +763,16 @@ def test_simulation_filter_sort_and_state_edge_cases():
         == 3
     )
 
-    # Multi-field sort (;), colon direction (:), default ASC, ISO sort, and missing recordData sort
+    # Repeated multi-field sort, ISO sort, and missing recordData sort
     sort_resp = client.get(
         "/api/v1/edc/studies/STUDY/records",
-        params={"sort": "deleted;dateCreated:desc;V_AGE,asc", "page": "invalid", "size": "-5"},
+        params=[
+            ("sort", "deleted,asc"),
+            ("sort", "dateCreated,desc"),
+            ("sort", "V_AGE,asc"),
+            ("page", "invalid"),
+            ("size", "-5"),
+        ],
     )
     assert sort_resp.status_code == 200
     assert [r["recordId"] for r in sort_resp.json()["data"]] == [602, 601, 600]
@@ -807,6 +813,10 @@ def test_simulation_filter_sort_and_state_edge_cases():
         {"filter": "recordData.>40"},
         {"filter": ".V_AGE>40"},
         {"sort": ",asc"},
+        {"sort": "formId"},
+        {"sort": "formId:desc"},
+        {"sort": "formId,asc;formKey,desc"},
+        {"sort": "formId,sideways"},
     ]
     for params in bad_params:
         resp = client.get("/api/v1/edc/studies/STUDY/forms", params=params)

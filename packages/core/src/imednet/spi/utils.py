@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         ORDERED_FILTER_OPERATORS,
         REVISION_DATE_ATTRIBUTES,
         build_filter_string,
+        compile_sort_parameter,
         matches_revision_date_bound,
         matches_revision_date_bounds,
         parse_filter_expression,
@@ -214,6 +215,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "imednet.utils.record_filter_eval",
         "compile_record_predicate",
     ),
+    "compile_sort_parameter": ("imednet.utils.filters", "compile_sort_parameter"),
     "csv_to_records": ("imednet.utils.pandas", "csv_to_records"),
     "dataframe_to_records": ("imednet.utils.pandas", "dataframe_to_records"),
     "delegates_to_sdk_retry_policy": (
@@ -408,6 +410,7 @@ __all__ = [
     "call_async_facade_method",
     "chunk_records",
     "compile_record_predicate",
+    "compile_sort_parameter",
     "csv_to_records",
     "dataframe_to_records",
     "delegates_to_sdk_retry_policy",

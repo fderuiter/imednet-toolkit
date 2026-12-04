@@ -237,6 +237,8 @@ def split_revision_date_bounds(
         or (has_active_raw_filter and has_any_date_kwarg)
     )
     if not needs_split:
+        if has_active_raw_filter and isinstance(raw_filter, str):
+            validate_filter_syntax(raw_filter)
         return working, []
 
     local_bounds: list[tuple[str, str, Any]] = []
@@ -270,8 +272,9 @@ def split_revision_date_bounds(
                     raise ValueError("Filter expression contains an empty clause")
                 parsed = _parse_clause_operator(clause)
                 if parsed is None:
-                    non_date_raw_clauses.append(clause)
-                    continue
+                    raise ValueError(
+                        f"Malformed filter clause '{clause}': missing comparison operator"
+                    )
                 attr, op, raw_rhs = parsed
                 if op not in ALLOWED_OPERATORS:
                     raise ValueError(
@@ -283,8 +286,12 @@ def split_revision_date_bounds(
                     unquoted_rhs, _ = _unquote_filter_scalar(raw_rhs, clause)
                     if not unquoted_rhs:
                         raise ValueError(f"Invalid filter format: '{clause}'. Empty filter value.")
-                    norm_clause = f"{camel_attr}{op}{raw_rhs}"
-                    raw_date_entries[camel_attr].append(("raw", norm_clause, op, unquoted_rhs))
+                    compiled_rhs = normalize_utc_timestamp_bound(
+                        unquoted_rhs,
+                        is_end=op in ("<", "<="),
+                    )
+                    norm_clause = f"{camel_attr}{op}{compiled_rhs}"
+                    raw_date_entries[camel_attr].append(("raw", norm_clause, op, compiled_rhs))
                 else:
                     if camel_attr in seen_non_date:
                         raise ValueError(f"Duplicate filter attribute '{camel_attr}' in AND clause")

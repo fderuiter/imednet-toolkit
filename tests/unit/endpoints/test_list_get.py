@@ -165,14 +165,17 @@ def test_all_12_endpoints_extract_top_level_query_params_and_enforce_allowlists(
 ):
     """Test all 12 collection endpoints extract page/size/sort/filter and enforce allowlists."""
     ep = cls(dummy_client)
+    assert isinstance(ep.SORT_ATTRIBUTES, frozenset)
+    assert len(ep.SORT_ATTRIBUTES) > 0
     capture = paginator_factory(module, [{}])
     base_kwargs = {"study_key": "S1"} if needs_study else {}
 
     if valid_attr is None:
-        list(ep.list(**base_kwargs, page=2, size=25, sort="lastName,asc"))
+        valid_sort = "intervalName" if "intervalName" in ep.SORT_ATTRIBUTES else "lastName"
+        list(ep.list(**base_kwargs, page=2, size=25, sort=f"{valid_sort},asc"))
         assert capture["params"]["page"] == 2
         assert capture["params"]["size"] == 25
-        assert capture["params"]["sort"] == "lastName,asc"
+        assert capture["params"]["sort"] == f"{valid_sort},asc"
         with pytest.raises(ConfigurationError, match="filter"):
             list(ep.list(**base_kwargs, filter="login==admin"))
     else:
@@ -199,6 +202,12 @@ def test_all_12_endpoints_extract_top_level_query_params_and_enforce_allowlists(
             with pytest.raises(ConfigurationError, match="studyKey"):
                 list(ep.list(**base_kwargs, filter="studyKey==S1"))
 
+    with pytest.raises((ConfigurationError, ValueError)):
+        list(ep.list(**base_kwargs, filter="recordId"))
+    with pytest.raises(ConfigurationError):
+        list(ep.list(**base_kwargs, sort="nonExistentField,sideways"))
+    with pytest.raises(ConfigurationError):
+        list(ep.list(**base_kwargs, sort="nonExistentField,asc"))
     with pytest.raises(ConfigurationError, match="undocumented_attr"):
         list(ep.list(**base_kwargs, undocumented_attr="val"))
 
@@ -243,23 +252,28 @@ class _CountingAsyncRequester:
         return type("Resp", (), {"json": lambda _self: payload})()
 
 
-@pytest.mark.parametrize(("cls", "_module", "needs_study", "_valid_attr"), ALL_COLLECTION_SYNC)
+@pytest.mark.parametrize(("cls", "_module", "needs_study", "valid_attr"), ALL_COLLECTION_SYNC)
 def test_all_12_sync_endpoints_single_page_and_limit_http_execution(
-    cls, _module, needs_study, _valid_attr
+    cls, _module, needs_study, valid_attr
 ):
     """Test sync collection endpoints bound explicit page to 1 call and advance pages up to limit."""
     base_kwargs = {"study_key": "S1"} if needs_study else {}
 
     page_client = _CountingSyncRequester()
     ep = cls(page_client)
-    items = list(ep.list(**base_kwargs, page=1, size=25, sort="dateCreated,desc"))
+    sort_prop = (
+        valid_attr
+        if valid_attr is not None
+        else ("intervalName" if "intervalName" in ep.SORT_ATTRIBUTES else "lastName")
+    )
+    items = list(ep.list(**base_kwargs, page=1, size=25, sort=f"{sort_prop},desc"))
     assert len(items) == 1
     assert len(page_client.calls) == 1
     sent_params = page_client.calls[0]["params"]
     assert isinstance(sent_params, dict)
     assert sent_params["page"] == 1
     assert sent_params["size"] == 25
-    assert sent_params["sort"] == "dateCreated,desc"
+    assert sent_params["sort"] == f"{sort_prop},desc"
     assert "filter" not in sent_params
 
     limit_client = _CountingSyncRequester()
@@ -277,17 +291,24 @@ def test_all_12_sync_endpoints_single_page_and_limit_http_execution(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("cls", "_module", "needs_study", "_valid_attr"), ALL_COLLECTION_ASYNC)
+@pytest.mark.parametrize(("cls", "_module", "needs_study", "valid_attr"), ALL_COLLECTION_ASYNC)
 async def test_all_12_async_endpoints_single_page_and_limit_http_execution(
-    cls, _module, needs_study, _valid_attr
+    cls, _module, needs_study, valid_attr
 ):
     """Test async collection endpoints bound explicit page to 1 call and advance pages up to limit."""
     base_kwargs = {"study_key": "S1"} if needs_study else {}
 
     page_client = _CountingAsyncRequester()
     ep = cls(page_client)
+    assert isinstance(ep.SORT_ATTRIBUTES, frozenset)
+    assert len(ep.SORT_ATTRIBUTES) > 0
+    sort_prop = (
+        valid_attr
+        if valid_attr is not None
+        else ("intervalName" if "intervalName" in ep.SORT_ATTRIBUTES else "lastName")
+    )
     items = [
-        item async for item in ep.list(**base_kwargs, page=1, size=25, sort="dateCreated,desc")
+        item async for item in ep.list(**base_kwargs, page=1, size=25, sort=f"{sort_prop},desc")
     ]
     assert len(items) == 1
     assert len(page_client.calls) == 1
@@ -295,8 +316,14 @@ async def test_all_12_async_endpoints_single_page_and_limit_http_execution(
     assert isinstance(sent_params, dict)
     assert sent_params["page"] == 1
     assert sent_params["size"] == 25
-    assert sent_params["sort"] == "dateCreated,desc"
+    assert sent_params["sort"] == f"{sort_prop},desc"
     assert "filter" not in sent_params
+
+    with pytest.raises((ConfigurationError, ValueError)):
+        _ = [item async for item in ep.list(**base_kwargs, filter="recordId")]
+    with pytest.raises(ConfigurationError):
+        _ = [item async for item in ep.list(**base_kwargs, sort="nonExistentField,sideways")]
+    assert len(page_client.calls) == 1
 
     limit_client = _CountingAsyncRequester()
     ep_limit = cls(limit_client)
@@ -410,3 +437,69 @@ async def test_all_7_integer_id_get_endpoints_reject_invalid_ids_with_key_hint(
     async_msg = str(async_exc.value)
     assert id_param in async_msg
     assert f"list(study_key, {hint_key}=...)" in async_msg
+
+
+def test_sdk_query_compilation_acceptance_criteria() -> None:
+    """Verify AC 3, 4, 5 and recordData.<Variable> sort compilation without network round-trips."""
+    from datetime import UTC, date, datetime
+
+    import httpx
+
+    from imednet import ImednetSDK
+    from imednet.simulation import SimulationState, create_simulation_transport
+
+    seen_urls: list[httpx.URL] = []
+    base_transport = create_simulation_transport(SimulationState())
+    orig_handle = base_transport.handle_request
+
+    def _spy(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(request.url)
+        return orig_handle(request)
+
+    base_transport.handle_request = _spy  # type: ignore[method-assign]
+    sdk = ImednetSDK(transport=base_transport, simulation_mode=True)
+
+    # AC 3: record_data_filter="none" sends recordDataFilter=none, while filter="none"/"" omits filter
+    seen_urls.clear()
+    _ = list(sdk.records.list("STUDY", record_data_filter="none", filter="none"))
+    assert len(seen_urls) == 1
+    assert seen_urls[0].params.get("recordDataFilter") == "none"
+    assert "filter" not in seen_urls[0].params
+
+    seen_urls.clear()
+    _ = list(sdk.records.list("STUDY", filter="   "))
+    assert len(seen_urls) == 1
+    assert "filter" not in seen_urls[0].params
+
+    # AC 4: date_created / last_updated emit UTC timestamps, and filter="dateCreated>2018" raises ValueError
+    seen_urls.clear()
+    _ = list(
+        sdk.records.list(
+            "STUDY",
+            date_created=date(2026, 1, 10),
+            last_updated=("<=", date(2026, 1, 15)),
+            sort="subject_key,asc;record_data.V_AGE,desc",
+        )
+    )
+    assert len(seen_urls) == 1
+    assert (
+        seen_urls[0].params.get("filter")
+        == "dateCreated==2026-01-10T00:00:00Z;lastUpdated<=2026-01-15T23:59:59Z"
+    )
+    assert seen_urls[0].params.get_list("sort") == ["subjectKey,asc", "recordData.V_AGE,desc"]
+
+    seen_urls.clear()
+    with pytest.raises(ValueError, match="Partial-year"):
+        list(sdk.records.list("STUDY", filter="dateCreated>2018"))
+    assert seen_urls == []
+
+    # AC 5: Visit start_date midnight datetime emits YYYY-MM-DD, and non-midnight raises ValueError
+    seen_urls.clear()
+    _ = list(sdk.visits.list("STUDY", start_date=datetime(2026, 1, 10, 0, 0, tzinfo=UTC)))
+    assert len(seen_urls) == 1
+    assert seen_urls[0].params.get("filter") == "startDate==2026-01-10"
+
+    seen_urls.clear()
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        list(sdk.visits.list("STUDY", start_date=datetime(2026, 1, 10, 8, 15, tzinfo=UTC)))
+    assert seen_urls == []

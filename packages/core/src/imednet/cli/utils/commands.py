@@ -144,9 +144,18 @@ def register_list_command(
     metadata_resolved = False
     resolved_model: type[Any] | None = model
     allowed_attributes: frozenset[str] | None = None
+    sort_attributes: frozenset[str] | None = None
+    allow_record_data_sort: bool = False
 
-    def _ensure_query_metadata() -> tuple[type[Any] | None, frozenset[str] | None]:
-        nonlocal metadata_resolved, resolved_model, allowed_attributes
+    def _ensure_query_metadata() -> tuple[
+        type[Any] | None, frozenset[str] | None, frozenset[str] | None, bool
+    ]:
+        nonlocal \
+            metadata_resolved, \
+            resolved_model, \
+            allowed_attributes, \
+            sort_attributes, \
+            allow_record_data_sort
         if not metadata_resolved:
             from imednet.endpoints.registry import ENDPOINT_REGISTRY
 
@@ -160,8 +169,14 @@ def register_list_command(
                     allowed_attributes = (
                         raw_attrs | local_attrs if isinstance(local_attrs, frozenset) else raw_attrs
                     )
+                raw_sort_attrs = getattr(endpoint_cls, "SORT_ATTRIBUTES", None)
+                if isinstance(raw_sort_attrs, frozenset):
+                    sort_attributes = raw_sort_attrs
+                allow_record_data_sort = bool(
+                    getattr(endpoint_cls, "ALLOW_RECORD_DATA_SORT", False)
+                )
             metadata_resolved = True
-        return resolved_model, allowed_attributes
+        return resolved_model, allowed_attributes, sort_attributes, allow_record_data_sort
 
     def _validate_export_output(output: str | None, explicit_output_format: str | None) -> None:
         if export_filename_prefix is None or output is None:
@@ -224,7 +239,9 @@ def register_list_command(
         no_interactive: bool,
         disallow_study_key: bool,
     ) -> tuple[dict[str, Any], int | None]:
-        target_model, target_allowed_attrs = _ensure_query_metadata()
+        target_model, target_allowed_attrs, target_sort_attrs, target_allow_rd = (
+            _ensure_query_metadata()
+        )
         return prepare_list_query(
             filter_args=filter_values,
             sort=sort,
@@ -237,6 +254,8 @@ def register_list_command(
             allowed_attributes=target_allowed_attrs,
             disallow_study_key=disallow_study_key,
             multi_bound_attributes=multi_bound_attributes,
+            sort_attributes=target_sort_attrs,
+            allow_record_data_sort=target_allow_rd,
         )
 
     if requires_study_key:

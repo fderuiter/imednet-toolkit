@@ -8,17 +8,29 @@ import functools
 import re
 import types
 import weakref
-from collections.abc import Collection, Sequence
-from datetime import date, datetime
+from collections.abc import Collection, Mapping, Sequence
+from datetime import UTC, date, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
 
-from imednet.utils.dates import format_iso_datetime
+from imednet.utils.dates import (
+    format_iso_datetime,
+    normalize_utc_timestamp_bound,
+    parse_iso_datetime,
+)
 
 # Pre-compiled regexes for performance to avoid re-compilation in loops
 _UNSAFE_CHARS_REGEX = re.compile(r"[^A-Za-z0-9_.-]")
+_ISO_DATE_ONLY_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_8601_TIMESTAMP_REGEX = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
+
+CANONICAL_UTC_ATTRIBUTES: frozenset[str] = frozenset(
+    {"dateCreated", "dateModified", "lastUpdated", "dateCoded"}
+)
+VISIT_SCHEDULE_DATE_ATTRIBUTES: frozenset[str] = frozenset(
+    {"startDate", "endDate", "dueDate", "visitDate"}
 )
 
 ORDERED_FILTER_OPERATORS: tuple[str, ...] = ("<=", ">=", "!=", "==", "=~", "<", ">")
@@ -54,65 +66,119 @@ def _camel_to_snake(text: str) -> str:
     return _CAMEL_BOUNDARY_RE.sub("_", text).lower()
 
 
-def _scan_filter_string(filter_str: str) -> tuple[bool, bool, bool, bool]:
-    """Scan filter string returning (has_semi, has_comma, has_whitespace, in_quotes)."""
+def _tokenize_filter_string(filter_str: str) -> tuple[list[tuple[str, str]], bool]:
+    """Tokenize ``filter_str`` outside double quotes into ``(tokens, in_quotes)``.
+
+    Token kinds:
+    - ``"SEG"``: contiguous clause characters (including quoted substrings)
+    - ``"AND"``: ``;`` or whitespace-bounded ``and`` (case-insensitive)
+    - ``"OR"``: ``,`` or whitespace-bounded ``or`` (case-insensitive)
+    - ``"WS"``: unquoted intra-clause or leading/trailing whitespace
+    """
+    raw_tokens: list[tuple[str, str]] = []
+    buf: list[str] = []
     in_quotes = False
     escape = False
-    has_semicolon = False
-    has_comma = False
-    has_whitespace = False
 
     for char in filter_str:
         if escape:
+            buf.append(char)
             escape = False
             continue
         if char == "\\" and in_quotes:
+            buf.append(char)
             escape = True
             continue
         if char == '"':
+            buf.append(char)
             in_quotes = not in_quotes
             continue
         if not in_quotes:
             if char == ";":
-                has_semicolon = True
-            elif char == ",":
-                has_comma = True
-            elif char.isspace():
-                has_whitespace = True
+                if buf:
+                    raw_tokens.append(("SEG", "".join(buf)))
+                    buf = []
+                raw_tokens.append(("AND", ";"))
+                continue
+            if char == ",":
+                if buf:
+                    raw_tokens.append(("SEG", "".join(buf)))
+                    buf = []
+                raw_tokens.append(("OR", ","))
+                continue
+            if char.isspace():
+                if buf:
+                    raw_tokens.append(("SEG", "".join(buf)))
+                    buf = []
+                if not raw_tokens or raw_tokens[-1][0] != "WS":
+                    raw_tokens.append(("WS", " "))
+                continue
+        buf.append(char)
 
-    return has_semicolon, has_comma, has_whitespace, in_quotes
+    if buf:
+        raw_tokens.append(("SEG", "".join(buf)))
+
+    collapsed: list[tuple[str, str]] = []
+    idx = 0
+    total = len(raw_tokens)
+    while idx < total:
+        if (
+            collapsed
+            and collapsed[-1][0] == "SEG"
+            and idx + 3 < total
+            and raw_tokens[idx][0] == "WS"
+            and raw_tokens[idx + 1][0] == "SEG"
+            and raw_tokens[idx + 1][1].lower() in ("and", "or")
+            and raw_tokens[idx + 2][0] == "WS"
+            and raw_tokens[idx + 3][0] == "SEG"
+        ):
+            word = raw_tokens[idx + 1][1].lower()
+            collapsed.append(("AND" if word == "and" else "OR", word))
+            idx += 3
+            continue
+        collapsed.append(raw_tokens[idx])
+        idx += 1
+
+    return collapsed, in_quotes
+
+
+def _scan_filter_string(filter_str: str) -> tuple[bool, bool, bool, bool]:
+    """Scan filter string returning (has_and, has_or, has_whitespace, in_quotes)."""
+    tokens, in_quotes = _tokenize_filter_string(filter_str)
+    has_and = any(kind == "AND" for kind, _ in tokens)
+    has_or = any(kind == "OR" for kind, _ in tokens)
+    has_whitespace = any(kind == "WS" for kind, _ in tokens)
+    return has_and, has_or, has_whitespace, in_quotes
 
 
 def _split_filter_clauses(filter_str: str) -> tuple[list[str], str | None]:
-    """Split a filter expression on ';' or ',' outside quotation marks."""
+    """Split a filter expression on ';'/and or ','/or outside quotation marks."""
+    tokens, _ = _tokenize_filter_string(filter_str)
     clauses: list[str] = []
     current: list[str] = []
-    in_quotes = False
-    escape = False
     connector: str | None = None
 
-    for char in filter_str:
-        if escape:
-            current.append(char)
-            escape = False
-            continue
-        if char == "\\" and in_quotes:
-            current.append(char)
-            escape = True
-            continue
-        if char == '"':
-            current.append(char)
-            in_quotes = not in_quotes
-            continue
-        if not in_quotes and char in (";", ","):
-            connector = char
+    for kind, text in tokens:
+        if kind in ("AND", "OR"):
+            connector = ";" if kind == "AND" else ","
             clauses.append("".join(current))
             current = []
-            continue
-        current.append(char)
+        else:
+            current.append(text)
 
     clauses.append("".join(current))
     return clauses, connector
+
+
+def normalize_filter_connectors(filter_str: str) -> str:
+    """Normalize word connectors ('and'/'or') to canonical ';' or ',' delimiters."""
+    stripped = filter_str.strip()
+    if not stripped or stripped.lower() == "none":
+        return filter_str
+    clauses, connector = _split_filter_clauses(filter_str)
+    if connector is None:
+        return clauses[0] if clauses else filter_str
+    return connector.join(clauses)
 
 
 def _parse_clause_operator(clause: str) -> tuple[str, str, str] | None:
@@ -183,9 +249,14 @@ _MODEL_FIELD_TYPES_CACHE: weakref.WeakKeyDictionary[type[Any], dict[str, str]] =
 _MODEL_FILTER_KEYS_CACHE: weakref.WeakKeyDictionary[type[Any], frozenset[str]] = (
     weakref.WeakKeyDictionary()
 )
+_MODEL_SORT_KEYS_CACHE: weakref.WeakKeyDictionary[type[Any], frozenset[str]] = (
+    weakref.WeakKeyDictionary()
+)
 _ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
 _ASCII_FLOAT_RE = re.compile(r"^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 _UNPADDED_ASCII_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_SORT_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SORT_VAR_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_:-]*$")
 
 
 def _unwrap_annotation_variants(annotation: Any) -> list[Any]:
@@ -286,6 +357,265 @@ def _get_model_filter_keys(model: type[Any]) -> frozenset[str]:
     return result
 
 
+def _is_collection_annotation(annotation: Any) -> bool:
+    """Return True if ``annotation`` unwraps to a nested collection or mapping container."""
+    for variant in _unwrap_annotation_variants(annotation):
+        origin = get_origin(variant)
+        if origin in (list, dict, set, tuple, frozenset, Sequence, Collection, Mapping):
+            return True
+        if isinstance(variant, type) and issubclass(variant, (list, dict, set, tuple, frozenset)):
+            return True
+    return False
+
+
+def derive_model_sort_attributes(
+    model: type[Any],
+    *,
+    local_attributes: Collection[str] | None = None,
+) -> frozenset[str]:
+    """Derive canonical camelCase sortable property names from scalar ``MODEL`` aliases."""
+    if not isinstance(model, type):
+        return frozenset()
+    if not local_attributes:
+        cached = _MODEL_SORT_KEYS_CACHE.get(model)
+        if cached is not None:
+            return cached
+
+    model_fields = getattr(model, "model_fields", None)
+    if not isinstance(model_fields, dict):
+        return frozenset()
+
+    local_camel = (
+        frozenset(_snake_to_camel(attr) for attr in local_attributes)
+        if local_attributes
+        else frozenset()
+    )
+    is_query_model = getattr(model, "__name__", None) == "Query"
+
+    sortable: set[str] = set()
+    for field_name, field_info in model_fields.items():
+        if _is_collection_annotation(getattr(field_info, "annotation", Any)):
+            continue
+        if is_query_model and field_name == "status":
+            continue
+        alias = getattr(field_info, "alias", None)
+        canonical = alias if isinstance(alias, str) and alias else _snake_to_camel(field_name)
+        if canonical in local_camel:
+            continue
+        sortable.add(canonical)
+
+    result = frozenset(sortable)
+    if not local_attributes:
+        _MODEL_SORT_KEYS_CACHE[model] = result
+    return result
+
+
+def compile_sort_parameter(
+    sort_value: str | Sequence[str],
+    *,
+    sort_attributes: Collection[str] | None = None,
+    model: type[Any] | None = None,
+    allow_record_data: bool | None = None,
+    endpoint_name: str | None = None,
+) -> str | list[str]:
+    """Validate and compile a ``sort`` argument into wire ``<property>,<asc|desc>`` parameter(s).
+
+    Normalizes ``snake_case`` property names to ``camelCase`` (preserving ``<Variable>``
+    casing on ``recordData.<Variable>`` when permitted), validates against endpoint
+    ``sort_attributes`` (or ``model`` scalar aliases), and returns a ``list[str]`` when
+    multiple sort clauses are specified so HTTP clients emit repeated ``sort`` parameters.
+
+    Raises:
+        ConfigurationError: If syntax, direction, or attribute validation fails.
+    """
+    from imednet.errors.validation import ConfigurationError
+
+    raw_clauses: list[str] = []
+    if isinstance(sort_value, str):
+        if not sort_value or not sort_value.strip():
+            raise ConfigurationError("Sort parameter cannot be empty.")
+        raw_clauses.extend(sort_value.split(";"))
+    elif isinstance(sort_value, Sequence) and not isinstance(sort_value, (bytes, bytearray)):
+        if not sort_value:
+            raise ConfigurationError("Sort parameter cannot be empty.")
+        for item in sort_value:
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigurationError(
+                    f"Sort parameter entries must be non-empty strings, got {item!r}."
+                )
+            raw_clauses.extend(item.split(";"))
+    else:
+        raise ConfigurationError(
+            "Sort parameter must be a string or sequence of strings, "
+            f"got {type(sort_value).__name__}."
+        )
+
+    effective_allowed: frozenset[str] | None
+    if sort_attributes is not None:
+        effective_allowed = frozenset(sort_attributes)
+    elif model is not None:
+        effective_allowed = derive_model_sort_attributes(model)
+    else:
+        effective_allowed = None
+
+    effective_allow_record_data = (
+        allow_record_data
+        if allow_record_data is not None
+        else bool(model is not None and getattr(model, "__name__", None) == "Record")
+    )
+    target_label = endpoint_name or (model.__name__ if model is not None else "endpoint")
+
+    def _format_allowed() -> str:
+        if effective_allowed is None:
+            return "any"
+        if not effective_allowed:
+            return "none"
+        base = ", ".join(sorted(effective_allowed))
+        if effective_allow_record_data:
+            return f"{base}, recordData.<Variable>"
+        return base
+
+    compiled: list[str] = []
+    seen_props: set[str] = set()
+    for raw_clause in raw_clauses:
+        part = raw_clause.strip()
+        if not part:
+            raise ConfigurationError(
+                f"Invalid sort parameter '{sort_value}': sort clause cannot be empty."
+            )
+        pieces = part.split(",")
+        if len(pieces) != 2:
+            raise ConfigurationError(
+                f"Invalid sort parameter '{part}': expected '<property>,<asc|desc>'."
+            )
+        raw_prop, raw_dir = pieces[0].strip(), pieces[1].strip()
+        if not raw_prop or any(ch.isspace() for ch in raw_prop):
+            raise ConfigurationError(
+                f"Invalid sort property '{raw_prop}' in '{part}': expected '<property>,<asc|desc>'."
+            )
+        direction = raw_dir.lower()
+        if direction not in ("asc", "desc"):
+            raise ConfigurationError(
+                f"Invalid sort direction '{raw_dir}' in '{part}': expected 'asc' or 'desc'."
+            )
+
+        if raw_prop.startswith(("recordData.", "record_data.")):
+            if not effective_allow_record_data:
+                raise ConfigurationError(
+                    f"Unsupported sort attribute '{raw_prop}' for {target_label}. "
+                    f"Allowed sort attributes: {_format_allowed()}."
+                )
+            var_name = raw_prop.split(".", 1)[1]
+            if not var_name or not _SORT_VAR_PATTERN.fullmatch(var_name):
+                raise ConfigurationError(
+                    f"Invalid recordData sort variable '{raw_prop}': "
+                    "expected 'recordData.<Variable>'."
+                )
+            canonical_prop = f"recordData.{var_name}"
+        else:
+            if not _SORT_KEY_PATTERN.fullmatch(raw_prop):
+                raise ConfigurationError(
+                    f"Unsupported sort attribute '{raw_prop}' for {target_label}. "
+                    f"Allowed sort attributes: {_format_allowed()}."
+                )
+            canonical_prop = _snake_to_camel(raw_prop)
+            if effective_allowed is not None and canonical_prop not in effective_allowed:
+                label = f"{raw_prop} ({canonical_prop})" if raw_prop != canonical_prop else raw_prop
+                raise ConfigurationError(
+                    f"Unsupported sort attribute '{label}' for {target_label}. "
+                    f"Allowed sort attributes: {_format_allowed()}."
+                )
+
+        if canonical_prop in seen_props:
+            raise ConfigurationError(
+                f"Duplicate sort attribute '{canonical_prop}' in sort parameter."
+            )
+        seen_props.add(canonical_prop)
+        compiled.append(f"{canonical_prop},{direction}")
+
+    return compiled[0] if len(compiled) == 1 else compiled
+
+
+def _is_visit_model(model: type[Any] | None) -> bool:
+    """Return True when ``model`` represents the Visit resource."""
+    return model is not None and getattr(model, "__name__", None) == "Visit"
+
+
+def _compile_visit_schedule_date_value(val: Any, *, attr_name: str) -> str:
+    """Compile a Visit schedule date value to ``YYYY-MM-DD``, rejecting non-midnight datetimes."""
+    if isinstance(val, bool) or val is None:
+        raise ValueError(
+            f"Visit schedule attribute '{attr_name}' requires a YYYY-MM-DD date, got {val!r}."
+        )
+    if isinstance(val, datetime):
+        dt_check = val.astimezone(UTC) if val.tzinfo is not None else val
+        if (
+            dt_check.hour != 0
+            or dt_check.minute != 0
+            or dt_check.second != 0
+            or dt_check.microsecond != 0
+        ):
+            raise ValueError(
+                f"Visit schedule attribute '{attr_name}' requires a YYYY-MM-DD date or "
+                f"midnight datetime, got non-midnight datetime '{val.isoformat()}'."
+            )
+        return dt_check.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    if isinstance(val, str):
+        stripped = val.strip()
+        if _ISO_DATE_ONLY_REGEX.fullmatch(stripped):
+            date.fromisoformat(stripped)
+            return stripped
+        raise ValueError(
+            f"Visit schedule attribute '{attr_name}' requires a YYYY-MM-DD date string, "
+            f"got '{val}'."
+        )
+    raise ValueError(
+        f"Visit schedule attribute '{attr_name}' requires a YYYY-MM-DD date, got {val!r}."
+    )
+
+
+def _compile_utc_timestamp_value(
+    val: Any,
+    *,
+    op: str,
+    attr_name: str,
+    preserve_explicit_offset_str: bool = False,
+) -> str:
+    """Compile a canonical UTC audit attribute value to an ISO-8601 UTC timestamp."""
+    if isinstance(val, bool) or val is None:
+        raise ValueError(
+            f"UTC timestamp attribute '{attr_name}' requires a date or ISO-8601 timestamp, "
+            f"got {val!r}."
+        )
+    is_end = op in ("<", "<=")
+    if isinstance(val, datetime):
+        return format_iso_datetime(val)
+    if isinstance(val, date):
+        return normalize_utc_timestamp_bound(val.isoformat(), is_end=is_end)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            raise ValueError(f"UTC timestamp attribute '{attr_name}' cannot be empty.")
+        if re.fullmatch(r"\d{4}(?:-\d{2})?", stripped):
+            raise ValueError(
+                f"Partial-year or incomplete date '{val}' is not valid for UTC timestamp "
+                f"attribute '{attr_name}'; expected YYYY-MM-DD or ISO-8601 timestamp."
+            )
+        if (
+            preserve_explicit_offset_str
+            and "T" in stripped
+            and _ISO_8601_TIMESTAMP_REGEX.fullmatch(stripped)
+        ):
+            parse_iso_datetime(stripped)
+            return stripped
+        return normalize_utc_timestamp_bound(stripped, is_end=is_end)
+    raise ValueError(
+        f"UTC timestamp attribute '{attr_name}' requires a date or ISO-8601 timestamp, got {val!r}."
+    )
+
+
 def _expand_allowed_attributes(
     allowed_attributes: Collection[str],
 ) -> tuple[frozenset[str], tuple[str, ...]]:
@@ -356,55 +686,6 @@ def validate_filter_key(
 
 _VALID_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]*$")
 _CANDIDATE_OPERATORS: tuple[str, ...] = (*ORDERED_FILTER_OPERATORS, "=")
-
-
-def _split_outside_quotes(expr: str, separator: str) -> list[str]:
-    """Split a filter expression by ``separator`` only outside double quotes."""
-    parts: list[str] = []
-    current: list[str] = []
-    in_quotes = False
-    escape = False
-
-    for ch in expr:
-        if escape:
-            current.append(ch)
-            escape = False
-            continue
-        if ch == "\\" and in_quotes:
-            current.append(ch)
-            escape = True
-            continue
-        if ch == '"':
-            in_quotes = not in_quotes
-            current.append(ch)
-            continue
-        if not in_quotes and ch == separator:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-
-    parts.append("".join(current))
-    return parts
-
-
-def _has_unquoted_char(expr: str, target: str) -> bool:
-    """Return True if ``target`` appears outside double quotes in ``expr``."""
-    in_quotes = False
-    escape = False
-    for ch in expr:
-        if escape:
-            escape = False
-            continue
-        if ch == "\\" and in_quotes:
-            escape = True
-            continue
-        if ch == '"':
-            in_quotes = not in_quotes
-            continue
-        if not in_quotes and ch == target:
-            return True
-    return False
 
 
 def _find_operator(clause: str) -> tuple[int, str] | None:
@@ -603,6 +884,27 @@ def _parse_single_clause(
         field_kind=field_kind,
         field_name=raw_key,
     )
+    camel_key = _snake_to_camel(raw_key)
+    effective_op = "==" if matched_op == "=" else matched_op
+    if camel_key in CANONICAL_UTC_ATTRIBUTES:
+        raw_text, _ = _unquote_filter_scalar(raw_value, raw_arg or raw_value)
+        try:
+            parsed_scalar = _compile_utc_timestamp_value(
+                raw_text,
+                op=effective_op,
+                attr_name=raw_key,
+                preserve_explicit_offset_str=False,
+            )
+        except ValueError as exc:
+            raise ValueError(f"Invalid filter format: '{raw_arg}'. {exc}") from exc
+        was_quoted = False
+    elif _is_visit_model(model) and camel_key in VISIT_SCHEDULE_DATE_ATTRIBUTES:
+        raw_text, _ = _unquote_filter_scalar(raw_value, raw_arg or raw_value)
+        try:
+            parsed_scalar = _compile_visit_schedule_date_value(raw_text, attr_name=raw_key)
+        except ValueError as exc:
+            raise ValueError(f"Invalid filter format: '{raw_arg}'. {exc}") from exc
+        was_quoted = False
     if raw_key == "status" and model is not None and getattr(model, "__name__", None) == "Query":
         if matched_op not in _ALLOWED_QUERY_STATUS_OPERATORS:
             raise ValueError(
@@ -625,6 +927,8 @@ def _format_clause(
     op: str,
     val: str | bool | int | float,
     was_quoted: bool,
+    *,
+    model: type[Any] | None = None,
 ) -> str:
     """Format a parsed clause as a valid iMednet server filter segment."""
     api_op = "==" if op == "=" else op
@@ -632,7 +936,10 @@ def _format_clause(
     if was_quoted and isinstance(val, str):
         escaped = val.replace("\\", "\\\\").replace('"', r"\"")
         return f'{camel_key}{api_op}"{escaped}"'
-    return f"{camel_key}{api_op}{_format_filter_value(val)}"
+    return (
+        f"{camel_key}{api_op}"
+        f"{_format_attribute_filter_value(val, camel_key=camel_key, key_label=key, op=api_op, model=model)}"
+    )
 
 
 def parse_filter_expression(
@@ -665,9 +972,7 @@ def parse_filter_expression(
     Raises:
         ValueError: If syntax, operator, or key validation fails.
     """
-    if isinstance(filter_str, str) and (
-        _has_unquoted_char(filter_str, ";") or _has_unquoted_char(filter_str, ",")
-    ):
+    if isinstance(filter_str, str) and _split_filter_clauses(filter_str)[1] is not None:
         raise ValueError(
             f"Invalid filter format: '{filter_str}'. "
             "Expected a single 'key=value' filter expression."
@@ -720,9 +1025,9 @@ def parse_filter_expressions(
     except ValueError as exc:
         raise ValueError(f"Invalid filter format: '{combined_raw}'. {exc}") from exc
 
-    if any(_has_unquoted_char(arg, ",") for arg in expressions):
+    if any(_split_filter_clauses(arg)[1] == "," for arg in expressions):
         raw_arg = expressions[0]
-        or_clauses = _split_outside_quotes(raw_arg, ",")
+        or_clauses, _ = _split_filter_clauses(raw_arg)
         parsed_or = [
             _parse_single_clause(
                 clause,
@@ -734,7 +1039,7 @@ def parse_filter_expressions(
             )
             for clause in or_clauses
         ]
-        formatted = ",".join(_format_clause(*pc) for pc in parsed_or)
+        formatted = ",".join(_format_clause(*pc, model=model) for pc in parsed_or)
         try:
             _validate_filter_expression(formatted, allow_regex=allow_regex)
         except ValueError as exc:
@@ -750,7 +1055,8 @@ def parse_filter_expressions(
     canonical_to_key: dict[str, str] = {}
     seen_and_keys: set[str] = set()
     for expr in expressions:
-        for clause in _split_outside_quotes(expr, ";"):
+        expr_clauses, _ = _split_filter_clauses(expr)
+        for clause in expr_clauses:
             key, op, val, _ = _parse_single_clause(
                 clause,
                 expr,
@@ -840,7 +1146,7 @@ def _validate_filter_expression(filter_str: str, *, allow_regex: bool) -> None:
             raise ValueError("Filter expression contains an empty clause")
         parsed = _parse_clause_operator(clause)
         if parsed is None:
-            continue
+            raise ValueError(f"Malformed filter clause '{clause}': missing comparison operator")
         attr, op, _ = parsed
         if op not in allowed:
             raise ValueError(
@@ -910,11 +1216,73 @@ def _format_filter_value(val: Any) -> str:
     return str(val)
 
 
+def compile_raw_filter_expression(
+    filter_str: str,
+    *,
+    model: type[Any] | None = None,
+) -> str:
+    """Validate and compile a raw ``filter`` string, normalizing connectors and date bounds."""
+    validate_filter_syntax(filter_str)
+    stripped = filter_str.strip()
+    if not stripped or stripped.lower() == "none":
+        return ""
+    clauses, connector = _split_filter_clauses(stripped)
+    compiled_clauses: list[str] = []
+    for clause in clauses:
+        parsed = _parse_clause_operator(clause)
+        if parsed is None:
+            raise ValueError(f"Malformed filter clause '{clause}': missing comparison operator")
+        attr, op, raw_rhs = parsed
+        camel_attr = _snake_to_camel(attr)
+        if camel_attr in CANONICAL_UTC_ATTRIBUTES:
+            text_rhs, _ = _unquote_filter_scalar(raw_rhs, clause)
+            compiled_rhs = _compile_utc_timestamp_value(text_rhs, op=op, attr_name=attr)
+            compiled_clauses.append(f"{attr}{op}{compiled_rhs}")
+        elif _is_visit_model(model) and camel_attr in VISIT_SCHEDULE_DATE_ATTRIBUTES:
+            text_rhs, _ = _unquote_filter_scalar(raw_rhs, clause)
+            compiled_rhs = _compile_visit_schedule_date_value(text_rhs, attr_name=attr)
+            compiled_clauses.append(f"{attr}{op}{compiled_rhs}")
+        else:
+            compiled_clauses.append(clause)
+    if connector is None:
+        return compiled_clauses[0]
+    return connector.join(compiled_clauses)
+
+
+def _format_attribute_filter_value(
+    val: Any,
+    *,
+    camel_key: str,
+    key_label: str,
+    op: str,
+    model: type[Any] | None = None,
+) -> str:
+    """Format a filter value according to attribute-specific UTC or Visit date rules."""
+    if val is None:
+        raise ValueError("Filter value cannot be None")
+    if isinstance(val, (dict, set, list, tuple)):
+        raise ValueError(f"Invalid filter value type: {type(val).__name__}")
+    if isinstance(val, _QuotedFilterStr):
+        return _format_filter_value(val)
+    if camel_key in CANONICAL_UTC_ATTRIBUTES:
+        return _compile_utc_timestamp_value(
+            val,
+            op=op,
+            attr_name=key_label,
+            preserve_explicit_offset_str=(model is None),
+        )
+    if _is_visit_model(model) and camel_key in VISIT_SCHEDULE_DATE_ATTRIBUTES:
+        return _compile_visit_schedule_date_value(val, attr_name=key_label)
+    return _format_filter_value(val)
+
+
 def _build_filter_part(
     key: str,
     value: Any | tuple[str, Any] | list[Any],
     and_connector: str = ";",
     or_connector: str = ",",
+    *,
+    model: type[Any] | None = None,
 ) -> str:
     """Build a single filter string part from a key and value."""
     validate_filter_key(key)
@@ -926,7 +1294,10 @@ def _build_filter_part(
             )
         op, val = value
         validate_filter_operator(op)
-        return f"{camel_key}{op}{_format_filter_value(val)}"
+        formatted_val = _format_attribute_filter_value(
+            val, camel_key=camel_key, key_label=key, op=op, model=model
+        )
+        return f"{camel_key}{op}{formatted_val}"
     if isinstance(value, list):
         if value and any(isinstance(item, tuple) for item in value):
             if not all(isinstance(item, tuple) for item in value):
@@ -941,19 +1312,31 @@ def _build_filter_part(
                     )
                 op, val = item
                 validate_filter_operator(op)
-                tuple_parts.append(f"{camel_key}{op}{_format_filter_value(val)}")
-            if len(tuple_parts) > 1 and and_connector.strip() in (";", "and"):
+                formatted_val = _format_attribute_filter_value(
+                    val, camel_key=camel_key, key_label=key, op=op, model=model
+                )
+                tuple_parts.append(f"{camel_key}{op}{formatted_val}")
+            if len(tuple_parts) > 1 and and_connector.strip().lower() in (";", "and"):
                 raise ValueError(f"Duplicate filter attribute '{camel_key}' in AND clause")
             return and_connector.join(tuple_parts)
-        subparts = [f"{camel_key}=={_format_filter_value(v)}" for v in value]
+        subparts = [
+            f"{camel_key}=="
+            f"{_format_attribute_filter_value(v, camel_key=camel_key, key_label=key, op='==', model=model)}"
+            for v in value
+        ]
         return or_connector.join(subparts)
-    return f"{camel_key}=={_format_filter_value(value)}"
+    formatted_val = _format_attribute_filter_value(
+        value, camel_key=camel_key, key_label=key, op="==", model=model
+    )
+    return f"{camel_key}=={formatted_val}"
 
 
 def build_filter_string(
     filters: dict[str, Any | tuple[str, Any] | list[Any]],
     and_connector: str = ";",
     or_connector: str = ",",
+    *,
+    model: type[Any] | None = None,
 ) -> str:
     """Return a filter string constructed according to iMednet rules.
 
@@ -971,7 +1354,7 @@ def build_filter_string(
     'type==A,type==B'
     """
     seen_keys: set[str] = set()
-    check_duplicates = and_connector.strip() in (";", "and")
+    check_duplicates = and_connector.strip().lower() in (";", "and")
     parts: list[str] = []
     for key, value in filters.items():
         validate_filter_key(key)
@@ -981,7 +1364,13 @@ def build_filter_string(
                 raise ValueError(f"Duplicate filter attribute '{camel_key}' in AND clause")
             seen_keys.add(camel_key)
         parts.append(
-            _build_filter_part(key, value, and_connector=and_connector, or_connector=or_connector)
+            _build_filter_part(
+                key,
+                value,
+                and_connector=and_connector,
+                or_connector=or_connector,
+                model=model,
+            )
         )
     non_empty_parts = [part for part in parts if part]
     result = and_connector.join(non_empty_parts)
@@ -1139,6 +1528,7 @@ def split_query_status_filters(
         return working, local_predicates
 
     if "status" not in extract_filter_attributes(raw_filter):
+        validate_filter_syntax(raw_filter)
         return working, local_predicates
 
     has_semi, has_comma, has_ws, in_quotes = _scan_filter_string(raw_filter)
@@ -1188,8 +1578,7 @@ def split_query_status_filters(
     for clause in clauses:
         parsed = _parse_clause_operator(clause)
         if parsed is None:
-            upstream_clauses.append(clause)
-            continue
+            raise ValueError(f"Malformed filter clause '{clause}': missing comparison operator")
         attr, op, raw_rhs = parsed
         camel_attr = _snake_to_camel(attr)
         if camel_attr == "status":
@@ -1225,16 +1614,22 @@ from ._revision_filters import (
 
 __all__ = [
     "ALLOWED_OPERATORS",
+    "CANONICAL_UTC_ATTRIBUTES",
     "ORDERED_FILTER_OPERATORS",
     "QUERY_STATUS_ATTRIBUTES",
     "RECORD_DATA_OPERATORS",
     "REVISION_DATE_ATTRIBUTES",
+    "VISIT_SCHEDULE_DATE_ATTRIBUTES",
     "build_filter_string",
     "coerce_query_status",
+    "compile_raw_filter_expression",
+    "compile_sort_parameter",
+    "derive_model_sort_attributes",
     "extract_filter_attributes",
     "matches_query_status_bounds",
     "matches_revision_date_bound",
     "matches_revision_date_bounds",
+    "normalize_filter_connectors",
     "parse_filter_expression",
     "parse_filter_expressions",
     "parse_revision_timestamp_utc",
