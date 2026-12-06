@@ -175,6 +175,7 @@ def transform_records_to_dataset_json(
     use_labels_as_columns: bool = False,
     variable_whitelist: list[str] | None = None,
     form_whitelist: list[int] | None = None,
+    form_key: str | None = None,
     naming_convention: str | None = None,
     preserve_record_id: bool = False,
     include_deleted: bool = False,
@@ -213,6 +214,7 @@ def transform_records_to_dataset_json(
         metadata_version_oid=metadata_version_oid,
         file_oid=file_oid,
         creation_datetime=creation_datetime,
+        form_key=form_key,
     )
 
 
@@ -227,6 +229,7 @@ def transform_records_to_dataset_json_bundle(
     use_labels_as_columns: bool = False,
     variable_whitelist: list[str] | None = None,
     form_whitelist: list[int] | None = None,
+    form_key: str | None = None,
     naming_convention: str | None = None,
     preserve_record_id: bool = False,
     include_deleted: bool = False,
@@ -265,6 +268,7 @@ def transform_records_to_dataset_json_bundle(
         metadata_version_oid=metadata_version_oid,
         file_oid=file_oid,
         creation_datetime=creation_datetime,
+        form_key=form_key,
     )
 
 
@@ -897,8 +901,22 @@ class RecordMapper:
             sync_method = getattr(loader, "sync_records", None)
             bound_iter, supports_subject_order = self._resolve_loader_iter_callable(loader)
             is_custom_sort = False
-            if explicit_sort is not None and str(explicit_sort).strip():
-                is_sdtm_subject_sort = explicit_sort == _SDTM_RECORDS_SORT and group_by_subject
+            if explicit_sort is not None and (
+                (isinstance(explicit_sort, (list, tuple)) and bool(explicit_sort))
+                or (
+                    not isinstance(explicit_sort, (list, tuple))
+                    and bool(str(explicit_sort).strip())
+                )
+            ):
+                is_sdtm_subject_sort = (
+                    explicit_sort
+                    in (
+                        _SDTM_RECORDS_SORT,
+                        ["subjectKey,asc", "recordId,asc"],
+                        ("subjectKey,asc", "recordId,asc"),
+                    )
+                    and group_by_subject
+                )
                 is_custom_sort = not is_sdtm_subject_sort
 
             if callable(sync_method) and callable(bound_iter) and not is_custom_sort:
@@ -2286,6 +2304,7 @@ class RecordMapper:
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
         *,
+        form_key: str | None = None,
         as_sdtm: bool | None = None,
         domain: str | None = None,
         naming_convention: str | None = None,
@@ -2355,6 +2374,7 @@ class RecordMapper:
                 metadata_version_oid=metadata_version_oid,
                 file_oid=file_oid,
                 creation_datetime=creation_datetime,
+                form_key=form_key,
             )
 
     def to_dataset_json_bundle(
@@ -2365,6 +2385,7 @@ class RecordMapper:
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
         *,
+        form_key: str | None = None,
         as_sdtm: bool | None = None,
         domain: str | None = None,
         naming_convention: str | None = None,
@@ -2434,6 +2455,7 @@ class RecordMapper:
                 metadata_version_oid=metadata_version_oid,
                 file_oid=file_oid,
                 creation_datetime=creation_datetime,
+                form_key=form_key,
             )
 
     def sdtm_dataset_json(
@@ -2919,6 +2941,7 @@ class AsyncRecordMapper(RecordMapper):
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
         *,
+        form_key: str | None = None,
         as_sdtm: bool | None = None,
         domain: str | None = None,
         naming_convention: str | None = None,
@@ -2966,6 +2989,7 @@ class AsyncRecordMapper(RecordMapper):
                     file_oid=file_oid,
                     creation_datetime=creation_datetime,
                     records=mat_records,
+                    **({"form_key": form_key} if form_key is not None else {}),
                 )
         finally:
             self.sdk = orig
@@ -2978,6 +3002,7 @@ class AsyncRecordMapper(RecordMapper):
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
         *,
+        form_key: str | None = None,
         as_sdtm: bool | None = None,
         domain: str | None = None,
         naming_convention: str | None = None,
@@ -3025,6 +3050,7 @@ class AsyncRecordMapper(RecordMapper):
                     file_oid=file_oid,
                     creation_datetime=creation_datetime,
                     records=mat_records,
+                    **({"form_key": form_key} if form_key is not None else {}),
                 )
         finally:
             self.sdk = orig

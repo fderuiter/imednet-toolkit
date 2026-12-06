@@ -27,6 +27,7 @@ from ...datadict import (
     to_odm_file,
     to_odm_xml,
     validate,
+    validate_dataset_json,
     validate_odm_xml,
 )
 from ...datadict.emit import ODM_NS
@@ -350,6 +351,35 @@ def _validate_odm_xml_cli_file(
     return deduped
 
 
+def _is_dataset_json_cli_file(file_path: Path) -> bool:
+    """Return True when a ``.json`` path represents a CDISC Dataset-JSON document."""
+    is_dsj_suffix = file_path.name.lower().endswith(".dataset.json")
+    if not file_path.is_file():
+        return is_dsj_suffix
+    try:
+        parsed = json.loads(file_path.read_text(encoding="utf-8"))
+    except Exception:
+        return is_dsj_suffix
+    if not isinstance(parsed, dict):
+        return is_dsj_suffix
+    if "forms" in parsed or "dataDictionary" in parsed:
+        return False
+    if any(
+        key in parsed
+        for key in (
+            "datasetJSONVersion",
+            "datasetJSONCreationDateTime",
+            "itemGroupOID",
+            "clinicalData",
+            "referenceData",
+        )
+    ):
+        return True
+    if "columns" in parsed and "rows" in parsed:
+        return True
+    return is_dsj_suffix
+
+
 def _handle_validate(args: argparse.Namespace) -> None:
     """Handle `imednet datadict validate` command."""
     output_format = resolve_output_format(getattr(args, "format", None), default="text")
@@ -367,8 +397,13 @@ def _handle_validate(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     file_path = Path(args.file)
+    is_dataset_json = False
     if not file_path.is_dir() and file_path.suffix.lower() == ".json":
-        errors = validate(args.file, schema=schema_dict)
+        if schema_dict is None and _is_dataset_json_cli_file(file_path):
+            is_dataset_json = True
+            errors = validate_dataset_json(file_path)
+        else:
+            errors = validate(args.file, schema=schema_dict)
     elif not file_path.is_dir() and file_path.suffix.lower() == ".xml":
         errors = _validate_odm_xml_cli_file(file_path, args.file, schema_dict)
     else:
@@ -389,9 +424,12 @@ def _handle_validate(args: argparse.Namespace) -> None:
         for err in errors:
             print_error(redact_cli_secrets(f"  - {err}"))
         sys.exit(1)
-    elif write_stdout(
-        f"Validation passed: '{args.file}' conforms to the data dictionary specification."
-    ):
+    spec_label = (
+        "CDISC Dataset-JSON v1.1 specification"
+        if is_dataset_json
+        else "data dictionary specification"
+    )
+    if write_stdout(f"Validation passed: '{args.file}' conforms to the {spec_label}."):
         flush_stdout()
 
 

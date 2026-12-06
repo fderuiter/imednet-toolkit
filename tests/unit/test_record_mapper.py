@@ -663,7 +663,7 @@ def test_record_mapper_reporting_models_transformation() -> None:
     assert df_pd.iloc[0]["DVCAT"] == "ELIGIBILITY"
     assert df_pd.iloc[0]["DVSEV"] == "MAJOR"
     assert df_pd.iloc[0]["DVSTDTC"] == "2026-03-05T14:30:00"
-    assert df_pd.iloc[0]["DVSTAT"] == "Escalated"
+    assert df_pd.iloc[0]["DVSTAT"] is None
     assert list(df_pd.columns) == [
         "STUDYID",
         "DOMAIN",
@@ -919,6 +919,7 @@ def test_sdtm_transformation_deduplicates_model_aliases() -> None:
         dvStatus="Approved",
     )
     df_pd = transform_records_to_sdtm([pd_item], domain="DV", study_key="STUDY01")
+    assert df_pd.iloc[0]["DVSTAT"] is None
     for raw_attr in (
         "dv_term",
         "dv_category",
@@ -1437,12 +1438,12 @@ def test_sdtm_sort_query_simulation_transport_multi_form_and_cached_loader_parit
     ]
 
     transport = SimulationTransport(state=state)
-    record_query_params: list[dict[str, str]] = []
+    record_query_params: list[httpx.QueryParams] = []
     orig_handle = transport.handle_request
 
     def spy_handle(request: httpx.Request) -> httpx.Response:
         if request.method.upper() == "GET" and request.url.path.endswith("/records"):
-            record_query_params.append(dict(request.url.params))
+            record_query_params.append(request.url.params)
         return orig_handle(request)
 
     transport.handle_request = spy_handle  # type: ignore[method-assign]
@@ -1454,14 +1455,15 @@ def test_sdtm_sort_query_simulation_transport_multi_form_and_cached_loader_parit
     assert record_query_params
     assert all("sort" not in params for params in record_query_params)
 
-    # Single-query and multi-form SDTM streams request sort="subjectKey,asc;recordId,asc"
+    # Single-query and multi-form SDTM streams request repeated sort parameters
     record_query_params.clear()
     sdk_sdtm_chunks = list(
         non_sdtm_mapper.iter_sdtm_dataframes("STUDY-SIM", domain="AE", form_whitelist=[10, 20])
     )
     assert record_query_params
     assert all(
-        params.get("sort") == "subjectKey,asc;recordId,asc" for params in record_query_params
+        params.get_list("sort") == ["subjectKey,asc", "recordId,asc"]
+        for params in record_query_params
     )
     sdk_sdtm_df = pd.concat(sdk_sdtm_chunks, ignore_index=True)
 

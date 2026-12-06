@@ -619,6 +619,7 @@ def test_whitelists_default_paths_and_safe_sdk_hydration(
         sdk,
         "CDISC_STUDY",
         corrupt_dj,
+        form_whitelist=[102],
         incremental=True,
         ledger_path=tmp_path / "corrupt_ledger.json",
     )
@@ -1318,3 +1319,380 @@ def test_incremental_odm_sink_preserves_f_prefixed_form_keys_unique_ids_and_xsd_
     assert odm_file.read_text(encoding="utf-8") == xml_after_sync2
     assert list(tmp_path.glob("*.tmp")) == []
     assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_dataset_json_default_bundle_dir_single_file_guards_and_typed_incremental_merge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify 3-Form default <study>_dataset_json/ export, single-file ExportConfigurationError guards without checkpoint commits, and typed incremental merges."""
+    from imednet.errors import ExportConfigurationError
+    from imednet.integrations.cdisc_export import _DatasetJsonSink, _merge_dataset_json_envelopes
+
+    monkeypatch.chdir(tmp_path)
+
+    records: dict[int, Record] = {
+        1: Record(
+            record_id=1,
+            study_key="S_DSJ",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=101,
+            form_key="DM",
+            date_modified="2026-03-01T10:00:00Z",
+            record_data={"SUBJID": "100", "BRTHDAT": "1985-04-20", "SEX": "F"},
+        ),
+        2: Record(
+            record_id=2,
+            study_key="S_DSJ",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=102,
+            form_key="VS",
+            visit_id=600,
+            interval_id=201,
+            interval_name="Visit 1",
+            date_modified="2026-03-01T10:05:00Z",
+            record_data={"SYSBP": "120", "VSDAT": "03-15-2026"},
+        ),
+        3: Record(
+            record_id=3,
+            study_key="S_DSJ",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=103,
+            form_key="AE",
+            visit_id=600,
+            interval_id=201,
+            interval_name="Visit 1",
+            date_modified="2026-03-01T10:10:00Z",
+            record_data={"AETERM": "Headache"},
+        ),
+    }
+    sdk = _build_stateful_cdisc_sdk(records, study_key="S_DSJ")
+    three_forms = [
+        Form(form_id=101, form_key="DM", form_name="Demographics", form_type="Subject"),
+        Form(form_id=102, form_key="VS", form_name="Vital Signs", form_type="Visit"),
+        Form(form_id=103, form_key="AE", form_name="Adverse Events", form_type="Visit"),
+    ]
+    three_vars = [
+        Variable(
+            variable_id=1,
+            variable_name="SUBJID",
+            label="Subject ID",
+            variable_type="text",
+            form_id=101,
+            form_key="DM",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="BRTHDAT",
+            label="Birth Date",
+            variable_type="date",
+            form_id=101,
+            form_key="DM",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="SEX",
+            label="Sex",
+            variable_type="text",
+            form_id=101,
+            form_key="DM",
+            sequence=3,
+        ),
+        Variable(
+            variable_id=4,
+            variable_name="SYSBP",
+            label="Systolic BP",
+            variable_type="int",
+            form_id=102,
+            form_key="VS",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=5,
+            variable_name="VSDAT",
+            label="Vital Signs Date",
+            variable_type="date",
+            form_id=102,
+            form_key="VS",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=6,
+            variable_name="AETERM",
+            label="Adverse Event Term",
+            variable_type="text",
+            form_id=103,
+            form_key="AE",
+            sequence=1,
+        ),
+    ]
+    sdk.forms.list.return_value = three_forms
+    sdk.get_forms.return_value = three_forms
+    sdk.variables.list.return_value = three_vars
+    sdk.get_variables.return_value = three_vars
+
+    # 1. Unscoped default path=None writes ae.json, dm.json, and vs.json under s_dsj_dataset_json/
+    bundle_ledger = tmp_path / "bundle_ledger.json"
+    export_to_dataset_json(
+        sdk,
+        "S_DSJ",
+        incremental=True,
+        ledger_path=bundle_ledger,
+    )
+    default_dir = tmp_path / "s_dsj_dataset_json"
+    assert default_dir.is_dir()
+    for fname in ("ae.json", "dm.json", "vs.json"):
+        fpath = default_dir / fname
+        assert fpath.is_file()
+        assert validate_dataset_json(fpath) == []
+        env = load_dataset_json(fpath)
+        assert env.records == 1
+    assert bundle_ledger.is_file()
+    ledger_state = json.loads(bundle_ledger.read_text(encoding="utf-8"))
+    study_streams = ledger_state.get("studies", {}).get("S_DSJ", {}).get("streams", {})
+    assert study_streams
+    assert next(iter(study_streams.values()))["records_processed"] == 3
+
+    # Verify default PHI masking masked BRTHDAT on DM and coerced SYSBP/VSDAT on VS
+    dm_env = load_dataset_json(default_dir / "dm.json")
+    dm_row = dict(zip([c.name for c in dm_env.columns], dm_env.rows[0], strict=True))
+    assert dm_row["BRTHDAT"] == "***MASKED***"
+
+    vs_env = load_dataset_json(default_dir / "vs.json")
+    vs_cols = {c.name: c for c in vs_env.columns}
+    vs_row = dict(zip([c.name for c in vs_env.columns], vs_env.rows[0], strict=True))
+    assert vs_cols["SYSBP"].data_type == "integer"
+    assert vs_row["SYSBP"] == 120
+    assert vs_cols["VSDAT"].data_type == "date"
+    assert vs_row["VSDAT"] == "2026-03-15"
+
+    # 2. Unscoped single .json file raises ExportConfigurationError before writing files or checkpoints
+    ambig_file = tmp_path / "ambig_out.json"
+    ambig_ledger = tmp_path / "ambig_ledger.json"
+    with pytest.raises(ExportConfigurationError, match="resolved 3 datasets"):
+        export_to_dataset_json(
+            sdk,
+            "S_DSJ",
+            ambig_file,
+            incremental=True,
+            ledger_path=ambig_ledger,
+            stream_name="ambig_stream",
+        )
+    assert not ambig_file.exists()
+    ambig_state = json.loads(ambig_ledger.read_text(encoding="utf-8"))
+    ambig_stream = ambig_state["studies"]["S_DSJ"]["streams"]["ambig_stream"]
+    assert ambig_stream["last_timestamp"] is None
+    assert ambig_stream["last_run_status"] == "failed"
+
+    # CLI imednet export dataset-json with unscoped .json file exits 1 with ExportConfigurationError and no checkpoint
+    cli_ambig_file = tmp_path / "cli_ambig.json"
+    cli_ambig_ledger = tmp_path / "cli_ambig_ledger.json"
+    with (
+        patch("imednet.cli.utils.context.get_sdk", return_value=sdk),
+        pytest.raises(SystemExit) as cli_exc,
+    ):
+        app(
+            [
+                "export",
+                "dataset-json",
+                "S_DSJ",
+                str(cli_ambig_file),
+                "--incremental",
+                "--ledger-path",
+                str(cli_ambig_ledger),
+            ]
+        )
+    assert cli_exc.value.code == 1
+    cli_err = capsys.readouterr().err
+    assert "ExportConfigurationError" in cli_err
+    assert not cli_ambig_file.exists()
+    cli_ambig_state = json.loads(cli_ambig_ledger.read_text(encoding="utf-8"))
+    for st in cli_ambig_state.get("studies", {}).get("S_DSJ", {}).get("streams", {}).values():
+        assert st["last_timestamp"] is None
+        assert st["last_run_status"] == "failed"
+
+    # 3. Scoped single-file incremental merge coerces string "125" into integer [120, 125]
+    vs_single_file = tmp_path / "vs_scoped.json"
+    vs_single_ledger = tmp_path / "vs_scoped_ledger.json"
+    export_to_dataset_json(
+        sdk,
+        "S_DSJ",
+        vs_single_file,
+        form_whitelist=[102],
+        incremental=True,
+        ledger_path=vs_single_ledger,
+        stream_name="vs_scoped_stream",
+    )
+    records[4] = Record(
+        record_id=4,
+        study_key="S_DSJ",
+        subject_id=501,
+        subject_key="SUBJ-101",
+        site_id=1,
+        form_id=102,
+        form_key="VS",
+        visit_id=600,
+        interval_id=201,
+        interval_name="Visit 1",
+        date_modified="2026-03-02T10:05:00Z",
+        record_data={"SYSBP": "125", "VSDAT": "03-16-2026"},
+    )
+    export_to_dataset_json(
+        sdk,
+        "S_DSJ",
+        vs_single_file,
+        form_whitelist=[102],
+        incremental=True,
+        ledger_path=vs_single_ledger,
+        stream_name="vs_scoped_stream",
+    )
+    merged_vs = load_dataset_json(vs_single_file)
+    merged_vs_cols = {c.name: c for c in merged_vs.columns}
+    assert merged_vs_cols["SYSBP"].data_type == "integer"
+    sysbp_idx = [c.name for c in merged_vs.columns].index("SYSBP")
+    assert [row[sysbp_idx] for row in merged_vs.rows] == [120, 125]
+
+    # OID mismatch against prior_envelope raises ExportConfigurationError without clobbering vs_scoped.json or advancing ledger
+    ledger_before_mismatch = json.loads(vs_single_ledger.read_text(encoding="utf-8"))
+    prior_stream = ledger_before_mismatch["studies"]["S_DSJ"]["streams"]["vs_scoped_stream"]
+    vs_before_mismatch = vs_single_file.read_text(encoding="utf-8")
+    records[5] = Record(
+        record_id=5,
+        study_key="S_DSJ",
+        subject_id=501,
+        subject_key="SUBJ-101",
+        site_id=1,
+        form_id=103,
+        form_key="AE",
+        visit_id=600,
+        date_modified="2026-03-03T10:00:00Z",
+        record_data={"AETERM": "Dizziness"},
+    )
+    with pytest.raises(ExportConfigurationError, match="mismatches"):
+        export_to_dataset_json(
+            sdk,
+            "S_DSJ",
+            vs_single_file,
+            form_whitelist=[103],
+            incremental=True,
+            ledger_path=vs_single_ledger,
+            stream_name="vs_scoped_stream",
+        )
+    assert vs_single_file.read_text(encoding="utf-8") == vs_before_mismatch
+    ledger_after_mismatch = json.loads(vs_single_ledger.read_text(encoding="utf-8"))
+    after_stream = ledger_after_mismatch["studies"]["S_DSJ"]["streams"]["vs_scoped_stream"]
+    assert after_stream["last_timestamp"] == prior_stream["last_timestamp"]
+    assert after_stream["last_run_status"] == "failed"
+
+    # Direct _merge_dataset_json_envelopes preserves integer + targetDataType on compatible string delta and widens on "UNKNOWN"
+    prior_typed = DatasetJsonEnvelope(
+        datasetJSONCreationDateTime="2026-03-01T00:00:00Z",
+        studyOID="S_DSJ",
+        metaDataVersionOID="MDV.001",
+        itemGroupOID="IG.VS",
+        records=1,
+        name="VS",
+        label="Vital Signs",
+        columns=(
+            DatasetJsonColumn(
+                itemOID="IT.VS.recordId",
+                name="recordId",
+                label="Record ID",
+                dataType="integer",
+                keySequence=1,
+            ),
+            DatasetJsonColumn(
+                itemOID="IT.VS.SYSBP",
+                name="SYSBP",
+                label="Systolic BP",
+                dataType="integer",
+            ),
+            DatasetJsonColumn(
+                itemOID="IT.VS.DOSE",
+                name="DOSE",
+                label="Dose",
+                dataType="decimal",
+                targetDataType="decimal",
+            ),
+        ),
+        rows=((1, 120, "10.5"),),
+    )
+    delta_compatible = DatasetJsonEnvelope(
+        datasetJSONCreationDateTime="2026-03-02T00:00:00Z",
+        studyOID="S_DSJ",
+        metaDataVersionOID="MDV.001",
+        itemGroupOID="IG.VS",
+        records=1,
+        name="VS",
+        label="Vital Signs",
+        columns=(
+            DatasetJsonColumn(
+                itemOID="IT.VS.recordId",
+                name="recordId",
+                label="Record ID",
+                dataType="integer",
+                keySequence=1,
+            ),
+            DatasetJsonColumn(
+                itemOID="IT.VS.SYSBP",
+                name="SYSBP",
+                label="Systolic BP",
+                dataType="string",
+            ),
+            DatasetJsonColumn(
+                itemOID="IT.VS.DOSE",
+                name="DOSE",
+                label="Dose",
+                dataType="string",
+            ),
+        ),
+        rows=((2, "125", "12.25"),),
+    )
+    merged_compat = _merge_dataset_json_envelopes(
+        prior_typed,
+        delta_compatible,
+        voided_record_ids=set(),
+        voided_sdtm_keys=set(),
+    )
+    compat_cols = {c.name: c for c in merged_compat.columns}
+    assert compat_cols["SYSBP"].data_type == "integer"
+    assert compat_cols["DOSE"].data_type == "decimal"
+    assert compat_cols["DOSE"].target_data_type == "decimal"
+    assert [r[1] for r in merged_compat.rows] == [120, 125]
+    assert [r[2] for r in merged_compat.rows] == ["10.5", "12.25"]
+
+    delta_unparseable = delta_compatible.model_copy(update={"rows": ((3, "UNKNOWN", "12.25"),)})
+    merged_widened = _merge_dataset_json_envelopes(
+        merged_compat,
+        delta_unparseable,
+        voided_record_ids=set(),
+        voided_sdtm_keys=set(),
+    )
+    widened_cols = {c.name: c for c in merged_widened.columns}
+    assert widened_cols["SYSBP"].data_type == "string"
+    assert widened_cols["DOSE"].data_type == "decimal"
+    assert [r[1] for r in merged_widened.rows] == ["120", "125", "UNKNOWN"]
+
+    # _DatasetJsonSink.flush rejects malformed creation_datetime before writing files
+    bad_dt_file = tmp_path / "bad_dt.json"
+    bad_dt_sink = _DatasetJsonSink(
+        sdk,
+        "S_DSJ",
+        bad_dt_file,
+        SinkConfig(study_key="S_DSJ"),
+        form_whitelist=[102],
+        creation_datetime="not-a-valid-timestamp",
+    )
+    bad_dt_sink.write_batch([records[2]], batch_id="b-bad-dt")
+    with pytest.raises(ValueError, match="ISO-8601"):
+        bad_dt_sink.flush()
+    assert not bad_dt_file.exists()

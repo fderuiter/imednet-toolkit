@@ -20,6 +20,7 @@ from imednet.utils.filters import (
     _split_filter_clauses,
     _unquote_filter_scalar,
     build_filter_string,
+    compile_raw_filter_expression,
     validate_filter_key,
     validate_filter_syntax,
     validate_record_filter,
@@ -342,7 +343,7 @@ def compile_record_predicate(
 
     built_filter: str | None = None
     if working_filters:
-        built_filter = build_filter_string(working_filters)
+        built_filter = build_filter_string(working_filters, model=Record)
 
     combined_raw: str | None = None
     if raw_filter is not None:
@@ -358,7 +359,7 @@ def compile_record_predicate(
                     f"Unsupported filter attribute(s) for RecordsEndpoint: {invalid_str}. "
                     f"Allowed filter attributes: {allowed_str}."
                 )
-            combined_raw = stripped_raw
+            combined_raw = compile_raw_filter_expression(stripped_raw, model=Record)
 
     if built_filter:
         if combined_raw:

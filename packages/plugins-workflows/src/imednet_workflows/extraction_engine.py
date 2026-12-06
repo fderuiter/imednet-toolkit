@@ -37,7 +37,9 @@ logger = logging.getLogger(__name__)
 _DOMAIN_MODEL_MAP = {
     "AE": AdverseEvent,
     "PD": ProtocolDeviation,
+    "DV": ProtocolDeviation,
     "DD": DeviceDeficiency,
+    "DE": DeviceDeficiency,
     "ADSL": SubjectLevelAnalysis,
     "ADAE": AnalysisAdverseEvent,
     "ADLB": AnalysisLabResult,
@@ -377,9 +379,9 @@ def extract_canonical_records(
 
                 if domain == "AE":
                     result.adverse_events.append(model_instance)
-                elif domain == "PD":
+                elif domain in ("PD", "DV"):
                     result.protocol_deviations.append(model_instance)
-                elif domain == "DD":
+                elif domain in ("DD", "DE"):
                     result.device_deficiencies.append(model_instance)
                 elif domain == "ADAE":
                     result.adae_records.append(model_instance)

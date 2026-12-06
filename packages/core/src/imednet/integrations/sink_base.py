@@ -116,6 +116,9 @@ from imednet.core.operations.executor import OperationRetryPolicy
 from imednet.errors import ExportConfigurationError, StandardsValidationError
 from imednet.integrations.enrichment import resolve_sink_phi_keys
 from imednet.models.sdtm import (
+    _dtc_sort_key,
+    _record_id_sort_key,
+    coalesce_sdtm_dm_row,
     deduplicate_sdtm_rows,
     extract_sdtm_composite_key,
     format_nested_variable_name,
@@ -152,9 +155,8 @@ from imednet.utils.async_bridge import (
     run_sync_over_async,
 )
 from imednet.utils.filters import (
-    _parse_clause_operator,
     _snake_to_camel,
-    _split_filter_clauses,
+    normalize_filter_connectors,
     parse_filter_expressions,
     validate_connector_exclusivity,
     validate_filter_key,
@@ -3157,12 +3159,9 @@ def _validate_record_data_filter_input(record_data_filter: str) -> str:
     if not stripped:
         raise ValueError("record_data_filter cannot be empty")
     validate_record_filter(record_data_filter)
-    if stripped.lower() != "none":
-        clauses, _ = _split_filter_clauses(stripped)
-        for clause in clauses:
-            if _parse_clause_operator(clause) is None:
-                raise ValueError(f"Malformed filter clause '{clause}': missing comparison operator")
-    return stripped
+    if stripped.lower() == "none":
+        return stripped
+    return normalize_filter_connectors(stripped)
 
 
 def _split_top_level(expr: str, sep: str) -> list[str]:
@@ -3900,8 +3899,37 @@ def resolve_effective_as_sdtm(
     return bool(raw_as is True)
 
 
+def _evict_uncommitted_dm_from_target(target: Any) -> None:
+    """Evict uncommitted DM staging buffers from sessions cached on *target* or its ``_active_tx``."""
+    if target is None:
+        return
+    raw_tx = getattr(target, "_active_tx", None)
+    if isinstance(raw_tx, Mapping):
+        tx_sessions = raw_tx.get("_sdtm_lineage_session")
+        if isinstance(tx_sessions, SdtmLineageSession):
+            tx_sessions.evict_uncommitted_dm()
+        elif isinstance(tx_sessions, Mapping):
+            for sess in tx_sessions.values():
+                if isinstance(sess, SdtmLineageSession):
+                    sess.evict_uncommitted_dm()
+    raw_sink_sessions = getattr(target, "_sdtm_lineage_session", None)
+    if isinstance(raw_sink_sessions, SdtmLineageSession):
+        raw_sink_sessions.evict_uncommitted_dm()
+    elif isinstance(raw_sink_sessions, Mapping):
+        for sess in raw_sink_sessions.values():
+            if isinstance(sess, SdtmLineageSession):
+                sess.evict_uncommitted_dm()
+    dm_buf = getattr(target, "_uncommitted_dm_buffer", None)
+    if isinstance(dm_buf, (dict, list, set)):
+        dm_buf.clear()
+
+
 def _reset_standalone_sink_sdtm_cache(sink_target: Any) -> None:
     """Evict uncommitted standalone SDTM session and sequence caches after a failed batch."""
+    _evict_uncommitted_dm_from_target(sink_target)
+    inner_target = getattr(sink_target, "_inner", None)
+    if inner_target is not None:
+        _evict_uncommitted_dm_from_target(inner_target)
     for dict_attr in ("_sdtm_lineage_session", "_seq_counters", "_record_seqs"):
         transient_map = getattr(sink_target, dict_attr, None)
         if isinstance(transient_map, dict):
@@ -4112,7 +4140,7 @@ class _ScopedSeqOverrides(dict[str, int]):
 
 @dataclass
 class SdtmLineageSession:
-    """Stream-scoped in-memory cache of SDTM record lineage, watermarks, and sequence maps."""
+    """Stream-scoped in-memory cache of SDTM record lineage, watermarks, sequence maps, and DM state."""
 
     study_key: str
     stream_name: str
@@ -4120,6 +4148,17 @@ class SdtmLineageSession:
     watermarks: dict[str, int] = field(default_factory=dict)
     domain_seq_counters: dict[str, dict[str, int]] = field(default_factory=dict)
     seq_overrides: dict[str, int] = field(default_factory=_ScopedSeqOverrides)
+    dm_records: dict[tuple[str, str], dict[str, dict[str, Any]]] = field(default_factory=dict)
+    deleted_lineage_ids: set[str] = field(default_factory=set)
+    uncommitted_dm_records: dict[tuple[str, str], dict[str, dict[str, Any]]] = field(
+        default_factory=dict
+    )
+    uncommitted_dm_order: dict[tuple[str, str], dict[str, int]] = field(default_factory=dict)
+    uncommitted_dm_lineage: dict[str, dict[str, Any]] = field(default_factory=dict)
+    uncommitted_voided_dm_records: set[str] = field(default_factory=set)
+    uncommitted_voided_dm_subjects: set[tuple[str, str]] = field(default_factory=set)
+    dirty_dm_subjects: list[tuple[str, str]] = field(default_factory=list)
+    _dm_stage_seq: int = field(default=0, repr=False)
 
     @classmethod
     def from_payload(
@@ -4146,6 +4185,7 @@ class SdtmLineageSession:
 
         domain_seq_counters: dict[str, dict[str, int]] = {}
         seq_overrides = _ScopedSeqOverrides()
+        dm_records: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
 
         for wk, wv in clean_watermarks.items():
             dom_part, sep, subj_part = wk.partition(":")
@@ -4157,7 +4197,12 @@ class SdtmLineageSession:
             dom = str(entry.get("domain") or "").strip().upper()
             usubjid = str(entry.get("usubjid") or "")
             seq_val = entry.get("seq_val")
-            if dom and dom != "DM" and isinstance(seq_val, int) and not isinstance(seq_val, bool):
+            if dom == "DM":
+                study_id_val = str(entry.get("study_id") or study_key).strip() or study_key
+                dm_row = entry.get("dm_row")
+                if usubjid and isinstance(dm_row, Mapping):
+                    dm_records.setdefault((study_id_val, usubjid), {})[rec_id_str] = dict(dm_row)
+            elif dom and isinstance(seq_val, int) and not isinstance(seq_val, bool):
                 seq_overrides.set_scoped(dom, usubjid, rec_id_str, seq_val)
                 wm_key = f"{dom}:{usubjid}"
                 clean_watermarks[wm_key] = max(clean_watermarks.get(wm_key, 0), seq_val)
@@ -4171,15 +4216,448 @@ class SdtmLineageSession:
             watermarks=clean_watermarks,
             domain_seq_counters=domain_seq_counters,
             seq_overrides=seq_overrides,
+            dm_records=dm_records,
         )
+
+    def _mark_dirty_dm_subject(self, subj_key: tuple[str, str]) -> None:
+        if subj_key not in self.dirty_dm_subjects:
+            self.dirty_dm_subjects.append(subj_key)
+
+    def has_pending_dm_work(self) -> bool:
+        """Return True when uncommitted DM rows or voided DM tombstones are staged."""
+        return bool(
+            self.dirty_dm_subjects
+            or self.uncommitted_dm_records
+            or self.uncommitted_dm_lineage
+            or self.uncommitted_voided_dm_records
+            or self.uncommitted_voided_dm_subjects
+        )
+
+    def evict_uncommitted_dm(self) -> None:
+        """Evict all uncommitted DM staging buffers without mutating committed lineage."""
+        self.uncommitted_dm_records.clear()
+        self.uncommitted_dm_order.clear()
+        self.uncommitted_dm_lineage.clear()
+        self.uncommitted_voided_dm_records.clear()
+        self.uncommitted_voided_dm_subjects.clear()
+        self.dirty_dm_subjects.clear()
+
+    def stage_dm_rows(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        lineage_entries: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> int:
+        """Stage pre-redacted DM rows and per-Record lineage entries for barrier coalescing."""
+        newly_dirtied: set[tuple[str, str]] = set()
+        already_dirty = set(self.dirty_dm_subjects)
+        covered_subjects: set[tuple[str, str]] = set()
+        if lineage_entries:
+            for raw_rid, raw_entry in lineage_entries.items():
+                if not isinstance(raw_entry, Mapping):
+                    continue
+                if str(raw_entry.get("domain") or "").strip().upper() != "DM":
+                    continue
+                rid_str = str(raw_rid).strip()
+                if not rid_str:
+                    continue
+                study_id = (
+                    str(raw_entry.get("study_id") or self.study_key).strip() or self.study_key
+                )
+                usubjid = str(raw_entry.get("usubjid") or "").strip()
+                dm_row = raw_entry.get("dm_row")
+                if not usubjid or not isinstance(dm_row, Mapping):
+                    continue
+                subj_key = (study_id, usubjid)
+                row_copy = {k: v for k, v in dm_row.items() if k not in {"RECORD_ID", "record_id"}}
+                entry_copy = dict(raw_entry)
+                entry_copy["dm_row"] = dict(row_copy)
+                self._dm_stage_seq += 1
+                self.uncommitted_dm_records.setdefault(subj_key, {})[rid_str] = row_copy
+                self.uncommitted_dm_order.setdefault(subj_key, {})[rid_str] = self._dm_stage_seq
+                self.uncommitted_dm_lineage[rid_str] = entry_copy
+                self.uncommitted_voided_dm_records.discard(rid_str)
+                self.uncommitted_voided_dm_subjects.discard(subj_key)
+                if subj_key not in already_dirty:
+                    newly_dirtied.add(subj_key)
+                self._mark_dirty_dm_subject(subj_key)
+                covered_subjects.add(subj_key)
+
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            comp = extract_sdtm_composite_key(row)
+            if comp is None or comp[1] != "DM":
+                continue
+            subj_key = (comp[0], comp[2])
+            row_rid = extract_record_id(row)
+            rid_str = (
+                str(row_rid).strip()
+                if row_rid is not None and not isinstance(row_rid, bool) and str(row_rid).strip()
+                else ""
+            )
+            if subj_key in covered_subjects and (
+                not rid_str or rid_str in self.uncommitted_dm_lineage
+            ):
+                continue
+            self._dm_stage_seq += 1
+            effective_rid = rid_str or f"__anon_{self._dm_stage_seq}__"
+            row_copy = {k: v for k, v in row.items() if k not in {"RECORD_ID", "record_id"}}
+            self.uncommitted_dm_records.setdefault(subj_key, {})[effective_rid] = row_copy
+            self.uncommitted_dm_order.setdefault(subj_key, {})[effective_rid] = self._dm_stage_seq
+            if rid_str:
+                self.uncommitted_dm_lineage[rid_str] = {
+                    "study_id": subj_key[0],
+                    "domain": "DM",
+                    "usubjid": subj_key[1],
+                    "seq_col": None,
+                    "seq_val": None,
+                    "dm_row": dict(row_copy),
+                }
+                self.uncommitted_voided_dm_records.discard(rid_str)
+            self.uncommitted_voided_dm_subjects.discard(subj_key)
+            if subj_key not in already_dirty:
+                newly_dirtied.add(subj_key)
+            self._mark_dirty_dm_subject(subj_key)
+
+        return len(newly_dirtied)
+
+    def _active_dm_record_ids_for_subject(self, subj_key: tuple[str, str]) -> set[str]:
+        committed_ids = set(self.dm_records.get(subj_key, ()))
+        staged_ids = set(self.uncommitted_dm_records.get(subj_key, ()))
+        if subj_key in self.uncommitted_voided_dm_subjects:
+            return staged_ids - self.uncommitted_voided_dm_records
+        return (committed_ids | staged_ids) - self.uncommitted_voided_dm_records
+
+    def _find_dm_subject_for_record_id(self, rid_str: str) -> tuple[str, str] | None:
+        staged_entry = self.uncommitted_dm_lineage.get(rid_str)
+        if (
+            isinstance(staged_entry, Mapping)
+            and str(staged_entry.get("domain") or "").strip().upper() == "DM"
+        ):
+            st = str(staged_entry.get("study_id") or self.study_key).strip() or self.study_key
+            usub = str(staged_entry.get("usubjid") or "").strip()
+            if usub:
+                return (st, usub)
+        lin_entry = self.full_lineage.get(rid_str)
+        if (
+            isinstance(lin_entry, Mapping)
+            and str(lin_entry.get("domain") or "").strip().upper() == "DM"
+        ):
+            st = str(lin_entry.get("study_id") or self.study_key).strip() or self.study_key
+            usub = str(lin_entry.get("usubjid") or "").strip()
+            if usub:
+                return (st, usub)
+        for skey, rmap in self.uncommitted_dm_records.items():
+            if rid_str in rmap:
+                return skey
+        for skey, rmap in self.dm_records.items():
+            if rid_str in rmap:
+                return skey
+        return None
+
+    def reconcile_voided_dm(
+        self,
+        records: Sequence[Any],
+        *,
+        study_key: str | None = None,
+        sdtm_domain: str | None = None,
+        form_domain_map: Mapping[Any, str] | None = None,
+    ) -> tuple[list[Any], list[tuple[str, str]]]:
+        """Reconcile voided records against staged/committed DM state.
+
+        Returns ``(passthrough_voided_records, fully_voided_dm_subjects)`` where:
+
+        - Non-DM voided records are always included in ``passthrough_voided_records``.
+        - Partially-voided DM subjects (where >=1 other DM Record remains active) are NOT
+          included in ``passthrough_voided_records``; instead they are marked dirty so
+          ``flush_dm_rows`` emits the recomputed coalesced DM row without voided attributes.
+        - Fully-voided DM subjects (0 active DM Records remaining) ARE included in
+          ``passthrough_voided_records`` and ``fully_voided_dm_subjects`` so downstream
+          sinks delete the Subject's DM row.
+        """
+        if not records:
+            return [], []
+
+        eff_study = (study_key or self.study_key or "UNKNOWN").strip() or "UNKNOWN"
+        passthrough: list[Any] = []
+        fully_voided_subjects: list[tuple[str, str]] = []
+        pending_dm_voids: list[tuple[Any, str | None, tuple[str, str] | None]] = []
+
+        for rec in records:
+            raw_rid = extract_record_id(rec)
+            rid_str = (
+                str(raw_rid).strip()
+                if raw_rid is not None and not isinstance(raw_rid, bool) and str(raw_rid).strip()
+                else None
+            )
+            if rid_str is not None:
+                lin_cand = self.uncommitted_dm_lineage.get(rid_str) or self.full_lineage.get(
+                    rid_str
+                )
+                if isinstance(lin_cand, Mapping):
+                    cand_dom = str(lin_cand.get("domain") or "").strip().upper()
+                    if cand_dom and cand_dom != "DM":
+                        passthrough.append(rec)
+                        continue
+                    if cand_dom == "DM":
+                        st_val = str(lin_cand.get("study_id") or eff_study).strip() or eff_study
+                        usub_val = str(lin_cand.get("usubjid") or "").strip()
+                        pending_dm_voids.append(
+                            (rec, rid_str, (st_val, usub_val) if usub_val else None)
+                        )
+                        continue
+
+            if isinstance(rec, Mapping):
+                comp = extract_sdtm_composite_key(rec)
+                if comp is not None:
+                    if comp[1] != "DM":
+                        passthrough.append(rec)
+                    else:
+                        pending_dm_voids.append((rec, rid_str, (comp[0], comp[2])))
+                    continue
+
+            raw_dom = sdtm_domain
+            if not raw_dom:
+                fref_id, fref_key = extract_record_form_ref(rec)
+                if isinstance(form_domain_map, Mapping):
+                    raw_dom = form_domain_map.get(fref_id) or form_domain_map.get(fref_key)
+                if not raw_dom and fref_key:
+                    raw_dom = fref_key
+            inferred_dom = resolve_sdtm_domain(raw_dom, fallback="") if raw_dom else ""
+            if inferred_dom != "DM":
+                known_dm_subj = (
+                    self._find_dm_subject_for_record_id(rid_str) if rid_str is not None else None
+                )
+                if known_dm_subj is None:
+                    passthrough.append(rec)
+                    continue
+                pending_dm_voids.append((rec, rid_str, known_dm_subj))
+                continue
+
+            if isinstance(rec, Mapping):
+                subj = (
+                    rec.get("USUBJID")
+                    or rec.get("usubjid")
+                    or rec.get("subjectKey")
+                    or rec.get("subject_key")
+                )
+                st_id = rec.get("STUDYID") or rec.get("studyKey") or rec.get("study_key")
+            else:
+                subj = getattr(rec, "subject_key", None) or getattr(rec, "subjectKey", None)
+                st_id = getattr(rec, "study_key", None) or getattr(rec, "studyKey", None)
+            subj_tuple = (
+                (str(st_id or eff_study).strip() or eff_study, str(subj).strip())
+                if subj is not None and str(subj).strip()
+                else (self._find_dm_subject_for_record_id(rid_str) if rid_str is not None else None)
+            )
+            pending_dm_voids.append((rec, rid_str, subj_tuple))
+
+        if not pending_dm_voids:
+            return passthrough, []
+
+        # Apply all DM record-level evictions first so multi-record voids in one batch
+        # accurately detect whether 0 or >=1 active DM records remain for the subject.
+        touched_subjects: dict[tuple[str, str], list[Any]] = {}
+        untracked_voids: list[Any] = []
+        for rec, rid_str, subj_key in pending_dm_voids:
+            if rid_str is not None:
+                self.uncommitted_voided_dm_records.add(rid_str)
+                self.uncommitted_dm_lineage.pop(rid_str, None)
+                if subj_key is not None:
+                    staged_bucket = self.uncommitted_dm_records.get(subj_key)
+                    if staged_bucket is not None:
+                        staged_bucket.pop(rid_str, None)
+                    order_bucket = self.uncommitted_dm_order.get(subj_key)
+                    if order_bucket is not None:
+                        order_bucket.pop(rid_str, None)
+                    touched_subjects.setdefault(subj_key, []).append(rec)
+                else:
+                    untracked_voids.append(rec)
+            elif subj_key is not None:
+                self.uncommitted_dm_records.pop(subj_key, None)
+                self.uncommitted_dm_order.pop(subj_key, None)
+                self.uncommitted_voided_dm_subjects.add(subj_key)
+                touched_subjects.setdefault(subj_key, []).append(rec)
+            else:
+                untracked_voids.append(rec)
+
+        passthrough.extend(untracked_voids)
+        for subj_key, subj_recs in touched_subjects.items():
+            remaining_ids = self._active_dm_record_ids_for_subject(subj_key)
+            if remaining_ids:
+                self.uncommitted_voided_dm_subjects.discard(subj_key)
+                self._mark_dirty_dm_subject(subj_key)
+            else:
+                self.uncommitted_voided_dm_subjects.add(subj_key)
+                if subj_key in self.dirty_dm_subjects:
+                    self.dirty_dm_subjects.remove(subj_key)
+                if subj_key not in fully_voided_subjects:
+                    fully_voided_subjects.append(subj_key)
+                passthrough.extend(subj_recs)
+
+        return passthrough, fully_voided_subjects
+
+    def _is_subject_dm_state_complete(self, subj_key: tuple[str, str]) -> bool:
+        """Return True if all persisted DM lineage entries for *subj_key* carry ``dm_row``."""
+        committed_bucket = self.dm_records.get(subj_key, {})
+        for rid_str, entry in self.full_lineage.items():
+            if rid_str in self.uncommitted_voided_dm_records:
+                continue
+            if str(entry.get("domain") or "").strip().upper() != "DM":
+                continue
+            st_val = str(entry.get("study_id") or self.study_key).strip() or self.study_key
+            usub_val = str(entry.get("usubjid") or "").strip()
+            if (st_val, usub_val) == subj_key and rid_str not in committed_bucket:
+                return False
+        return True
+
+    def coalesce_dm_subject(
+        self,
+        subj_key: tuple[str, str],
+        *,
+        preserve_record_id: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Coalesce all active DM records for ``(study_id, usubjid)`` into one SDTM DM row."""
+        if subj_key in self.uncommitted_voided_dm_subjects:
+            return None, True
+
+        committed_map = self.dm_records.get(subj_key, {})
+        staged_map = self.uncommitted_dm_records.get(subj_key, {})
+        staged_order = self.uncommitted_dm_order.get(subj_key, {})
+
+        candidates: list[
+            tuple[tuple[int, tuple[int, str, str], tuple[int, int, str], int], str, dict[str, Any]]
+        ] = []
+        for idx, (rid_str, row_dict) in enumerate(committed_map.items()):
+            if rid_str in self.uncommitted_voided_dm_records or rid_str in staged_map:
+                continue
+            rid_for_sort: Any = None if rid_str.startswith("__anon_") else rid_str
+            sort_tuple = (
+                0,
+                _dtc_sort_key(row_dict.get("DMDTC")),
+                _record_id_sort_key(rid_for_sort),
+                idx,
+            )
+            candidates.append((sort_tuple, rid_str, row_dict))
+
+        for rid_str, row_dict in staged_map.items():
+            if rid_str in self.uncommitted_voided_dm_records:
+                continue
+            rid_for_sort = None if rid_str.startswith("__anon_") else rid_str
+            sort_tuple = (
+                1,
+                _dtc_sort_key(row_dict.get("DMDTC")),
+                _record_id_sort_key(rid_for_sort),
+                staged_order.get(rid_str, 0),
+            )
+            candidates.append((sort_tuple, rid_str, row_dict))
+
+        if not candidates:
+            return None, self._is_subject_dm_state_complete(subj_key)
+
+        candidates.sort(key=lambda item: item[0])
+        merged_row: dict[str, Any] | None = None
+        latest_real_rid: str | None = None
+        for _, rid_str, row_dict in candidates:
+            if not rid_str.startswith("__anon_"):
+                latest_real_rid = rid_str
+            if merged_row is None:
+                merged_row = dict(row_dict)
+            else:
+                merged_row = coalesce_sdtm_dm_row(merged_row, row_dict, prefer_record_id=True)
+
+        assert merged_row is not None
+        merged_row.pop("record_id", None)
+        if preserve_record_id:
+            if "RECORD_ID" not in merged_row and latest_real_rid is not None:
+                merged_row["RECORD_ID"] = (
+                    int(latest_real_rid) if latest_real_rid.isdigit() else latest_real_rid
+                )
+        else:
+            merged_row.pop("RECORD_ID", None)
+
+        # Preserve standard DM variable ordering for present columns, followed by extra columns
+        dm_spec_cols = list(SDTM_DOMAIN_SPECS["DM"]["variables"])
+        ordered_row: dict[str, Any] = {}
+        for std_col in dm_spec_cols:
+            if std_col in merged_row:
+                ordered_row[std_col] = merged_row[std_col]
+        for extra_k, extra_v in merged_row.items():
+            if extra_k not in ordered_row and extra_k != "RECORD_ID":
+                ordered_row[extra_k] = extra_v
+        if preserve_record_id and "RECORD_ID" in merged_row:
+            ordered_row["RECORD_ID"] = merged_row["RECORD_ID"]
+
+        return ordered_row, self._is_subject_dm_state_complete(subj_key)
+
+    def flush_dm_rows(
+        self,
+        *,
+        preserve_record_id: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any] | None], set[tuple[str, str]]]:
+        """Materialize coalesced DM rows and lineage mutations, clearing uncommitted staging."""
+        coalesced_rows: list[dict[str, Any]] = []
+        authoritative_subjects: set[tuple[str, str]] = set()
+
+        for subj_key in self.dirty_dm_subjects:
+            if subj_key in self.uncommitted_voided_dm_subjects:
+                continue
+            row_out, is_auth = self.coalesce_dm_subject(
+                subj_key, preserve_record_id=preserve_record_id
+            )
+            if row_out is not None:
+                coalesced_rows.append(row_out)
+                if is_auth:
+                    authoritative_subjects.add(subj_key)
+
+        lineage_mutations: dict[str, dict[str, Any] | None] = {}
+        for voided_rid in self.uncommitted_voided_dm_records:
+            if not voided_rid.startswith("__anon_"):
+                lineage_mutations[voided_rid] = None
+
+        for voided_subj in self.uncommitted_voided_dm_subjects:
+            for rid_str, entry in list(self.full_lineage.items()):
+                if str(entry.get("domain") or "").strip().upper() != "DM":
+                    continue
+                st_val = str(entry.get("study_id") or self.study_key).strip() or self.study_key
+                usub_val = str(entry.get("usubjid") or "").strip()
+                if (st_val, usub_val) == voided_subj:
+                    lineage_mutations[rid_str] = None
+            self.dm_records.pop(voided_subj, None)
+
+        for rid_str, entry in self.uncommitted_dm_lineage.items():
+            if (
+                not rid_str.startswith("__anon_")
+                and rid_str not in self.uncommitted_voided_dm_records
+            ):
+                lineage_mutations[rid_str] = dict(entry)
+
+        # Promote anonymous staged rows into in-memory dm_records for multi-flush standalone sessions
+        for subj_key, staged_bucket in self.uncommitted_dm_records.items():
+            if subj_key in self.uncommitted_voided_dm_subjects:
+                continue
+            dest_bucket = self.dm_records.setdefault(subj_key, {})
+            for rid_str, row_dict in staged_bucket.items():
+                if rid_str not in self.uncommitted_voided_dm_records:
+                    dest_bucket[rid_str] = dict(row_dict)
+
+        for voided_rid in self.uncommitted_voided_dm_records:
+            for subj_key in list(self.dm_records):
+                self.dm_records[subj_key].pop(voided_rid, None)
+                if not self.dm_records[subj_key]:
+                    self.dm_records.pop(subj_key, None)
+
+        self.evict_uncommitted_dm()
+        return coalesced_rows, lineage_mutations, authoritative_subjects
 
     def apply_updates(
         self,
         lineage_updates: Mapping[str, Any],
         watermark_updates: Mapping[str, int] | None = None,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
-        """Incrementally merge *lineage_updates* in ``O(len(lineage_updates))``."""
-        clean_updates: dict[str, dict[str, Any]] = {}
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, int]]:
+        """Incrementally merge *lineage_updates* (including ``None`` tombstones) in ``O(N)``."""
+        clean_updates: dict[str, dict[str, Any] | None] = {}
         wm_updates: dict[str, int] = {}
         if watermark_updates:
             for wk, wv in watermark_updates.items():
@@ -4191,9 +4669,40 @@ class SdtmLineageSession:
         scoped_overrides = overrides if isinstance(overrides, _ScopedSeqOverrides) else None
 
         for rec_id_key, entry in lineage_updates.items():
+            rec_id_str = str(rec_id_key)
+            if entry is None:
+                prior_deleted = self.full_lineage.pop(rec_id_str, None)
+                if isinstance(prior_deleted, Mapping):
+                    old_dom_del = str(prior_deleted.get("domain") or "").strip().upper()
+                    old_usub_del = str(prior_deleted.get("usubjid") or "")
+                    if old_dom_del == "DM":
+                        old_st_del = (
+                            str(prior_deleted.get("study_id") or self.study_key).strip()
+                            or self.study_key
+                        )
+                        dm_bucket = self.dm_records.get((old_st_del, old_usub_del))
+                        if dm_bucket is not None:
+                            dm_bucket.pop(rec_id_str, None)
+                            if not dm_bucket:
+                                self.dm_records.pop((old_st_del, old_usub_del), None)
+                    elif old_dom_del:
+                        if scoped_overrides is not None:
+                            scoped_overrides.remove_scoped(old_dom_del, old_usub_del, rec_id_str)
+                        else:
+                            from imednet.models.sdtm import format_scoped_seq_override_key
+
+                            overrides.pop(
+                                format_scoped_seq_override_key(
+                                    old_dom_del, old_usub_del, rec_id_str
+                                ),
+                                None,
+                            )
+                self.deleted_lineage_ids.add(rec_id_str)
+                clean_updates[rec_id_str] = None
+                continue
+
             if not isinstance(entry, Mapping):
                 continue
-            rec_id_str = str(rec_id_key)
             copied_entry = dict(entry)
             prior_entry = self.full_lineage.get(rec_id_str)
             if isinstance(prior_entry, Mapping):
@@ -4201,7 +4710,16 @@ class SdtmLineageSession:
                 old_usubjid = str(prior_entry.get("usubjid") or "")
                 new_dom_cand = str(copied_entry.get("domain") or "").strip().upper()
                 new_usubjid_cand = str(copied_entry.get("usubjid") or "")
-                if (
+                if old_dom == "DM" and (old_dom != new_dom_cand or old_usubjid != new_usubjid_cand):
+                    old_st = (
+                        str(prior_entry.get("study_id") or self.study_key).strip() or self.study_key
+                    )
+                    dm_bucket = self.dm_records.get((old_st, old_usubjid))
+                    if dm_bucket is not None:
+                        dm_bucket.pop(rec_id_str, None)
+                        if not dm_bucket:
+                            self.dm_records.pop((old_st, old_usubjid), None)
+                elif (
                     old_dom
                     and old_dom != "DM"
                     and (old_dom != new_dom_cand or old_usubjid != new_usubjid_cand)
@@ -4215,13 +4733,21 @@ class SdtmLineageSession:
                             format_scoped_seq_override_key(old_dom, old_usubjid, rec_id_str),
                             None,
                         )
+            self.deleted_lineage_ids.discard(rec_id_str)
             self.full_lineage[rec_id_str] = copied_entry
             clean_updates[rec_id_str] = copied_entry
 
             dom = str(copied_entry.get("domain") or "").strip().upper()
             usubjid = str(copied_entry.get("usubjid") or "")
             seq_val = copied_entry.get("seq_val")
-            if dom and dom != "DM" and isinstance(seq_val, int) and not isinstance(seq_val, bool):
+            if dom == "DM":
+                st_val = (
+                    str(copied_entry.get("study_id") or self.study_key).strip() or self.study_key
+                )
+                dm_row = copied_entry.get("dm_row")
+                if usubjid and isinstance(dm_row, Mapping):
+                    self.dm_records.setdefault((st_val, usubjid), {})[rec_id_str] = dict(dm_row)
+            elif dom and isinstance(seq_val, int) and not isinstance(seq_val, bool):
                 wm_key = f"{dom}:{usubjid}"
                 wm_updates[wm_key] = max(wm_updates.get(wm_key, 0), seq_val)
                 if scoped_overrides is not None:
@@ -4393,12 +4919,12 @@ def rehydrate_sdtm_lineage(
 
 def commit_sdtm_lineage(
     sink_or_config: Any,
-    lineage_updates: Mapping[str, dict[str, Any]],
+    lineage_updates: Mapping[str, dict[str, Any] | None],
     *,
     study_key: str | None = None,
     stream_name: str | None = None,
 ) -> None:
-    """Record new/updated SDTM lineage entries and monotonic sequence watermarks."""
+    """Record new/updated SDTM lineage entries (and ``None`` tombstones) and sequence watermarks."""
     if not lineage_updates:
         return
 
@@ -4418,7 +4944,13 @@ def commit_sdtm_lineage(
         if not isinstance(tx_meta, dict):
             tx_meta = {}
             active_tx["metadata"] = tx_meta
-        tx_meta["sdtm_lineage"] = session.full_lineage
+        if session.deleted_lineage_ids:
+            tx_meta["sdtm_lineage"] = {
+                **session.full_lineage,
+                **dict.fromkeys(session.deleted_lineage_ids, None),
+            }
+        else:
+            tx_meta["sdtm_lineage"] = session.full_lineage
         tx_meta["sdtm_seq_watermarks"] = session.watermarks
         return
 
@@ -4428,7 +4960,11 @@ def commit_sdtm_lineage(
             mem_lin = {}
             with contextlib.suppress(Exception):
                 sink_or_config._sdtm_lineage = mem_lin
-        mem_lin.update(clean_updates)
+        for rk, rv in clean_updates.items():
+            if rv is None:
+                mem_lin.pop(rk, None)
+            else:
+                mem_lin[rk] = rv
 
         mem_wm = getattr(sink_or_config, "_sdtm_seq_watermarks", None)
         if not isinstance(mem_wm, dict):
@@ -4624,6 +5160,8 @@ def _clear_sink_active_context(sink_target: Any, *, failed: bool = False) -> Non
         if tabular_inner is not None and tabular_inner not in targets:
             targets.append(tabular_inner)
     for target in targets:
+        if failed:
+            _evict_uncommitted_dm_from_target(target)
         for attr_name in (
             "_active_tx",
             "_active_state_provider",
@@ -5280,6 +5818,7 @@ __all__ = [
     "bind_sdtm_stream_metadata",
     "build_form_sdtm_domain_map",
     "build_record_query_branches",
+    "coalesce_sdtm_dm_row",
     "commit_sdtm_lineage",
     "deduplicate_sdtm_rows",
     "evaluate_standards_readiness",

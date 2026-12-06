@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import os
+import re
 import sys
 import weakref
 from collections.abc import Callable, Collection, Iterable, Sequence
@@ -12,12 +13,13 @@ from typing import Any
 
 from imednet.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from imednet.utils.filters import (
-    _parse_clause_operator,
-    _split_filter_clauses,
+    compile_sort_parameter,
     extract_filter_attributes,
+    normalize_filter_connectors,
     parse_filter_expressions,
     validate_record_filter,
 )
+from imednet.utils.security import sanitize_diagnostic_text
 
 from .output import print_error
 from .terminal import OUTPUT_FORMAT_ENV
@@ -32,6 +34,9 @@ _STUDY_KEY_FILTER_ATTRS: frozenset[str] = frozenset({"study_key", "studyKey"})
 _ENDPOINT_FILTER_ATTRS_CACHE: weakref.WeakKeyDictionary[type[Any], frozenset[str] | None] = (
     weakref.WeakKeyDictionary()
 )
+_ENDPOINT_SORT_META_CACHE: weakref.WeakKeyDictionary[
+    type[Any], tuple[frozenset[str] | None, bool]
+] = weakref.WeakKeyDictionary()
 
 
 def resolve_endpoint_filter_attributes(model: type[Any] | None) -> frozenset[str] | None:
@@ -54,6 +59,30 @@ def resolve_endpoint_filter_attributes(model: type[Any] | None) -> frozenset[str
     return resolved
 
 
+def resolve_endpoint_sort_metadata(
+    model: type[Any] | None,
+) -> tuple[frozenset[str] | None, bool]:
+    """Resolve endpoint ``(SORT_ATTRIBUTES, ALLOW_RECORD_DATA_SORT)`` for a registered model."""
+    if model is None:
+        return None, False
+    target_model: type[Any] = model
+    if target_model in _ENDPOINT_SORT_META_CACHE:
+        return _ENDPOINT_SORT_META_CACHE[target_model]
+    from imednet.endpoints.registry import ENDPOINT_REGISTRY
+
+    resolved_sort: frozenset[str] | None = None
+    allow_rd = False
+    for endpoint_cls in ENDPOINT_REGISTRY.values():
+        if getattr(endpoint_cls, "MODEL", None) is target_model:
+            attrs = getattr(endpoint_cls, "SORT_ATTRIBUTES", None)
+            if isinstance(attrs, frozenset):
+                resolved_sort = attrs
+                allow_rd = bool(getattr(endpoint_cls, "ALLOW_RECORD_DATA_SORT", False))
+                break
+    _ENDPOINT_SORT_META_CACHE[target_model] = (resolved_sort, allow_rd)
+    return resolved_sort, allow_rd
+
+
 def _contains_study_key_filter(parsed: dict[str, Any]) -> bool:
     """Return True if parsed filters include ``study_key`` or ``studyKey``."""
     if _STUDY_KEY_FILTER_ATTRS.intersection(parsed):
@@ -62,6 +91,22 @@ def _contains_study_key_filter(parsed: dict[str, Any]) -> bool:
     if isinstance(raw_filter, str):
         return bool(_STUDY_KEY_FILTER_ATTRS.intersection(extract_filter_attributes(raw_filter)))
     return False
+
+
+def _sanitize_cli_arg_error(msg: str) -> str:
+    """Mask inline clinical PHI and redact standalone credential tokens in CLI arg errors."""
+    redacted = msg
+    for env_var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+        val = os.environ.get(env_var)
+        if val:
+            for candidate in (val, val.strip()):
+                if candidate:
+                    redacted = re.sub(
+                        rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])",
+                        "********",
+                        redacted,
+                    )
+    return sanitize_diagnostic_text(redacted)
 
 
 def parse_filter_args(
@@ -102,7 +147,7 @@ def parse_filter_args(
             multi_bound_attributes=multi_bound_attributes,
         )
     except ValueError as exc:
-        print_error(f"Error: {exc}")
+        print_error(f"Error: {_sanitize_cli_arg_error(str(exc))}")
         sys.exit(1)
 
     if disallow_study_key and _contains_study_key_filter(parsed):
@@ -129,17 +174,12 @@ def parse_record_data_filter(record_data_filter: str | None) -> str | None:
         sys.exit(1)
     try:
         validate_record_filter(record_data_filter)
-        if stripped.lower() != "none":
-            clauses, _ = _split_filter_clauses(stripped)
-            for clause in clauses:
-                if _parse_clause_operator(clause) is None:
-                    raise ValueError(
-                        f"Malformed filter clause '{clause}': missing comparison operator"
-                    )
     except ValueError as exc:
-        print_error(f"Error: Invalid record data filter: {exc}")
+        print_error(f"Error: Invalid record data filter: {_sanitize_cli_arg_error(str(exc))}")
         sys.exit(1)
-    return stripped
+    if stripped.lower() == "none":
+        return stripped
+    return normalize_filter_connectors(stripped)
 
 
 def positive_int(value: str) -> int:
@@ -425,6 +465,8 @@ def prepare_list_query(
     allowed_attributes: Collection[str] | None = None,
     disallow_study_key: bool = False,
     multi_bound_attributes: Collection[str] | None = None,
+    sort_attributes: Collection[str] | None = None,
+    allow_record_data_sort: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     """Validate CLI query options and resolve SDK ``list()`` kwargs and item bound.
 
@@ -439,9 +481,27 @@ def prepare_list_query(
         print_error("Error: --limit must be a positive integer.")
         sys.exit(1)
 
-    if sort is not None and not sort.strip():
-        print_error("Error: --sort cannot be empty.")
-        sys.exit(1)
+    compiled_sort: str | list[str] | None = None
+    if sort is not None:
+        if not sort.strip():
+            print_error("Error: --sort cannot be empty.")
+            sys.exit(1)
+        eff_sort_attrs = sort_attributes
+        eff_allow_rd = allow_record_data_sort
+        if eff_sort_attrs is None and model is not None:
+            eff_sort_attrs, resolved_rd = resolve_endpoint_sort_metadata(model)
+            if eff_allow_rd is None:
+                eff_allow_rd = resolved_rd
+        try:
+            compiled_sort = compile_sort_parameter(
+                sort,
+                sort_attributes=eff_sort_attrs,
+                model=model,
+                allow_record_data=eff_allow_rd,
+            )
+        except ValueError as exc:
+            print_error(f"Error: {_sanitize_cli_arg_error(str(exc))}")
+            sys.exit(1)
 
     request_kwargs: dict[str, Any] = {}
     parsed_filters = parse_filter_args(
@@ -458,8 +518,8 @@ def prepare_list_query(
     if parsed_record_data_filter is not None:
         request_kwargs["record_data_filter"] = parsed_record_data_filter
 
-    if sort is not None:
-        request_kwargs["sort"] = sort.strip()
+    if compiled_sort is not None:
+        request_kwargs["sort"] = compiled_sort
 
     resolved_format = resolve_output_format(output_format)
     effective_limit: int | None = None

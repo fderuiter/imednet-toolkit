@@ -426,35 +426,41 @@ def _matches_clauses(mapping: dict[str, Any], connector: str, clauses: list[_Fil
 
 
 def _parse_sort_specs(raw_sorts: list[str]) -> list[dict[str, str]]:
-    """Parse `sort` query values into a list of `{'property': ..., 'direction': ...}`."""
+    """Parse repeated `sort` query values into `{'property': ..., 'direction': ...}` specs."""
     specs: list[dict[str, str]] = []
     for raw in raw_sorts:
         if not raw or not raw.strip():
-            continue
-        for token in raw.split(";"):
-            part = token.strip()
-            if not part:
-                continue
-            if "," in part:
-                prop_raw, dir_raw = part.split(",", 1)
-            elif ":" in part:
-                prop_raw, dir_raw = part.split(":", 1)
-            else:
-                prop_raw, dir_raw = part, "ASC"
-
-            prop = prop_raw.strip()
-            direction = dir_raw.strip().upper()
-            if not prop:
-                raise _FilterParseError(
-                    "Sort property cannot be empty", attribute="sort", value=raw
-                )
-            if direction not in ("ASC", "DESC"):
-                raise _FilterParseError(
-                    f"Invalid sort direction '{dir_raw}'. Expected ASC or DESC.",
-                    attribute="sort",
-                    value=raw,
-                )
-            specs.append({"property": prop, "direction": direction})
+            raise _FilterParseError("Sort parameter cannot be empty", attribute="sort", value=raw)
+        part = raw.strip()
+        if ";" in part:
+            raise _FilterParseError(
+                "Multiple sort clauses must be sent as repeated 'sort' query parameters",
+                attribute="sort",
+                value=raw,
+            )
+        pieces = part.split(",")
+        if len(pieces) != 2:
+            raise _FilterParseError(
+                f"Invalid sort syntax '{raw}'. Expected '<property>,<asc|desc>'.",
+                attribute="sort",
+                value=raw,
+            )
+        prop_raw, dir_raw = pieces
+        prop = prop_raw.strip()
+        direction = dir_raw.strip().upper()
+        if not prop or any(ch.isspace() for ch in prop):
+            raise _FilterParseError(
+                "Sort property cannot be empty or contain whitespace",
+                attribute="sort",
+                value=raw,
+            )
+        if direction not in ("ASC", "DESC"):
+            raise _FilterParseError(
+                f"Invalid sort direction '{dir_raw}'. Expected ASC or DESC.",
+                attribute="sort",
+                value=raw,
+            )
+        specs.append({"property": prop, "direction": direction})
     return specs
 
 
