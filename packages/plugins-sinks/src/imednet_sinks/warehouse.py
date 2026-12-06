@@ -1236,7 +1236,10 @@ def _records_to_arrow_table(
                 as_sdtm=True,
                 sdtm_domain=sdtm_domain,
             )
-            raw_rows = deduplicate_sdtm_rows(mapper.map_batch(records, study_key=study_key))
+            raw_rows = deduplicate_sdtm_rows(
+                mapper.map_batch(records, study_key=study_key),
+                prefer_record_id=True,
+            )
         else:
             post_proc = (
                 _make_mapped_post_proc(
@@ -1265,47 +1268,21 @@ def _records_to_arrow_table(
             raw_sdtm = mapper.map_batch(records, study_key=study_key)
         else:
             raw_sdtm = [mapper.map_record(r, study_key=study_key) for r in records]
-        if raw_sdtm and any("RECORD_ID" in r for r in raw_sdtm):
-            dedup_by_rec: dict[tuple[Any, Any], int] = {}
-            dedup_dm_by_subj: dict[tuple[str, str], int] = {}
-            staged_sdtm: list[dict[str, Any] | None] = []
-            without_rid: list[dict[str, Any]] = []
-            for r_row in raw_sdtm:
-                r_dom = str(r_row.get("DOMAIN") or "").strip().upper()
-                r_usub = str(r_row.get("USUBJID") or "").strip()
-                if r_dom == "DM" and r_usub:
-                    dm_key = (str(r_row.get("STUDYID") or ""), r_usub)
-                    if dm_key in dedup_dm_by_subj:
-                        staged_sdtm[dedup_dm_by_subj[dm_key]] = None
-                    dedup_dm_by_subj[dm_key] = len(staged_sdtm)
-                    staged_sdtm.append(r_row)
-                    continue
-                if "RECORD_ID" not in r_row or r_row.get("RECORD_ID") is None:
-                    without_rid.append(r_row)
-                    continue
-                rk = (r_row.get("STUDYID"), r_row.get("RECORD_ID"))
-                if rk in dedup_by_rec:
-                    staged_sdtm[dedup_by_rec[rk]] = None
-                dedup_by_rec[rk] = len(staged_sdtm)
-                staged_sdtm.append(r_row)
-            mapped_rows = [r_row for r_row in staged_sdtm if r_row is not None]
-            if without_rid:
-                mapped_rows.extend(deduplicate_sdtm_rows(without_rid))
-        else:
-            mapped_rows = deduplicate_sdtm_rows(raw_sdtm)
         orig_post_proc = getattr(mapper, "post_processor", None)
-        if getattr(orig_post_proc, "func", orig_post_proc) is _post_process_warehouse_sdtm:
-            raw_rows = mapped_rows
-        else:
+        if getattr(orig_post_proc, "func", orig_post_proc) is not _post_process_warehouse_sdtm:
             effective_mask = getattr(mapper, "mask_phi", mask_phi) is not False
-            raw_rows = [
+            already_masked = bool(
+                effective_mask and isinstance(mapper, CentralizedMapper) and mapper.mask_phi is True
+            )
+            raw_sdtm = [
                 _post_process_warehouse_sdtm(
                     dict(row),
                     mask_phi=effective_mask,
-                    _already_masked=effective_mask,
+                    _already_masked=already_masked,
                 )
-                for row in mapped_rows
+                for row in raw_sdtm
             ]
+        raw_rows = deduplicate_sdtm_rows(raw_sdtm, prefer_record_id=True)
     else:
         mapper_dom = getattr(mapper, "sdtm_domain", None) or sdtm_domain
         orig_post_proc = getattr(mapper, "post_processor", None)

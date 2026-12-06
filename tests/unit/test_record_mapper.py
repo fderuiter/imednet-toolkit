@@ -663,7 +663,7 @@ def test_record_mapper_reporting_models_transformation() -> None:
     assert df_pd.iloc[0]["DVCAT"] == "ELIGIBILITY"
     assert df_pd.iloc[0]["DVSEV"] == "MAJOR"
     assert df_pd.iloc[0]["DVSTDTC"] == "2026-03-05T14:30:00"
-    assert df_pd.iloc[0]["DVSTAT"] == "Escalated"
+    assert df_pd.iloc[0]["DVSTAT"] is None
     assert list(df_pd.columns) == [
         "STUDYID",
         "DOMAIN",
@@ -919,6 +919,7 @@ def test_sdtm_transformation_deduplicates_model_aliases() -> None:
         dvStatus="Approved",
     )
     df_pd = transform_records_to_sdtm([pd_item], domain="DV", study_key="STUDY01")
+    assert df_pd.iloc[0]["DVSTAT"] is None
     for raw_attr in (
         "dv_term",
         "dv_category",

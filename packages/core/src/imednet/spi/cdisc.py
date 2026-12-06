@@ -60,6 +60,7 @@ from imednet.datadict.loaders.cdisc_odm import (
     load_odm_archive,
 )
 from imednet.models.sdtm import (
+    coalesce_sdtm_dm_row,
     deduplicate_sdtm_rows,
     extract_sdtm_composite_key,
     format_nested_variable_name,
@@ -98,6 +99,7 @@ __all__ = [
     "build_dataset_json_bundle",
     "build_dataset_json_envelope",
     "build_odm_archive",
+    "coalesce_sdtm_dm_row",
     "deduplicate_sdtm_rows",
     "extract_sdtm_composite_key",
     "format_nested_variable_name",

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping
+import warnings
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -76,13 +77,26 @@ _CANONICAL_DOMAINS: dict[str, str] = {
     "PROTOCOL_DEVIATION": "PD",
     "PROTOCOLDEVIATIONS": "PD",
     "PROTOCOLDEVIATION": "PD",
+    "DE": "DE",
+    "DEVICE EVENTS": "DE",
+    "DEVICE_EVENTS": "DE",
+    "DEVICE EVENT": "DE",
+    "DEVICE_EVENT": "DE",
+    "DEVICEEVENTS": "DE",
+    "DEVICEEVENT": "DE",
+    "DEVICE DEFICIENCIES": "DE",
+    "DEVICE_DEFICIENCIES": "DE",
+    "DEVICE DEFICIENCY": "DE",
+    "DEVICE_DEFICIENCY": "DE",
+    "DEVICEDEFICIENCIES": "DE",
+    "DEVICEDEFICIENCY": "DE",
     "DD": "DD",
-    "DEVICE DEFICIENCIES": "DD",
-    "DEVICE_DEFICIENCIES": "DD",
-    "DEVICE DEFICIENCY": "DD",
-    "DEVICE_DEFICIENCY": "DD",
-    "DEVICEDEFICIENCIES": "DD",
-    "DEVICEDEFICIENCY": "DD",
+    "DEATH DETAILS": "DD",
+    "DEATH_DETAILS": "DD",
+    "DEATH DETAIL": "DD",
+    "DEATH_DETAIL": "DD",
+    "DEATHDETAILS": "DD",
+    "DEATHDETAIL": "DD",
     "CM": "CM",
     "CONMEDS": "CM",
     "CONCOMITANT MEDICATIONS": "CM",
@@ -159,6 +173,65 @@ def _build_standard_field_aliases() -> dict[tuple[str, str], tuple[str, ...]]:
                 group = tuple(dict.fromkeys([sdtm_var, *aliases, sdtm_var.lower()]))
                 for member in group:
                     alias_lookup[(d_code, member)] = group
+    # Extra DE / legacy DD device safety profile aliases (never aliasing DDSPID/DESPID to seriousness)
+    extra_device_groups: tuple[tuple[str, ...], ...] = (
+        ("deTerm", "de_term", "DETERM", "determ", "ddTerm", "dd_term", "DDTERM", "ddterm"),
+        (
+            "deCategory",
+            "de_category",
+            "DECAT",
+            "decat",
+            "ddCategory",
+            "dd_category",
+            "DDCAT",
+            "ddcat",
+        ),
+        (
+            "deDate",
+            "de_date",
+            "DESTDTC",
+            "destdtc",
+            "ddDate",
+            "dd_date",
+            "DDSTDTC",
+            "ddstdtc",
+        ),
+        (
+            "deSerious",
+            "de_serious",
+            "DESER",
+            "deser",
+            "ddSerious",
+            "dd_serious",
+            "DDSER",
+            "ddser",
+        ),
+        ("deOccurred", "de_occurred", "ddOccurred", "dd_occurred"),
+        (
+            "deRelationship",
+            "de_relationship",
+            "DEREL",
+            "derel",
+            "ddRelationship",
+            "dd_relationship",
+            "DDREL",
+            "ddrel",
+        ),
+        (
+            "deActionTaken",
+            "de_action_taken",
+            "DEACN",
+            "deacn",
+            "ddActionTaken",
+            "dd_action_taken",
+            "DDACN",
+            "ddacn",
+        ),
+    )
+    for d_code in ("DE", "DD"):
+        for group in extra_device_groups:
+            for member in group:
+                alias_lookup[(d_code, member)] = group
     return alias_lookup
 
 
@@ -272,6 +345,12 @@ class StandardsProfile:
         recommended = self.recommended_fields.get(domain_key, [])
         return [*required, *recommended]
 
+    def expected_fields_for_records(
+        self, domain: str, records: Sequence[Mapping[str, Any]]
+    ) -> list[str]:
+        """Return expected fields for *domain*, adapting for record-specific legacy compatibility."""
+        return self.expected_fields(domain)
+
     def validate(self, domain: str, data: dict[str, Any]) -> list[ValidationViolation]:
         """Validate a data dictionary against the profile for a specific domain.
 
@@ -372,7 +451,8 @@ class GeneralClinicalProfile(StandardsProfile):
                 "MH": ["mhCategory", "mhDecod"],
             },
             optional_fields={
-                "DD": ["subjectKey", "ddTerm", "ddCategory", "ddDate", "ddSerious"],
+                "DE": ["subjectKey", "deTerm", "deCategory", "deDate", "deSerious"],
+                "DD": ["subjectKey", "DDTESTCD", "DDTEST", "DDORRES", "DDDTC"],
             },
         )
 
@@ -403,7 +483,10 @@ class DrugSafetyProfile(StandardsProfile):
                 "EX": ["exRoute"],
                 "MH": ["mhCategory", "mhDecod"],
             },
-            optional_fields={"DD": ["subjectKey", "ddTerm", "ddCategory", "ddDate", "ddSerious"]},
+            optional_fields={
+                "DE": ["subjectKey", "deTerm", "deCategory", "deDate", "deSerious"],
+                "DD": ["subjectKey", "DDTESTCD", "DDTEST", "DDORRES", "DDDTC"],
+            },
             value_constraints={
                 "AE.aeSeverity": _STANDARD_AE_SEVERITY_VALUES,
                 "DM.sex": _STANDARD_SEX_VALUES,
@@ -438,7 +521,10 @@ class BiologicSafetyProfile(StandardsProfile):
                 "EX": ["exRoute"],
                 "MH": ["mhCategory", "mhDecod"],
             },
-            optional_fields={"DD": ["subjectKey", "ddTerm", "ddCategory", "ddDate", "ddSerious"]},
+            optional_fields={
+                "DE": ["subjectKey", "deTerm", "deCategory", "deDate", "deSerious"],
+                "DD": ["subjectKey", "DDTESTCD", "DDTEST", "DDORRES", "DDDTC"],
+            },
             value_constraints={
                 "AE.aeSeverity": _STANDARD_AE_SEVERITY_VALUES,
                 "DM.sex": _STANDARD_SEX_VALUES,
@@ -473,7 +559,10 @@ class VaccineSafetyProfile(StandardsProfile):
                 "EX": ["exDose", "exDoseUnit", "exRoute"],
                 "MH": ["mhCategory", "mhDecod"],
             },
-            optional_fields={"DD": ["subjectKey", "ddTerm", "ddCategory", "ddDate", "ddSerious"]},
+            optional_fields={
+                "DE": ["subjectKey", "deTerm", "deCategory", "deDate", "deSerious"],
+                "DD": ["subjectKey", "DDTESTCD", "DDTEST", "DDORRES", "DDDTC"],
+            },
             value_constraints={
                 "AE.aeSeverity": _STANDARD_AE_SEVERITY_VALUES,
                 "DM.sex": _STANDARD_SEX_VALUES,
@@ -482,8 +571,62 @@ class VaccineSafetyProfile(StandardsProfile):
         )
 
 
+_LEGACY_DD_DEVICE_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "ddterm",
+        "dd_term",
+        "ddserious",
+        "dd_serious",
+        "ddser",
+        "ddcategory",
+        "dd_category",
+        "ddcat",
+        "dddate",
+        "dd_date",
+        "ddstdtc",
+        "ddoccurred",
+        "dd_occurred",
+        "ddrelationship",
+        "dd_relationship",
+        "ddrel",
+        "ddactiontaken",
+        "dd_action_taken",
+        "ddacn",
+    }
+)
+_FINDINGS_DD_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "ddtestcd",
+        "dd_test_cd",
+        "ddtest",
+        "dd_test",
+        "ddorres",
+        "dd_orres",
+        "ddresult",
+        "dd_result",
+        "dddtc",
+        "dd_dtc",
+    }
+)
+_LEGACY_DD_REQUIRED_FIELDS: list[str] = [
+    "subjectKey",
+    "ddTerm",
+    "ddCategory",
+    "ddDate",
+    "ddSerious",
+]
+_LEGACY_DD_RECOMMENDED_FIELDS: list[str] = ["ddRelationship", "ddActionTaken"]
+
+
+def _is_legacy_dd_device_record(data: Mapping[str, Any]) -> bool:
+    lower_keys = {str(k).lower() for k in data}
+    return bool(lower_keys & _LEGACY_DD_DEVICE_KEYS_LOWER) and not bool(
+        lower_keys & _FINDINGS_DD_KEYS_LOWER
+    )
+
+
 class DeviceSafetyProfile(StandardsProfile):
-    """Device safety profile including device deficiency (DD) requirements."""
+    """Device safety profile including Device Events (DE) and Findings Death Details (DD)."""
 
     def __init__(self) -> None:
         """Initialize the device safety profile."""
@@ -492,7 +635,8 @@ class DeviceSafetyProfile(StandardsProfile):
             required_fields={
                 "AE": ["subjectKey", "aeTerm", "aeSeverity"],
                 "PD": ["subjectKey", "dvTerm", "dvCategory", "dvSeverity", "dvDate"],
-                "DD": ["subjectKey", "ddTerm", "ddCategory", "ddDate", "ddSerious"],
+                "DE": ["subjectKey", "deTerm", "deCategory", "deDate", "deSerious"],
+                "DD": ["subjectKey", "DDTESTCD", "DDTEST", "DDORRES", "DDDTC"],
                 "DM": ["subjectKey", "sex"],
                 "VS": ["subjectKey", "vsTest", "vsResult", "vsDate"],
                 "LB": ["subjectKey", "lbTest", "lbResult", "lbDate"],
@@ -501,7 +645,7 @@ class DeviceSafetyProfile(StandardsProfile):
                 "MH": ["subjectKey", "mhTerm", "mhStartDate"],
             },
             recommended_fields={
-                "DD": ["ddRelationship", "ddActionTaken"],
+                "DE": ["deRelationship", "deActionTaken"],
                 "DM": ["birthDate", "age", "race", "ethnicity"],
                 "VS": ["vsTestCd", "vsUnit"],
                 "LB": ["lbTestCd", "lbUnit"],
@@ -516,42 +660,105 @@ class DeviceSafetyProfile(StandardsProfile):
             },
         )
 
-    def validate(self, domain: str, data: dict[str, Any]) -> list[ValidationViolation]:
-        """Validate device-specific constraints for DD and other domains."""
-        violations = super().validate(domain=domain, data=data)
-        domain_key = _canonical_domain(domain)
+    def expected_fields_for_records(
+        self, domain: str, records: Sequence[Mapping[str, Any]]
+    ) -> list[str]:
+        """Return expected fields for *domain*, handling legacy device deficiency inputs on DD."""
+        if _canonical_domain(domain) == "DD" and any(
+            _is_legacy_dd_device_record(r) for r in records
+        ):
+            return [*_LEGACY_DD_REQUIRED_FIELDS, *_LEGACY_DD_RECOMMENDED_FIELDS]
+        return super().expected_fields_for_records(domain, records)
 
-        if domain_key != "DD":
-            return violations
+    def _validate_device_deficiency_constraints(
+        self,
+        *,
+        domain_key: str,
+        data: Mapping[str, Any],
+        prefix: Literal["de", "dd"],
+    ) -> list[ValidationViolation]:
+        violations: list[ValidationViolation] = []
+        occurred_field = f"{prefix}Occurred"
+        term_field = f"{prefix}Term"
+        cat_field = f"{prefix}Category"
+        date_field = f"{prefix}Date"
+        serious_field = f"{prefix}Serious"
 
-        deficiency_occurred = _get_domain_field_value(domain_key, "ddOccurred", data)
+        deficiency_occurred = _get_domain_field_value(domain_key, occurred_field, data)
         if deficiency_occurred is True and all(
             is_missing_value(_get_domain_field_value(domain_key, field_name, data))
-            for field_name in ("ddTerm", "ddCategory", "ddDate")
+            for field_name in (term_field, cat_field, date_field)
         ):
             violations.append(
                 ValidationViolation(
-                    field="ddOccurred",
-                    message="DD record details are required when ddOccurred is true.",
-                    severity="ERROR",
-                )
-            )
-
-        dd_serious = _get_domain_field_value(domain_key, "ddSerious", data)
-        is_valid_dd_serious = isinstance(dd_serious, bool) or (
-            isinstance(dd_serious, str) and dd_serious.strip().upper() in {"Y", "N"}
-        )
-        if not is_missing_value(dd_serious) and not is_valid_dd_serious:
-            violations.append(
-                ValidationViolation(
-                    field="ddSerious",
+                    field=occurred_field,
                     message=(
-                        "ddSerious must be a boolean or CDISC NY ('Y'/'N') value for device studies."
+                        f"{domain_key} record details are required when {occurred_field} is true."
                     ),
                     severity="ERROR",
                 )
             )
 
+        serious_val = _get_domain_field_value(domain_key, serious_field, data)
+        is_valid_serious = isinstance(serious_val, bool) or (
+            isinstance(serious_val, str) and serious_val.strip().upper() in {"Y", "N"}
+        )
+        if not is_missing_value(serious_val) and not is_valid_serious:
+            violations.append(
+                ValidationViolation(
+                    field=serious_field,
+                    message=(
+                        f"{serious_field} must be a boolean or CDISC NY ('Y'/'N') value for device studies."
+                    ),
+                    severity="ERROR",
+                )
+            )
+        return violations
+
+    def validate(self, domain: str, data: dict[str, Any]) -> list[ValidationViolation]:
+        """Validate device-specific constraints for DE (and legacy DD) and other domains."""
+        domain_key = _canonical_domain(domain)
+        if domain_key == "DD" and _is_legacy_dd_device_record(data):
+            warnings.warn(
+                "Validating legacy Device Deficiency fields under domain 'DD' in "
+                "DeviceSafetyProfile is deprecated; use CDISC SDTM domain 'DE' "
+                "(Device Events) instead. 'DD' is reserved for Findings Death Details.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            violations: list[ValidationViolation] = []
+            for field_name in _LEGACY_DD_REQUIRED_FIELDS:
+                if is_missing_value(_get_domain_field_value("DD", field_name, data)):
+                    violations.append(
+                        ValidationViolation(
+                            field=field_name,
+                            message=f"{field_name} is required for DD in {self.profile_name}.",
+                            severity="ERROR",
+                        )
+                    )
+            for field_name in _LEGACY_DD_RECOMMENDED_FIELDS:
+                if is_missing_value(_get_domain_field_value("DD", field_name, data)):
+                    violations.append(
+                        ValidationViolation(
+                            field=field_name,
+                            message=f"{field_name} is recommended for DD in {self.profile_name}.",
+                            severity="WARNING",
+                        )
+                    )
+            violations.extend(
+                self._validate_device_deficiency_constraints(
+                    domain_key="DD", data=data, prefix="dd"
+                )
+            )
+            return violations
+
+        violations = super().validate(domain=domain, data=data)
+        if domain_key == "DE":
+            violations.extend(
+                self._validate_device_deficiency_constraints(
+                    domain_key="DE", data=data, prefix="de"
+                )
+            )
         return violations
 
 
@@ -696,6 +903,8 @@ NORMALIZATION_TERMINOLOGY: dict[str, set[str]] = {
     # Seriousness
     "aeSerious": {"Y", "N", "YES", "NO", "TRUE", "FALSE"},
     "AESER": {"Y", "N", "YES", "NO", "TRUE", "FALSE"},
+    "deSerious": {"Y", "N", "YES", "NO", "TRUE", "FALSE"},
+    "DESER": {"Y", "N", "YES", "NO", "TRUE", "FALSE"},
     "ddSerious": {"Y", "N", "YES", "NO", "TRUE", "FALSE"},
     "DDSER": {"Y", "N", "YES", "NO", "TRUE", "FALSE"},
     # Deviation / Deficiency Categories & Status
@@ -768,6 +977,26 @@ NORMALIZATION_TERMINOLOGY: dict[str, set[str]] = {
         "APPROVED",
         "ESCALATED",
     },
+    "deCategory": {
+        "HARDWARE",
+        "SOFTWARE",
+        "PACKAGING",
+        "LABELING",
+        "MECHANICAL",
+        "ELECTRICAL",
+        "BATTERY",
+        "OTHER",
+    },
+    "DECAT": {
+        "HARDWARE",
+        "SOFTWARE",
+        "PACKAGING",
+        "LABELING",
+        "MECHANICAL",
+        "ELECTRICAL",
+        "BATTERY",
+        "OTHER",
+    },
     "ddCategory": {
         "HARDWARE",
         "SOFTWARE",
@@ -820,6 +1049,7 @@ DOMAIN_PREFIXES: dict[str, set[str]] = {
     "AE": {"ae"},
     "PD": {"dv", "pd"},
     "DV": {"dv", "pd"},
+    "DE": {"de", "dd"},
     "DD": {"dd"},
     "DM": {"dm"},
     "CM": {"cm"},
@@ -1198,7 +1428,7 @@ class StandardsReadinessValidator:
                 else domain
             )
             domain_key = _canonical_domain(effective_domain)
-            expected_fields = self._profile.expected_fields(effective_domain)
+            expected_fields = self._profile.expected_fields_for_records(effective_domain, records)
             if not expected_fields:
                 has_unconfigured_domain = True
                 checked_records += len(records)

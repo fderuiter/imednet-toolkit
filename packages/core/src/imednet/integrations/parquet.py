@@ -11,7 +11,17 @@ from types import ModuleType
 from typing import Any
 from unittest.mock import NonCallableMock
 
-from ..models.standards import resolve_sdtm_domain, transform_records_to_sdtm
+from ..models.sdtm import (
+    _dtc_sort_key,
+    _record_id_sort_key,
+    coalesce_sdtm_dm_row,
+)
+from ..models.standards import (
+    SDTM_DOMAIN_SPECS,
+    resolve_sdtm_domain,
+    transform_records_to_sdtm,
+    transform_records_to_sdtm_rows,
+)
 from ..sdk import ImednetSDK
 from ..utils import validate_partition_key
 from ._export_contracts import (
@@ -48,6 +58,7 @@ from .export import (
 from .parquet_engine import PyArrowDatasetPartitionedStorageEngine
 from .sink_base import (
     BoundedFormBufferRouter,
+    _get_or_create_sdtm_lineage_session,
     commit_sdtm_lineage,
     extract_record_form_ref,
     extract_record_id,
@@ -431,6 +442,7 @@ def export_to_hive_parquet(
         }
         in_run_sdtm_keys: dict[str, set[SdtmKeyTuple]] = {ctx.form_key: set() for ctx in contexts}
         in_run_record_ids: dict[str, set[str]] = {ctx.form_key: set() for ctx in contexts}
+        dm_touched_forms: set[str] = set()
 
         def _on_hive_active(ctx: _FormExportContext, batch: list[Any], batch_idx: int) -> int:
             if config.as_sdtm:
@@ -441,14 +453,44 @@ def export_to_hive_parquet(
                     if config.variable_whitelist is not None
                     else batch
                 )
+                target_domain = resolve_sdtm_domain(
+                    ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
+                    fallback="AE",
+                )
+                if target_domain == "DM":
+                    session, *_ = _get_or_create_sdtm_lineage_session(
+                        ctx,
+                        study_key=study_key,
+                        stream_name=ctx.stream_name,
+                    )
+                    ctx._synced_sdtm_session_id = id(session.domain_seq_counters)
+                    dm_lineage_out: dict[str, dict[str, Any]] = {}
+                    dm_rows = transform_records_to_sdtm_rows(
+                        batch_records,
+                        domain="DM",
+                        study_key=study_key,
+                        include_deleted=config.include_deleted,
+                        mask_phi=effective_mask_phi,
+                        preserve_record_id=preserve_rec_id,
+                        phi_keys=phi_keys,
+                        pipeline=pipeline,
+                        lineage_out=dm_lineage_out,
+                    )
+                    if not dm_rows and not dm_lineage_out:
+                        return 0
+                    dm_touched_forms.add(ctx.form_key)
+                    if is_incremental and config.idempotent:
+                        for raw_rid in dm_lineage_out:
+                            cid = _canonical_record_id(raw_rid)
+                            if cid is not None:
+                                updated_ids[ctx.form_key].add(cid)
+                                voided_ids[ctx.form_key].discard(cid)
+                    return session.stage_dm_rows(dm_rows, lineage_entries=dm_lineage_out)
+
                 domain_counters, seq_overrides, _ = rehydrate_sdtm_lineage(
                     ctx,
                     study_key=study_key,
                     stream_name=ctx.stream_name,
-                )
-                target_domain = resolve_sdtm_domain(
-                    ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
-                    fallback="AE",
                 )
                 session_id = id(domain_counters)
                 if ctx._synced_sdtm_session_id != session_id:
@@ -633,6 +675,24 @@ def export_to_hive_parquet(
             voided_ids[ctx.form_key].update(cids)
             skeys: list[SdtmKeyTuple] = []
             if config.as_sdtm:
+                target_domain = resolve_sdtm_domain(
+                    ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
+                    fallback="AE",
+                )
+                if target_domain == "DM":
+                    session, *_ = _get_or_create_sdtm_lineage_session(
+                        ctx,
+                        study_key=study_key,
+                        stream_name=ctx.stream_name,
+                    )
+                    session.reconcile_voided_dm(
+                        batch,
+                        study_key=study_key,
+                        sdtm_domain="DM",
+                        form_domain_map=ctx._active_form_domain_map,
+                    )
+                    dm_touched_forms.add(ctx.form_key)
+                    return max(len(cids), len(batch))
                 entries = resolve_voided_sdtm_keys(
                     batch,
                     ctx,
@@ -649,7 +709,187 @@ def export_to_hive_parquet(
                 superseded_sdtm_keys[ctx.form_key].update(skeys)
             return max(len(cids), len(skeys))
 
+        def _flush_hive_dm_partitions() -> None:
+            if not config.as_sdtm or not dm_touched_forms:
+                return
+            dm_contexts = [
+                c
+                for c in contexts
+                if resolve_sdtm_domain(
+                    c.sdtm_domain or config.sdtm_domain or c.form_key,
+                    fallback="AE",
+                )
+                == "DM"
+            ]
+            if not dm_contexts:
+                return
+            dm_sessions = [
+                (
+                    dm_ctx,
+                    _get_or_create_sdtm_lineage_session(
+                        dm_ctx,
+                        study_key=study_key,
+                        stream_name=dm_ctx.stream_name,
+                    )[0],
+                )
+                for dm_ctx in dm_contexts
+            ]
+            touched_subjects: list[tuple[str, str]] = []
+            seen_touched: set[tuple[str, str]] = set()
+            for _, sess in dm_sessions:
+                for skey in sess.dirty_dm_subjects:
+                    if skey not in seen_touched:
+                        seen_touched.add(skey)
+                        touched_subjects.append(skey)
+                for skey in sess.uncommitted_voided_dm_subjects:
+                    if skey not in seen_touched:
+                        seen_touched.add(skey)
+                        touched_subjects.append(skey)
+
+            coalesced_dm_rows: list[dict[str, Any]] = []
+            affected_dm_skeys: set[SdtmKeyTuple] = set()
+            dm_std_vars = list(SDTM_DOMAIN_SPECS["DM"]["variables"])
+
+            for subj_key in touched_subjects:
+                candidates: list[
+                    tuple[
+                        tuple[int, tuple[int, str, str], tuple[int, int, str], int, int],
+                        str,
+                        dict[str, Any],
+                    ]
+                ] = []
+                for ctx_idx, (_, sess) in enumerate(dm_sessions):
+                    committed_map = sess.dm_records.get(subj_key, {})
+                    staged_map = sess.uncommitted_dm_records.get(subj_key, {})
+                    staged_order = sess.uncommitted_dm_order.get(subj_key, {})
+                    if subj_key not in sess.uncommitted_voided_dm_subjects:
+                        for c_idx, (rid_str, row_dict) in enumerate(committed_map.items()):
+                            if (
+                                rid_str in sess.uncommitted_voided_dm_records
+                                or rid_str in staged_map
+                            ):
+                                continue
+                            rid_sort: Any = None if rid_str.startswith("__anon_") else rid_str
+                            candidates.append(
+                                (
+                                    (
+                                        0,
+                                        _dtc_sort_key(row_dict.get("DMDTC")),
+                                        _record_id_sort_key(rid_sort),
+                                        ctx_idx,
+                                        c_idx,
+                                    ),
+                                    rid_str,
+                                    row_dict,
+                                )
+                            )
+                    for rid_str, row_dict in staged_map.items():
+                        if rid_str in sess.uncommitted_voided_dm_records:
+                            continue
+                        rid_sort = None if rid_str.startswith("__anon_") else rid_str
+                        candidates.append(
+                            (
+                                (
+                                    1,
+                                    _dtc_sort_key(row_dict.get("DMDTC")),
+                                    _record_id_sort_key(rid_sort),
+                                    ctx_idx,
+                                    staged_order.get(rid_str, 0),
+                                ),
+                                rid_str,
+                                row_dict,
+                            )
+                        )
+
+                dm_skey: SdtmKeyTuple = (subj_key[0], "DM", subj_key[1], None, None)
+                affected_dm_skeys.add(dm_skey)
+                if not candidates:
+                    continue
+
+                candidates.sort(key=lambda item: item[0])
+                merged_row: dict[str, Any] | None = None
+                latest_real_rid: str | None = None
+                for _, rid_str, row_dict in candidates:
+                    if not rid_str.startswith("__anon_"):
+                        latest_real_rid = rid_str
+                    if merged_row is None:
+                        merged_row = dict(row_dict)
+                    else:
+                        merged_row = coalesce_sdtm_dm_row(
+                            merged_row, row_dict, prefer_record_id=True
+                        )
+                assert merged_row is not None
+                merged_row.pop("record_id", None)
+                if preserve_rec_id:
+                    if "RECORD_ID" not in merged_row and latest_real_rid is not None:
+                        merged_row["RECORD_ID"] = (
+                            int(latest_real_rid) if latest_real_rid.isdigit() else latest_real_rid
+                        )
+                else:
+                    merged_row.pop("RECORD_ID", None)
+
+                ordered_row: dict[str, Any] = {}
+                for std_col in dm_std_vars:
+                    if std_col in merged_row:
+                        ordered_row[std_col] = merged_row[std_col]
+                for extra_k, extra_v in merged_row.items():
+                    if extra_k not in ordered_row and extra_k != "RECORD_ID":
+                        ordered_row[extra_k] = extra_v
+                if preserve_rec_id and "RECORD_ID" in merged_row:
+                    ordered_row["RECORD_ID"] = merged_row["RECORD_ID"]
+                coalesced_dm_rows.append(ordered_row)
+
+            primary_dm_ctx = dm_contexts[0]
+            if coalesced_dm_rows:
+                pandas_mod = _ensure_pandas()
+                raw_dm_df = pandas_mod.DataFrame(coalesced_dm_rows)
+                cols = [c for c in dm_std_vars if c in raw_dm_df.columns]
+                extra_cols = [c for c in raw_dm_df.columns if c not in dm_std_vars]
+                dm_df = raw_dm_df[cols + extra_cols]
+                stamp_tabular_batch(
+                    dm_df,
+                    mask_phi=effective_mask_phi,
+                    phi_keys=phi_keys,
+                    sanitized=False,
+                )
+                dm_table = pyarrow_module.Table.from_pandas(dm_df, preserve_index=False)
+                storage_engine.write_form_table(
+                    dm_table,
+                    base_dir=base_dir,
+                    study_key=study_key,
+                    form_key=primary_dm_ctx.form_key,
+                )
+                primary_dm_ctx.wrote_any = True
+                if config.manifest_path and len(dm_df) > 0:
+                    dest_dir = str(
+                        Path(base_dir)
+                        / f"study_key={study_key}"
+                        / f"form_key={primary_dm_ctx.form_key}"
+                    )
+                    append_dataframe_manifest(
+                        config.manifest_path,
+                        batch_id=f"{study_key}/{primary_dm_ctx.form_key}/dm_flush",
+                        destination=dest_dir,
+                        df=dm_df,
+                        append_fn=_append_jsonl_manifest,
+                    )
+
+            if is_incremental and config.idempotent and affected_dm_skeys:
+                for dm_ctx in dm_contexts:
+                    superseded_sdtm_keys[dm_ctx.form_key].update(affected_dm_skeys)
+
+            for dm_ctx, sess in dm_sessions:
+                _, dm_mutations, _ = sess.flush_dm_rows(preserve_record_id=preserve_rec_id)
+                if dm_mutations:
+                    commit_sdtm_lineage(
+                        dm_ctx,
+                        dm_mutations,
+                        study_key=study_key,
+                        stream_name=dm_ctx.stream_name,
+                    )
+
         def _reconcile_partitions_before_checkpoints() -> None:
+            _flush_hive_dm_partitions()
             if not config.idempotent:
                 return
             if not is_incremental:
@@ -712,7 +952,11 @@ def export_to_hive_parquet(
                 needs_run_dedup = (
                     any(cnt > 1 for cnt in active_id_counts[fk].values())
                     or bool(voided_ids[fk] & set(active_id_counts[fk]))
-                    or (config.as_sdtm and any(sk[1] == "DM" for sk in superseded_sdtm_keys[fk]))
+                    or (
+                        config.as_sdtm
+                        and fk not in dm_touched_forms
+                        and any(sk[1] == "DM" for sk in superseded_sdtm_keys[fk])
+                    )
                 )
                 if needs_run_dedup:
                     part_dir = Path(base_dir) / f"study_key={study_key}" / f"form_key={fk}"
