@@ -13,7 +13,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
-from unittest.mock import NonCallableMock
+from unittest.mock import DEFAULT, NonCallableMock
 
 from imednet.constants import DEFAULT_PAGE_SIZE
 from imednet.core.endpoint.operations.list import ListOperation
@@ -500,11 +500,72 @@ class PostFilterListOperation(ListOperation[T], Generic[T]):
         )
 
 
+def _safe_obj_dict(obj: Any) -> dict[str, Any]:
+    """Return ``obj.__dict__`` without triggering ``__getattr__`` on mock doubles."""
+    try:
+        raw = object.__getattribute__(obj, "__dict__")
+        return raw if isinstance(raw, dict) else {}
+    except AttributeError:
+        return {}
+
+
 def _has_explicit_mock_attr(obj: Any, attr: str) -> bool:
     """Return True when *attr* was explicitly configured on a ``unittest.mock`` double."""
-    obj_dict = getattr(obj, "__dict__", {})
-    mock_children = getattr(obj, "_mock_children", {})
-    return attr in obj_dict or attr in mock_children
+    obj_dict = _safe_obj_dict(obj)
+    if attr in obj_dict:
+        return True
+    mock_children = obj_dict.get("_mock_children")
+    return isinstance(mock_children, dict) and attr in mock_children
+
+
+def _is_configured_mock_callable(fn: Any) -> bool:
+    """Return True when *fn* is a real callable or an explicitly configured mock callable."""
+    if not callable(fn):
+        return False
+    if not isinstance(fn, NonCallableMock):
+        return True
+    fn_dict = _safe_obj_dict(fn)
+    return (
+        fn_dict.get("_mock_side_effect") is not None
+        or fn_dict.get("_mock_return_value", DEFAULT) is not DEFAULT
+        or fn_dict.get("_mock_wraps") is not None
+    )
+
+
+def _unwrap_endpoint_list_target(endpoint: Any, list_fn: Callable[..., Any]) -> Any:
+    """Unwrap sync-to-async adapter and mock ``side_effect`` layers for signature inspection."""
+    inner_ep = (
+        None if isinstance(endpoint, NonCallableMock) else getattr(endpoint, "_endpoint", None)
+    )
+    target: Any = getattr(inner_ep, "list", list_fn) if inner_ep is not None else list_fn
+    if isinstance(target, NonCallableMock):
+        side_effect = _safe_obj_dict(target).get("_mock_side_effect")
+        if callable(side_effect) and not isinstance(side_effect, type):
+            return side_effect
+    return target
+
+
+def _accepts_study_key_keyword(target: Any) -> bool:
+    """Return True when *target* accepts ``study_key=...`` as a keyword argument."""
+    if isinstance(target, NonCallableMock):
+        return True
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return True
+    params = sig.parameters
+    sk_param = params.get("study_key")
+    if sk_param is not None and sk_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    has_pos_params = any(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for p in params.values()
+    )
+    return has_var_kw and not has_pos_params
 
 
 def resolve_endpoint_list_callable(
@@ -517,28 +578,50 @@ def resolve_endpoint_list_callable(
     Returns ``None`` when *sdk* is a mock or minimal facade double that only configures
     *fallback_method* (such as ``get_queries``, ``get_records``, or ``get_record_revisions``).
     """
-    raw_sdk = getattr(sdk, "_sync_sdk", sdk)
+    raw_sdk = sdk if isinstance(sdk, NonCallableMock) else getattr(sdk, "_sync_sdk", sdk)
     is_mock_sdk = isinstance(raw_sdk, NonCallableMock)
     has_explicit_ep = _has_explicit_mock_attr(raw_sdk, endpoint_attr)
     has_explicit_fallback = _has_explicit_mock_attr(raw_sdk, fallback_method)
 
-    raw_ep = getattr(raw_sdk, endpoint_attr, None)
+    raw_ep = getattr(raw_sdk, endpoint_attr, None) if (not is_mock_sdk or has_explicit_ep) else None
     if is_mock_sdk:
         if not has_explicit_ep or raw_ep is None:
             return None
-        if isinstance(raw_ep, NonCallableMock) and not _has_explicit_mock_attr(raw_ep, "list"):
-            return None
+        if isinstance(raw_ep, NonCallableMock):
+            if not _has_explicit_mock_attr(raw_ep, "list"):
+                return None
+            if not _is_configured_mock_callable(getattr(raw_ep, "list", None)):
+                return None
 
-    if has_explicit_fallback and (raw_ep is None or not _has_explicit_mock_attr(raw_ep, "list")):
+    if has_explicit_fallback and (
+        raw_ep is None
+        or not _has_explicit_mock_attr(raw_ep, "list")
+        or (
+            isinstance(raw_ep, NonCallableMock)
+            and not _is_configured_mock_callable(getattr(raw_ep, "list", None))
+        )
+    ):
         return None
 
     endpoint = getattr(sdk, endpoint_attr, None)
     if endpoint is None:
         return None
     list_fn = getattr(endpoint, "list", None)
-    if not callable(list_fn):
+    if not callable(list_fn) or not _is_configured_mock_callable(list_fn):
         return None
-    return list_fn  # type: ignore[no-any-return]
+
+    target = _unwrap_endpoint_list_target(endpoint, list_fn)
+    if _accepts_study_key_keyword(target):
+        return list_fn  # type: ignore[no-any-return]
+
+    def _positional_list_adapter(*args: Any, **kwargs: Any) -> Any:
+        if not args and "study_key" in kwargs:
+            kw = dict(kwargs)
+            sk = kw.pop("study_key")
+            return list_fn(sk, **filter_supported_fallback_kwargs(target, kw))
+        return list_fn(*args, **filter_supported_fallback_kwargs(target, kwargs))
+
+    return _positional_list_adapter
 
 
 def filter_supported_fallback_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:

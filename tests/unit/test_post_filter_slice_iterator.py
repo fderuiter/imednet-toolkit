@@ -301,3 +301,29 @@ async def test_sync_endpoint_async_adapter_offload_threads_streams_without_full_
     # Did NOT materialize all 100 items via list(list_fn(...))!
     assert yielded_upstream == 3
     assert closed is True
+
+
+def test_resolve_endpoint_list_callable_supports_keyword_only_and_positional_stubs() -> None:
+    """Verify resolve_endpoint_list_callable handles keyword-only mock lambdas and positional stubs."""
+    from unittest.mock import MagicMock
+
+    from imednet.utils.async_bridge import SyncToAsyncFacadeAdapter
+    from imednet.utils.post_filter import resolve_endpoint_list_callable
+
+    # 1. Keyword-only mock side_effect (e.g. lambda **_kw: iter(...))
+    kw_sdk = MagicMock()
+    kw_sdk.records.list.side_effect = lambda **_kw: iter([_kw["study_key"]])
+    fn_direct = resolve_endpoint_list_callable(kw_sdk, "records", "get_records")
+    assert fn_direct is not None
+    assert list(fn_direct(study_key="S1")) == ["S1"]
+
+    adapted_kw_sdk = SyncToAsyncFacadeAdapter(kw_sdk)
+    fn_adapted = resolve_endpoint_list_callable(adapted_kw_sdk, "records", "get_records")
+    assert fn_adapted is not None
+
+    # 2. Positional-parameter stub without 'study_key' parameter name
+    pos_sdk = MagicMock()
+    pos_sdk.records.list.side_effect = lambda sk: iter([f"pos:{sk}"])
+    fn_pos = resolve_endpoint_list_callable(pos_sdk, "records", "get_records")
+    assert fn_pos is not None
+    assert list(fn_pos(study_key="S2", size=50)) == ["pos:S2"]

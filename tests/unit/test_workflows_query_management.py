@@ -869,3 +869,17 @@ async def test_query_management_workflow_post_filter_limit_page_size_and_lazy_st
     assert [q.annotation_id for q in mock_res] == [3, 4]
     # limit was popped before calling fallback get_queries so fallback wasn't prematurely truncated
     assert "limit" not in mock_sdk.get_queries.call_args.kwargs
+
+    # Also verify MagicMock with explicit keyword-only queries.list.side_effect = lambda **_kw
+    kw_list_sdk = MagicMock()
+    kw_list_sdk.queries.list.side_effect = lambda **_kw: iter(
+        [
+            Query(annotation_id=1, status=QueryStatus.CLOSED),
+            Query(annotation_id=2, status=QueryStatus.OPEN),
+            Query(annotation_id=3, status=QueryStatus.OPEN),
+        ]
+    )
+    kw_wf = QueryManagementWorkflow(kw_list_sdk)
+    assert [
+        q.annotation_id for q in kw_wf.get_open_queries("STUDY", additional_filter={"limit": 1})
+    ] == [2]

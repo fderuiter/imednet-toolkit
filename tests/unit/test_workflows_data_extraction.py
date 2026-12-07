@@ -541,3 +541,28 @@ async def test_data_extraction_workflow_post_filter_limit_page_size_and_iterator
         assert empty_it.cursor is None
         assert empty_it.has_more is False
         assert list(empty_it) == []
+
+
+def test_data_extraction_workflow_supports_keyword_only_endpoint_list_mocks() -> None:
+    """Regression test: MagicMock SDKs with keyword-only .list.side_effect = lambda **_kw work cleanly."""
+    active_rec = Record(record_id=1, subject_key="S1", deleted=False)
+    voided_rec = Record(record_id=2, subject_key="S1", deleted=True)
+    in_rev = RecordRevision(record_revision_id=10, date_created="2026-01-15T12:00:00Z")
+    out_rev = RecordRevision(record_revision_id=11, date_created="2026-03-01T00:00:00Z")
+
+    sdk = MagicMock()
+    sdk.records.list.side_effect = lambda **_kw: iter([active_rec, voided_rec])
+    sdk.get_records.side_effect = lambda *_a, **_kw: [active_rec, voided_rec]
+    sdk.record_revisions.list.side_effect = lambda **_kw: iter([in_rev, out_rev])
+
+    wf = DataExtractionWorkflow(sdk)
+    assert [r.record_id for r in wf.extract_records_by_criteria("S1")] == [1]
+    assert [r.record_id for r in wf.extract_records_by_criteria("S1", include_deleted=True)] == [
+        1,
+        2,
+    ]
+    assert [r.record_id for r in wf.iter_records_by_criteria("S1")] == [1]
+    assert [
+        rev.record_revision_id
+        for rev in wf.extract_audit_trail("S1", start_date="2026-01-01", end_date="2026-02-01")
+    ] == [10]

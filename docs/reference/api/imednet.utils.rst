@@ -105,6 +105,14 @@ imednet.utils.pandas module
    :members:
    :show-inheritance:
 
+imednet.utils.post\_filter module
+---------------------------------
+
+.. automodule:: imednet.utils.post_filter
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.utils.record\_filter\_eval module
 -----------------------------------------
 

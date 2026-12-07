@@ -134,7 +134,7 @@ class AsyncDataExtractionWorkflow:
             list_kwargs = dict(final_record_filter_dict)
             if effective_rdf is not None:
                 list_kwargs["record_data_filter"] = effective_rdf
-            raw_source: Any = records_list_fn(study_key, **list_kwargs)
+            raw_source: Any = records_list_fn(study_key=study_key, **list_kwargs)
         else:
             fallback_kwargs = filter_supported_fallback_kwargs(
                 getattr(self._sdk, "get_records", None),
@@ -207,7 +207,7 @@ class AsyncDataExtractionWorkflow:
             "get_record_revisions",
         )
         if revisions_list_fn is not None:
-            raw_revisions: Any = revisions_list_fn(study_key, **upstream_filters)
+            raw_revisions: Any = revisions_list_fn(study_key=study_key, **upstream_filters)
         else:
             fallback_kwargs = filter_supported_fallback_kwargs(
                 getattr(self._sdk, "get_record_revisions", None),
@@ -391,7 +391,7 @@ class DataExtractionWorkflow:
             list_kwargs = dict(final_record_filter_dict)
             if effective_rdf is not None:
                 list_kwargs["record_data_filter"] = effective_rdf
-            raw_source: Iterable[Record] = records_list_fn(study_key, **list_kwargs)
+            raw_source: Iterable[Record] = records_list_fn(study_key=study_key, **list_kwargs)
         else:
             fallback_kwargs = filter_supported_fallback_kwargs(
                 getattr(self._sdk, "get_records", None),

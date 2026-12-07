@@ -387,7 +387,7 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
 
         list_fn = resolve_endpoint_list_callable(self._sdk, "queries", "get_queries")
         if list_fn is not None:
-            raw_stream = list_fn(study_key, **upstream_filters)
+            raw_stream = list_fn(study_key=study_key, **upstream_filters)
             return await collect_post_filtered_async(
                 raw_stream,
                 active_predicate,
