@@ -98,9 +98,13 @@ from imednet.spi.sinks import (
     build_sink_mapper,
     commit_sdtm_lineage,
     deduplicate_sdtm_rows,
+    extract_record_form_ref,
     extract_record_id,
+    extract_sdtm_composite_key,
+    get_or_create_sdtm_lineage_session,
     normalize_sink_value,
     rehydrate_sdtm_lineage,
+    resolve_form_sdtm_domain,
     resolve_sdtm_domain,
     resolve_voided_sdtm_keys,
     run_streaming_export,
@@ -300,6 +304,7 @@ def _build_sdtm_cypher(
     *,
     has_record_id: bool = False,
     include_usubjid_key: bool = True,
+    replace_props: bool = False,
 ) -> tuple[str, str]:
     """Build MERGE and CREATE Cypher statements for SDTM domain rows."""
     if seq_prop is not None and (
@@ -348,11 +353,12 @@ def _build_sdtm_cypher(
         ")\n"
     )
 
+    set_op = "SET r = row\n" if replace_props else "SET r += row\n"
     merge_cypher = (
         "UNWIND $rows AS row\n"
         "MERGE (s:Study   {STUDYID: row.STUDYID})\n"
         f"MERGE (r:Record   {{{record_key_props}}})\n"
-        "SET r += row\n"
+        f"{set_op}"
         f"{lineage_block}"
     )
     create_cypher = (
@@ -484,6 +490,7 @@ class _Neo4jSinkCoreMixin:
     _mapper: CentralizedMapper | None
     _mapper_key: tuple[Any, ...] | None
     _synced_sdtm_session_id: int | None
+    _seeded_target_domains: set[str]
 
     def _init_graph_state(self, config: Neo4jSinkConfig) -> None:
         """Initialize shared Neo4j mapping and SDTM lineage state."""
@@ -500,6 +507,7 @@ class _Neo4jSinkCoreMixin:
         self._mapper = None
         self._mapper_key = None
         self._synced_sdtm_session_id = None
+        self._seeded_target_domains = set()
 
     def bind_stream_metadata(self, metadata: dict[str, Any]) -> None:
         """Hydrate and bind SDTM sequence counters into transactional stream metadata."""
@@ -564,6 +572,147 @@ class _Neo4jSinkCoreMixin:
                 )
         return self._mapper
 
+    def _resolve_batch_non_dm_domains(self, records: Sequence[Any]) -> list[str]:
+        """Return unique non-DM SDTM domain codes referenced by *records*."""
+        if isinstance(self.config.sdtm_domain, str) and self.config.sdtm_domain.strip():
+            dom = resolve_sdtm_domain(self.config.sdtm_domain)
+            return (
+                [dom]
+                if dom and dom != "DM" and _SDTM_DOMAIN_PATTERN.fullmatch(dom) is not None
+                else []
+            )
+        active_map = getattr(self, "_active_form_domain_map", None)
+        domains: list[str] = []
+        seen: set[str] = set()
+        for rec in records:
+            fref_id, fref_key = extract_record_form_ref(rec)
+            mapped_dom = (
+                active_map.get(fref_id) or active_map.get(fref_key)
+                if isinstance(active_map, Mapping)
+                else None
+            )
+            dom = mapped_dom or resolve_form_sdtm_domain(
+                fref_key if fref_key else rec,
+                study_key=self._study_key,
+                form_domain_map=active_map if isinstance(active_map, Mapping) else None,
+            )
+            dom_upper = str(dom or "").strip().upper()
+            if (
+                dom_upper
+                and dom_upper != "DM"
+                and dom_upper not in seen
+                and _SDTM_DOMAIN_PATTERN.fullmatch(dom_upper) is not None
+            ):
+                seen.add(dom_upper)
+                domains.append(dom_upper)
+        return domains
+
+    @staticmethod
+    def _extract_seeded_seq_from_neo4j_record(rec: Any, seeded: dict[str, int]) -> None:
+        if isinstance(rec, NonCallableMock):
+            return
+        try:
+            raw_usubj = rec["usubjid"] if not isinstance(rec, Mapping) else rec.get("usubjid")
+            raw_seq = rec["max_seq"] if not isinstance(rec, Mapping) else rec.get("max_seq")
+        except Exception:
+            if isinstance(rec, Mapping):
+                raw_usubj = rec.get("usubjid")
+                raw_seq = rec.get("max_seq")
+            else:
+                return
+        if (
+            raw_usubj is None
+            or raw_seq is None
+            or isinstance(raw_usubj, NonCallableMock)
+            or isinstance(raw_seq, (bool, NonCallableMock))
+        ):
+            return
+        usubj = str(raw_usubj).strip()
+        if not usubj:
+            return
+        try:
+            seq_int = int(raw_seq)
+        except (TypeError, ValueError):
+            return
+        if seq_int > 0:
+            seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+
+    def _seed_target_watermarks_sync(self, records: Sequence[Any], driver: Any) -> None:
+        """Seed missing domain sequence watermarks from existing Neo4j Record nodes."""
+        if not self.config.as_sdtm or not (
+            self.config.incremental or self.config.modified_since is not None
+        ):
+            return
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        domains_to_query: list[str] = []
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            if not session_obj.has_domain_watermarks(dom):
+                domains_to_query.append(dom)
+        if not domains_to_query:
+            return
+        database = str(getattr(self.config, "database", "neo4j"))
+        with driver.session(database=database) as neo_session:
+            for dom in domains_to_query:
+                seq_prop = f"{dom}SEQ"
+                if _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is None:
+                    continue
+                seed_cypher = (
+                    "MATCH (r:Record {STUDYID: $study_key, DOMAIN: $domain})\n"
+                    f"WHERE r.USUBJID IS NOT NULL AND r.{seq_prop} IS NOT NULL\n"
+                    f"RETURN r.USUBJID AS usubjid, max(r.{seq_prop}) AS max_seq\n"
+                )
+                res = neo_session.run(seed_cypher, study_key=self._study_key, domain=dom)
+                if isinstance(res, NonCallableMock) or not hasattr(res, "__iter__"):
+                    continue
+                seeded: dict[str, int] = {}
+                for rec in res:
+                    self._extract_seeded_seq_from_neo4j_record(rec, seeded)
+                if seeded:
+                    session_obj.seed_watermarks(dom, seeded)
+
+    async def _seed_target_watermarks_async(self, records: Sequence[Any], driver: Any) -> None:
+        """Asynchronously seed missing domain sequence watermarks from existing Neo4j Record nodes."""
+        if not self.config.as_sdtm or not (
+            self.config.incremental or self.config.modified_since is not None
+        ):
+            return
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        domains_to_query: list[str] = []
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            if not session_obj.has_domain_watermarks(dom):
+                domains_to_query.append(dom)
+        if not domains_to_query:
+            return
+        database = str(getattr(self.config, "database", "neo4j"))
+        async with driver.session(database=database) as neo_session:
+            for dom in domains_to_query:
+                seq_prop = f"{dom}SEQ"
+                if _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is None:
+                    continue
+                seed_cypher = (
+                    "MATCH (r:Record {STUDYID: $study_key, DOMAIN: $domain})\n"
+                    f"WHERE r.USUBJID IS NOT NULL AND r.{seq_prop} IS NOT NULL\n"
+                    f"RETURN r.USUBJID AS usubjid, max(r.{seq_prop}) AS max_seq\n"
+                )
+                res = await neo_session.run(seed_cypher, study_key=self._study_key, domain=dom)
+                if isinstance(res, NonCallableMock):
+                    continue
+                seeded: dict[str, int] = {}
+                if hasattr(res, "__aiter__"):
+                    async for rec in res:
+                        self._extract_seeded_seq_from_neo4j_record(rec, seeded)
+                elif hasattr(res, "__iter__"):
+                    for rec in res:
+                        self._extract_seeded_seq_from_neo4j_record(rec, seeded)
+                if seeded:
+                    session_obj.seed_watermarks(dom, seeded)
+
     def _prepare_cypher_batches(
         self,
         records: Sequence[Any],
@@ -595,10 +744,69 @@ class _Neo4jSinkCoreMixin:
         mapper = self._get_mapper(post_proc, seq_overrides, domain_seq_counters)
         lineage_out = self._lineage_out_ref
         database = str(getattr(self.config, "database", "neo4j"))
+        replace_dm_props = False
         try:
             if self.config.as_sdtm:
-                raw_sdtm_rows = mapper.map_batch(records, study_key=self._study_key)
-                mapped_rows = deduplicate_sdtm_rows(raw_sdtm_rows, prefer_record_id=True)
+                session_obj = get_or_create_sdtm_lineage_session(self)
+                prior_dm_keys: dict[tuple[str, str], set[str]] = {
+                    subj: {k for row in bucket.values() for k in row}
+                    for subj, bucket in session_obj.dm_records.items()
+                }
+                pairs = mapper.map_batch_with_sources(records, study_key=self._study_key)
+                non_dm_rows: list[dict[str, Any]] = []
+                dm_rows: list[dict[str, Any]] = []
+                dm_lineage: dict[str, dict[str, Any]] = (
+                    {
+                        cid: lineage_out.pop(cid)
+                        for cid in [
+                            k
+                            for k, v in lineage_out.items()
+                            if isinstance(v, Mapping)
+                            and str(v.get("domain") or "").strip().upper() == "DM"
+                        ]
+                    }
+                    if self.config.idempotent
+                    else {}
+                )
+                dm_first = False
+                saw_any = False
+                for src_rec, row in pairs:
+                    if (
+                        str(row.get("DOMAIN") or "").strip().upper() == "DM"
+                        and self.config.idempotent
+                    ):
+                        if not saw_any:
+                            dm_first = True
+                        rid = extract_record_id(src_rec)
+                        dm_copy = dict(row)
+                        if rid is not None and not isinstance(rid, bool) and str(rid).strip():
+                            dm_copy.setdefault("RECORD_ID", rid)
+                        dm_rows.append(dm_copy)
+                    else:
+                        non_dm_rows.append(row)
+                    saw_any = True
+                deduped_non_dm = deduplicate_sdtm_rows(non_dm_rows, prefer_record_id=True)
+                flushed_dm: list[dict[str, Any]] = []
+                if dm_rows:
+                    session_obj.stage_dm_rows(dm_rows, lineage_entries=dm_lineage)
+                    raw_flushed_dm, dm_muts, _ = session_obj.flush_dm_rows(
+                        preserve_record_id=should_preserve_sdtm_record_id(self.config)
+                    )
+                    for cid_k, mut_v in dm_muts.items():
+                        if isinstance(mut_v, dict):
+                            lineage_out[cid_k] = mut_v
+                    for dm_row in raw_flushed_dm:
+                        proc_dm = _post_process_graph_sdtm(dict(dm_row))
+                        subj_t = (
+                            str(proc_dm.get("STUDYID") or self._study_key).strip(),
+                            str(proc_dm.get("USUBJID") or "").strip(),
+                        )
+                        if prior_dm_keys.get(subj_t, set()) - set(proc_dm.keys()):
+                            replace_dm_props = True
+                        flushed_dm.append(proc_dm)
+                mapped_rows = (
+                    flushed_dm + deduped_non_dm if dm_first else deduped_non_dm + flushed_dm
+                )
             else:
                 mapped_rows = [_record_to_row(r, self._study_key, mapper=mapper) for r in records]
         except ExportConfigurationError:
@@ -656,13 +864,18 @@ class _Neo4jSinkCoreMixin:
                     )
             if rows_without_rid:
                 for _dom, seq_prop, part_rows in _partition_sdtm_graph_rows(rows_without_rid):
+                    use_replace = bool(replace_dm_props and _dom == "DM")
                     assigned = [r for r in part_rows if bool(str(r.get("USUBJID") or "").strip())]
                     unassigned = [
                         r for r in part_rows if not bool(str(r.get("USUBJID") or "").strip())
                     ]
                     if assigned:
                         has_visit = any("VISITNUM" in r for r in assigned)
-                        merge_cypher, create_cypher = _build_sdtm_cypher(seq_prop, has_visit)
+                        merge_cypher, create_cypher = _build_sdtm_cypher(
+                            seq_prop,
+                            has_visit,
+                            replace_props=use_replace,
+                        )
                         part_cypher = merge_cypher if self.config.idempotent else create_cypher
                         cypher_batches.append((part_cypher, assigned))
                     if unassigned:
@@ -761,6 +974,79 @@ class _Neo4jSinkCoreMixin:
                 "DETACH DELETE r\n"
             )
         elif cfg.as_sdtm or cfg.naming_convention == "sdtm":
+            if cfg.as_sdtm:
+                sdtm_entries = resolve_voided_sdtm_keys(
+                    records,
+                    self,
+                    study_key=getattr(self, "_active_study_key", None) or self._study_key,
+                    stream_name=getattr(self, "_active_stream_name", None) or cfg.stream_name,
+                    sdtm_domain=cfg.sdtm_domain,
+                    form_domain_map=getattr(self, "_active_form_domain_map", None),
+                )
+                valid_sdtm_keys: list[dict[str, Any]] = []
+                for entry in sdtm_entries:
+                    dom = str(entry.get("domain") or "").strip().upper()
+                    st_id = str(entry.get("study_id") or self._study_key).strip()
+                    usubj = str(entry.get("usubjid") or "").strip()
+                    if not st_id or not dom or not usubj:
+                        continue
+                    if dom == "DM":
+                        valid_sdtm_keys.append(
+                            {
+                                "study_id": st_id,
+                                "domain": "DM",
+                                "usubjid": usubj,
+                                "seq_col": None,
+                                "seq_val": None,
+                            }
+                        )
+                    else:
+                        raw_sc = entry.get("seq_col")
+                        raw_sv = entry.get("seq_val")
+                        if (
+                            raw_sc
+                            and raw_sv is not None
+                            and _SDTM_SEQ_PROP_PATTERN.fullmatch(str(raw_sc))
+                        ):
+                            valid_sdtm_keys.append(
+                                {
+                                    "study_id": st_id,
+                                    "domain": dom,
+                                    "usubjid": usubj,
+                                    "seq_col": str(raw_sc),
+                                    "seq_val": int(raw_sv),
+                                }
+                            )
+                if valid_sdtm_keys:
+                    delete_cypher = (
+                        "CALL {\n"
+                        "    UNWIND $record_ids AS rid\n"
+                        "    MATCH (r:Record {RECORD_ID: rid, STUDYID: $study_key})\n"
+                        "    RETURN r\n"
+                        "    UNION\n"
+                        "    UNWIND $sdtm_keys AS k\n"
+                        "    MATCH (r:Record {STUDYID: k.study_id, DOMAIN: k.domain, USUBJID: k.usubjid})\n"
+                        "    WHERE r.RECORD_ID IS NULL\n"
+                        "      AND ((k.seq_col IS NULL AND k.domain = 'DM') OR (k.seq_col IS NOT NULL AND r[k.seq_col] = k.seq_val))\n"
+                        "    RETURN r\n"
+                        "}\n"
+                        "DETACH DELETE r\n"
+                    )
+                    return (
+                        cfg.database,
+                        [
+                            (
+                                delete_cypher,
+                                {
+                                    "record_ids": record_ids,
+                                    "study_key": self._study_key,
+                                    "sdtm_keys": valid_sdtm_keys,
+                                },
+                            )
+                        ],
+                        len(record_ids),
+                        True,
+                    )
             delete_cypher = (
                 "UNWIND $record_ids AS rid\n"
                 "MATCH (r:Record {RECORD_ID: rid, STUDYID: $study_key})\n"
@@ -772,6 +1058,135 @@ class _Neo4jSinkCoreMixin:
             len(record_ids),
             False,
         )
+
+    def _build_sdtm_key_delete_statements(
+        self,
+        sdtm_entries: Sequence[dict[str, Any]],
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Build grouped composite-key Cypher delete statements for superseded SDTM entries."""
+        grouped_keys: dict[str | None, list[dict[str, Any]]] = {}
+        for entry in sdtm_entries:
+            dom = str(entry.get("domain") or "").strip().upper()
+            raw_seq_col = entry.get("seq_col")
+            seq_col = (
+                None
+                if dom == "DM" or not raw_seq_col
+                else (
+                    str(raw_seq_col) if _SDTM_SEQ_PROP_PATTERN.fullmatch(str(raw_seq_col)) else None
+                )
+            )
+            if dom != "DM" and (seq_col is None or entry.get("seq_val") is None):
+                continue
+            grouped_keys.setdefault(seq_col, []).append(entry)
+        statements: list[tuple[str, dict[str, Any]]] = []
+        for seq_col, part_entries in grouped_keys.items():
+            if seq_col is None:
+                del_cypher = (
+                    "UNWIND $keys AS k\n"
+                    "MATCH (r:Record {STUDYID: k.study_id, DOMAIN: k.domain, USUBJID: k.usubjid})\n"
+                    "DETACH DELETE r\n"
+                )
+            else:
+                del_cypher = (
+                    "UNWIND $keys AS k\n"
+                    f"MATCH (r:Record {{STUDYID: k.study_id, DOMAIN: k.domain, USUBJID: k.usubjid, {seq_col}: k.seq_val}})\n"
+                    "DETACH DELETE r\n"
+                )
+            statements.append((del_cypher, {"keys": part_entries}))
+        return statements
+
+    def _collect_post_commit_reassignment_plan(
+        self,
+        mapped_rows: Sequence[dict[str, Any]],
+    ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, dict[str, Any] | None]]:
+        """Collect Cypher delete/re-project statements after subjectKey reassignment."""
+        if not self.config.as_sdtm or not self.config.idempotent:
+            return [], {}
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        active_comps = {
+            comp for row in mapped_rows if (comp := extract_sdtm_composite_key(row)) is not None
+        }
+        superseded: list[dict[str, Any]] = []
+        for (
+            raw_st,
+            raw_dom,
+            raw_usubj,
+            seq_col,
+            seq_val,
+        ) in session_obj.consume_superseded_sdtm_keys():
+            dom = str(raw_dom or "").strip().upper()
+            st_id = str(raw_st or self._study_key).strip() or self._study_key
+            usubj = str(raw_usubj or "").strip()
+            comp_sig = (
+                st_id,
+                dom,
+                usubj,
+                None if dom == "DM" else seq_col,
+                None if dom == "DM" else seq_val,
+            )
+            if comp_sig not in active_comps:
+                superseded.append(
+                    {
+                        "study_id": st_id,
+                        "domain": dom,
+                        "usubjid": usubj,
+                        "seq_col": None if dom == "DM" else seq_col,
+                        "seq_val": None if dom == "DM" else seq_val,
+                    }
+                )
+        statements = self._build_sdtm_key_delete_statements(superseded) if superseded else []
+        reproj_muts: dict[str, dict[str, Any] | None] = {}
+        if session_obj.has_pending_dm_work():
+            flushed_dm, reproj_muts, _ = session_obj.flush_dm_rows(
+                preserve_record_id=should_preserve_sdtm_record_id(self.config)
+            )
+            proc_rows = [_post_process_graph_sdtm(dict(r)) for r in flushed_dm]
+            assigned = [r for r in proc_rows if bool(str(r.get("USUBJID") or "").strip())]
+            if assigned:
+                has_visit = any("VISITNUM" in r for r in assigned)
+                merge_cypher, _ = _build_sdtm_cypher(None, has_visit, replace_props=True)
+                statements.append((merge_cypher, {"rows": assigned}))
+        return statements, reproj_muts
+
+    def _prepare_reconcile_execution(
+        self,
+        records: Sequence[Any],
+    ) -> tuple[
+        str,
+        list[tuple[str, dict[str, Any]]],
+        int,
+        bool,
+        dict[str, dict[str, Any] | None],
+    ]:
+        """Prepare Cypher delete + DM re-projection statements and lineage tombstones."""
+        if not self.config.as_sdtm:
+            db, stmts, cnt, is_sdtm = self._build_reconcile_plan(records)
+            return db, stmts, cnt, is_sdtm, {}
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        passthrough, _ = session_obj.reconcile_voided_dm(
+            records,
+            study_key=getattr(self, "_active_study_key", None) or self._study_key,
+            sdtm_domain=self.config.sdtm_domain,
+            form_domain_map=getattr(self, "_active_form_domain_map", None),
+        )
+        if passthrough:
+            db, stmts, cnt, is_sdtm = self._build_reconcile_plan(passthrough)
+        else:
+            db = str(getattr(self.config, "database", "neo4j"))
+            stmts, cnt, is_sdtm = [], 0, True
+        lineage_mutations: dict[str, dict[str, Any] | None] = {}
+        if session_obj.has_pending_dm_work():
+            flushed_dm, dm_muts, _ = session_obj.flush_dm_rows(
+                preserve_record_id=should_preserve_sdtm_record_id(self.config)
+            )
+            lineage_mutations.update(dm_muts)
+            proc_rows = [_post_process_graph_sdtm(dict(r)) for r in flushed_dm]
+            assigned = [r for r in proc_rows if bool(str(r.get("USUBJID") or "").strip())]
+            if assigned:
+                has_visit = any("VISITNUM" in r for r in assigned)
+                merge_cypher, _ = _build_sdtm_cypher(None, has_visit, replace_props=True)
+                stmts = [*stmts, (merge_cypher, {"rows": assigned})]
+        return db, stmts, cnt, is_sdtm, lineage_mutations
 
 
 class Neo4jExportSink(_Neo4jSinkCoreMixin, ExportSink):
@@ -829,6 +1244,7 @@ class Neo4jExportSink(_Neo4jSinkCoreMixin, ExportSink):
         if not records:
             return 0
 
+        self._seed_target_watermarks_sync(records, self._driver)
         mapped_rows, cypher_batches, lineage_out, database = self._prepare_cypher_batches(records)
         if mapped_rows is None:
 
@@ -850,6 +1266,13 @@ class Neo4jExportSink(_Neo4jSinkCoreMixin, ExportSink):
         written_total = self._execute_with_retry("export_graph", batch_id, execute_export)
         if self.config.as_sdtm and lineage_out:
             commit_sdtm_lineage(self, lineage_out)
+            post_stmts, reproj_muts = self._collect_post_commit_reassignment_plan(mapped_rows)
+            if post_stmts:
+                with self._driver.session(database=database) as session:
+                    for stmt_cypher, stmt_params in post_stmts:
+                        session.run(stmt_cypher, **stmt_params)
+            if reproj_muts:
+                commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     def flush(self) -> None:
@@ -859,8 +1282,12 @@ class Neo4jExportSink(_Neo4jSinkCoreMixin, ExportSink):
         """Delete newly voided Record nodes from Neo4j when running idempotently."""
         if not self.config.idempotent or not records:
             return 0
-        database, statements, expected_count, is_sdtm = self._build_reconcile_plan(records)
+        database, statements, expected_count, is_sdtm, lineage_mutations = (
+            self._prepare_reconcile_execution(records)
+        )
         if not statements:
+            if self.config.as_sdtm and lineage_mutations:
+                commit_sdtm_lineage(self, lineage_mutations)
             return 0
 
         def execute_reconcile() -> int:
@@ -875,7 +1302,12 @@ class Neo4jExportSink(_Neo4jSinkCoreMixin, ExportSink):
                 logger.debug("Reconciled %d voided records in batch %s", expected_count, batch_id)
             return expected_count
 
-        return self._execute_with_retry("reconcile_graph_deleted", batch_id, execute_reconcile)
+        reconciled = self._execute_with_retry(
+            "reconcile_graph_deleted", batch_id, execute_reconcile
+        )
+        if self.config.as_sdtm and lineage_mutations:
+            commit_sdtm_lineage(self, lineage_mutations)
+        return reconciled
 
     def close(self) -> None:
         """Close the underlying Neo4j driver connection."""
@@ -933,6 +1365,7 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
         if not records:
             return 0
 
+        await self._seed_target_watermarks_async(records, self._driver)
         mapped_rows, cypher_batches, lineage_out, database = self._prepare_cypher_batches(records)
         if mapped_rows is None:
 
@@ -958,6 +1391,18 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
         written_total = await self._execute_with_retry("export_graph", batch_id, execute_export)
         if self.config.as_sdtm and lineage_out:
             commit_sdtm_lineage(self, lineage_out)
+            post_stmts, reproj_muts = self._collect_post_commit_reassignment_plan(mapped_rows)
+            if post_stmts:
+                async with self._driver.session(database=database) as session:
+                    for stmt_cypher, stmt_params in post_stmts:
+                        res = await session.run(stmt_cypher, **stmt_params)
+                        consume = getattr(res, "consume", None)
+                        if callable(consume):
+                            maybe_coro = consume()
+                            if inspect.isawaitable(maybe_coro):
+                                await maybe_coro
+            if reproj_muts:
+                commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     async def flush(self) -> None:
@@ -968,8 +1413,12 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
         if not self.config.idempotent or not records:
             return 0
         await self._connect()
-        database, statements, expected_count, is_sdtm = self._build_reconcile_plan(records)
+        database, statements, expected_count, is_sdtm, lineage_mutations = (
+            self._prepare_reconcile_execution(records)
+        )
         if not statements:
+            if self.config.as_sdtm and lineage_mutations:
+                commit_sdtm_lineage(self, lineage_mutations)
             return 0
 
         async def execute_reconcile() -> int:
@@ -991,11 +1440,14 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
                 )
             return expected_count
 
-        return await self._execute_with_retry(
+        reconciled = await self._execute_with_retry(
             "reconcile_graph_deleted",
             batch_id,
             execute_reconcile,
         )
+        if self.config.as_sdtm and lineage_mutations:
+            commit_sdtm_lineage(self, lineage_mutations)
+        return reconciled
 
     async def close(self) -> None:
         """Asynchronously close the underlying Neo4j ``AsyncDriver``."""

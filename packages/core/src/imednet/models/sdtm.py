@@ -1414,13 +1414,26 @@ def prefix_colliding_variable_name(
     return candidate
 
 
+def _get_case_insensitive_sdtm_value(row: Mapping[str, Any], key_upper: str) -> Any:
+    """Return value for *key_upper* from *row* matching exact uppercase, lowercase, or case-insensitive key."""
+    if key_upper in row:
+        return row[key_upper]
+    key_lower = key_upper.lower()
+    if key_lower in row:
+        return row[key_lower]
+    for k, v in row.items():
+        if isinstance(k, str) and k.upper() == key_upper:
+            return v
+    return None
+
+
 def extract_sdtm_composite_key(
     row: Mapping[str, Any],
 ) -> tuple[str, str, str, str | None, int | None] | None:
     """Return ``(STUDYID, DOMAIN, USUBJID, seq_col, seq_val)`` for a transformed SDTM row."""
-    study_id = row.get("STUDYID")
-    domain = row.get("DOMAIN")
-    usubjid = row.get("USUBJID")
+    study_id = _get_case_insensitive_sdtm_value(row, "STUDYID")
+    domain = _get_case_insensitive_sdtm_value(row, "DOMAIN")
+    usubjid = _get_case_insensitive_sdtm_value(row, "USUBJID")
     if study_id is None or domain is None or usubjid is None:
         return None
     dom_str = str(domain).strip().upper()
@@ -1430,12 +1443,13 @@ def extract_sdtm_composite_key(
     if dom_str == "DM":
         return (str(study_id), "DM", usubjid_str, None, None)
     seq_col = f"{dom_str}SEQ"
-    raw_seq = row.get(seq_col)
+    raw_seq = _get_case_insensitive_sdtm_value(row, seq_col)
     if raw_seq is None:
         for cand_col, cand_val in row.items():
             cand_str = str(cand_col)
-            if cand_str.endswith("SEQ") and cand_str.upper() != "DMSEQ" and cand_val is not None:
-                seq_col = cand_str
+            cand_upper = cand_str.upper()
+            if cand_upper.endswith("SEQ") and cand_upper != "DMSEQ" and cand_val is not None:
+                seq_col = cand_upper
                 raw_seq = cand_val
                 break
     if raw_seq is None or isinstance(raw_seq, bool):
@@ -1471,6 +1485,52 @@ def _is_missing_sdtm_value(val: Any) -> bool:
     return False
 
 
+_STANDARD_DM_UPPER_KEYS: frozenset[str] = frozenset(
+    {
+        "STUDYID",
+        "DOMAIN",
+        "USUBJID",
+        "SUBJID",
+        "RFSTDTC",
+        "RFENDTC",
+        "SITEID",
+        "BRTHDTC",
+        "AGE",
+        "AGEU",
+        "SEX",
+        "RACE",
+        "ETHNIC",
+        "ARMCD",
+        "ARM",
+        "COUNTRY",
+        "DMDTC",
+        "VISITNUM",
+        "VISIT",
+        "RECORD_ID",
+    }
+)
+
+
+def _canonical_dm_row_key(key: str, key_by_upper: dict[str, str]) -> str:
+    """Resolve canonical output key for a DM row field, promoting standard CDISC variables to uppercase."""
+    key_upper = key.upper()
+    if key_upper in _STANDARD_DM_UPPER_KEYS:
+        prev = key_by_upper.get(key_upper)
+        if prev is not None and prev != key_upper:
+            key_by_upper[key_upper] = key_upper
+        else:
+            key_by_upper.setdefault(key_upper, key_upper)
+        return key_upper
+    existing = key_by_upper.get(key_upper)
+    if existing is not None:
+        if key == key_upper and existing != key_upper:
+            key_by_upper[key_upper] = key_upper
+            return key_upper
+        return existing
+    key_by_upper[key_upper] = key
+    return key
+
+
 def coalesce_sdtm_dm_row(
     existing: Mapping[str, Any],
     incoming: Mapping[str, Any],
@@ -1478,14 +1538,30 @@ def coalesce_sdtm_dm_row(
     prefer_record_id: bool = False,
 ) -> dict[str, Any]:
     """Coalesce non-null Subject attributes across two SDTM ``DM`` row mappings."""
-    merged: dict[str, Any] = {
-        k: (None if _is_missing_sdtm_value(v) else v) for k, v in existing.items()
-    }
-    for k, v in incoming.items():
+    merged: dict[str, Any] = {}
+    key_by_upper: dict[str, str] = {}
+    for raw_k, v in existing.items():
+        k_str = str(raw_k)
+        prev_key = key_by_upper.get(k_str.upper())
+        canon_k = _canonical_dm_row_key(k_str, key_by_upper)
+        if prev_key is not None and prev_key != canon_k and prev_key in merged:
+            prev_val = merged.pop(prev_key)
+            if prev_val is not None:
+                merged[canon_k] = prev_val
+        clean_v = None if _is_missing_sdtm_value(v) else v
+        if canon_k not in merged or clean_v is not None:
+            merged[canon_k] = clean_v
+
+    for raw_k, v in incoming.items():
+        k_str = str(raw_k)
+        prev_key = key_by_upper.get(k_str.upper())
+        canon_k = _canonical_dm_row_key(k_str, key_by_upper)
+        if prev_key is not None and prev_key != canon_k and prev_key in merged:
+            merged[canon_k] = merged.pop(prev_key)
         if not _is_missing_sdtm_value(v):
-            merged[k] = v
-        elif k not in merged and (prefer_record_id or k not in {"RECORD_ID", "record_id"}):
-            merged[k] = None
+            merged[canon_k] = v
+        elif canon_k not in merged and (prefer_record_id or canon_k.upper() != "RECORD_ID"):
+            merged[canon_k] = None
     return merged
 
 
@@ -1495,8 +1571,21 @@ def deduplicate_sdtm_rows(
     prefer_record_id: bool = False,
 ) -> list[dict[str, Any]]:
     """Deduplicate transformed SDTM rows and coalesce non-null ``DM`` attributes per Subject."""
-    if len(rows) <= 1:
-        return list(rows)
+    if not rows:
+        return []
+    if len(rows) == 1:
+        only = rows[0]
+        comp_only = extract_sdtm_composite_key(only)
+        if (
+            comp_only is not None
+            and comp_only[1] == "DM"
+            and any(
+                isinstance(k, str) and k.upper() in _STANDARD_DM_UPPER_KEYS and k != k.upper()
+                for k in only
+            )
+        ):
+            return [coalesce_sdtm_dm_row({}, only, prefer_record_id=prefer_record_id)]
+        return [only]
     dedup_index: dict[tuple[Any, ...], int] = {}
     ordered_rows: list[dict[str, Any] | None] = []
     for row in rows:
@@ -1507,17 +1596,33 @@ def deduplicate_sdtm_rows(
                 prev_idx = dedup_index[dm_key]
                 prev_row = ordered_rows[prev_idx]
                 merged_dm = (
-                    coalesce_sdtm_dm_row(prev_row, row) if prev_row is not None else dict(row)
+                    coalesce_sdtm_dm_row(prev_row, row, prefer_record_id=prefer_record_id)
+                    if prev_row is not None
+                    else coalesce_sdtm_dm_row({}, row, prefer_record_id=prefer_record_id)
                 )
                 ordered_rows[prev_idx] = None
                 dedup_index[dm_key] = len(ordered_rows)
                 ordered_rows.append(merged_dm)
             else:
+                norm_dm = (
+                    coalesce_sdtm_dm_row({}, row, prefer_record_id=prefer_record_id)
+                    if any(
+                        isinstance(k, str)
+                        and k.upper() in _STANDARD_DM_UPPER_KEYS
+                        and k != k.upper()
+                        for k in row
+                    )
+                    else row
+                )
                 dedup_index[dm_key] = len(ordered_rows)
-                ordered_rows.append(row)
+                ordered_rows.append(norm_dm)
             continue
-        if prefer_record_id and "RECORD_ID" in row and row.get("RECORD_ID") is not None:
-            rec_key: tuple[Any, ...] = ("__REC__", row.get("STUDYID"), row.get("RECORD_ID"))
+        rec_id_val = (
+            _get_case_insensitive_sdtm_value(row, "RECORD_ID") if prefer_record_id else None
+        )
+        if prefer_record_id and rec_id_val is not None:
+            study_val = _get_case_insensitive_sdtm_value(row, "STUDYID")
+            rec_key: tuple[Any, ...] = ("__REC__", study_val, rec_id_val)
             if rec_key in dedup_index:
                 ordered_rows[dedup_index[rec_key]] = None
             dedup_index[rec_key] = len(ordered_rows)
@@ -1531,6 +1636,89 @@ def deduplicate_sdtm_rows(
         dedup_index[comp] = len(ordered_rows)
         ordered_rows.append(row)
     return [r for r in ordered_rows if r is not None]
+
+
+def normalize_sdtm_dataframe_columns(
+    df: pd.DataFrame,
+    *,
+    domain: str,
+    naming_convention: str | None = None,
+) -> pd.DataFrame:
+    """Enforce uppercase CDISC SDTM column names and coalesce case-colliding columns."""
+    canonical_conv = normalize_naming_convention(naming_convention)
+    if len(df.columns) == 0:
+        return df
+    dom_clean = resolve_sdtm_domain(domain)
+    std_vars_upper = {v.upper() for v in get_sdtm_domain_variables(dom_clean)} | {
+        "STUDYID",
+        "DOMAIN",
+        "USUBJID",
+        f"{dom_clean}SEQ",
+        "RECORD_ID",
+        "VISITNUM",
+        "VISIT",
+        "SITEID",
+    }
+    has_case_collision = len({str(c).upper() for c in df.columns}) < len(df.columns)
+    has_lowercase_std = any(
+        str(c).upper() in std_vars_upper and str(c) != str(c).upper() for c in df.columns
+    )
+    if canonical_conv is None and not has_case_collision and not has_lowercase_std:
+        return df
+
+    target_names: list[str] = []
+    for col in df.columns:
+        col_s = str(col)
+        col_upper = col_s.upper()
+        if col_upper in std_vars_upper:
+            target_names.append(col_upper)
+        elif canonical_conv is not None:
+            formatted = format_variable_name(
+                col_s,
+                "sdtm",
+                domain=dom_clean,
+                is_metadata=False,
+            )
+            target_names.append(formatted.upper() if formatted else col_upper)
+        else:
+            target_names.append(col_s)
+
+    if len(set(target_names)) == len(target_names) and len(
+        {n.upper() for n in target_names}
+    ) == len(target_names):
+        if list(df.columns) == target_names:
+            return df
+        out = df.copy()
+        out.columns = pd.Index(target_names)
+        if df.attrs.get("imednet_sdtm_redacted"):
+            out.attrs["imednet_sdtm_redacted"] = True
+        return out
+
+    coalesced_series: dict[str, pd.Series] = {}
+    canonical_name_by_upper: dict[str, str] = {}
+    ordered_upper: list[str] = []
+    for pos, target in enumerate(target_names):
+        t_upper = target.upper()
+        series = df.iloc[:, pos]
+        if t_upper not in canonical_name_by_upper:
+            canonical_name_by_upper[t_upper] = (
+                t_upper if (canonical_conv is not None or t_upper in std_vars_upper) else target
+            )
+            ordered_upper.append(t_upper)
+            coalesced_series[t_upper] = series.copy()
+        else:
+            if target == t_upper:
+                canonical_name_by_upper[t_upper] = t_upper
+            prev_series = coalesced_series[t_upper]
+            coalesced_series[t_upper] = series.where(series.notna(), prev_series)
+
+    out = pd.DataFrame(
+        {canonical_name_by_upper[u]: coalesced_series[u] for u in ordered_upper},
+        index=df.index,
+    )
+    if df.attrs.get("imednet_sdtm_redacted"):
+        out.attrs["imednet_sdtm_redacted"] = True
+    return out
 
 
 _BASE_SDTM_CONSUMED_KEYS: frozenset[str] = frozenset(
