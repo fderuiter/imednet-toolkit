@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import Field, RootModel, ValidatorFunctionWrapHandler, field_validator
 
 from imednet.models.base import ImednetBaseModel
+from imednet.models.jobs import JobState
 
 class RecordStatus(str, Enum):
     """Normalized lifecycle statuses for eCRF form records."""
@@ -156,7 +157,10 @@ class RecordJobResponse(ImednetBaseModel):
 
     job_id: str = Field("", alias="jobId")
     batch_id: str = Field("", alias="batchId")
-    state: str = Field("", alias="state")
+    state: JobState | str | None = Field(default="", alias="state")
+    date_created: str | None = Field(default=None, alias="dateCreated")
+    date_started: str | None = Field(default=None, alias="dateStarted")
+    date_finished: str | None = Field(default=None, alias="dateFinished")
 
     def __init__(
         self,
@@ -165,8 +169,17 @@ class RecordJobResponse(ImednetBaseModel):
         jobId: str = "",
         batch_id: str = "",
         batchId: str = "",
-        state: str = "",
+        state: JobState | str | None = "",
+        date_created: str | None = None,
+        dateCreated: str | None = None,
+        date_started: str | None = None,
+        dateStarted: str | None = None,
+        date_finished: str | None = None,
+        dateFinished: str | None = None,
     ) -> None: ...
+    @field_validator("state", mode="before")
+    @classmethod
+    def _validate_state(cls, v: Any) -> JobState | str | None: ...
 
 class RecordData(RootModel[dict[str, Any]]):
     """Arbitrary record data as a dictionary."""

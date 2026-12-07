@@ -311,6 +311,51 @@ def study_context(study_key: str) -> Iterator[None]:
         reset_study_context(token)
 
 
+def resolve_active_study_sensitivity_registry(
+    study_key: str | None = None,
+    *,
+    status: Any = None,
+    sdk: Any = None,
+) -> Any:
+    """Resolve the active Study's :class:`SensitivityRegistry`, falling back to the global registry."""
+    from collections.abc import Mapping
+    from importlib import import_module
+
+    security_mod = import_module("imednet.utils.security")  # nosem
+    global_reg = security_mod.global_sensitivity_registry
+
+    candidate_key = study_key
+    if not candidate_key and status is not None:
+        if isinstance(status, Mapping):
+            raw_sk = status.get("study_key") or status.get("studyKey")
+        else:
+            raw_sk = _safe_context_attr(status, "study_key") or _safe_context_attr(
+                status, "studyKey"
+            )
+        if isinstance(raw_sk, str) and raw_sk.strip():
+            candidate_key = raw_sk.strip()
+    if not candidate_key:
+        candidate_key = get_study_context()
+
+    if not isinstance(candidate_key, str) or not candidate_key.strip():
+        return global_reg
+
+    cleaned_key = candidate_key.strip()
+    try:
+        enrichment_mod = import_module("imednet.integrations.enrichment")  # nosem
+        resolve_cfg = enrichment_mod.resolve_study_configuration
+        if sdk is not None:
+            with sdk_governance_context(sdk):
+                cfg = resolve_cfg(cleaned_key)
+        else:
+            cfg = resolve_cfg(cleaned_key)
+        if cfg is not None and cfg.phi_fields:
+            return security_mod.build_study_sensitivity_registry(cfg.phi_fields)
+    except Exception:
+        return global_reg
+    return global_reg
+
+
 _active_simulated_record_keywords: contextvars.ContextVar[list[list[Any] | None] | None] = (
     contextvars.ContextVar("active_simulated_record_keywords", default=None)
 )

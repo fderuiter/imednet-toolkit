@@ -41,6 +41,14 @@ imednet.utils.batch\_coordinator module
    :members:
    :show-inheritance:
 
+imednet.utils.batch\_results module
+-----------------------------------
+
+.. automodule:: imednet.utils.batch_results
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.utils.dates module
 --------------------------
 

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
         get_study_context,
         reset_base_url_context,
         reset_security_key_context,
+        resolve_active_study_sensitivity_registry,
         sdk_governance_context,
         security_key_context,
         set_base_url_context,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
         poll_facade_single_sync,
         validate_single_job_preflight,
     )
+    from imednet.utils.batch_results import NormalizedBatchResult
     from imednet.utils.dates import (
         format_iso_datetime,
         normalize_iso_date,
@@ -192,6 +194,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "JobTimeoutError": ("imednet.utils.job_poller", "JobTimeoutError"),
     "JsonDict": ("imednet.utils.typing", "JsonDict"),
     "MASKED_SENTINEL": ("imednet.utils.tabular", "MASKED_SENTINEL"),
+    "NormalizedBatchResult": ("imednet.utils.batch_results", "NormalizedBatchResult"),
     "ORDERED_FILTER_OPERATORS": ("imednet.utils.filters", "ORDERED_FILTER_OPERATORS"),
     "PathTraversalValidationError": ("imednet.errors", "PathTraversalValidationError"),
     "RECORDS_FILTER_ATTRIBUTES": (
@@ -309,6 +312,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "redact_url_query": ("imednet.utils.url", "redact_url_query"),
     "reset_base_url_context": ("imednet.core.context", "reset_base_url_context"),
     "reset_security_key_context": ("imednet.core.context", "reset_security_key_context"),
+    "resolve_active_study_sensitivity_registry": (
+        "imednet.core.context",
+        "resolve_active_study_sensitivity_registry",
+    ),
     "resolve_async_sdk_result_fetcher": (
         "imednet.utils.job_poller",
         "resolve_async_sdk_result_fetcher",
@@ -399,6 +406,7 @@ __all__ = [
     "JobStatusEvent",
     "JobTimeoutError",
     "JsonDict",
+    "NormalizedBatchResult",
     "PathTraversalValidationError",
     "RecordsInput",
     "RestrictedAstEvaluator",
@@ -471,6 +479,7 @@ __all__ = [
     "redact_url_query",
     "reset_base_url_context",
     "reset_security_key_context",
+    "resolve_active_study_sensitivity_registry",
     "resolve_async_sdk_result_fetcher",
     "resolve_cli_phi_fields",
     "resolve_enrichment_pipeline",
