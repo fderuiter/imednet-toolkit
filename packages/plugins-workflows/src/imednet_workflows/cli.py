@@ -1949,6 +1949,23 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         help="Minimum standards readiness score (0-100) required for exit code 0.",
     )
     validate_std_parser.add_argument(
+        "--unconfigured-domain-policy",
+        dest="unconfigured_domain_policy",
+        choices=("warn", "error", "ignore"),
+        default=None,
+        help=(
+            "Policy for unmapped non-SDTM forms during study readiness checks "
+            "(defaults to 'warn' when --domain is omitted and 'error' when --domain is set)."
+        ),
+    )
+    validate_std_parser.add_argument(
+        "--allow-standards-errors",
+        dest="allow_standards_errors",
+        action="store_true",
+        default=False,
+        help="Permit governed ERROR-severity violations when score meets --min-score.",
+    )
+    validate_std_parser.add_argument(
         "--mask-phi",
         dest="mask_phi",
         action=argparse.BooleanOptionalAction,
@@ -1967,8 +1984,11 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         min_standards_score: float | None = None,
         output_format: str | None = None,
         mask_phi: bool = True,
+        unconfigured_domain_policy: str | None = None,
+        allow_standards_errors: bool = False,
     ) -> None:
         from imednet.spi.models import (
+            SDTM_DOMAIN_SPECS,
             resolve_sdtm_domain,
             validate_cdash_variable,
         )
@@ -2127,6 +2147,15 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 )
             ]
 
+        eval_config = SinkConfig(
+            study_key=study_key,
+            mask_phi=mask_phi,
+            standards_profile=standards_profile,
+            sdtm_domain=target_domain,
+            unconfigured_domain_policy=unconfigured_domain_policy,  # type: ignore[arg-type]
+            allow_standards_errors=allow_standards_errors,
+            extra={"study_config": study_cfg} if study_cfg is not None else {},
+        )
         cdash_warnings: list[str] = []
         for var in raw_variables:
             var_name = (
@@ -2138,6 +2167,11 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 continue
             inferred_dom = _resolve_item_domain(var)
             if inferred_dom:
+                if (
+                    inferred_dom.upper() not in SDTM_DOMAIN_SPECS
+                    and eval_config.unconfigured_domain_policy in {"warn", "ignore"}
+                ):
+                    continue
                 valid_cdash, warning = validate_cdash_variable(str(var_name), inferred_dom)
                 if not valid_cdash and warning and warning not in cdash_warnings:
                     cdash_warnings.append(warning)
@@ -2151,13 +2185,6 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 if isinstance(tbl_vals, Mapping)
             } or None
 
-        eval_config = SinkConfig(
-            study_key=study_key,
-            mask_phi=mask_phi,
-            standards_profile=standards_profile,
-            sdtm_domain=target_domain,
-            extra={"study_config": study_cfg} if study_cfg is not None else {},
-        )
         report = evaluate_standards_readiness(
             raw_records,
             study_key=study_key,
@@ -2166,6 +2193,8 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             sdtm_domain=target_domain,
             terminology_lookups=cfg_lookups,
             form_domain_map=cli_form_map if (cli_form_map or raw_forms) else None,
+            unconfigured_domain_policy=eval_config.unconfigured_domain_policy,
+            allow_standards_errors=allow_standards_errors,
         )
 
         custom_phi = list(_resolve_workflow_phi_fields(study_key, sdk=sdk)) if mask_phi else []
@@ -2249,14 +2278,24 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             else raw_all_warnings
         )
         threshold = 100.0 if min_standards_score is None else float(min_standards_score)
+        has_error_violation = any(v.severity.upper() == "ERROR" for v in report.violations)
         has_domain_level_error = any(
             v.severity.upper() == "ERROR" and v.field in {*report.domain_scores, "study"}
             for v in report.violations
         )
         passed = (
             False
-            if (report.checked_records == 0 or report.checked_fields == 0 or has_domain_level_error)
-            else (report.is_ready if min_standards_score is None else report.score >= threshold)
+            if (
+                report.checked_records == 0
+                or report.checked_fields == 0
+                or has_domain_level_error
+                or (has_error_violation and not allow_standards_errors)
+            )
+            else (
+                (report.score >= 100.0 and (not report.violations or allow_standards_errors))
+                if min_standards_score is None
+                else report.score >= threshold
+            )
         )
         serialized_violations: list[Any] = []
         for v in report.violations:
@@ -2334,6 +2373,8 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 min_standards_score=args.min_standards_score,
                 output_format=resolve_output_format(getattr(args, "output_format", None)),
                 mask_phi=getattr(args, "mask_phi", True),
+                unconfigured_domain_policy=getattr(args, "unconfigured_domain_policy", None),
+                allow_standards_errors=bool(getattr(args, "allow_standards_errors", False)),
             )
 
     validate_std_parser.set_defaults(func=_handle_validate_standards)

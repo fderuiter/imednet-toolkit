@@ -151,6 +151,10 @@ def _build_cdisc_sink_config(
             overrides["as_sdtm"] = as_sdtm
         if sdtm_domain is not None and config.sdtm_domain is None:
             overrides["sdtm_domain"] = sdtm_domain
+            if "unconfigured_domain_policy" not in overrides and not getattr(
+                config, "_unconfigured_domain_policy_explicit", False
+            ):
+                overrides["unconfigured_domain_policy"] = None
             if (
                 as_sdtm is None
                 and "as_sdtm" not in overrides

@@ -79,6 +79,26 @@ def test_workflow_dependency_and_lockfile_exclude_vulnerable_filelock() -> None:
     assert all(Version(version) >= Version("4.2.1") for version in versions)
 
 
+def test_workspace_filelock_constraint_and_lockfile_exclude_2026_advisories() -> None:
+    """Workspace constraints and uv.lock must enforce filelock>=4.3.0 against CVE-2026 advisories."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    constraints = [
+        Requirement(value) for value in project["tool"]["uv"].get("constraint-dependencies", [])
+    ]
+    constraint = next(requirement for requirement in constraints if requirement.name == "filelock")
+    for version in ("4.2.1", "4.2.10", "4.2.12"):
+        assert version not in constraint.specifier
+    assert "4.3.0" in constraint.specifier
+    assert "4.3.3" in constraint.specifier
+
+    locked = tomllib.loads((ROOT / "uv.lock").read_text())
+    versions = [
+        package["version"] for package in locked["package"] if package["name"] == "filelock"
+    ]
+    assert versions
+    assert all(Version(version) >= Version("4.3.0") for version in versions)
+
+
 def test_duckdb_dependencies_and_lockfile_exclude_unstable_v2_major() -> None:
     """Unlocked Hatch/pip and locked uv resolutions must exclude duckdb 2.x crashes."""
     root_pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
