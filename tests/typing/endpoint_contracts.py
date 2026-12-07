@@ -407,6 +407,14 @@ def sync_contract(sdk: ImednetSDK) -> None:
         assert_type(sdk.sinks.export_to_snowflake('S', config=sf_cfg), int)
 
 
+async def sync_deprecated_workflow_contract(sdk: ImednetSDK) -> None:
+    assert_type(await sdk.workflows.register_subjects.async_register_subjects('S', []), Job)
+    assert_type(
+        await sdk.workflows.register_subjects.async_register_subjects_batch('S', []),
+        BatchSubmissionSummary,
+    )
+
+
 async def async_contract(sdk: AsyncImednetSDK) -> None:
     facade: AsyncImednetFacade = sdk
     assert_type(facade, AsyncImednetFacade)
