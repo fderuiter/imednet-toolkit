@@ -2047,7 +2047,7 @@ def test_state_ledger_secret_like_keys_and_uppercase_sdtm_variables(
         force=True,
         metadata={
             "api_token": "tok-live-secret-999",
-            "client_secret": "shh-do-not-persist",
+            "client_secret": "shh-do-not-persist",  # pragma: allowlist secret
             "sdtm_seq_watermarks": {
                 "AE:SUBJ_TOKEN_01": 4,
                 "AE:SUBJ_SECRET_02": 9,
@@ -2098,7 +2098,7 @@ def test_state_ledger_secret_like_keys_and_uppercase_sdtm_variables(
     # Verify unstructured secret metadata values were redacted!
     raw_meta = file_prov.read_state().studies[study_key].streams[stream_name].metadata
     assert raw_meta["api_token"] != "tok-live-secret-999"
-    assert raw_meta["client_secret"] != "shh-do-not-persist"
+    assert raw_meta["client_secret"] != "shh-do-not-persist"  # pragma: allowlist secret
 
     # Verify AirflowStateProvider schema backward compatibility with secret-like keys (Constraint 4)
     airflow_vars: dict[str, dict[str, Any]] = {}
