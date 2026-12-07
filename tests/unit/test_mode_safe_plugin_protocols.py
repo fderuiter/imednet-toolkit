@@ -100,34 +100,41 @@ def test_sync_sdk_workflows_and_sinks_satisfy_protocols() -> None:
 async def test_async_sdk_rejects_sync_only_fallback_workflows_before_instantiation(
     workflow_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    real_sync_eps = [
+        ep for ep in real_entry_points(group="imednet.workflows") if ep.name == workflow_name
+    ]
+    assert len(real_sync_eps) == 1
+    real_cls = real_sync_eps[0].load()
     instantiated = False
+    orig_init = real_cls.__init__
 
-    class _SyncOnlyProbe:
-        def __init__(self, _sdk: object) -> None:
-            nonlocal instantiated
-            instantiated = True
+    def _guarded_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal instantiated
+        instantiated = True
+        orig_init(self, *args, **kwargs)
 
-    fake_ep = MagicMock(spec=EntryPoint)
-    fake_ep.name = workflow_name
-    fake_ep.load.return_value = _SyncOnlyProbe
+    monkeypatch.setattr(real_cls, "__init__", _guarded_init)
 
     def _patched_eps(*, group: str, name: str | None = None) -> Any:
         if group == "imednet.async_workflows":
             return []
-        if group != "imednet.workflows":
-            return (
-                real_entry_points(group=group, name=name)
-                if name is not None
-                else real_entry_points(group=group)
-            )
-        return [fake_ep] if name in (None, workflow_name) else []
+        return (
+            real_entry_points(group=group, name=name)
+            if name is not None
+            else real_entry_points(group=group)
+        )
 
     monkeypatch.setattr("imednet.sdk.entry_points", _patched_eps)
 
     async with AsyncImednetSDK(simulation_mode=True) as async_sdk:
-        with pytest.raises(TypeError, match=rf"Workflow '{workflow_name}' is synchronous-only"):
+        with pytest.raises(
+            TypeError, match=rf"Workflow '{workflow_name}' is synchronous-only"
+        ) as exc_info:
             getattr(async_sdk.workflows, workflow_name)
         assert not instantiated
+        err_msg = str(exc_info.value)
+        assert "imednet.async_workflows" in err_msg
+        assert "'record_update', 'register_subjects', or 'uat_inspector'" not in err_msg
 
 
 @pytest.mark.asyncio
@@ -160,13 +167,25 @@ async def test_async_sdk_custom_workflow_requires_supports_async_marker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instantiated_sync_cls = False
+    instantiated_async_method_cls = False
+    called_sync_fn = False
 
     class _CustomSyncWorkflow:
         def __init__(self, _sdk: object) -> None:
             nonlocal instantiated_sync_cls
             instantiated_sync_cls = True
 
+    class _CustomUnmarkedWithAsyncMethod:
+        def __init__(self, _sdk: object) -> None:
+            nonlocal instantiated_async_method_cls
+            instantiated_async_method_cls = True
+
+        async def async_execute(self) -> None:
+            return None
+
     def _sync_factory(_sdk: object) -> object:
+        nonlocal called_sync_fn
+        called_sync_fn = True
         return object()
 
     class _AsyncCustomWorkflow:
@@ -174,6 +193,11 @@ async def test_async_sdk_custom_workflow_requires_supports_async_marker(
 
         def __init__(self, sdk: object) -> None:
             self.sdk = sdk
+
+    def _async_factory(sdk: object) -> dict[str, object]:
+        return {"sdk": sdk}
+
+    _async_factory.supports_async = True  # type: ignore[attr-defined]
 
     def _fake_eps(*, group: str, name: str | None = None) -> Any:
         if group != "imednet.workflows":
@@ -185,13 +209,19 @@ async def test_async_sdk_custom_workflow_requires_supports_async_marker(
         ep_sync_cls = MagicMock(spec=EntryPoint)
         ep_sync_cls.name = "custom_sync_cls"
         ep_sync_cls.load.return_value = _CustomSyncWorkflow
+        ep_unmarked_async = MagicMock(spec=EntryPoint)
+        ep_unmarked_async.name = "custom_unmarked_async"
+        ep_unmarked_async.load.return_value = _CustomUnmarkedWithAsyncMethod
         ep_sync_fn = MagicMock(spec=EntryPoint)
         ep_sync_fn.name = "custom_sync_fn"
         ep_sync_fn.load.return_value = _sync_factory
         ep_async = MagicMock(spec=EntryPoint)
         ep_async.name = "custom_async"
         ep_async.load.return_value = _AsyncCustomWorkflow
-        all_eps = [ep_sync_cls, ep_sync_fn, ep_async]
+        ep_async_fn = MagicMock(spec=EntryPoint)
+        ep_async_fn.name = "custom_async_fn"
+        ep_async_fn.load.return_value = _async_factory
+        all_eps = [ep_sync_cls, ep_unmarked_async, ep_sync_fn, ep_async, ep_async_fn]
         return [ep for ep in all_eps if name is None or ep.name == name]
 
     monkeypatch.setattr("imednet.sdk.entry_points", _fake_eps)
@@ -201,12 +231,79 @@ async def test_async_sdk_custom_workflow_requires_supports_async_marker(
             _ = async_sdk.workflows.custom_sync_cls
         assert not instantiated_sync_cls
 
+        with pytest.raises(TypeError, match="custom_unmarked_async"):
+            _ = async_sdk.workflows.custom_unmarked_async
+        assert not instantiated_async_method_cls
+
         with pytest.raises(TypeError, match="custom_sync_fn"):
             _ = async_sdk.workflows.custom_sync_fn
+        assert not called_sync_fn
 
         loaded = async_sdk.workflows.custom_async
         assert isinstance(loaded, _AsyncCustomWorkflow)
         assert loaded.sdk is async_sdk
+
+        loaded_fn = async_sdk.workflows.custom_async_fn
+        assert loaded_fn == {"sdk": async_sdk}
+
+
+def test_sync_register_subjects_protocol_reports_mypy_deprecated_diagnostics(
+    tmp_path: Path,
+) -> None:
+    from mypy import api as mypy_api
+
+    from imednet.plugins import (
+        AsyncRegisterSubjectsWorkflowProtocol,
+        RegisterSubjectsWorkflowProtocol,
+        SyncRegisterSubjectsWorkflowProtocol,
+    )
+
+    assert RegisterSubjectsWorkflowProtocol is SyncRegisterSubjectsWorkflowProtocol
+    assert getattr(
+        SyncRegisterSubjectsWorkflowProtocol.async_register_subjects, "__deprecated__", ""
+    )
+    assert getattr(
+        SyncRegisterSubjectsWorkflowProtocol.async_register_subjects_batch, "__deprecated__", ""
+    )
+    assert getattr(
+        AsyncRegisterSubjectsWorkflowProtocol.async_register_subjects, "__deprecated__", ""
+    )
+    assert getattr(
+        AsyncRegisterSubjectsWorkflowProtocol.async_register_subjects_batch, "__deprecated__", ""
+    )
+
+    probe = tmp_path / "deprecated_probe.py"
+    probe.write_text(
+        "from imednet import AsyncImednetSDK, ImednetSDK\n\n"
+        "async def check(sync_sdk: ImednetSDK, async_sdk: AsyncImednetSDK) -> None:\n"
+        "    await sync_sdk.workflows.register_subjects.async_register_subjects('S', [])\n"
+        "    await sync_sdk.workflows.register_subjects.async_register_subjects_batch('S', [])\n"
+        "    await async_sdk.workflows.register_subjects.async_register_subjects('S', [])\n"
+        "    await async_sdk.workflows.register_subjects.async_register_subjects_batch('S', [])\n",
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    stdout, stderr, exit_code = mypy_api.run(
+        [
+            "--config-file",
+            str(repo_root / "pyproject.toml"),
+            "--enable-error-code",
+            "deprecated",
+            str(probe),
+        ]
+    )
+    assert exit_code != 0, (
+        f"Expected mypy [deprecated] errors, got stdout={stdout!r} stderr={stderr!r}"
+    )
+    assert "SyncRegisterSubjectsWorkflowProtocol.async_register_subjects is deprecated" in stdout
+    assert (
+        "SyncRegisterSubjectsWorkflowProtocol.async_register_subjects_batch is deprecated" in stdout
+    )
+    assert "AsyncRegisterSubjectsWorkflowProtocol.async_register_subjects is deprecated" in stdout
+    assert (
+        "AsyncRegisterSubjectsWorkflowProtocol.async_register_subjects_batch is deprecated"
+        in stdout
+    )
 
 
 @pytest.mark.asyncio

@@ -258,18 +258,35 @@ def test_inspect_with_async_sdk_raises_type_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_inspect_with_sync_sdk_raises_type_error() -> None:
-    """Test that async inspect with sync sdk raises type error asynchronously."""
-    sdk = ImednetSDK(api_key="k", security_key="s", base_url="https://api.test")
+async def test_async_inspect_with_sync_sdk_adapts_shim_while_raw_async_inspector_rejects() -> None:
+    """Verify raw AsyncStudySchemaInspector rejects sync SDK while StudySchemaInspector.async_inspect succeeds."""
+    import warnings
+
+    from imednet.simulation import reset_default_simulation_state
+
+    reset_default_simulation_state()
+    sdk = ImednetSDK(simulation_mode=True)
     try:
         inspector = AsyncStudySchemaInspector(sdk)  # type: ignore[arg-type]
         with pytest.raises(AttributeError):
-            await inspector.inspect("ST")
-        legacy_inspector = StudySchemaInspector(sdk)
-        with pytest.deprecated_call(), pytest.raises(AttributeError):
-            await legacy_inspector.async_inspect("ST")
+            await inspector.inspect("STUDY")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            snapshot = await sdk.workflows.uat_inspector.async_inspect("STUDY")  # type: ignore[attr-defined]
+        dep_warns = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert len(dep_warns) == 1
+        msg = str(dep_warns[0].message)
+        assert "sdk.workflows.uat_inspector.inspect(...)" in msg
+        assert "await async_sdk.workflows.uat_inspector.inspect(...)" in msg
+        assert isinstance(snapshot, StudySnapshot)
+        assert snapshot.study_key == "STUDY"
+
+        cached = sdk.workflows.uat_inspector.inspect("STUDY")
+        assert cached is snapshot
     finally:
         sdk.close()
+        reset_default_simulation_state()
 
 
 def _form_payload(form_id: int) -> dict[str, object]:
