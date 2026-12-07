@@ -69,12 +69,13 @@ def test_export_operator_calls_helper(monkeypatch):
     export_mock = MagicMock()
     monkeypatch.setattr(airflow_mod.export, "export_to_csv", export_mock)
 
-    op = airflow_mod.ImednetExportOperator(
-        task_id="t",
-        study_key="S",
-        output_path="/tmp/out.csv",
-        export_func="export_to_csv",
-    )
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        op = airflow_mod.ImednetExportOperator(
+            task_id="t",
+            study_key="S",
+            output_path="/tmp/out.csv",
+            export_func="export_to_csv",
+        )
 
     result = op.execute({})
 
@@ -122,13 +123,14 @@ def test_export_operator_copies_runtime_kwargs_and_resolves_sdk_at_execute(monke
     monkeypatch.setattr(airflow_mod.export, "export_to_json", export_mock)
 
     export_kwargs = {"orient": "records"}
-    op = airflow_mod.ImednetExportOperator(
-        task_id="t",
-        study_key="S",
-        output_path="/tmp/out.json",
-        export_func="export_to_json",
-        export_kwargs=export_kwargs,
-    )
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        op = airflow_mod.ImednetExportOperator(
+            task_id="t",
+            study_key="S",
+            output_path="/tmp/out.json",
+            export_func="export_to_json",
+            export_kwargs=export_kwargs,
+        )
 
     export_kwargs["orient"] = "split"
     result = op.execute({})
@@ -157,15 +159,20 @@ def test_export_operator_rejects_unknown_export_callable(monkeypatch):
     from apache_airflow_providers_imednet import ImednetExportOperator
     from apache_airflow_providers_imednet._airflow_compat import AirflowException
 
-    op = ImednetExportOperator(
-        task_id="t",
-        study_key="S",
-        output_path="/tmp/out.csv",
-        export_func="does_not_exist",
-    )
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        op = ImednetExportOperator(
+            task_id="t",
+            study_key="S",
+            output_path="/tmp/out.csv",
+            export_func="does_not_exist",
+        )
+
+    get_sdk_spy = MagicMock(side_effect=AssertionError("_get_sdk must not run"))
+    monkeypatch.setattr(op, "_get_sdk", get_sdk_spy)
 
     with pytest.raises(AirflowException, match="Unsupported export_func"):
         op.execute({})
+    get_sdk_spy.assert_not_called()
 
 
 def test_imednet_hook_non_dict_extras(monkeypatch):
@@ -595,7 +602,7 @@ def test_export_operator_template_field_rendering_simulation(monkeypatch):
         task_id="export_records",
         study_key="{{ ti.xcom_pull('discover_studies')[0]['study_key'] }}",
         output_path="{{ ti.xcom_pull('discover_studies')[0]['output_path'] }}",
-        export_func="export_to_csv",
+        destination="csv",
         export_kwargs={"index": "{{ params.use_index }}"},
     )
 
