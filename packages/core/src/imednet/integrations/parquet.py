@@ -422,6 +422,15 @@ def export_to_hive_parquet(
             preserve_record_id=preserve_rec_id,
         )
         if not contexts:
+            if config.standards_profile is not None or config.min_standards_score is not None:
+                _stream_records_across_forms(
+                    sdk,
+                    study_key,
+                    config,
+                    contexts,
+                    all_variables,
+                    on_active_batch=lambda _ctx, _batch, _idx: 0,
+                )
             return
 
         is_incremental = _is_incremental_config(config)

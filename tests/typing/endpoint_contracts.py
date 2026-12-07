@@ -697,6 +697,8 @@ def plugin_implementation_contracts(
         sdtm_domain='AE',
         standards_profile='drug',
         min_standards_score=90.0,
+        unconfigured_domain_policy='warn',
+        allow_standards_errors=False,
         naming_convention='sdtm',
     )
     neo4j_cfg = sinks_ns.Neo4jSinkConfig(
@@ -708,6 +710,8 @@ def plugin_implementation_contracts(
         sdtm_domain='AE',
         standards_profile='drug',
         min_standards_score=90.0,
+        unconfigured_domain_policy='error',
+        allow_standards_errors=True,
         naming_convention='sdtm',
     )
     sf_cfg = sinks_ns.SnowflakeSinkConfig(
@@ -717,11 +721,14 @@ def plugin_implementation_contracts(
         sdtm_domain='AE',
         standards_profile='drug',
         min_standards_score=90.0,
+        unconfigured_domain_policy='ignore',
+        allow_standards_errors=False,
         naming_convention='sdtm',
     )
     assert_type(mongo_cfg.max_buffered_records, int | None)
     assert_type(mongo_cfg.as_sdtm, bool)
     assert_type(mongo_cfg.sdtm_domain, str | None)
+    assert_type(mongo_cfg.allow_standards_errors, bool)
     assert_type(neo4j_cfg.max_buffered_records, int | None)
     assert_type(neo4j_cfg.min_standards_score, float | None)
     assert_type(sf_cfg.max_buffered_records, int | None)

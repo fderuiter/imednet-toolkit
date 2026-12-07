@@ -72,15 +72,19 @@ Public-API exposure rules
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import functools
 import inspect
 import itertools
+import json
 import logging
 import math
+import os
 import re
 import sys
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncIterable,
@@ -95,19 +99,21 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 from unittest.mock import NonCallableMock
 
+from pydantic import BaseModel
 from tenacity import wait_exponential
 
 from imednet.core.operations.circuit_breaker import CircuitBreaker
 from imednet.core.operations.executor import OperationRetryPolicy
-from imednet.errors import ExportConfigurationError, ExportError
+from imednet.errors import ExportConfigurationError, StandardsValidationError
 from imednet.integrations.enrichment import resolve_sink_phi_keys
 from imednet.models.sdtm import (
     _dtc_sort_key,
@@ -123,8 +129,10 @@ from imednet.models.standards import (
     PROFILE_REGISTRY,
     SDTM_DOMAIN_SPECS,
     StandardsProfile,
+    StandardsReadinessAccumulator,
     StandardsReadinessReport,
-    StandardsReadinessValidator,
+    UnconfiguredDomainPolicy,
+    ValidationViolation,
     async_iter_subject_ordered_sdtm_records,
     build_form_sdtm_domain_map,
     extract_record_form_ref,
@@ -133,6 +141,7 @@ from imednet.models.standards import (
     iter_subject_ordered_sdtm_records,
     merge_form_ids_into_record_filter,
     normalize_naming_convention,
+    normalize_unconfigured_domain_policy,
     record_matches_sdtm_domain,
     resolve_form_sdtm_domain,
     resolve_sdtm_domain,
@@ -299,7 +308,10 @@ class _SinkRetryPolicy(OperationRetryPolicy):
 
     def should_retry(self, exception: Exception) -> bool:
         """Retry destination failures, preserving the existing driver fallback."""
-        return not isinstance(exception, (ExportConfigurationError, ValueError, TypeError))
+        return not isinstance(
+            exception,
+            (ExportConfigurationError, StandardsValidationError, ValueError, TypeError),
+        )
 
 
 def validate_max_buffered_records(value: int | None) -> int | None:
@@ -371,6 +383,14 @@ class SinkConfig:
     naming_convention:
         Optional raw variable/metadata naming convention (``"snake_case"``,
         ``"camelCase"``, or ``"sdtm"``).
+    unconfigured_domain_policy:
+        Policy applied when evaluating records whose form/domain has no rules
+        in ``standards_profile`` (``"warn"``, ``"error"``, or ``"ignore"``).
+        Defaults to ``"warn"`` when ``sdtm_domain`` is omitted and ``"error"``
+        when ``sdtm_domain`` is set.
+    allow_standards_errors:
+        When ``True``, governed ``ERROR`` violations do not fail the pre-write
+        readiness gate if ``score >= min_standards_score``. Defaults to ``False``.
     """
 
     study_key: str
@@ -398,6 +418,8 @@ class SinkConfig:
     min_standards_score: float | None = None
     naming_convention: str | None = None
     preserve_record_id: bool | None = None
+    unconfigured_domain_policy: UnconfiguredDomainPolicy | None = None
+    allow_standards_errors: bool = False
 
     def __post_init__(self) -> None:
         """Validate config properties after initialization."""
@@ -420,6 +442,8 @@ class SinkConfig:
             raise ValueError("mask_phi must be a boolean")
         if self.preserve_record_id is not None and not isinstance(self.preserve_record_id, bool):
             raise ValueError("preserve_record_id must be a boolean or None")
+        if not isinstance(self.allow_standards_errors, bool):
+            raise ValueError("allow_standards_errors must be a boolean")
         if not self.idempotent and (self.incremental or self.state_provider is not None):
             raise ExportConfigurationError(
                 "SinkConfig(idempotent=False) cannot be combined with incremental=True or "
@@ -440,6 +464,14 @@ class SinkConfig:
             self.sdtm_domain = resolve_sdtm_domain(self.sdtm_domain)
             if not getattr(self, "_as_sdtm_explicit", False):
                 self.as_sdtm = True
+        if self.unconfigured_domain_policy is None:
+            object.__setattr__(self, "_unconfigured_domain_policy_explicit", False)
+            self.unconfigured_domain_policy = "warn" if self.sdtm_domain is None else "error"
+        else:
+            self.unconfigured_domain_policy = normalize_unconfigured_domain_policy(
+                self.unconfigured_domain_policy
+            )
+            object.__setattr__(self, "_unconfigured_domain_policy_explicit", True)
         if self.standards_profile is not None:
             try:
                 resolved_prof = resolve_standards_profile(self.standards_profile)
@@ -1698,6 +1730,467 @@ def _extract_record_for_standards(
     return domain, raw_data, canonical
 
 
+_INLINE_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_INLINE_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_PURE_YEAR_RE = re.compile(r"^\d{4}$")
+_MAX_OBSERVED_PHI_LITERALS = 512
+
+
+def _build_readiness_form_domain_map(
+    forms: Iterable[Any] | None,
+    base_form_map: Mapping[Any, str] | None = None,
+    *,
+    configured_domain: str | None = None,
+) -> dict[Any, str]:
+    """Extend ``base_form_map`` with unmapped study Form keys/IDs when ``configured_domain`` is unset."""
+    out: dict[Any, str] = dict(base_form_map) if base_form_map else {}
+    if configured_domain is not None or not forms:
+        return out
+    for form in forms:
+        fid, fkey = extract_record_form_ref(form)
+        if not fkey:
+            continue
+        fallback_dom = resolve_sdtm_domain(fkey, fallback="")
+        if not fallback_dom:
+            continue
+        if fid is not None and fid not in out:
+            out[fid] = fallback_dom
+        if fkey not in out:
+            out[fkey] = fallback_dom
+        upper_fk = fkey.upper()
+        if upper_fk not in out:
+            out[upper_fk] = fallback_dom
+    return out
+
+
+def _resolve_effective_unconfigured_domain_policy(
+    *,
+    explicit_policy: UnconfiguredDomainPolicy | str | None,
+    config: SinkConfig | Any | None,
+    configured_domain: str | None,
+) -> UnconfiguredDomainPolicy:
+    """Resolve effective ``unconfigured_domain_policy`` across arguments and ``SinkConfig``."""
+    default_policy: UnconfiguredDomainPolicy = (
+        "warn"
+        if not (isinstance(configured_domain, str) and configured_domain.strip())
+        else "error"
+    )
+    if explicit_policy is not None:
+        return normalize_unconfigured_domain_policy(explicit_policy, default=default_policy)
+    if config is not None and not isinstance(config, NonCallableMock):
+        if isinstance(config, SinkConfig):
+            if getattr(config, "_unconfigured_domain_policy_explicit", False):
+                return normalize_unconfigured_domain_policy(
+                    config.unconfigured_domain_policy,
+                    default=default_policy,
+                )
+        else:
+            raw_cfg_pol = getattr(config, "unconfigured_domain_policy", None)
+            if (
+                isinstance(raw_cfg_pol, str)
+                and raw_cfg_pol.strip()
+                and getattr(config, "_unconfigured_domain_policy_explicit", True)
+            ):
+                return normalize_unconfigured_domain_policy(raw_cfg_pol, default=default_policy)
+    return default_policy
+
+
+def _scrub_standards_text(
+    text: str,
+    *,
+    registry: SensitivityRegistry,
+    observed_phi_literals: Collection[str] = (),
+) -> str:
+    """Redact PHI key-value clauses, emails, SSNs, and observed PHI literals via ``registry``."""
+    if not text or text == MASKED_SENTINEL:
+        return text
+    scrubbed = sanitize_diagnostic_text(
+        mask_clinical_phi(text, registry=registry),
+        registry=registry,
+    )
+    scrubbed = _INLINE_EMAIL_RE.sub(MASKED_SENTINEL, scrubbed)
+    scrubbed = _INLINE_SSN_RE.sub(MASKED_SENTINEL, scrubbed)
+    if observed_phi_literals:
+        for literal in sorted(observed_phi_literals, key=len, reverse=True):
+            if literal in scrubbed:
+                scrubbed = scrubbed.replace(literal, MASKED_SENTINEL)
+    return scrubbed
+
+
+class _StudyStandardsGateSession:
+    """Incremental study-wide standards readiness session backed by ``StandardsReadinessAccumulator``."""
+
+    def __init__(
+        self,
+        *,
+        study_key: str,
+        config: SinkConfig | None = None,
+        standards_profile: str | StandardsProfile | None = None,
+        min_standards_score: float | None = None,
+        sdtm_domain: str | None = None,
+        terminology_lookups: dict[str, dict[str, str]] | None = None,
+        form_domain_map: Mapping[Any, str] | None = None,
+        unconfigured_domain_policy: UnconfiguredDomainPolicy | str | None = None,
+        allow_standards_errors: bool | None = None,
+    ) -> None:
+        from imednet.integrations.enrichment import EnrichmentPipeline, resolve_study_configuration
+
+        raw_prof = (
+            standards_profile
+            if standards_profile is not None
+            else (getattr(config, "standards_profile", None) if config is not None else None)
+        )
+        self.study_key = study_key
+        self.config = config
+        self.cfg_domain: str | None = (
+            sdtm_domain
+            if sdtm_domain is not None
+            else (getattr(config, "sdtm_domain", None) if config is not None else None)
+        )
+        raw_min = (
+            min_standards_score
+            if min_standards_score is not None
+            else (getattr(config, "min_standards_score", None) if config is not None else None)
+        )
+        self.min_standards_score: float | None = (
+            float(raw_min)
+            if isinstance(raw_min, (int, float))
+            and not isinstance(raw_min, bool)
+            and math.isfinite(raw_min)
+            else None
+        )
+        if allow_standards_errors is not None:
+            if not isinstance(allow_standards_errors, bool):
+                raise ValueError("allow_standards_errors must be a boolean")
+            self.allow_standards_errors = allow_standards_errors
+        else:
+            self.allow_standards_errors = bool(
+                getattr(config, "allow_standards_errors", False) is True
+                if config is not None
+                else False
+            )
+
+        self.unconfigured_domain_policy: UnconfiguredDomainPolicy = (
+            _resolve_effective_unconfigured_domain_policy(
+                explicit_policy=unconfigured_domain_policy,
+                config=config,
+                configured_domain=self.cfg_domain,
+            )
+        )
+
+        extra = getattr(config, "extra", None) if config is not None else None
+        self.study_cfg: Any = (
+            extra.get("study_config")
+            if isinstance(extra, Mapping) and extra.get("study_config") is not None
+            else resolve_study_configuration(study_key)
+        )
+        self.pipeline: Any = (
+            extra.get("enrichment_pipeline") if isinstance(extra, Mapping) else None
+        )
+        if self.pipeline is None and self.study_cfg is not None:
+            self.pipeline = EnrichmentPipeline(self.study_cfg)
+
+        merged_lookups: dict[str, dict[str, str]] = {}
+        cfg_lookups = getattr(self.study_cfg, "terminology_lookups", None)
+        pipeline_has_terminology = bool(
+            self.pipeline is not None and getattr(self.pipeline, "terminology", None)
+        )
+        if isinstance(cfg_lookups, Mapping):
+            for tbl_name, tbl_vals in cfg_lookups.items():
+                if isinstance(tbl_vals, Mapping):
+                    copied_tbl = {str(k): str(v) for k, v in tbl_vals.items()}
+                    if pipeline_has_terminology:
+                        upper_keys = {k.strip().upper() for k in copied_tbl}
+                        for mapped_val in list(copied_tbl.values()):
+                            if mapped_val.strip() and mapped_val.strip().upper() not in upper_keys:
+                                copied_tbl.setdefault(mapped_val, mapped_val)
+                                upper_keys.add(mapped_val.strip().upper())
+                    merged_lookups[str(tbl_name)] = copied_tbl
+        extra_lookups = (
+            extra.get("terminology_lookups")
+            if isinstance(extra, Mapping) and isinstance(extra.get("terminology_lookups"), Mapping)
+            else None
+        )
+        for explicit_map in (extra_lookups, terminology_lookups):
+            if isinstance(explicit_map, Mapping):
+                for tbl_name, tbl_vals in explicit_map.items():
+                    if isinstance(tbl_vals, Mapping):
+                        dest_tbl = merged_lookups.setdefault(str(tbl_name), {})
+                        explicit_pairs = {str(k): str(v) for k, v in tbl_vals.items()}
+                        dest_tbl.update(explicit_pairs)
+                        if (
+                            pipeline_has_terminology
+                            and isinstance(cfg_lookups, Mapping)
+                            and tbl_name in cfg_lookups
+                        ):
+                            upper_keys = {k.strip().upper() for k in dest_tbl}
+                            for mapped_val in list(explicit_pairs.values()):
+                                if (
+                                    mapped_val.strip()
+                                    and mapped_val.strip().upper() not in upper_keys
+                                ):
+                                    dest_tbl.setdefault(mapped_val, mapped_val)
+                                    upper_keys.add(mapped_val.strip().upper())
+        self.lookups: dict[str, dict[str, str]] | None = merged_lookups or None
+        self.lookup_keys_lower: frozenset[str] = (
+            frozenset(k.lower() for k in self.lookups) if self.lookups is not None else frozenset()
+        )
+
+        self.effective_form_map: dict[Any, str] = build_form_sdtm_domain_map(
+            None,
+            study_config=self.study_cfg,
+        )
+        if form_domain_map:
+            self.effective_form_map.update(form_domain_map)
+
+        self.profile = resolve_standards_profile(raw_prof)
+        self.accumulator = StandardsReadinessAccumulator(
+            profile=self.profile,
+            terminology_lookups=self.lookups,
+            unconfigured_domain_policy=self.unconfigured_domain_policy,
+        )
+        self.target_dom = (
+            resolve_sdtm_domain(self.cfg_domain, fallback="")
+            if isinstance(self.cfg_domain, str) and self.cfg_domain.strip()
+            else ""
+        )
+        self.mask_phi = True if config is None else (getattr(config, "mask_phi", True) is not False)
+        self.sensitivity_registry: SensitivityRegistry = (
+            build_study_sensitivity_registry(resolve_sink_phi_keys(study_key, config=config))
+            if self.mask_phi
+            else global_sensitivity_registry
+        )
+        self._observed_phi_literals: set[str] = set()
+        self._cdash_warnings: list[str] = []
+        self._seen_cdash: set[tuple[str, str]] = set()
+        self._finalized_report: StandardsReadinessReport | None = None
+
+    @property
+    def observed_records(self) -> int:
+        """Return count of stream records fed into the accumulator."""
+        return self.accumulator.observed_records
+
+    def _collect_phi_literals(self, mapping_data: Mapping[str, Any]) -> None:
+        if not self.mask_phi or len(self._observed_phi_literals) >= _MAX_OBSERVED_PHI_LITERALS:
+            return
+        for k, v in mapping_data.items():
+            if len(self._observed_phi_literals) >= _MAX_OBSERVED_PHI_LITERALS:
+                return
+            if isinstance(v, Mapping):
+                self._collect_phi_literals(v)
+                continue
+            if self.sensitivity_registry.is_sensitive(k) and isinstance(v, str):
+                cleaned = v.strip()
+                if (
+                    len(cleaned) >= 3
+                    and cleaned != MASKED_SENTINEL
+                    and not _PURE_YEAR_RE.match(cleaned)
+                ):
+                    self._observed_phi_literals.add(cleaned)
+
+    def _domain_is_configured(self, domain: str) -> bool:
+        effective = (
+            "PD"
+            if domain.strip().upper() == "DV" and not self.profile.expected_fields("DV")
+            else domain
+        )
+        return bool(self.profile.expected_fields(effective))
+
+    def add_record(self, rec: Any) -> None:
+        """Incrementally evaluate a single accepted record without retaining full record payloads."""
+        self._finalized_report = None
+        if self.mask_phi:
+            if isinstance(rec, Mapping):
+                self._collect_phi_literals(rec)
+            else:
+                rd = getattr(rec, "record_data", None)
+                if isinstance(rd, Mapping):
+                    self._collect_phi_literals(rd)
+
+        domain, raw_data, canonical = _extract_record_for_standards(
+            rec,
+            configured_domain=self.cfg_domain,
+            form_domain_map=self.effective_form_map or None,
+            study_config=self.study_cfg,
+            pipeline=self.pipeline,
+            lookup_keys_lower=self.lookup_keys_lower,
+        )
+        if self.mask_phi:
+            self._collect_phi_literals(raw_data)
+            self._collect_phi_literals(canonical)
+        if self.target_dom and domain != self.target_dom:
+            return
+
+        self.accumulator.add_record(domain, canonical)
+        if not self._domain_is_configured(domain) and self.unconfigured_domain_policy in (
+            "warn",
+            "ignore",
+        ):
+            return
+        for field_key in raw_data:
+            pair = (domain, str(field_key))
+            if pair in self._seen_cdash:
+                continue
+            self._seen_cdash.add(pair)
+            valid_cdash, cdash_msg = validate_cdash_variable(str(field_key), domain)
+            if not valid_cdash and cdash_msg:
+                self._cdash_warnings.append(cdash_msg)
+
+    def finalize(self) -> StandardsReadinessReport:
+        """Finalize and scrub the study-level ``StandardsReadinessReport``."""
+        if self._finalized_report is not None:
+            return self._finalized_report
+
+        if self.target_dom and self.accumulator.observed_records == 0:
+            self.accumulator.ensure_domain(self.target_dom)
+
+        report = self.accumulator.finalize()
+        if self._cdash_warnings:
+            report.warnings = [*report.warnings, *self._cdash_warnings]
+
+        if self.mask_phi:
+            if report.warnings:
+                report.warnings = [
+                    _scrub_standards_text(
+                        w,
+                        registry=self.sensitivity_registry,
+                        observed_phi_literals=self._observed_phi_literals,
+                    )
+                    for w in report.warnings
+                ]
+            if report.violations:
+                scrubbed_violations: list[ValidationViolation] = []
+                for v in report.violations:
+                    scrubbed_field = _scrub_standards_text(
+                        v.field,
+                        registry=self.sensitivity_registry,
+                        observed_phi_literals=self._observed_phi_literals,
+                    )
+                    scrubbed_msg = _scrub_standards_text(
+                        v.message,
+                        registry=self.sensitivity_registry,
+                        observed_phi_literals=self._observed_phi_literals,
+                    )
+                    if scrubbed_field != v.field or scrubbed_msg != v.message:
+                        scrubbed_violations.append(
+                            ValidationViolation(
+                                field=scrubbed_field,
+                                message=scrubbed_msg,
+                                severity=v.severity,
+                            )
+                        )
+                    else:
+                        scrubbed_violations.append(v)
+                report.violations = scrubbed_violations
+
+        self._finalized_report = report
+        return report
+
+    def enforce(self, *, prior_checkpoint_exists: bool = False) -> StandardsReadinessReport:
+        """Log masked readiness warnings and enforce ``min_standards_score`` and ``ERROR`` gates."""
+        is_empty_incremental_delta = bool(
+            self.config is not None
+            and is_incremental_sink_config(self.config)
+            and prior_checkpoint_exists
+            and self.accumulator.observed_records == 0
+        )
+        if is_empty_incremental_delta:
+            return StandardsReadinessReport(
+                score=100.0,
+                successfully_validated_fields=0,
+                total_expected_fields=0,
+                warnings=[],
+                violations=[],
+                profile=self.profile.profile_name,
+                checked_records=0,
+                domain_scores={},
+            )
+
+        report = self.finalize()
+        for warning_msg in dict.fromkeys(report.warnings):
+            logger.warning(
+                "Standards readiness warning for study %s: %s",
+                self.study_key,
+                warning_msg,
+            )
+
+        if self.min_standards_score is None:
+            return report
+
+        error_violations = [v for v in report.violations if v.severity.upper() == "ERROR"]
+        empty_study = report.checked_records == 0 or report.total_expected_fields == 0
+        has_blocking_errors = bool(error_violations and not self.allow_standards_errors)
+        below_threshold = report.score < self.min_standards_score
+
+        if empty_study or has_blocking_errors or below_threshold:
+            error_fields = sorted(
+                {
+                    _scrub_standards_text(
+                        v.field,
+                        registry=self.sensitivity_registry,
+                        observed_phi_literals=self._observed_phi_literals,
+                    )
+                    if self.mask_phi
+                    else v.field
+                    for v in error_violations
+                }
+            )
+            sample_reasons = list(
+                dict.fromkeys(
+                    _scrub_standards_text(
+                        v.message,
+                        registry=self.sensitivity_registry,
+                        observed_phi_literals=self._observed_phi_literals,
+                    )
+                    if self.mask_phi
+                    else v.message
+                    for v in error_violations[:5]
+                )
+            )
+            detail_parts: list[str] = []
+            if error_fields:
+                detail_parts.append(f"violating fields: {', '.join(error_fields)}")
+            if sample_reasons:
+                detail_parts.append(f"errors: {'; '.join(sample_reasons)}")
+            detail = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            if below_threshold:
+                threshold_clause = (
+                    f"score={report.score:.1f} < min_standards_score={self.min_standards_score:.1f}"
+                )
+            elif empty_study:
+                threshold_clause = (
+                    f"score={report.score:.1f}, min_standards_score={self.min_standards_score:.1f}, "
+                    "zero governed records evaluated"
+                )
+            else:
+                threshold_clause = (
+                    f"score={report.score:.1f}, min_standards_score={self.min_standards_score:.1f}, "
+                    f"{len(error_violations)} ERROR violation(s)"
+                )
+            raw_msg = (
+                f"Standards readiness check failed for study '{self.study_key}' "
+                f"(profile='{self.profile.profile_name}', {threshold_clause}){detail}"
+            )
+            final_msg = (
+                _scrub_standards_text(
+                    raw_msg,
+                    registry=self.sensitivity_registry,
+                    observed_phi_literals=self._observed_phi_literals,
+                )
+                if self.mask_phi
+                else raw_msg
+            )
+            raise StandardsValidationError(
+                final_msg,
+                score=report.score,
+                min_standards_score=self.min_standards_score,
+                profile=self.profile.profile_name,
+                violations=list(report.violations),
+                report=report,
+            )
+        return report
+
+
 def evaluate_standards_readiness(
     records: Iterable[Any],
     *,
@@ -1707,120 +2200,23 @@ def evaluate_standards_readiness(
     sdtm_domain: str | None = None,
     terminology_lookups: dict[str, dict[str, str]] | None = None,
     form_domain_map: Mapping[Any, str] | None = None,
+    unconfigured_domain_policy: UnconfiguredDomainPolicy | str | None = None,
+    allow_standards_errors: bool = False,
 ) -> StandardsReadinessReport:
-    """Validate and score records against CDASH naming rules and a StandardsProfile."""
-    from imednet.integrations.enrichment import EnrichmentPipeline, resolve_study_configuration
-
-    raw_prof = (
-        standards_profile
-        if standards_profile is not None
-        else (getattr(config, "standards_profile", None) if config is not None else None)
+    """Validate and score records incrementally against CDASH rules and a ``StandardsProfile``."""
+    session = _StudyStandardsGateSession(
+        study_key=study_key,
+        config=config,
+        standards_profile=standards_profile,
+        sdtm_domain=sdtm_domain,
+        terminology_lookups=terminology_lookups,
+        form_domain_map=form_domain_map,
+        unconfigured_domain_policy=unconfigured_domain_policy,
+        allow_standards_errors=allow_standards_errors,
     )
-    cfg_domain = (
-        sdtm_domain
-        if sdtm_domain is not None
-        else (getattr(config, "sdtm_domain", None) if config is not None else None)
-    )
-    extra = getattr(config, "extra", None) if config is not None else None
-    study_cfg: Any = (
-        extra.get("study_config")
-        if isinstance(extra, Mapping) and extra.get("study_config") is not None
-        else resolve_study_configuration(study_key)
-    )
-    pipeline: Any = extra.get("enrichment_pipeline") if isinstance(extra, Mapping) else None
-    if pipeline is None and study_cfg is not None:
-        pipeline = EnrichmentPipeline(study_cfg)
-
-    merged_lookups: dict[str, dict[str, str]] = {}
-    cfg_lookups = getattr(study_cfg, "terminology_lookups", None)
-    pipeline_has_terminology = bool(pipeline is not None and getattr(pipeline, "terminology", None))
-    if isinstance(cfg_lookups, Mapping):
-        for tbl_name, tbl_vals in cfg_lookups.items():
-            if isinstance(tbl_vals, Mapping):
-                copied_tbl = {str(k): str(v) for k, v in tbl_vals.items()}
-                if pipeline_has_terminology:
-                    upper_keys = {k.strip().upper() for k in copied_tbl}
-                    for mapped_val in list(copied_tbl.values()):
-                        if mapped_val.strip() and mapped_val.strip().upper() not in upper_keys:
-                            copied_tbl.setdefault(mapped_val, mapped_val)
-                            upper_keys.add(mapped_val.strip().upper())
-                merged_lookups[str(tbl_name)] = copied_tbl
-    extra_lookups = (
-        extra.get("terminology_lookups")
-        if isinstance(extra, Mapping) and isinstance(extra.get("terminology_lookups"), Mapping)
-        else None
-    )
-    for explicit_map in (extra_lookups, terminology_lookups):
-        if isinstance(explicit_map, Mapping):
-            for tbl_name, tbl_vals in explicit_map.items():
-                if isinstance(tbl_vals, Mapping):
-                    dest_tbl = merged_lookups.setdefault(str(tbl_name), {})
-                    explicit_pairs = {str(k): str(v) for k, v in tbl_vals.items()}
-                    dest_tbl.update(explicit_pairs)
-                    if (
-                        pipeline_has_terminology
-                        and isinstance(cfg_lookups, Mapping)
-                        and tbl_name in cfg_lookups
-                    ):
-                        upper_keys = {k.strip().upper() for k in dest_tbl}
-                        for mapped_val in list(explicit_pairs.values()):
-                            if mapped_val.strip() and mapped_val.strip().upper() not in upper_keys:
-                                dest_tbl.setdefault(mapped_val, mapped_val)
-                                upper_keys.add(mapped_val.strip().upper())
-    lookups: dict[str, dict[str, str]] | None = merged_lookups or None
-    lookup_keys_lower: frozenset[str] = (
-        frozenset(k.lower() for k in lookups) if lookups is not None else frozenset()
-    )
-
-    effective_form_map: dict[Any, str] = build_form_sdtm_domain_map(None, study_config=study_cfg)
-    if form_domain_map:
-        effective_form_map.update(form_domain_map)
-
-    profile = resolve_standards_profile(raw_prof)
-    validator = StandardsReadinessValidator(profile=profile)
-
-    target_dom = (
-        resolve_sdtm_domain(cfg_domain, fallback="")
-        if isinstance(cfg_domain, str) and cfg_domain.strip()
-        else ""
-    )
-    records_by_domain: dict[str, list[dict[str, Any]]] = {}
-    cdash_warnings: list[str] = []
-    seen_cdash: set[tuple[str, str]] = set()
-
     for rec in records:
-        domain, raw_data, canonical = _extract_record_for_standards(
-            rec,
-            configured_domain=cfg_domain,
-            form_domain_map=effective_form_map or None,
-            study_config=study_cfg,
-            pipeline=pipeline,
-            lookup_keys_lower=lookup_keys_lower,
-        )
-        if target_dom and domain != target_dom:
-            continue
-        records_by_domain.setdefault(domain, []).append(canonical)
-        for field_key in raw_data:
-            pair = (domain, str(field_key))
-            if pair in seen_cdash:
-                continue
-            seen_cdash.add(pair)
-            valid_cdash, cdash_msg = validate_cdash_variable(str(field_key), domain)
-            if not valid_cdash and cdash_msg:
-                cdash_warnings.append(cdash_msg)
-
-    if target_dom and not records_by_domain:
-        records_by_domain[target_dom] = []
-
-    report = validator.score_records(
-        records_by_domain=records_by_domain,
-        terminology_lookups=lookups,
-    )
-    if cdash_warnings:
-        report.warnings = [*report.warnings, *cdash_warnings]
-    if config is not None and getattr(config, "mask_phi", True) is True and report.warnings:
-        report.warnings = [sanitize_diagnostic_text(mask_clinical_phi(w)) for w in report.warnings]
-    return report
+        session.add_record(rec)
+    return session.finalize()
 
 
 def _populate_quality_gate_schema(
@@ -1976,7 +2372,23 @@ def apply_quality_gate(
         if isinstance(extra, Mapping) and extra.get("study_config") is not None
         else resolve_study_configuration(study_key)
     )
-    gate_form_map = build_form_sdtm_domain_map(forms, study_config=study_cfg)
+    gate_form_map = _build_readiness_form_domain_map(
+        forms,
+        build_form_sdtm_domain_map(forms, study_config=study_cfg),
+        configured_domain=cfg_domain,
+    )
+    mask_phi_enabled = getattr(config, "mask_phi", True) is not False
+    active_reg = (
+        build_study_sensitivity_registry(resolve_sink_phi_keys(study_key, config=config))
+        if mask_phi_enabled
+        else global_sensitivity_registry
+    )
+    effective_policy = _resolve_effective_unconfigured_domain_policy(
+        explicit_policy=None,
+        config=config,
+        configured_domain=cfg_domain,
+    )
+    resolved_prof = resolve_standards_profile(cfg_profile) if cfg_profile is not None else None
 
     if not config.quality_gate_enabled:
         seen_cdash: set[tuple[str, str]] = set()
@@ -1987,13 +2399,29 @@ def apply_quality_gate(
                 form_domain_map=gate_form_map or None,
                 study_config=study_cfg,
             )
+            if (
+                resolved_prof is not None
+                and effective_policy in ("warn", "ignore")
+                and not resolved_prof.expected_fields(
+                    "PD"
+                    if domain.strip().upper() == "DV" and not resolved_prof.expected_fields("DV")
+                    else domain
+                )
+            ):
+                yield record
+                continue
             for field_key in raw_data:
                 pair = (domain, str(field_key))
                 if pair not in seen_cdash:
                     seen_cdash.add(pair)
                     valid_cdash, cdash_msg = validate_cdash_variable(str(field_key), domain)
                     if not valid_cdash and cdash_msg:
-                        logger.warning("CDASH naming warning (%s): %s", domain, cdash_msg)
+                        safe_msg = (
+                            _scrub_standards_text(cdash_msg, registry=active_reg)
+                            if mask_phi_enabled
+                            else cdash_msg
+                        )
+                        logger.warning("CDASH naming warning (%s): %s", domain, safe_msg)
             yield record
         return
 
@@ -2062,7 +2490,23 @@ async def async_apply_quality_gate(
         if isinstance(extra, Mapping) and extra.get("study_config") is not None
         else resolve_study_configuration(study_key)
     )
-    gate_form_map = build_form_sdtm_domain_map(forms, study_config=study_cfg)
+    gate_form_map = _build_readiness_form_domain_map(
+        forms,
+        build_form_sdtm_domain_map(forms, study_config=study_cfg),
+        configured_domain=cfg_domain,
+    )
+    mask_phi_enabled = getattr(config, "mask_phi", True) is not False
+    active_reg = (
+        build_study_sensitivity_registry(resolve_sink_phi_keys(study_key, config=config))
+        if mask_phi_enabled
+        else global_sensitivity_registry
+    )
+    effective_policy = _resolve_effective_unconfigured_domain_policy(
+        explicit_policy=None,
+        config=config,
+        configured_domain=cfg_domain,
+    )
+    resolved_prof = resolve_standards_profile(cfg_profile) if cfg_profile is not None else None
 
     if not config.quality_gate_enabled:
         seen_cdash: set[tuple[str, str]] = set()
@@ -2073,13 +2517,29 @@ async def async_apply_quality_gate(
                 form_domain_map=gate_form_map or None,
                 study_config=study_cfg,
             )
+            if (
+                resolved_prof is not None
+                and effective_policy in ("warn", "ignore")
+                and not resolved_prof.expected_fields(
+                    "PD"
+                    if domain.strip().upper() == "DV" and not resolved_prof.expected_fields("DV")
+                    else domain
+                )
+            ):
+                yield record
+                continue
             for field_key in raw_data:
                 pair = (domain, str(field_key))
                 if pair not in seen_cdash:
                     seen_cdash.add(pair)
                     valid_cdash, cdash_msg = validate_cdash_variable(str(field_key), domain)
                     if not valid_cdash and cdash_msg:
-                        logger.warning("CDASH naming warning (%s): %s", domain, cdash_msg)
+                        safe_msg = (
+                            _scrub_standards_text(cdash_msg, registry=active_reg)
+                            if mask_phi_enabled
+                            else cdash_msg
+                        )
+                        logger.warning("CDASH naming warning (%s): %s", domain, safe_msg)
             yield record
         return
 
@@ -2111,6 +2571,291 @@ async def async_apply_quality_gate(
 
     if dropped_count > 0:
         logger.info("Quality gate dropped %d records in total.", dropped_count)
+
+
+_SPOOL_TAG = "__imednet_spool_type__"
+
+
+def _encode_spool_value(value: Any) -> Any:
+    """Encode arbitrary record payloads into JSON-safe tagged structures without pickle."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return {_SPOOL_TAG: "float", "value": str(value)}
+        return value
+    if isinstance(value, datetime):
+        return {_SPOOL_TAG: "datetime", "value": value.isoformat()}
+    if isinstance(value, date):
+        return {_SPOOL_TAG: "date", "value": value.isoformat()}
+    if isinstance(value, Decimal):
+        return {_SPOOL_TAG: "decimal", "value": str(value)}
+    if isinstance(value, bytes):
+        return {_SPOOL_TAG: "bytes", "value": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, Enum):
+        enum_cls = type(value)
+        if "<locals>" not in enum_cls.__qualname__:
+            return {
+                _SPOOL_TAG: "enum",
+                "module": enum_cls.__module__,
+                "qualname": enum_cls.__qualname__,
+                "value": _encode_spool_value(value.value),
+            }
+        return _encode_spool_value(value.value)
+    if isinstance(value, BaseModel):
+        model_cls = type(value)
+        dumped = value.model_dump(mode="python")
+        return {
+            _SPOOL_TAG: "pydantic",
+            "module": model_cls.__module__,
+            "qualname": model_cls.__qualname__,
+            "data": _encode_spool_value(dumped),
+        }
+    if isinstance(value, SimpleNamespace):
+        return {
+            _SPOOL_TAG: "namespace",
+            "data": _encode_spool_value(vars(value)),
+        }
+    if isinstance(value, dict):
+        if all(isinstance(k, str) and k != _SPOOL_TAG for k in value):
+            return {k: _encode_spool_value(v) for k, v in value.items()}
+        return {
+            _SPOOL_TAG: "dict_pairs",
+            "items": [[_encode_spool_value(k), _encode_spool_value(v)] for k, v in value.items()],
+        }
+    if isinstance(value, tuple):
+        return {_SPOOL_TAG: "tuple", "items": [_encode_spool_value(v) for v in value]}
+    if isinstance(value, set):
+        return {_SPOOL_TAG: "set", "items": [_encode_spool_value(v) for v in value]}
+    if isinstance(value, frozenset):
+        return {_SPOOL_TAG: "frozenset", "items": [_encode_spool_value(v) for v in value]}
+    if isinstance(value, list):
+        return [_encode_spool_value(v) for v in value]
+    if isinstance(value, Mapping):
+        return {
+            _SPOOL_TAG: "dict_pairs",
+            "items": [[_encode_spool_value(k), _encode_spool_value(v)] for k, v in value.items()],
+        }
+    obj_dict = getattr(value, "__dict__", None)
+    if isinstance(obj_dict, dict):
+        obj_cls = type(value)
+        return {
+            _SPOOL_TAG: "object_dict",
+            "module": obj_cls.__module__,
+            "qualname": obj_cls.__qualname__,
+            "data": _encode_spool_value(dict(obj_dict)),
+        }
+    return str(value)
+
+
+def _resolve_loaded_type(module_name: str, qualname: str) -> type[Any] | None:
+    """Resolve an already-imported class or ``imednet.*`` model class by module and qualname."""
+    mod = sys.modules.get(module_name)
+    if mod is None and module_name.startswith("imednet."):
+        with contextlib.suppress(Exception):
+            mod = import_module(module_name)
+    if mod is None:
+        return None
+    target: Any = mod
+    for part in qualname.split("."):
+        if part == "<locals>":
+            return None
+        target = getattr(target, part, None)
+        if target is None:
+            return None
+    return target if isinstance(target, type) else None
+
+
+def _decode_spool_value(payload: Any) -> Any:
+    """Decode tagged JSON structures written by :class:`_RecordSpool`."""
+    if isinstance(payload, list):
+        return [_decode_spool_value(item) for item in payload]
+    if not isinstance(payload, dict):
+        return payload
+    tag = payload.get(_SPOOL_TAG)
+    if tag is None:
+        return {k: _decode_spool_value(v) for k, v in payload.items()}
+    if tag == "float":
+        return float(payload["value"])
+    if tag == "datetime":
+        return datetime.fromisoformat(payload["value"])
+    if tag == "date":
+        return date.fromisoformat(payload["value"])
+    if tag == "decimal":
+        return Decimal(payload["value"])
+    if tag == "bytes":
+        return base64.b64decode(payload["value"].encode("ascii"))
+    if tag == "enum":
+        raw_val = _decode_spool_value(payload.get("value"))
+        enum_cls = _resolve_loaded_type(
+            str(payload.get("module", "")), str(payload.get("qualname", ""))
+        )
+        if enum_cls is not None and issubclass(enum_cls, Enum):
+            with contextlib.suppress(Exception):
+                return enum_cls(raw_val)
+        return raw_val
+    if tag == "pydantic":
+        data = _decode_spool_value(payload.get("data", {}))
+        model_cls = _resolve_loaded_type(
+            str(payload.get("module", "")),
+            str(payload.get("qualname", "")),
+        )
+        if model_cls is not None and issubclass(model_cls, BaseModel):
+            return model_cls.model_validate(data)
+        return data
+    if tag == "namespace":
+        data = _decode_spool_value(payload.get("data", {}))
+        return SimpleNamespace(**data) if isinstance(data, dict) else SimpleNamespace()
+    if tag == "dict_pairs":
+        return {
+            _decode_spool_value(pair[0]): _decode_spool_value(pair[1])
+            for pair in payload.get("items", ())
+        }
+    if tag == "tuple":
+        return tuple(_decode_spool_value(item) for item in payload.get("items", ()))
+    if tag == "set":
+        return {_decode_spool_value(item) for item in payload.get("items", ())}
+    if tag == "frozenset":
+        return frozenset(_decode_spool_value(item) for item in payload.get("items", ()))
+    if tag == "object_dict":
+        data = _decode_spool_value(payload.get("data", {}))
+        obj_cls = _resolve_loaded_type(
+            str(payload.get("module", "")),
+            str(payload.get("qualname", "")),
+        )
+        if obj_cls is not None and isinstance(data, dict):
+            with contextlib.suppress(Exception):
+                inst = object.__new__(obj_cls)
+                inst.__dict__.update(data)
+                return inst
+        return SimpleNamespace(**data) if isinstance(data, dict) else data
+    return {k: _decode_spool_value(v) for k, v in payload.items() if k != _SPOOL_TAG}
+
+
+class _RecordSpool:
+    """Bounded pre-write record spool keeping up to ``max_buffered_records`` in RAM and spilling to ``0600`` temp file."""
+
+    def __init__(self, max_buffered_records: int = DEFAULT_MAX_BUFFERED_RECORDS) -> None:
+        if (
+            isinstance(max_buffered_records, bool)
+            or not isinstance(max_buffered_records, int)
+            or max_buffered_records <= 0
+        ):
+            raise ValueError("max_buffered_records must be a positive integer")
+        self._max_buffered_records = max_buffered_records
+        self._buffer: list[Any] = []
+        self._total_count = 0
+        self._spilled_count = 0
+        self._spill_path: Path | None = None
+        self._spill_handle: Any | None = None
+        self._closed = False
+
+    @property
+    def max_buffered_records(self) -> int:
+        """Return configured maximum number of in-memory buffered records."""
+        return self._max_buffered_records
+
+    @property
+    def spill_path(self) -> Path | None:
+        """Return path of the ``0600`` temporary spill file when disk spill occurred."""
+        return self._spill_path
+
+    @property
+    def spilled_count(self) -> int:
+        """Return total number of items spilled to disk."""
+        return self._spilled_count
+
+    def __len__(self) -> int:
+        return self._total_count
+
+    def _ensure_spill_file(self) -> Any:
+        if self._spill_handle is None:
+            fd, raw_path = tempfile.mkstemp(prefix="imednet_record_spool_", suffix=".jsonl")
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:  # pragma: no cover
+                    os.chmod(raw_path, 0o600)
+                os.chmod(raw_path, 0o600)
+                self._spill_path = Path(raw_path)
+                self._spill_handle = os.fdopen(fd, "w+", encoding="utf-8")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                with contextlib.suppress(OSError):
+                    Path(raw_path).unlink(missing_ok=True)
+                raise
+        return self._spill_handle
+
+    def _flush_buffer_to_spill(self) -> None:
+        if not self._buffer:
+            return
+        handle = self._ensure_spill_file()
+        handle.seek(0, os.SEEK_END)
+        for item in self._buffer:
+            encoded = _encode_spool_value(item)
+            handle.write(json.dumps(encoded, separators=(",", ":"), ensure_ascii=False))
+            handle.write("\n")
+        handle.flush()
+        self._spilled_count += len(self._buffer)
+        self._buffer.clear()
+
+    def append(self, item: Any) -> None:
+        """Append ``item`` into the bounded spool, spilling buffered chunks when full."""
+        if self._closed:
+            raise RuntimeError("Cannot append to a closed _RecordSpool")
+        if len(self._buffer) >= self._max_buffered_records:
+            self._flush_buffer_to_spill()
+        self._buffer.append(item)
+        self._total_count += 1
+
+    def iter_items(self) -> Iterator[Any]:
+        """Yield spooled items in exact FIFO order across disk spill chunks and memory tail."""
+        if self._closed:
+            raise RuntimeError("Cannot iterate over a closed _RecordSpool")
+        if self._spill_handle is not None:
+            self._spill_handle.flush()
+            self._spill_handle.seek(0)
+            for raw_line in self._spill_handle:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                yield _decode_spool_value(json.loads(stripped))
+        yield from list(self._buffer)
+
+    def iter_batches(self, batch_size: int) -> Iterator[list[Any]]:
+        """Yield spooled items lazily in fixed-size batches of ``batch_size``."""
+        return iter_batches(self.iter_items(), batch_size)
+
+    def async_iter_batches(self, batch_size: int) -> AsyncIterator[list[Any]]:
+        """Asynchronously yield spooled items lazily in fixed-size batches of ``batch_size``."""
+        return async_iter_batches(self.iter_items(), batch_size)
+
+    def close(self) -> None:
+        """Close and unlink any temporary ``0600`` spill file and release memory."""
+        self._closed = True
+        self._buffer.clear()
+        handle = self._spill_handle
+        self._spill_handle = None
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                handle.close()
+        spill_path = self._spill_path
+        self._spill_path = None
+        if spill_path is not None:
+            with contextlib.suppress(OSError):
+                spill_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 def iter_batches(records: Iterable[Any], batch_size: int) -> Iterator[list[Any]]:
@@ -2879,6 +3624,27 @@ def _extract_safe_config_options(config: Any) -> dict[str, Any]:
         else None
     )
 
+    unconfigured_domain_policy_explicit = bool(
+        getattr(config, "_unconfigured_domain_policy_explicit", False)
+        if is_real_cfg
+        else (
+            not isinstance(config, NonCallableMock)
+            and isinstance(getattr(config, "unconfigured_domain_policy", None), str)
+            and bool(str(getattr(config, "unconfigured_domain_policy", "")).strip())
+            and getattr(config, "_unconfigured_domain_policy_explicit", True)
+        )
+    )
+    unconfigured_domain_policy = _resolve_effective_unconfigured_domain_policy(
+        explicit_policy=None,
+        config=config,
+        configured_domain=sdtm_domain,
+    )
+    allow_standards_errors = (
+        bool(config.allow_standards_errors)
+        if is_real_cfg
+        else (getattr(config, "allow_standards_errors", False) is True)
+    )
+
     return {
         "incremental": incremental,
         "include_deleted": include_deleted,
@@ -2896,46 +3662,74 @@ def _extract_safe_config_options(config: Any) -> dict[str, Any]:
         "standards_profile": standards_profile,
         "min_standards_score": min_standards_score,
         "naming_convention": naming_convention,
+        "unconfigured_domain_policy": unconfigured_domain_policy,
+        "unconfigured_domain_policy_explicit": unconfigured_domain_policy_explicit,
+        "allow_standards_errors": allow_standards_errors,
     }
 
 
-def _enforce_batch_standards_readiness(
-    batch: Sequence[Any],
+def _peek_sink_reconciles_deleted_on_full_sync(
+    sink_or_factory: Any,
     *,
-    batch_id: str,
+    _depth: int = 0,
+) -> bool:
+    """Inspect whether ``sink_or_factory`` reconciles voided records on full sync without instantiating it."""
+    if isinstance(sink_or_factory, (ExportSink, AsyncExportSink)) or hasattr(
+        sink_or_factory, "write_batch"
+    ):
+        return bool(getattr(sink_or_factory, "reconciles_deleted_on_full_sync", False))
+    if isinstance(sink_or_factory, type):
+        return bool(getattr(sink_or_factory, "reconciles_deleted_on_full_sync", False))
+    explicit_flag = getattr(sink_or_factory, "_reconciles_deleted_on_full_sync", None)
+    if isinstance(explicit_flag, bool):
+        return explicit_flag
+    if (
+        callable(sink_or_factory)
+        and _depth < 3
+        and not isinstance(sink_or_factory, NonCallableMock)
+    ):
+        with contextlib.suppress(Exception):
+            closure_vars = inspect.getclosurevars(sink_or_factory)
+            for nl_val in closure_vars.nonlocals.values():
+                if _peek_sink_reconciles_deleted_on_full_sync(nl_val, _depth=_depth + 1):
+                    return True
+            code_names = getattr(getattr(sink_or_factory, "__code__", None), "co_names", ())
+            for ref_name in code_names:
+                glb_val = closure_vars.globals.get(ref_name)
+                if (
+                    isinstance(glb_val, type)
+                    and issubclass(glb_val, (ExportSink, AsyncExportSink))
+                    and bool(getattr(glb_val, "reconciles_deleted_on_full_sync", False))
+                ):
+                    return True
+    return False
+
+
+def _has_prior_ledger_checkpoint(
+    provider: StateProviderProtocol | None,
     study_key: str,
-    config: SinkConfig,
-    standards_profile: Any,
-    min_standards_score: float | None,
-    sdtm_domain: str | None,
-    form_domain_map: Mapping[Any, str] | None = None,
-) -> None:
-    """Evaluate batch standards readiness, log masked warnings, and enforce min_standards_score."""
-    report = evaluate_standards_readiness(
-        batch,
-        study_key=study_key,
-        config=config,
-        standards_profile=standards_profile,
-        sdtm_domain=sdtm_domain,
-        form_domain_map=form_domain_map,
-    )
-    profile_obj = resolve_standards_profile(standards_profile)
-    for warning_msg in report.warnings:
-        logger.warning(
-            "Standards readiness warning in batch %s: %s",
-            batch_id,
-            sanitize_diagnostic_text(mask_clinical_phi(warning_msg))
-            if config.mask_phi
-            else warning_msg,
-        )
-    if min_standards_score is not None and report.score < min_standards_score:
-        error_fields = sorted({v.field for v in report.violations if v.severity.upper() == "ERROR"})
-        detail = f" (violating fields: {', '.join(error_fields)})" if error_fields else ""
-        raise ExportError(
-            f"Standards readiness check failed for batch '{batch_id}' "
-            f"(profile='{profile_obj.profile_name}', score={report.score:.1f} < "
-            f"min_standards_score={min_standards_score:.1f}){detail}"
-        )
+    stream_name: str,
+) -> bool:
+    """Return True if ``provider`` already persisted a prior run checkpoint for ``(study_key, stream_name)``."""
+    if provider is None or isinstance(provider, NonCallableMock):
+        return False
+    get_ts = getattr(provider, "get_last_timestamp", None)
+    if callable(get_ts):
+        with contextlib.suppress(Exception):
+            if get_ts(study_key, stream_name) is not None:
+                return True
+    read_fn = getattr(provider, "read_state", None)
+    if callable(read_fn):
+        with contextlib.suppress(Exception):
+            ledger = read_fn()
+            studies = getattr(ledger, "studies", None)
+            if isinstance(studies, Mapping) and study_key in studies:
+                streams = getattr(studies[study_key], "streams", None)
+                if isinstance(streams, Mapping) and stream_name in streams:
+                    st = streams[stream_name]
+                    status = str(getattr(st, "status", "success")).lower()
+                    return status == "success"
+    return False
 
 
 def _is_bound_real_records_endpoint(sdk: Any) -> bool:
@@ -4469,8 +5263,21 @@ async def async_run_streaming_export(
     try:
         async with contextlib.AsyncExitStack() as stack:
             stack.enter_context(sdk_governance_context(gov_sdk))
+            check_standards = (
+                opts["standards_profile"] is not None or opts["min_standards_score"] is not None
+            )
             tx: dict[str, Any] | None = None
+            prior_checkpoint_exists = bool(opts["modified_since"] is not None)
             if provider is not None:
+                had_prior_ledger_entry = (
+                    _has_prior_ledger_checkpoint(
+                        provider,
+                        study_key,
+                        resolved_stream,
+                    )
+                    if check_standards and opts["modified_since"] is None
+                    else False
+                )
                 tx = stack.enter_context(
                     provider.transaction(
                         study_key,
@@ -4478,44 +5285,11 @@ async def async_run_streaming_export(
                         fallback_timestamp=opts["modified_since"],
                     )
                 )
-                watermark = (
-                    normalize_watermark_datetime(tx.get("last_timestamp")) or opts["modified_since"]
-                )
+                tx_last_ts = normalize_watermark_datetime(tx.get("last_timestamp"))
+                watermark = tx_last_ts or opts["modified_since"]
+                prior_checkpoint_exists = bool(watermark is not None or had_prior_ledger_entry)
             else:
                 watermark = opts["modified_since"]
-
-            if isinstance(sink, AsyncExportSink) or hasattr(sink, "write_batch"):
-                sink_obj = cast(AsyncExportSink, sink)
-            else:
-                sink_obj = sink()
-            bound_sink_obj = sink_obj
-            await stack.enter_async_context(sink_obj)
-
-            with contextlib.suppress(Exception):
-                sink_obj._active_state_provider = provider  # type: ignore[attr-defined]
-                sink_obj._active_stream_name = resolved_stream  # type: ignore[attr-defined]
-                sink_obj._active_study_key = study_key  # type: ignore[attr-defined]
-                sink_obj._active_tx = tx  # type: ignore[attr-defined]
-            if tx is not None:
-                tx_meta = tx.setdefault("metadata", {})
-                bind_fn = getattr(sink_obj, "bind_stream_metadata", None)
-                if callable(bind_fn) and isinstance(tx_meta, dict):
-                    bind_fn(tx_meta)
-
-            reconcile_voided = (
-                (not opts["include_deleted"])
-                and opts["idempotent"]
-                and (
-                    use_checkpoint
-                    or watermark is not None
-                    or bool(getattr(sink_obj, "reconciles_deleted_on_full_sync", False))
-                )
-            )
-            exclude_deleted_upstream = (not opts["include_deleted"]) and (not reconcile_voided)
-
-            check_standards = (
-                opts["standards_profile"] is not None or opts["min_standards_score"] is not None
-            )
             need_form_map = bool(
                 opts["as_sdtm"] or opts["sdtm_domain"] is not None or check_standards
             )
@@ -4531,9 +5305,49 @@ async def async_run_streaming_export(
                 if need_form_map
                 else {}
             )
-            if active_form_map:
+
+            async def _enter_and_bind_sink() -> AsyncExportSink:
+                nonlocal bound_sink_obj
+                if isinstance(sink, AsyncExportSink) or hasattr(sink, "write_batch"):
+                    inst = cast(AsyncExportSink, sink)
+                else:
+                    inst = sink()
+                bound_sink_obj = inst
+                await stack.enter_async_context(inst)
                 with contextlib.suppress(Exception):
-                    sink_obj._active_form_domain_map = active_form_map  # type: ignore[attr-defined]
+                    inst._active_state_provider = provider  # type: ignore[attr-defined]
+                    inst._active_stream_name = resolved_stream  # type: ignore[attr-defined]
+                    inst._active_study_key = study_key  # type: ignore[attr-defined]
+                    inst._active_tx = tx  # type: ignore[attr-defined]
+                if tx is not None:
+                    tx_meta = tx.setdefault("metadata", {})
+                    bind_fn = getattr(inst, "bind_stream_metadata", None)
+                    if callable(bind_fn) and isinstance(tx_meta, dict):
+                        bind_fn(tx_meta)
+                if active_form_map:
+                    with contextlib.suppress(Exception):
+                        inst._active_form_domain_map = active_form_map  # type: ignore[attr-defined]
+                return inst
+
+            if check_standards:
+                peeked_reconciles_full = _peek_sink_reconciles_deleted_on_full_sync(sink)
+                reconcile_voided = (
+                    (not opts["include_deleted"])
+                    and opts["idempotent"]
+                    and (use_checkpoint or watermark is not None or peeked_reconciles_full)
+                )
+            else:
+                sink_obj = await _enter_and_bind_sink()
+                reconcile_voided = (
+                    (not opts["include_deleted"])
+                    and opts["idempotent"]
+                    and (
+                        use_checkpoint
+                        or watermark is not None
+                        or bool(getattr(sink_obj, "reconciles_deleted_on_full_sync", False))
+                    )
+                )
+            exclude_deleted_upstream = (not opts["include_deleted"]) and (not reconcile_voided)
 
             sdtm_sort = _SDTM_RECORDS_SORT if opts["as_sdtm"] else None
             source_is_ordered = False
@@ -4614,32 +5428,8 @@ async def async_run_streaming_export(
                         sort=sdtm_sort,
                     )
 
-            pending_voided: list[Any] = []
-            voided_batch_idx = 0
             pending_gate: dict[int, list[tuple[Any, datetime | None]]] = {}
             exported_timestamps: list[datetime] = []
-
-            async def _observe_and_route() -> AsyncIterator[Any]:
-                nonlocal total_reconciled, voided_batch_idx
-                async for rec in raw_records:
-                    rec_ts = extract_record_timestamp(rec)
-
-                    if not opts["include_deleted"] and is_record_deleted(rec):
-                        if reconcile_voided:
-                            if rec_ts is not None:
-                                exported_timestamps.append(rec_ts)
-                            pending_voided.append(rec)
-                            if len(pending_voided) >= opts["batch_size"]:
-                                total_reconciled += await sink_obj.reconcile_deleted(
-                                    list(pending_voided),
-                                    batch_id=f"{prefix}/voided/{voided_batch_idx}",
-                                )
-                                pending_voided.clear()
-                                voided_batch_idx += 1
-                        continue
-
-                    pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
-                    yield rec
 
             def _pop_accepted_candidate(rec: Any) -> None:
                 bucket = pending_gate.get(id(rec))
@@ -4667,70 +5457,205 @@ async def async_run_streaming_export(
                         exported_timestamps.append(rec_ts)
                     yield rec
 
-            if gate_fn in (async_apply_quality_gate, apply_quality_gate):
-                gated_stream: AsyncIterable[Any] = async_apply_quality_gate(
-                    sdk,
-                    study_key,
-                    _observe_and_route(),
-                    config,
-                    forms=study_forms or None,
-                )
-            elif inspect.isasyncgenfunction(gate_fn):
-                gated_stream = gate_fn(gov_sdk, study_key, _observe_and_route(), config)
-            else:
-                observed_list = [item async for item in _observe_and_route()]
-                gated_stream = _ensure_async_stream(
-                    gate_fn(gov_sdk, study_key, observed_list, config)
-                )
-
-            filtered_records: AsyncIterable[Any] = _track_accepted(gated_stream)
-            if opts["as_sdtm"]:
-                filtered_records = async_iter_subject_ordered_sdtm_records(
-                    filtered_records,
-                    study_key=study_key,
-                    sdtm_domain=opts["sdtm_domain"],
-                    form_domain_map=active_form_map or None,
-                    study_config=study_cfg_override,
-                    mask_phi=getattr(config, "mask_phi", True) is not False,
-                    source_is_ordered=source_is_ordered,
-                )
-
-            if batches_fn in (async_iter_batches, iter_batches):
-                batch_stream: AsyncIterable[Sequence[Any]] = async_iter_batches(
-                    filtered_records,
+            if check_standards:
+                max_buffered = resolve_max_buffered_records(
                     opts["batch_size"],
+                    opts["max_buffered_records"],
                 )
-            elif inspect.isasyncgenfunction(batches_fn):
-                batch_stream = batches_fn(filtered_records, opts["batch_size"])
-            else:
-                materialized_filtered = [item async for item in filtered_records]
-                batch_stream = _ensure_async_stream(
-                    batches_fn(materialized_filtered, opts["batch_size"])
+                readiness_form_map = _build_readiness_form_domain_map(
+                    study_forms,
+                    active_form_map,
+                    configured_domain=opts["sdtm_domain"],
                 )
+                gate_session = _StudyStandardsGateSession(
+                    study_key=study_key,
+                    config=config,
+                    standards_profile=opts["standards_profile"],
+                    min_standards_score=opts["min_standards_score"],
+                    sdtm_domain=opts["sdtm_domain"],
+                    form_domain_map=readiness_form_map or None,
+                    unconfigured_domain_policy=(
+                        opts["unconfigured_domain_policy"]
+                        if opts["unconfigured_domain_policy_explicit"]
+                        else None
+                    ),
+                    allow_standards_errors=opts["allow_standards_errors"],
+                )
+                accepted_spool = _RecordSpool(max_buffered)
+                voided_spool = _RecordSpool(max_buffered)
+                voided_timestamps: list[datetime] = []
+                try:
 
-            index = 0
-            async for batch in batch_stream:
-                batch_id = f"{prefix}/{index}"
-                index += 1
-                if check_standards and batch:
-                    _enforce_batch_standards_readiness(
-                        batch,
-                        batch_id=batch_id,
+                    async def _observe_and_spool() -> AsyncIterator[Any]:
+                        async for rec in raw_records:
+                            rec_ts = extract_record_timestamp(rec)
+                            if not opts["include_deleted"] and is_record_deleted(rec):
+                                if reconcile_voided:
+                                    if rec_ts is not None:
+                                        voided_timestamps.append(rec_ts)
+                                    voided_spool.append(rec)
+                                continue
+                            pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+                            yield rec
+
+                    if gate_fn in (async_apply_quality_gate, apply_quality_gate):
+                        gated_stream: AsyncIterable[Any] = async_apply_quality_gate(
+                            sdk,
+                            study_key,
+                            _observe_and_spool(),
+                            config,
+                            forms=study_forms or None,
+                        )
+                    elif inspect.isasyncgenfunction(gate_fn):
+                        gated_stream = gate_fn(gov_sdk, study_key, _observe_and_spool(), config)
+                    else:
+                        observed_list = [item async for item in _observe_and_spool()]
+                        gated_stream = _ensure_async_stream(
+                            gate_fn(gov_sdk, study_key, observed_list, config)
+                        )
+
+                    filtered_records: AsyncIterable[Any] = _track_accepted(gated_stream)
+                    if opts["as_sdtm"]:
+                        filtered_records = async_iter_subject_ordered_sdtm_records(
+                            filtered_records,
+                            study_key=study_key,
+                            sdtm_domain=opts["sdtm_domain"],
+                            form_domain_map=active_form_map or None,
+                            study_config=study_cfg_override,
+                            mask_phi=getattr(config, "mask_phi", True) is not False,
+                            source_is_ordered=source_is_ordered,
+                        )
+
+                    async for accepted_rec in filtered_records:
+                        gate_session.add_record(accepted_rec)
+                        accepted_spool.append(accepted_rec)
+
+                    gate_session.enforce(prior_checkpoint_exists=prior_checkpoint_exists)
+
+                    sink_obj = await _enter_and_bind_sink()
+                    actual_reconcile_voided = (
+                        (not opts["include_deleted"])
+                        and opts["idempotent"]
+                        and (
+                            use_checkpoint
+                            or watermark is not None
+                            or bool(getattr(sink_obj, "reconciles_deleted_on_full_sync", False))
+                        )
+                    )
+
+                    if batches_fn in (async_iter_batches, iter_batches):
+                        spooled_batches: AsyncIterable[Sequence[Any]] = (
+                            accepted_spool.async_iter_batches(opts["batch_size"])
+                        )
+                    elif inspect.isasyncgenfunction(batches_fn):
+                        spooled_batches = batches_fn(
+                            _ensure_async_stream(accepted_spool.iter_items()),
+                            opts["batch_size"],
+                        )
+                    else:
+                        spooled_batches = _ensure_async_stream(
+                            batches_fn(accepted_spool.iter_items(), opts["batch_size"])
+                        )
+
+                    index = 0
+                    async for batch in spooled_batches:
+                        batch_id = f"{prefix}/{index}"
+                        index += 1
+                        total_written += await sink_obj.write_batch(batch, batch_id=batch_id)
+
+                    if actual_reconcile_voided and len(voided_spool) > 0:
+                        exported_timestamps.extend(voided_timestamps)
+                        voided_batch_idx = 0
+                        async for voided_batch in voided_spool.async_iter_batches(
+                            opts["batch_size"]
+                        ):
+                            total_reconciled += await sink_obj.reconcile_deleted(
+                                voided_batch,
+                                batch_id=f"{prefix}/voided/{voided_batch_idx}",
+                            )
+                            voided_batch_idx += 1
+                finally:
+                    accepted_spool.close()
+                    voided_spool.close()
+            else:
+                pending_voided: list[Any] = []
+                voided_batch_idx = 0
+
+                async def _observe_and_route() -> AsyncIterator[Any]:
+                    nonlocal total_reconciled, voided_batch_idx
+                    async for rec in raw_records:
+                        rec_ts = extract_record_timestamp(rec)
+
+                        if not opts["include_deleted"] and is_record_deleted(rec):
+                            if reconcile_voided:
+                                if rec_ts is not None:
+                                    exported_timestamps.append(rec_ts)
+                                pending_voided.append(rec)
+                                if len(pending_voided) >= opts["batch_size"]:
+                                    total_reconciled += await sink_obj.reconcile_deleted(
+                                        list(pending_voided),
+                                        batch_id=f"{prefix}/voided/{voided_batch_idx}",
+                                    )
+                                    pending_voided.clear()
+                                    voided_batch_idx += 1
+                            continue
+
+                        pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+                        yield rec
+
+                if gate_fn in (async_apply_quality_gate, apply_quality_gate):
+                    gated_stream = async_apply_quality_gate(
+                        sdk,
+                        study_key,
+                        _observe_and_route(),
+                        config,
+                        forms=study_forms or None,
+                    )
+                elif inspect.isasyncgenfunction(gate_fn):
+                    gated_stream = gate_fn(gov_sdk, study_key, _observe_and_route(), config)
+                else:
+                    observed_list = [item async for item in _observe_and_route()]
+                    gated_stream = _ensure_async_stream(
+                        gate_fn(gov_sdk, study_key, observed_list, config)
+                    )
+
+                filtered_records = _track_accepted(gated_stream)
+                if opts["as_sdtm"]:
+                    filtered_records = async_iter_subject_ordered_sdtm_records(
+                        filtered_records,
                         study_key=study_key,
-                        config=config,
-                        standards_profile=opts["standards_profile"],
-                        min_standards_score=opts["min_standards_score"],
                         sdtm_domain=opts["sdtm_domain"],
                         form_domain_map=active_form_map or None,
+                        study_config=study_cfg_override,
+                        mask_phi=getattr(config, "mask_phi", True) is not False,
+                        source_is_ordered=source_is_ordered,
                     )
-                total_written += await sink_obj.write_batch(batch, batch_id=batch_id)
 
-            if pending_voided:
-                total_reconciled += await sink_obj.reconcile_deleted(
-                    list(pending_voided),
-                    batch_id=f"{prefix}/voided/{voided_batch_idx}",
-                )
-                pending_voided.clear()
+                if batches_fn in (async_iter_batches, iter_batches):
+                    batch_stream: AsyncIterable[Sequence[Any]] = async_iter_batches(
+                        filtered_records,
+                        opts["batch_size"],
+                    )
+                elif inspect.isasyncgenfunction(batches_fn):
+                    batch_stream = batches_fn(filtered_records, opts["batch_size"])
+                else:
+                    materialized_filtered = [item async for item in filtered_records]
+                    batch_stream = _ensure_async_stream(
+                        batches_fn(materialized_filtered, opts["batch_size"])
+                    )
+
+                index = 0
+                async for batch in batch_stream:
+                    batch_id = f"{prefix}/{index}"
+                    index += 1
+                    total_written += await sink_obj.write_batch(batch, batch_id=batch_id)
+
+                if pending_voided:
+                    total_reconciled += await sink_obj.reconcile_deleted(
+                        list(pending_voided),
+                        batch_id=f"{prefix}/voided/{voided_batch_idx}",
+                    )
+                    pending_voided.clear()
 
             rejected_timestamps = [
                 rec_ts for bucket in pending_gate.values() for _, rec_ts in bucket
@@ -4793,6 +5718,10 @@ def run_streaming_export(
         if isinstance(sink, ExportSink) or hasattr(sink, "write_batch"):
             return _SyncExportSinkAdapter(cast(ExportSink, sink))
         return _SyncExportSinkAdapter(sink())
+
+    _make_async_sink._reconciles_deleted_on_full_sync = (  # type: ignore[attr-defined]
+        _peek_sink_reconciles_deleted_on_full_sync(sink)
+    )
 
     return run_sync_over_async(
         lambda: async_run_streaming_export(
@@ -4874,6 +5803,10 @@ __all__ = [
     "SinkConfig",
     "StateProviderProtocol",
     "TabularBatchStamp",
+    "_RecordSpool",
+    "_StudyStandardsGateSession",
+    "_build_readiness_form_domain_map",
+    "_has_prior_ledger_checkpoint",
     "_redact_uri",
     "_require_optional_dep",
     "apply_quality_gate",
