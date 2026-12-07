@@ -400,8 +400,6 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
 class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
     """Manages synchronous registration of subjects over the shared async execution engine."""
 
-    supports_async = True
-
     def __init__(
         self,
         sdk: FacadeLike,
@@ -526,8 +524,9 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
 
     @deprecated(
         "RegisterSubjectsWorkflow.async_register_subjects_batch() is deprecated; "
-        "use AsyncRegisterSubjectsWorkflow.register_subjects_batch(...) via "
-        "async_sdk.workflows.register_subjects instead.",
+        "use sdk.workflows.register_subjects.register_subjects_batch(...) on ImednetSDK or "
+        "await async_sdk.workflows.register_subjects.register_subjects_batch(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_register_subjects_batch(
@@ -573,8 +572,9 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
 
     @deprecated(
         "RegisterSubjectsWorkflow.async_register_subjects() is deprecated; "
-        "use AsyncRegisterSubjectsWorkflow.register_subjects(...) via "
-        "async_sdk.workflows.register_subjects instead.",
+        "use sdk.workflows.register_subjects.register_subjects(...) on ImednetSDK or "
+        "await async_sdk.workflows.register_subjects.register_subjects(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_register_subjects(

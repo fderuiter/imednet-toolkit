@@ -366,12 +366,19 @@ class AsyncStudySchemaInspector(_StudySchemaInspectorBase):
 class StudySchemaInspector(_StudySchemaInspectorBase):
     """Fetch and index all structural metadata for an iMednet study."""
 
-    supports_async = True
-
     def __init__(self, sdk: ImednetFacade | AsyncImednetFacade) -> None:
         """Initialize the study schema inspector."""
         super().__init__()
         self._sdk = sdk
+
+    def _resolve_async_facade(self) -> AsyncImednetFacade:
+        """Return an async facade (native or sync-adapted) for canonical async execution."""
+        if is_async_facade(self._sdk):
+            return cast("AsyncImednetFacade", self._sdk)
+        return cast(
+            "AsyncImednetFacade",
+            SyncToAsyncFacadeAdapter(cast("ImednetFacade", self._sdk)),
+        )
 
     def inspect(self, study_key: str, *, force_refresh: bool = False) -> StudySnapshot:
         """Synchronously fetch and return a study snapshot."""
@@ -383,21 +390,21 @@ class StudySchemaInspector(_StudySchemaInspectorBase):
             )
         if not force_refresh and study_key in self._cache:
             return self._cache[study_key]
-        sync_sdk = cast("ImednetFacade", self._sdk)
+        adapter = self._resolve_async_facade()
         return run_sync_over_async(
-            lambda: self._inspect_async(
-                SyncToAsyncFacadeAdapter(sync_sdk), study_key, force_refresh=force_refresh
-            )
+            lambda: self._inspect_async(adapter, study_key, force_refresh=force_refresh)
         )
 
     @deprecated(
         "StudySchemaInspector.async_inspect() is deprecated; "
-        "use await sdk.workflows.uat_inspector.inspect(...) instead."
+        "use sdk.workflows.uat_inspector.inspect(...) on ImednetSDK or "
+        "await async_sdk.workflows.uat_inspector.inspect(...) on AsyncImednetSDK instead.",
+        category=DeprecationWarning,
     )
     async def async_inspect(self, study_key: str, *, force_refresh: bool = False) -> StudySnapshot:
         """Deprecated async alias for fetching metadata concurrently."""
         return await self._inspect_async(
-            cast("AsyncImednetFacade", self._sdk), study_key, force_refresh=force_refresh
+            self._resolve_async_facade(), study_key, force_refresh=force_refresh
         )
 
 

@@ -8,7 +8,6 @@ This module provides the ImednetSDK class which:
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.metadata import EntryPoint, entry_points
@@ -62,29 +61,9 @@ class WorkflowPluginProtocol(PluginProtocol):
     """Alias kept for backwards compatibility; use :class:`~imednet.plugins.PluginProtocol` instead."""
 
 
-_SYNC_ONLY_WORKFLOW_NAMES: frozenset[str] = frozenset(
-    {
-        "data_extraction",
-        "duckdb_centralizer",
-        "query_management",
-        "record_mapper",
-        "subject_data",
-        "uat",
-    }
-)
-
-
 def _factory_supports_async(target: Any) -> bool:
-    """Return True if a workflow class, factory, or instance supports AsyncImednetSDK."""
-    explicit = getattr(target, "supports_async", None)
-    if isinstance(explicit, bool):
-        return explicit
-    cls = target if inspect.isclass(target) else type(target)
-    return any(
-        attr.startswith("async_") or inspect.iscoroutinefunction(val)
-        for attr, val in inspect.getmembers(cls)
-        if not attr.startswith("_")
-    )
+    """Return True if a workflow class or factory explicitly declares AsyncImednetSDK support."""
+    return getattr(target, "supports_async", None) is True
 
 
 class WorkflowRegistry:
@@ -123,8 +102,10 @@ class WorkflowRegistry:
         """Raise TypeError with actionable guidance when a sync-only workflow is requested on AsyncImednetSDK."""
         raise TypeError(
             f"Workflow '{name}' is synchronous-only and cannot be used with AsyncImednetSDK. "
-            "Use synchronous ImednetSDK(...) for this workflow, or use an async-capable "
-            "workflow ('record_update', 'register_subjects', or 'uat_inspector')."
+            "Use synchronous ImednetSDK(...) for synchronous workflows, or install an "
+            "asynchronous workflow plugin under 'imednet.async_workflows' (all built-in "
+            "workflows support AsyncImednetSDK via 'imednet.async_workflows'; custom "
+            "dual-mode plugins may also set 'supports_async = True')."
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -170,14 +151,8 @@ class WorkflowRegistry:
                 f"that accepts an SDK instance; got {type(workflow_factory).__name__}."
             )
 
-        if is_async and not from_async_group:
-            if (
-                name in _SYNC_ONLY_WORKFLOW_NAMES
-                or getattr(workflow_factory, "supports_async", None) is False
-            ):
-                self._raise_sync_only_error(name)
-            if inspect.isclass(workflow_factory) and not _factory_supports_async(workflow_factory):
-                self._raise_sync_only_error(name)
+        if is_async and not from_async_group and not _factory_supports_async(workflow_factory):
+            self._raise_sync_only_error(name)
 
         try:
             workflow_instance = workflow_factory(self._sdk)
@@ -186,7 +161,11 @@ class WorkflowRegistry:
                 "Failed to instantiate workflows from the discovered plugin entry point."
             ) from error
 
-        if is_async and not from_async_group and not _factory_supports_async(workflow_instance):
+        if (
+            is_async
+            and not from_async_group
+            and getattr(workflow_instance, "supports_async", None) is False
+        ):
             self._raise_sync_only_error(name)
 
         self._loaded_workflows[name] = workflow_instance
