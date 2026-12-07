@@ -106,35 +106,49 @@ def parse_logic_xml(xml_content: str | None) -> dict[str, Any] | None:
     return {to_camel_case(root.tag): parsed}
 
 
-_MIN_BOUND_KEYS = (
+_HARD_MIN_BOUND_KEYS = (
+    "hardMin",
+    "hard_min",
     "minValue",
     "min_value",
-    "min",
-    "minimum",
     "lowerBound",
     "lower_bound",
     "rangeMin",
     "range_min",
-    "textValidationMin",
-    "text_validation_min",
-    "hardMin",
-    "hard_min",
+    "min",
+    "minimum",
 )
 
-_MAX_BOUND_KEYS = (
+_SOFT_MIN_BOUND_KEYS = (
+    "textValidationMin",
+    "text_validation_min",
+    "softMin",
+    "soft_min",
+)
+
+_MIN_BOUND_KEYS = _HARD_MIN_BOUND_KEYS + _SOFT_MIN_BOUND_KEYS
+
+_HARD_MAX_BOUND_KEYS = (
+    "hardMax",
+    "hard_max",
     "maxValue",
     "max_value",
-    "max",
-    "maximum",
     "upperBound",
     "upper_bound",
     "rangeMax",
     "range_max",
+    "max",
+    "maximum",
+)
+
+_SOFT_MAX_BOUND_KEYS = (
     "textValidationMax",
     "text_validation_max",
-    "hardMax",
-    "hard_max",
+    "softMax",
+    "soft_max",
 )
+
+_MAX_BOUND_KEYS = _HARD_MAX_BOUND_KEYS + _SOFT_MAX_BOUND_KEYS
 
 _MIN_LENGTH_KEYS = (
     "minLength",
@@ -290,6 +304,11 @@ _TEMPORAL_COMPARE_MDY_RE = re.compile(
     r"(?:[ T]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?)?)?"
     r"(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?$"
 )
+_TEMPORAL_COMPARE_DMY_RE = re.compile(
+    r"^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])-([0-9]{4})"
+    r"(?:[ T]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?)?)?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?$"
+)
 _TEMPORAL_COMPARE_YMD_RE = re.compile(
     r"^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
     r"(?:[ T]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?)?)?"
@@ -315,6 +334,10 @@ class VariableConstraints:
     required_policy: Literal["yes", "auto_query", "no"] = "no"
     min_value: float | None = None
     max_value: float | None = None
+    min_temporal: str | None = None
+    max_temporal: str | None = None
+    min_severity: Literal["Soft", "Hard"] = "Hard"
+    max_severity: Literal["Soft", "Hard"] = "Hard"
     min_length: int | None = None
     max_length: int | None = None
     range_checks: tuple[RangeCheckConstraint, ...] = ()
@@ -350,8 +373,17 @@ def _parse_tz_offset(tz_suffix: str | None) -> timezone | None:
     return timezone(sign * timedelta(hours=hours, minutes=minutes))
 
 
-def _parse_comparable_temporal(value: Any) -> datetime | None:
-    """Parse MM-DD-YYYY or YYYY-MM-DD temporal inputs into a UTC-normalized naive datetime."""
+def _is_dmy_variable(var: Any) -> bool:
+    """Return True if *var* uses a DMY date/datetime variableType or format."""
+    for attr in ("variableType", "variable_type", "format"):
+        raw = getattr(var, attr, None)
+        if isinstance(raw, str) and "dmy" in raw.strip().lower():
+            return True
+    return False
+
+
+def _parse_comparable_temporal(value: Any, *, allow_dmy: bool = False) -> datetime | None:
+    """Parse YYYY-MM-DD, MM-DD-YYYY, or (when allow_dmy=True) DD-MM-YYYY temporal inputs."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
@@ -370,20 +402,25 @@ def _parse_comparable_temporal(value: Any) -> datetime | None:
     year: int
     month: int
     day: int
-    mdy_match = _TEMPORAL_COMPARE_MDY_RE.match(cleaned)
-    if mdy_match is not None:
-        month = int(mdy_match.group(1))
-        day = int(mdy_match.group(2))
-        year = int(mdy_match.group(3))
-        hh, mm, ss, frac, tz_tok = mdy_match.group(4, 5, 6, 7, 8)
-    else:
-        ymd_match = _TEMPORAL_COMPARE_YMD_RE.match(cleaned)
-        if ymd_match is None:
-            return None
+    ymd_match = _TEMPORAL_COMPARE_YMD_RE.match(cleaned)
+    if ymd_match is not None:
         year = int(ymd_match.group(1))
         month = int(ymd_match.group(2))
         day = int(ymd_match.group(3))
         hh, mm, ss, frac, tz_tok = ymd_match.group(4, 5, 6, 7, 8)
+    elif allow_dmy and (dmy_match := _TEMPORAL_COMPARE_DMY_RE.match(cleaned)) is not None:
+        day = int(dmy_match.group(1))
+        month = int(dmy_match.group(2))
+        year = int(dmy_match.group(3))
+        hh, mm, ss, frac, tz_tok = dmy_match.group(4, 5, 6, 7, 8)
+    else:
+        mdy_match = _TEMPORAL_COMPARE_MDY_RE.match(cleaned)
+        if mdy_match is None:
+            return None
+        month = int(mdy_match.group(1))
+        day = int(mdy_match.group(2))
+        year = int(mdy_match.group(3))
+        hh, mm, ss, frac, tz_tok = mdy_match.group(4, 5, 6, 7, 8)
 
     hour = int(hh) if hh is not None else 0
     minute = int(mm) if mm is not None else 0
@@ -433,16 +470,32 @@ def _to_non_negative_int(value: Any) -> int | None:
 
 def _extract_odm_range_checks(
     var: Any,
-) -> tuple[tuple[RangeCheckConstraint, ...], float | None, float | None]:
-    """Extract normalized ODM RangeCheck constraints and implied min/max bounds."""
+    *,
+    allow_dmy: bool = False,
+) -> tuple[
+    tuple[RangeCheckConstraint, ...],
+    float | None,
+    float | None,
+    str | None,
+    str | None,
+    Literal["Soft", "Hard"] | None,
+    Literal["Soft", "Hard"] | None,
+]:
+    """Extract normalized ODM RangeCheck constraints and implied numeric/temporal bounds."""
     extra: Mapping[str, Any] = getattr(var, "extraAttributes", None) or {}
     raw_checks = extra.get("rangeChecks")
     if not isinstance(raw_checks, list) or not raw_checks:
-        return (), None, None
+        return (), None, None, None, None, None, None
 
     parsed: list[RangeCheckConstraint] = []
     implied_min: float | None = None
     implied_max: float | None = None
+    implied_min_dt: datetime | None = None
+    implied_max_dt: datetime | None = None
+    implied_min_temporal: str | None = None
+    implied_max_temporal: str | None = None
+    min_sev: Literal["Soft", "Hard"] | None = None
+    max_sev: Literal["Soft", "Hard"] | None = None
 
     for item in raw_checks:
         if not isinstance(item, Mapping):
@@ -482,10 +535,33 @@ def _extract_odm_range_checks(
             if num_bound is not None:
                 if comp_norm in {"GE", "GT"}:
                     implied_min = num_bound if implied_min is None else max(implied_min, num_bound)
+                    min_sev = "Hard" if (min_sev == "Hard" or soft_hard == "Hard") else "Soft"
                 elif comp_norm in {"LE", "LT"}:
                     implied_max = num_bound if implied_max is None else min(implied_max, num_bound)
+                    max_sev = "Hard" if (max_sev == "Hard" or soft_hard == "Hard") else "Soft"
+            else:
+                dt_bound = _parse_comparable_temporal(check_vals[0], allow_dmy=allow_dmy)
+                if dt_bound is not None:
+                    if comp_norm in {"GE", "GT"}:
+                        if implied_min_dt is None or dt_bound > implied_min_dt:
+                            implied_min_dt = dt_bound
+                            implied_min_temporal = check_vals[0]
+                        min_sev = "Hard" if (min_sev == "Hard" or soft_hard == "Hard") else "Soft"
+                    elif comp_norm in {"LE", "LT"}:
+                        if implied_max_dt is None or dt_bound < implied_max_dt:
+                            implied_max_dt = dt_bound
+                            implied_max_temporal = check_vals[0]
+                        max_sev = "Hard" if (max_sev == "Hard" or soft_hard == "Hard") else "Soft"
 
-    return tuple(parsed), implied_min, implied_max
+    return (
+        tuple(parsed),
+        implied_min,
+        implied_max,
+        implied_min_temporal,
+        implied_max_temporal,
+        min_sev,
+        max_sev,
+    )
 
 
 def _is_retired_variable_flag(var: Any) -> bool:
@@ -531,13 +607,81 @@ def extract_variable_constraints(var: Any) -> VariableConstraints:
             elif norm_req in {"auto query", "auto_query", "autoquery", "query", "soft"}:
                 required_policy = "auto_query"
 
-    min_value = _to_finite_float(_lookup_attr_or_extra(var, _MIN_BOUND_KEYS))
-    max_value = _to_finite_float(_lookup_attr_or_extra(var, _MAX_BOUND_KEYS))
-    range_checks, implied_min, implied_max = _extract_odm_range_checks(var)
+    allow_dmy = _is_dmy_variable(var)
+    extra_map: Mapping[str, Any] = getattr(var, "extraAttributes", None) or {}
+    annotation_upper = str(extra_map.get("fieldAnnotation") or "").upper()
+    raw_sev_override = (
+        str(extra_map.get("boundSeverity") or extra_map.get("softHard") or "").strip().lower()
+    )
+    sev_override: Literal["Soft", "Hard"] | None = (
+        "Hard"
+        if raw_sev_override == "hard" or "@HARD" in annotation_upper
+        else ("Soft" if raw_sev_override == "soft" else None)
+    )
+
+    raw_hard_min = _lookup_attr_or_extra(var, _HARD_MIN_BOUND_KEYS)
+    raw_soft_min = _lookup_attr_or_extra(var, _SOFT_MIN_BOUND_KEYS)
+    raw_min = raw_hard_min if raw_hard_min is not None else raw_soft_min
+
+    raw_hard_max = _lookup_attr_or_extra(var, _HARD_MAX_BOUND_KEYS)
+    raw_soft_max = _lookup_attr_or_extra(var, _SOFT_MAX_BOUND_KEYS)
+    raw_max = raw_hard_max if raw_hard_max is not None else raw_soft_max
+
+    min_value = _to_finite_float(raw_min)
+    max_value = _to_finite_float(raw_max)
+    min_temporal: str | None = None
+    max_temporal: str | None = None
+    if (
+        min_value is None
+        and raw_min is not None
+        and not isinstance(raw_min, bool)
+        and _parse_comparable_temporal(str(raw_min), allow_dmy=allow_dmy) is not None
+    ):
+        min_temporal = str(raw_min).strip()
+    if (
+        max_value is None
+        and raw_max is not None
+        and not isinstance(raw_max, bool)
+        and _parse_comparable_temporal(str(raw_max), allow_dmy=allow_dmy) is not None
+    ):
+        max_temporal = str(raw_max).strip()
+
+    (
+        range_checks,
+        implied_min,
+        implied_max,
+        implied_min_temporal,
+        implied_max_temporal,
+        rc_min_sev,
+        rc_max_sev,
+    ) = _extract_odm_range_checks(var, allow_dmy=allow_dmy)
     if min_value is None and implied_min is not None:
         min_value = implied_min
     if max_value is None and implied_max is not None:
         max_value = implied_max
+    if min_temporal is None and implied_min_temporal is not None:
+        min_temporal = implied_min_temporal
+    if max_temporal is None and implied_max_temporal is not None:
+        max_temporal = implied_max_temporal
+
+    min_severity: Literal["Soft", "Hard"] = (
+        sev_override
+        if sev_override is not None
+        else (
+            "Hard"
+            if raw_hard_min is not None
+            else ("Soft" if raw_soft_min is not None else (rc_min_sev or "Hard"))
+        )
+    )
+    max_severity: Literal["Soft", "Hard"] = (
+        sev_override
+        if sev_override is not None
+        else (
+            "Hard"
+            if raw_hard_max is not None
+            else ("Soft" if raw_soft_max is not None else (rc_max_sev or "Hard"))
+        )
+    )
 
     min_length = _to_non_negative_int(_lookup_attr_or_extra(var, _MIN_LENGTH_KEYS))
     max_length = _to_non_negative_int(_lookup_attr_or_extra(var, _MAX_LENGTH_KEYS))
@@ -568,6 +712,10 @@ def extract_variable_constraints(var: Any) -> VariableConstraints:
         required_policy=required_policy,
         min_value=min_value,
         max_value=max_value,
+        min_temporal=min_temporal,
+        max_temporal=max_temporal,
+        min_severity=min_severity,
+        max_severity=max_severity,
         min_length=min_length,
         max_length=max_length,
         range_checks=range_checks,

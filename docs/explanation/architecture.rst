@@ -401,10 +401,16 @@ Shared :class:`~imednet.spi.sink_base.SinkConfig` fields:
      - Optional override controlling whether ``RECORD_ID`` is retained on ``as_sdtm=True`` projections (defaults to ``True`` only for incremental exports — when ``incremental=True``, ``modified_since`` is set, or ``state_provider`` is supplied — so delta syncs merge and reconcile voided ``Record`` items deterministically while full baseline SDTM exports omit EDC ``RECORD_ID`` columns by default; set ``True`` or ``False`` to override explicitly).
    * - ``standards_profile``
      - ``None``
-     - Optional CDISC standards validation profile name (for example ``"drug"``, ``"device"``, or ``"general"``) or :class:`~imednet.models.standards.StandardsProfile` evaluated before sink writes.
+     - Optional CDISC standards validation profile name (for example ``"drug"``, ``"device"``, or ``"general"``) or :class:`~imednet.models.standards.StandardsProfile` evaluated across the complete ``Study`` stream via an incremental :class:`~imednet.models.standards.StandardsReadinessAccumulator` and bounded pre-write record spool (``max_buffered_records`` in memory with ``0600`` temp-file overflow) before opening or writing to any destination sink.
    * - ``min_standards_score``
      - ``None``
-     - Optional minimum CDISC standards readiness score (``0.0``–``100.0``) enforced via :func:`~imednet.spi.sink_base.evaluate_standards_readiness` prior to export.
+     - Optional minimum ``Study``-wide CDISC standards readiness score (``0.0``–``100.0``) enforced via :func:`~imednet.spi.sink_base.evaluate_standards_readiness` prior to sink initialization and writes; raises :class:`~imednet.errors.StandardsValidationError` on governed ``ERROR`` violations (unless ``allow_standards_errors=True``), empty full exports, or ``report.score < min_standards_score``.
+   * - ``unconfigured_domain_policy``
+     - ``"warn"`` (study-wide) / ``"error"`` (when ``sdtm_domain`` is set)
+     - Controls handling of unmapped custom ``Form`` keys during readiness evaluation (``"warn"``, ``"error"``, or ``"ignore"``); studies where zero governed ``Variable`` rules match still fail with ``score=0.0``.
+   * - ``allow_standards_errors``
+     - ``False``
+     - When ``False`` (default), governed ``ERROR``-severity violations raise :class:`~imednet.errors.StandardsValidationError` even when ``report.score >= min_standards_score``; set ``True`` to gate strictly by the aggregate score threshold.
    * - ``naming_convention``
      - ``None``
      - Optional raw variable and metadata key naming convention (``"snake_case"``, ``"camelCase"``, or ``"sdtm"``) applied across tabular, document, graph, and warehouse mappers.

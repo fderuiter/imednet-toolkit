@@ -1238,6 +1238,17 @@ def test_validate_airflow_dags_in_simulation_passes_and_catches_regressions(
         f"Expected ExportBatchError on colliding index=False, got: {bad_errors}"
     )
 
+    deprecated_airflow_dir = tmp_path / "airflow_deprecated"
+    deprecated_airflow_dir.mkdir(parents=True)
+    deprecated_dag = ref_dag.replace('destination="csv"', 'export_func="export_to_csv"')
+    (deprecated_airflow_dir / "deprecated_export_func.py").write_text(
+        deprecated_dag, encoding="utf-8"
+    )
+    deprecated_errors = validate_airflow_dags_in_simulation(deprecated_airflow_dir, repo_root)
+    assert any("DeprecationWarning" in e and "export_func" in e for e in deprecated_errors), (
+        f"Expected DeprecationWarning failure on export_func DAG, got: {deprecated_errors}"
+    )
+
 
 def test_validate_provider_readme_blocks_passes_and_catches_regressions(tmp_path: Path) -> None:
     """Verify provider README Python blocks run without MagicMock and catch contract drift."""

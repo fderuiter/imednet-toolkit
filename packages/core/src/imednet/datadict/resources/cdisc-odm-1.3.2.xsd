@@ -105,6 +105,13 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="signMethod">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="Digital"/>
+      <xs:enumeration value="Electronic"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:complexType name="translatedTextContainer">
     <xs:sequence>
       <xs:element name="TranslatedText" minOccurs="1" maxOccurs="unbounded">
@@ -181,9 +188,33 @@
     <xs:attribute name="ID" type="xs:ID" use="optional"/>
   </xs:complexType>
 
+  <xs:complexType name="signatureType">
+    <xs:sequence>
+      <xs:element name="UserRef">
+        <xs:complexType>
+          <xs:attribute name="UserOID" type="odm:oidType" use="required"/>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="LocationRef">
+        <xs:complexType>
+          <xs:attribute name="LocationOID" type="odm:oidType" use="required"/>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="SignatureRef">
+        <xs:complexType>
+          <xs:attribute name="SignatureOID" type="odm:oidType" use="required"/>
+        </xs:complexType>
+      </xs:element>
+      <xs:element name="DateTimeStamp" type="odm:datetime"/>
+      <xs:element name="CryptoBindingManifest" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+    <xs:attribute name="ID" type="xs:ID" use="optional"/>
+  </xs:complexType>
+
   <xs:complexType name="itemDataType">
     <xs:sequence>
       <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0"/>
+      <xs:element name="Signature" type="odm:signatureType" minOccurs="0"/>
       <xs:element name="MeasurementUnitRef" minOccurs="0">
         <xs:complexType>
           <xs:attribute name="MeasurementUnitOID" type="odm:oidType" use="required"/>
@@ -196,6 +227,7 @@
     <xs:attribute name="Value" type="xs:string" use="optional"/>
     <xs:attribute name="IsNull" type="odm:yesOrNo" use="optional"/>
     <xs:attribute name="AuditRecordID" type="xs:IDREF" use="optional"/>
+    <xs:attribute name="SignatureID" type="xs:IDREF" use="optional"/>
     <xs:attribute name="AnnotationID" type="xs:IDREF" use="optional"/>
     <xs:anyAttribute namespace="##other" processContents="lax"/>
   </xs:complexType>
@@ -203,42 +235,49 @@
   <xs:complexType name="itemGroupDataType">
     <xs:sequence>
       <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0"/>
+      <xs:element name="Signature" type="odm:signatureType" minOccurs="0"/>
       <xs:element name="Annotation" type="odm:annotationType" minOccurs="0" maxOccurs="unbounded"/>
       <xs:element name="ItemData" type="odm:itemDataType" minOccurs="0" maxOccurs="unbounded"/>
     </xs:sequence>
     <xs:attribute name="ItemGroupOID" type="odm:oidType" use="required"/>
     <xs:attribute name="ItemGroupRepeatKey" type="xs:string" use="optional"/>
     <xs:attribute name="TransactionType" type="odm:transactionType" use="optional"/>
+    <xs:attribute name="SignatureID" type="xs:IDREF" use="optional"/>
     <xs:anyAttribute namespace="##other" processContents="lax"/>
   </xs:complexType>
 
   <xs:complexType name="formDataType">
     <xs:sequence>
       <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0"/>
+      <xs:element name="Signature" type="odm:signatureType" minOccurs="0"/>
       <xs:element name="Annotation" type="odm:annotationType" minOccurs="0" maxOccurs="unbounded"/>
       <xs:element name="ItemGroupData" type="odm:itemGroupDataType" minOccurs="0" maxOccurs="unbounded"/>
     </xs:sequence>
     <xs:attribute name="FormOID" type="odm:oidType" use="required"/>
     <xs:attribute name="FormRepeatKey" type="xs:string" use="optional"/>
     <xs:attribute name="TransactionType" type="odm:transactionType" use="optional"/>
+    <xs:attribute name="SignatureID" type="xs:IDREF" use="optional"/>
     <xs:anyAttribute namespace="##other" processContents="lax"/>
   </xs:complexType>
 
   <xs:complexType name="studyEventDataType">
     <xs:sequence>
       <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0"/>
+      <xs:element name="Signature" type="odm:signatureType" minOccurs="0"/>
       <xs:element name="Annotation" type="odm:annotationType" minOccurs="0" maxOccurs="unbounded"/>
       <xs:element name="FormData" type="odm:formDataType" minOccurs="0" maxOccurs="unbounded"/>
     </xs:sequence>
     <xs:attribute name="StudyEventOID" type="odm:oidType" use="required"/>
     <xs:attribute name="StudyEventRepeatKey" type="xs:string" use="optional"/>
     <xs:attribute name="TransactionType" type="odm:transactionType" use="optional"/>
+    <xs:attribute name="SignatureID" type="xs:IDREF" use="optional"/>
     <xs:anyAttribute namespace="##other" processContents="lax"/>
   </xs:complexType>
 
   <xs:complexType name="subjectDataType">
     <xs:sequence>
       <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0"/>
+      <xs:element name="Signature" type="odm:signatureType" minOccurs="0"/>
       <xs:element name="InvestigatorRef" minOccurs="0">
         <xs:complexType>
           <xs:attribute name="UserOID" type="odm:oidType" use="required"/>
@@ -254,6 +293,7 @@
     </xs:sequence>
     <xs:attribute name="SubjectKey" type="xs:string" use="required"/>
     <xs:attribute name="TransactionType" type="odm:transactionType" use="optional"/>
+    <xs:attribute name="SignatureID" type="xs:IDREF" use="optional"/>
     <xs:anyAttribute namespace="##other" processContents="lax"/>
   </xs:complexType>
 
@@ -404,6 +444,7 @@
                         <xs:attribute name="SASDatasetName" type="xs:string" use="optional"/>
                         <xs:attribute name="Domain" type="xs:string" use="optional"/>
                         <xs:attribute name="Origin" type="xs:string" use="optional"/>
+                        <xs:attribute name="Role" type="xs:string" use="optional"/>
                         <xs:attribute name="Purpose" type="xs:string" use="optional"/>
                         <xs:attribute name="Comment" type="xs:string" use="optional"/>
                         <xs:anyAttribute namespace="##other" processContents="lax"/>
@@ -649,6 +690,17 @@
                   <xs:anyAttribute namespace="##other" processContents="lax"/>
                 </xs:complexType>
               </xs:element>
+              <xs:element name="SignatureDef" minOccurs="0" maxOccurs="unbounded">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="Meaning" type="xs:string"/>
+                    <xs:element name="LegalReason" type="xs:string"/>
+                  </xs:sequence>
+                  <xs:attribute name="OID" type="odm:oidType" use="required"/>
+                  <xs:attribute name="Methodology" type="odm:signMethod" use="optional"/>
+                  <xs:anyAttribute namespace="##other" processContents="lax"/>
+                </xs:complexType>
+              </xs:element>
             </xs:sequence>
             <xs:attribute name="StudyOID" type="odm:oidType" use="optional"/>
             <xs:anyAttribute namespace="##other" processContents="lax"/>
@@ -662,6 +714,13 @@
                 <xs:complexType>
                   <xs:sequence>
                     <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0" maxOccurs="unbounded"/>
+                  </xs:sequence>
+                </xs:complexType>
+              </xs:element>
+              <xs:element name="Signatures" minOccurs="0" maxOccurs="unbounded">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="Signature" type="odm:signatureType" minOccurs="0" maxOccurs="unbounded"/>
                   </xs:sequence>
                 </xs:complexType>
               </xs:element>
@@ -685,6 +744,13 @@
                 <xs:complexType>
                   <xs:sequence>
                     <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0" maxOccurs="unbounded"/>
+                  </xs:sequence>
+                </xs:complexType>
+              </xs:element>
+              <xs:element name="Signatures" minOccurs="0" maxOccurs="unbounded">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="Signature" type="odm:signatureType" minOccurs="0" maxOccurs="unbounded"/>
                   </xs:sequence>
                 </xs:complexType>
               </xs:element>

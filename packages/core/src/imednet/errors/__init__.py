@@ -13,7 +13,12 @@ from .api import (
 )
 from .base import DiagnosticContext, ImednetError
 from .client import ClientError, PaginationError
-from .export import ExportBatchError, ExportConfigurationError, ExportError
+from .export import (
+    ExportBatchError,
+    ExportConfigurationError,
+    ExportError,
+    StandardsValidationError,
+)
 from .network import CircuitBreakerError, RequestError
 from .orchestration import FilterConflictError, OrchestratorError
 from .plugin import PluginLoadError
@@ -54,6 +59,7 @@ __all__ = [
     "RequestError",
     "RestrictedEvaluationError",
     "ServerError",
+    "StandardsValidationError",
     "UnauthorizedError",
     "UnknownVariableTypeError",
     "ValidationError",

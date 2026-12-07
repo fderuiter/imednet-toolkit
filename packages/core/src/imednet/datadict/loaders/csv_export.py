@@ -105,6 +105,34 @@ _EXPLICIT_TIMESTAMP_KEYS = frozenset(
 )
 
 
+_KNOWN_QUESTION_EXTRA_KEYS = frozenset(
+    {
+        "min",
+        "max",
+        "minimum",
+        "maximum",
+        "minValue",
+        "maxValue",
+        "hardMin",
+        "hardMax",
+        "softMin",
+        "softMax",
+        "lowerBound",
+        "upperBound",
+        "rangeMin",
+        "rangeMax",
+        "minLength",
+        "maxLength",
+        "textValidationMin",
+        "textValidationMax",
+        "boundSeverity",
+        "minBoundSeverity",
+        "maxBoundSeverity",
+        "softHard",
+    }
+)
+
+
 @contextmanager
 def _open_text(source: Path | str | TextIO) -> Iterator[TextIO]:
     """Provide a text stream for a Path or existing TextIO stream."""
@@ -120,6 +148,25 @@ def _read_csv(source: Path | str | TextIO) -> list[dict[str, str]]:
     with _open_text(source) as f:
         reader = csv.DictReader(f)
         return list(reader)
+
+
+def _normalize_csv_row(
+    row: dict[str, str],
+    known_camel_fields: set[str],
+    source_name: str,
+    *,
+    recognized_extra_fields: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Normalize a CSV row while allowing recognized extra columns in extraAttributes."""
+    known, extra, row_warns = normalize_row_data(
+        row,
+        known_camel_fields | _EXPLICIT_TIMESTAMP_KEYS | recognized_extra_fields,
+        source_name,
+    )
+    for extra_key in list(known):
+        if extra_key not in known_camel_fields:
+            extra[extra_key] = known.pop(extra_key)
+    return known, extra, row_warns
 
 
 def load_from_csv_files(
@@ -164,7 +211,7 @@ def load_from_csv_files(
     # 1. Parse Forms
     forms_by_key: dict[str, Form] = {}
     for row in raw_forms:
-        known, extra, row_warns = normalize_row_data(row, KNOWN_FORM_FIELDS, "FORMS.csv")
+        known, extra, row_warns = _normalize_csv_row(row, KNOWN_FORM_FIELDS, "FORMS.csv")
         for w in row_warns:
             record_warning(w)
 
@@ -185,7 +232,12 @@ def load_from_csv_files(
     # 2. Parse Variables (QUESTIONS)
     vars_by_key: dict[tuple[str, str], Variable] = {}
     for idx, row in enumerate(raw_questions):
-        known, extra, row_warns = normalize_row_data(row, KNOWN_QUESTION_FIELDS, "QUESTIONS.csv")
+        known, extra, row_warns = _normalize_csv_row(
+            row,
+            KNOWN_QUESTION_FIELDS,
+            "QUESTIONS.csv",
+            recognized_extra_fields=_KNOWN_QUESTION_EXTRA_KEYS,
+        )
         for w in row_warns:
             record_warning(w)
 
@@ -223,7 +275,7 @@ def load_from_csv_files(
 
     # 3. Parse Choices
     for row in raw_choices:
-        known, extra, row_warns = normalize_row_data(row, KNOWN_CHOICE_FIELDS, "CHOICES.csv")
+        known, extra, row_warns = _normalize_csv_row(row, KNOWN_CHOICE_FIELDS, "CHOICES.csv")
         for w in row_warns:
             record_warning(w)
 
@@ -252,7 +304,7 @@ def load_from_csv_files(
     # 4. Parse Business Logic
     unassigned_logic: list[BusinessLogicRule] = []
     for idx, row in enumerate(raw_rules):
-        known, extra, row_warns = normalize_row_data(row, KNOWN_RULE_FIELDS, "BUSINESS_LOGIC.csv")
+        known, extra, row_warns = _normalize_csv_row(row, KNOWN_RULE_FIELDS, "BUSINESS_LOGIC.csv")
         for w in row_warns:
             record_warning(w)
 

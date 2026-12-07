@@ -1593,9 +1593,9 @@ def _infer_dataset_json_type_from_variable_type(var_type: str | None) -> Dataset
         return "decimal"
     if vt == "boolean":
         return "boolean"
-    if vt == "date":
+    if vt in {"date", "date dmy"}:
         return "date"
-    if vt == "datetime":
+    if vt in {"datetime", "datetime dmy"}:
         return "datetime"
     if vt == "time":
         return "time"

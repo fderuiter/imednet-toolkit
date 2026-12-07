@@ -300,3 +300,99 @@ def test_validate_catches_malformed_business_logic_xml_and_csv_rules() -> None:
         compiled_errors = "\n".join(validate(compiled, schema=get_schema()))
         assert compiled_errors != ""
         assert "Malformed" in compiled_errors or "logic" in compiled_errors
+
+
+def test_validate_reports_validation_warnings_inverted_temporal_bounds_and_itemgroup_codelist_invariants() -> (
+    None
+):
+    """validate() reports metadata.validationWarnings (exempting API partial-metadata notice), inverted temporal bounds, and itemGroups/codeLists integrity errors."""
+    from imednet.datadict.models import Choice, CodeList, ItemGroup, Metadata
+    from imednet.datadict.schema import _API_PARTIAL_METADATA_NOTICE
+
+    # Standard API partial-metadata notice is exempted when source == "api"
+    api_dd = DataDictionary(
+        metadata=Metadata(
+            source="api",
+            validationWarnings=[_API_PARTIAL_METADATA_NOTICE],
+        ),
+        forms=[Form(formKey="DM", variables=[Variable(variableName="SUBJID")])],
+    )
+    assert validate(api_dd) == []
+
+    # Non-API loader warnings in metadata.validationWarnings are surfaced as validation errors
+    warn_dd = DataDictionary(
+        metadata=Metadata(
+            source="csv",
+            validationWarnings=["Invalid MM-DD-YYYY timestamp '99-99-2026' in FORMS.csv"],
+        ),
+        forms=[Form(formKey="DM", variables=[Variable(variableName="SUBJID")])],
+    )
+    warn_errors = "\n".join(validate(warn_dd))
+    assert "Invalid MM-DD-YYYY timestamp" in warn_errors
+
+    # Inverted temporal bounds (ISO and DMY) are flagged
+    temporal_dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="VS",
+                variables=[
+                    Variable(
+                        variableName="VSDAT",
+                        variableType="Date",
+                        extraAttributes={"minValue": "2026-06-01", "maxValue": "2026-01-01"},
+                    ),
+                    Variable(
+                        variableName="VSDAT_DMY",
+                        variableType="Date DMY",
+                        extraAttributes={"minValue": "25-05-2026", "maxValue": "10-05-2026"},
+                    ),
+                ],
+            )
+        ]
+    )
+    temp_errors = "\n".join(validate(temporal_dd))
+    assert "VSDAT" in temp_errors
+    assert "VSDAT_DMY" in temp_errors
+
+    # Form automatically unions itemGroups variables into Form.variables, while duplicate ItemGroup/CodeList OIDs are flagged
+    auto_union_form = Form(
+        formKey="AE",
+        variables=[Variable(variableName="AETERM")],
+        itemGroups=[
+            ItemGroup(
+                oid="IG.AE.1",
+                name="AE 1",
+                variables=[Variable(variableName="AETERM"), Variable(variableName="AESEV")],
+            ),
+            ItemGroup(
+                oid="IG.AE.1",
+                name="AE Dup OID",
+                variables=[],
+            ),
+        ],
+    )
+    assert [v.variableName for v in auto_union_form.variables] == ["AETERM", "AESEV"]
+
+    inv_struct_dd = DataDictionary(
+        forms=[auto_union_form],
+        referenceItemGroups=[
+            ItemGroup(oid="IG.REF", name="Ref 1", variables=[]),
+            ItemGroup(oid="IG.REF", name="Ref Dup", variables=[]),
+        ],
+        codeLists=[
+            CodeList(
+                oid="CL.YN",
+                name="YesNo",
+                choices=[Choice(choiceValue="Y", choiceText="Yes")],
+            ),
+            CodeList(
+                oid="CL.YN",
+                name="YesNo Dup",
+                choices=[Choice(choiceValue="N", choiceText="No")],
+            ),
+        ],
+    )
+    struct_errors = "\n".join(validate(inv_struct_dd))
+    assert "IG.AE.1" in struct_errors
+    assert "IG.REF" in struct_errors
+    assert "CL.YN" in struct_errors
