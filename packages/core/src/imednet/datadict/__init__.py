@@ -1,3 +1,4 @@
+# pylint: disable=duplicate-code
 """iMednet Data Dictionary module.
 
 Provides canonical modeling, 4-file CSV loading, live SDK extraction,
@@ -49,8 +50,12 @@ from .exchange import (
     OdmItemData,
     OdmItemGroupData,
     OdmLocation,
+    OdmMetaDataVersion,
+    OdmMetaDataVersionInclude,
     OdmMetaDataVersionRef,
     OdmReferenceData,
+    OdmSignature,
+    OdmSignatureDef,
     OdmStudyEventData,
     OdmSubjectData,
     OdmUser,
@@ -78,10 +83,13 @@ from .logic import (
     validate_regex_pattern,
 )
 from .models import (
+    Alias,
     BusinessLogicRule,
     Choice,
+    CodeList,
     DataDictionary,
     Form,
+    ItemGroup,
     Metadata,
     Variable,
 )
@@ -97,8 +105,10 @@ from .normalize import (
 from .schema import get_schema, validate
 
 __all__ = [
+    "Alias",
     "BusinessLogicRule",
     "Choice",
+    "CodeList",
     "DataDictionary",
     "DatasetJsonBundle",
     "DatasetJsonColumn",
@@ -113,6 +123,7 @@ __all__ = [
     "ExtractedCondition",
     "ExtractedRuleMetadata",
     "Form",
+    "ItemGroup",
     "LogicEvaluationReport",
     "LogicTreeEvaluator",
     "Metadata",
@@ -126,8 +137,12 @@ __all__ = [
     "OdmItemData",
     "OdmItemGroupData",
     "OdmLocation",
+    "OdmMetaDataVersion",
+    "OdmMetaDataVersionInclude",
     "OdmMetaDataVersionRef",
     "OdmReferenceData",
+    "OdmSignature",
+    "OdmSignatureDef",
     "OdmStudyEventData",
     "OdmSubjectData",
     "OdmUser",

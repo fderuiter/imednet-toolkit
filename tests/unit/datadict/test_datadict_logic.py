@@ -135,3 +135,85 @@ def test_parse_logic_xml_non_rule_root_tag_preserved() -> None:
     assert result is not None
     assert "editCheck" in result
     assert result["editCheck"]["message"] == "Value out of range"
+
+
+def test_extract_variable_constraints_and_normalize_bounds_temporal_and_severity() -> None:
+    """extract_variable_constraints and normalize_variable_bounds parse temporal bounds (ISO, MDY, DMY) and preserve Hard vs Soft severity."""
+    from imednet.datadict.logic import extract_variable_constraints
+    from imednet.datadict.models import Form, Variable
+    from imednet.datadict.normalize import normalize_variable_bounds
+
+    # 1. Hard vs Soft bounds via normalize_variable_bounds
+    soft_bounds = normalize_variable_bounds({"softMin": "01-15-2026", "softMax": "12-31-2026"})
+    assert soft_bounds == [
+        {"comparator": "GE", "softHard": "Soft", "checkValue": "01-15-2026"},
+        {"comparator": "LE", "softHard": "Soft", "checkValue": "12-31-2026"},
+    ]
+
+    hard_bounds = normalize_variable_bounds({"hardMin": "05-03-2026", "hardMax": "25-11-2026"})
+    assert hard_bounds == [
+        {"comparator": "GE", "softHard": "Hard", "checkValue": "05-03-2026"},
+        {"comparator": "LE", "softHard": "Hard", "checkValue": "25-11-2026"},
+    ]
+
+    override_bounds = normalize_variable_bounds(
+        {
+            "lowerBound": "15-04-2026 08:30",
+            "upperBound": "15-04-2026 18:45",
+            "minBoundSeverity": "Soft",
+            "maxBoundSeverity": "Hard",
+        }
+    )
+    assert override_bounds == [
+        {"comparator": "GE", "softHard": "Soft", "checkValue": "15-04-2026 08:30"},
+        {"comparator": "LE", "softHard": "Hard", "checkValue": "15-04-2026 18:45"},
+    ]
+
+    # 2. extract_variable_constraints extracts temporal bounds (ISO, MDY, DMY) and Soft vs Hard severity
+    form = Form(
+        formKey="ENROLL",
+        variables=[
+            Variable(
+                variableName="ENROLL_DT",
+                variableType="Date",
+                extraAttributes={
+                    "hardMax": "2026-12-31",
+                    "rangeChecks": [
+                        {"comparator": "GE", "softHard": "Soft", "checkValue": "2026-01-01"}
+                    ],
+                },
+            ),
+            Variable(
+                variableName="VISIT_DMY",
+                variableType="Date DMY",
+                extraAttributes={"softMin": "05-03-2026", "hardMax": "25-11-2026"},
+            ),
+            Variable(
+                variableName="DOSE_DTM_DMY",
+                variableType="DateTime DMY",
+                extraAttributes={
+                    "lowerBound": "15-04-2026 08:30",
+                    "upperBound": "15-04-2026 18:45",
+                    "softHard": "Soft",
+                },
+            ),
+        ],
+    )
+    constraints = {var.variableName: extract_variable_constraints(var) for var in form.variables}
+    enroll_c = constraints["ENROLL_DT"]
+    assert enroll_c.min_temporal == "2026-01-01"
+    assert enroll_c.max_temporal == "2026-12-31"
+    assert enroll_c.min_severity == "Soft"
+    assert enroll_c.max_severity == "Hard"
+
+    dmy_c = constraints["VISIT_DMY"]
+    assert dmy_c.min_temporal == "05-03-2026"
+    assert dmy_c.max_temporal == "25-11-2026"
+    assert dmy_c.min_severity == "Soft"
+    assert dmy_c.max_severity == "Hard"
+
+    dtm_c = constraints["DOSE_DTM_DMY"]
+    assert dtm_c.min_temporal == "15-04-2026 08:30"
+    assert dtm_c.max_temporal == "15-04-2026 18:45"
+    assert dtm_c.min_severity == "Soft"
+    assert dtm_c.max_severity == "Soft"

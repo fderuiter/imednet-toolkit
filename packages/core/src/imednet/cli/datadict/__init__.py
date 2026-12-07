@@ -51,6 +51,25 @@ from ..utils import (
 __all__ = ["get_sdk", "setup_parser"]
 
 
+def _is_odm_archive_or_multi_mdv_xml(file_path: Path) -> bool:
+    """Return True when an ODM XML file contains archive containers or multiple MetaDataVersions."""
+    try:
+        root = DefusedET.fromstring(file_path.read_bytes())
+    except (DefusedXmlException, DefusedET.ParseError, OSError):
+        return False
+    if root.tag not in {f"{{{ODM_NS}}}ODM", "ODM"}:
+        return False
+    for child in root:
+        local = child.tag.rsplit("}", 1)[-1].lower()
+        if local in _CLI_ARCHIVE_CONTAINERS:
+            return True
+        if local == "study":
+            mdv_count = sum(1 for sc in child if sc.tag.rsplit("}", 1)[-1] == "MetaDataVersion")
+            if mdv_count > 1:
+                return True
+    return False
+
+
 def _handle_to_odm(args: argparse.Namespace) -> None:
     """Handle `imednet datadict to-odm` command."""
     try:
@@ -59,10 +78,18 @@ def _handle_to_odm(args: argparse.Namespace) -> None:
         if file_path.is_file() and file_path.suffix.lower() == ".json":
             input_text = file_path.read_text(encoding="utf-8")
             raw_payload = json.loads(input_text)
-            if isinstance(raw_payload, dict) and "dataDictionary" in raw_payload:
+            if isinstance(raw_payload, dict) and (
+                "dataDictionary" in raw_payload or "metaDataVersions" in raw_payload
+            ):
                 source_obj = OdmArchive.model_validate(raw_payload)
             else:
                 source_obj = load_offline_schema(args.file)
+        elif (
+            file_path.is_file()
+            and file_path.suffix.lower() == ".xml"
+            and _is_odm_archive_or_multi_mdv_xml(file_path)
+        ):
+            source_obj = load_odm_archive(file_path)
         else:
             source_obj = load_offline_schema(args.file)
     except Exception as exc:
@@ -309,6 +336,8 @@ def _validate_odm_xml_cli_file(
             errors.append(str(exc))
         else:
             errors.extend(validate(archive.data_dictionary, schema=schema_dict))
+            for mdv_entry in getattr(archive, "metadata_versions", ()):
+                errors.extend(validate(mdv_entry.data_dictionary, schema=schema_dict))
     else:
         if odm_ver and odm_ver not in _CLI_ODM_VERSIONS:
             errors.append(f"Invalid ODM/@ODMVersion '{odm_ver}'")
@@ -408,7 +437,7 @@ def _handle_validate(args: argparse.Namespace) -> None:
         errors = _validate_odm_xml_cli_file(file_path, args.file, schema_dict)
     else:
         try:
-            dd = load_offline_schema(args.file)
+            dd = load_offline_schema(args.file, strict=True)
         except Exception as exc:
             errors = [str(exc)]
         else:

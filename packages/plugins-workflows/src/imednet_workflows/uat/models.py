@@ -51,6 +51,8 @@ class UATVariableSpec(UATBaseModel):
     fixed_value: Any | None = None
     min_value: float | None = None
     max_value: float | None = None
+    min_temporal: str | None = None
+    max_temporal: str | None = None
     max_length: int | None = None
     coded_values: list[str] = Field(default_factory=list)
     required: bool = False

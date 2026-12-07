@@ -10,6 +10,7 @@ import re
 import xml.etree.ElementTree as ET  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -31,10 +32,21 @@ from .exchange import (
     OdmFormData,
     OdmItemData,
     OdmItemGroupData,
+    OdmMetaDataVersion,
     OdmReferenceData,
+    OdmSignature,
     OdmSubjectData,
 )
-from .models import BusinessLogicRule, Choice, DataDictionary, Form, Variable
+from .models import (
+    Alias,
+    BusinessLogicRule,
+    Choice,
+    CodeList,
+    DataDictionary,
+    Form,
+    ItemGroup,
+    Variable,
+)
 from .normalize import (
     normalize_form_id,
     normalize_measurement_units,
@@ -46,7 +58,7 @@ ODM_NS = "http://www.cdisc.org/ns/odm/v1.3"
 IMEDNET_NS = "http://www.imednet.com/ns/odm/metadata"
 
 _ROUNDTRIP_VENDOR_VARIABLE_TYPES: frozenset[str] = frozenset(
-    {"Calculation", "Slider", "File", "Descriptive"}
+    {"Calculation", "Slider", "File", "Descriptive", "Date DMY", "DateTime DMY"}
 )
 _PRESERVED_ODM_DATA_TYPES: frozenset[str] = frozenset(
     {
@@ -89,13 +101,84 @@ def _format_odm_yes_no(value: Any, *, default: str = "No") -> str:
     return text
 
 
+def _format_odm_decimal(value: float | int) -> str:
+    """Format an integer or float as an XSD 1.0 ``xs:decimal`` without scientific notation."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    dec = Decimal(str(value))
+    formatted = format(dec, "f")
+    if "." in formatted:
+        formatted = formatted.rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+def _emit_aliases(
+    parent: ET.Element,
+    aliases: Sequence[Alias | dict[str, Any]],
+    *,
+    default_context: str = "CDASH",
+) -> None:
+    """Emit ordered ``<Alias Context="..." Name="..."/>`` child elements."""
+    for alias in aliases:
+        if isinstance(alias, Alias):
+            ctx = alias.context.strip() or default_context
+            name = alias.name.strip()
+        elif isinstance(alias, dict):
+            raw_ctx = alias.get("context")
+            ctx = (
+                str(raw_ctx).strip()
+                if raw_ctx is not None and str(raw_ctx).strip()
+                else default_context
+            )
+            raw_name = alias.get("name")
+            name = str(raw_name).strip() if raw_name is not None else ""
+        else:
+            continue
+        if name:
+            ET.SubElement(parent, f"{{{ODM_NS}}}Alias", {"Context": ctx, "Name": name})
+
+
+def _ordered_form_variables(form: Form) -> list[Variable]:
+    """Return deterministic ordered variables on *form*, preserving multi-group union order."""
+    if not form.itemGroups:
+        return sorted(
+            form.variables,
+            key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName),
+        )
+    by_name: dict[str, Variable] = {v.variableName: v for v in form.variables}
+    ordered: list[Variable] = []
+    seen: set[str] = set()
+    sorted_igs = sorted(
+        form.itemGroups,
+        key=lambda ig: _sort_key_int_then_str(ig.orderNumber, ig.oid),
+    )
+    for ig in sorted_igs:
+        sorted_ig_vars = sorted(
+            ig.variables,
+            key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName),
+        )
+        for ig_var in sorted_ig_vars:
+            if ig_var.variableName not in seen:
+                seen.add(ig_var.variableName)
+                ordered.append(by_name.get(ig_var.variableName, ig_var))
+    for direct_var in sorted(
+        form.variables,
+        key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName),
+    ):
+        if direct_var.variableName not in seen:
+            seen.add(direct_var.variableName)
+            ordered.append(direct_var)
+    return ordered
+
+
 def sort_data_dictionary(datadict: DataDictionary) -> DataDictionary:
     """Return a deep copy of DataDictionary with deterministic ordering.
 
     Ordering guarantees:
     - Forms sorted by formKey.
-    - Variables on each form sorted by sequence, then variableName.
-    - Choices on each variable sorted by position, then choiceValue.
+    - ItemGroups on each form sorted by orderNumber, then oid; variables sorted within each group.
+    - Variables on each form ordered as the union across sorted ItemGroups (or sequence, then variableName).
+    - Choices on each variable and CodeList sorted by position, then choiceValue.
     - Business logic rules sorted by sequence, then id.
     """
     sorted_dict = copy.deepcopy(datadict)
@@ -104,8 +187,17 @@ def sort_data_dictionary(datadict: DataDictionary) -> DataDictionary:
     sorted_dict.forms.sort(key=lambda f: f.formKey or "")
 
     for form in sorted_dict.forms:
-        # 2. Sort variables
-        form.variables.sort(key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName))
+        if form.itemGroups:
+            form.itemGroups.sort(key=lambda ig: _sort_key_int_then_str(ig.orderNumber, ig.oid))
+            for ig in form.itemGroups:
+                ig.variables.sort(key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName))
+                for ig_var in ig.variables:
+                    ig_var.choices.sort(
+                        key=lambda c: _sort_key_int_then_str(c.position, c.choiceValue)
+                    )
+            form.variables = _ordered_form_variables(form)
+        else:
+            form.variables.sort(key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName))
         # 3. Sort choices on each variable
         for var in form.variables:
             var.choices.sort(key=lambda c: _sort_key_int_then_str(c.position, c.choiceValue))
@@ -114,7 +206,20 @@ def sort_data_dictionary(datadict: DataDictionary) -> DataDictionary:
             key=lambda r: _sort_key_int_then_str(r.sequence, str(r.id) if r.id is not None else "")
         )
 
-    # 5. Sort unassigned business logic rules
+    # 5. Sort standalone referenceItemGroups and codeLists
+    sorted_dict.referenceItemGroups.sort(
+        key=lambda ig: _sort_key_int_then_str(ig.orderNumber, ig.oid)
+    )
+    for ref_ig in sorted_dict.referenceItemGroups:
+        ref_ig.variables.sort(key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName))
+        for ref_var in ref_ig.variables:
+            ref_var.choices.sort(key=lambda c: _sort_key_int_then_str(c.position, c.choiceValue))
+
+    sorted_dict.codeLists.sort(key=lambda cl: cl.oid or "")
+    for cl in sorted_dict.codeLists:
+        cl.choices.sort(key=lambda c: _sort_key_int_then_str(c.position, c.choiceValue))
+
+    # 6. Sort unassigned business logic rules
     sorted_dict.unassignedBusinessLogic.sort(
         key=lambda r: _sort_key_int_then_str(r.sequence, str(r.id) if r.id is not None else "")
     )
@@ -201,16 +306,18 @@ def _map_to_odm_datatype(
     vt_norm = normalize_variable_type(var_type, precision=precision)
     if not vt_norm:
         return "text", ("RadioButton" if has_choices else None)
+    if vt_norm in ("Date", "Date DMY"):
+        return "date", None
+    if vt_norm in ("DateTime", "DateTime DMY"):
+        return "datetime", None
+    if vt_norm == "Checkbox":
+        return "text", "Checkbox"
     if vt_norm in _ROUNDTRIP_VENDOR_VARIABLE_TYPES:
         return "text", None
     if vt_norm == "Integer":
         return "integer", None
     if vt_norm == "Float":
         return "float", None
-    if vt_norm == "Date":
-        return "date", None
-    if vt_norm == "DateTime":
-        return "datetime", None
     if vt_norm == "Time":
         return "time", None
     if vt_norm == "Boolean":
@@ -263,6 +370,8 @@ def _choices_signature(choices: list[Choice]) -> tuple[Any, ...]:
             c.choiceValue,
             c.choiceText,
             c.position if c.position is not None else idx,
+            c.rank,
+            tuple((a.context, a.name) for a in c.aliases),
             _freeze_value(c.extraAttributes),
             _freeze_value(c.model_extra or {}),
         )
@@ -317,6 +426,8 @@ def _item_def_signature(var: Variable) -> Any:
         ),
         var.format,
         var.precision,
+        var.codeListOid,
+        tuple((a.context, a.name) for a in var.aliases),
         sdtm_sig,
         _freeze_value(normalize_measurement_units(var.extraAttributes)),
         _freeze_value(normalize_variable_bounds(var.extraAttributes)),
@@ -404,18 +515,30 @@ def _allocate_codelist_oid(prefix: str, used_oids: set[str]) -> str:
 def _allocate_codelist_oids(
     sorted_forms: list[Form],
     sorted_vars_by_form: list[list[Variable]],
+    *,
+    explicit_codelists: dict[str, CodeList] | None = None,
 ) -> tuple[dict[tuple[int, int], str], list[tuple[str, str, str, list[Choice]]]]:
     """Allocate shared CL_{variableName} or form-qualified CL.{formKey}.{variableName} OIDs."""
+    explicit_cls = explicit_codelists or {}
+    explicit_matched_occ: dict[tuple[int, int], str] = {}
     cl_sigs_by_var_name: dict[str, set[Any]] = {}
     cl_sig_by_occ: dict[tuple[int, int], tuple[str, tuple[Any, ...]] | None] = {}
     for f_idx, sorted_vars in enumerate(sorted_vars_by_form):
         for v_idx, var in enumerate(sorted_vars):
+            if var.codeListOid and var.codeListOid in explicit_cls:
+                exp_cl = explicit_cls[var.codeListOid]
+                if (exp_cl.externalCodeList and not var.choices) or (
+                    _choices_signature(var.choices) == _choices_signature(exp_cl.choices)
+                ):
+                    explicit_matched_occ[(f_idx, v_idx)] = exp_cl.oid
+                    cl_sig_by_occ[(f_idx, v_idx)] = None
+                    continue
             cl_sig = _codelist_signature(var)
             cl_sig_by_occ[(f_idx, v_idx)] = cl_sig
             cl_sigs_by_var_name.setdefault(var.variableName, set()).add(cl_sig)
 
     divergent_cl_names = {v_name for v_name, sigs in cl_sigs_by_var_name.items() if len(sigs) > 1}
-    used_cl_oids: set[str] = set()
+    used_cl_oids: set[str] = set(explicit_cls.keys())
     unscoped_cl_by_name: dict[str, str] = {}
     scoped_cl_by_group: dict[tuple[str, str, Any], str] = {}
 
@@ -432,11 +555,13 @@ def _allocate_codelist_oids(
                     used_cl_oids,
                 )
 
-    cl_oid_by_occ: dict[tuple[int, int], str] = {}
-    emitted_codelists: set[str] = set()
+    cl_oid_by_occ: dict[tuple[int, int], str] = dict(explicit_matched_occ)
+    emitted_codelists: set[str] = set(explicit_cls.keys())
     codelist_elements: list[tuple[str, str, str, list[Choice]]] = []
     for f_idx, form in enumerate(sorted_forms):
         for v_idx, var in enumerate(sorted_vars_by_form[f_idx]):
+            if (f_idx, v_idx) in explicit_matched_occ:
+                continue
             cl_sig = cl_sig_by_occ[(f_idx, v_idx)]
             if cl_sig is None:
                 continue
@@ -470,10 +595,7 @@ def _allocate_item_oids(
     sorted_forms: list[Form],
 ) -> tuple[list[list[Variable]], dict[tuple[int, int], str], dict[str, list[str]]]:
     """Allocate globally unique ODM ItemDef OIDs across unscoped and form-scoped variables."""
-    sorted_vars_by_form: list[list[Variable]] = [
-        sorted(f.variables, key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName))
-        for f in sorted_forms
-    ]
+    sorted_vars_by_form: list[list[Variable]] = [_ordered_form_variables(f) for f in sorted_forms]
 
     sigs_by_var_name: dict[str, set[Any]] = {}
     sig_by_occ: dict[tuple[int, int], Any] = {}
@@ -551,10 +673,9 @@ def _allocate_item_oids(
 
 
 def _collect_study_measurement_units(
-    datadict: DataDictionary,
-    sorted_forms: list[Form],
+    datadicts: Sequence[DataDictionary],
 ) -> list[dict[str, str]]:
-    """Collect deduplicated MeasurementUnit definitions from Study and Variable metadata."""
+    """Collect deduplicated MeasurementUnit definitions across one or more DataDictionaries."""
     units_by_oid: dict[str, dict[str, str]] = {}
     ordered_units: list[dict[str, str]] = []
 
@@ -564,50 +685,75 @@ def _collect_study_measurement_units(
             units_by_oid[oid] = unit_dict
             ordered_units.append(unit_dict)
 
-    for u in normalize_measurement_units(datadict.metadata.extraAttributes):
-        _register(u)
+    def _register_var_units(var: Variable) -> None:
+        for u in normalize_measurement_units(var.extraAttributes):
+            _register(u)
+        for rc in normalize_variable_bounds(var.extraAttributes):
+            if rc_mu := rc.get("measurementUnitOid"):
+                rc_oid = str(rc_mu).strip()
+                if rc_oid:
+                    _register({"oid": rc_oid, "name": rc_oid, "symbol": rc_oid})
 
-    for form in sorted_forms:
-        sorted_vars = sorted(
-            form.variables, key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName)
-        )
-        for var in sorted_vars:
-            for u in normalize_measurement_units(var.extraAttributes):
-                _register(u)
-            for rc in normalize_variable_bounds(var.extraAttributes):
-                if rc_mu := rc.get("measurementUnitOid"):
-                    rc_oid = str(rc_mu).strip()
-                    if rc_oid:
-                        _register({"oid": rc_oid, "name": rc_oid, "symbol": rc_oid})
+    for dd in datadicts:
+        for u in normalize_measurement_units(dd.metadata.extraAttributes):
+            _register(u)
+
+        for form in sorted(dd.forms, key=lambda f: f.formKey or ""):
+            for var in _ordered_form_variables(form):
+                _register_var_units(var)
+            for ig in form.itemGroups:
+                for ig_var in ig.variables:
+                    _register_var_units(ig_var)
+
+        for ref_ig in sorted(
+            dd.referenceItemGroups,
+            key=lambda ig: _sort_key_int_then_str(ig.orderNumber, ig.oid),
+        ):
+            for ref_var in sorted(
+                ref_ig.variables,
+                key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName),
+            ):
+                _register_var_units(ref_var)
 
     return ordered_units
 
 
-def _emit_protocol_and_visits(mdv_elem: ET.Element, extra_meta: dict[str, Any]) -> None:
+def _emit_protocol_and_visits(
+    mdv_elem: ET.Element,
+    extra_meta: dict[str, Any],
+    *,
+    protocol_aliases: Sequence[Alias] = (),
+    allowed_protocol: bool | None = None,
+    allowed_se_oids: set[str] | None = None,
+) -> None:
     """Emit Protocol and StudyEventDef elements into MetaDataVersion if present."""
     proto = extra_meta.get("protocol")
-    if isinstance(proto, dict):
+    if allowed_protocol is not False and (isinstance(proto, dict) or protocol_aliases):
         proto_elem = ET.SubElement(mdv_elem, f"{{{ODM_NS}}}Protocol")
-        if proto_desc := proto.get("description"):
-            desc_elem = ET.SubElement(proto_elem, f"{{{ODM_NS}}}Description")
-            tt_desc = ET.SubElement(desc_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
-            tt_desc.text = str(proto_desc)
-        se_refs = proto.get("studyEventRefs")
-        if isinstance(se_refs, list):
-            for idx, se_ref in enumerate(se_refs, 1):
-                if not isinstance(se_ref, dict):
-                    continue
-                se_oid = str(se_ref.get("studyEventOid") or "").strip()
-                if not se_oid:
-                    continue
-                ref_attribs: dict[str, str] = {
-                    "StudyEventOID": se_oid,
-                    "OrderNumber": str(se_ref.get("orderNumber", idx)),
-                    "Mandatory": _format_odm_yes_no(se_ref.get("mandatory"), default="No"),
-                }
-                if cond_oid := se_ref.get("collectionExceptionConditionOid"):
-                    ref_attribs["CollectionExceptionConditionOID"] = str(cond_oid)
-                ET.SubElement(proto_elem, f"{{{ODM_NS}}}StudyEventRef", ref_attribs)
+        if isinstance(proto, dict):
+            if proto_desc := proto.get("description"):
+                desc_elem = ET.SubElement(proto_elem, f"{{{ODM_NS}}}Description")
+                tt_desc = ET.SubElement(
+                    desc_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"}
+                )
+                tt_desc.text = str(proto_desc)
+            se_refs = proto.get("studyEventRefs")
+            if isinstance(se_refs, list):
+                for idx, se_ref in enumerate(se_refs, 1):
+                    if not isinstance(se_ref, dict):
+                        continue
+                    se_oid = str(se_ref.get("studyEventOid") or "").strip()
+                    if not se_oid:
+                        continue
+                    ref_attribs: dict[str, str] = {
+                        "StudyEventOID": se_oid,
+                        "OrderNumber": str(se_ref.get("orderNumber", idx)),
+                        "Mandatory": _format_odm_yes_no(se_ref.get("mandatory"), default="No"),
+                    }
+                    if cond_oid := se_ref.get("collectionExceptionConditionOid"):
+                        ref_attribs["CollectionExceptionConditionOID"] = str(cond_oid)
+                    ET.SubElement(proto_elem, f"{{{ODM_NS}}}StudyEventRef", ref_attribs)
+        _emit_aliases(proto_elem, protocol_aliases)
 
     visits = extra_meta.get("visits")
     if isinstance(visits, list):
@@ -616,6 +762,8 @@ def _emit_protocol_and_visits(mdv_elem: ET.Element, extra_meta: dict[str, Any]) 
                 continue
             v_oid = str(visit.get("oid") or "").strip()
             if not v_oid:
+                continue
+            if allowed_se_oids is not None and v_oid not in allowed_se_oids:
                 continue
             se_attribs: dict[str, str] = {
                 "OID": v_oid,
@@ -648,6 +796,9 @@ def _emit_protocol_and_visits(mdv_elem: ET.Element, extra_meta: dict[str, Any]) 
                     if f_cond := vf.get("collectionExceptionConditionOid"):
                         fr_attribs["CollectionExceptionConditionOID"] = str(f_cond)
                     ET.SubElement(se_elem, f"{{{ODM_NS}}}FormRef", fr_attribs)
+            v_aliases = visit.get("aliases")
+            if isinstance(v_aliases, list):
+                _emit_aliases(se_elem, v_aliases)
 
 
 def _emit_native_odm_rules(
@@ -656,6 +807,8 @@ def _emit_native_odm_rules(
     target_tag: str,
     seen_oids: set[tuple[str, str]],
     used_cond_oids: set[str],
+    *,
+    allowed_oids: set[str] | None = None,
 ) -> None:
     """Emit native ODM ConditionDef or MethodDef elements for ``target_tag``."""
     for _, rule in scoped_rules:
@@ -665,6 +818,8 @@ def _emit_native_odm_rules(
             continue
         r_oid = str(rule.id).strip()
         if not r_oid or (target_tag, r_oid) in seen_oids:
+            continue
+        if allowed_oids is not None and r_oid not in allowed_oids:
             continue
         seen_oids.add((target_tag, r_oid))
         if target_tag == "ConditionDef":
@@ -703,35 +858,31 @@ def _emit_native_odm_rules(
                 if body := expr.get("expression"):
                     fe_elem.text = str(body)
 
-        aliases = logic.get("aliases") or rule.extraAttributes.get("aliases")
+        aliases = rule.aliases or logic.get("aliases") or rule.extraAttributes.get("aliases")
         if isinstance(aliases, list):
-            for alias in aliases:
-                if not isinstance(alias, dict):
-                    continue
-                a_name = alias.get("name")
-                if not a_name or not str(a_name).strip():
-                    continue
-                a_ctx = alias.get("context")
-                ctx_str = (
-                    str(a_ctx).strip() if a_ctx is not None and str(a_ctx).strip() else "CDISC"
-                )
-                ET.SubElement(
-                    rule_elem,
-                    f"{{{ODM_NS}}}Alias",
-                    {"Context": ctx_str, "Name": str(a_name).strip()},
-                )
+            _emit_aliases(rule_elem, aliases, default_context="CDISC")
 
 
 def _emit_formal_rules(
     mdv_elem: ET.Element,
     scoped_rules: list[tuple[str | None, BusinessLogicRule]],
+    *,
+    allowed_condition_oids: set[str] | None = None,
+    allowed_method_oids: set[str] | None = None,
 ) -> None:
     """Emit ODM ConditionDef (all sources) followed by MethodDef elements."""
     seen_oids: set[tuple[str, str]] = set()
     used_cond_oids: set[str] = set()
 
     # Pass 1: Standard ODM ConditionDef rules
-    _emit_native_odm_rules(mdv_elem, scoped_rules, "ConditionDef", seen_oids, used_cond_oids)
+    _emit_native_odm_rules(
+        mdv_elem,
+        scoped_rules,
+        "ConditionDef",
+        seen_oids,
+        used_cond_oids,
+        allowed_oids=allowed_condition_oids,
+    )
 
     # Pass 2: iMednet / CSV business logic rules (Form, Workflow, Query, Approval, Required, etc.)
     auto_idx = 1
@@ -749,6 +900,8 @@ def _emit_formal_rules(
             auto_idx += 1
         else:
             cond_oid = candidate_oid
+        if allowed_condition_oids is not None and cond_oid not in allowed_condition_oids:
+            continue
         used_cond_oids.add(cond_oid)
 
         cond_attribs: dict[str, str] = {
@@ -797,9 +950,18 @@ def _emit_formal_rules(
                 {"Context": "imednet:logicJson"},
             )
             fe_json.text = json.dumps(rule.logic, sort_keys=True)
+        if rule.aliases:
+            _emit_aliases(cond_elem, rule.aliases)
 
     # Pass 3: Standard ODM MethodDef rules (always after all ConditionDef elements)
-    _emit_native_odm_rules(mdv_elem, scoped_rules, "MethodDef", seen_oids, used_cond_oids)
+    _emit_native_odm_rules(
+        mdv_elem,
+        scoped_rules,
+        "MethodDef",
+        seen_oids,
+        used_cond_oids,
+        allowed_oids=allowed_method_oids,
+    )
 
 
 def _scan_annotations_into_flag_codelists(
@@ -863,6 +1025,7 @@ def _collect_referenced_archive_defs(
     ref_ig_items: dict[str, set[str]] = {}
 
     for ref in reference_data:
+        _scan_annotations_into_flag_codelists(ref.annotations, flag_codelists)
         _scan_item_groups_into_archive_defs(ref.item_groups, flag_codelists, ref_ig_items)
 
     for clin in clinical_data:
@@ -1024,6 +1187,69 @@ def _build_audit_record_elem(
     return ar_elem
 
 
+def _build_signature_elem(
+    parent: ET.Element,
+    sig: OdmSignature,
+    *,
+    used_xml_ids: set[str],
+    preallocated_id: str | None = None,
+    sig_id_remap: dict[str, str] | None = None,
+    pool_sig_ids: set[str] | None = None,
+) -> ET.Element:
+    attribs: dict[str, str] = {}
+    if preallocated_id:
+        used_xml_ids.add(preallocated_id)
+        attribs["ID"] = preallocated_id
+    elif sig.id:
+        resolved_id = _allocate_unique_xml_id(sig.id, used_xml_ids)
+        attribs["ID"] = resolved_id
+        if sig_id_remap is not None and (not pool_sig_ids or sig.id not in pool_sig_ids):
+            sig_id_remap[sig.id] = resolved_id
+
+    sig_elem = ET.SubElement(parent, f"{{{ODM_NS}}}Signature", attribs)
+    ET.SubElement(sig_elem, f"{{{ODM_NS}}}UserRef", {"UserOID": sig.user_oid})
+    ET.SubElement(sig_elem, f"{{{ODM_NS}}}LocationRef", {"LocationOID": sig.location_oid})
+    ET.SubElement(sig_elem, f"{{{ODM_NS}}}SignatureRef", {"SignatureOID": sig.signature_oid})
+    dt_elem = ET.SubElement(sig_elem, f"{{{ODM_NS}}}DateTimeStamp")
+    dt_elem.text = sig.datetime_stamp
+    if sig.crypto_binding_manifest is not None and sig.crypto_binding_manifest != "":
+        cbm_elem = ET.SubElement(sig_elem, f"{{{ODM_NS}}}CryptoBindingManifest")
+        cbm_elem.text = sig.crypto_binding_manifest
+    return sig_elem
+
+
+def _resolve_signature_id_attr(
+    sig_id: str | None,
+    inline_sig: OdmSignature | None,
+    *,
+    used_xml_ids: set[str],
+    known_target_xml_ids: set[str] | None,
+    sig_id_remap: dict[str, str] | None,
+    pool_sig_ids: set[str] | None,
+) -> tuple[str | None, str | None]:
+    """Pre-allocate inline Signature/@ID if needed and resolve @SignatureID IDREF."""
+    inline_sig_id: str | None = None
+    if inline_sig is not None and inline_sig.id:
+        inline_sig_id = _allocate_unique_xml_id(inline_sig.id, used_xml_ids)
+        if sig_id_remap is not None and (not pool_sig_ids or inline_sig.id not in pool_sig_ids):
+            sig_id_remap[inline_sig.id] = inline_sig_id
+
+    resolved_sig_ref: str | None = None
+    if sig_id:
+        valid_idrefs = (
+            used_xml_ids if known_target_xml_ids is None else (used_xml_ids | known_target_xml_ids)
+        )
+        if inline_sig is not None and inline_sig.id == sig_id and inline_sig_id:
+            candidate = inline_sig_id
+        elif sig_id_remap is not None and sig_id in sig_id_remap:
+            candidate = sig_id_remap[sig_id]
+        else:
+            candidate = sig_id
+        if candidate in valid_idrefs:
+            resolved_sig_ref = candidate
+    return inline_sig_id, resolved_sig_ref
+
+
 def _build_annotation_elem(
     parent: ET.Element,
     ann: OdmAnnotation,
@@ -1086,8 +1312,10 @@ def _build_item_data_elem(
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
     audit_id_remap: dict[str, str] | None = None,
+    sig_id_remap: dict[str, str] | None = None,
     ann_id_remap: dict[str, str] | None = None,
     pool_audit_ids: set[str] | None = None,
+    pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1123,6 +1351,15 @@ def _build_item_data_elem(
         ):
             audit_id_remap[item.audit_record.id] = inline_ar_id
 
+    inline_sig_id, resolved_sig_ref = _resolve_signature_id_attr(
+        item.signature_id,
+        item.signature,
+        used_xml_ids=used_xml_ids,
+        known_target_xml_ids=known_target_xml_ids,
+        sig_id_remap=sig_id_remap,
+        pool_sig_ids=pool_sig_ids,
+    )
+
     inline_ann_ids: list[str | None] = []
     local_ann_map: dict[str, str] = {}
     for ann in item.annotations:
@@ -1152,6 +1389,9 @@ def _build_item_data_elem(
         if resolved_ar_ref in valid_idrefs:
             attribs["AuditRecordID"] = resolved_ar_ref
 
+    if resolved_sig_ref:
+        attribs["SignatureID"] = resolved_sig_ref
+
     if item.annotation_id:
         if item.annotation_id in local_ann_map:
             resolved_ann_ref = local_ann_map[item.annotation_id]
@@ -1173,6 +1413,15 @@ def _build_item_data_elem(
             pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
+        )
+    if item.signature is not None:
+        _build_signature_elem(
+            id_elem,
+            item.signature,
+            used_xml_ids=used_xml_ids,
+            preallocated_id=inline_sig_id,
+            sig_id_remap=sig_id_remap,
+            pool_sig_ids=pool_sig_ids,
         )
     if item.measurement_unit_oid:
         ET.SubElement(
@@ -1203,8 +1452,10 @@ def _build_item_group_data_elem(
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
     audit_id_remap: dict[str, str] | None = None,
+    sig_id_remap: dict[str, str] | None = None,
     ann_id_remap: dict[str, str] | None = None,
     pool_audit_ids: set[str] | None = None,
+    pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1218,6 +1469,16 @@ def _build_item_group_data_elem(
         and ig.transaction_type
     ):
         attribs["TransactionType"] = ig.transaction_type
+    inline_sig_id, resolved_sig_ref = _resolve_signature_id_attr(
+        ig.signature_id,
+        ig.signature,
+        used_xml_ids=used_xml_ids,
+        known_target_xml_ids=known_target_xml_ids,
+        sig_id_remap=sig_id_remap,
+        pool_sig_ids=pool_sig_ids,
+    )
+    if resolved_sig_ref:
+        attribs["SignatureID"] = resolved_sig_ref
     ig_elem = ET.SubElement(parent, f"{{{ODM_NS}}}ItemGroupData", attribs)
     if ig.audit_record is not None:
         _build_audit_record_elem(
@@ -1228,6 +1489,15 @@ def _build_item_group_data_elem(
             pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
+        )
+    if ig.signature is not None:
+        _build_signature_elem(
+            ig_elem,
+            ig.signature,
+            used_xml_ids=used_xml_ids,
+            preallocated_id=inline_sig_id,
+            sig_id_remap=sig_id_remap,
+            pool_sig_ids=pool_sig_ids,
         )
     for ann in ig.annotations:
         _build_annotation_elem(
@@ -1248,8 +1518,10 @@ def _build_item_group_data_elem(
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
             audit_id_remap=audit_id_remap,
+            sig_id_remap=sig_id_remap,
             ann_id_remap=ann_id_remap,
             pool_audit_ids=pool_audit_ids,
+            pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
@@ -1266,8 +1538,10 @@ def _build_form_data_elem(
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
     audit_id_remap: dict[str, str] | None = None,
+    sig_id_remap: dict[str, str] | None = None,
     ann_id_remap: dict[str, str] | None = None,
     pool_audit_ids: set[str] | None = None,
+    pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1281,6 +1555,16 @@ def _build_form_data_elem(
         and fd.transaction_type
     ):
         attribs["TransactionType"] = fd.transaction_type
+    inline_sig_id, resolved_sig_ref = _resolve_signature_id_attr(
+        fd.signature_id,
+        fd.signature,
+        used_xml_ids=used_xml_ids,
+        known_target_xml_ids=known_target_xml_ids,
+        sig_id_remap=sig_id_remap,
+        pool_sig_ids=pool_sig_ids,
+    )
+    if resolved_sig_ref:
+        attribs["SignatureID"] = resolved_sig_ref
     fd_elem = ET.SubElement(parent, f"{{{ODM_NS}}}FormData", attribs)
     if fd.audit_record is not None:
         _build_audit_record_elem(
@@ -1291,6 +1575,15 @@ def _build_form_data_elem(
             pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
+        )
+    if fd.signature is not None:
+        _build_signature_elem(
+            fd_elem,
+            fd.signature,
+            used_xml_ids=used_xml_ids,
+            preallocated_id=inline_sig_id,
+            sig_id_remap=sig_id_remap,
+            pool_sig_ids=pool_sig_ids,
         )
     for ann in fd.annotations:
         _build_annotation_elem(
@@ -1311,8 +1604,10 @@ def _build_form_data_elem(
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
             audit_id_remap=audit_id_remap,
+            sig_id_remap=sig_id_remap,
             ann_id_remap=ann_id_remap,
             pool_audit_ids=pool_audit_ids,
+            pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
@@ -1328,8 +1623,10 @@ def _build_subject_data_elem(
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
     audit_id_remap: dict[str, str] | None = None,
+    sig_id_remap: dict[str, str] | None = None,
     ann_id_remap: dict[str, str] | None = None,
     pool_audit_ids: set[str] | None = None,
+    pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1341,6 +1638,16 @@ def _build_subject_data_elem(
         and subj.transaction_type
     ):
         attribs["TransactionType"] = subj.transaction_type
+    inline_subj_sig_id, resolved_subj_sig_ref = _resolve_signature_id_attr(
+        subj.signature_id,
+        subj.signature,
+        used_xml_ids=used_xml_ids,
+        known_target_xml_ids=known_target_xml_ids,
+        sig_id_remap=sig_id_remap,
+        pool_sig_ids=pool_sig_ids,
+    )
+    if resolved_subj_sig_ref:
+        attribs["SignatureID"] = resolved_subj_sig_ref
     subj_elem = ET.Element(f"{{{ODM_NS}}}SubjectData", attribs)
     if subj.audit_record is not None:
         _build_audit_record_elem(
@@ -1351,6 +1658,15 @@ def _build_subject_data_elem(
             pool_audit_ids=pool_audit_ids,
             mask_phi=mask_phi,
             registry=registry,
+        )
+    if subj.signature is not None:
+        _build_signature_elem(
+            subj_elem,
+            subj.signature,
+            used_xml_ids=used_xml_ids,
+            preallocated_id=inline_subj_sig_id,
+            sig_id_remap=sig_id_remap,
+            pool_sig_ids=pool_sig_ids,
         )
     if subj.investigator_user_oid:
         ET.SubElement(
@@ -1385,6 +1701,16 @@ def _build_subject_data_elem(
             and se.transaction_type
         ):
             se_attribs["TransactionType"] = se.transaction_type
+        inline_se_sig_id, resolved_se_sig_ref = _resolve_signature_id_attr(
+            se.signature_id,
+            se.signature,
+            used_xml_ids=used_xml_ids,
+            known_target_xml_ids=known_target_xml_ids,
+            sig_id_remap=sig_id_remap,
+            pool_sig_ids=pool_sig_ids,
+        )
+        if resolved_se_sig_ref:
+            se_attribs["SignatureID"] = resolved_se_sig_ref
         se_elem = ET.SubElement(subj_elem, f"{{{ODM_NS}}}StudyEventData", se_attribs)
         if (
             se.study_event_oid == "SE.UNSCHEDULED"
@@ -1401,6 +1727,15 @@ def _build_subject_data_elem(
                 pool_audit_ids=pool_audit_ids,
                 mask_phi=mask_phi,
                 registry=registry,
+            )
+        if se.signature is not None:
+            _build_signature_elem(
+                se_elem,
+                se.signature,
+                used_xml_ids=used_xml_ids,
+                preallocated_id=inline_se_sig_id,
+                sig_id_remap=sig_id_remap,
+                pool_sig_ids=pool_sig_ids,
             )
         for ann in se.annotations:
             _build_annotation_elem(
@@ -1421,8 +1756,10 @@ def _build_subject_data_elem(
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=known_target_xml_ids,
                 audit_id_remap=audit_id_remap,
+                sig_id_remap=sig_id_remap,
                 ann_id_remap=ann_id_remap,
                 pool_audit_ids=pool_audit_ids,
+                pool_sig_ids=pool_sig_ids,
                 pool_ann_ids=pool_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
@@ -1443,8 +1780,10 @@ def _build_subject_data_elem(
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=known_target_xml_ids,
                 audit_id_remap=audit_id_remap,
+                sig_id_remap=sig_id_remap,
                 ann_id_remap=ann_id_remap,
                 pool_audit_ids=pool_audit_ids,
+                pool_sig_ids=pool_sig_ids,
                 pool_ann_ids=pool_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
@@ -1529,6 +1868,17 @@ def _build_admin_data_elem(
                     "EffectiveDate": "1970-01-01",
                 },
             )
+
+    for sig_def in admin.signature_defs:
+        sd_attribs: dict[str, str] = {"OID": sig_def.oid}
+        if sig_def.methodology:
+            sd_attribs["Methodology"] = sig_def.methodology
+        sd_elem = ET.SubElement(admin_elem, f"{{{ODM_NS}}}SignatureDef", sd_attribs)
+        meaning_el = ET.SubElement(sd_elem, f"{{{ODM_NS}}}Meaning")
+        meaning_el.text = sig_def.meaning
+        legal_el = ET.SubElement(sd_elem, f"{{{ODM_NS}}}LegalReason")
+        legal_el.text = sig_def.legal_reason
+
     return admin_elem
 
 
@@ -1538,9 +1888,14 @@ def _build_reference_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
+    preallocated_ar_ids: Sequence[str | None] = (),
+    preallocated_sig_ids: Sequence[str | None] = (),
+    preallocated_ann_ids: Sequence[str | None] = (),
     audit_id_remap: dict[str, str] | None = None,
+    sig_id_remap: dict[str, str] | None = None,
     ann_id_remap: dict[str, str] | None = None,
     pool_audit_ids: set[str] | None = None,
+    pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1561,74 +1916,201 @@ def _build_reference_data_elem(
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
             audit_id_remap=audit_id_remap,
+            sig_id_remap=sig_id_remap,
             ann_id_remap=ann_id_remap,
             pool_audit_ids=pool_audit_ids,
+            pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
         )
+    if ref.audit_records:
+        ars_elem = ET.SubElement(ref_elem, f"{{{ODM_NS}}}AuditRecords")
+        for ar, pre_ar_id in zip(
+            ref.audit_records,
+            preallocated_ar_ids or [None] * len(ref.audit_records),
+            strict=True,
+        ):
+            _build_audit_record_elem(
+                ars_elem,
+                ar,
+                used_xml_ids=used_xml_ids,
+                preallocated_id=pre_ar_id,
+                mask_phi=mask_phi,
+                registry=registry,
+            )
+    if ref.signatures:
+        sigs_elem = ET.SubElement(ref_elem, f"{{{ODM_NS}}}Signatures")
+        for sig, pre_sig_id in zip(
+            ref.signatures,
+            preallocated_sig_ids or [None] * len(ref.signatures),
+            strict=True,
+        ):
+            _build_signature_elem(
+                sigs_elem,
+                sig,
+                used_xml_ids=used_xml_ids,
+                preallocated_id=pre_sig_id,
+            )
+    if ref.annotations:
+        anns_elem = ET.SubElement(ref_elem, f"{{{ODM_NS}}}Annotations")
+        for ann, pre_ann_id in zip(
+            ref.annotations,
+            preallocated_ann_ids or [None] * len(ref.annotations),
+            strict=True,
+        ):
+            _build_annotation_elem(
+                anns_elem,
+                ann,
+                used_xml_ids=used_xml_ids,
+                preallocated_id=pre_ann_id,
+                allow_remove=allow_remove,
+                mask_phi=mask_phi,
+                registry=registry,
+            )
     return ref_elem
 
 
-def _build_study_metadata_elem(
-    datadict: DataDictionary,
+def _emit_codelist_choices(cl_elem: ET.Element, choices: Sequence[Choice]) -> None:
+    """Emit sorted ``<CodeListItem>`` / ``<EnumeratedItem>`` children onto *cl_elem*."""
+    sorted_choices = sorted(
+        choices, key=lambda c: _sort_key_int_then_str(c.position, c.choiceValue)
+    )
+    for c_idx, choice in enumerate(sorted_choices, 1):
+        pos_str = str(choice.position if choice.position is not None else c_idx)
+        item_attribs: dict[str, str] = {
+            "CodedValue": choice.choiceValue,
+            "OrderNumber": pos_str,
+        }
+        if choice.rank is not None:
+            item_attribs["Rank"] = _format_odm_decimal(choice.rank)
+        if choice.choiceText == choice.choiceValue:
+            enum_child = ET.SubElement(
+                cl_elem,
+                f"{{{ODM_NS}}}EnumeratedItem",
+                item_attribs,
+            )
+            _emit_aliases(enum_child, choice.aliases)
+        else:
+            item_child = ET.SubElement(
+                cl_elem,
+                f"{{{ODM_NS}}}CodeListItem",
+                item_attribs,
+            )
+            decode_elem = ET.SubElement(item_child, f"{{{ODM_NS}}}Decode")
+            tt_child = ET.SubElement(decode_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
+            tt_child.text = choice.choiceText
+            _emit_aliases(item_child, choice.aliases)
+
+
+def _emit_item_ref_elem(
+    ig_elem: ET.Element,
+    var: Variable,
+    item_oid: str,
+    fallback_order: int,
+    referenced_role_codelists: dict[str, list[str]],
+) -> None:
+    """Emit a single ``<ItemRef>`` element onto *ig_elem*."""
+    req_str = str(var.required).strip() if var.required is not None else ""
+    req_lower = req_str.lower()
+    is_yes = req_lower in ("yes", "y", "true", "1")
+    is_no = req_lower in ("no", "n", "false", "0", "")
+    item_ref_attribs: dict[str, str] = {
+        "ItemOID": item_oid,
+        "OrderNumber": str(var.sequence if var.sequence is not None else fallback_order),
+        "Mandatory": "Yes" if is_yes else "No",
+    }
+    if (key_seq := var.extraAttributes.get("keySequence")) is not None and str(key_seq).strip():
+        ks_str = str(key_seq).strip()
+        if ks_str.isascii() and ks_str.isdigit():
+            item_ref_attribs["KeySequence"] = ks_str
+    if (method_oid := var.extraAttributes.get("methodOid")) and str(method_oid).strip():
+        item_ref_attribs["MethodOID"] = str(method_oid).strip()
+    role_val = var.extraAttributes.get("Role") or var.extraAttributes.get("role")
+    if role_val is not None and str(role_val).strip():
+        item_ref_attribs["Role"] = str(role_val).strip()
+    role_cl_oid = var.extraAttributes.get("RoleCodeListOID") or var.extraAttributes.get(
+        "roleCodeListOid"
+    )
+    if role_cl_oid is not None and str(role_cl_oid).strip():
+        clean_role_cl = str(role_cl_oid).strip()
+        item_ref_attribs["RoleCodeListOID"] = clean_role_cl
+        role_bucket = referenced_role_codelists.setdefault(clean_role_cl, [])
+        if role_val is not None and str(role_val).strip():
+            clean_role = str(role_val).strip()
+            if clean_role not in role_bucket:
+                role_bucket.append(clean_role)
+    if (cond_oid := var.extraAttributes.get("collectionExceptionConditionOid")) and str(
+        cond_oid
+    ).strip():
+        item_ref_attribs["CollectionExceptionConditionOID"] = str(cond_oid).strip()
+    if req_str and not is_yes and not is_no:
+        item_ref_attribs[f"{{{IMEDNET_NS}}}RequiredPolicy"] = req_str
+
+    ET.SubElement(ig_elem, f"{{{ODM_NS}}}ItemRef", item_ref_attribs)
+
+
+def _append_meta_data_version_elem(
+    study_elem: ET.Element,
+    mdv: OdmMetaDataVersion,
     *,
-    study_key: str,
-    meta_data_version_oid: str,
-    mdv_name: str,
     extra_event_oids: set[str],
     extra_flag_codelists: dict[str, list[str]],
     extra_ref_ig_items: dict[str, set[str]],
-) -> tuple[ET.Element, dict[str, tuple[str, str | None]]]:
-    """Construct ``<Study>`` with ``<BasicDefinitions>`` and ``<MetaDataVersion>``."""
-    study_name = (
-        getattr(datadict.metadata, "studyName", None)
-        or datadict.metadata.extraAttributes.get("studyName")
-        or study_key
-    )
-    study_description = (
-        getattr(datadict.metadata, "studyDescription", None)
-        or datadict.metadata.extraAttributes.get("studyDescription")
-        or ""
-    )
-    protocol_name = (
-        getattr(datadict.metadata, "protocolName", None)
-        or datadict.metadata.extraAttributes.get("protocolName")
-        or study_key
-    )
-
-    study_elem = ET.Element(f"{{{ODM_NS}}}Study", {"OID": study_key})
-    gv_elem = ET.SubElement(study_elem, f"{{{ODM_NS}}}GlobalVariables")
-    sn_elem = ET.SubElement(gv_elem, f"{{{ODM_NS}}}StudyName")
-    sn_elem.text = str(study_name)
-
-    if study_description:
-        sd_elem = ET.SubElement(gv_elem, f"{{{ODM_NS}}}StudyDescription")
-        sd_elem.text = str(study_description)
-    if protocol_name:
-        on_elem = ET.SubElement(gv_elem, f"{{{ODM_NS}}}ProtocolName")
-        on_elem.text = str(protocol_name)
-
+) -> dict[str, tuple[str, str | None]]:
+    """Append a single ``<MetaDataVersion>`` element to *study_elem* and return ItemOID metadata."""
+    datadict = mdv.data_dictionary
     sorted_forms = sorted(datadict.forms, key=lambda f: f.formKey or "")
 
-    study_units = _collect_study_measurement_units(datadict, sorted_forms)
-    if study_units:
-        bd_elem = ET.SubElement(study_elem, f"{{{ODM_NS}}}BasicDefinitions")
-        for unit in study_units:
-            mu_elem = ET.SubElement(
-                bd_elem,
-                f"{{{ODM_NS}}}MeasurementUnit",
-                {"OID": unit["oid"], "Name": unit["name"]},
-            )
-            sym_elem = ET.SubElement(mu_elem, f"{{{ODM_NS}}}Symbol")
-            tt_sym = ET.SubElement(sym_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
-            tt_sym.text = unit["symbol"]
-
+    mdv_attribs: dict[str, str] = {"OID": mdv.oid, "Name": mdv.name}
+    if mdv.description:
+        mdv_attribs["Description"] = mdv.description
     mdv_elem = ET.SubElement(
         study_elem,
         f"{{{ODM_NS}}}MetaDataVersion",
-        {"OID": meta_data_version_oid, "Name": mdv_name},
+        mdv_attribs,
+    )
+
+    local_defs_raw = (
+        datadict.metadata.extraAttributes.get("odmLocalDefinitions")
+        if mdv.include is not None
+        else None
+    )
+    local_defs = local_defs_raw if isinstance(local_defs_raw, dict) else None
+    if mdv.include is not None:
+        ET.SubElement(
+            mdv_elem,
+            f"{{{ODM_NS}}}Include",
+            {
+                "StudyOID": mdv.include.study_oid,
+                "MetaDataVersionOID": mdv.include.metadata_version_oid,
+            },
+        )
+
+    allowed_protocol: bool | None = (
+        bool(local_defs.get("hasProtocol")) if local_defs is not None else None
+    )
+    allowed_se_oids: set[str] | None = (
+        set(local_defs.get("studyEvents") or []) if local_defs is not None else None
+    )
+    allowed_form_oids: set[str] | None = (
+        set(local_defs.get("forms") or []) if local_defs is not None else None
+    )
+    allowed_ig_oids: set[str] | None = (
+        set(local_defs.get("itemGroups") or []) if local_defs is not None else None
+    )
+    allowed_item_oids: set[str] | None = (
+        set(local_defs.get("items") or []) if local_defs is not None else None
+    )
+    allowed_cl_oids: set[str] | None = (
+        set(local_defs.get("codeLists") or []) if local_defs is not None else None
+    )
+    allowed_cond_oids: set[str] | None = (
+        set(local_defs.get("conditions") or []) if local_defs is not None else None
+    )
+    allowed_meth_oids: set[str] | None = (
+        set(local_defs.get("methods") or []) if local_defs is not None else None
     )
 
     effective_extra_meta = dict(datadict.metadata.extraAttributes)
@@ -1654,6 +2136,8 @@ def _build_study_metadata_elem(
                         "forms": all_form_refs,
                     }
                 )
+                if allowed_se_oids is not None:
+                    allowed_se_oids.add(se_oid)
             effective_extra_meta["visits"] = visits_list
             proto_copy = dict(effective_extra_meta.get("protocol") or {})
             se_refs_copy = [
@@ -1671,138 +2155,403 @@ def _build_study_metadata_elem(
                     )
             proto_copy["studyEventRefs"] = se_refs_copy
             effective_extra_meta["protocol"] = proto_copy
+            if allowed_protocol is False:
+                allowed_protocol = True
 
-    _emit_protocol_and_visits(mdv_elem, effective_extra_meta)
+    _emit_protocol_and_visits(
+        mdv_elem,
+        effective_extra_meta,
+        protocol_aliases=datadict.metadata.aliases,
+        allowed_protocol=allowed_protocol,
+        allowed_se_oids=allowed_se_oids,
+    )
 
-    sorted_vars_by_form, oid_by_occ, referencing_forms_by_oid = _allocate_item_oids(sorted_forms)
-    cl_oid_by_occ, codelist_elements = _allocate_codelist_oids(sorted_forms, sorted_vars_by_form)
+    explicit_cls_by_oid: dict[str, CodeList] = {
+        cl.oid: cl
+        for cl in sorted(datadict.codeLists, key=lambda item: item.oid or "")
+        if cl.oid.strip()
+    }
+    sorted_vars_by_form, oid_by_occ, _ = _allocate_item_oids(sorted_forms)
+    cl_oid_by_occ, codelist_elements = _allocate_codelist_oids(
+        sorted_forms,
+        sorted_vars_by_form,
+        explicit_codelists=explicit_cls_by_oid,
+    )
 
+    used_item_oids: set[str] = set(oid_by_occ.values())
+    used_cl_oids: set[str] = set(explicit_cls_by_oid.keys()) | set(cl_oid_by_occ.values())
+    item_sig_by_oid: dict[str, Any] = {}
+    var_index_by_form_and_name: list[dict[str, int]] = []
     item_meta_by_oid: dict[str, tuple[str, str | None]] = {}
     for f_idx, _form in enumerate(sorted_forms):
+        name_to_idx: dict[str, int] = {}
         for v_idx, var in enumerate(sorted_vars_by_form[f_idx]):
-            item_meta_by_oid[oid_by_occ[(f_idx, v_idx)]] = (var.variableName, var.label)
+            alloc_oid = oid_by_occ[(f_idx, v_idx)]
+            name_to_idx.setdefault(var.variableName, v_idx)
+            item_sig_by_oid.setdefault(alloc_oid, _item_def_signature(var))
+            item_meta_by_oid[alloc_oid] = (var.variableName, var.label)
+        var_index_by_form_and_name.append(name_to_idx)
+
+    def _resolve_codelist_for_aux_var(var: Variable, scope_prefix: str) -> str | None:
+        if var.codeListOid and var.codeListOid in explicit_cls_by_oid:
+            exp_cl = explicit_cls_by_oid[var.codeListOid]
+            if (exp_cl.externalCodeList and not var.choices) or (
+                _choices_signature(var.choices) == _choices_signature(exp_cl.choices)
+            ):
+                return exp_cl.oid
+        if not var.choices:
+            return None
+        cl_sig = _codelist_signature(var)
+        if cl_sig is None:
+            return None
+        cl_dtype, _ = cl_sig
+        for existing_oid, _, existing_dtype, existing_choices in codelist_elements:
+            if existing_dtype == cl_dtype and _choices_signature(
+                existing_choices
+            ) == _choices_signature(var.choices):
+                return existing_oid
+        base_var = var.variableName.strip() or "ITEM"
+        cand_prefix = f"CL.{scope_prefix}.{base_var}" if scope_prefix else f"CL_{base_var}"
+        new_cl_oid = _allocate_codelist_oid(cand_prefix, used_cl_oids)
+        codelist_elements.append((new_cl_oid, f"{base_var} CodeList", cl_dtype, var.choices))
+        return new_cl_oid
 
     # 2. FormDef elements
-    for form in sorted_forms:
-        form_attribs: dict[str, str] = {
-            "OID": form.formKey,
-            "Name": form.formName or form.formKey,
-            "Repeating": _format_odm_yes_no(form.extraAttributes.get("repeating"), default="No"),
-        }
-        if form.formType:
-            form_attribs["FormType"] = form.formType
-        norm_fid = normalize_form_id(form.formId, form_key=form.formKey)
-        if norm_fid is not None:
-            form_attribs[f"{{{IMEDNET_NS}}}FormId"] = str(norm_fid)
+    resolved_igs_by_form: list[list[tuple[ItemGroup, list[tuple[Variable, str, str | None]]]]] = []
+    referencing_groups_by_oid: dict[str, list[tuple[str, str | None]]] = {}
+    queued_item_defs: list[tuple[Variable, str, str, str | None]] = []
+    queued_item_oids: set[str] = set()
 
-        form_elem = ET.SubElement(mdv_elem, f"{{{ODM_NS}}}FormDef", form_attribs)
-        raw_ig_oid = form.extraAttributes.get("itemGroupOID")
-        ig_oid = (
-            raw_ig_oid.strip()
-            if isinstance(raw_ig_oid, str) and raw_ig_oid.strip()
-            else f"IG_{form.formKey}"
-        )
-        ig_ref_attribs: dict[str, str] = {
-            "ItemGroupOID": ig_oid,
-            "OrderNumber": "1",
-            "Mandatory": _format_odm_yes_no(form.extraAttributes.get("mandatory"), default="No"),
-        }
-        if (ig_cond := form.extraAttributes.get("collectionExceptionConditionOid")) and str(
-            ig_cond
-        ).strip():
-            ig_ref_attribs["CollectionExceptionConditionOID"] = str(ig_cond).strip()
-        ET.SubElement(
-            form_elem,
-            f"{{{ODM_NS}}}ItemGroupRef",
-            ig_ref_attribs,
-        )
+    def _queue_item_def(
+        var: Variable,
+        form_key: str,
+        ig_oid: str | None,
+        item_oid: str,
+        cl_oid: str | None,
+    ) -> None:
+        item_meta_by_oid[item_oid] = (var.variableName, var.label)
+        ref_list = referencing_groups_by_oid.setdefault(item_oid, [])
+        pair = (form_key, ig_oid)
+        if pair not in ref_list:
+            ref_list.append(pair)
+        if item_oid not in queued_item_oids:
+            queued_item_oids.add(item_oid)
+            queued_item_defs.append((var, form_key, item_oid, cl_oid))
+
+    for f_idx, form in enumerate(sorted_forms):
+        emit_this_form = allowed_form_oids is None or form.formKey in allowed_form_oids
+        form_elem: ET.Element | None = None
+        if emit_this_form:
+            form_attribs: dict[str, str] = {
+                "OID": form.formKey,
+                "Name": form.formName or form.formKey,
+                "Repeating": _format_odm_yes_no(
+                    form.extraAttributes.get("repeating"), default="No"
+                ),
+            }
+            if form.formType:
+                form_attribs["FormType"] = form.formType
+            if (f_comment := form.extraAttributes.get("comment")) and str(f_comment).strip():
+                form_attribs["Comment"] = str(f_comment).strip()
+            norm_fid = normalize_form_id(form.formId, form_key=form.formKey)
+            if norm_fid is not None:
+                form_attribs[f"{{{IMEDNET_NS}}}FormId"] = str(norm_fid)
+
+            form_elem = ET.SubElement(mdv_elem, f"{{{ODM_NS}}}FormDef", form_attribs)
+            if (f_desc := form.extraAttributes.get("description")) and str(f_desc).strip():
+                desc_elem = ET.SubElement(form_elem, f"{{{ODM_NS}}}Description")
+                tt_desc = ET.SubElement(
+                    desc_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"}
+                )
+                tt_desc.text = str(f_desc)
+
+        form_resolved_igs: list[tuple[ItemGroup, list[tuple[Variable, str, str | None]]]] = []
+        if form.itemGroups:
+            sorted_form_igs = sorted(
+                form.itemGroups,
+                key=lambda ig: _sort_key_int_then_str(ig.orderNumber, ig.oid),
+            )
+            covered_var_names: set[str] = set()
+            for ig_idx, ig in enumerate(sorted_form_igs, 1):
+                if form_elem is not None:
+                    ig_ref_attribs: dict[str, str] = {
+                        "ItemGroupOID": ig.oid,
+                        "OrderNumber": str(
+                            ig.orderNumber if ig.orderNumber is not None else ig_idx
+                        ),
+                        "Mandatory": _format_odm_yes_no(ig.mandatory, default="No"),
+                    }
+                    cond_val = ig.collectionExceptionConditionOid or (
+                        str(form.extraAttributes["collectionExceptionConditionOid"]).strip()
+                        if len(sorted_form_igs) == 1
+                        and form.extraAttributes.get("collectionExceptionConditionOid")
+                        else None
+                    )
+                    if cond_val:
+                        ig_ref_attribs["CollectionExceptionConditionOID"] = cond_val
+                    ET.SubElement(form_elem, f"{{{ODM_NS}}}ItemGroupRef", ig_ref_attribs)
+
+                ig_var_entries: list[tuple[Variable, str, str | None]] = []
+                for ig_var in sorted(
+                    ig.variables,
+                    key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName),
+                ):
+                    covered_var_names.add(ig_var.variableName)
+                    pres_raw = ig_var.extraAttributes.get("itemOID")
+                    pres_oid = pres_raw.strip() if isinstance(pres_raw, str) else ""
+                    mapped_v_idx = var_index_by_form_and_name[f_idx].get(ig_var.variableName)
+                    default_oid = (
+                        oid_by_occ[(f_idx, mapped_v_idx)] if mapped_v_idx is not None else None
+                    )
+                    ig_var_sig = _item_def_signature(ig_var)
+                    if pres_oid and (
+                        pres_oid not in item_sig_by_oid or item_sig_by_oid[pres_oid] == ig_var_sig
+                    ):
+                        resolved_oid = pres_oid
+                        used_item_oids.add(resolved_oid)
+                        item_sig_by_oid[resolved_oid] = ig_var_sig
+                    elif default_oid and item_sig_by_oid.get(default_oid) == ig_var_sig:
+                        resolved_oid = default_oid
+                    else:
+                        resolved_oid = _allocate_scoped_oid(
+                            ig.oid,
+                            ig_var.variableName,
+                            used_item_oids,
+                            set(),
+                        )
+                        item_sig_by_oid[resolved_oid] = ig_var_sig
+
+                    if mapped_v_idx is not None and resolved_oid == default_oid:
+                        resolved_cl_oid = cl_oid_by_occ.get((f_idx, mapped_v_idx))
+                    else:
+                        resolved_cl_oid = _resolve_codelist_for_aux_var(ig_var, ig.oid)
+                    ig_var_entries.append((ig_var, resolved_oid, resolved_cl_oid))
+                    _queue_item_def(ig_var, form.formKey, ig.oid, resolved_oid, resolved_cl_oid)
+                form_resolved_igs.append((ig, ig_var_entries))
+
+            leftover_vars = [
+                (v_idx, var)
+                for v_idx, var in enumerate(sorted_vars_by_form[f_idx])
+                if var.variableName not in covered_var_names
+            ]
+            if leftover_vars:
+                extra_ig_oid = f"IG_{form.formKey}_EXTRA"
+                existing_ig_oids = {ig.oid for ig in sorted_form_igs}
+                suffix = 2
+                while extra_ig_oid in existing_ig_oids:
+                    extra_ig_oid = f"IG_{form.formKey}_EXTRA_{suffix}"
+                    suffix += 1
+                next_order = len(sorted_form_igs) + 1
+                if form_elem is not None:
+                    ET.SubElement(
+                        form_elem,
+                        f"{{{ODM_NS}}}ItemGroupRef",
+                        {
+                            "ItemGroupOID": extra_ig_oid,
+                            "OrderNumber": str(next_order),
+                            "Mandatory": "No",
+                        },
+                    )
+                extra_entries: list[tuple[Variable, str, str | None]] = []
+                for v_idx, var in leftover_vars:
+                    resolved_oid = oid_by_occ[(f_idx, v_idx)]
+                    resolved_cl_oid = cl_oid_by_occ.get((f_idx, v_idx))
+                    extra_entries.append((var, resolved_oid, resolved_cl_oid))
+                    _queue_item_def(var, form.formKey, extra_ig_oid, resolved_oid, resolved_cl_oid)
+                synth_extra_ig = ItemGroup(
+                    oid=extra_ig_oid,
+                    name=f"{form.formName or form.formKey} Extra Details",
+                    repeating=False,
+                    mandatory=False,
+                    orderNumber=next_order,
+                    variables=[var for _, var in leftover_vars],
+                )
+                form_resolved_igs.append((synth_extra_ig, extra_entries))
+        else:
+            raw_ig_oid = form.extraAttributes.get("itemGroupOID")
+            ig_oid = (
+                raw_ig_oid.strip()
+                if isinstance(raw_ig_oid, str) and raw_ig_oid.strip()
+                else f"IG_{form.formKey}"
+            )
+            ig_cond = form.extraAttributes.get("collectionExceptionConditionOid")
+            ig_cond_str = str(ig_cond).strip() if ig_cond and str(ig_cond).strip() else None
+            if form_elem is not None:
+                ig_ref_attribs = {
+                    "ItemGroupOID": ig_oid,
+                    "OrderNumber": "1",
+                    "Mandatory": _format_odm_yes_no(
+                        form.extraAttributes.get("mandatory"), default="No"
+                    ),
+                }
+                if ig_cond_str:
+                    ig_ref_attribs["CollectionExceptionConditionOID"] = ig_cond_str
+                ET.SubElement(
+                    form_elem,
+                    f"{{{ODM_NS}}}ItemGroupRef",
+                    ig_ref_attribs,
+                )
+
+            domain = _extract_sdtm_attr(form, "Domain")
+            sas_dataset = _extract_sdtm_attr(form, "SASDatasetName")
+            purpose = _extract_sdtm_attr(form, "Purpose")
+            if not domain or not sas_dataset or not purpose:
+                for child_var in form.variables:
+                    if not domain:
+                        domain = _extract_sdtm_attr(child_var, "Domain")
+                    if not sas_dataset:
+                        sas_dataset = _extract_sdtm_attr(child_var, "SASDatasetName")
+                    if not purpose:
+                        purpose = _extract_sdtm_attr(child_var, "Purpose")
+                    if domain and sas_dataset and purpose:
+                        break
+
+            is_ref_flag: bool | None = (
+                True
+                if (
+                    ig_oid in extra_ref_ig_items
+                    or _format_odm_yes_no(form.extraAttributes.get("isReferenceData"), default="No")
+                    == "Yes"
+                )
+                else None
+            )
+            synth_ig = ItemGroup(
+                oid=ig_oid,
+                name=f"{form.formName or form.formKey} Details",
+                repeating=(
+                    _format_odm_yes_no(form.extraAttributes.get("repeating"), default="No") == "Yes"
+                ),
+                isReferenceData=is_ref_flag,
+                mandatory=(
+                    _format_odm_yes_no(form.extraAttributes.get("mandatory"), default="No") == "Yes"
+                ),
+                orderNumber=1,
+                sasDatasetName=sas_dataset,
+                domain=domain,
+                origin=_extract_sdtm_attr(form, "Origin"),
+                role=_extract_sdtm_attr(form, "Role"),
+                purpose=purpose,
+                collectionExceptionConditionOid=ig_cond_str,
+                variables=list(sorted_vars_by_form[f_idx]),
+            )
+            flat_entries: list[tuple[Variable, str, str | None]] = []
+            for v_idx, var in enumerate(sorted_vars_by_form[f_idx]):
+                resolved_oid = oid_by_occ[(f_idx, v_idx)]
+                resolved_cl_oid = cl_oid_by_occ.get((f_idx, v_idx))
+                flat_entries.append((var, resolved_oid, resolved_cl_oid))
+                _queue_item_def(var, form.formKey, ig_oid, resolved_oid, resolved_cl_oid)
+            form_resolved_igs.append((synth_ig, flat_entries))
+
+        if form_elem is not None:
+            _emit_aliases(form_elem, form.aliases)
+        resolved_igs_by_form.append(form_resolved_igs)
+
+    # Resolve standalone DataDictionary.referenceItemGroups
+    resolved_standalone_ref_igs: list[tuple[ItemGroup, list[tuple[Variable, str, str | None]]]] = []
+    for ref_ig in sorted(
+        datadict.referenceItemGroups,
+        key=lambda ig: _sort_key_int_then_str(ig.orderNumber, ig.oid),
+    ):
+        ref_entries: list[tuple[Variable, str, str | None]] = []
+        for ref_var in sorted(
+            ref_ig.variables,
+            key=lambda v: _sort_key_int_then_str(v.sequence, v.variableName),
+        ):
+            pres_raw = ref_var.extraAttributes.get("itemOID")
+            pres_oid = pres_raw.strip() if isinstance(pres_raw, str) else ""
+            ref_var_sig = _item_def_signature(ref_var)
+            if pres_oid and (
+                pres_oid not in item_sig_by_oid or item_sig_by_oid[pres_oid] == ref_var_sig
+            ):
+                ref_item_oid = pres_oid
+                used_item_oids.add(ref_item_oid)
+                item_sig_by_oid[ref_item_oid] = ref_var_sig
+            else:
+                matching_existing = next(
+                    (
+                        oid
+                        for oid, sig in item_sig_by_oid.items()
+                        if sig == ref_var_sig
+                        and item_meta_by_oid.get(oid, ("", None))[0] == ref_var.variableName
+                    ),
+                    None,
+                )
+                if matching_existing is not None:
+                    ref_item_oid = matching_existing
+                elif (
+                    ref_var.variableName.strip()
+                    and ref_var.variableName.strip() not in used_item_oids
+                ):
+                    ref_item_oid = _allocate_unscoped_oid(ref_var.variableName, used_item_oids)
+                    item_sig_by_oid[ref_item_oid] = ref_var_sig
+                else:
+                    ref_item_oid = _allocate_scoped_oid(
+                        ref_ig.oid,
+                        ref_var.variableName,
+                        used_item_oids,
+                        set(),
+                    )
+                    item_sig_by_oid[ref_item_oid] = ref_var_sig
+
+            ref_cl_oid = _resolve_codelist_for_aux_var(ref_var, ref_ig.oid)
+            ref_entries.append((ref_var, ref_item_oid, ref_cl_oid))
+            _queue_item_def(ref_var, "", ref_ig.oid, ref_item_oid, ref_cl_oid)
+        resolved_standalone_ref_igs.append((ref_ig, ref_entries))
 
     # 3. ItemGroupDef elements
-    ig_oid_by_form_key: dict[str, str] = {}
     emitted_ig_oids: set[str] = set()
     referenced_role_codelists: dict[str, list[str]] = {}
-    for f_idx, form in enumerate(sorted_forms):
-        raw_ig_oid_val = form.extraAttributes.get("itemGroupOID")
-        ig_oid_val = (
-            raw_ig_oid_val.strip()
-            if isinstance(raw_ig_oid_val, str) and raw_ig_oid_val.strip()
-            else f"IG_{form.formKey}"
-        )
-        ig_oid_by_form_key[form.formKey] = ig_oid_val
-        emitted_ig_oids.add(ig_oid_val)
+
+    def _emit_item_group_def(
+        ig: ItemGroup,
+        var_entries: list[tuple[Variable, str, str | None]],
+    ) -> None:
+        if ig.oid in emitted_ig_oids:
+            return
+        emitted_ig_oids.add(ig.oid)
+        if allowed_ig_oids is not None and ig.oid not in allowed_ig_oids:
+            return
         ig_attribs: dict[str, str] = {
-            "OID": ig_oid_val,
-            "Name": f"{form.formName or form.formKey} Details",
-            "Repeating": _format_odm_yes_no(form.extraAttributes.get("repeating"), default="No"),
+            "OID": ig.oid,
+            "Name": ig.name or ig.oid,
+            "Repeating": _format_odm_yes_no(ig.repeating, default="No"),
         }
-        if (
-            ig_oid_val in extra_ref_ig_items
-            or _format_odm_yes_no(form.extraAttributes.get("isReferenceData"), default="No")
-            == "Yes"
-        ):
+        if ig.isReferenceData is not None:
+            ig_attribs["IsReferenceData"] = _format_odm_yes_no(ig.isReferenceData, default="No")
+        elif ig.oid in extra_ref_ig_items:
             ig_attribs["IsReferenceData"] = "Yes"
-        domain = _extract_sdtm_attr(form, "Domain")
-        sas_dataset = _extract_sdtm_attr(form, "SASDatasetName")
-        purpose = _extract_sdtm_attr(form, "Purpose")
-        if not domain or not sas_dataset or not purpose:
-            for child_var in form.variables:
-                if not domain:
-                    domain = _extract_sdtm_attr(child_var, "Domain")
-                if not sas_dataset:
-                    sas_dataset = _extract_sdtm_attr(child_var, "SASDatasetName")
-                if not purpose:
-                    purpose = _extract_sdtm_attr(child_var, "Purpose")
-                if domain and sas_dataset and purpose:
-                    break
-        if domain:
-            ig_attribs["Domain"] = domain
-        if sas_dataset:
-            ig_attribs["SASDatasetName"] = sas_dataset
-        if purpose:
-            ig_attribs["Purpose"] = purpose
+        if ig.sasDatasetName:
+            ig_attribs["SASDatasetName"] = ig.sasDatasetName
+        if ig.domain:
+            ig_attribs["Domain"] = ig.domain
+        if ig.origin:
+            ig_attribs["Origin"] = ig.origin
+        if ig.role:
+            ig_attribs["Role"] = ig.role
+        if ig.purpose:
+            ig_attribs["Purpose"] = ig.purpose
+        if ig.comment:
+            ig_attribs["Comment"] = ig.comment
 
         ig_elem = ET.SubElement(
             mdv_elem,
             f"{{{ODM_NS}}}ItemGroupDef",
             ig_attribs,
         )
-        sorted_vars = sorted_vars_by_form[f_idx]
-        for v_idx, var in enumerate(sorted_vars):
-            var_idx = v_idx + 1
-            req_str = str(var.required).strip() if var.required is not None else ""
-            req_lower = req_str.lower()
-            is_yes = req_lower in ("yes", "y", "true", "1")
-            is_no = req_lower in ("no", "n", "false", "0", "")
-            item_oid = oid_by_occ[(f_idx, v_idx)]
-            item_ref_attribs: dict[str, str] = {
-                "ItemOID": item_oid,
-                "OrderNumber": str(var.sequence if var.sequence is not None else var_idx),
-                "Mandatory": "Yes" if is_yes else "No",
-            }
-            if (method_oid := var.extraAttributes.get("methodOid")) and str(method_oid).strip():
-                item_ref_attribs["MethodOID"] = str(method_oid).strip()
-            role_val = var.extraAttributes.get("Role") or var.extraAttributes.get("role")
-            if role_val is not None and str(role_val).strip():
-                item_ref_attribs["Role"] = str(role_val).strip()
-            role_cl_oid = var.extraAttributes.get("RoleCodeListOID") or var.extraAttributes.get(
-                "roleCodeListOid"
-            )
-            if role_cl_oid is not None and str(role_cl_oid).strip():
-                clean_role_cl = str(role_cl_oid).strip()
-                item_ref_attribs["RoleCodeListOID"] = clean_role_cl
-                role_bucket = referenced_role_codelists.setdefault(clean_role_cl, [])
-                if role_val is not None and str(role_val).strip():
-                    clean_role = str(role_val).strip()
-                    if clean_role not in role_bucket:
-                        role_bucket.append(clean_role)
-            if (cond_oid := var.extraAttributes.get("collectionExceptionConditionOid")) and str(
-                cond_oid
-            ).strip():
-                item_ref_attribs["CollectionExceptionConditionOID"] = str(cond_oid).strip()
-            if req_str and not is_yes and not is_no:
-                item_ref_attribs[f"{{{IMEDNET_NS}}}RequiredPolicy"] = req_str
+        if ig.description:
+            desc_elem = ET.SubElement(ig_elem, f"{{{ODM_NS}}}Description")
+            tt_desc = ET.SubElement(desc_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
+            tt_desc.text = ig.description
+        for v_idx, (var, item_oid, _) in enumerate(var_entries, 1):
+            _emit_item_ref_elem(ig_elem, var, item_oid, v_idx, referenced_role_codelists)
+        _emit_aliases(ig_elem, ig.aliases)
 
-            ET.SubElement(ig_elem, f"{{{ODM_NS}}}ItemRef", item_ref_attribs)
+    for form_igs in resolved_igs_by_form:
+        for ig, var_entries in form_igs:
+            _emit_item_group_def(ig, var_entries)
+
+    for ref_ig, ref_entries in resolved_standalone_ref_igs:
+        _emit_item_group_def(ref_ig, ref_entries)
 
     extra_ref_item_oids: list[str] = []
     for ref_ig_oid in sorted(extra_ref_ig_items):
@@ -1830,28 +2579,15 @@ def _build_study_metadata_elem(
 
     # 4. ItemDef elements
     emitted_item_defs: set[str] = set()
-    item_def_elements: list[tuple[Variable, str, str, str, str | None]] = []
-    for f_idx, form in enumerate(sorted_forms):
-        sorted_vars = sorted_vars_by_form[f_idx]
-        for v_idx, var in enumerate(sorted_vars):
-            item_oid = oid_by_occ[(f_idx, v_idx)]
-            if item_oid not in emitted_item_defs:
-                emitted_item_defs.add(item_oid)
-                datatype, _ = _map_to_odm_datatype(
-                    var.variableType,
-                    precision=var.precision,
-                    has_choices=bool(var.choices),
-                    extra_attributes=var.extraAttributes,
-                )
-                item_def_elements.append(
-                    (var, form.formKey, item_oid, datatype, cl_oid_by_occ.get((f_idx, v_idx)))
-                )
-
-    for var, form_key, item_oid, datatype, item_cl_oid in item_def_elements:
-        _, control_type = _map_to_odm_datatype(
+    for var, form_key, item_oid, item_cl_oid in queued_item_defs:
+        emitted_item_defs.add(item_oid)
+        if allowed_item_oids is not None and item_oid not in allowed_item_oids:
+            continue
+        has_choices_or_cl = bool(var.choices or item_cl_oid)
+        datatype, control_type = _map_to_odm_datatype(
             var.variableType,
             precision=var.precision,
-            has_choices=bool(var.choices),
+            has_choices=has_choices_or_cl,
             extra_attributes=var.extraAttributes,
         )
         vt_norm = normalize_variable_type(var.variableType, precision=var.precision)
@@ -1868,11 +2604,12 @@ def _build_study_metadata_elem(
             and vt_norm != normalize_variable_type(datatype)
         ):
             vendor_item_attribs[f"{{{IMEDNET_NS}}}VariableType"] = vt_norm
-        ref_forms = referencing_forms_by_oid.get(item_oid, [form_key])
+        ref_groups = referencing_groups_by_oid.get(item_oid, [(form_key, None)])
         if any(
-            _default_unwrapped_name(item_oid, fk, ig_oid_by_form_key.get(fk)) != var.variableName
+            _default_unwrapped_name(item_oid, fk, ig_oid) != var.variableName
             or (fk and var.variableName.startswith((f"{fk}.", f"IT.{fk}.", f"IG_{fk}.")))
-            for fk in ref_forms
+            or (ig_oid and var.variableName.startswith((f"{ig_oid}.",)))
+            for fk, ig_oid in ref_groups
         ):
             vendor_item_attribs[f"{{{IMEDNET_NS}}}VariableName"] = var.variableName
         if var.format is not None and str(var.format).strip():
@@ -1887,6 +2624,20 @@ def _build_study_metadata_elem(
                 item_attribs["SignificantDigits"] = prec_str
             else:
                 vendor_item_attribs[f"{{{IMEDNET_NS}}}Precision"] = prec_str
+        if (ident_val := var.extraAttributes.get("identifier")) is not None:
+            if isinstance(ident_val, bool):
+                if ident_val:
+                    vendor_item_attribs[f"{{{IMEDNET_NS}}}Identifier"] = "y"
+            elif str(ident_val).strip():
+                vendor_item_attribs[f"{{{IMEDNET_NS}}}Identifier"] = str(ident_val).strip()
+        if (branch_val := var.extraAttributes.get("branchingLogic")) is not None and str(
+            branch_val
+        ).strip():
+            vendor_item_attribs[f"{{{IMEDNET_NS}}}BranchingLogic"] = str(branch_val)
+        if (calc_val := var.extraAttributes.get("calculation")) is not None and str(
+            calc_val
+        ).strip():
+            vendor_item_attribs[f"{{{IMEDNET_NS}}}Calculation"] = str(calc_val)
         if control_type:
             item_attribs["ControlType"] = control_type
 
@@ -1959,6 +2710,8 @@ def _build_study_metadata_elem(
                 tt_od = ET.SubElement(od_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
                 tt_od.text = origin_desc
 
+        _emit_aliases(item_elem, var.aliases)
+
     for ref_item_oid in extra_ref_item_oids:
         if ref_item_oid not in emitted_item_defs:
             emitted_item_defs.add(ref_item_oid)
@@ -1971,35 +2724,44 @@ def _build_study_metadata_elem(
 
     # 5. CodeList elements
     emitted_cl_oids: set[str] = set()
-    for cl_oid, cl_name, cl_dtype, choices in codelist_elements:
+    for cl_oid, exp_cl in explicit_cls_by_oid.items():
         emitted_cl_oids.add(cl_oid)
+        if allowed_cl_oids is not None and cl_oid not in allowed_cl_oids:
+            continue
+        cl_attribs: dict[str, str] = {
+            "OID": exp_cl.oid,
+            "Name": exp_cl.name or exp_cl.oid,
+            "DataType": exp_cl.dataType or "text",
+        }
+        if exp_cl.sasFormatName:
+            cl_attribs["SASFormatName"] = exp_cl.sasFormatName
+        cl_elem = ET.SubElement(mdv_elem, f"{{{ODM_NS}}}CodeList", cl_attribs)
+        if exp_cl.description:
+            desc_elem = ET.SubElement(cl_elem, f"{{{ODM_NS}}}Description")
+            tt_desc = ET.SubElement(desc_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
+            tt_desc.text = exp_cl.description
+        _emit_codelist_choices(cl_elem, exp_cl.choices)
+        if exp_cl.externalCodeList:
+            ext_attribs = {
+                k: str(v)
+                for k in ("Dictionary", "Version", "ref", "href")
+                if (v := exp_cl.externalCodeList.get(k)) is not None and str(v).strip()
+            }
+            ET.SubElement(cl_elem, f"{{{ODM_NS}}}ExternalCodeList", ext_attribs)
+        _emit_aliases(cl_elem, exp_cl.aliases)
+
+    for cl_oid, cl_name, cl_dtype, choices in codelist_elements:
+        if cl_oid in emitted_cl_oids:
+            continue
+        emitted_cl_oids.add(cl_oid)
+        if allowed_cl_oids is not None and cl_oid not in allowed_cl_oids:
+            continue
         cl_elem = ET.SubElement(
             mdv_elem,
             f"{{{ODM_NS}}}CodeList",
             {"OID": cl_oid, "Name": cl_name, "DataType": cl_dtype},
         )
-        sorted_choices = sorted(
-            choices, key=lambda c: _sort_key_int_then_str(c.position, c.choiceValue)
-        )
-        for c_idx, choice in enumerate(sorted_choices, 1):
-            pos_str = str(choice.position if choice.position is not None else c_idx)
-            if choice.choiceText == choice.choiceValue:
-                ET.SubElement(
-                    cl_elem,
-                    f"{{{ODM_NS}}}EnumeratedItem",
-                    {"CodedValue": choice.choiceValue, "OrderNumber": pos_str},
-                )
-            else:
-                item_child = ET.SubElement(
-                    cl_elem,
-                    f"{{{ODM_NS}}}CodeListItem",
-                    {"CodedValue": choice.choiceValue, "OrderNumber": pos_str},
-                )
-                decode_elem = ET.SubElement(item_child, f"{{{ODM_NS}}}Decode")
-                tt_child = ET.SubElement(
-                    decode_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"}
-                )
-                tt_child.text = choice.choiceText
+        _emit_codelist_choices(cl_elem, choices)
 
     role_cls = datadict.metadata.extraAttributes.get("roleCodeLists")
     if isinstance(role_cls, list):
@@ -2010,6 +2772,8 @@ def _build_study_metadata_elem(
             if not rcl_oid or rcl_oid in emitted_cl_oids:
                 continue
             emitted_cl_oids.add(rcl_oid)
+            if allowed_cl_oids is not None and rcl_oid not in allowed_cl_oids:
+                continue
             rcl_elem = ET.SubElement(
                 mdv_elem,
                 f"{{{ODM_NS}}}CodeList",
@@ -2049,6 +2813,8 @@ def _build_study_metadata_elem(
         if rcl_oid in emitted_cl_oids:
             continue
         emitted_cl_oids.add(rcl_oid)
+        if allowed_cl_oids is not None and rcl_oid not in allowed_cl_oids:
+            continue
         rcl_elem = ET.SubElement(
             mdv_elem,
             f"{{{ODM_NS}}}CodeList",
@@ -2103,9 +2869,80 @@ def _build_study_metadata_elem(
     for rule in sorted_unassigned_rules:
         scoped_rules.append((None, rule))
     if scoped_rules:
-        _emit_formal_rules(mdv_elem, scoped_rules)
+        _emit_formal_rules(
+            mdv_elem,
+            scoped_rules,
+            allowed_condition_oids=allowed_cond_oids,
+            allowed_method_oids=allowed_meth_oids,
+        )
 
-    return study_elem, item_meta_by_oid
+    return item_meta_by_oid
+
+
+def _build_study_metadata_elem(
+    primary_datadict: DataDictionary,
+    *,
+    study_key: str,
+    mdv_entries: Sequence[OdmMetaDataVersion],
+    extra_events_by_mdv: dict[str, set[str]],
+    extra_flags_by_mdv: dict[str, dict[str, list[str]]],
+    extra_refs_by_mdv: dict[str, dict[str, set[str]]],
+) -> tuple[ET.Element, dict[str, tuple[str, str | None]]]:
+    """Construct ``<Study>`` with ``<BasicDefinitions>`` and all ``<MetaDataVersion>`` elements."""
+    study_name = (
+        getattr(primary_datadict.metadata, "studyName", None)
+        or primary_datadict.metadata.extraAttributes.get("studyName")
+        or study_key
+    )
+    study_description = (
+        getattr(primary_datadict.metadata, "studyDescription", None)
+        or primary_datadict.metadata.extraAttributes.get("studyDescription")
+        or ""
+    )
+    protocol_name = (
+        getattr(primary_datadict.metadata, "protocolName", None)
+        or primary_datadict.metadata.extraAttributes.get("protocolName")
+        or study_key
+    )
+
+    study_elem = ET.Element(f"{{{ODM_NS}}}Study", {"OID": study_key})
+    gv_elem = ET.SubElement(study_elem, f"{{{ODM_NS}}}GlobalVariables")
+    sn_elem = ET.SubElement(gv_elem, f"{{{ODM_NS}}}StudyName")
+    sn_elem.text = str(study_name)
+
+    if study_description:
+        sd_elem = ET.SubElement(gv_elem, f"{{{ODM_NS}}}StudyDescription")
+        sd_elem.text = str(study_description)
+    if protocol_name:
+        on_elem = ET.SubElement(gv_elem, f"{{{ODM_NS}}}ProtocolName")
+        on_elem.text = str(protocol_name)
+
+    study_units = _collect_study_measurement_units([m.data_dictionary for m in mdv_entries])
+    if study_units:
+        bd_elem = ET.SubElement(study_elem, f"{{{ODM_NS}}}BasicDefinitions")
+        for unit in study_units:
+            mu_elem = ET.SubElement(
+                bd_elem,
+                f"{{{ODM_NS}}}MeasurementUnit",
+                {"OID": unit["oid"], "Name": unit["name"]},
+            )
+            sym_elem = ET.SubElement(mu_elem, f"{{{ODM_NS}}}Symbol")
+            tt_sym = ET.SubElement(sym_elem, f"{{{ODM_NS}}}TranslatedText", {"xml:lang": "en"})
+            tt_sym.text = unit["symbol"]
+
+    combined_item_meta: dict[str, tuple[str, str | None]] = {}
+    for mdv in mdv_entries:
+        mdv_meta = _append_meta_data_version_elem(
+            study_elem,
+            mdv,
+            extra_event_oids=extra_events_by_mdv.get(mdv.oid, set()),
+            extra_flag_codelists=extra_flags_by_mdv.get(mdv.oid, {}),
+            extra_ref_ig_items=extra_refs_by_mdv.get(mdv.oid, {}),
+        )
+        for item_oid, meta_pair in mdv_meta.items():
+            combined_item_meta.setdefault(item_oid, meta_pair)
+
+    return study_elem, combined_item_meta
 
 
 def _xml_escape_attr(value: str) -> str:
@@ -2141,8 +2978,6 @@ def write_odm_xml_stream(
     ET.register_namespace("", ODM_NS)
     ET.register_namespace("imednet", IMEDNET_NS)
 
-    registry = build_study_sensitivity_registry(custom_phi_keys)
-
     if isinstance(datadict, OdmArchive):
         archive = datadict
         dd = archive.data_dictionary
@@ -2168,6 +3003,7 @@ def write_odm_xml_stream(
         )
         eff_as_of = archive.as_of_datetime
         eff_desc = archive.description
+        raw_mdv_versions = list(archive.metadata_versions)
     else:
         dd = datadict
         admin_list = list(admin_data)
@@ -2185,6 +3021,7 @@ def write_odm_xml_stream(
         eff_source_ver = source_system_version
         eff_as_of = None
         eff_desc = None
+        raw_mdv_versions = []
 
     study_key = dd.metadata.studyKey or "STUDY_001"
     now_iso = eff_creation_dt or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
@@ -2196,34 +3033,157 @@ def write_odm_xml_stream(
     )
     allow_remove = eff_file_type == "Transactional"
 
+    if len(raw_mdv_versions) > 1:
+        mdv_entries: list[OdmMetaDataVersion] = raw_mdv_versions
+    elif len(raw_mdv_versions) == 1:
+        single_mdv = raw_mdv_versions[0]
+        use_dd = (
+            dd
+            if (dd is not single_mdv.data_dictionary and dd != single_mdv.data_dictionary)
+            else single_mdv.data_dictionary
+        )
+        override_oid = eff_mdv_oid if meta_data_version_oid != "MDV.001" else single_mdv.oid
+        override_name = eff_mdv_name if meta_data_version_name is not None else single_mdv.name
+        mdv_entries = [
+            single_mdv.model_copy(
+                update={
+                    "oid": override_oid,
+                    "name": override_name,
+                    "data_dictionary": use_dd,
+                }
+            )
+        ]
+    else:
+        mdv_entries = [
+            OdmMetaDataVersion(
+                oid=eff_mdv_oid,
+                name=mdv_name,
+                dataDictionary=dd,
+            )
+        ]
+
+    primary_mdv_oid = mdv_entries[0].oid
+    known_mdv_oids_set = {m.oid for m in mdv_entries}
+
+    # Build PHI sensitivity registry incorporating variables marked with identifier="y" / True
+    identifier_phi_keys: set[str] = set(custom_phi_keys or ())
+    for mdv_entry in mdv_entries:
+        mdv_dd = mdv_entry.data_dictionary
+        all_mdv_vars: list[Variable] = []
+        for f_entry in mdv_dd.forms:
+            all_mdv_vars.extend(f_entry.variables)
+            for ig_entry in f_entry.itemGroups:
+                all_mdv_vars.extend(ig_entry.variables)
+        for ref_ig_entry in mdv_dd.referenceItemGroups:
+            all_mdv_vars.extend(ref_ig_entry.variables)
+        for v_entry in all_mdv_vars:
+            ident_flag = v_entry.extraAttributes.get("identifier")
+            is_ident = ident_flag is True or (
+                isinstance(ident_flag, str)
+                and ident_flag.strip().lower() in {"y", "yes", "true", "1"}
+            )
+            if is_ident:
+                identifier_phi_keys.add(v_entry.variableName)
+                if (
+                    isinstance(pres_oid := v_entry.extraAttributes.get("itemOID"), str)
+                    and pres_oid.strip()
+                ):
+                    identifier_phi_keys.add(pres_oid.strip())
+    registry = build_study_sensitivity_registry(identifier_phi_keys or None)
+
     effective_clin_list = list(clin_list)
     if subject_stream is not None and not effective_clin_list:
         effective_clin_list = [
             OdmClinicalData(
                 studyOID=study_key,
-                metaDataVersionOID=eff_mdv_oid,
+                metaDataVersionOID=primary_mdv_oid,
             )
         ]
 
-    # Pre-compute ItemOID -> (variableName, label) before consuming subject_stream
-    sorted_forms_pre = sorted(dd.forms, key=lambda f: f.formKey or "")
-    sorted_vars_pre, oid_by_occ_pre, _ = _allocate_item_oids(sorted_forms_pre)
+    # Pre-compute ItemOID -> (variableName, label) across all MDVs before consuming subject_stream
     pre_item_meta_by_oid: dict[str, tuple[str, str | None]] = {}
-    for f_idx, _form in enumerate(sorted_forms_pre):
-        for v_idx, var in enumerate(sorted_vars_pre[f_idx]):
-            pre_item_meta_by_oid[oid_by_occ_pre[(f_idx, v_idx)]] = (
-                var.variableName,
-                var.label,
-            )
+    for mdv_entry in mdv_entries:
+        mdv_dd = mdv_entry.data_dictionary
+        sorted_forms_pre = sorted(mdv_dd.forms, key=lambda f: f.formKey or "")
+        sorted_vars_pre, oid_by_occ_pre, _ = _allocate_item_oids(sorted_forms_pre)
+        for f_idx, form_pre in enumerate(sorted_forms_pre):
+            for v_idx, var in enumerate(sorted_vars_pre[f_idx]):
+                pre_item_meta_by_oid.setdefault(
+                    oid_by_occ_pre[(f_idx, v_idx)],
+                    (var.variableName, var.label),
+                )
+            for ig_pre in form_pre.itemGroups:
+                for ig_var_pre in ig_pre.variables:
+                    if (
+                        isinstance(p_oid := ig_var_pre.extraAttributes.get("itemOID"), str)
+                        and p_oid.strip()
+                    ):
+                        pre_item_meta_by_oid.setdefault(
+                            p_oid.strip(),
+                            (ig_var_pre.variableName, ig_var_pre.label),
+                        )
+        for ref_ig_pre in mdv_dd.referenceItemGroups:
+            for ref_var_pre in ref_ig_pre.variables:
+                ref_oid_key = (
+                    p_oid.strip()
+                    if isinstance(p_oid := ref_var_pre.extraAttributes.get("itemOID"), str)
+                    and p_oid.strip()
+                    else ref_var_pre.variableName
+                )
+                pre_item_meta_by_oid.setdefault(
+                    ref_oid_key,
+                    (ref_var_pre.variableName, ref_var_pre.label),
+                )
 
-    # Pre-allocate unique xs:IDs across pool AuditRecords and Annotations
+    # Pre-allocate unique xs:IDs across pool AuditRecords, Signatures, and Annotations
     used_xml_ids: set[str] = set()
+    pool_ar_ids_by_ref: list[list[str | None]] = []
+    pool_sig_ids_by_ref: list[list[str | None]] = []
+    pool_ann_ids_by_ref: list[list[str | None]] = []
     pool_ar_ids_by_clin: list[list[str | None]] = []
+    pool_sig_ids_by_clin: list[list[str | None]] = []
     pool_ann_ids_by_clin: list[list[str | None]] = []
     audit_id_remap: dict[str, str] = {}
+    sig_id_remap: dict[str, str] = {}
     ann_id_remap: dict[str, str] = {}
     pool_raw_ar_ids: set[str] = set()
+    pool_raw_sig_ids: set[str] = set()
     pool_raw_ann_ids: set[str] = set()
+
+    for ref_pre in ref_list:
+        ref_ar_resolved: list[str | None] = []
+        for ar_pre in ref_pre.audit_records:
+            if ar_pre.id:
+                res_id = _allocate_unique_xml_id(ar_pre.id, used_xml_ids)
+                ref_ar_resolved.append(res_id)
+                audit_id_remap[ar_pre.id] = res_id
+                pool_raw_ar_ids.add(ar_pre.id)
+            else:
+                ref_ar_resolved.append(None)
+        pool_ar_ids_by_ref.append(ref_ar_resolved)
+
+        ref_sig_resolved: list[str | None] = []
+        for sig_pre in ref_pre.signatures:
+            if sig_pre.id:
+                res_id = _allocate_unique_xml_id(sig_pre.id, used_xml_ids)
+                ref_sig_resolved.append(res_id)
+                sig_id_remap[sig_pre.id] = res_id
+                pool_raw_sig_ids.add(sig_pre.id)
+            else:
+                ref_sig_resolved.append(None)
+        pool_sig_ids_by_ref.append(ref_sig_resolved)
+
+        ref_ann_resolved: list[str | None] = []
+        for ann_pre in ref_pre.annotations:
+            if ann_pre.id:
+                res_id = _allocate_unique_xml_id(ann_pre.id, used_xml_ids)
+                ref_ann_resolved.append(res_id)
+                ann_id_remap[ann_pre.id] = res_id
+                pool_raw_ann_ids.add(ann_pre.id)
+            else:
+                ref_ann_resolved.append(None)
+        pool_ann_ids_by_ref.append(ref_ann_resolved)
+
     for clin_pre in effective_clin_list:
         clin_ar_resolved: list[str | None] = []
         for ar_pre in clin_pre.audit_records:
@@ -2235,6 +3195,17 @@ def write_odm_xml_stream(
             else:
                 clin_ar_resolved.append(None)
         pool_ar_ids_by_clin.append(clin_ar_resolved)
+
+        clin_sig_resolved: list[str | None] = []
+        for sig_pre in clin_pre.signatures:
+            if sig_pre.id:
+                res_id = _allocate_unique_xml_id(sig_pre.id, used_xml_ids)
+                clin_sig_resolved.append(res_id)
+                sig_id_remap[sig_pre.id] = res_id
+                pool_raw_sig_ids.add(sig_pre.id)
+            else:
+                clin_sig_resolved.append(None)
+        pool_sig_ids_by_clin.append(clin_sig_resolved)
 
         clin_ann_resolved: list[str | None] = []
         for ann_pre in clin_pre.annotations:
@@ -2253,9 +3224,42 @@ def write_odm_xml_stream(
         if (subject_stream is not None and effective_clin_list)
         else effective_clin_list
     )
-    extra_event_oids, extra_flag_cls, extra_ref_igs = _collect_referenced_archive_defs(
-        clin_for_scan, ref_list
-    )
+
+    extra_events_by_mdv: dict[str, set[str]] = {m.oid: set() for m in mdv_entries}
+    extra_flags_by_mdv: dict[str, dict[str, list[str]]] = {m.oid: {} for m in mdv_entries}
+    extra_refs_by_mdv: dict[str, dict[str, set[str]]] = {m.oid: {} for m in mdv_entries}
+
+    for ref_item in ref_list:
+        target_mdv = (
+            ref_item.metadata_version_oid
+            if ref_item.metadata_version_oid in known_mdv_oids_set
+            else primary_mdv_oid
+        )
+        _, r_flags, r_igs = _collect_referenced_archive_defs((), (ref_item,))
+        mdv_flags = extra_flags_by_mdv[target_mdv]
+        for cl_k, vals in r_flags.items():
+            bkt = mdv_flags.setdefault(cl_k, [])
+            for val in vals:
+                if val not in bkt:
+                    bkt.append(val)
+        mdv_refs = extra_refs_by_mdv[target_mdv]
+        for ig_k, it_oids in r_igs.items():
+            mdv_refs.setdefault(ig_k, set()).update(it_oids)
+
+    for clin_item in clin_for_scan:
+        target_mdv = (
+            clin_item.metadata_version_oid
+            if clin_item.metadata_version_oid in known_mdv_oids_set
+            else primary_mdv_oid
+        )
+        c_events, c_flags, _ = _collect_referenced_archive_defs((clin_item,), ())
+        extra_events_by_mdv[target_mdv].update(c_events)
+        mdv_flags = extra_flags_by_mdv[target_mdv]
+        for cl_k, vals in c_flags.items():
+            bkt = mdv_flags.setdefault(cl_k, [])
+            for val in vals:
+                if val not in bkt:
+                    bkt.append(val)
 
     def _write_chunk(writer: Any, text: str, is_binary: bool) -> None:
         if is_binary:
@@ -2276,15 +3280,20 @@ def write_odm_xml_stream(
                 item_meta_by_oid=pre_item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=reserved_pool_ids,
+                preallocated_ar_ids=pool_ar_ids_by_ref[r_idx],
+                preallocated_sig_ids=pool_sig_ids_by_ref[r_idx],
+                preallocated_ann_ids=pool_ann_ids_by_ref[r_idx],
                 audit_id_remap=audit_id_remap,
+                sig_id_remap=sig_id_remap,
                 ann_id_remap=ann_id_remap,
                 pool_audit_ids=pool_raw_ar_ids,
+                pool_sig_ids=pool_raw_sig_ids,
                 pool_ann_ids=pool_raw_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
             )
-            for ref in ref_list
+            for r_idx, ref in enumerate(ref_list)
         ]
 
         with SpooledTemporaryFile(
@@ -2295,16 +3304,28 @@ def write_odm_xml_stream(
             spooled_subject_count = 0
             spooled_needs_imednet_ns = False
             if subject_stream is not None:
+                stream_target_mdv = (
+                    effective_clin_list[0].metadata_version_oid
+                    if effective_clin_list
+                    and effective_clin_list[0].metadata_version_oid in known_mdv_oids_set
+                    else primary_mdv_oid
+                )
                 for subj in subject_stream:
-                    _scan_subject_into_archive_defs(subj, extra_event_oids, extra_flag_cls)
+                    _scan_subject_into_archive_defs(
+                        subj,
+                        extra_events_by_mdv[stream_target_mdv],
+                        extra_flags_by_mdv[stream_target_mdv],
+                    )
                     subj_elem = _build_subject_data_elem(
                         subj,
                         item_meta_by_oid=pre_item_meta_by_oid,
                         used_xml_ids=used_xml_ids,
                         known_target_xml_ids=reserved_pool_ids,
                         audit_id_remap=audit_id_remap,
+                        sig_id_remap=sig_id_remap,
                         ann_id_remap=ann_id_remap,
                         pool_audit_ids=pool_raw_ar_ids,
+                        pool_sig_ids=pool_raw_sig_ids,
                         pool_ann_ids=pool_raw_ann_ids,
                         allow_remove=allow_remove,
                         mask_phi=mask_phi,
@@ -2321,11 +3342,10 @@ def write_odm_xml_stream(
             study_elem, item_meta_by_oid = _build_study_metadata_elem(
                 dd,
                 study_key=study_key,
-                meta_data_version_oid=eff_mdv_oid,
-                mdv_name=mdv_name,
-                extra_event_oids=extra_event_oids,
-                extra_flag_codelists=extra_flag_cls,
-                extra_ref_ig_items=extra_ref_igs,
+                mdv_entries=mdv_entries,
+                extra_events_by_mdv=extra_events_by_mdv,
+                extra_flags_by_mdv=extra_flags_by_mdv,
+                extra_refs_by_mdv=extra_refs_by_mdv,
             )
             study_serialized = ET.tostring(study_elem, encoding="unicode")
             needs_imednet_ns = (
@@ -2378,7 +3398,7 @@ def write_odm_xml_stream(
                 admin_elem = _build_admin_data_elem(
                     admin,
                     default_study_oid=study_key,
-                    default_mdv_oid=eff_mdv_oid,
+                    default_mdv_oid=primary_mdv_oid,
                     mask_phi=mask_phi,
                     registry=registry,
                 )
@@ -2430,8 +3450,10 @@ def write_odm_xml_stream(
                             used_xml_ids=used_xml_ids,
                             known_target_xml_ids=reserved_pool_ids,
                             audit_id_remap=audit_id_remap,
+                            sig_id_remap=sig_id_remap,
                             ann_id_remap=ann_id_remap,
                             pool_audit_ids=pool_raw_ar_ids,
+                            pool_sig_ids=pool_raw_sig_ids,
                             pool_ann_ids=pool_raw_ann_ids,
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
@@ -2466,6 +3488,28 @@ def write_odm_xml_stream(
                         handle,
                         f"{indent * 2}"
                         f"{_strip_redundant_ns(ET.tostring(ars_elem, encoding='unicode'))}\n",
+                        is_binary,
+                    )
+
+                if clin.signatures:
+                    _ensure_clin_open()
+                    sigs_elem = ET.Element(f"{{{ODM_NS}}}Signatures")
+                    for sig, pre_sig_id in zip(
+                        clin.signatures,
+                        pool_sig_ids_by_clin[c_idx],
+                        strict=True,
+                    ):
+                        _build_signature_elem(
+                            sigs_elem,
+                            sig,
+                            used_xml_ids=used_xml_ids,
+                            preallocated_id=pre_sig_id,
+                        )
+                    ET.indent(sigs_elem, space=indent, level=2)
+                    _write_chunk(
+                        handle,
+                        f"{indent * 2}"
+                        f"{_strip_redundant_ns(ET.tostring(sigs_elem, encoding='unicode'))}\n",
                         is_binary,
                     )
 

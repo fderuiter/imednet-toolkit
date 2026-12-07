@@ -406,6 +406,8 @@ class UATSpecificationBuilder:
             strategy=VariableTestStrategy.SYNTHETIC,
             min_value=constraints.min_value,
             max_value=constraints.max_value,
+            min_temporal=constraints.min_temporal,
+            max_temporal=constraints.max_temporal,
             max_length=constraints.max_length,
             coded_values=list(constraints.choices),
             required=constraints.required_policy == "yes",
