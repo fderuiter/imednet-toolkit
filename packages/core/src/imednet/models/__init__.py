@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from imednet.models.record_revisions import (
         RecordRevision,
         is_valid_record_revision_chain,
+        sort_record_revision_chain,
         validate_record_revision_chain,
     )
     from imednet.models.records import (
@@ -208,6 +209,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "imednet.models.record_revisions": (
         "RecordRevision",
         "is_valid_record_revision_chain",
+        "sort_record_revision_chain",
         "validate_record_revision_chain",
     ),
     "imednet.models.records": (
@@ -478,6 +480,7 @@ __all__: list[str] = [
     "resolve_form_sdtm_domain",
     "resolve_sdtm_domain",
     "resolve_standards_profile",
+    "sort_record_revision_chain",
     "transform_records_to_sdtm",
     "transform_records_to_sdtm_rows",
     "validate_cdash_variable",

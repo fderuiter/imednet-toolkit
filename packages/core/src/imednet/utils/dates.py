@@ -25,10 +25,48 @@ _ISO_DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_REGEX = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)$"
 )
+_ISO_FLEX_DATETIME_REGEX = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?$"
+)
+_MDY_TIMESTAMP_REGEX = re.compile(
+    r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})"
+    r"(?:[T ](\d{1,2}:\d{2}:\d{2}(?:\.\d+)?))?"
+    r"(Z|[+-]\d{2}:?\d{2})?$"
+)
+_YMD_SLASH_TIMESTAMP_REGEX = re.compile(
+    r"^(\d{4})/(\d{1,2})/(\d{1,2})"
+    r"(?:[T ](\d{1,2}:\d{2}:\d{2}(?:\.\d+)?))?"
+    r"(Z|[+-]\d{2}:?\d{2})?$"
+)
 _SLASH_YMD_REGEX = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
 _SLASH_MDY_REGEX = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _CDISC_DMY_REGEX = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})$")
 _COMPACT_DATE_REGEX = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+
+
+def _pad_hms_token(hms_raw: str | None) -> str:
+    if not hms_raw:
+        return "00:00:00"
+    hour_str, sep, rest = hms_raw.partition(":")
+    if sep and len(hour_str) == 1:
+        return f"0{hour_str}:{rest}"
+    return hms_raw
+
+
+def _normalize_tz_token(tz_raw: str | None) -> str:
+    if not tz_raw:
+        return ""
+    if tz_raw == "Z":
+        return "Z"
+    if len(tz_raw) == 5 and ":" not in tz_raw:
+        return f"{tz_raw[:3]}:{tz_raw[3:]}"
+    return tz_raw
+
+
+def _to_utc_datetime(parsed: datetime) -> datetime:
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def parse_iso_datetime(date_str: str) -> datetime:
@@ -46,6 +84,61 @@ def parse_iso_datetime(date_str: str) -> datetime:
         ValueError: If the input string is not a valid ISO format.
     """
     return datetime.fromisoformat(date_str)
+
+
+def parse_revision_timestamp_utc(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 or ``MM-DD-YYYY`` revision timestamp/date into a UTC-aware datetime."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return _to_utc_datetime(raw)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=UTC)
+    if not isinstance(raw, str):
+        return None
+
+    text = raw.strip()
+    if not text:
+        return None
+
+    try:
+        return _to_utc_datetime(datetime.fromisoformat(text))
+    except ValueError:
+        pass
+
+    m_iso = _ISO_FLEX_DATETIME_REGEX.fullmatch(text)
+    if m_iso:
+        iso_candidate = f"{m_iso.group(1)}T{_pad_hms_token(m_iso.group(2))}{_normalize_tz_token(m_iso.group(3))}"
+        try:
+            return _to_utc_datetime(datetime.fromisoformat(iso_candidate))
+        except ValueError:
+            return None
+
+    m_mdy = _MDY_TIMESTAMP_REGEX.fullmatch(text)
+    if m_mdy:
+        mo_s, day_s, yr_s, hms_s, tz_s = m_mdy.groups()
+        try:
+            cal_d = date(int(yr_s), int(mo_s), int(day_s))
+            iso_candidate = (
+                f"{cal_d.isoformat()}T{_pad_hms_token(hms_s)}{_normalize_tz_token(tz_s)}"
+            )
+            return _to_utc_datetime(datetime.fromisoformat(iso_candidate))
+        except ValueError:
+            return None
+
+    m_ymd_slash = _YMD_SLASH_TIMESTAMP_REGEX.fullmatch(text)
+    if m_ymd_slash:
+        yr_s, mo_s, day_s, hms_s, tz_s = m_ymd_slash.groups()
+        try:
+            cal_d = date(int(yr_s), int(mo_s), int(day_s))
+            iso_candidate = (
+                f"{cal_d.isoformat()}T{_pad_hms_token(hms_s)}{_normalize_tz_token(tz_s)}"
+            )
+            return _to_utc_datetime(datetime.fromisoformat(iso_candidate))
+        except ValueError:
+            return None
+
+    return None
 
 
 def format_iso_datetime(dt: datetime) -> str:
@@ -195,3 +288,12 @@ def normalize_utc_timestamp_bound(value: str, *, is_end: bool = False) -> str:
 
     dt = parse_iso_datetime(candidate)
     return format_iso_datetime(dt)
+
+
+__all__ = [
+    "format_iso_datetime",
+    "normalize_iso_date",
+    "normalize_utc_timestamp_bound",
+    "parse_iso_datetime",
+    "parse_revision_timestamp_utc",
+]

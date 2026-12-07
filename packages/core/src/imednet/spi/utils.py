@@ -61,6 +61,7 @@ if TYPE_CHECKING:
         normalize_iso_date,
         normalize_utc_timestamp_bound,
         parse_iso_datetime,
+        parse_revision_timestamp_utc,
     )
     from imednet.utils.db import get_db_init_lock, get_sqlite_connection, sqlite_connection
     from imednet.utils.enrollment import (
@@ -86,7 +87,6 @@ if TYPE_CHECKING:
         matches_revision_date_bounds,
         parse_filter_expression,
         parse_filter_expressions,
-        parse_revision_timestamp_utc,
         split_revision_date_bounds,
         validate_filter_key,
     )
@@ -299,7 +299,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "parse_filter_expression": ("imednet.utils.filters", "parse_filter_expression"),
     "parse_filter_expressions": ("imednet.utils.filters", "parse_filter_expressions"),
     "parse_iso_datetime": ("imednet.utils.dates", "parse_iso_datetime"),
-    "parse_revision_timestamp_utc": ("imednet.utils.filters", "parse_revision_timestamp_utc"),
+    "parse_revision_timestamp_utc": ("imednet.utils.dates", "parse_revision_timestamp_utc"),
     "poll_facade_many_async": ("imednet.utils.batch_coordinator", "poll_facade_many_async"),
     "poll_facade_many_sync": ("imednet.utils.batch_coordinator", "poll_facade_many_sync"),
     "poll_facade_single_async": ("imednet.utils.batch_coordinator", "poll_facade_single_async"),
