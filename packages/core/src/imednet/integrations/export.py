@@ -44,11 +44,14 @@ from imednet.integrations.sink_base import (
     SinkConfig,
     StateProviderProtocol,
     TabularBatchStamp,
-    _enforce_batch_standards_readiness,
+    _build_readiness_form_domain_map,
     _evict_uncommitted_dm_from_target,
     _extract_safe_config_options,
     _get_or_create_sdtm_lineage_session,
+    _has_prior_ledger_checkpoint,
     _is_bound_real_records_endpoint,
+    _RecordSpool,
+    _StudyStandardsGateSession,
     _try_fetch_study_forms,
     apply_quality_gate,
     bind_sdtm_stream_metadata,
@@ -70,6 +73,7 @@ from imednet.integrations.sink_base import (
     record_matches_sdtm_domain,
     redact_batch_records,
     resolve_form_sdtm_domain,
+    resolve_max_buffered_records,
     resolve_voided_sdtm_keys,
     run_streaming_export,
     should_preserve_sdtm_record_id,
@@ -3529,6 +3533,7 @@ class TabularDuckDBSink(ExportSink):
         *,
         contract_types: Mapping[str, str | None] | None = None,
         conn: Any | None = None,
+        conn_factory: Callable[[], Any] | None = None,
     ) -> None:
         """Initialize the DuckDB sink."""
         super().__init__(config)
@@ -3541,29 +3546,46 @@ class TabularDuckDBSink(ExportSink):
         self._untyped_null_cols: set[str] = set()
         self._is_first_batch = True
         self._is_incremental_sync = _is_incremental_config(config)
-        self._owns_conn = conn is None
+        self._owns_conn = conn is None and conn_factory is None
+        self._conn_factory = conn_factory
         if conn is not None:
             self._conn: Any = conn
         else:
-            import duckdb
+            if conn_factory is None:
+                import duckdb as _duckdb  # noqa: F401
+            self._conn = None
 
-            self._conn = duckdb.connect(resolved_db_path, config={"threads": "1"})
+    def _ensure_conn(self) -> Any:
+        if self._conn is None:
+            if self._conn_factory is not None:
+                self._conn = self._conn_factory()
+            else:
+                import duckdb
+
+                self._conn = duckdb.connect(self.db_path, config={"threads": "1"})
+        return self._conn
 
     def set_contract_types(self, contract_types: Mapping[str, str | None]) -> None:
         """Configure contract-derived column types prior to streaming batches."""
         self._contract_types = dict(contract_types)
 
     def _table_exists(self) -> bool:
-        return not isinstance(self._conn, NonCallableMock) and _duckdb_table_exists(
-            self._conn, self.table_name
-        )
+        if (
+            self._conn is None
+            and self._conn_factory is None
+            and self.db_path != ":memory:"
+            and not Path(self.db_path).exists()
+        ):
+            return False
+        conn = self._ensure_conn()
+        return not isinstance(conn, NonCallableMock) and _duckdb_table_exists(conn, self.table_name)
 
     def _delete_record_ids(self, record_ids: Sequence[Any]) -> int:
         if not record_ids or not self._table_exists():
             return 0
+        conn = self._ensure_conn()
         cols = {
-            row[1]
-            for row in self._conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
+            row[1] for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
         }
         id_col = next(
             (c for c in ("recordId", "record_id", "RECORD_ID") if c in cols),
@@ -3580,12 +3602,12 @@ class TabularDuckDBSink(ExportSink):
         quoted_col = _quote_duckdb_column(id_col)
         if study_col is not None and self._cfg.study_key:
             quoted_study = _quote_duckdb_column(study_col)
-            self._conn.execute(
+            conn.execute(
                 f"DELETE FROM {quoted_tbl} WHERE {quoted_study} = ? AND {quoted_col} IN ({placeholders})",
                 [self._cfg.study_key, *record_ids],
             )
         else:
-            self._conn.execute(
+            conn.execute(
                 f"DELETE FROM {quoted_tbl} WHERE {quoted_col} IN ({placeholders})",
                 list(record_ids),
             )
@@ -3594,9 +3616,9 @@ class TabularDuckDBSink(ExportSink):
     def _delete_sdtm_keys(self, sdtm_keys: Sequence[SdtmKeyTuple]) -> int:
         if not sdtm_keys or not self._table_exists():
             return 0
+        conn = self._ensure_conn()
         cols = {
-            row[1]
-            for row in self._conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
+            row[1] for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
         }
         if not {"STUDYID", "DOMAIN", "USUBJID"} <= cols:
             return 0
@@ -3604,14 +3626,14 @@ class TabularDuckDBSink(ExportSink):
         deleted = 0
         for study_id, domain, usubjid, seq_col, seq_val in sdtm_keys:
             if seq_col is None or domain == "DM":
-                self._conn.execute(
+                conn.execute(
                     f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? AND "USUBJID" = ?',
                     [study_id, domain, usubjid],
                 )
                 deleted += 1
             elif seq_col in cols and seq_val is not None:
                 quoted_seq = _quote_duckdb_column(seq_col)
-                self._conn.execute(
+                conn.execute(
                     f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
                     f'AND "USUBJID" = ? AND {quoted_seq} = ?',
                     [study_id, domain, usubjid, seq_val],
@@ -3640,6 +3662,7 @@ class TabularDuckDBSink(ExportSink):
                 return 0
 
         def execute_export() -> int:
+            conn = self._ensure_conn()
             quoted_tbl = _quote_duckdb_identifier(self.table_name)
             quoted_alias = _quote_duckdb_identifier(_DUCKDB_DF_ALIAS)
             replace_existing = (
@@ -3653,20 +3676,20 @@ class TabularDuckDBSink(ExportSink):
                 )
             else:
                 df_to_register = _evolve_duckdb_table_for_df(
-                    self._conn,
+                    conn,
                     self.table_name,
                     df,
                     self._contract_types,
                     self._untyped_null_cols,
                 )
-            self._conn.register(_DUCKDB_DF_ALIAS, df_to_register)
+            conn.register(_DUCKDB_DF_ALIAS, df_to_register)
             try:
                 if replace_existing:
-                    self._conn.execute(
+                    conn.execute(
                         f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"
                     )
                 elif creating_table:
-                    self._conn.execute(f"CREATE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}")
+                    conn.execute(f"CREATE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}")
                 else:
                     if self._is_incremental_sync and self._cfg.idempotent:
                         deleted_by_id = 0
@@ -3684,11 +3707,9 @@ class TabularDuckDBSink(ExportSink):
                                 dm_skeys = [k for k in skeys if k[1] == "DM"]
                                 if dm_skeys:
                                     self._delete_sdtm_keys(dm_skeys)
-                    self._conn.execute(
-                        f"INSERT INTO {quoted_tbl} BY NAME SELECT * FROM {quoted_alias}"
-                    )
+                    conn.execute(f"INSERT INTO {quoted_tbl} BY NAME SELECT * FROM {quoted_alias}")
             finally:
-                self._conn.unregister(_DUCKDB_DF_ALIAS)
+                conn.unregister(_DUCKDB_DF_ALIAS)
             return len(df)
 
         loaded = self._execute_with_retry("export_duckdb", batch_id, execute_export)
@@ -3723,14 +3744,10 @@ class TabularDuckDBSink(ExportSink):
 
     def flush(self) -> None:
         """Replace target with empty snapshot on full zero-row export; keep intact on incremental."""
-        if (
-            self._is_first_batch
-            and self._cfg.idempotent
-            and not self._is_incremental_sync
-            and self._conn is not None
-            and not isinstance(self._conn, NonCallableMock)
-        ):
-            _replace_duckdb_with_empty_table(self._conn, self.table_name, self._contract_types)
+        if self._is_first_batch and self._cfg.idempotent and not self._is_incremental_sync:
+            conn = self._ensure_conn()
+            if not isinstance(conn, NonCallableMock):
+                _replace_duckdb_with_empty_table(conn, self.table_name, self._contract_types)
 
     def close(self) -> None:
         """Close the DuckDB connection when owned by this sink."""
@@ -4329,7 +4346,11 @@ def _resolve_study_forms_and_sdtm_filter(
     config: TabularSinkConfig,
 ) -> tuple[list[Any], dict[Any, str], list[int] | None, set[str] | None, bool]:
     """Return ``(study_forms, form_domain_map, effective_form_whitelist, allowed_form_keys, no_matching_domain)``."""
-    needs_forms = bool(config.as_sdtm)
+    needs_forms = bool(
+        config.as_sdtm
+        or config.standards_profile is not None
+        or config.min_standards_score is not None
+    )
     study_forms = _try_fetch_study_forms(sdk, study_key) if needs_forms else []
     form_domain_map = (
         build_form_sdtm_domain_map(study_forms, study_key=study_key) if needs_forms else {}
@@ -4427,11 +4448,17 @@ def _tabular_export_impl(
         allowed_form_keys,
         no_matching_domain,
     ) = _resolve_study_forms_and_sdtm_filter(sdk, study_key, config)
+    check_standards = bool(
+        config.standards_profile is not None or config.min_standards_score is not None
+    )
+    force_empty_records = False
     if config.as_sdtm:
         if empty_whitelist:
-            with sink:
-                pass
-            return
+            if not check_standards:
+                with sink:
+                    pass
+                return
+            force_empty_records = True
         variable_keys: list[str] = []
         label_map: dict[str, str] = {}
         inferred_domains = _infer_study_sdtm_domains(
@@ -4451,33 +4478,46 @@ def _tabular_export_impl(
         record_model: Any = None
     else:
         if no_matching_domain:
-            with sink:
-                pass
-            return
-        variable_keys, label_map = mapper._fetch_variable_metadata(
-            study_key,
-            variable_whitelist=config.variable_whitelist,
-            form_whitelist=effective_form_whitelist,
-        )
-        if not variable_keys:
-            with sink:
-                pass
-            return
+            if not check_standards:
+                with sink:
+                    pass
+                return
+            variable_keys = []
+            label_map = {}
+            force_empty_records = True
+        else:
+            variable_keys, label_map = mapper._fetch_variable_metadata(
+                study_key,
+                variable_whitelist=config.variable_whitelist,
+                form_whitelist=effective_form_whitelist,
+            )
+            if not variable_keys:
+                if not check_standards:
+                    with sink:
+                        pass
+                    return
+                force_empty_records = True
 
         raw_variables = mapper._last_variables if hasattr(mapper, "_last_variables") else None
         pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
         _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
-        contract_types = _build_tabular_contract_types(
-            variable_keys,
-            label_map,
-            raw_variables if isinstance(raw_variables, list) else (),
-            use_labels_as_columns=config.use_labels_as_columns,
-            mask_phi=config.mask_phi,
-            pipeline=pipeline,
-            naming_convention=config.naming_convention,
-            sdtm_domain=config.sdtm_domain,
+        contract_types = (
+            _build_tabular_contract_types(
+                variable_keys,
+                label_map,
+                raw_variables if isinstance(raw_variables, list) else (),
+                use_labels_as_columns=config.use_labels_as_columns,
+                mask_phi=config.mask_phi,
+                pipeline=pipeline,
+                naming_convention=config.naming_convention,
+                sdtm_domain=config.sdtm_domain,
+            )
+            if variable_keys
+            else {}
         )
-        record_model = mapper._build_record_model(variable_keys, label_map)
+        record_model = (
+            mapper._build_record_model(variable_keys, label_map) if variable_keys else None
+        )
 
     if isinstance(sink, (TabularParquetSink, TabularDuckDBSink, TabularSQLSink)):
         sink.set_contract_types(contract_types)
@@ -4511,15 +4551,22 @@ def _tabular_export_impl(
 
         refresh_variables_fn = _refresh_study_variables
 
-    records_source = _make_mapper_records_source(
-        sdk,
-        study_key,
-        mapper,
-        config,
-        effective_form_whitelist=effective_form_whitelist,
-        allowed_form_keys=allowed_form_keys,
-        form_domain_map=form_domain_map,
-    )
+    if force_empty_records:
+
+        def _empty_records_source(_wm: datetime | None, _excl: bool) -> Iterable[Any]:
+            return iter(())
+
+        records_source: Callable[[datetime | None, bool], Iterable[Any]] = _empty_records_source
+    else:
+        records_source = _make_mapper_records_source(
+            sdk,
+            study_key,
+            mapper,
+            config,
+            effective_form_whitelist=effective_form_whitelist,
+            allowed_form_keys=allowed_form_keys,
+            form_domain_map=form_domain_map,
+        )
 
     transform_sink = _TabularTransformSink(
         sink,
@@ -4642,6 +4689,8 @@ def _pop_sink_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         "sdtm_domain",
         "standards_profile",
         "min_standards_score",
+        "unconfigured_domain_policy",
+        "allow_standards_errors",
         "naming_convention",
         "preserve_record_id",
     )
@@ -4667,6 +4716,8 @@ def _config_has_streaming_options(config: TabularSinkConfig) -> bool:
         or config.sdtm_domain is not None
         or config.standards_profile is not None
         or config.min_standards_score is not None
+        or getattr(config, "_unconfigured_domain_policy_explicit", False)
+        or config.allow_standards_errors
         or config.naming_convention is not None
     )
 
@@ -4704,6 +4755,8 @@ def _build_tabular_sink_config(
     if isinstance(config, SinkConfig):
         _pop_sink_kwargs(kwargs)
         base_values = {f.name: getattr(config, f.name) for f in fields(SinkConfig)}
+        if not getattr(config, "_unconfigured_domain_policy_explicit", False):
+            base_values["unconfigured_domain_policy"] = None
         base_values["study_key"] = study_key
         if not mask_phi:
             base_values["mask_phi"] = False
@@ -6365,12 +6418,10 @@ def _stream_records_across_forms(
     on_before_checkpoints: Callable[[], None] | None = None,
 ) -> None:
     """Stream study records once, route batches per form, and commit checkpoints post-flush."""
-    if not contexts:
-        if on_before_checkpoints is not None:
-            on_before_checkpoints()
-        return
-
     opts = _extract_safe_config_options(config)
+    check_standards = (
+        opts["standards_profile"] is not None or opts["min_standards_score"] is not None
+    )
     use_checkpoint = opts["incremental"] or opts["state_provider"] is not None
     provider: StateProviderProtocol | None = None
     if use_checkpoint:
@@ -6379,6 +6430,37 @@ def _stream_records_across_forms(
             if opts["state_provider"] is not None
             else get_state_provider(ledger_path=opts["ledger_path"])
         )
+
+    if not contexts:
+        if check_standards:
+            prior_checkpoint_exists = bool(
+                opts["modified_since"] is not None
+                or (
+                    provider is not None
+                    and _has_prior_ledger_checkpoint(
+                        provider,
+                        study_key,
+                        opts["cfg_stream_name"] or "records",
+                    )
+                )
+            )
+            empty_gate = _StudyStandardsGateSession(
+                study_key=study_key,
+                config=config,
+                standards_profile=opts["standards_profile"],
+                min_standards_score=opts["min_standards_score"],
+                sdtm_domain=opts["sdtm_domain"],
+                unconfigured_domain_policy=(
+                    opts["unconfigured_domain_policy"]
+                    if opts["unconfigured_domain_policy_explicit"]
+                    else None
+                ),
+                allow_standards_errors=opts["allow_standards_errors"],
+            )
+            empty_gate.enforce(prior_checkpoint_exists=prior_checkpoint_exists)
+        if on_before_checkpoints is not None:
+            on_before_checkpoints()
+        return
 
     stream_failed = False
     try:
@@ -6497,23 +6579,8 @@ def _stream_records_across_forms(
                 sort=sdtm_sort,
             )
 
-            check_standards = (
-                opts["standards_profile"] is not None or opts["min_standards_score"] is not None
-            )
-
             def _handle_active_flush(fk: str, batch: list[Any], batch_idx: int) -> None:
                 ctx = by_form_key[fk]
-                if check_standards and batch:
-                    _enforce_batch_standards_readiness(
-                        batch,
-                        batch_id=f"{study_key}/{ctx.form_key}/{batch_idx}",
-                        study_key=study_key,
-                        config=config,
-                        standards_profile=opts["standards_profile"],
-                        min_standards_score=opts["min_standards_score"],
-                        sdtm_domain=ctx.sdtm_domain or opts["sdtm_domain"],
-                        form_domain_map=ctx._active_form_domain_map or None,
-                    )
                 written = on_active_batch(ctx, batch, batch_idx)
                 ctx.total_written += written
                 if written > 0:
@@ -6551,68 +6618,189 @@ def _stream_records_across_forms(
                                 del ctx.pending_gate[obj_id]
                             return
 
-            def _observe_and_route() -> Iterator[Any]:
-                for rec in raw_records:
-                    ctx = _resolve_ctx(rec)
-                    if ctx is None:
-                        continue
-                    rec_ts = extract_record_timestamp(rec)
-                    if ctx.watermark is not None:
-                        if rec_ts is not None:
-                            if rec_ts < ctx.watermark:
+            if check_standards:
+                study_forms = [ctx.form for ctx in contexts]
+                base_form_map = build_form_sdtm_domain_map(study_forms, study_key=study_key)
+                readiness_form_map = _build_readiness_form_domain_map(
+                    study_forms,
+                    base_form_map,
+                    configured_domain=opts["sdtm_domain"],
+                )
+                gate_session = _StudyStandardsGateSession(
+                    study_key=study_key,
+                    config=config,
+                    standards_profile=opts["standards_profile"],
+                    min_standards_score=opts["min_standards_score"],
+                    sdtm_domain=opts["sdtm_domain"],
+                    form_domain_map=readiness_form_map or None,
+                    unconfigured_domain_policy=(
+                        opts["unconfigured_domain_policy"]
+                        if opts["unconfigured_domain_policy_explicit"]
+                        else None
+                    ),
+                    allow_standards_errors=opts["allow_standards_errors"],
+                )
+                max_buffered = resolve_max_buffered_records(
+                    opts["batch_size"],
+                    opts["max_buffered_records"],
+                )
+                active_spool = _RecordSpool(max_buffered)
+                voided_spool = _RecordSpool(max_buffered)
+                spooled_voided_ts: list[tuple[str, datetime]] = []
+                try:
+
+                    def _observe_and_spool() -> Iterator[Any]:
+                        for rec in raw_records:
+                            ctx = _resolve_ctx(rec)
+                            if ctx is None:
                                 continue
-                        elif study_watermark is None or study_watermark < ctx.watermark:
+                            rec_ts = extract_record_timestamp(rec)
+                            if ctx.watermark is not None:
+                                if rec_ts is not None:
+                                    if rec_ts < ctx.watermark:
+                                        continue
+                                elif study_watermark is None or study_watermark < ctx.watermark:
+                                    continue
+
+                            if not opts["include_deleted"] and is_record_deleted(rec):
+                                if opts["idempotent"] and (
+                                    use_checkpoint or ctx.watermark is not None
+                                ):
+                                    if rec_ts is not None:
+                                        spooled_voided_ts.append((ctx.form_key, rec_ts))
+                                    voided_spool.append((ctx.form_key, rec))
+                                continue
+
+                            ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+                            yield rec
+
+                    if apply_quality_gate is _DEFAULT_APPLY_QUALITY_GATE:
+                        spooled_gated: Iterable[Any] = apply_quality_gate(
+                            sdk,
+                            study_key,
+                            _observe_and_spool(),
+                            config,
+                            variables=all_variables,
+                            forms=study_forms,
+                        )
+                    else:
+                        spooled_gated = apply_quality_gate(
+                            sdk,
+                            study_key,
+                            _observe_and_spool(),
+                            config,
+                        )
+
+                    if config.as_sdtm:
+                        combined_form_map: dict[Any, str] = {}
+                        for ctx in contexts:
+                            combined_form_map.update(ctx._active_form_domain_map)
+                        spooled_gated = iter_subject_ordered_sdtm_records(
+                            spooled_gated,
+                            study_key=study_key,
+                            sdtm_domain=opts["sdtm_domain"],
+                            form_domain_map=combined_form_map or None,
+                            mask_phi=config.mask_phi,
+                            source_is_ordered=_is_bound_real_records_endpoint(sdk),
+                        )
+
+                    for rec in spooled_gated:
+                        matched_ctx = _resolve_ctx(rec)
+                        if matched_ctx is not None:
+                            _pop_form_accepted_candidate(matched_ctx, rec)
+                            rec_ts = extract_record_timestamp(rec)
+                            if rec_ts is not None:
+                                matched_ctx.exported_timestamps.append(rec_ts)
+                            gate_session.add_record(rec)
+                            active_spool.append((matched_ctx.form_key, rec))
+
+                    prior_checkpoint_exists = bool(
+                        opts["modified_since"] is not None
+                        or any(ctx.watermark is not None for ctx in contexts)
+                        or (
+                            provider is not None
+                            and any(
+                                _has_prior_ledger_checkpoint(provider, study_key, ctx.stream_name)
+                                for ctx in contexts
+                            )
+                        )
+                    )
+                    gate_session.enforce(prior_checkpoint_exists=prior_checkpoint_exists)
+
+                    for fk, ts in spooled_voided_ts:
+                        by_form_key[fk].exported_timestamps.append(ts)
+                    for fk, v_rec in voided_spool.iter_items():
+                        router.add_voided(fk, v_rec)
+                    for fk, a_rec in active_spool.iter_items():
+                        router.add_active(fk, a_rec)
+                    router.flush_all()
+                finally:
+                    active_spool.close()
+                    voided_spool.close()
+            else:
+
+                def _observe_and_route() -> Iterator[Any]:
+                    for rec in raw_records:
+                        ctx = _resolve_ctx(rec)
+                        if ctx is None:
+                            continue
+                        rec_ts = extract_record_timestamp(rec)
+                        if ctx.watermark is not None:
+                            if rec_ts is not None:
+                                if rec_ts < ctx.watermark:
+                                    continue
+                            elif study_watermark is None or study_watermark < ctx.watermark:
+                                continue
+
+                        if not opts["include_deleted"] and is_record_deleted(rec):
+                            if opts["idempotent"] and (use_checkpoint or ctx.watermark is not None):
+                                if rec_ts is not None:
+                                    ctx.exported_timestamps.append(rec_ts)
+                                router.add_voided(ctx.form_key, rec)
                             continue
 
-                    if not opts["include_deleted"] and is_record_deleted(rec):
-                        if opts["idempotent"] and (use_checkpoint or ctx.watermark is not None):
-                            if rec_ts is not None:
-                                ctx.exported_timestamps.append(rec_ts)
-                            router.add_voided(ctx.form_key, rec)
-                        continue
+                        ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+                        yield rec
 
-                    ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
-                    yield rec
+                if apply_quality_gate is _DEFAULT_APPLY_QUALITY_GATE:
+                    gated_records: Iterable[Any] = apply_quality_gate(
+                        sdk,
+                        study_key,
+                        _observe_and_route(),
+                        config,
+                        variables=all_variables,
+                        forms=[ctx.form for ctx in contexts],
+                    )
+                else:
+                    gated_records = apply_quality_gate(
+                        sdk,
+                        study_key,
+                        _observe_and_route(),
+                        config,
+                    )
 
-            if apply_quality_gate is _DEFAULT_APPLY_QUALITY_GATE:
-                gated_records: Iterable[Any] = apply_quality_gate(
-                    sdk,
-                    study_key,
-                    _observe_and_route(),
-                    config,
-                    variables=all_variables,
-                    forms=[ctx.form for ctx in contexts],
-                )
-            else:
-                gated_records = apply_quality_gate(
-                    sdk,
-                    study_key,
-                    _observe_and_route(),
-                    config,
-                )
+                if config.as_sdtm:
+                    combined_form_map = {}
+                    for ctx in contexts:
+                        combined_form_map.update(ctx._active_form_domain_map)
+                    gated_records = iter_subject_ordered_sdtm_records(
+                        gated_records,
+                        study_key=study_key,
+                        sdtm_domain=opts["sdtm_domain"],
+                        form_domain_map=combined_form_map or None,
+                        mask_phi=config.mask_phi,
+                        source_is_ordered=_is_bound_real_records_endpoint(sdk),
+                    )
 
-            if config.as_sdtm:
-                combined_form_map: dict[Any, str] = {}
-                for ctx in contexts:
-                    combined_form_map.update(ctx._active_form_domain_map)
-                gated_records = iter_subject_ordered_sdtm_records(
-                    gated_records,
-                    study_key=study_key,
-                    sdtm_domain=opts["sdtm_domain"],
-                    form_domain_map=combined_form_map or None,
-                    mask_phi=config.mask_phi,
-                    source_is_ordered=_is_bound_real_records_endpoint(sdk),
-                )
-
-            for rec in gated_records:
-                matched_ctx = _resolve_ctx(rec)
-                if matched_ctx is not None:
-                    _pop_form_accepted_candidate(matched_ctx, rec)
-                    rec_ts = extract_record_timestamp(rec)
-                    if rec_ts is not None:
-                        matched_ctx.exported_timestamps.append(rec_ts)
-                    router.add_active(matched_ctx.form_key, rec)
-            router.flush_all()
+                for rec in gated_records:
+                    matched_ctx = _resolve_ctx(rec)
+                    if matched_ctx is not None:
+                        _pop_form_accepted_candidate(matched_ctx, rec)
+                        rec_ts = extract_record_timestamp(rec)
+                        if rec_ts is not None:
+                            matched_ctx.exported_timestamps.append(rec_ts)
+                        router.add_active(matched_ctx.form_key, rec)
+                router.flush_all()
 
             for ctx in contexts:
                 rejected_timestamps = [
@@ -6719,6 +6907,12 @@ def _make_form_sink_config(
         sdtm_domain=ctx.sdtm_domain,
         standards_profile=config.standards_profile,
         min_standards_score=config.min_standards_score,
+        unconfigured_domain_policy=(
+            config.unconfigured_domain_policy
+            if getattr(config, "_unconfigured_domain_policy_explicit", False)
+            else None
+        ),
+        allow_standards_errors=config.allow_standards_errors,
         naming_convention=config.naming_convention,
         preserve_record_id=config.preserve_record_id,
     )
@@ -6963,9 +7157,17 @@ def export_to_duckdb_by_form(
     )
 
     resolved_db_path = _coerce_path_str(db_path)
-    conn: Any = duckdb.connect(resolved_db_path, config={"threads": "1"})
+    shared_conn: Any = None
+
+    def _get_shared_conn() -> Any:
+        nonlocal shared_conn
+        if shared_conn is None:
+            shared_conn = duckdb.connect(resolved_db_path, config={"threads": "1"})
+        return shared_conn
+
     try:
         if state.use_mock_fetch:
+            conn = _get_shared_conn()
             for ctx in contexts:
                 df = _build_mock_form_df(
                     study_key,
@@ -7006,7 +7208,7 @@ def export_to_duckdb_by_form(
                     ctx.form_key,
                     form_config,
                     contract_types=ctx.contract_types,
-                    conn=conn,
+                    conn_factory=_get_shared_conn,
                 )
                 _enter_form_transform_sink(
                     sink_stack,
@@ -7031,7 +7233,8 @@ def export_to_duckdb_by_form(
                 on_before_checkpoints=sink_stack.close,
             )
     finally:
-        conn.close()
+        if shared_conn is not None:
+            shared_conn.close()
 
 
 def export_to_sql_by_form(

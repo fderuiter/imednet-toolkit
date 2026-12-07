@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import warnings
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -453,6 +453,9 @@ class GeneralClinicalProfile(StandardsProfile):
             optional_fields={
                 "DE": ["subjectKey", "deTerm", "deCategory", "deDate", "deSerious"],
                 "DD": ["subjectKey", "DDTESTCD", "DDTEST", "DDORRES", "DDDTC"],
+            },
+            value_constraints={
+                "DM.sex": _STANDARD_SEX_VALUES,
             },
         )
 
@@ -1382,6 +1385,292 @@ class StandardsReadinessReport(ImednetBaseModel):
         return self.total_expected_fields
 
 
+UnconfiguredDomainPolicy = Literal["warn", "error", "ignore"]
+VALID_UNCONFIGURED_DOMAIN_POLICIES: frozenset[str] = frozenset({"warn", "error", "ignore"})
+
+
+def normalize_unconfigured_domain_policy(
+    policy: str | None,
+    *,
+    default: UnconfiguredDomainPolicy = "error",
+) -> UnconfiguredDomainPolicy:
+    """Validate and normalize an unconfigured-domain readiness policy."""
+    if policy is None:
+        return default
+    if not isinstance(policy, str):
+        raise ValueError("unconfigured_domain_policy must be one of 'warn', 'error', or 'ignore'")
+    cleaned = policy.strip().lower()
+    if cleaned == "warn":
+        return "warn"
+    if cleaned == "error":
+        return "error"
+    if cleaned == "ignore":
+        return "ignore"
+    raise ValueError(
+        f"Invalid unconfigured_domain_policy {policy!r}; expected 'warn', 'error', or 'ignore'"
+    )
+
+
+class StandardsReadinessAccumulator:
+    """Incrementally accumulates CDISC standards readiness counts and violations across a stream."""
+
+    def __init__(
+        self,
+        profile: StandardsProfile | str,
+        *,
+        normalizer: CategoricalNormalizer | None = None,
+        terminology_lookups: dict[str, dict[str, str]] | None = None,
+        unconfigured_domain_policy: UnconfiguredDomainPolicy | str = "error",
+    ) -> None:
+        """Initialize the incremental readiness accumulator."""
+        self._profile = resolve_standards_profile(profile)
+        self._normalizer = normalizer or CategoricalNormalizer()
+        self._unconfigured_domain_policy: UnconfiguredDomainPolicy = (
+            normalize_unconfigured_domain_policy(unconfigured_domain_policy, default="error")
+        )
+        lookups = terminology_lookups or {}
+        if hasattr(self._normalizer, "normalize_lookups"):
+            self._normalized_lookups = self._normalizer.normalize_lookups(lookups)
+        else:
+            self._normalized_lookups = _normalize_lookups(lookups)
+        self._accepted_terms: dict[str, set[str]] = {
+            field: {term.strip().upper() for term in terms}
+            for field, terms in getattr(self._normalizer, "cdisc_ct", {}).items()
+        }
+        self._successfully_validated_fields = 0
+        self._total_expected_fields = 0
+        self._checked_records = 0
+        self._observed_records = 0
+        self._warnings: list[str] = []
+        self._violations: list[ValidationViolation] = []
+        self._seen_domains: list[str] = []
+        self._domain_record_counts: dict[str, int] = {}
+        self._domain_valid_fields: dict[str, int] = {}
+        self._domain_expected_fields: dict[str, int] = {}
+        self._unconfigured_domains: set[str] = set()
+        self._has_unconfigured_domain = False
+
+    @property
+    def profile(self) -> StandardsProfile:
+        """Return the resolved StandardsProfile instance."""
+        return self._profile
+
+    @property
+    def unconfigured_domain_policy(self) -> UnconfiguredDomainPolicy:
+        """Return the configured policy for domains without profile rules."""
+        return self._unconfigured_domain_policy
+
+    @property
+    def observed_records(self) -> int:
+        """Return total records observed across governed and unconfigured domains."""
+        return self._observed_records
+
+    def _effective_domain(self, domain: str) -> str:
+        return (
+            "PD"
+            if domain.strip().upper() == "DV" and not self._profile.expected_fields("DV")
+            else domain
+        )
+
+    def ensure_domain(self, domain: str) -> None:
+        """Register an expected domain even when zero records arrive for it."""
+        if domain not in self._domain_record_counts:
+            self._seen_domains.append(domain)
+            self._domain_record_counts[domain] = 0
+            self._domain_valid_fields[domain] = 0
+            self._domain_expected_fields[domain] = 0
+            effective_domain = self._effective_domain(domain)
+            if not self._profile.expected_fields(effective_domain):
+                self._unconfigured_domains.add(domain)
+
+    def add_record(
+        self,
+        domain: str,
+        record: Mapping[str, Any],
+        *,
+        expected_fields_override: Sequence[str] | None = None,
+    ) -> None:
+        """Incrementally score a single canonical record mapping for ``domain``."""
+        self.ensure_domain(domain)
+        self._observed_records += 1
+        self._domain_record_counts[domain] += 1
+
+        effective_domain = self._effective_domain(domain)
+        domain_key = _canonical_domain(effective_domain)
+        expected_fields = (
+            list(expected_fields_override)
+            if expected_fields_override is not None
+            else self._profile.expected_fields_for_records(effective_domain, [record])
+        )
+
+        if not expected_fields:
+            self._unconfigured_domains.add(domain)
+            if self._unconfigured_domain_policy == "error":
+                self._has_unconfigured_domain = True
+                self._checked_records += 1
+                normalization_result = self._normalizer.normalize_record(
+                    dict(record),
+                    normalized_lookups=self._normalized_lookups,
+                )
+                self._warnings.extend(normalization_result.warnings)
+            return
+
+        self._unconfigured_domains.discard(domain)
+        self._checked_records += 1
+        normalization_result = self._normalizer.normalize_record(
+            dict(record),
+            normalized_lookups=self._normalized_lookups,
+        )
+        self._warnings.extend(normalization_result.warnings)
+
+        record_violations = list(
+            self._profile.validate(
+                domain=effective_domain,
+                data=normalization_result.normalized_record,
+            )
+        )
+
+        existing_error_fields = {
+            violation.field
+            for violation in record_violations
+            if violation.severity.upper() == "ERROR"
+        }
+        for field_name in expected_fields:
+            val = _get_domain_field_value(
+                domain_key,
+                field_name,
+                normalization_result.normalized_record,
+            )
+            if is_missing_value(val):
+                continue
+            if (
+                field_name not in existing_error_fields
+                and field_name in self._accepted_terms
+                and not self._normalized_lookups.get(field_name)
+            ):
+                term_set = self._accepted_terms[field_name]
+                in_terminology = (
+                    (("TRUE" if val else "FALSE") in term_set or ("Y" if val else "N") in term_set)
+                    if isinstance(val, bool)
+                    else (isinstance(val, str) and val.strip().upper() in term_set)
+                )
+                if not in_terminology:
+                    record_violations.append(
+                        ValidationViolation(
+                            field=field_name,
+                            message=f"Field {field_name} is outside the configured terminology.",
+                            severity="ERROR",
+                        )
+                    )
+
+        self._violations.extend(record_violations)
+        self._total_expected_fields += len(expected_fields)
+        self._domain_expected_fields[domain] += len(expected_fields)
+
+        error_fields = {
+            violation.field
+            for violation in record_violations
+            if violation.severity.upper() == "ERROR"
+        }
+        for field_name in expected_fields:
+            value = _get_domain_field_value(
+                domain_key,
+                field_name,
+                normalization_result.normalized_record,
+            )
+            if field_name in error_fields or is_missing_value(value):
+                continue
+            self._successfully_validated_fields += 1
+            self._domain_valid_fields[domain] += 1
+
+    def add_records(self, domain: str, records: Iterable[Mapping[str, Any]]) -> None:
+        """Incrementally score an iterable of canonical record mappings for ``domain``."""
+        self.ensure_domain(domain)
+        record_seq = records if isinstance(records, Sequence) else list(records)
+        if not record_seq:
+            return
+        effective_domain = self._effective_domain(domain)
+        batch_expected = self._profile.expected_fields_for_records(effective_domain, record_seq)
+        for record in record_seq:
+            self.add_record(domain, record, expected_fields_override=batch_expected)
+
+    def finalize(self) -> StandardsReadinessReport:
+        """Finalize accumulated counts and violations into a ``StandardsReadinessReport``."""
+        warnings = list(self._warnings)
+        violations = list(self._violations)
+        domain_scores: dict[str, float] = {}
+        has_unconfigured_domain = self._has_unconfigured_domain
+
+        for domain in self._seen_domains:
+            if domain in self._unconfigured_domains:
+                unconfigured_msg = (
+                    f"Domain '{domain}' has no configured standards rules in "
+                    f"profile '{self._profile.profile_name}'."
+                )
+                if self._unconfigured_domain_policy == "error":
+                    has_unconfigured_domain = True
+                    domain_scores[domain] = 0.0
+                    warnings.append(f"{unconfigured_msg} Readiness score is 0.0.")
+                    violations.append(
+                        ValidationViolation(
+                            field=domain,
+                            message=unconfigured_msg,
+                            severity="ERROR",
+                        )
+                    )
+                elif self._unconfigured_domain_policy == "warn":
+                    warnings.append(
+                        f"{unconfigured_msg} Skipping unconfigured domain during readiness scoring."
+                    )
+                continue
+
+            if self._domain_record_counts.get(domain, 0) == 0:
+                domain_scores[domain] = 0.0
+                violations.append(
+                    ValidationViolation(
+                        field=domain,
+                        message=f"No records found for domain '{domain}'.",
+                        severity="ERROR",
+                    )
+                )
+                continue
+
+            dom_expected = self._domain_expected_fields.get(domain, 0)
+            dom_valid = self._domain_valid_fields.get(domain, 0)
+            domain_scores[domain] = 0.0 if dom_expected == 0 else (dom_valid / dom_expected) * 100.0
+
+        if (
+            self._checked_records == 0
+            or self._total_expected_fields == 0
+            or has_unconfigured_domain
+        ):
+            score = 0.0
+            warnings.append(
+                "No study records or expected standard fields were evaluated; readiness score is 0.0."
+            )
+            if not any(v.severity.upper() == "ERROR" for v in violations):
+                violations.append(
+                    ValidationViolation(
+                        field="study",
+                        message="No study records or expected standard fields were evaluated.",
+                        severity="ERROR",
+                    )
+                )
+        else:
+            score = (self._successfully_validated_fields / self._total_expected_fields) * 100.0
+
+        return StandardsReadinessReport(
+            score=score,
+            successfully_validated_fields=self._successfully_validated_fields,
+            total_expected_fields=self._total_expected_fields,
+            warnings=warnings,
+            violations=violations,
+            profile=self._profile.profile_name,
+            checked_records=self._checked_records,
+            domain_scores=domain_scores,
+        )
+
+
 class StandardsReadinessValidator:
     """Validates and scores data records against a clinical standards profile."""
 
@@ -1405,166 +1694,18 @@ class StandardsReadinessValidator:
         *,
         records_by_domain: dict[str, list[dict[str, Any]]],
         terminology_lookups: dict[str, dict[str, str]] | None = None,
+        unconfigured_domain_policy: UnconfiguredDomainPolicy | str = "error",
     ) -> StandardsReadinessReport:
         """Validate and score multiple domains of records."""
-        lookups = terminology_lookups or {}
-        warnings: list[str] = []
-        violations: list[ValidationViolation] = []
-        successfully_validated_fields = 0
-        total_expected_fields = 0
-        checked_records = 0
-        domain_scores: dict[str, float] = {}
-        normalized_lookups = self._normalize_lookups(lookups)
-        accepted_terms = {
-            field: {term.strip().upper() for term in terms}
-            for field, terms in getattr(self._normalizer, "cdisc_ct", {}).items()
-        }
-
-        has_unconfigured_domain = False
-        for domain, records in records_by_domain.items():
-            effective_domain = (
-                "PD"
-                if domain.strip().upper() == "DV" and not self._profile.expected_fields("DV")
-                else domain
-            )
-            domain_key = _canonical_domain(effective_domain)
-            expected_fields = self._profile.expected_fields_for_records(effective_domain, records)
-            if not expected_fields:
-                has_unconfigured_domain = True
-                checked_records += len(records)
-                domain_scores[domain] = 0.0
-                for record in records:
-                    normalization_result = self._normalizer.normalize_record(
-                        record, normalized_lookups=normalized_lookups
-                    )
-                    warnings.extend(normalization_result.warnings)
-                unconfigured_msg = (
-                    f"Domain '{domain}' has no configured standards rules in "
-                    f"profile '{self._profile.profile_name}'."
-                )
-                warnings.append(f"{unconfigured_msg} Readiness score is 0.0.")
-                violations.append(
-                    ValidationViolation(
-                        field=domain,
-                        message=unconfigured_msg,
-                        severity="ERROR",
-                    )
-                )
-                continue
-            if not records:
-                domain_scores[domain] = 0.0
-                violations.append(
-                    ValidationViolation(
-                        field=domain,
-                        message=f"No records found for domain '{domain}'.",
-                        severity="ERROR",
-                    )
-                )
-                continue
-            dom_valid_fields = 0
-            dom_expected_fields = 0
-            for record in records:
-                checked_records += 1
-                normalization_result = self._normalizer.normalize_record(
-                    record, normalized_lookups=normalized_lookups
-                )
-                warnings.extend(normalization_result.warnings)
-
-                record_violations = list(
-                    self._profile.validate(
-                        domain=effective_domain, data=normalization_result.normalized_record
-                    )
-                )
-
-                existing_error_fields = {
-                    violation.field
-                    for violation in record_violations
-                    if violation.severity.upper() == "ERROR"
-                }
-                for field_name in expected_fields:
-                    val = _get_domain_field_value(
-                        domain_key,
-                        field_name,
-                        normalization_result.normalized_record,
-                    )
-                    if is_missing_value(val):
-                        continue
-                    if (
-                        field_name not in existing_error_fields
-                        and field_name in accepted_terms
-                        and not normalized_lookups.get(field_name)
-                    ):
-                        term_set = accepted_terms[field_name]
-                        in_terminology = (
-                            (
-                                ("TRUE" if val else "FALSE") in term_set
-                                or ("Y" if val else "N") in term_set
-                            )
-                            if isinstance(val, bool)
-                            else (isinstance(val, str) and val.strip().upper() in term_set)
-                        )
-                        if not in_terminology:
-                            record_violations.append(
-                                ValidationViolation(
-                                    field=field_name,
-                                    message=(
-                                        f"Field {field_name} is outside the configured terminology."
-                                    ),
-                                    severity="ERROR",
-                                )
-                            )
-
-                violations.extend(record_violations)
-
-                total_expected_fields += len(expected_fields)
-                dom_expected_fields += len(expected_fields)
-                error_fields = {
-                    violation.field
-                    for violation in record_violations
-                    if violation.severity.upper() == "ERROR"
-                }
-                for field_name in expected_fields:
-                    value = _get_domain_field_value(
-                        domain_key,
-                        field_name,
-                        normalization_result.normalized_record,
-                    )
-                    if field_name in error_fields or is_missing_value(value):
-                        continue
-                    successfully_validated_fields += 1
-                    dom_valid_fields += 1
-
-            domain_scores[domain] = (
-                0.0
-                if dom_expected_fields == 0
-                else (dom_valid_fields / dom_expected_fields) * 100.0
-            )
-
-        if checked_records == 0 or total_expected_fields == 0 or has_unconfigured_domain:
-            score = 0.0
-            warnings.append(
-                "No study records or expected standard fields were evaluated; readiness score is 0.0."
-            )
-            if not any(v.severity.upper() == "ERROR" for v in violations):
-                violations.append(
-                    ValidationViolation(
-                        field="study",
-                        message="No study records or expected standard fields were evaluated.",
-                        severity="ERROR",
-                    )
-                )
-        else:
-            score = (successfully_validated_fields / total_expected_fields) * 100.0
-        return StandardsReadinessReport(
-            score=score,
-            successfully_validated_fields=successfully_validated_fields,
-            total_expected_fields=total_expected_fields,
-            warnings=warnings,
-            violations=violations,
-            profile=self._profile.profile_name,
-            checked_records=checked_records,
-            domain_scores=domain_scores,
+        accumulator = StandardsReadinessAccumulator(
+            profile=self._profile,
+            normalizer=self._normalizer,
+            terminology_lookups=terminology_lookups,
+            unconfigured_domain_policy=unconfigured_domain_policy,
         )
+        for domain, records in records_by_domain.items():
+            accumulator.add_records(domain, records)
+        return accumulator.finalize()
 
 
 __all__ = [
@@ -1576,6 +1717,7 @@ __all__ = [
     "SDTM_DOMAIN_SPECS",
     "UNIVERSAL_CDASH_IDENTIFIERS",
     "VALID_NAMING_CONVENTIONS",
+    "VALID_UNCONFIGURED_DOMAIN_POLICIES",
     "_SDTM_RECORDS_SORT",
     "_UNSET_PIPELINE",
     "BiologicSafetyProfile",
@@ -1586,8 +1728,10 @@ __all__ = [
     "NormalizationResult",
     "StandardsProfile",
     "StandardsProfileRegistry",
+    "StandardsReadinessAccumulator",
     "StandardsReadinessReport",
     "StandardsReadinessValidator",
+    "UnconfiguredDomainPolicy",
     "VaccineSafetyProfile",
     "ValidationViolation",
     "_SdtmNormalizer",
@@ -1605,6 +1749,7 @@ __all__ = [
     "iter_subject_ordered_sdtm_records",
     "merge_form_ids_into_record_filter",
     "normalize_naming_convention",
+    "normalize_unconfigured_domain_policy",
     "record_matches_sdtm_domain",
     "resolve_form_sdtm_domain",
     "resolve_sdtm_domain",
