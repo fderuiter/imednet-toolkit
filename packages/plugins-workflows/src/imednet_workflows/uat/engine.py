@@ -9,6 +9,7 @@ from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
@@ -59,6 +60,8 @@ from ._contracts import (
     INT_TYPES,
     TIME_TYPES,
     YES_NO_TYPES,
+    clamp_temporal_date_str,
+    clamp_temporal_datetime_str,
     coerce_variable_scalar,
     extract_schema_variable_type,
     extract_subject_key,
@@ -587,9 +590,20 @@ class UATExecutionEngine:
                 elif vnorm in YES_NO_TYPES:
                     data[vname] = "Yes"
                 elif vnorm in DATE_TYPES:
-                    data[vname] = "2026-01-01"
+                    data[vname] = clamp_temporal_date_str(
+                        date(2026, 1, 1),
+                        constraints.min_temporal,
+                        constraints.max_temporal,
+                        allow_dmy="dmy" in vnorm,
+                    )
                 elif vnorm in DATETIME_TYPES:
-                    data[vname] = "2026-01-01T12:00:00+00:00"
+                    data[vname] = clamp_temporal_datetime_str(
+                        datetime(2026, 1, 1, 12, 0, 0),
+                        constraints.min_temporal,
+                        constraints.max_temporal,
+                        allow_dmy="dmy" in vnorm,
+                        default_iso="2026-01-01T12:00:00+00:00",
+                    )
                 elif vnorm in TIME_TYPES:
                     data[vname] = "12:00:00"
                 else:

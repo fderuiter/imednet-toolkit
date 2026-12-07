@@ -29,6 +29,7 @@ from ._contracts import (
     coerce_optional_bool as _coerce_optional_bool,
 )
 from ._contracts import (
+    extract_schema_variable_type,
     is_disabled_form,
     is_enrollment_form,
     is_non_subject_form,
@@ -196,12 +197,7 @@ class StudySnapshot(ImednetBaseModel):
                 )
                 req_bool = _coerce_optional_bool(dd_var.required)
                 var_oid = v_extra.get("variableOid", v_extra.get("itemOid"))
-                raw_odm_dt = v_extra.get("odmDataType")
-                eff_var_type = (
-                    raw_odm_dt.strip()
-                    if isinstance(raw_odm_dt, str) and raw_odm_dt.strip()
-                    else (dd_var.variableType or "Text")
-                )
+                eff_var_type = extract_schema_variable_type(dd_var) or "Text"
                 variables.append(
                     Variable(
                         study_key=study_key,

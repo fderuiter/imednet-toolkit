@@ -68,12 +68,23 @@ class OdmLocation(_FrozenExchangeModel):
     extra_attributes: dict[str, Any] = Field(default_factory=dict, alias="extraAttributes")
 
 
+class OdmSignatureDef(_FrozenExchangeModel):
+    """CDISC ODM 1.3.2 ``<SignatureDef>`` administrative electronic signature definition."""
+
+    oid: str
+    meaning: str
+    legal_reason: str = Field(alias="legalReason")
+    methodology: Literal["Digital", "Electronic"] | None = None
+    extra_attributes: dict[str, Any] = Field(default_factory=dict, alias="extraAttributes")
+
+
 class OdmAdminData(_FrozenExchangeModel):
-    """CDISC ODM 1.3.2 ``<AdminData>`` container for study users and locations."""
+    """CDISC ODM 1.3.2 ``<AdminData>`` container for study users, locations, and signatures."""
 
     study_oid: str | None = Field(default=None, alias="studyOID")
     users: tuple[OdmUser, ...] = ()
     locations: tuple[OdmLocation, ...] = ()
+    signature_defs: tuple[OdmSignatureDef, ...] = Field(default=(), alias="signatureDefs")
     extra_attributes: dict[str, Any] = Field(default_factory=dict, alias="extraAttributes")
 
 
@@ -88,6 +99,17 @@ class OdmAuditRecord(_FrozenExchangeModel):
     datetime_stamp: str = Field(alias="dateTimeStamp")
     reason_for_change: str | None = Field(default=None, alias="reasonForChange")
     source_id: str | None = Field(default=None, alias="sourceID")
+
+
+class OdmSignature(_FrozenExchangeModel):
+    """CDISC ODM 1.3.2 ``<Signature>`` element for 21 CFR Part 11 electronic signatures."""
+
+    id: str | None = None
+    user_oid: str = Field(alias="userOID")
+    location_oid: str = Field(alias="locationOID")
+    signature_oid: str = Field(alias="signatureOID")
+    datetime_stamp: str = Field(alias="dateTimeStamp")
+    crypto_binding_manifest: str | None = Field(default=None, alias="cryptoBindingManifest")
 
 
 class OdmFlag(_FrozenExchangeModel):
@@ -120,9 +142,11 @@ class OdmItemData(_FrozenExchangeModel):
     is_null: bool = Field(default=False, alias="isNull")
     transaction_type: str | None = Field(default=None, alias="transactionType")
     audit_record_id: str | None = Field(default=None, alias="auditRecordID")
+    signature_id: str | None = Field(default=None, alias="signatureID")
     annotation_id: str | None = Field(default=None, alias="annotationID")
     measurement_unit_oid: str | None = Field(default=None, alias="measurementUnitOID")
     audit_record: OdmAuditRecord | None = Field(default=None, alias="auditRecord")
+    signature: OdmSignature | None = None
     annotations: tuple[OdmAnnotation, ...] = ()
 
 
@@ -132,7 +156,9 @@ class OdmItemGroupData(_FrozenExchangeModel):
     item_group_oid: str = Field(alias="itemGroupOID")
     item_group_repeat_key: str | None = Field(default=None, alias="itemGroupRepeatKey")
     transaction_type: str | None = Field(default=None, alias="transactionType")
+    signature_id: str | None = Field(default=None, alias="signatureID")
     audit_record: OdmAuditRecord | None = Field(default=None, alias="auditRecord")
+    signature: OdmSignature | None = None
     annotations: tuple[OdmAnnotation, ...] = ()
     items: tuple[OdmItemData, ...] = ()
 
@@ -155,6 +181,9 @@ class OdmReferenceData(_FrozenExchangeModel):
         ),
         serialization_alias="itemGroups",
     )
+    audit_records: tuple[OdmAuditRecord, ...] = Field(default=(), alias="auditRecords")
+    signatures: tuple[OdmSignature, ...] = ()
+    annotations: tuple[OdmAnnotation, ...] = ()
 
     @property
     def item_group_data(self) -> tuple[OdmItemGroupData, ...]:
@@ -168,7 +197,9 @@ class OdmFormData(_FrozenExchangeModel):
     form_oid: str = Field(alias="formOID")
     form_repeat_key: str | None = Field(default=None, alias="formRepeatKey")
     transaction_type: str | None = Field(default=None, alias="transactionType")
+    signature_id: str | None = Field(default=None, alias="signatureID")
     audit_record: OdmAuditRecord | None = Field(default=None, alias="auditRecord")
+    signature: OdmSignature | None = None
     annotations: tuple[OdmAnnotation, ...] = ()
     item_groups: tuple[OdmItemGroupData, ...] = Field(
         default=(),
@@ -191,7 +222,9 @@ class OdmStudyEventData(_FrozenExchangeModel):
     study_event_oid: str = Field(alias="studyEventOID")
     study_event_repeat_key: str | None = Field(default=None, alias="studyEventRepeatKey")
     transaction_type: str | None = Field(default=None, alias="transactionType")
+    signature_id: str | None = Field(default=None, alias="signatureID")
     audit_record: OdmAuditRecord | None = Field(default=None, alias="auditRecord")
+    signature: OdmSignature | None = None
     annotations: tuple[OdmAnnotation, ...] = ()
     forms: tuple[OdmFormData, ...] = ()
 
@@ -203,20 +236,40 @@ class OdmSubjectData(_FrozenExchangeModel):
     transaction_type: str | None = Field(default=None, alias="transactionType")
     investigator_user_oid: str | None = Field(default=None, alias="investigatorUserOID")
     site_location_oid: str | None = Field(default=None, alias="siteLocationOID")
+    signature_id: str | None = Field(default=None, alias="signatureID")
     audit_record: OdmAuditRecord | None = Field(default=None, alias="auditRecord")
+    signature: OdmSignature | None = None
     annotations: tuple[OdmAnnotation, ...] = ()
     study_events: tuple[OdmStudyEventData, ...] = Field(default=(), alias="studyEvents")
     forms: tuple[OdmFormData, ...] = ()
 
 
 class OdmClinicalData(_FrozenExchangeModel):
-    """CDISC ODM 1.3.2 ``<ClinicalData>`` container for clinical, audit, and query records."""
+    """CDISC ODM 1.3.2 ``<ClinicalData>`` container for clinical, audit, signature, and query records."""
 
     study_oid: str = Field(alias="studyOID")
     metadata_version_oid: str = Field(alias="metaDataVersionOID")
     subjects: tuple[OdmSubjectData, ...] = ()
     audit_records: tuple[OdmAuditRecord, ...] = Field(default=(), alias="auditRecords")
+    signatures: tuple[OdmSignature, ...] = ()
     annotations: tuple[OdmAnnotation, ...] = ()
+
+
+class OdmMetaDataVersionInclude(_FrozenExchangeModel):
+    """CDISC ODM 1.3.2 ``<Include>`` reference inside a longitudinal ``<MetaDataVersion>``."""
+
+    study_oid: str = Field(alias="studyOID")
+    metadata_version_oid: str = Field(alias="metaDataVersionOID")
+
+
+class OdmMetaDataVersion(_FrozenExchangeModel):
+    """CDISC ODM 1.3.2 ``<MetaDataVersion>`` snapshot for longitudinal protocol versions."""
+
+    oid: str
+    name: str
+    description: str | None = None
+    include: OdmMetaDataVersionInclude | None = None
+    data_dictionary: DataDictionary = Field(alias="dataDictionary")
 
 
 class OdmArchive(_FrozenExchangeModel):
@@ -234,6 +287,7 @@ class OdmArchive(_FrozenExchangeModel):
     metadata_version_oid: str = Field(default="MDV.001", alias="metaDataVersionOID")
     metadata_version_name: str | None = Field(default=None, alias="metaDataVersionName")
     data_dictionary: DataDictionary = Field(alias="dataDictionary")
+    metadata_versions: tuple[OdmMetaDataVersion, ...] = Field(default=(), alias="metaDataVersions")
     admin_data: tuple[OdmAdminData, ...] = Field(default=(), alias="adminData")
     reference_data: tuple[OdmReferenceData, ...] = Field(default=(), alias="referenceData")
     clinical_data: tuple[OdmClinicalData, ...] = Field(default=(), alias="clinicalData")
@@ -417,8 +471,12 @@ __all__ = [
     "OdmItemData",
     "OdmItemGroupData",
     "OdmLocation",
+    "OdmMetaDataVersion",
+    "OdmMetaDataVersionInclude",
     "OdmMetaDataVersionRef",
     "OdmReferenceData",
+    "OdmSignature",
+    "OdmSignatureDef",
     "OdmStudyEventData",
     "OdmSubjectData",
     "OdmUser",

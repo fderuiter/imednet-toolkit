@@ -788,12 +788,13 @@ def test_opt_in_quality_gate_retains_sparse_records_and_drops_empty_drafts_acros
         narrow_calls.append((sdk_arg, study_arg, path_arg))
 
     monkeypatch.setattr(af_export, "export_to_custom_narrow", _narrow_custom_writer, raising=False)
-    op_narrow = ImednetExportOperator(
-        task_id="af_narrow",
-        study_key="STUDY_OPTION",
-        export_func="export_to_custom_narrow",
-        output_path="/tmp/narrow.out",
-    )
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        op_narrow = ImednetExportOperator(
+            task_id="af_narrow",
+            study_key="STUDY_OPTION",
+            export_func="export_to_custom_narrow",
+            output_path="/tmp/narrow.out",
+        )
     monkeypatch.setattr(op_narrow, "_get_sdk", lambda: sdk)
     assert op_narrow.execute({}) == "/tmp/narrow.out"
     assert narrow_calls == [(sdk, "STUDY_OPTION", "/tmp/narrow.out")]

@@ -32,6 +32,7 @@ from imednet.datadict.logic import (
     _MIN_BOUND_KEYS,
     LogicTreeEvaluator,
     RangeCheckConstraint,
+    _is_dmy_variable,
     _is_retired_variable_flag,
     _lookup_attr_or_extra,
     _parse_comparable_temporal,
@@ -1015,10 +1016,10 @@ def _validate_date_dmy(value: Any) -> None:
         raise ValidationError("Value must be a valid calendar date")
 
 
-def _is_valid_datetime_str(cleaned: str) -> bool:
+def _is_valid_datetime_str(cleaned: str, *, allow_dmy: bool = False) -> bool:
     if not _DATETIME_HAS_TIME_RE.search(cleaned):
         return False
-    return _parse_comparable_temporal(cleaned) is not None
+    return _parse_comparable_temporal(cleaned, allow_dmy=allow_dmy) is not None
 
 
 def _validate_datetime(value: Any) -> None:
@@ -1026,7 +1027,16 @@ def _validate_datetime(value: Any) -> None:
     if not isinstance(value, str):
         raise ValidationError("Value must be a valid datetime string")
     cleaned = value.strip()
-    if not cleaned or not _is_valid_datetime_str(cleaned):
+    if not cleaned or not _is_valid_datetime_str(cleaned, allow_dmy=False):
+        raise ValidationError("Value must be a valid calendar datetime")
+
+
+def _validate_datetime_dmy(value: Any) -> None:
+    """Validate that ``value`` is a valid DMY or ISO calendar DateTime string."""
+    if not isinstance(value, str):
+        raise ValidationError("Value must be a valid datetime string")
+    cleaned = value.strip()
+    if not cleaned or not _is_valid_datetime_str(cleaned, allow_dmy=True):
         raise ValidationError("Value must be a valid calendar datetime")
 
 
@@ -1182,6 +1192,10 @@ _CANONICAL_VARIABLE_TAXONOMY: dict[str, tuple[str, Any, Callable[[Any], None]]] 
     "datetime": ("datetime", "2024-01-01T00:00:00", _validate_datetime),
     "date/time": ("datetime", "2024-01-01T00:00:00", _validate_datetime),
     "date time": ("datetime", "2024-01-01T00:00:00", _validate_datetime),
+    "datetime dmy": ("datetime", "2024-01-01T00:00:00", _validate_datetime_dmy),
+    "date/time dmy": ("datetime", "2024-01-01T00:00:00", _validate_datetime_dmy),
+    "date time dmy": ("datetime", "2024-01-01T00:00:00", _validate_datetime_dmy),
+    "datetime seconds dmy": ("datetime", "2024-01-01T00:00:00", _validate_datetime_dmy),
     "durationdatetime": ("datetime", "2024-01-01T00:00:00", _validate_duration_or_datetime),
     "intervaldatetime": ("datetime", "2024-01-01T00:00:00", _validate_duration_or_datetime),
     "partialdatetime": ("date/time precision", "2024-01", _validate_datetime_precision),
@@ -1232,6 +1246,7 @@ _TEMPORAL_VALIDATORS: frozenset[Callable[[Any], None]] = frozenset(
         _validate_date,
         _validate_date_dmy,
         _validate_datetime,
+        _validate_datetime_dmy,
         _validate_duration_or_datetime,
         _validate_datetime_precision,
         _validate_time,
@@ -1264,7 +1279,10 @@ for _key, _validator in list(_NORMALIZED_TYPE_VALIDATORS.items()):
 _TYPE_VALIDATORS.update(
     {
         "TextArea": _validate_text,
+        "Date DMY": _validate_date_dmy,
         "DateTime": _validate_datetime,
+        "DateTime DMY": _validate_datetime_dmy,
+        "DateTimeDMY": _validate_datetime_dmy,
         "DateTimePrecision": _validate_datetime_precision,
         "DurationDateTime": _validate_duration_or_datetime,
         "IntervalDateTime": _validate_duration_or_datetime,
@@ -1336,15 +1354,33 @@ def _check_type(
         raise
 
 
+_SPECIFIC_VENDOR_VARIABLE_TYPES: frozenset[str] = frozenset(
+    {
+        "date dmy",
+        "datetime dmy",
+        "date/time dmy",
+        "date time dmy",
+        "datetime seconds dmy",
+        "checkbox",
+        "check box",
+        "multi select",
+        "multiselect",
+    }
+)
+
+
 def _effective_variable_type(var_obj: Any) -> str | None:
     """Return the effective variable type for type checking, honoring odmDataType."""
+    vtype = getattr(var_obj, "variable_type", getattr(var_obj, "variableType", None))
+    vtype_str = str(vtype) if isinstance(vtype, str) and vtype.strip() else None
+    if vtype_str and _normalize_variable_type_key(vtype_str) in _SPECIFIC_VENDOR_VARIABLE_TYPES:
+        return vtype_str
     var_extra = getattr(var_obj, "extraAttributes", None)
     if isinstance(var_extra, Mapping):
         odm_dt = var_extra.get("odmDataType")
         if isinstance(odm_dt, str) and odm_dt.strip():
             return odm_dt.strip()
-    vtype = getattr(var_obj, "variable_type", getattr(var_obj, "variableType", None))
-    return str(vtype) if isinstance(vtype, str) else None
+    return vtype_str
 
 
 def _is_empty_value(value: Any) -> bool:
@@ -1533,20 +1569,61 @@ def _validate_numeric_bounds(
         )
 
 
-def _matches_single_range_item(actual_item: Any, check_val: str) -> bool:
+def _validate_temporal_bounds(
+    name: str,
+    form_key: str,
+    value: Any,
+    min_temporal: str | None,
+    max_temporal: str | None,
+    *,
+    allow_dmy: bool = False,
+) -> None:
+    if min_temporal is None and max_temporal is None:
+        return
+    actual_dt = _parse_comparable_temporal(value, allow_dmy=allow_dmy)
+    if actual_dt is None:
+        return
+    shown_val = _display_constraint_value(name, value)
+    if min_temporal is not None:
+        min_dt = _parse_comparable_temporal(min_temporal, allow_dmy=allow_dmy)
+        if min_dt is not None and actual_dt < min_dt:
+            raise ValidationError(
+                f"Value {shown_val} for variable '{name}' on form '{form_key}' "
+                f"is earlier than minimum {min_temporal}"
+            )
+    if max_temporal is not None:
+        max_dt = _parse_comparable_temporal(max_temporal, allow_dmy=allow_dmy)
+        if max_dt is not None and actual_dt > max_dt:
+            raise ValidationError(
+                f"Value {shown_val} for variable '{name}' on form '{form_key}' "
+                f"is later than maximum {max_temporal}"
+            )
+
+
+def _matches_single_range_item(
+    actual_item: Any,
+    check_val: str,
+    *,
+    allow_dmy: bool = False,
+) -> bool:
     """Return True if ``actual_item`` matches ``check_val`` numerically, temporally, or lexically."""
     num_act = _to_finite_float(actual_item)
     num_exp = _to_finite_float(check_val)
     if num_act is not None and num_exp is not None:
         return math.isclose(num_act, num_exp, rel_tol=1e-9, abs_tol=1e-12)
-    dt_act = _parse_comparable_temporal(actual_item)
-    dt_exp = _parse_comparable_temporal(check_val)
+    dt_act = _parse_comparable_temporal(actual_item, allow_dmy=allow_dmy)
+    dt_exp = _parse_comparable_temporal(check_val, allow_dmy=allow_dmy)
     if dt_act is not None and dt_exp is not None:
         return dt_act == dt_exp
     return str(actual_item).strip() == check_val
 
 
-def _evaluate_range_check(value: Any, rc: RangeCheckConstraint) -> bool:
+def _evaluate_range_check(
+    value: Any,
+    rc: RangeCheckConstraint,
+    *,
+    allow_dmy: bool = False,
+) -> bool:
     """Return True when ``value`` satisfies ``rc`` without using eval."""
     comp = rc.comparator
     if comp in {"IN", "NOTIN"}:
@@ -1558,11 +1635,16 @@ def _evaluate_range_check(value: Any, rc: RangeCheckConstraint) -> bool:
             items = [value]
         if comp == "IN":
             return bool(items) and all(
-                any(_matches_single_range_item(item, cv) for cv in rc.check_values)
+                any(
+                    _matches_single_range_item(item, cv, allow_dmy=allow_dmy)
+                    for cv in rc.check_values
+                )
                 for item in items
             )
         return all(
-            not any(_matches_single_range_item(item, cv) for cv in rc.check_values)
+            not any(
+                _matches_single_range_item(item, cv, allow_dmy=allow_dmy) for cv in rc.check_values
+            )
             for item in items
         )
 
@@ -1582,8 +1664,8 @@ def _evaluate_range_check(value: Any, rc: RangeCheckConstraint) -> bool:
             return math.isclose(num_act, num_exp, rel_tol=1e-9, abs_tol=1e-12)
         return not math.isclose(num_act, num_exp, rel_tol=1e-9, abs_tol=1e-12)
 
-    dt_act = _parse_comparable_temporal(value)
-    dt_exp = _parse_comparable_temporal(target)
+    dt_act = _parse_comparable_temporal(value, allow_dmy=allow_dmy)
+    dt_exp = _parse_comparable_temporal(target, allow_dmy=allow_dmy)
     if dt_act is not None and dt_exp is not None:
         if comp == "LT":
             return dt_act < dt_exp
@@ -1629,11 +1711,11 @@ def _format_range_check_message(
     return base
 
 
-def _has_explicit_numeric_bounds(var_obj: Any) -> bool:
-    """Return True if ``var_obj`` declares explicit min/max attributes outside rangeChecks."""
+def _explicit_bound_flags(var_obj: Any) -> tuple[bool, bool]:
+    """Return ``(has_explicit_min, has_explicit_max)`` declared outside ``rangeChecks``."""
     return (
-        _lookup_attr_or_extra(var_obj, _MIN_BOUND_KEYS) is not None
-        or _lookup_attr_or_extra(var_obj, _MAX_BOUND_KEYS) is not None
+        _lookup_attr_or_extra(var_obj, _MIN_BOUND_KEYS) is not None,
+        _lookup_attr_or_extra(var_obj, _MAX_BOUND_KEYS) is not None,
     )
 
 
@@ -2035,17 +2117,39 @@ def _validate_record_data_impl(
 
         value = data[name]
         vtype = getattr(var_obj, "variable_type", getattr(var_obj, "variableType", None))
+        allow_dmy = _is_dmy_variable(var_obj)
         if constraints.choices:
             try:
                 _validate_choice_membership(name, form_key, vtype, value, constraints.choices)
             except ValidationError as exc:
                 _record_error(exc.message, variable_name=name, rule_id="choice", exc=exc)
-        if (constraints.min_value is not None or constraints.max_value is not None) and (
-            not constraints.range_checks or _has_explicit_numeric_bounds(var_obj)
-        ):
+        has_exp_min, has_exp_max = _explicit_bound_flags(var_obj)
+        eff_min_val = (
+            constraints.min_value if (not constraints.range_checks or has_exp_min) else None
+        )
+        eff_max_val = (
+            constraints.max_value if (not constraints.range_checks or has_exp_max) else None
+        )
+        if eff_min_val is not None or eff_max_val is not None:
             try:
-                _validate_numeric_bounds(
-                    name, form_key, value, constraints.min_value, constraints.max_value
+                _validate_numeric_bounds(name, form_key, value, eff_min_val, eff_max_val)
+            except ValidationError as exc:
+                _record_error(exc.message, variable_name=name, rule_id="bounds", exc=exc)
+        eff_min_temp = (
+            constraints.min_temporal if (not constraints.range_checks or has_exp_min) else None
+        )
+        eff_max_temp = (
+            constraints.max_temporal if (not constraints.range_checks or has_exp_max) else None
+        )
+        if eff_min_temp is not None or eff_max_temp is not None:
+            try:
+                _validate_temporal_bounds(
+                    name,
+                    form_key,
+                    value,
+                    eff_min_temp,
+                    eff_max_temp,
+                    allow_dmy=allow_dmy,
                 )
             except ValidationError as exc:
                 _record_error(exc.message, variable_name=name, rule_id="bounds", exc=exc)
@@ -2056,7 +2160,7 @@ def _validate_record_data_impl(
                 _record_error(exc.message, variable_name=name, rule_id="range_check", exc=exc)
             else:
                 for rc in constraints.range_checks:
-                    if not _evaluate_range_check(value, rc):
+                    if not _evaluate_range_check(value, rc, allow_dmy=allow_dmy):
                         rc_msg = _format_range_check_message(name, form_key, value, rc)
                         if rc.soft_hard == "Soft":
                             logger.warning(
@@ -2182,15 +2286,32 @@ def calculate_readiness_score(
     data_map: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
     valid_count = 0
     reasons: list[str] = []
+    resolved_indicators: dict[str, tuple[str, Any, str]] = {}
 
     if not variables:
         if not data_map:
             return 100.0, []
-        unknown_only = [k for k in data_map if k not in retired_variables]
+        unknown_only: list[str] = []
+        for k in data_map:
+            if k in retired_variables:
+                continue
+            resolved = _resolve_multiselect_indicator(k, retired_variables)
+            if resolved is not None:
+                resolved_indicators[k] = resolved
+            else:
+                unknown_only.append(k)
+        indicator_retired_only = {
+            p_name: retired_variables[p_name]
+            for ind_k, (p_name, _, _) in resolved_indicators.items()
+            if p_name in retired_variables and not _is_empty_value(data_map.get(ind_k))
+        }
         present_retired_only = {
-            k: retired_variables[k]
-            for k, v in data_map.items()
-            if k in retired_variables and not _is_empty_value(v)
+            **{
+                k: retired_variables[k]
+                for k, v in data_map.items()
+                if k in retired_variables and not _is_empty_value(v)
+            },
+            **indicator_retired_only,
         }
         if not present_retired_only:
             if unknown_only:
@@ -2210,11 +2331,31 @@ def calculate_readiness_score(
                 reasons.append("Empty record data")
             return 0.0, reasons
 
-        unknown = [k for k in data_map if k not in variables and k not in retired_variables]
+        known_for_indicators = {**retired_variables, **variables}
+        unknown = []
+        for k in data_map:
+            if k in variables or k in retired_variables:
+                continue
+            resolved = _resolve_multiselect_indicator(k, known_for_indicators)
+            if resolved is not None:
+                resolved_indicators[k] = resolved
+            else:
+                unknown.append(k)
+
+        indicator_retired = {
+            p_name: retired_variables[p_name]
+            for ind_k, (p_name, _, _) in resolved_indicators.items()
+            if p_name in retired_variables
+            and p_name not in variables
+            and not _is_empty_value(data_map.get(ind_k))
+        }
         present_retired = {
-            k: retired_variables[k]
-            for k, v in data_map.items()
-            if k in retired_variables and k not in variables and not _is_empty_value(v)
+            **{
+                k: retired_variables[k]
+                for k, v in data_map.items()
+                if k in retired_variables and k not in variables and not _is_empty_value(v)
+            },
+            **indicator_retired,
         }
         eval_variables = {**variables, **present_retired}
 
@@ -2225,13 +2366,56 @@ def calculate_readiness_score(
     if unknown:
         reasons.append(f"Unknown variables: {', '.join(unknown)}")
 
+    is_cache = isinstance(schema, BaseSchemaCache)
+    indicators_by_parent: dict[str, list[tuple[str, Any, str]]] = {}
+    failed_indicator_parents: set[str] = set()
+    for ind_key, (parent_name, parent_var, suffix) in resolved_indicators.items():
+        indicators_by_parent.setdefault(parent_name, []).append((ind_key, parent_var, suffix))
+        ind_val = data_map[ind_key]
+        is_sens = global_sensitivity_registry.is_sensitive(
+            ind_key
+        ) or global_sensitivity_registry.is_sensitive(parent_name)
+        shown_ind_name = f"{parent_name}___{MASKED_SENTINEL}" if is_sens and suffix else ind_key
+        if _contains_masked_sentinel(ind_val):
+            failed_indicator_parents.add(parent_name)
+            reasons.append(
+                f"Variable {shown_ind_name} invalid: Variable '{shown_ind_name}' on form "
+                f"'{form_key}' contains masked PHI sentinel '{MASKED_SENTINEL}'"
+            )
+            continue
+        if ind_val is not None and ind_val != "":
+            try:
+                _validate_checkbox_indicator_value(ind_val)
+            except ValidationError as exc:
+                failed_indicator_parents.add(parent_name)
+                reasons.append(f"Variable {shown_ind_name} invalid: {exc!s}")
+        if not is_cache:
+            parent_constraints = extract_variable_constraints(parent_var)
+            if not suffix or suffix not in set(parent_constraints.choices):
+                failed_indicator_parents.add(parent_name)
+                shown_suffix = MASKED_SENTINEL if is_sens else suffix
+                reasons.append(
+                    f"Variable {shown_ind_name} invalid: Invalid choice '{shown_suffix}' for "
+                    f"variable '{shown_ind_name}' on form '{form_key}'. "
+                    f"Allowed values: {parent_constraints.choices}"
+                )
+
     has_clinical_data = any(
         k in eval_variables and not _is_empty_value(v) for k, v in data_map.items()
+    ) or any(
+        p_name in eval_variables and not _is_empty_value(data_map.get(ind_k))
+        for ind_k, (p_name, _, _) in resolved_indicators.items()
     )
-    is_cache = isinstance(schema, BaseSchemaCache)
 
     for name, var in eval_variables.items():
         if name not in data_map:
+            if name in failed_indicator_parents:
+                continue
+            if resolved_indicators and _has_checked_multiselect_indicator(
+                name, data_map, resolved_indicators
+            ):
+                valid_count += 1
+                continue
             constraints = extract_variable_constraints(var)
             if constraints.required_policy == "yes":
                 reasons.append(f"Missing required variable: {name}")
@@ -2248,10 +2432,18 @@ def calculate_readiness_score(
         value = data_map[name]
         vtype = _effective_variable_type(var)
         raw_vtype = getattr(var, "variable_type", getattr(var, "variableType", None))
+        allow_dmy = _is_dmy_variable(var)
         try:
             _check_type(vtype, value, name=name, form_key=form_key)
             constraints = extract_variable_constraints(var)
             if _is_empty_value(value):
+                if name in failed_indicator_parents:
+                    continue
+                if resolved_indicators and _has_checked_multiselect_indicator(
+                    name, data_map, resolved_indicators
+                ):
+                    valid_count += 1
+                    continue
                 if constraints.required_policy == "yes":
                     raise ValidationError("Required variable is empty")
                 if constraints.required_policy == "auto_query":
@@ -2263,16 +2455,38 @@ def calculate_readiness_score(
                     _validate_choice_membership(
                         name, form_key, raw_vtype, value, constraints.choices
                     )
-                if (constraints.min_value is not None or constraints.max_value is not None) and (
-                    not constraints.range_checks or _has_explicit_numeric_bounds(var)
-                ):
-                    _validate_numeric_bounds(
-                        name, form_key, value, constraints.min_value, constraints.max_value
+                has_exp_min, has_exp_max = _explicit_bound_flags(var)
+                eff_min_val = (
+                    constraints.min_value if (not constraints.range_checks or has_exp_min) else None
+                )
+                eff_max_val = (
+                    constraints.max_value if (not constraints.range_checks or has_exp_max) else None
+                )
+                if eff_min_val is not None or eff_max_val is not None:
+                    _validate_numeric_bounds(name, form_key, value, eff_min_val, eff_max_val)
+                eff_min_temp = (
+                    constraints.min_temporal
+                    if (not constraints.range_checks or has_exp_min)
+                    else None
+                )
+                eff_max_temp = (
+                    constraints.max_temporal
+                    if (not constraints.range_checks or has_exp_max)
+                    else None
+                )
+                if eff_min_temp is not None or eff_max_temp is not None:
+                    _validate_temporal_bounds(
+                        name,
+                        form_key,
+                        value,
+                        eff_min_temp,
+                        eff_max_temp,
+                        allow_dmy=allow_dmy,
                     )
                 if constraints.range_checks:
                     _validate_numeric_bounds(name, form_key, value, None, None)
                     for rc in constraints.range_checks:
-                        if not _evaluate_range_check(value, rc):
+                        if not _evaluate_range_check(value, rc, allow_dmy=allow_dmy):
                             rc_msg = _format_range_check_message(name, form_key, value, rc)
                             if rc.soft_hard == "Soft":
                                 reasons.append(
@@ -2286,15 +2500,26 @@ def calculate_readiness_score(
                     _validate_text_length(
                         name, form_key, value, constraints.min_length, constraints.max_length
                     )
-            valid_count += 1
+            if name not in failed_indicator_parents:
+                valid_count += 1
         except Exception as e:
             reasons.append(f"Variable {name} invalid: {e!s}")
 
     if not is_cache:
         rules_getter = getattr(schema, "rules_for_form", None)
         if callable(rules_getter):
+            rule_data = dict(data_map)
+            for p_name, p_entries in indicators_by_parent.items():
+                if p_name not in rule_data or _is_empty_value(rule_data[p_name]):
+                    checked_codes = [
+                        suf
+                        for ind_k, _, suf in p_entries
+                        if suf and _is_checked_indicator_value(data_map.get(ind_k))
+                    ]
+                    if checked_codes:
+                        rule_data[p_name] = "`".join(checked_codes)
             report = _LOGIC_EVALUATOR.evaluate_rules(
-                rules_getter(form_key), dict(data_map), form_key=form_key
+                rules_getter(form_key), rule_data, form_key=form_key
             )
             for err in report.errors:
                 reasons.append(f"Rule {err.rule_name} failed: {err.message}")
@@ -2470,39 +2695,116 @@ def validate_record_entry(
                     known_vars.setdefault(v_name, []).append(v_obj)
 
             if known_vars:
+                multi_choice_known_vars: dict[str, Any] = {}
+                multi_choice_candidates: dict[str, list[Any]] = {}
+                for v_name, v_list in known_vars.items():
+                    mc_list = [
+                        vo
+                        for vo in v_list
+                        if _normalize_variable_type_key(_effective_variable_type(vo))
+                        in _MULTI_CHOICE_TYPE_KEYS
+                    ]
+                    if mc_list:
+                        multi_choice_known_vars[v_name] = mc_list[0]
+                        multi_choice_candidates[v_name] = mc_list
+
                 formless_errors: list[RecordValidationIssue] = []
                 for var_name, var_val in raw_data.items():
                     candidates = known_vars.get(var_name)
                     if not candidates:
-                        msg = f"Unknown variable {var_name}"
-                        if not collect_errors:
-                            raise ValidationError(msg)
-                        formless_errors.append(
-                            RecordValidationIssue(
-                                record_index=record_index,
-                                form_key=None,
-                                variable_name=var_name,
-                                message=msg,
-                                rule_id="unknown_variable",
-                            )
+                        resolved_ind = _resolve_multiselect_indicator(
+                            var_name, multi_choice_known_vars
                         )
+                        if resolved_ind is None:
+                            msg = f"Unknown variable {var_name}"
+                            if not collect_errors:
+                                raise ValidationError(msg)
+                            formless_errors.append(
+                                RecordValidationIssue(
+                                    record_index=record_index,
+                                    form_key=None,
+                                    variable_name=var_name,
+                                    message=msg,
+                                    rule_id="unknown_variable",
+                                )
+                            )
+                            continue
+
+                        parent_name, _, suffix = resolved_ind
+                        is_sens = global_sensitivity_registry.is_sensitive(
+                            var_name
+                        ) or global_sensitivity_registry.is_sensitive(parent_name)
+                        shown_ind_name = (
+                            f"{parent_name}___{MASKED_SENTINEL}" if is_sens and suffix else var_name
+                        )
+                        if _contains_masked_sentinel(var_val):
+                            phi_msg = (
+                                f"Variable '{shown_ind_name}' contains masked PHI sentinel "
+                                f"'{MASKED_SENTINEL}'"
+                            )
+                            if not collect_errors:
+                                raise ValidationError(phi_msg)
+                            formless_errors.append(
+                                RecordValidationIssue(
+                                    record_index=record_index,
+                                    form_key=None,
+                                    variable_name=shown_ind_name,
+                                    message=phi_msg,
+                                    rule_id="masked_phi",
+                                )
+                            )
+                            continue
+                        if var_val is not None and var_val != "":
+                            try:
+                                _validate_checkbox_indicator_value(var_val)
+                            except ValidationError as exc:
+                                if not collect_errors:
+                                    raise
+                                formless_errors.append(
+                                    RecordValidationIssue(
+                                        record_index=record_index,
+                                        form_key=None,
+                                        variable_name=shown_ind_name,
+                                        message=str(exc),
+                                        rule_id="invalid_type",
+                                    )
+                                )
+                        if is_datadict_like:
+                            allowed_choices: list[str] = []
+                            seen_choices: set[str] = set()
+                            for cand in multi_choice_candidates.get(parent_name, ()):
+                                for ch in extract_variable_constraints(cand).choices:
+                                    if ch not in seen_choices:
+                                        seen_choices.add(ch)
+                                        allowed_choices.append(ch)
+                            if not suffix or suffix not in seen_choices:
+                                shown_suffix = MASKED_SENTINEL if is_sens else suffix
+                                choice_msg = (
+                                    f"Invalid choice '{shown_suffix}' for variable "
+                                    f"'{shown_ind_name}'. Allowed values: {allowed_choices}"
+                                )
+                                if not collect_errors:
+                                    raise ValidationError(choice_msg)
+                                formless_errors.append(
+                                    RecordValidationIssue(
+                                        record_index=record_index,
+                                        form_key=None,
+                                        variable_name=shown_ind_name,
+                                        message=choice_msg,
+                                        rule_id="choice",
+                                    )
+                                )
                         continue
                     if not _is_empty_value(var_val):
                         distinct_types = {
-                            str(getattr(vo, "variable_type", getattr(vo, "variableType", "")) or "")
-                            .strip()
-                            .lower()
+                            _normalize_variable_type_key(_effective_variable_type(vo))
                             for vo in candidates
                         }
                         distinct_types.discard("")
                         if len(distinct_types) == 1:
-                            vtype = getattr(
-                                candidates[0],
-                                "variable_type",
-                                getattr(candidates[0], "variableType", None),
-                            )
+                            vtype = _effective_variable_type(candidates[0])
                             try:
-                                _check_type(vtype, var_val)
+                                _check_type(vtype, var_val, name=var_name)
                             except ValidationError as exc:
                                 if not collect_errors:
                                     raise
