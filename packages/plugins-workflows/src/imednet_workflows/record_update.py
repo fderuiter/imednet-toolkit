@@ -856,8 +856,6 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             (e.g. DataDictionary or SchemaCache).
     """
 
-    supports_async = True
-
     def __init__(
         self,
         sdk: FacadeLike,
@@ -981,8 +979,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
 
     @deprecated(
         "RecordUpdateWorkflow.async_create_or_update_records_batch() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.create_or_update_records_batch(...) via "
-        "async_sdk.workflows.record_update instead.",
+        "use sdk.workflows.record_update.create_or_update_records_batch(...) on ImednetSDK or "
+        "await async_sdk.workflows.record_update.create_or_update_records_batch(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_create_or_update_records_batch(
@@ -1088,8 +1087,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
 
     @deprecated(
         "RecordUpdateWorkflow.async_create_or_update_records() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.create_or_update_records(...) via "
-        "async_sdk.workflows.record_update instead.",
+        "use sdk.workflows.record_update.create_or_update_records(...) on ImednetSDK or "
+        "await async_sdk.workflows.record_update.create_or_update_records(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_create_or_update_records(
@@ -1162,8 +1162,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
 
     @deprecated(
         "RecordUpdateWorkflow.async_register_subject() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.register_subject(...) via "
-        "async_sdk.workflows.record_update instead.",
+        "use sdk.workflows.record_update.register_subject(...) on ImednetSDK or "
+        "await async_sdk.workflows.record_update.register_subject(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_register_subject(
@@ -1241,8 +1242,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
 
     @deprecated(
         "RecordUpdateWorkflow.async_update_scheduled_record() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.update_scheduled_record(...) via "
-        "async_sdk.workflows.record_update instead.",
+        "use sdk.workflows.record_update.update_scheduled_record(...) on ImednetSDK or "
+        "await async_sdk.workflows.record_update.update_scheduled_record(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_update_scheduled_record(
@@ -1316,8 +1318,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
 
     @deprecated(
         "RecordUpdateWorkflow.async_create_new_record() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.create_new_record(...) via "
-        "async_sdk.workflows.record_update instead.",
+        "use sdk.workflows.record_update.create_new_record(...) on ImednetSDK or "
+        "await async_sdk.workflows.record_update.create_new_record(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_create_new_record(
@@ -1407,8 +1410,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
 
     @deprecated(
         "RecordUpdateWorkflow.async_update_record() is deprecated; "
-        "use AsyncRecordUpdateWorkflow.update_record(...) via "
-        "async_sdk.workflows.record_update instead.",
+        "use sdk.workflows.record_update.update_record(...) on ImednetSDK or "
+        "await async_sdk.workflows.record_update.update_record(...) on "
+        "AsyncImednetSDK instead.",
         category=DeprecationWarning,
     )
     async def async_update_record(
