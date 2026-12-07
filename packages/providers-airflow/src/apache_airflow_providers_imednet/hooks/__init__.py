@@ -279,7 +279,14 @@ class ImednetHook(BaseHook):
         """Resolve destination sink or SQL connection settings at task runtime."""
         conn = cls._get_airflow_connection(conn_id)
         extras = cls._connection_extras(conn)
-        dest = destination.lower().strip()
+        dest = (
+            destination.strip()
+            .lower()
+            .removeprefix("export_to_")
+            .removeprefix("export-to-")
+            .strip()
+            .replace("-", "_")
+        )
 
         if dest == "snowflake":
             candidates: dict[str, Any] = {

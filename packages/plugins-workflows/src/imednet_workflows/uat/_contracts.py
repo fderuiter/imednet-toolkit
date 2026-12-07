@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 from imednet.spi.validation import DataDictionary, ExtractedCondition
@@ -53,6 +54,10 @@ DATE_TYPES = frozenset(
 DATETIME_TYPES = frozenset(
     {
         "datetime",
+        "datetime dmy",
+        "date/time dmy",
+        "date time dmy",
+        "datetime seconds dmy",
         "partialdatetime",
         "incompletedatetime",
         "date/time",
@@ -216,20 +221,167 @@ def _get_extra_attributes(obj: Any) -> Mapping[str, Any] | None:
     return extra if isinstance(extra, Mapping) else None
 
 
+_SPECIFIC_VENDOR_VARIABLE_TYPES = frozenset(
+    {
+        "date dmy",
+        "datetime dmy",
+        "date/time dmy",
+        "date time dmy",
+        "datetime seconds dmy",
+        "checkbox",
+        "check box",
+        "multi select",
+        "multiselect",
+    }
+)
+
+_TEMPORAL_MDY_RE = re.compile(
+    r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])-([0-9]{4})"
+    r"(?:[ T]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?)?)?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?$"
+)
+_TEMPORAL_DMY_RE = re.compile(
+    r"^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])-([0-9]{4})"
+    r"(?:[ T]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?)?)?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?$"
+)
+_TEMPORAL_YMD_RE = re.compile(
+    r"^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+    r"(?:[ T]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6})[0-9]*)?)?)?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?$"
+)
+
+
+def _parse_uat_tz_offset(tz_str: str | None) -> timezone | None:
+    if not tz_str:
+        return None
+    if tz_str == "Z":
+        return UTC
+    sign = -1 if tz_str[0] == "-" else 1
+    body = tz_str[1:].replace(":", "")
+    return timezone(sign * timedelta(hours=int(body[:2]), minutes=int(body[2:4])))
+
+
+def parse_uat_temporal_bound(raw: str | None, *, allow_dmy: bool = False) -> datetime | None:
+    """Parse an ISO, MDY, or DMY temporal bound string into a comparable naive UTC datetime."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+
+    year: int
+    month: int
+    day: int
+    hh: str | None
+    mm: str | None
+    ss: str | None
+    frac: str | None
+    tz_tok: str | None
+
+    ymd_match = _TEMPORAL_YMD_RE.match(cleaned)
+    if ymd_match is not None:
+        year = int(ymd_match.group(1))
+        month = int(ymd_match.group(2))
+        day = int(ymd_match.group(3))
+        hh, mm, ss, frac, tz_tok = ymd_match.group(4, 5, 6, 7, 8)
+    else:
+        dmy_match = _TEMPORAL_DMY_RE.match(cleaned) if allow_dmy else None
+        if dmy_match is not None:
+            day = int(dmy_match.group(1))
+            month = int(dmy_match.group(2))
+            year = int(dmy_match.group(3))
+            hh, mm, ss, frac, tz_tok = dmy_match.group(4, 5, 6, 7, 8)
+        else:
+            mdy_match = _TEMPORAL_MDY_RE.match(cleaned)
+            if mdy_match is None:
+                return None
+            month = int(mdy_match.group(1))
+            day = int(mdy_match.group(2))
+            year = int(mdy_match.group(3))
+            hh, mm, ss, frac, tz_tok = mdy_match.group(4, 5, 6, 7, 8)
+
+    hour = int(hh) if hh is not None else 0
+    minute = int(mm) if mm is not None else 0
+    second = int(ss) if ss is not None else 0
+    microsecond = int(frac.ljust(6, "0")) if frac is not None else 0
+    tz_info = _parse_uat_tz_offset(tz_tok)
+    try:
+        dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz_info)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
+
+
+def clamp_temporal_date_str(
+    candidate: date,
+    min_temporal: str | None,
+    max_temporal: str | None,
+    *,
+    allow_dmy: bool = False,
+) -> str:
+    """Clamp ``candidate`` date within optional ``min_temporal`` / ``max_temporal`` bounds."""
+    min_dt = parse_uat_temporal_bound(min_temporal, allow_dmy=allow_dmy)
+    max_dt = parse_uat_temporal_bound(max_temporal, allow_dmy=allow_dmy)
+    result = candidate
+    if min_dt is not None and max_dt is not None and min_dt.date() <= max_dt.date():
+        result = min(max(result, min_dt.date()), max_dt.date())
+    else:
+        if min_dt is not None and result < min_dt.date():
+            result = min_dt.date()
+        if max_dt is not None and result > max_dt.date():
+            result = max_dt.date()
+    return result.isoformat()
+
+
+def clamp_temporal_datetime_str(
+    candidate: datetime,
+    min_temporal: str | None,
+    max_temporal: str | None,
+    *,
+    allow_dmy: bool = False,
+    default_iso: str | None = None,
+) -> str:
+    """Clamp ``candidate`` datetime within optional ``min_temporal`` / ``max_temporal`` bounds."""
+    min_dt = parse_uat_temporal_bound(min_temporal, allow_dmy=allow_dmy)
+    max_dt = parse_uat_temporal_bound(max_temporal, allow_dmy=allow_dmy)
+    if min_dt is None and max_dt is None and default_iso is not None:
+        return default_iso
+
+    result = (
+        candidate.astimezone(UTC).replace(tzinfo=None)
+        if candidate.tzinfo is not None
+        else candidate
+    )
+    if min_dt is not None and max_dt is not None and min_dt <= max_dt:
+        result = min(max(result, min_dt), max_dt)
+    else:
+        if min_dt is not None and result < min_dt:
+            result = min_dt
+        if max_dt is not None and result > max_dt:
+            result = max_dt
+    return f"{result.strftime('%Y-%m-%dT%H:%M:%S')}+00:00"
+
+
 def extract_schema_variable_type(schema_var: Any | None) -> str | None:
-    """Extract effective variable type (preferring ``odmDataType``) from a schema Variable."""
+    """Extract effective variable type (preserving vendor specifics over ``odmDataType``)."""
     if schema_var is None:
         return None
-    dd_extra = _get_extra_attributes(schema_var)
-    raw_odm_dt = dd_extra.get("odmDataType") if dd_extra is not None else None
-    if isinstance(raw_odm_dt, str) and raw_odm_dt.strip():
-        return raw_odm_dt.strip()
     raw_type = (
         (schema_var.get("variable_type") or schema_var.get("variableType"))
         if isinstance(schema_var, Mapping)
         else getattr(schema_var, "variable_type", getattr(schema_var, "variableType", None))
     )
-    return raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else None
+    cleaned_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else None
+    if cleaned_type and normalize_variable_type(cleaned_type) in _SPECIFIC_VENDOR_VARIABLE_TYPES:
+        return cleaned_type
+    dd_extra = _get_extra_attributes(schema_var)
+    raw_odm_dt = dd_extra.get("odmDataType") if dd_extra is not None else None
+    if isinstance(raw_odm_dt, str) and raw_odm_dt.strip():
+        return raw_odm_dt.strip()
+    return cleaned_type
 
 
 def resolve_enriched_variable_type(snap_type: str | None, schema_var: Any | None) -> str:
@@ -253,7 +405,10 @@ def resolve_enriched_variable_type(snap_type: str | None, schema_var: Any | None
         )
         or (snap_norm == "number" and (dd_norm in FLOAT_TYPES or dd_norm in CALC_TYPES))
         or (snap_norm == "text" and dd_norm != "text")
-        or (snap_norm in {"date", "datetime", "time"} and dd_norm in TEMPORAL_PRECISION_TYPES)
+        or (
+            snap_norm in {"date", "datetime", "time"}
+            and (dd_norm in TEMPORAL_PRECISION_TYPES or "dmy" in dd_norm)
+        )
     ):
         return dd_type
     return snap_type or dd_type or "Text"

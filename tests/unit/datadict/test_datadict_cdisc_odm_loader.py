@@ -398,7 +398,7 @@ def test_load_from_cdisc_odm_direct_item_refs_and_types() -> None:
     assert v_sel.variableType == "Single Select"
 
     v_chk = form.variables[4]
-    assert v_chk.variableType == "Multi Select"
+    assert v_chk.variableType == "Checkbox"
 
 
 def test_load_from_cdisc_odm_invalid_root_and_type_errors() -> None:

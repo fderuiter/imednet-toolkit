@@ -98,12 +98,12 @@ def test_load_from_redcap_basic(tmp_path: Path) -> None:
     assert v_adult.choices[1].choiceValue == "0"
     assert v_adult.choices[1].choiceText == "False"
 
-    # Verify checkbox multi-select with comma in label
+    # Verify checkbox preserves Checkbox variableType with comma in label
     med = dd.forms[1]
     assert med.formKey == "medical_history"
     v_sym = med.variables[0]
     assert v_sym.variableName == "symptoms"
-    assert v_sym.variableType == "Multi Select"
+    assert v_sym.variableType == "Checkbox"
     assert len(v_sym.choices) == 3
     assert v_sym.choices[1].choiceValue == "2"
     assert v_sym.choices[1].choiceText == "Cough, persistent"
@@ -333,9 +333,9 @@ def test_load_from_redcap_decimals_date_dmy_slider_and_descriptive() -> None:
     assert vars_by_name["banner_req"].required == "No"
     assert vars_by_name["banner_opt"].required == "No"
 
-    # Keep one Multi Select Variable per REDCap checkbox on Form.variables and in ODM ItemDefs
+    # Keep one Checkbox Variable per REDCap checkbox on Form.variables and in ODM ItemDefs
     sym = vars_by_name["symptoms"]
-    assert sym.variableType == "Multi Select"
+    assert sym.variableType == "Checkbox"
     assert [c.choiceValue for c in sym.choices] == ["0", "1", "2"]
     odm_xml = to_odm_xml(dd)
     assert 'OID="IT.vitals.symptoms"' in odm_xml or 'Name="symptoms"' in odm_xml
