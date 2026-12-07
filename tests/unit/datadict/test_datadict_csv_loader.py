@@ -255,3 +255,32 @@ def test_csv_loader_updated_by_emits_no_timestamp_warning_while_date_modified_va
     assert any(
         "dateModified" in w and "Invalid timestamp" in w for w in dd_bad.metadata.validationWarnings
     )
+
+
+def test_csv_loader_recognizes_question_bound_columns_without_warnings() -> None:
+    """Standard bound/length columns in QUESTIONS.csv populate extraAttributes without warnings."""
+    from imednet.datadict import get_schema, to_json, validate
+
+    forms_csv = "Form Key,Form Name,Form ID,Form Type\nF_DM,Demographics,301,Enrollment\n"
+    questions_csv = (
+        "Form Key,Variable Name,Label,Variable Type,Sequence,Required Field,Minimum,Maximum,Min Length,Max Length\n"
+        "F_DM,V_AGE,Age at Consent,Integer,1,Yes,18,95,,\n"
+        "F_DM,V_INIT,Initials,Text,2,Yes,,,2,3\n"
+    )
+    choices_csv = "Form Key,Variable Name,Choice Value,Choice Text,Position\n"
+    logic_csv = "ID,Name,Type,Status,Form,Sequence,Logic\n"
+
+    dd = load_from_csv_files(
+        forms_file=io.StringIO(forms_csv),
+        questions_file=io.StringIO(questions_csv),
+        choices_file=io.StringIO(choices_csv),
+        business_logic_file=io.StringIO(logic_csv),
+        strict=True,
+        study_key="STUDY",
+    )
+    assert dd.metadata.validationWarnings == []
+    assert dd.forms[0].variables[0].extraAttributes["minimum"] == "18"
+    assert dd.forms[0].variables[0].extraAttributes["maximum"] == "95"
+    assert dd.forms[0].variables[1].extraAttributes["minLength"] == "2"
+    assert dd.forms[0].variables[1].extraAttributes["maxLength"] == "3"
+    assert validate(to_json(dd), schema=get_schema()) == []

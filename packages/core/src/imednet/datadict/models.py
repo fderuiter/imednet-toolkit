@@ -7,9 +7,28 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .normalize import to_camel_case
+
+
+def _coerce_optional_bool(val: Any) -> bool | None:
+    """Coerce optional boolean or ODM Yes/No tokens into ``bool | None``."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return bool(val)
+    if isinstance(val, str):
+        cleaned = val.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in {"yes", "y", "true", "1"}:
+            return True
+        if cleaned in {"no", "n", "false", "0"}:
+            return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
 
 
 class DictCompatMixin:
@@ -81,6 +100,15 @@ class DictCompatMixin:
         return res
 
 
+class Alias(DictCompatMixin, BaseModel):
+    """A CDISC/CDASH/SDTM terminology alias element (``<Alias>``)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    context: str = Field(default="CDASH", description="Alias context (e.g. CDASH, SDTM, CDISC)")
+    name: str = Field(description="Alias target identifier or terminology name")
+
+
 class Metadata(BaseModel):
     """Metadata envelope for the study data dictionary."""
 
@@ -95,6 +123,9 @@ class Metadata(BaseModel):
     validationWarnings: list[str] = Field(
         default_factory=list, description="Warnings generated during loading/validation"
     )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="Protocol or study-level CDISC aliases"
+    )
     extraAttributes: dict[str, Any] = Field(
         default_factory=dict, description="Unknown metadata columns or properties"
     )
@@ -105,6 +136,7 @@ class Metadata(BaseModel):
         study_key: str | None = None,
         source: str | None = None,
         validation_warnings: list[str] | None = None,
+        aliases: list[Alias] | None = None,
         **extra: Any,
     ) -> Metadata:
         """Create a Metadata envelope with current UTC timestamp."""
@@ -120,6 +152,7 @@ class Metadata(BaseModel):
             generatedAt=now_timestamp,
             source=source,
             validationWarnings=validation_warnings or [],
+            aliases=aliases or [],
             extraAttributes=merged_extra,
         )
 
@@ -144,8 +177,37 @@ class Choice(DictCompatMixin, BaseModel):
     choiceText: str = Field(description="Display text of the choice")
     choiceValue: str = Field(description="Coded value of the choice")
     position: int | None = Field(default=None, description="Display order sequence")
+    rank: float | None = Field(
+        default=None, description="Optional numeric rank on ODM CodeListItem or EnumeratedItem"
+    )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="CDASH/SDTM aliases for this coded item"
+    )
     extraAttributes: dict[str, Any] = Field(
         default_factory=dict, description="Unknown columns for this choice"
+    )
+
+
+class CodeList(DictCompatMixin, BaseModel):
+    """A CDISC ODM ``<CodeList>`` definition for controlled terminology."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    oid: str = Field(description="Unique OID for the CodeList")
+    name: str | None = Field(default=None, description="Human-readable CodeList name")
+    dataType: str = Field(default="text", description="ODM DataType of coded values")
+    sasFormatName: str | None = Field(default=None, description="SAS format name")
+    description: str | None = Field(default=None, description="Optional CodeList description")
+    choices: list[Choice] = Field(default_factory=list, description="Coded items in this CodeList")
+    externalCodeList: dict[str, str] | None = Field(
+        default=None,
+        description="External dictionary reference attributes (Dictionary, Version, ref, href)",
+    )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="CDASH/SDTM aliases on this CodeList"
+    )
+    extraAttributes: dict[str, Any] = Field(
+        default_factory=dict, description="Additional CodeList attributes"
     )
 
 
@@ -167,8 +229,14 @@ class Variable(DictCompatMixin, BaseModel):
     )
     format: str | None = Field(default=None, description="Format mask or pattern")
     precision: str | None = Field(default=None, description="Date/Time or number precision")
+    codeListOid: str | None = Field(
+        default=None, description="Referenced ODM CodeList OID when applicable"
+    )
     choices: list[Choice] = Field(
         default_factory=list, description="Allowed choices for categorical variables"
+    )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="CDASH/SDTM aliases on this variable"
     )
     extraAttributes: dict[str, Any] = Field(
         default_factory=dict, description="Unknown columns for this variable"
@@ -183,6 +251,49 @@ class Variable(DictCompatMixin, BaseModel):
     def variable_type(self) -> str | None:
         """Snake-case alias for variableType matching core Variable models."""
         return self.variableType
+
+
+class ItemGroup(DictCompatMixin, BaseModel):
+    """A CDISC ODM ``<ItemGroupDef>`` grouping variables within a Form or ReferenceData."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    oid: str = Field(description="Unique OID for the ItemGroupDef")
+    name: str | None = Field(default=None, description="Human-readable ItemGroupDef name")
+    repeating: bool | None = Field(default=None, description="Whether the ItemGroup repeats")
+    isReferenceData: bool | None = Field(
+        default=None, description="Whether the ItemGroup defines non-subject ReferenceData"
+    )
+    mandatory: bool | None = Field(
+        default=None, description="Whether the ItemGroupRef is mandatory on its parent Form"
+    )
+    orderNumber: int | None = Field(
+        default=None, description="Display order of the ItemGroupRef within its parent Form"
+    )
+    sasDatasetName: str | None = Field(default=None, description="SAS dataset name")
+    domain: str | None = Field(default=None, description="SDTM domain code")
+    origin: str | None = Field(default=None, description="CDISC Origin classification")
+    role: str | None = Field(default=None, description="ItemGroup role")
+    purpose: str | None = Field(default=None, description="CDISC Purpose classification")
+    comment: str | None = Field(default=None, description="ItemGroup comment")
+    description: str | None = Field(default=None, description="ItemGroup description")
+    collectionExceptionConditionOid: str | None = Field(
+        default=None, description="Referenced ConditionDef OID on ItemGroupRef"
+    )
+    variables: list[Variable] = Field(
+        default_factory=list, description="Ordered variables belonging to this ItemGroup"
+    )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="CDASH/SDTM aliases on this ItemGroup"
+    )
+    extraAttributes: dict[str, Any] = Field(
+        default_factory=dict, description="Additional ItemGroup attributes"
+    )
+
+    @field_validator("repeating", "isReferenceData", "mandatory", mode="before")
+    @classmethod
+    def _normalize_bool_fields(cls, val: Any) -> bool | None:
+        return _coerce_optional_bool(val)
 
 
 class BusinessLogicRule(DictCompatMixin, BaseModel):
@@ -206,6 +317,9 @@ class BusinessLogicRule(DictCompatMixin, BaseModel):
     logicRawXml: str | None = Field(
         default=None, description="Verbatim XML string (optional, omitted with --no-raw-xml)"
     )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="CDASH/SDTM aliases on this rule"
+    )
     extraAttributes: dict[str, Any] = Field(
         default_factory=dict, description="Additional rule properties or unknown columns"
     )
@@ -225,12 +339,41 @@ class Form(DictCompatMixin, BaseModel):
     variables: list[Variable] = Field(
         default_factory=list, description="Variables defined on this form"
     )
+    itemGroups: list[ItemGroup] = Field(
+        default_factory=list, description="Ordered ItemGroups defined on this form"
+    )
     businessLogic: list[BusinessLogicRule] = Field(
         default_factory=list, description="Form-scoped business logic rules"
+    )
+    aliases: list[Alias] = Field(
+        default_factory=list, description="CDASH/SDTM aliases on this form"
     )
     extraAttributes: dict[str, Any] = Field(
         default_factory=dict, description="Unknown columns for this form"
     )
+
+    @model_validator(mode="after")
+    def _sync_variables_from_item_groups(self) -> Form:  # noqa: N804
+        """Keep ``Form.variables`` populated as the ordered union across ``itemGroups``."""
+        if not self.itemGroups:
+            return self
+        if not self.variables:
+            seen_names: set[str] = set()
+            union_vars: list[Variable] = []
+            for ig in self.itemGroups:
+                for var in ig.variables:
+                    if var.variableName not in seen_names:
+                        seen_names.add(var.variableName)
+                        union_vars.append(var)
+            self.variables = union_vars
+        else:
+            existing_names = {var.variableName for var in self.variables}
+            for ig in self.itemGroups:
+                for var in ig.variables:
+                    if var.variableName not in existing_names:
+                        existing_names.add(var.variableName)
+                        self.variables.append(var)
+        return self
 
 
 def _first_not_none(mapping: dict[str, Any], *keys: str, default: Any = None) -> Any:
@@ -250,6 +393,14 @@ class DataDictionary(DictCompatMixin, BaseModel):
 
     metadata: Metadata = Field(default_factory=Metadata)
     forms: list[Form] = Field(default_factory=list)
+    referenceItemGroups: list[ItemGroup] = Field(
+        default_factory=list,
+        description="Standalone ReferenceData ItemGroup definitions not attached to a Form",
+    )
+    codeLists: list[CodeList] = Field(
+        default_factory=list,
+        description="Study-level CDISC ODM CodeList definitions",
+    )
     unassignedBusinessLogic: list[BusinessLogicRule] = Field(
         default_factory=list,
         description="Business logic not tied to a single form (Workflow, Query, Approval, Required)",
@@ -554,6 +705,8 @@ class DataDictionary(DictCompatMixin, BaseModel):
                 "questions",
                 "choices",
                 "business_logic",
+                "referenceItemGroups",
+                "codeLists",
                 "unassignedBusinessLogic",
             }
         }
@@ -569,6 +722,10 @@ class DataDictionary(DictCompatMixin, BaseModel):
             "forms": list(forms_map.values()),
             "unassignedBusinessLogic": unassigned,
         }
+        if "referenceItemGroups" in data:
+            res_data["referenceItemGroups"] = data["referenceItemGroups"]
+        if "codeLists" in data:
+            res_data["codeLists"] = data["codeLists"]
         return res_data
 
     @property
@@ -685,6 +842,8 @@ class DataDictionary(DictCompatMixin, BaseModel):
         return (
             self.metadata == other.metadata
             and self.forms == other.forms
+            and self.referenceItemGroups == other.referenceItemGroups
+            and self.codeLists == other.codeLists
             and self.unassignedBusinessLogic == other.unassignedBusinessLogic
         )
 
