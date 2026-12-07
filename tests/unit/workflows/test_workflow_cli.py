@@ -526,7 +526,7 @@ def test_subject_data_json_format_flag_and_env(
     assert item["records"][0]["recordId"] == 101
     assert item["visits"][0]["intervalName"] == "Screening"
     assert item["queries"][0]["description"] == "Confirm birth year"
-    assert item["queries"][0]["status"] == "OPEN"
+    assert "status" not in item["queries"][0]
     assert item["queries"][0]["queryComments"][0]["comment"] == "Please verify DOB"
 
 

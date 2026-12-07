@@ -138,13 +138,13 @@ def _resolve_store_origin(
     """Determine normalized origin URL for store scoping, or ``None`` for unscoped explicit paths."""
     if base_url is not None:
         return base_url if base_url.strip() else "http://localhost"
+    if explicit_db_path:
+        return None
     if sdk is not None:
         return resolve_sdk_base_url(sdk)
     ctx_url = get_base_url_context()
     if ctx_url is not None:
         return ctx_url if ctx_url.strip() else "http://localhost"
-    if explicit_db_path:
-        return None
     env_url = os.environ.get("IMEDNET_BASE_URL")
     if env_url is not None and env_url.strip():
         return env_url.strip()
@@ -236,10 +236,18 @@ class TriageStore:
             sdk=sdk,
         )
         resolved_db_path, is_origin_scoped = _compute_scoped_db_path(raw_base_path, origin_url)
+        ambient_origin = origin_url
+        if ambient_origin is None:
+            if sdk is not None:
+                ambient_origin = resolve_sdk_base_url(sdk)
+            else:
+                ctx_url = get_base_url_context()
+                if ctx_url is not None:
+                    ambient_origin = ctx_url if ctx_url.strip() else "http://localhost"
         self._pinned_base_url: str | None = (
-            normalize_cache_origin(origin_url)
-            if origin_url is not None and origin_url.strip()
-            else origin_url
+            normalize_cache_origin(ambient_origin)
+            if ambient_origin is not None and ambient_origin.strip()
+            else ambient_origin
         )
         self._sdk_security_key: str | None = (
             extract_sdk_security_key(sdk) if sdk is not None else get_security_key_context()

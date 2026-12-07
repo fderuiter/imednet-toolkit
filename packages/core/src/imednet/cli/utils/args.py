@@ -34,6 +34,9 @@ _STUDY_KEY_FILTER_ATTRS: frozenset[str] = frozenset({"study_key", "studyKey"})
 _ENDPOINT_FILTER_ATTRS_CACHE: weakref.WeakKeyDictionary[type[Any], frozenset[str] | None] = (
     weakref.WeakKeyDictionary()
 )
+_ENDPOINT_LOCAL_FILTER_ATTRS_CACHE: weakref.WeakKeyDictionary[type[Any], frozenset[str] | None] = (
+    weakref.WeakKeyDictionary()
+)
 _ENDPOINT_SORT_META_CACHE: weakref.WeakKeyDictionary[
     type[Any], tuple[frozenset[str] | None, bool]
 ] = weakref.WeakKeyDictionary()
@@ -56,6 +59,26 @@ def resolve_endpoint_filter_attributes(model: type[Any] | None) -> frozenset[str
                 resolved = attrs
                 break
     _ENDPOINT_FILTER_ATTRS_CACHE[target_model] = resolved
+    return resolved
+
+
+def resolve_endpoint_local_filter_attributes(model: type[Any] | None) -> frozenset[str] | None:
+    """Resolve client-side ``LOCAL_FILTER_ATTRIBUTES`` for a registered SDK model."""
+    if model is None:
+        return None
+    target_model: type[Any] = model
+    if target_model in _ENDPOINT_LOCAL_FILTER_ATTRS_CACHE:
+        return _ENDPOINT_LOCAL_FILTER_ATTRS_CACHE[target_model]
+    from imednet.endpoints.registry import ENDPOINT_REGISTRY
+
+    resolved: frozenset[str] | None = None
+    for endpoint_cls in ENDPOINT_REGISTRY.values():
+        if getattr(endpoint_cls, "MODEL", None) is target_model:
+            attrs = getattr(endpoint_cls, "LOCAL_FILTER_ATTRIBUTES", None)
+            if isinstance(attrs, frozenset):
+                resolved = attrs
+                break
+    _ENDPOINT_LOCAL_FILTER_ATTRS_CACHE[target_model] = resolved
     return resolved
 
 
@@ -114,6 +137,7 @@ def parse_filter_args(
     *,
     model: type[Any] | None = None,
     allowed_attributes: Collection[str] | None = None,
+    local_attributes: Collection[str] | None = None,
     disallow_study_key: bool = False,
     multi_bound_attributes: Collection[str] | None = None,
 ) -> dict[str, Any] | None:
@@ -128,11 +152,19 @@ def parse_filter_args(
     if not filter_args:
         return None
 
-    effective_allowed: Collection[str] | None = (
-        allowed_attributes
-        if allowed_attributes is not None
-        else resolve_endpoint_filter_attributes(model)
+    effective_local: Collection[str] | None = (
+        local_attributes
+        if local_attributes is not None
+        else resolve_endpoint_local_filter_attributes(model)
     )
+    if allowed_attributes is not None:
+        effective_allowed: Collection[str] | None = allowed_attributes
+    else:
+        endpoint_allowed = resolve_endpoint_filter_attributes(model)
+        if endpoint_allowed is not None and effective_local is not None:
+            effective_allowed = endpoint_allowed | frozenset(effective_local)
+        else:
+            effective_allowed = endpoint_allowed
     if disallow_study_key and effective_allowed is not None:
         effective_allowed = frozenset(
             attr for attr in effective_allowed if attr not in _STUDY_KEY_FILTER_ATTRS
@@ -143,6 +175,7 @@ def parse_filter_args(
             filter_args,
             model=model,
             allowed_attributes=effective_allowed,
+            local_attributes=effective_local,
             allow_regex=False,
             multi_bound_attributes=multi_bound_attributes,
         )

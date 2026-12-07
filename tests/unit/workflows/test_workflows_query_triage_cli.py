@@ -519,20 +519,180 @@ def test_workflows_triage_default_origin_partitioned_store_and_path_validation(
         assert code_choice == 2, f"Expected exit 2 for {invalid_choice_args}, got {code_choice}"
         assert stderr_choice
 
-    # Path traversal segments must fail with exit code 1 before creating new stores
+    # Path traversal study_key and blank/control-character scalars fail with exit code 1 before creating new stores
     untouched_db = tmp_path / "never_created" / "triage.sqlite3"
     for bad_args in (
         ["workflows", "queries", "list", "   ", "--simulation"],
         ["workflows", "queries", "list", "../BAD", "--simulation"],
-        ["workflows", "queries", "list", "DEMO-STUDY", "--subject-key", "SUB/../1", "--simulation"],
-        ["workflows", "queries", "list", "DEMO-STUDY", "--site-key", "SITE/../1", "--simulation"],
+        ["workflows", "queries", "list", "DEMO-STUDY", "--subject-key", "   ", "--simulation"],
+        ["workflows", "queries", "list", "DEMO-STUDY", "--subject-key", "SUB\x001", "--simulation"],
+        ["workflows", "queries", "list", "DEMO-STUDY", "--site-key", "   ", "--simulation"],
+        ["workflows", "queries", "list", "DEMO-STUDY", "--site-key", "SITE\n1", "--simulation"],
         ["workflows", "triage", "list", "../BAD", "--db-path", str(untouched_db)],
         ["workflows", "triage", "assign", "   ", "reviewer", "--db-path", str(untouched_db)],
-        ["workflows", "triage", "assign", "../BAD:701", "reviewer", "--db-path", str(untouched_db)],
-        ["workflows", "triage", "resolve", "../BAD:701", "--db-path", str(untouched_db)],
-        ["workflows", "triage", "history", "../BAD:701", "--db-path", str(untouched_db)],
+        ["workflows", "triage", "assign", "BAD\x00701", "reviewer", "--db-path", str(untouched_db)],
+        ["workflows", "triage", "resolve", "   ", "--db-path", str(untouched_db)],
+        ["workflows", "triage", "resolve", "BAD\r701", "--db-path", str(untouched_db)],
+        ["workflows", "triage", "history", "   ", "--db-path", str(untouched_db)],
+        ["workflows", "triage", "history", "BAD\x7f701", "--db-path", str(untouched_db)],
     ):
         code_bad, _, err_bad = _run_wf_cli(capsys, bad_args)
         assert code_bad == 1, f"Expected exit 1 for {bad_args}, got {code_bad}"
         assert "Error:" in err_bad
     assert not untouched_db.exists()
+
+
+def test_workflows_cli_explicit_db_path_contextual_scalars_and_mixed_or_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify explicit --db-path parity, delimited subject/site/item_id scalars, and mixed OR preflight."""
+    from imednet.models.triage import TriageItem, TriageStatus
+    from imednet_workflows.triage_store import TriageStore
+
+    explicit_db = tmp_path / "custom_triage.sqlite3"
+
+    # 1. workflows queries sync --db-path writes directly to explicit_db without origin nesting
+    code_sync, _, err_sync = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "queries",
+            "sync",
+            "DEMO-STUDY",
+            "--db-path",
+            str(explicit_db),
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_sync == 0, err_sync
+    assert explicit_db.is_file()
+    store = TriageStore(explicit_db)
+    assert store.db_path == explicit_db.resolve()
+    assert {it.item_id for it in store.get_queue("DEMO-STUDY")} == {
+        "DEMO-STUDY:701",
+        "DEMO-STUDY:702",
+    }
+    code_list, out_list, err_list = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "list",
+            "DEMO-STUDY",
+            "--db-path",
+            str(explicit_db),
+            "--format",
+            "json",
+        ],
+    )
+    assert code_list == 0, err_list
+    assert {it["item_id"] for it in json.loads(out_list)["items"]} == {
+        "DEMO-STUDY:701",
+        "DEMO-STUDY:702",
+    }
+
+    # 2. Composite slash-delimited item_id works across triage assign / resolve / history
+    composite_id = "DEMO-STUDY/SUB1/601/V_AGE"
+    store.upsert_item(
+        TriageItem(
+            item_id=composite_id,
+            study_key="DEMO-STUDY",
+            status=TriageStatus.NEW,
+            severity="medium",
+        )
+    )
+    code_assign, out_assign, err_assign = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "assign",
+            composite_id,
+            "alice",
+            "--db-path",
+            str(explicit_db),
+            "--format",
+            "json",
+        ],
+    )
+    assert code_assign == 0, err_assign
+    assert json.loads(out_assign)["items"][0]["assignee"] == "alice"
+
+    code_resolve, _, err_resolve = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "resolve",
+            composite_id,
+            "--db-path",
+            str(explicit_db),
+            "--format",
+            "json",
+        ],
+    )
+    assert code_resolve == 0, err_resolve
+
+    code_hist, out_hist, err_hist = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "history",
+            composite_id,
+            "--db-path",
+            str(explicit_db),
+            "--format",
+            "json",
+        ],
+    )
+    assert code_hist == 0, err_hist
+    assert json.loads(out_hist)["count"] >= 1
+
+    # 3. Delimited --subject-key and --site-key succeed in workflows queries list
+    code_delim, out_delim, err_delim = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "queries",
+            "list",
+            "DEMO-STUDY",
+            "--subject-key",
+            "01/001",
+            "--site-key",
+            "Site #1",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_delim == 0, err_delim
+    assert json.loads(out_delim)["resource"] == "queries"
+
+    # 4. Mixed OR status + upstream filter fails preflight with exit code 1 before SDK initialization
+    sdk_called = False
+
+    def _unexpected_sdk() -> object:
+        nonlocal sdk_called
+        sdk_called = True
+        raise AssertionError(
+            "SDK must not be initialized when mixed OR status filter fails preflight"
+        )
+
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", _unexpected_sdk)
+
+    for mixed_cmd in (
+        ["workflows", "queries", "list", "DEMO-STUDY", "-f", "status==OPEN,variable==V_AGE"],
+        ["workflows", "queries", "counts", "DEMO-STUDY", "-f", "status==OPEN,variable==V_AGE"],
+        ["workflows", "queries", "sync", "DEMO-STUDY", "-f", "status==OPEN,variable==V_AGE"],
+        ["workflows", "triage", "sync", "DEMO-STUDY", "-f", "status==OPEN,variable==V_AGE"],
+    ):
+        code_or, out_or, err_or = _run_wf_cli(capsys, mixed_cmd)
+        assert code_or == 1, f"Expected exit 1 for {mixed_cmd}, got {code_or}"
+        assert out_or == ""
+        assert "Cannot combine client-side 'status' filter" in err_or
+        assert not sdk_called

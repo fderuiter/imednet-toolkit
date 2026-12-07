@@ -45,7 +45,8 @@ def test_queries_list_simulation_status_flag_and_filter_expression(
     payload_flag = json.loads(out_flag)
     assert payload_flag["resource"] == "queries"
     assert payload_flag["count"] == 2
-    assert all(item["status"] == "OPEN" for item in payload_flag["items"])
+    assert all("status" not in item for item in payload_flag["items"])
+    assert {item["annotationId"] for item in payload_flag["items"]} == {701, 702}
 
     code_expr, out_expr, err_expr = _run_queries_cli(
         capsys,
@@ -170,4 +171,12 @@ def test_queries_list_rejects_invalid_status_and_path_traversal(
     )
     assert code_path == 1
     assert "study_key" in err_path
+    assert not sdk_called
+
+    code_mixed_or, _, err_mixed_or = _run_queries_cli(
+        capsys,
+        ["queries", "list", "DEMO-STUDY", "-f", "status==OPEN,variable==V_AGE"],
+    )
+    assert code_mixed_or == 1
+    assert "Cannot combine client-side 'status' filter" in err_mixed_or
     assert not sdk_called

@@ -393,6 +393,7 @@ def test_sync_queries_to_triage_with_simulation_sdk(tmp_path: Any) -> None:
     """Verify end-to-end sync_queries_to_triage against SimulationMode SDK."""
     from imednet.models.triage import TriageStatus
     from imednet.sdk import ImednetSDK
+    from imednet_workflows.triage_store import TriageStore
 
     db_path = tmp_path / "sim_triage.sqlite3"
     with ImednetSDK(simulation_mode=True) as sdk:
@@ -405,6 +406,34 @@ def test_sync_queries_to_triage_with_simulation_sdk(tmp_path: Any) -> None:
         )
         assert len(queue) >= 1
         assert all(item.status in (TriageStatus.NEW, TriageStatus.UNDER_REVIEW) for item in queue)
+    assert db_path.is_file()
+    assert [it.item_id for it in TriageStore(db_path).get_queue(study_key)] == [
+        it.item_id for it in queue
+    ]
+
+
+async def test_async_sync_queries_to_triage_explicit_db_path_with_simulation_sdk(
+    tmp_path: Any,
+) -> None:
+    """Verify AsyncQueryManagementWorkflow.sync_queries_to_triage writes explicit db_path directly."""
+    from imednet.sdk import AsyncImednetSDK
+    from imednet_workflows.triage_store import TriageStore
+
+    db_path = tmp_path / "async_sim_triage.sqlite3"
+    async with AsyncImednetSDK(simulation_mode=True) as sdk:
+        study = await anext(sdk.studies.list())
+        study_key = study.study_key
+        assert study_key is not None
+        queue = await sdk.workflows.query_management.sync_queries_to_triage(
+            study_key,
+            store=db_path,
+            unresolved_only=True,
+        )
+        assert len(queue) >= 1
+    assert db_path.is_file()
+    assert [it.item_id for it in TriageStore(db_path).get_queue(study_key)] == [
+        it.item_id for it in queue
+    ]
 
 
 def test_multi_origin_sync_queries_to_triage_isolation_and_comment_redaction(
@@ -694,3 +723,104 @@ async def test_list_queries_sync_and_async_filters_by_status_subject_site_and_un
 
         all_queries = await async_wf.list_queries("DEMO-STUDY")
         assert len(all_queries) == 2
+
+
+def test_build_triage_item_id_supports_mapping_payloads_and_composite_keys() -> None:
+    """Requirement 2: _build_triage_item_id extracts camelCase and snake_case Mapping keys deterministically."""
+    from types import MappingProxyType
+
+    from imednet.models.triage import TriageStatus
+    from imednet_workflows.query_management import _QueryManagementBase
+
+    ann_camel = MappingProxyType({"annotationId": 701, "subjectKey": "SUB1"})
+    ann_snake = {"annotation_id": "701", "subject_key": "SUB1"}
+    ann_model = Query(annotation_id=701, subject_key="SUB1")
+    assert (
+        _QueryManagementBase._build_triage_item_id(ann_camel, "STUDY", 0)
+        == _QueryManagementBase._build_triage_item_id(ann_snake, "STUDY", 0)
+        == _QueryManagementBase._build_triage_item_id(ann_model, "STUDY", 0)
+        == "STUDY:701"
+    )
+
+    comp_camel = MappingProxyType({"subjectKey": "01/001", "recordId": 601, "variable": "V_AGE"})
+    comp_snake = {"subject_key": "01/001", "record_id": 601, "variable": "V_AGE"}
+    comp_model = Query(subject_key="01/001", record_id=601, variable="V_AGE")
+    assert (
+        _QueryManagementBase._build_triage_item_id(comp_camel, "STUDY", 3)
+        == _QueryManagementBase._build_triage_item_id(comp_snake, "STUDY", 3)
+        == _QueryManagementBase._build_triage_item_id(comp_model, "STUDY", 3)
+        == "STUDY/01/001/601/V_AGE"
+    )
+
+    mapped_item = _QueryManagementBase._query_to_triage_item(
+        MappingProxyType(
+            {
+                "subjectKey": "SUB1",
+                "recordId": 601,
+                "variable": "V_AGE",
+                "description": "Raw mapping discrepancy",
+                "queryComments": [{"sequence": 1, "closed": "0", "annotationStatus": "Answered"}],
+            }
+        ),
+        study_key="STUDY",
+        index=0,
+    )
+    assert mapped_item.item_id == "STUDY/SUB1/601/V_AGE"
+    assert mapped_item.status == TriageStatus.UNDER_REVIEW
+
+
+async def test_get_queries_for_subject_pushdown_and_conflict_fallback() -> None:
+    """Requirement 3: get_queries_for_subject checks _can_push_down_single_subject and falls back locally."""
+    from imednet_workflows.query_management import AsyncQueryManagementWorkflow
+
+    q_sub1_age = Query(annotation_id=1, subject_key="01/001", variable="V_AGE")
+    q_sub2_age = Query(annotation_id=2, subject_key="01/002", variable="V_AGE")
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class StubAsyncFacade:
+        async def get_queries(self, study_key: str, **kwargs: object) -> list[Query]:
+            calls.append((study_key, dict(kwargs)))
+            if kwargs.get("subject_key") == "OTHER":
+                return [q_sub2_age]
+            return [q_sub1_age, q_sub2_age]
+
+    wf = AsyncQueryManagementWorkflow(StubAsyncFacade())  # type: ignore[arg-type]
+
+    # Non-conflicting additional_filter pushes down subject_key
+    pushed = await wf.get_queries_for_subject(
+        "STUDY",
+        "01/001",
+        additional_filter={"variable": "V_AGE"},
+    )
+    assert calls[-1] == ("STUDY", {"variable": "V_AGE", "subject_key": "01/001"})
+    assert len(pushed) == 2  # Stub returned raw list without server filter, verifying direct return
+
+    # Conflicting OR filter falls back to local filter_queries_by_subject_keys without overwriting
+    calls.clear()
+    fallback_or = await wf.get_queries_for_subject(
+        "STUDY",
+        "01/001",
+        additional_filter={"filter": "variable==V_AGE,variable==BRTHDTC"},
+    )
+    assert calls == [("STUDY", {"filter": "variable==V_AGE,variable==BRTHDTC"})]
+    assert [q.annotation_id for q in fallback_or] == [1]
+
+    # Conflicting multi-value list filter falls back to local filtering
+    calls.clear()
+    fallback_multi = await wf.get_queries_for_subject(
+        "STUDY",
+        "01/001",
+        additional_filter={"variable": ["V_AGE", "BRTHDTC"]},
+    )
+    assert calls == [("STUDY", {"variable": ["V_AGE", "BRTHDTC"]})]
+    assert [q.annotation_id for q in fallback_multi] == [1]
+
+    # Conflicting explicit subject_key in additional_filter preserves additional_filter and intersects locally
+    calls.clear()
+    fallback_conflict_subj = await wf.get_queries_for_subject(
+        "STUDY",
+        "01/001",
+        additional_filter={"subject_key": "OTHER"},
+    )
+    assert calls == [("STUDY", {"subject_key": "OTHER"})]
+    assert fallback_conflict_subj == []
