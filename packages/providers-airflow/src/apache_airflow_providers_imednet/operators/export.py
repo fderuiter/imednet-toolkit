@@ -97,6 +97,8 @@ _TABULAR_OPTION_DEFAULTS: dict[str, Any] = {
     "sdtm_domain": None,
     "standards_profile": None,
     "min_standards_score": None,
+    "unconfigured_domain_policy": None,
+    "allow_standards_errors": False,
     "naming_convention": None,
 }
 
@@ -293,6 +295,8 @@ class ImednetExportOperator(BaseOperator):
         sdtm_domain: str | None = None,
         standards_profile: str | None = None,
         min_standards_score: float | None = None,
+        unconfigured_domain_policy: str | None = None,
+        allow_standards_errors: bool = False,
         naming_convention: str | None = None,
         preserve_record_id: bool | None = None,
         modified_since: Any = None,
@@ -359,6 +363,8 @@ class ImednetExportOperator(BaseOperator):
         )
         self.standards_profile = standards_profile
         self.min_standards_score = min_standards_score
+        self.unconfigured_domain_policy = unconfigured_domain_policy
+        self.allow_standards_errors = allow_standards_errors
         self.naming_convention = naming_convention
         self.preserve_record_id = preserve_record_id
         self.modified_since = modified_since
@@ -603,6 +609,23 @@ class ImednetExportOperator(BaseOperator):
         )
         if raw_min_std is not None:
             opts["min_standards_score"] = float(raw_min_std)
+        resolved_unconf_policy = runtime_kwargs.get(
+            "unconfigured_domain_policy",
+            getattr(self, "unconfigured_domain_policy", None),
+        )
+        if resolved_unconf_policy is not None:
+            opts["unconfigured_domain_policy"] = str(resolved_unconf_policy)
+        effective_allow_std_errors = (
+            bool(runtime_kwargs["allow_standards_errors"])
+            if "allow_standards_errors" in runtime_kwargs
+            else bool(getattr(self, "allow_standards_errors", False))
+        )
+        if (
+            effective_allow_std_errors
+            or "allow_standards_errors" in runtime_kwargs
+            or "allow_standards_errors" in explicit
+        ):
+            opts["allow_standards_errors"] = effective_allow_std_errors
         resolved_convention = runtime_kwargs.get(
             "naming_convention", getattr(self, "naming_convention", None)
         )

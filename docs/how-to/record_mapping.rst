@@ -319,13 +319,18 @@ Standards Readiness Validation & ``SinkConfig`` Controls
 --------------------------------------------------------
 
 Before writing to downstream analytical or regulatory destinations
-(:doc:`export_destinations`), :class:`~imednet.models.standards.StandardsReadinessValidator`
+(:doc:`export_destinations`), :class:`~imednet.models.standards.StandardsReadinessValidator`,
+:class:`~imednet.models.standards.StandardsReadinessAccumulator`,
 and :func:`~imednet.spi.sink_base.evaluate_standards_readiness` evaluate
 required SDTM identifiers, ISO 8601 ``--DTC`` date formatting, and controlled
 terminology conformance across ``"general"``, ``"drug"``, and ``"device"``
-:class:`~imednet.models.standards.StandardsProfile` presets.
+:class:`~imednet.models.standards.StandardsProfile` presets. When standards
+gating is enabled, streaming exports buffer accepted ``Record`` items in a
+bounded pre-write spool (keeping up to ``max_buffered_records`` in memory and
+spilling excess chunks to a ``0600`` temporary file) so ``Study`` readiness is
+verified before any destination sink is opened or written.
 
-All export sinks share five :class:`~imednet.spi.sink_base.SinkConfig` controls
+All export sinks share seven :class:`~imednet.spi.sink_base.SinkConfig` controls
 for SDTM projection, readiness gating, and field naming:
 
 * ``as_sdtm`` — transform exported ``Record`` items into CDISC SDTM domain rows
@@ -334,11 +339,18 @@ for SDTM projection, readiness gating, and field naming:
 * ``sdtm_domain`` — target 2-character SDTM domain code (``"AE"``, ``"DV"``,
   ``"DE"``, ``"DD"``, ``"CM"``, ``"DM"``, ``"VS"``, ``"LB"``, ``"EX"``, or ``"MH"``).
 * ``standards_profile`` — ``"general"``, ``"drug"``, ``"device"``, or a custom
-  :class:`~imednet.models.standards.StandardsProfile` evaluated before sink
-  writes.
-* ``min_standards_score`` — minimum readiness score (``0.0``–``100.0``)
-  enforced via :func:`~imednet.spi.sink_base.evaluate_standards_readiness`
-  (raising ``StandardsValidationError`` when ``report.score < min_standards_score``).
+  :class:`~imednet.models.standards.StandardsProfile` evaluated across the
+  complete ``Study`` stream before sink writes.
+* ``min_standards_score`` — minimum ``Study``-wide readiness score (``0.0``–``100.0``)
+  enforced before sink writes (raising :class:`~imednet.errors.StandardsValidationError`
+  on governed ``ERROR`` violations unless ``allow_standards_errors=True``, on
+  empty full exports, or when ``report.score < min_standards_score``).
+* ``unconfigured_domain_policy`` — ``"warn"``, ``"error"``, or ``"ignore"`` for
+  unmapped custom ``Form`` keys (defaults to ``"warn"`` for multi-form study
+  exports and ``"error"`` when ``sdtm_domain`` is set; studies matching zero
+  governed ``Variable`` rules still fail with ``score=0.0``).
+* ``allow_standards_errors`` — ``False`` by default; set ``True`` to allow
+  governed ``ERROR``-severity violations when ``report.score >= min_standards_score``.
 * ``naming_convention`` — raw ``Variable`` and metadata key naming convention
   (``"snake_case"``, ``"camelCase"``, or ``"sdtm"``) applied across tabular,
   document, graph, and warehouse mappers.
