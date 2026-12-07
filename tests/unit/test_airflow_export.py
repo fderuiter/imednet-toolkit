@@ -517,13 +517,14 @@ def test_resolve_sink_direct_fallbacks_and_legacy_export_func(
         mock_sdk, "STUDY-FALLBACK", "/tmp/default.csv", quality_gate_enabled=False
     )
 
-    # 2. Legacy tabular export_func not in _TABULAR_EXPORTS (export_to_sql_by_form)
-    sql_by_form_op = ImednetExportOperator(
-        task_id="test_sql_by_form",
-        study_key="STUDY-FALLBACK",
-        export_func="export_to_sql_by_form",
-        output_path="sqlite:///:memory:",
-    )
+    # 2. Legacy tabular export_func emits DeprecationWarning and dispatches export_to_sql_by_form
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        sql_by_form_op = ImednetExportOperator(
+            task_id="test_sql_by_form",
+            study_key="STUDY-FALLBACK",
+            export_func="export_to_sql_by_form",
+            output_path="sqlite:///:memory:",
+        )
     mock_sql_by_form = MagicMock()
     monkeypatch.setattr(sql_by_form_op, "_get_sdk", lambda: mock_sdk)
     monkeypatch.setattr(export, "export_to_sql_by_form", mock_sql_by_form)
@@ -538,11 +539,12 @@ def test_resolve_sink_direct_fallbacks_and_legacy_export_func(
     neo_sdk = MagicMock(
         sinks=MagicMock(Neo4jExportSink=mock_sink_cls, Neo4jSinkConfig=mock_config_cls)
     )
-    neo_op = ImednetExportOperator(
-        task_id="test_legacy_neo4j_func",
-        study_key="STUDY-FALLBACK",
-        export_func="export_to_neo4j",
-    )
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        neo_op = ImednetExportOperator(
+            task_id="test_legacy_neo4j_func",
+            study_key="STUDY-FALLBACK",
+            export_func="export_to_neo4j",
+        )
     monkeypatch.setattr(neo_op, "_get_sdk", lambda: neo_sdk)
     resolved = neo_op._resolve_sink(cfg)
     assert resolved is mock_sink_cls.return_value
@@ -693,13 +695,14 @@ def test_operator_resolves_sql_and_sql_by_form_via_destination_conn_id(
     # Also verify export_to_sql_by_form resolves conn_str via destination_conn_id and returns redacted XCom URI
     mock_sql_by_form = MagicMock()
     monkeypatch.setattr(export, "export_to_sql_by_form", mock_sql_by_form)
-    by_form_op = ImednetExportOperator(
-        task_id="test_sql_by_form_conn",
-        study_key="STUDY-SQL",
-        export_func="export_to_sql_by_form",
-        destination_conn_id="pg_dest",
-        batch_size=150,
-    )
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        by_form_op = ImednetExportOperator(
+            task_id="test_sql_by_form_conn",
+            study_key="STUDY-SQL",
+            export_func="export_to_sql_by_form",
+            destination_conn_id="pg_dest",
+            batch_size=150,
+        )
     monkeypatch.setattr(by_form_op, "_get_sdk", lambda: mock_sdk)
 
     by_form_result = by_form_op.execute({})
@@ -2350,3 +2353,321 @@ def test_operator_resumes_from_pre_upgrade_checkpoint_on_first_upgraded_run(
     assert (
         ledger.get_last_timestamp("STUDY_BY_FORM_UPG", f"{scoped_bf_prefix}_DM") == t_post_upgrade
     )
+
+
+def test_export_func_emits_single_deprecation_warning_for_12_tabular_3_sinks_and_custom_callable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing export_func emits one DeprecationWarning across all 12 tabular formats, 3 sinks, and custom callables."""
+    import warnings
+
+    from apache_airflow_providers_imednet import export
+    from apache_airflow_providers_imednet.operators.export import (
+        _TABULAR_EXPORTS,
+        ImednetExportOperator,
+    )
+    from imednet.models.records import Record
+    from imednet.models.variables import Variable
+
+    assert len(_TABULAR_EXPORTS) == 12
+
+    # Zero DeprecationWarnings when export_func is omitted or None
+    mock_sdk = MagicMock(sinks=None)
+    mock_csv = MagicMock()
+    monkeypatch.setattr(export, "export_to_csv", mock_csv)
+    with warnings.catch_warnings(record=True) as clean_records:
+        warnings.simplefilter("always", DeprecationWarning)
+        clean_op = ImednetExportOperator(
+            task_id="clean_dest",
+            study_key="STUDY-CLEAN",
+            destination="csv",
+            output_path="/tmp/clean.csv",
+            export_func=None,
+        )
+        monkeypatch.setattr(clean_op, "_get_sdk", lambda: mock_sdk)
+        assert clean_op.execute({}) == "/tmp/clean.csv"
+    assert not [w for w in clean_records if issubclass(w.category, DeprecationWarning)]
+
+    # All 12 tabular formats via legacy export_func
+    for dest_key in sorted(_TABULAR_EXPORTS):
+        func_name = f"export_to_{dest_key}"
+        fn_mock = MagicMock()
+        monkeypatch.setattr(export, func_name, fn_mock)
+        out_target = f"/tmp/out_{dest_key}"
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always", DeprecationWarning)
+            tab_op = ImednetExportOperator(
+                task_id=f"legacy_{dest_key}",
+                study_key="STUDY-TAB-12",
+                export_func=func_name,
+                output_path=out_target,
+            )
+            monkeypatch.setattr(tab_op, "_get_sdk", lambda: mock_sdk)
+            result = tab_op.execute({})
+        depr = [w for w in recorded if issubclass(w.category, DeprecationWarning)]
+        assert len(depr) == 1, f"Expected 1 DeprecationWarning for {func_name}, got {len(depr)}"
+        assert "export_func" in str(depr[0].message)
+        assert "destination" in str(depr[0].message)
+        assert result == out_target
+        fn_mock.assert_called_once()
+
+    # All 3 external sinks via legacy export_func
+    sink_specs = [
+        ("export_to_snowflake", "SnowflakeExportSink", "SnowflakeSinkConfig"),
+        ("export_to_neo4j", "Neo4jExportSink", "Neo4jSinkConfig"),
+        ("export_to_mongodb", "MongoDbExportSink", "MongoDbSinkConfig"),
+    ]
+    for sink_func, sink_attr, cfg_attr in sink_specs:
+        sink_inst = MagicMock()
+        sink_cls = MagicMock(return_value=sink_inst)
+        cfg_cls = MagicMock()
+        sinks_ns = MagicMock(**{sink_attr: sink_cls, cfg_attr: cfg_cls})
+        sink_sdk = MagicMock(sinks=sinks_ns)
+        sink_sdk.get_variables.return_value = [
+            Variable(variable_name="v", variable_type="int", form_id=1, form_key="F1")
+        ]
+        sink_sdk.records.list.return_value = [
+            Record(record_id=1, form_id=1, form_key="F1", record_data={"v": 1})
+        ]
+        with warnings.catch_warnings(record=True) as sink_recorded:
+            warnings.simplefilter("always", DeprecationWarning)
+            sink_op = ImednetExportOperator(
+                task_id=f"legacy_{sink_func}",
+                study_key="STUDY-SINK-3",
+                export_func=sink_func,
+            )
+            monkeypatch.setattr(sink_op, "_get_sdk", lambda s=sink_sdk: s)
+            assert sink_op.execute({}) is None
+        sink_depr = [w for w in sink_recorded if issubclass(w.category, DeprecationWarning)]
+        assert len(sink_depr) == 1
+        sink_cls.assert_called_once_with(config=cfg_cls.return_value)
+        sink_inst.write_batch.assert_called_once()
+
+    # Custom callable via export_func
+    custom_calls: list[tuple[object, str, str | None]] = []
+
+    def _custom_callable(sdk_arg: object, study_arg: str, path_arg: str | None) -> None:
+        custom_calls.append((sdk_arg, study_arg, path_arg))
+
+    monkeypatch.setattr(export, "export_to_custom_hook", _custom_callable, raising=False)
+    with warnings.catch_warnings(record=True) as custom_recorded:
+        warnings.simplefilter("always", DeprecationWarning)
+        custom_op = ImednetExportOperator(
+            task_id="legacy_custom",
+            study_key="STUDY-CUSTOM",
+            export_func="export_to_custom_hook",
+            output_path="/tmp/custom.out",
+        )
+        monkeypatch.setattr(custom_op, "_get_sdk", lambda: mock_sdk)
+        assert custom_op.execute({}) == "/tmp/custom.out"
+    custom_depr = [w for w in custom_recorded if issubclass(w.category, DeprecationWarning)]
+    assert len(custom_depr) == 1
+    assert custom_calls == [(mock_sdk, "STUDY-CUSTOM", "/tmp/custom.out")]
+
+
+@pytest.mark.parametrize(
+    ("raw_destination", "canonical_sink", "sink_attr", "cfg_attr", "expected_ol_scheme"),
+    [
+        ("SNOWFLAKE", "snowflake", "SnowflakeExportSink", "SnowflakeSinkConfig", "snowflake://"),
+        (" snowflake ", "snowflake", "SnowflakeExportSink", "SnowflakeSinkConfig", "snowflake://"),
+        ("Neo4j", "neo4j", "Neo4jExportSink", "Neo4jSinkConfig", "neo4j://"),
+        ("MongoDB", "mongodb", "MongoDbExportSink", "MongoDbSinkConfig", "mongodb://"),
+    ],
+)
+def test_uppercase_and_padded_sink_destinations_resolve_sink_execute_and_openlineage(
+    raw_destination: str,
+    canonical_sink: str,
+    sink_attr: str,
+    cfg_attr: str,
+    expected_ol_scheme: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uppercase and padded destination values resolve matching sink classes in _resolve_sink, execute, and OpenLineage."""
+    from dataclasses import dataclass
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+    from imednet.models.records import Record
+    from imednet.models.variables import Variable
+    from imednet.spi import sink_base
+
+    @dataclass(frozen=True)
+    class _StubDataset:
+        namespace: str
+        name: str
+
+    sink_inst = MagicMock()
+    sink_cls = MagicMock(return_value=sink_inst)
+    cfg_cls = MagicMock()
+    sdk = MagicMock(sinks=MagicMock(**{sink_attr: sink_cls, cfg_attr: cfg_cls}))
+    sdk.get_variables.return_value = [
+        Variable(variable_name="x", variable_type="int", form_id=1, form_key="F1")
+    ]
+    sdk.records.list.return_value = [
+        Record(record_id=1, form_id=1, form_key="F1", record_data={"x": 1})
+    ]
+    monkeypatch.setattr(ImednetHook, "get_base_url", lambda self: "https://edc.example.org")
+
+    op = ImednetExportOperator(
+        task_id=f"norm_{canonical_sink}",
+        study_key="STUDY-NORM",
+        destination=raw_destination,
+    )
+    monkeypatch.setattr(op, "_get_sdk", lambda: sdk)
+
+    assert op._effective_destination() == canonical_sink
+    resolved = op._resolve_sink(sink_base.SinkConfig(study_key="STUDY-NORM"), sdk=sdk)
+    assert resolved is sink_inst
+
+    _inputs, outputs = op._build_openlineage_datasets(_StubDataset)
+    assert len(outputs) == 1
+    assert outputs[0].namespace.startswith(expected_ol_scheme)
+
+    sink_cls.reset_mock()
+    sink_inst.reset_mock()
+    op.execute({})
+    sink_cls.assert_called_once()
+    sink_inst.write_batch.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("raw_destination", "canonical_tabular"),
+    [
+        ("DATASET-JSON", "dataset_json"),
+        (" hive-parquet ", "hive_parquet"),
+        ("sql-by-form", "sql_by_form"),
+        ("LONG-SQL", "long_sql"),
+        ("duckdb-by-form", "duckdb_by_form"),
+        ("  EXPORT_TO_CSV  ", "csv"),
+    ],
+)
+def test_hyphenated_and_prefixed_tabular_destinations_normalize_consistently(
+    raw_destination: str,
+    canonical_tabular: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hyphenated, uppercase, padded, and export_to_-prefixed destination values normalize to canonical tabular targets."""
+    from apache_airflow_providers_imednet import export
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    mock_sdk = MagicMock(sinks=None)
+    fn_mock = MagicMock()
+    monkeypatch.setattr(export, f"export_to_{canonical_tabular}", fn_mock)
+
+    op = ImednetExportOperator(
+        task_id=f"alias_{canonical_tabular}",
+        study_key="STUDY-ALIAS",
+        destination=raw_destination,
+        output_path="/tmp/alias_target",
+    )
+    monkeypatch.setattr(op, "_get_sdk", lambda: mock_sdk)
+
+    assert op._effective_destination() == canonical_tabular
+    assert op.execute({}) == "/tmp/alias_target"
+    fn_mock.assert_called_once()
+
+
+def test_matching_vs_conflicting_destination_and_export_func_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching destination + export_func succeeds with DeprecationWarning; conflicting targets fail at initialization."""
+    from apache_airflow_providers_imednet import export
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    mock_sdk = MagicMock(sinks=None)
+    mock_csv = MagicMock()
+    monkeypatch.setattr(export, "export_to_csv", mock_csv)
+
+    # Matching targets succeed with DeprecationWarning
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        matching_op = ImednetExportOperator(
+            task_id="matching_csv",
+            study_key="STUDY-MATCH",
+            destination=" CSV ",
+            export_func="export_to_csv",
+            output_path="/tmp/match.csv",
+        )
+    assert matching_op._effective_destination() == "csv"
+    monkeypatch.setattr(matching_op, "_get_sdk", lambda: mock_sdk)
+    assert matching_op.execute({}) == "/tmp/match.csv"
+    mock_csv.assert_called_once()
+
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        matching_sink_op = ImednetExportOperator(
+            task_id="matching_sf",
+            study_key="STUDY-MATCH",
+            destination="SNOWFLAKE",
+            export_func="export_to_snowflake",
+        )
+    assert matching_sink_op._effective_destination() == "snowflake"
+
+    # Conflicting targets fail fast at initialization with AirflowException
+    for bad_dest in ("snowflake", "json", "Neo4j"):
+        with (
+            pytest.warns(DeprecationWarning, match="export_func"),
+            pytest.raises(AirflowException, match="Conflicting export targets"),
+        ):
+            ImednetExportOperator(
+                task_id=f"conflict_{bad_dest}",
+                study_key="STUDY-CONFLICT",
+                destination=bad_dest,
+                export_func="export_to_csv",
+            )
+
+
+@pytest.mark.parametrize(
+    "bad_export_func",
+    ["__all__", "__doc__", "_base_export", "Any", "annotations", "   "],
+)
+def test_non_callable_or_private_export_func_raises_airflow_exception_before_get_sdk(
+    bad_export_func: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Private or non-callable module attributes on export fail with AirflowException before _get_sdk runs."""
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    with pytest.warns(DeprecationWarning, match="export_func"):
+        op = ImednetExportOperator(
+            task_id="bad_attr_op",
+            study_key="STUDY-GUARD",
+            export_func=bad_export_func,
+            output_path="/tmp/blocked.csv",
+        )
+
+    get_sdk_spy = MagicMock(side_effect=AssertionError("_get_sdk must not run"))
+    monkeypatch.setattr(op, "_get_sdk", get_sdk_spy)
+
+    with pytest.raises(AirflowException, match="Unsupported export_func"):
+        op.execute({})
+    get_sdk_spy.assert_not_called()
+
+
+def test_unknown_destination_with_export_func_none_cites_unsupported_destination_before_get_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unknown destination with export_func=None raises AirflowException citing Unsupported destination before _get_sdk."""
+    import warnings
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always", DeprecationWarning)
+        op = ImednetExportOperator(
+            task_id="unknown_bigquery",
+            study_key="STUDY-BQ",
+            destination="bigquery",
+            export_func=None,
+        )
+
+    assert not [w for w in recorded if issubclass(w.category, DeprecationWarning)]
+
+    get_sdk_spy = MagicMock(side_effect=AssertionError("_get_sdk must not run"))
+    monkeypatch.setattr(op, "_get_sdk", get_sdk_spy)
+
+    with pytest.raises(AirflowException, match="Unsupported destination 'bigquery'") as exc_info:
+        op.execute({})
+    assert "export_func" not in str(exc_info.value)
+    get_sdk_spy.assert_not_called()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from typing import Any, cast
@@ -41,6 +42,23 @@ _TABULAR_EXPORTS = {
     "duckdb": export.export_to_duckdb,
     "duckdb_by_form": export.export_to_duckdb_by_form,
 }
+
+_SINK_DESTINATIONS = frozenset({"snowflake", "neo4j", "mongodb"})
+_KNOWN_DESTINATIONS = frozenset(_TABULAR_EXPORTS) | _SINK_DESTINATIONS
+
+
+def _normalize_target_token(raw: str) -> str:
+    """Normalize a ``destination`` or legacy ``export_func`` token to a canonical target name."""
+    token = str(raw).strip().lower()
+    if token.startswith("export_to_"):
+        token = token.removeprefix("export_to_").strip()
+    elif token.startswith("export-to-"):
+        token = token.removeprefix("export-to-").strip()
+    alias = token.replace("-", "_")
+    if alias in _KNOWN_DESTINATIONS:
+        return alias
+    return token
+
 
 _SECRET_EXPORT_KEYS = frozenset(
     {
@@ -292,7 +310,7 @@ class ImednetExportOperator(BaseOperator):
         :param study_key: The study key identifier.
         :param destination: The destination sink format or database.
         :param output_path: The filesystem path or SQL table target to export to (if applicable).
-        :param export_func: The specific legacy tabular export function to use.
+        :param export_func: Deprecated legacy export function name (retained in 1.x; use ``destination`` instead).
         :param export_kwargs: Extra non-secret keyword arguments passed to the sink/export function.
         :param imednet_conn_id: Airflow connection ID to use for iMednet API credentials.
         :param destination_conn_id: Optional Airflow connection ID to resolve destination credentials at runtime.
@@ -312,6 +330,14 @@ class ImednetExportOperator(BaseOperator):
         self.destination = destination
         self.output_path = output_path
         self.export_func = export_func
+        if export_func is not None:
+            warnings.warn(
+                "'export_func' is deprecated and will be removed in "
+                "apache-airflow-providers-imednet 2.0.0; use 'destination' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self._validate_target_conflict()
         self.export_kwargs = _ValidatedExportKwargs(export_kwargs)
         self.imednet_conn_id = imednet_conn_id
         self.destination_conn_id = destination_conn_id
@@ -445,17 +471,54 @@ class ImednetExportOperator(BaseOperator):
                 _validate_no_secrets_in_value(val, field_name=field_name)
         _validate_no_secrets_in_value(self.export_kwargs, field_name="export_kwargs")
 
+    def _validate_target_conflict(self) -> tuple[str | None, str | None]:
+        """Validate and return normalized ``(destination, export_func)`` targets."""
+        norm_dest = (
+            _normalize_target_token(self.destination) if self.destination is not None else None
+        )
+        norm_func = (
+            _normalize_target_token(self.export_func) if self.export_func is not None else None
+        )
+        if norm_dest is not None and norm_func is not None and norm_dest != norm_func:
+            raise AirflowException(
+                f"Conflicting export targets: destination={self.destination!r} resolves to "
+                f"{norm_dest!r}, while export_func={self.export_func!r} resolves to "
+                f"{norm_func!r}. Configure 'destination' only."
+            )
+        return norm_dest, norm_func
+
     def _effective_destination(self) -> str:
         """Return normalized destination identifier from ``destination`` or ``export_func``."""
-        dest = self.destination
-        if not dest and self.export_func:
-            dest = self.export_func.replace("export_to_", "")
-        elif not dest:
-            dest = "csv"
-        normalized = dest.lower().strip()
-        if normalized == "dataset-json":
-            return "dataset_json"
-        return normalized
+        norm_dest, norm_func = self._validate_target_conflict()
+        if norm_dest is not None:
+            return norm_dest
+        if norm_func is not None:
+            return norm_func
+        return "csv"
+
+    def _resolve_custom_export_callable(self) -> Any:
+        """Resolve a public callable custom export function from ``export_func`` when present."""
+        if self.export_func is None:
+            return None
+        func_name = str(self.export_func).strip()
+        if not func_name or func_name.startswith("_"):
+            return None
+        candidate = getattr(export, func_name, None)
+        if candidate is None or candidate is Any or not callable(candidate):
+            return None
+        return candidate
+
+    def _unsupported_target_error(self, dest: str) -> AirflowException:
+        """Build a validation error naming ``destination`` unless ``export_func`` was configured."""
+        if self.export_func is not None:
+            return AirflowException(
+                f"Unsupported export_func '{self.export_func}'. "
+                "Expected a valid destination or public callable export function."
+            )
+        raw_dest = self.destination if self.destination is not None else dest
+        return AirflowException(
+            f"Unsupported destination '{raw_dest}'. Expected a valid destination format or sink."
+        )
 
     def _get_sdk(self) -> ImednetSDK:
         """Resolve the SDK client from the configured Airflow connection at execute time."""
@@ -633,11 +696,9 @@ class ImednetExportOperator(BaseOperator):
 
     def _resolve_sink(self, config: sink_base.SinkConfig, sdk: ImednetSDK | None = None) -> Any:
         """Dynamically load and configure the target sink from the SDK, handling dependencies lazily."""
-        dest = self.destination
-        if not dest and self.export_func:
-            dest = self.export_func.replace("export_to_", "")
+        dest = self._effective_destination()
 
-        if dest not in ("snowflake", "neo4j", "mongodb"):
+        if dest not in _SINK_DESTINATIONS:
             return None
 
         if sdk is None:
@@ -942,19 +1003,19 @@ class ImednetExportOperator(BaseOperator):
         self._validate_templated_attributes()
         validate_path_segment(self.study_key, name="study_key")
         runtime_kwargs = self._get_runtime_export_kwargs()
-        # Resolve destination early to fail fast on invalid configs (like legacy _get_export_callable)
+        # Resolve destination early to fail fast on invalid configs before opening an SDK client.
         dest = self._effective_destination()
 
         export_callable = None
         if dest in _TABULAR_EXPORTS:
-            export_callable = getattr(export, f"export_to_{dest}", _TABULAR_EXPORTS[dest])
-        elif self.export_func and hasattr(export, self.export_func):
-            export_callable = getattr(export, self.export_func)
+            candidate = getattr(export, f"export_to_{dest}", _TABULAR_EXPORTS[dest])
+            if candidate is not Any and callable(candidate):
+                export_callable = candidate
+        elif dest not in _SINK_DESTINATIONS:
+            export_callable = self._resolve_custom_export_callable()
 
-        if not export_callable and dest not in ("snowflake", "neo4j", "mongodb"):
-            raise AirflowException(
-                f"Unsupported export_func '{self.export_func or dest}'. Expected a valid destination or tabular function."
-            )
+        if export_callable is None and dest not in _SINK_DESTINATIONS:
+            raise self._unsupported_target_error(dest)
 
         stream_opts = self._collect_streaming_options(runtime_kwargs)
         sink_stream_opts = {k: v for k, v in stream_opts.items() if k != "mask_phi"}
@@ -982,12 +1043,10 @@ class ImednetExportOperator(BaseOperator):
 
         with closing(self._get_sdk()) as sdk:
             sink = None
-            if not export_callable:
+            if export_callable is None:
                 sink = self._resolve_sink(config, sdk=sdk)
                 if not sink:
-                    raise AirflowException(
-                        f"Unsupported export_func '{self.export_func or dest}'. Expected a valid destination or tabular function."
-                    )
+                    raise self._unsupported_target_error(dest)
 
             if sink:
                 run_token = uuid.uuid4().hex[:12]
@@ -1027,8 +1086,8 @@ class ImednetExportOperator(BaseOperator):
                 )
             else:
                 # Execution path for tabular functions (dispatch via getattr so test mocks are preserved)
-                if not export_callable:
-                    raise AirflowException(f"Unsupported destination or export_func '{dest}'")
+                if export_callable is None:
+                    raise self._unsupported_target_error(dest)
 
                 explicit_opts: frozenset[str] = getattr(
                     self, "_explicit_tabular_options", frozenset()
