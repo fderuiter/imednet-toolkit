@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import weakref
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any
 
 from imednet.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
@@ -17,6 +17,8 @@ from imednet.utils.filters import (
     extract_filter_attributes,
     normalize_filter_connectors,
     parse_filter_expressions,
+    split_query_status_filters,
+    split_revision_date_bounds,
     validate_record_filter,
 )
 from imednet.utils.security import sanitize_diagnostic_text
@@ -451,6 +453,50 @@ def add_list_query_args(
     )
 
 
+def _as_bound_tuples(val: Any) -> list[tuple[str, Any]]:
+    """Normalize a filter value into ``(operator, scalar)`` tuples for multi-bound merging."""
+    if isinstance(val, list):
+        return [item if isinstance(item, tuple) else ("==", item) for item in val]
+    if isinstance(val, tuple):
+        return [val]
+    return [("==", val)]
+
+
+def _merge_filter_preview(
+    extra_filter_kwargs: Mapping[str, Any] | None,
+    parsed_filters: Mapping[str, Any] | None,
+    multi_bound_attributes: Collection[str] | None,
+) -> dict[str, Any]:
+    """Merge CLI flag kwargs and ``-f`` filter kwargs to inspect combined local predicates."""
+    merged: dict[str, Any] = dict(extra_filter_kwargs) if extra_filter_kwargs else {}
+    if not parsed_filters:
+        return merged
+    multi_set = frozenset(multi_bound_attributes) if multi_bound_attributes else frozenset()
+    for key, val in parsed_filters.items():
+        if key in merged and key in multi_set:
+            merged[key] = [*_as_bound_tuples(merged[key]), *_as_bound_tuples(val)]
+        else:
+            merged[key] = val
+    return merged
+
+
+def _has_local_model_predicates(
+    model: type[Any] | None,
+    merged_filters: Mapping[str, Any],
+) -> bool:
+    """Return True when *merged_filters* trigger client-side status or secondary date filtering."""
+    if not merged_filters or model is None:
+        return False
+    model_name = getattr(model, "__name__", "")
+    if model_name == "Query":
+        _, local_preds = split_query_status_filters(dict(merged_filters))
+        return bool(local_preds)
+    if model_name == "RecordRevision":
+        _, local_bounds = split_revision_date_bounds(dict(merged_filters))
+        return bool(local_bounds)
+    return False
+
+
 def prepare_list_query(
     *,
     filter_args: list[str] | None = None,
@@ -467,6 +513,8 @@ def prepare_list_query(
     multi_bound_attributes: Collection[str] | None = None,
     sort_attributes: Collection[str] | None = None,
     allow_record_data_sort: bool | None = None,
+    has_local_predicates: bool = False,
+    extra_filter_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     """Validate CLI query options and resolve SDK ``list()`` kwargs and item bound.
 
@@ -537,7 +585,14 @@ def prepare_list_query(
         if is_tty:
             effective_limit = DEFAULT_INTERACTIVE_LIMIT
 
-    if effective_limit is not None:
+    merged_preview = _merge_filter_preview(
+        extra_filter_kwargs,
+        parsed_filters,
+        multi_bound_attributes,
+    )
+    effective_local = has_local_predicates or _has_local_model_predicates(model, merged_preview)
+
+    if effective_limit is not None and not effective_local:
         request_kwargs["size"] = min(effective_limit, MAX_PAGE_SIZE)
 
     return request_kwargs, effective_limit

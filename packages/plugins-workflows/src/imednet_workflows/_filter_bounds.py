@@ -84,17 +84,22 @@ def plan_site_subject_query_filters(
     return subject_keys, final_filter_dict, True
 
 
+def matches_query_subject_keys(
+    query: Query,
+    allowed_subject_keys: set[str],
+) -> bool:
+    """Return True when *query* belongs to one of *allowed_subject_keys* (trimmed)."""
+    q_sub = getattr(query, "subject_key", None)
+    return isinstance(q_sub, str) and q_sub.strip() in allowed_subject_keys
+
+
 def filter_queries_by_subject_keys(
     queries: Iterable[Query],
     subject_keys: Iterable[str],
 ) -> list[Query]:
     """Filter ``queries`` in memory to those matching trimmed ``subject_keys``."""
     allowed = set(subject_keys)
-    return [
-        q
-        for q in queries
-        if isinstance(q_sub := getattr(q, "subject_key", None), str) and q_sub.strip() in allowed
-    ]
+    return [q for q in queries if matches_query_subject_keys(q, allowed)]
 
 
 def build_single_item_variable_filters(

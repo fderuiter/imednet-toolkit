@@ -1086,6 +1086,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 no_interactive=no_interactive,
                 model=Record,
                 disallow_study_key=False,
+                has_local_predicates=bool(subject_filter or visit_filter),
             )
         )
         combined_rdf: str | None = req_kwargs.pop("record_data_filter", None)
@@ -1209,6 +1210,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 no_interactive=no_interactive,
                 model=Record,
                 disallow_study_key=False,
+                has_local_predicates=bool(args.subject_filter or args.visit_filter),
             )
             parse_filter_args(args.subject_filter, model=Subject)
             parse_filter_args(args.visit_filter, model=Visit)
