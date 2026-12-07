@@ -1292,6 +1292,11 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         """Register one or more subjects in a study."""
         ...
 
+    @deprecated(
+        "async_register_subjects_batch() is deprecated; "
+        "use register_subjects_batch(...) on ImednetSDK or "
+        "await register_subjects_batch(...) on AsyncImednetSDK instead."
+    )
     async def async_register_subjects_batch(
         self,
         study_key: str,
@@ -1311,9 +1316,14 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         collect_errors: bool = False,
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
-        """Asynchronously register subjects in bounded chunks."""
+        """Deprecated alias for :meth:`register_subjects_batch`."""
         ...
 
+    @deprecated(
+        "async_register_subjects() is deprecated; "
+        "use register_subjects(...) on ImednetSDK or "
+        "await register_subjects(...) on AsyncImednetSDK instead."
+    )
     async def async_register_subjects(
         self,
         study_key: str,
@@ -1332,7 +1342,7 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         collect_errors: bool = False,
         resolve_results: bool = True,
     ) -> Job:
-        """Asynchronously register one or more subjects in a study."""
+        """Deprecated alias for :meth:`register_subjects`."""
         ...
 
 

@@ -1021,3 +1021,86 @@ def test_generator_schema_only_enrichment_and_contracts_scalar_coercion_edges(mo
         is False
     )
     assert subject_matches_site({"siteId": 104}, site_id=104) is True
+
+
+def test_temporal_bound_clamping_for_date_and_datetime_variables(mock_snapshot) -> None:
+    """SyntheticRecordGenerator clamps Date, Date DMY, and DateTime values into temporal bounds."""
+    from imednet.datadict.models import DataDictionary
+    from imednet.datadict.models import Form as DDForm
+    from imednet.datadict.models import Variable as DDVariable
+
+    dd = DataDictionary(
+        forms=[
+            DDForm(
+                formKey="F_TEMP",
+                variables=[
+                    DDVariable(
+                        variableName="DOB",
+                        variableType="Date",
+                        extraAttributes={
+                            "textValidationMin": "1900-01-01",
+                            "textValidationMax": "2020-12-31",
+                        },
+                    ),
+                    DDVariable(
+                        variableName="VISIT_DMY",
+                        variableType="Date DMY",
+                        extraAttributes={
+                            "hardMin": "15-03-2027",
+                            "hardMax": "20-03-2027",
+                            "odmDataType": "date",
+                        },
+                    ),
+                    DDVariable(
+                        variableName="DOSE_DT",
+                        variableType="DateTime",
+                        extraAttributes={
+                            "lowerBound": "2024-01-01T08:00:00Z",
+                            "upperBound": "2024-06-01T17:30:00Z",
+                        },
+                    ),
+                ],
+            )
+        ]
+    )
+    spec = UATSpecification(
+        study_key="S1",
+        study_name="S1",
+        global_date_value=date(2026, 7, 15),
+        form_specs=[
+            UATFormSpec(
+                form_key="F_TEMP",
+                form_name="Temporal Form",
+                form_type="Standard",
+                test_type=RecordTestType.CREATE_NEW_RECORD,
+                subject_count=1,
+                variables=[
+                    UATVariableSpec(
+                        variable_name="DOB",
+                        variable_key="DOB",
+                        variable_type="Date",
+                        form_key="F_TEMP",
+                    ),
+                    UATVariableSpec(
+                        variable_name="VISIT_DMY",
+                        variable_key="VISIT_DMY",
+                        variable_type="Date",
+                        form_key="F_TEMP",
+                    ),
+                    UATVariableSpec(
+                        variable_name="DOSE_DT",
+                        variable_key="DOSE_DT",
+                        variable_type="DateTime",
+                        form_key="F_TEMP",
+                    ),
+                ],
+            )
+        ],
+    )
+
+    gen = SyntheticRecordGenerator(seed=11)
+    record_sets = gen.generate(spec, mock_snapshot, data_dictionary=dd)
+    row = record_sets[0].payloads[0]["data"]
+    assert row["DOB"] == "2020-12-31"
+    assert row["VISIT_DMY"] == "2027-03-15"
+    assert row["DOSE_DT"] == "2024-06-01T17:30:00+00:00"

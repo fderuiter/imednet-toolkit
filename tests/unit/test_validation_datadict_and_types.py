@@ -1247,3 +1247,205 @@ def test_schema_cache_populate_forms_disabled_isolation_and_readiness() -> None:
     assert calculate_readiness_score(
         cache, "F_DISABLED", {"V_OLD_INT": 99}, study_key="STUDY_A"
     ) == (100.0, [])
+
+
+def test_checkbox_indicator_readiness_formless_entry_validation_and_temporal_bounds() -> None:
+    """calculate_readiness_score and formless validate_record_entry resolve var___<code> indicators and enforce temporal Hard/Soft bounds."""
+    from imednet.datadict.logic import parse_logic_xml
+    from imednet.datadict.models import BusinessLogicRule, Choice, DataDictionary, Form, Variable
+    from imednet.utils.tabular import MASKED_SENTINEL
+    from imednet.validation.cache import (
+        calculate_readiness_score,
+        validate_record_data,
+        validate_record_entry,
+    )
+
+    rule_xml = """
+    <rule>
+        <conditions>
+            <condition>
+                <variable>symptoms</variable>
+                <operator>==</operator>
+                <value>1</value>
+            </condition>
+            <condition>
+                <variable>fever_note</variable>
+                <operator>==</operator>
+                <value></value>
+            </condition>
+        </conditions>
+        <actions>
+            <action>
+                <type>query</type>
+                <message>Fever note required when Fever is checked</message>
+            </action>
+        </actions>
+    </rule>
+    """
+
+    dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="TRIAGE",
+                formId="101",
+                variables=[
+                    Variable(
+                        variableName="symptoms",
+                        variableType="Checkbox",
+                        required="Yes",
+                        choices=[
+                            Choice(choiceValue="1", choiceText="Fever"),
+                            Choice(choiceValue="2", choiceText="Cough"),
+                        ],
+                    ),
+                    Variable(
+                        variableName="fever_note",
+                        variableType="Text",
+                        required="No",
+                    ),
+                    Variable(
+                        variableName="visit_dmy",
+                        variableType="Date DMY",
+                        required="Yes",
+                        extraAttributes={
+                            "rangeChecks": [
+                                {
+                                    "comparator": "GE",
+                                    "softHard": "Hard",
+                                    "checkValue": "01-03-2026",
+                                },
+                                {
+                                    "comparator": "LE",
+                                    "softHard": "Soft",
+                                    "checkValue": "31-03-2026",
+                                },
+                            ],
+                        },
+                    ),
+                    Variable(
+                        variableName="DateOfBirth",
+                        variableType="Checkbox",
+                        choices=[Choice(choiceValue="1985", choiceText="1985")],
+                    ),
+                ],
+                businessLogic=[
+                    BusinessLogicRule(
+                        id="R_FEVER_NOTE",
+                        name="Fever Note Query",
+                        form="TRIAGE",
+                        logic=parse_logic_xml(rule_xml),
+                    )
+                ],
+            )
+        ]
+    )
+
+    # 1. calculate_readiness_score resolves var___<code> indicators for required Checkbox completeness
+    score_ok, issues_ok = calculate_readiness_score(
+        dd,
+        "TRIAGE",
+        {"symptoms___1": 1, "symptoms___2": 0, "fever_note": "38.9C", "visit_dmy": "15-03-2026"},
+    )
+    assert score_ok == 100.0
+    assert issues_ok == []
+
+    score_unchecked, missing_unchecked = calculate_readiness_score(
+        dd,
+        "TRIAGE",
+        {"symptoms___1": 0, "symptoms___2": "0", "visit_dmy": "15-03-2026"},
+    )
+    assert score_unchecked < 100.0
+    assert any("symptoms" in msg for msg in missing_unchecked)
+
+    # 2. Hard vs Soft temporal bounds (hardMin -> error, softMax -> warning)
+    hard_min_report = validate_record_data(
+        dd,
+        "TRIAGE",
+        {"symptoms___2": 1, "visit_dmy": "15-02-2026"},
+        collect_errors=True,
+    )
+    assert any(
+        e.variable_name == "visit_dmy" and e.severity == "error" for e in hard_min_report.errors
+    )
+
+    soft_max_report = validate_record_data(
+        dd,
+        "TRIAGE",
+        {"symptoms___2": 1, "visit_dmy": "15-04-2026"},
+        collect_errors=True,
+    )
+    assert soft_max_report.errors == []
+    assert any(
+        w.variable_name == "visit_dmy" and w.severity == "warning" for w in soft_max_report.warnings
+    )
+
+    mixed_dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="MIXED",
+                variables=[
+                    Variable(
+                        variableName="enroll_dt",
+                        variableType="Date",
+                        extraAttributes={
+                            "hardMax": "2026-12-31",
+                            "rangeChecks": [
+                                {
+                                    "comparator": "GE",
+                                    "softHard": "Soft",
+                                    "checkValue": "2026-01-01",
+                                }
+                            ],
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    mixed_soft_report = validate_record_data(
+        mixed_dd, "MIXED", {"enroll_dt": "2025-12-15"}, collect_errors=True
+    )
+    assert mixed_soft_report.errors == []
+    assert any(w.variable_name == "enroll_dt" for w in mixed_soft_report.warnings)
+    mixed_hard_report = validate_record_data(
+        mixed_dd, "MIXED", {"enroll_dt": "2027-01-15"}, collect_errors=True
+    )
+    assert any(e.variable_name == "enroll_dt" for e in mixed_hard_report.errors)
+
+    # 3. Rule evaluation synthesis for Checkbox indicators in calculate_readiness_score & validate_record_data
+    _, rule_reasons = calculate_readiness_score(
+        dd,
+        "TRIAGE",
+        {"symptoms___1": 1, "fever_note": "", "visit_dmy": "15-03-2026"},
+    )
+    assert any("Fever note required" in r for r in rule_reasons)
+
+    # 4. Formless validate_record_entry (existing-record update with recordId) resolves var___<code> choice suffixes, types, and masked PHI
+    formless_valid = validate_record_entry(
+        dd,
+        {
+            "recordId": 55,
+            "data": {"symptoms___1": 1, "fever_note": "Present", "visit_dmy": "15-03-2026"},
+        },
+        collect_errors=True,
+    )
+    assert formless_valid.errors == []
+
+    formless_bad = validate_record_entry(
+        dd,
+        {
+            "recordId": 55,
+            "data": {
+                "symptoms___1": 2,
+                "symptoms___99": 1,
+                "DateOfBirth___1985": MASKED_SENTINEL,
+            },
+        },
+        collect_errors=True,
+    )
+    assert any(e.rule_id == "invalid_type" for e in formless_bad.errors)
+    assert any(e.rule_id == "choice" for e in formless_bad.errors)
+    assert any(
+        e.rule_id == "masked_phi" and "1985" not in (e.variable_name or "")
+        for e in formless_bad.errors
+    )

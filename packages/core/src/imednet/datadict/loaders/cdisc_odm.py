@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import warnings as py_warnings
 from pathlib import Path
@@ -21,18 +22,25 @@ from ..exchange import (
     OdmItemData,
     OdmItemGroupData,
     OdmLocation,
+    OdmMetaDataVersion,
+    OdmMetaDataVersionInclude,
     OdmMetaDataVersionRef,
     OdmReferenceData,
+    OdmSignature,
+    OdmSignatureDef,
     OdmStudyEventData,
     OdmSubjectData,
     OdmUser,
 )
 from ..logic import parse_logic_xml
 from ..models import (
+    Alias,
     BusinessLogicRule,
     Choice,
+    CodeList,
     DataDictionary,
     Form,
+    ItemGroup,
     Metadata,
     Variable,
 )
@@ -70,6 +78,8 @@ KNOWN_ITEM_GROUP_ATTRIBUTES = {
     "isreferencedata",
     "sasdatasetname",
     "domain",
+    "origin",
+    "role",
     "purpose",
 }
 
@@ -91,6 +101,9 @@ KNOWN_IMEDNET_ITEM_ATTRIBUTES = {
     "variabletype",
     "format",
     "precision",
+    "identifier",
+    "branchinglogic",
+    "calculation",
 }
 
 KNOWN_ITEM_REF_ATTRIBUTES = {
@@ -200,6 +213,34 @@ KNOWN_METHOD_DEF_ATTRIBUTES = {
 
 KNOWN_FORMAL_EXPRESSION_ATTRIBUTES = {
     "context",
+}
+
+KNOWN_ALIAS_ATTRIBUTES = {
+    "context",
+    "name",
+}
+
+KNOWN_EXTERNAL_CODELIST_ATTRIBUTES = {
+    "dictionary",
+    "version",
+    "ref",
+    "href",
+}
+
+KNOWN_MDV_ATTRIBUTES = {
+    "oid",
+    "name",
+    "description",
+}
+
+KNOWN_INCLUDE_ATTRIBUTES = {
+    "studyoid",
+    "metadataversionoid",
+}
+
+KNOWN_SIGNATURE_DEF_ATTRIBUTES = {
+    "oid",
+    "methodology",
 }
 
 NON_METADATA_ODM_CONTAINERS = {
@@ -433,6 +474,25 @@ def _normalize_mandatory(val: str | None) -> str | None:
     return "Yes" if val.strip().lower() in ("yes", "y", "true", "1") else "No"
 
 
+def _parse_aliases(elem: ET.Element, elem_type: str, record_warning: Any) -> list[Alias]:
+    """Extract ordered ``<Alias>`` child elements into canonical :class:`Alias` models."""
+    aliases: list[Alias] = []
+    for alias_elem in _find_children(elem, "Alias"):
+        _extract_unmapped_attributes(
+            alias_elem,
+            KNOWN_ALIAS_ATTRIBUTES,
+            f"{elem_type}/Alias",
+            record_warning,
+        )
+        alias_ctx = (_get_attr(alias_elem, "Context") or "").strip()
+        alias_name = (_get_attr(alias_elem, "Name") or "").strip()
+        if not alias_name:
+            record_warning(f"<Alias> on {elem_type} is missing required Name attribute.")
+            continue
+        aliases.append(Alias(context=alias_ctx or "CDASH", name=alias_name))
+    return aliases
+
+
 def _get_translated_text(elem: ET.Element | None) -> str | None:
     """Extract text from TranslatedText inside Question or Description element."""
     if elem is None:
@@ -508,7 +568,9 @@ def _map_datatype(
             return "Radio"
         if ct_lower in ("dropdown", "dropdownlist", "select", "singleselect"):
             return "Single Select"
-        if ct_lower in ("checkbox", "multiselect"):
+        if ct_lower in ("checkbox", "check box"):
+            return "Checkbox"
+        if ct_lower in ("multiselect", "multi select"):
             return "Multi Select"
         if ct_lower in ("datetime", "datetime_precision"):
             return "DateTime"
@@ -798,6 +860,8 @@ def _parse_imednet_condition_rule(
         except ValueError as exc:
             record_warning(f"Malformed logic XML on ConditionDef '{rule_id}': {exc}")
 
+    rule_aliases = _parse_aliases(elem, "ConditionDef", record_warning)
+
     return (
         container_form,
         BusinessLogicRule(
@@ -809,6 +873,7 @@ def _parse_imednet_condition_rule(
             sequence=seq,
             logic=parsed_logic,
             logicRawXml=None if no_raw_xml else raw_logic_xml,
+            aliases=rule_aliases,
             extraAttributes=extra,
         ),
     )
@@ -853,12 +918,8 @@ def _parse_formal_rule_element(
         if expr_entry:
             formal_expressions.append(expr_entry)
 
-    aliases: list[dict[str, str]] = []
-    for alias_elem in _find_children(elem, "Alias"):
-        alias_ctx = (_get_attr(alias_elem, "Context") or "").strip()
-        alias_name = (_get_attr(alias_elem, "Name") or "").strip()
-        if alias_ctx or alias_name:
-            aliases.append({"context": alias_ctx, "name": alias_name})
+    parsed_aliases = _parse_aliases(elem, odm_element_type, record_warning)
+    aliases: list[dict[str, str]] = [{"context": a.context, "name": a.name} for a in parsed_aliases]
 
     logic_ast: dict[str, Any] = {"odmElement": odm_element_type}
     if method_type:
@@ -893,7 +954,962 @@ def _parse_formal_rule_element(
         sequence=seq,
         logic=logic_ast,
         logicRawXml=raw_xml,
+        aliases=parsed_aliases,
         extraAttributes=extra,
+    )
+
+
+def _extract_local_mdv_definition_oids(mdv_el: ET.Element) -> dict[str, Any]:
+    """Record OIDs defined directly inside *mdv_el* (for delta ``<Include>`` round-tripping)."""
+    return {
+        "hasProtocol": _find_first_child(mdv_el, "Protocol") is not None,
+        "studyEvents": [
+            oid
+            for el in _find_children(mdv_el, "StudyEventDef")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+        "forms": [
+            oid
+            for el in _find_children(mdv_el, "FormDef")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+        "itemGroups": [
+            oid
+            for el in _find_children(mdv_el, "ItemGroupDef")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+        "items": [
+            oid
+            for el in _find_children(mdv_el, "ItemDef")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+        "codeLists": [
+            oid
+            for el in _find_children(mdv_el, "CodeList")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+        "conditions": [
+            oid
+            for el in _find_children(mdv_el, "ConditionDef")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+        "methods": [
+            oid
+            for el in _find_children(mdv_el, "MethodDef")
+            if (oid := (_get_attr(el, "OID") or "").strip())
+        ],
+    }
+
+
+def _parse_mdv_elements_to_datadict(
+    mdv_elements: list[ET.Element],
+    *,
+    effective_study_key: str | None,
+    base_extra_meta: dict[str, Any],
+    measurement_units_by_oid: dict[str, dict[str, Any]],
+    no_raw_xml: bool,
+    warnings: list[str],
+    record_warning: Any,
+    validate_mdv_attrs: bool = True,
+) -> DataDictionary:
+    """Build a canonical :class:`DataDictionary` from one or more ordered ``<MetaDataVersion>`` elements."""
+    extra_meta: dict[str, Any] = copy.deepcopy(base_extra_meta)
+
+    if not mdv_elements:
+        record_warning("No 'MetaDataVersion' element found in ODM document.")
+        metadata = Metadata.create(
+            study_key=effective_study_key,
+            source="cdisc_odm",
+            validation_warnings=warnings,
+            extraAttributes=extra_meta,
+        )
+        return DataDictionary(metadata=metadata, forms=[])
+
+    # Index definitions across MetaDataVersion elements (deduplicating FormDef by OID)
+    codelist_elems: dict[str, ET.Element] = {}
+    item_def_elems: dict[str, ET.Element] = {}
+    item_group_def_elems: dict[str, ET.Element] = {}
+    form_def_by_oid: dict[str, ET.Element] = {}
+    anon_form_defs: list[ET.Element] = []
+    study_event_def_elems: dict[str, ET.Element] = {}
+    protocol_elems: list[ET.Element] = []
+    condition_def_elems: dict[str, ET.Element] = {}
+    method_def_elems: dict[str, ET.Element] = {}
+    metadata_aliases: list[Alias] = []
+    seen_meta_aliases: set[tuple[str, str]] = set()
+
+    def _add_meta_aliases(items: list[Alias]) -> None:
+        for alias in items:
+            key = (alias.context, alias.name)
+            if key not in seen_meta_aliases:
+                seen_meta_aliases.add(key)
+                metadata_aliases.append(alias)
+
+    for mdv in mdv_elements:
+        if validate_mdv_attrs:
+            _extract_unmapped_attributes(
+                mdv,
+                KNOWN_MDV_ATTRIBUTES,
+                "MetaDataVersion",
+                record_warning,
+            )
+            for inc_el in _find_children(mdv, "Include"):
+                _extract_unmapped_attributes(
+                    inc_el,
+                    KNOWN_INCLUDE_ATTRIBUTES,
+                    "Include",
+                    record_warning,
+                )
+        _add_meta_aliases(_parse_aliases(mdv, "MetaDataVersion", record_warning))
+        for proto in _find_children(mdv, "Protocol"):
+            protocol_elems.append(proto)
+        for se in _find_children(mdv, "StudyEventDef"):
+            se_oid = _get_attr(se, "OID")
+            if se_oid:
+                study_event_def_elems[se_oid] = se
+        for cl in _find_children(mdv, "CodeList"):
+            cl_oid = _get_attr(cl, "OID")
+            if cl_oid:
+                codelist_elems[cl_oid] = cl
+        for item in _find_children(mdv, "ItemDef"):
+            item_oid = _get_attr(item, "OID")
+            if item_oid:
+                item_def_elems[item_oid] = item
+        for ig in _find_children(mdv, "ItemGroupDef"):
+            ig_oid = _get_attr(ig, "OID")
+            if ig_oid:
+                item_group_def_elems[ig_oid] = ig
+        for f in _find_children(mdv, "FormDef"):
+            f_oid_key = (_get_attr(f, "OID") or "").strip()
+            if f_oid_key:
+                form_def_by_oid[f_oid_key] = f
+            else:
+                anon_form_defs.append(f)
+        for cond in _find_children(mdv, "ConditionDef"):
+            cond_oid = _get_attr(cond, "OID")
+            if cond_oid:
+                condition_def_elems[cond_oid] = cond
+        for meth in _find_children(mdv, "MethodDef"):
+            meth_oid = _get_attr(meth, "OID")
+            if meth_oid:
+                method_def_elems[meth_oid] = meth
+
+    form_def_elems = list(form_def_by_oid.values()) + anon_form_defs
+    known_form_oids = set(form_def_by_oid.keys())
+
+    condition_form_refs: dict[str, set[str]] = {oid: set() for oid in condition_def_elems}
+    condition_protocol_scoped: set[str] = set()
+    condition_target_vars: dict[str, list[str]] = {oid: [] for oid in condition_def_elems}
+    method_form_refs: dict[str, set[str]] = {oid: set() for oid in method_def_elems}
+    method_target_vars: dict[str, list[str]] = {oid: [] for oid in method_def_elems}
+
+    # 3b. Parse Protocol and StudyEventDef Visit schedules
+    protocol_se_meta: dict[str, dict[str, Any]] = {}
+    protocol_se_order: list[str] = []
+    if protocol_elems:
+        study_event_refs_data: list[dict[str, Any]] = []
+        protocol_desc: str | None = None
+        for proto_elem in protocol_elems:
+            _add_meta_aliases(_parse_aliases(proto_elem, "Protocol", record_warning))
+            if not protocol_desc:
+                protocol_desc = _get_translated_text(_find_first_child(proto_elem, "Description"))
+            se_refs = _find_children(proto_elem, "StudyEventRef")
+            se_refs.sort(key=lambda r: _parse_order(r, 0))
+            for se_idx, se_ref in enumerate(se_refs, 1):
+                se_ref_extra = _extract_unmapped_attributes(
+                    se_ref,
+                    KNOWN_STUDY_EVENT_REF_ATTRIBUTES,
+                    "StudyEventRef",
+                    record_warning,
+                )
+                se_oid = (_get_attr(se_ref, "StudyEventOID") or "").strip()
+                if se_oid and se_oid not in study_event_def_elems:
+                    record_warning(
+                        f"StudyEventRef '{se_oid}' in Protocol was not found in MetaDataVersion."
+                    )
+                order_num = _parse_order(se_ref, se_idx)
+                mand = _normalize_mandatory(_get_attr(se_ref, "Mandatory"))
+                cond_oid = (_get_attr(se_ref, "CollectionExceptionConditionOID") or "").strip()
+                if cond_oid:
+                    if cond_oid in condition_def_elems:
+                        condition_protocol_scoped.add(cond_oid)
+                    else:
+                        record_warning(
+                            f"CollectionExceptionConditionOID '{cond_oid}' on StudyEventRef "
+                            f"'{se_oid}' was not found in MetaDataVersion."
+                        )
+
+                ref_entry: dict[str, Any] = {
+                    "studyEventOid": se_oid,
+                    "orderNumber": order_num,
+                }
+                if mand:
+                    ref_entry["mandatory"] = mand
+                if cond_oid:
+                    ref_entry["collectionExceptionConditionOid"] = cond_oid
+                ref_entry.update(se_ref_extra)
+                study_event_refs_data.append(ref_entry)
+                if se_oid and se_oid not in protocol_se_meta:
+                    protocol_se_order.append(se_oid)
+                    protocol_se_meta[se_oid] = {
+                        "orderNumber": order_num,
+                        **({"mandatory": mand} if mand else {}),
+                    }
+
+        if study_event_refs_data or protocol_desc or not metadata_aliases:
+            proto_payload: dict[str, Any] = {"studyEventRefs": study_event_refs_data}
+            if protocol_desc:
+                proto_payload["description"] = protocol_desc
+            extra_meta["protocol"] = proto_payload
+
+    visits_by_form: dict[str, list[dict[str, Any]]] = {}
+    parsed_visits: list[dict[str, Any]] = []
+    ordered_se_oids = list(protocol_se_order) + [
+        oid for oid in study_event_def_elems if oid not in protocol_se_meta
+    ]
+    for se_oid in ordered_se_oids:
+        se_elem = study_event_def_elems.get(se_oid)
+        if se_elem is None:
+            continue
+        se_extra = _extract_unmapped_attributes(
+            se_elem,
+            KNOWN_STUDY_EVENT_ATTRIBUTES,
+            "StudyEventDef",
+            record_warning,
+        )
+        se_name = (_get_attr(se_elem, "Name") or se_oid).strip()
+        se_repeating = (_get_attr(se_elem, "Repeating") or "No").strip()
+        se_type = (_get_attr(se_elem, "Type") or "Scheduled").strip()
+        se_category = (_get_attr(se_elem, "Category") or "").strip()
+        se_desc = _get_translated_text(_find_first_child(se_elem, "Description"))
+        se_aliases = _parse_aliases(se_elem, "StudyEventDef", record_warning)
+
+        form_refs = _find_children(se_elem, "FormRef")
+        form_refs.sort(key=lambda r: _parse_order(r, 0))
+        visit_forms: list[dict[str, Any]] = []
+        for f_idx, f_ref in enumerate(form_refs, 1):
+            f_ref_extra = _extract_unmapped_attributes(
+                f_ref,
+                KNOWN_FORM_REF_ATTRIBUTES,
+                "FormRef",
+                record_warning,
+            )
+            ref_form_oid = (_get_attr(f_ref, "FormOID") or "").strip()
+            if ref_form_oid and ref_form_oid not in known_form_oids:
+                record_warning(
+                    f"FormRef '{ref_form_oid}' in StudyEventDef '{se_oid}' was not found in MetaDataVersion."
+                )
+            f_order = _parse_order(f_ref, f_idx)
+            f_mand = _normalize_mandatory(_get_attr(f_ref, "Mandatory"))
+            f_cond_oid = (_get_attr(f_ref, "CollectionExceptionConditionOID") or "").strip()
+            if f_cond_oid:
+                if f_cond_oid in condition_def_elems:
+                    if ref_form_oid:
+                        condition_form_refs[f_cond_oid].add(ref_form_oid)
+                else:
+                    record_warning(
+                        f"CollectionExceptionConditionOID '{f_cond_oid}' on FormRef "
+                        f"'{ref_form_oid}' was not found in MetaDataVersion."
+                    )
+
+            vf_entry: dict[str, Any] = {
+                "formOid": ref_form_oid,
+                "orderNumber": f_order,
+            }
+            if f_mand:
+                vf_entry["mandatory"] = f_mand
+            if f_cond_oid:
+                vf_entry["collectionExceptionConditionOid"] = f_cond_oid
+            vf_entry.update(f_ref_extra)
+            visit_forms.append(vf_entry)
+
+            if ref_form_oid:
+                form_visit_entry: dict[str, Any] = {
+                    "oid": se_oid,
+                    "name": se_name,
+                    "type": se_type,
+                    "repeating": se_repeating,
+                    "orderNumber": f_order,
+                }
+                if f_mand:
+                    form_visit_entry["mandatory"] = f_mand
+                if f_cond_oid:
+                    form_visit_entry["collectionExceptionConditionOid"] = f_cond_oid
+                visits_by_form.setdefault(ref_form_oid, []).append(form_visit_entry)
+
+        visit_dict: dict[str, Any] = {
+            "oid": se_oid,
+            "name": se_name,
+            "type": se_type,
+            "repeating": se_repeating,
+            "forms": visit_forms,
+        }
+        if se_category:
+            visit_dict["category"] = se_category
+        if se_desc:
+            visit_dict["description"] = se_desc
+        if se_aliases:
+            visit_dict["aliases"] = [{"context": a.context, "name": a.name} for a in se_aliases]
+        if se_oid in protocol_se_meta:
+            visit_dict.update(protocol_se_meta[se_oid])
+        visit_dict.update(se_extra)
+        parsed_visits.append(visit_dict)
+
+    if parsed_visits:
+        extra_meta["visits"] = parsed_visits
+
+    # 4. Parse CodeLists into Choice collections and CodeList models
+    parsed_codelists: dict[str, list[Choice]] = {}
+    parsed_codelist_models: list[CodeList] = []
+    synthetic_role_codelists: set[str] = set()
+    referenced_item_codelists: set[str] = set()
+    referenced_role_codelists: set[str] = set()
+    for cl_oid, cl_elem in codelist_elems.items():
+        choices: list[Choice] = []
+        cl_extra = _extract_unmapped_attributes(
+            cl_elem,
+            KNOWN_CODELIST_ATTRIBUTES,
+            "CodeList",
+            record_warning,
+            known_imednet=KNOWN_IMEDNET_CODELIST_ATTRIBUTES,
+        )
+        is_synthetic_role = (
+            _get_imednet_attr(cl_elem, "SyntheticRoleCodeList") or ""
+        ).strip().lower() == "yes"
+        if is_synthetic_role:
+            synthetic_role_codelists.add(cl_oid)
+
+        pos_idx = 1
+        for child in cl_elem:
+            child_tag = _local_tag(child).lower()
+            if child_tag in ("codelistitem", "enumerateditem"):
+                coded_val = _get_attr(child, "CodedValue") or ""
+                extra = _extract_unmapped_attributes(
+                    child,
+                    KNOWN_CODELIST_ITEM_ATTRIBUTES,
+                    _local_tag(child),
+                    record_warning,
+                )
+
+                if child_tag == "codelistitem":
+                    decode_elem = _find_first_child(child, "Decode")
+                    choice_text = _get_translated_text(decode_elem) or coded_val
+                else:
+                    choice_text = coded_val
+
+                raw_rank = _get_attr(child, "Rank")
+                rank_val: float | None = None
+                if raw_rank is not None and raw_rank.strip():
+                    try:
+                        rank_val = float(raw_rank.strip())
+                    except ValueError:
+                        record_warning(
+                            f"Invalid numeric Rank '{raw_rank}' on {_local_tag(child)} in CodeList '{cl_oid}'."
+                        )
+
+                choice_aliases = _parse_aliases(child, _local_tag(child), record_warning)
+                pos = _parse_order(child, pos_idx)
+                pos_idx += 1
+
+                choices.append(
+                    Choice(
+                        choiceValue=coded_val,
+                        choiceText=choice_text,
+                        position=pos,
+                        rank=rank_val,
+                        aliases=choice_aliases,
+                        extraAttributes=extra,
+                    )
+                )
+
+        parsed_codelists[cl_oid] = choices
+        if not is_synthetic_role:
+            ext_cl_elem = _find_first_child(cl_elem, "ExternalCodeList")
+            ext_cl_dict: dict[str, str] | None = None
+            if ext_cl_elem is not None:
+                _extract_unmapped_attributes(
+                    ext_cl_elem,
+                    KNOWN_EXTERNAL_CODELIST_ATTRIBUTES,
+                    "ExternalCodeList",
+                    record_warning,
+                )
+                ext_cl_dict = {}
+                for ext_attr in ("Dictionary", "Version", "ref", "href"):
+                    if (aval := _get_attr(ext_cl_elem, ext_attr)) and aval.strip():
+                        ext_cl_dict[ext_attr] = aval.strip()
+
+            parsed_codelist_models.append(
+                CodeList(
+                    oid=cl_oid,
+                    name=(_get_attr(cl_elem, "Name") or cl_oid).strip(),
+                    dataType=(_get_attr(cl_elem, "DataType") or "text").strip(),
+                    sasFormatName=(_get_attr(cl_elem, "SASFormatName") or "").strip() or None,
+                    description=_get_translated_text(_find_first_child(cl_elem, "Description")),
+                    choices=[c.model_copy(deep=True) for c in choices],
+                    externalCodeList=ext_cl_dict,
+                    aliases=_parse_aliases(cl_elem, "CodeList", record_warning),
+                    extraAttributes=cl_extra,
+                )
+            )
+
+    raw_oid_by_var_id: dict[int, str] = {}
+
+    def _build_variable_from_item_ref(
+        item_ref: ET.Element,
+        *,
+        f_oid: str,
+        ig_oid: str | None,
+        inherited_domain: str | None,
+        inherited_sas_dataset: str | None,
+        fallback_seq: int,
+        not_found_context: str,
+        sibling_refs: list[tuple[str, str | None]] | None = None,
+    ) -> Variable | None:
+        it_oid = _get_attr(item_ref, "ItemOID") or ""
+        ref_extra = _extract_unmapped_attributes(
+            item_ref,
+            KNOWN_ITEM_REF_ATTRIBUTES,
+            "ItemRef",
+            record_warning,
+            known_imednet=KNOWN_IMEDNET_ITEM_REF_ATTRIBUTES,
+        )
+
+        it_def = item_def_elems.get(it_oid)
+        if it_def is None:
+            record_warning(
+                f"ItemRef '{it_oid}' {not_found_context} was not found in MetaDataVersion."
+            )
+            return None
+
+        it_extra = _extract_unmapped_attributes(
+            it_def,
+            KNOWN_ITEM_ATTRIBUTES,
+            "ItemDef",
+            record_warning,
+            known_imednet=KNOWN_IMEDNET_ITEM_ATTRIBUTES,
+        )
+        for k, v in ref_extra.items():
+            it_extra.setdefault(k, v)
+
+        if inherited_domain and inherited_domain.strip():
+            it_extra["Domain"] = inherited_domain.strip()
+        if inherited_sas_dataset and inherited_sas_dataset.strip():
+            it_extra["SASDatasetName"] = inherited_sas_dataset.strip()
+
+        it_extra.update(_extract_item_sdtm_attributes(it_def, record_warning))
+
+        if (ident_val := _get_imednet_attr(it_def, "Identifier")) is not None and ident_val.strip():
+            it_extra["identifier"] = ident_val.strip()
+        if (
+            branch_val := _get_imednet_attr(it_def, "BranchingLogic")
+        ) is not None and branch_val.strip():
+            it_extra["branchingLogic"] = branch_val
+        if (calc_val := _get_imednet_attr(it_def, "Calculation")) is not None and calc_val.strip():
+            it_extra["calculation"] = calc_val
+
+        item_units, range_checks = _extract_item_units_and_ranges(
+            it_def,
+            it_oid,
+            measurement_units_by_oid,
+            record_warning,
+        )
+        if item_units:
+            it_extra["measurementUnits"] = item_units
+        if range_checks:
+            it_extra["rangeChecks"] = range_checks
+
+        var_name = _resolve_variable_name(
+            it_def,
+            it_oid,
+            f_oid,
+            ig_oid,
+            sibling_refs=sibling_refs,
+            item_def_elems=item_def_elems,
+        )
+        raw_item_oid = (_get_attr(it_def, "OID") or it_oid).strip()
+
+        method_oid = (_get_attr(item_ref, "MethodOID") or "").strip()
+        if method_oid:
+            it_extra["methodOid"] = method_oid
+            if method_oid in method_def_elems:
+                if f_oid:
+                    method_form_refs[method_oid].add(f_oid)
+                method_target_vars[method_oid].append(var_name)
+            else:
+                record_warning(
+                    f"MethodOID '{method_oid}' on ItemRef '{it_oid}' was not found in MetaDataVersion."
+                )
+
+        role_val = (_get_attr(item_ref, "Role") or "").strip()
+        if role_val:
+            it_extra["Role"] = role_val
+        role_cl_oid = (_get_attr(item_ref, "RoleCodeListOID") or "").strip()
+        if role_cl_oid:
+            it_extra["RoleCodeListOID"] = role_cl_oid
+            if role_cl_oid in parsed_codelists:
+                referenced_role_codelists.add(role_cl_oid)
+            else:
+                record_warning(
+                    f"RoleCodeListOID '{role_cl_oid}' on ItemRef '{it_oid}' "
+                    "was not found in MetaDataVersion."
+                )
+
+        cond_oid = (_get_attr(item_ref, "CollectionExceptionConditionOID") or "").strip()
+        if cond_oid:
+            it_extra["collectionExceptionConditionOid"] = cond_oid
+            if cond_oid in condition_def_elems:
+                if f_oid:
+                    condition_form_refs[cond_oid].add(f_oid)
+                condition_target_vars[cond_oid].append(var_name)
+            else:
+                record_warning(
+                    f"CollectionExceptionConditionOID '{cond_oid}' on ItemRef '{it_oid}' "
+                    "was not found in MetaDataVersion."
+                )
+
+        q_elem = _find_first_child(it_def, "Question")
+        desc_elem = _find_first_child(it_def, "Description")
+        var_label = (
+            _get_translated_text(q_elem)
+            or _get_translated_text(desc_elem)
+            or _get_attr(it_def, "Name")
+        )
+
+        seq = _parse_order(item_ref, fallback_seq)
+
+        req_policy = _get_imednet_attr(item_ref, "RequiredPolicy")
+        mand_val = _get_attr(item_ref, "Mandatory")
+        req: str | None = None
+        if req_policy and req_policy.strip():
+            req = req_policy.strip()
+        elif mand_val:
+            req = _normalize_mandatory(mand_val)
+
+        raw_datatype = _get_attr(it_def, "DataType")
+        if raw_datatype and raw_datatype.strip().lower() in _PRESERVED_ODM_RAW_DATA_TYPES:
+            it_extra["odmDataType"] = raw_datatype.strip()
+        control_type = _get_attr(it_def, "ControlType") or _get_attr(item_ref, "ControlType")
+        imednet_var_type = _get_imednet_attr(it_def, "VariableType")
+
+        cl_ref = _find_first_child(it_def, "CodeListRef")
+        var_choices: list[Choice] = []
+        var_codelist_oid: str | None = None
+        if cl_ref is not None:
+            cl_oid = (_get_attr(cl_ref, "CodeListOID") or "").strip()
+            if cl_oid in parsed_codelists:
+                var_codelist_oid = cl_oid
+                referenced_item_codelists.add(cl_oid)
+                var_choices = [c.model_copy(deep=True) for c in parsed_codelists[cl_oid]]
+            else:
+                record_warning(
+                    f"CodeListRef '{cl_oid}' on item '{it_oid}' was not found in MetaDataVersion."
+                )
+
+        var_type = _map_datatype(
+            raw_datatype,
+            it_oid,
+            has_choices=bool(var_choices),
+            control_type=control_type,
+            record_warning=record_warning,
+            imednet_variable_type=imednet_var_type,
+        )
+        var_aliases = _parse_aliases(it_def, "ItemDef", record_warning)
+
+        built_var = Variable(
+            variableName=var_name,
+            label=var_label,
+            variableType=var_type,
+            sequence=seq,
+            required=req,
+            format=_get_attr(it_def, "Length") or _get_imednet_attr(it_def, "Format"),
+            precision=_get_attr(it_def, "SignificantDigits")
+            or _get_imednet_attr(it_def, "Precision"),
+            codeListOid=var_codelist_oid,
+            choices=var_choices,
+            aliases=var_aliases,
+            extraAttributes=it_extra,
+        )
+        if raw_item_oid:
+            raw_oid_by_var_id[id(built_var)] = raw_item_oid
+        return built_var
+
+    # 5. Parse Forms and nested ItemGroups/Items
+    forms: list[Form] = []
+    forms_by_oid: dict[str, Form] = {}
+    referenced_ig_oids: set[str] = set()
+
+    for form_elem in form_def_elems:
+        f_oid = _get_attr(form_elem, "OID") or ""
+        f_name = _get_attr(form_elem, "Name") or f_oid
+        f_type = normalize_form_type(_get_attr(form_elem, "FormType"), default="Subject")
+        raw_form_id = _get_imednet_attr(form_elem, "FormId")
+        f_id = normalize_form_id(raw_form_id, form_key=f_oid)
+        f_extra = _extract_unmapped_attributes(
+            form_elem,
+            KNOWN_FORM_ATTRIBUTES,
+            "FormDef",
+            record_warning,
+            known_imednet=KNOWN_IMEDNET_FORM_ATTRIBUTES,
+        )
+        if (repeating := _get_attr(form_elem, "Repeating")) and repeating.strip().lower() == "yes":
+            f_extra.setdefault("repeating", repeating.strip())
+        if (f_comment := _get_attr(form_elem, "Comment")) and f_comment.strip():
+            f_extra.setdefault("comment", f_comment.strip())
+        if f_desc := _get_translated_text(_find_first_child(form_elem, "Description")):
+            f_extra.setdefault("description", f_desc)
+        if f_oid in visits_by_form:
+            f_extra["visits"] = visits_by_form[f_oid]
+
+        form_aliases = _parse_aliases(form_elem, "FormDef", record_warning)
+        variables: list[Variable] = []
+        seen_form_var_names: set[str] = set()
+        form_item_groups: list[ItemGroup] = []
+        var_seq = 1
+
+        ig_refs = _find_children(form_elem, "ItemGroupRef")
+        ig_refs.sort(key=lambda r: _parse_order(r, 0))
+        direct_item_refs = _find_children(form_elem, "ItemRef")
+        if direct_item_refs:
+            direct_item_refs.sort(key=lambda r: _parse_order(r, 0))
+
+        form_sibling_refs: list[tuple[str, str | None]] = []
+        for ig_ref in ig_refs:
+            ig_oid_preview = _get_attr(ig_ref, "ItemGroupOID") or ""
+            ig_def_preview = item_group_def_elems.get(ig_oid_preview)
+            if ig_def_preview is not None:
+                for ir in _find_children(ig_def_preview, "ItemRef"):
+                    form_sibling_refs.append((_get_attr(ir, "ItemOID") or "", ig_oid_preview))
+        for ir in direct_item_refs:
+            form_sibling_refs.append((_get_attr(ir, "ItemOID") or "", None))
+
+        for ig_idx, ig_ref in enumerate(ig_refs, 1):
+            ig_oid = (_get_attr(ig_ref, "ItemGroupOID") or "").strip()
+            if ig_oid:
+                referenced_ig_oids.add(ig_oid)
+            ig_ref_extra = _extract_unmapped_attributes(
+                ig_ref,
+                KNOWN_ITEM_GROUP_REF_ATTRIBUTES,
+                "ItemGroupRef",
+                record_warning,
+            )
+            ig_cond_oid = (_get_attr(ig_ref, "CollectionExceptionConditionOID") or "").strip()
+            if ig_cond_oid:
+                f_extra.setdefault("collectionExceptionConditionOid", ig_cond_oid)
+                if ig_cond_oid in condition_def_elems:
+                    if f_oid:
+                        condition_form_refs[ig_cond_oid].add(f_oid)
+                else:
+                    record_warning(
+                        f"CollectionExceptionConditionOID '{ig_cond_oid}' on ItemGroupRef "
+                        f"'{ig_oid}' was not found in MetaDataVersion."
+                    )
+
+            ig_def = item_group_def_elems.get(ig_oid)
+            if ig_def is None:
+                record_warning(
+                    f"ItemGroupRef '{ig_oid}' referenced in form '{f_oid}' was not found in MetaDataVersion."
+                )
+                continue
+
+            if ig_oid and ig_oid != f"IG_{f_oid}" and "itemGroupOID" not in f_extra:
+                f_extra["itemGroupOID"] = ig_oid
+
+            ig_extra = _extract_unmapped_attributes(
+                ig_def,
+                KNOWN_ITEM_GROUP_ATTRIBUTES,
+                "ItemGroupDef",
+                record_warning,
+            )
+            for k, v in ig_extra.items():
+                if k not in f_extra:
+                    f_extra[k] = v
+
+            ig_domain = _get_attr(ig_def, "Domain")
+            ig_sas_dataset = _get_attr(ig_def, "SASDatasetName")
+            ig_origin = _get_attr(ig_def, "Origin")
+            ig_role = _get_attr(ig_def, "Role")
+            ig_purpose = _get_attr(ig_def, "Purpose")
+            ig_comment = _get_attr(ig_def, "Comment")
+            ig_desc = _get_translated_text(_find_first_child(ig_def, "Description"))
+            ig_aliases = _parse_aliases(ig_def, "ItemGroupDef", record_warning)
+
+            if ig_domain and ig_domain.strip() and "Domain" not in f_extra:
+                f_extra["Domain"] = ig_domain.strip()
+            if ig_sas_dataset and ig_sas_dataset.strip() and "SASDatasetName" not in f_extra:
+                f_extra["SASDatasetName"] = ig_sas_dataset.strip()
+            if ig_purpose and ig_purpose.strip() and "Purpose" not in f_extra:
+                f_extra["Purpose"] = ig_purpose.strip()
+
+            item_refs = _find_children(ig_def, "ItemRef")
+            item_refs.sort(key=lambda r: _parse_order(r, 0))
+
+            ig_variables: list[Variable] = []
+            ig_var_seq = 1
+            for item_ref in item_refs:
+                parsed_var = _build_variable_from_item_ref(
+                    item_ref,
+                    f_oid=f_oid,
+                    ig_oid=ig_oid,
+                    inherited_domain=ig_domain,
+                    inherited_sas_dataset=ig_sas_dataset,
+                    fallback_seq=ig_var_seq,
+                    not_found_context=f"in ItemGroup '{ig_oid}'",
+                    sibling_refs=form_sibling_refs,
+                )
+                if parsed_var is not None:
+                    ig_variables.append(parsed_var)
+                    ig_var_seq += 1
+                    if parsed_var.variableName not in seen_form_var_names:
+                        seen_form_var_names.add(parsed_var.variableName)
+                        form_var = parsed_var.model_copy(deep=True)
+                        if id(parsed_var) in raw_oid_by_var_id:
+                            raw_oid_by_var_id[id(form_var)] = raw_oid_by_var_id[id(parsed_var)]
+                        variables.append(form_var)
+                        var_seq += 1
+
+            merged_ig_extra = dict(ig_extra)
+            for rk, rv in ig_ref_extra.items():
+                merged_ig_extra.setdefault(rk, rv)
+
+            form_item_groups.append(
+                ItemGroup(
+                    oid=ig_oid,
+                    name=(_get_attr(ig_def, "Name") or ig_oid).strip(),
+                    repeating=_get_attr(ig_def, "Repeating") or "No",  # type: ignore[arg-type]
+                    isReferenceData=_get_attr(ig_def, "IsReferenceData"),  # type: ignore[arg-type]
+                    mandatory=_get_attr(ig_ref, "Mandatory") or "No",  # type: ignore[arg-type]
+                    orderNumber=_parse_order(ig_ref, ig_idx),
+                    sasDatasetName=(
+                        ig_sas_dataset.strip()
+                        if ig_sas_dataset and ig_sas_dataset.strip()
+                        else None
+                    ),
+                    domain=ig_domain.strip() if ig_domain and ig_domain.strip() else None,
+                    origin=ig_origin.strip() if ig_origin and ig_origin.strip() else None,
+                    role=ig_role.strip() if ig_role and ig_role.strip() else None,
+                    purpose=ig_purpose.strip() if ig_purpose and ig_purpose.strip() else None,
+                    comment=ig_comment.strip() if ig_comment and ig_comment.strip() else None,
+                    description=ig_desc,
+                    collectionExceptionConditionOid=ig_cond_oid or None,
+                    variables=ig_variables,
+                    aliases=ig_aliases,
+                    extraAttributes=merged_ig_extra,
+                )
+            )
+
+        if direct_item_refs:
+            for item_ref in direct_item_refs:
+                parsed_var = _build_variable_from_item_ref(
+                    item_ref,
+                    f_oid=f_oid,
+                    ig_oid=None,
+                    inherited_domain=f_extra.get("Domain"),
+                    inherited_sas_dataset=f_extra.get("SASDatasetName"),
+                    fallback_seq=var_seq,
+                    not_found_context=f"on Form '{f_oid}'",
+                    sibling_refs=form_sibling_refs,
+                )
+                if parsed_var is not None and parsed_var.variableName not in seen_form_var_names:
+                    seen_form_var_names.add(parsed_var.variableName)
+                    variables.append(parsed_var)
+                    var_seq += 1
+
+        form = Form(
+            formKey=f_oid,
+            formName=f_name,
+            formId=f_id,
+            formType=f_type,
+            variables=variables,
+            itemGroups=form_item_groups,
+            aliases=form_aliases,
+            extraAttributes=f_extra,
+        )
+        forms.append(form)
+        if f_oid:
+            forms_by_oid[f_oid] = form
+
+    if forms and raw_oid_by_var_id:
+        from ..emit import _allocate_item_oids
+
+        sorted_loaded_forms = sorted(forms, key=lambda f: f.formKey or "")
+        sorted_vars_by_f, default_oid_by_occ, _ = _allocate_item_oids(sorted_loaded_forms)
+        for f_idx, loaded_vars in enumerate(sorted_vars_by_f):
+            default_oid_by_name: dict[str, str] = {}
+            for v_idx, loaded_var in enumerate(loaded_vars):
+                raw_oid_val = raw_oid_by_var_id.get(id(loaded_var))
+                default_oid_val = default_oid_by_occ.get((f_idx, v_idx))
+                if default_oid_val:
+                    default_oid_by_name[loaded_var.variableName] = default_oid_val
+                if raw_oid_val and raw_oid_val != default_oid_val:
+                    loaded_var.extraAttributes.setdefault("itemOID", raw_oid_val)
+            for ig in sorted_loaded_forms[f_idx].itemGroups:
+                for ig_var in ig.variables:
+                    raw_ig_var_oid = raw_oid_by_var_id.get(id(ig_var))
+                    def_oid = default_oid_by_name.get(ig_var.variableName)
+                    if raw_ig_var_oid and raw_ig_var_oid != def_oid:
+                        ig_var.extraAttributes.setdefault("itemOID", raw_ig_var_oid)
+
+    # 5a-ref. Parse standalone ReferenceData / unreferenced ItemGroupDefs
+    reference_item_groups: list[ItemGroup] = []
+    for ig_oid, ig_def in item_group_def_elems.items():
+        if ig_oid in referenced_ig_oids:
+            continue
+        ig_extra = _extract_unmapped_attributes(
+            ig_def,
+            KNOWN_ITEM_GROUP_ATTRIBUTES,
+            "ItemGroupDef",
+            record_warning,
+        )
+        ig_domain = _get_attr(ig_def, "Domain")
+        ig_sas_dataset = _get_attr(ig_def, "SASDatasetName")
+        ig_origin = _get_attr(ig_def, "Origin")
+        ig_role = _get_attr(ig_def, "Role")
+        ig_purpose = _get_attr(ig_def, "Purpose")
+        ig_comment = _get_attr(ig_def, "Comment")
+        ig_desc = _get_translated_text(_find_first_child(ig_def, "Description"))
+        ig_aliases = _parse_aliases(ig_def, "ItemGroupDef", record_warning)
+
+        item_refs = _find_children(ig_def, "ItemRef")
+        item_refs.sort(key=lambda r: _parse_order(r, 0))
+        ref_sibling_refs: list[tuple[str, str | None]] = [
+            (_get_attr(ir, "ItemOID") or "", ig_oid) for ir in item_refs
+        ]
+        ref_vars: list[Variable] = []
+        ref_seq = 1
+        for item_ref in item_refs:
+            parsed_ref_var = _build_variable_from_item_ref(
+                item_ref,
+                f_oid="",
+                ig_oid=ig_oid,
+                inherited_domain=ig_domain,
+                inherited_sas_dataset=ig_sas_dataset,
+                fallback_seq=ref_seq,
+                not_found_context=f"in ReferenceData ItemGroup '{ig_oid}'",
+                sibling_refs=ref_sibling_refs,
+            )
+            if parsed_ref_var is not None:
+                raw_ref_oid = raw_oid_by_var_id.get(id(parsed_ref_var))
+                if raw_ref_oid and raw_ref_oid != parsed_ref_var.variableName:
+                    parsed_ref_var.extraAttributes.setdefault("itemOID", raw_ref_oid)
+                ref_vars.append(parsed_ref_var)
+                ref_seq += 1
+
+        reference_item_groups.append(
+            ItemGroup(
+                oid=ig_oid,
+                name=(_get_attr(ig_def, "Name") or ig_oid).strip(),
+                repeating=_get_attr(ig_def, "Repeating") or "No",  # type: ignore[arg-type]
+                isReferenceData=_get_attr(ig_def, "IsReferenceData"),  # type: ignore[arg-type]
+                mandatory=None,
+                orderNumber=None,
+                sasDatasetName=(
+                    ig_sas_dataset.strip() if ig_sas_dataset and ig_sas_dataset.strip() else None
+                ),
+                domain=ig_domain.strip() if ig_domain and ig_domain.strip() else None,
+                origin=ig_origin.strip() if ig_origin and ig_origin.strip() else None,
+                role=ig_role.strip() if ig_role and ig_role.strip() else None,
+                purpose=ig_purpose.strip() if ig_purpose and ig_purpose.strip() else None,
+                comment=ig_comment.strip() if ig_comment and ig_comment.strip() else None,
+                description=ig_desc,
+                collectionExceptionConditionOid=None,
+                variables=ref_vars,
+                aliases=ig_aliases,
+                extraAttributes=ig_extra,
+            )
+        )
+
+    standalone_role_cls: list[dict[str, Any]] = []
+    for rcl_oid in referenced_role_codelists:
+        if rcl_oid in referenced_item_codelists or rcl_oid in synthetic_role_codelists:
+            continue
+        rcl_elem = codelist_elems.get(rcl_oid)
+        if rcl_elem is None:
+            continue
+        standalone_role_cls.append(
+            {
+                "oid": rcl_oid,
+                "name": (_get_attr(rcl_elem, "Name") or rcl_oid).strip(),
+                "dataType": (_get_attr(rcl_elem, "DataType") or "text").strip(),
+                "items": [
+                    {
+                        "choiceValue": c.choiceValue,
+                        "choiceText": c.choiceText,
+                        "position": c.position,
+                    }
+                    for c in parsed_codelists.get(rcl_oid, [])
+                ],
+            }
+        )
+    if standalone_role_cls:
+        extra_meta["roleCodeLists"] = standalone_role_cls
+
+    # 5b. Map ConditionDef and MethodDef elements into BusinessLogicRule entries
+    unassigned_logic: list[BusinessLogicRule] = []
+    rule_seq = 1
+
+    for cond_oid, cond_elem in condition_def_elems.items():
+        if (_get_imednet_attr(cond_elem, "RuleSource") or "").strip().lower() == "imednet":
+            container_form, rule = _parse_imednet_condition_rule(
+                cond_elem,
+                rule_seq,
+                no_raw_xml,
+                record_warning,
+            )
+            rule_seq += 1
+            if container_form and container_form in forms_by_oid:
+                forms_by_oid[container_form].businessLogic.append(rule)
+            else:
+                unassigned_logic.append(rule)
+            continue
+
+        rule = _parse_formal_rule_element(
+            cond_elem,
+            "ConditionDef",
+            rule_seq,
+            condition_form_refs.get(cond_oid, set()),
+            cond_oid in condition_protocol_scoped,
+            condition_target_vars.get(cond_oid, []),
+            no_raw_xml,
+            record_warning,
+        )
+        rule_seq += 1
+        if rule.form and rule.form in forms_by_oid:
+            forms_by_oid[rule.form].businessLogic.append(rule)
+        else:
+            unassigned_logic.append(rule)
+
+    for meth_oid, meth_elem in method_def_elems.items():
+        rule = _parse_formal_rule_element(
+            meth_elem,
+            "MethodDef",
+            rule_seq,
+            method_form_refs.get(meth_oid, set()),
+            False,
+            method_target_vars.get(meth_oid, []),
+            no_raw_xml,
+            record_warning,
+        )
+        rule_seq += 1
+        if rule.form and rule.form in forms_by_oid:
+            forms_by_oid[rule.form].businessLogic.append(rule)
+        else:
+            unassigned_logic.append(rule)
+
+    # 6. Build Metadata envelope
+    metadata = Metadata.create(
+        study_key=effective_study_key,
+        source="cdisc_odm",
+        validation_warnings=warnings,
+        aliases=metadata_aliases,
+        extraAttributes=extra_meta,
+    )
+
+    return DataDictionary(
+        metadata=metadata,
+        forms=forms,
+        referenceItemGroups=reference_item_groups,
+        codeLists=parsed_codelist_models,
+        unassignedBusinessLogic=unassigned_logic,
     )
 
 
@@ -1011,667 +2027,15 @@ def load_from_cdisc_odm(
     if study_measurement_units:
         extra_meta["measurementUnits"] = study_measurement_units
 
-    if not mdv_elements:
-        record_warning("No 'MetaDataVersion' element found in ODM document.")
-        metadata = Metadata.create(
-            study_key=effective_study_key,
-            source="cdisc_odm",
-            validation_warnings=warnings,
-            extraAttributes=extra_meta,
-        )
-        return DataDictionary(metadata=metadata, forms=[])
-
-    # Index definitions across MetaDataVersion elements
-    codelist_elems: dict[str, ET.Element] = {}
-    item_def_elems: dict[str, ET.Element] = {}
-    item_group_def_elems: dict[str, ET.Element] = {}
-    form_def_elems: list[ET.Element] = []
-    study_event_def_elems: dict[str, ET.Element] = {}
-    protocol_elems: list[ET.Element] = []
-    condition_def_elems: dict[str, ET.Element] = {}
-    method_def_elems: dict[str, ET.Element] = {}
-
-    for mdv in mdv_elements:
-        for proto in _find_children(mdv, "Protocol"):
-            protocol_elems.append(proto)
-        for se in _find_children(mdv, "StudyEventDef"):
-            se_oid = _get_attr(se, "OID")
-            if se_oid:
-                study_event_def_elems[se_oid] = se
-        for cl in _find_children(mdv, "CodeList"):
-            cl_oid = _get_attr(cl, "OID")
-            if cl_oid:
-                codelist_elems[cl_oid] = cl
-        for item in _find_children(mdv, "ItemDef"):
-            item_oid = _get_attr(item, "OID")
-            if item_oid:
-                item_def_elems[item_oid] = item
-        for ig in _find_children(mdv, "ItemGroupDef"):
-            ig_oid = _get_attr(ig, "OID")
-            if ig_oid:
-                item_group_def_elems[ig_oid] = ig
-        for f in _find_children(mdv, "FormDef"):
-            form_def_elems.append(f)
-        for cond in _find_children(mdv, "ConditionDef"):
-            cond_oid = _get_attr(cond, "OID")
-            if cond_oid:
-                condition_def_elems[cond_oid] = cond
-        for meth in _find_children(mdv, "MethodDef"):
-            meth_oid = _get_attr(meth, "OID")
-            if meth_oid:
-                method_def_elems[meth_oid] = meth
-
-    known_form_oids = {oid for f in form_def_elems if (oid := (_get_attr(f, "OID") or "").strip())}
-
-    condition_form_refs: dict[str, set[str]] = {oid: set() for oid in condition_def_elems}
-    condition_protocol_scoped: set[str] = set()
-    condition_target_vars: dict[str, list[str]] = {oid: [] for oid in condition_def_elems}
-    method_form_refs: dict[str, set[str]] = {oid: set() for oid in method_def_elems}
-    method_target_vars: dict[str, list[str]] = {oid: [] for oid in method_def_elems}
-
-    # 3b. Parse Protocol and StudyEventDef Visit schedules
-    protocol_se_meta: dict[str, dict[str, Any]] = {}
-    protocol_se_order: list[str] = []
-    if protocol_elems:
-        study_event_refs_data: list[dict[str, Any]] = []
-        protocol_desc: str | None = None
-        for proto_elem in protocol_elems:
-            if not protocol_desc:
-                protocol_desc = _get_translated_text(_find_first_child(proto_elem, "Description"))
-            se_refs = _find_children(proto_elem, "StudyEventRef")
-            se_refs.sort(key=lambda r: _parse_order(r, 0))
-            for se_idx, se_ref in enumerate(se_refs, 1):
-                se_ref_extra = _extract_unmapped_attributes(
-                    se_ref,
-                    KNOWN_STUDY_EVENT_REF_ATTRIBUTES,
-                    "StudyEventRef",
-                    record_warning,
-                )
-                se_oid = (_get_attr(se_ref, "StudyEventOID") or "").strip()
-                if se_oid and se_oid not in study_event_def_elems:
-                    record_warning(
-                        f"StudyEventRef '{se_oid}' in Protocol was not found in MetaDataVersion."
-                    )
-                order_num = _parse_order(se_ref, se_idx)
-                mand = _normalize_mandatory(_get_attr(se_ref, "Mandatory"))
-                cond_oid = (_get_attr(se_ref, "CollectionExceptionConditionOID") or "").strip()
-                if cond_oid:
-                    if cond_oid in condition_def_elems:
-                        condition_protocol_scoped.add(cond_oid)
-                    else:
-                        record_warning(
-                            f"CollectionExceptionConditionOID '{cond_oid}' on StudyEventRef "
-                            f"'{se_oid}' was not found in MetaDataVersion."
-                        )
-
-                ref_entry: dict[str, Any] = {
-                    "studyEventOid": se_oid,
-                    "orderNumber": order_num,
-                }
-                if mand:
-                    ref_entry["mandatory"] = mand
-                if cond_oid:
-                    ref_entry["collectionExceptionConditionOid"] = cond_oid
-                ref_entry.update(se_ref_extra)
-                study_event_refs_data.append(ref_entry)
-                if se_oid and se_oid not in protocol_se_meta:
-                    protocol_se_order.append(se_oid)
-                    protocol_se_meta[se_oid] = {
-                        "orderNumber": order_num,
-                        **({"mandatory": mand} if mand else {}),
-                    }
-
-        proto_payload: dict[str, Any] = {"studyEventRefs": study_event_refs_data}
-        if protocol_desc:
-            proto_payload["description"] = protocol_desc
-        extra_meta["protocol"] = proto_payload
-
-    visits_by_form: dict[str, list[dict[str, Any]]] = {}
-    parsed_visits: list[dict[str, Any]] = []
-    ordered_se_oids = list(protocol_se_order) + [
-        oid for oid in study_event_def_elems if oid not in protocol_se_meta
-    ]
-    for se_oid in ordered_se_oids:
-        se_elem = study_event_def_elems.get(se_oid)
-        if se_elem is None:
-            continue
-        se_extra = _extract_unmapped_attributes(
-            se_elem,
-            KNOWN_STUDY_EVENT_ATTRIBUTES,
-            "StudyEventDef",
-            record_warning,
-        )
-        se_name = (_get_attr(se_elem, "Name") or se_oid).strip()
-        se_repeating = (_get_attr(se_elem, "Repeating") or "No").strip()
-        se_type = (_get_attr(se_elem, "Type") or "Scheduled").strip()
-        se_category = (_get_attr(se_elem, "Category") or "").strip()
-        se_desc = _get_translated_text(_find_first_child(se_elem, "Description"))
-
-        form_refs = _find_children(se_elem, "FormRef")
-        form_refs.sort(key=lambda r: _parse_order(r, 0))
-        visit_forms: list[dict[str, Any]] = []
-        for f_idx, f_ref in enumerate(form_refs, 1):
-            f_ref_extra = _extract_unmapped_attributes(
-                f_ref,
-                KNOWN_FORM_REF_ATTRIBUTES,
-                "FormRef",
-                record_warning,
-            )
-            ref_form_oid = (_get_attr(f_ref, "FormOID") or "").strip()
-            if ref_form_oid and ref_form_oid not in known_form_oids:
-                record_warning(
-                    f"FormRef '{ref_form_oid}' in StudyEventDef '{se_oid}' was not found in MetaDataVersion."
-                )
-            f_order = _parse_order(f_ref, f_idx)
-            f_mand = _normalize_mandatory(_get_attr(f_ref, "Mandatory"))
-            f_cond_oid = (_get_attr(f_ref, "CollectionExceptionConditionOID") or "").strip()
-            if f_cond_oid:
-                if f_cond_oid in condition_def_elems:
-                    if ref_form_oid:
-                        condition_form_refs[f_cond_oid].add(ref_form_oid)
-                else:
-                    record_warning(
-                        f"CollectionExceptionConditionOID '{f_cond_oid}' on FormRef "
-                        f"'{ref_form_oid}' was not found in MetaDataVersion."
-                    )
-
-            vf_entry: dict[str, Any] = {
-                "formOid": ref_form_oid,
-                "orderNumber": f_order,
-            }
-            if f_mand:
-                vf_entry["mandatory"] = f_mand
-            if f_cond_oid:
-                vf_entry["collectionExceptionConditionOid"] = f_cond_oid
-            vf_entry.update(f_ref_extra)
-            visit_forms.append(vf_entry)
-
-            if ref_form_oid:
-                form_visit_entry: dict[str, Any] = {
-                    "oid": se_oid,
-                    "name": se_name,
-                    "type": se_type,
-                    "repeating": se_repeating,
-                    "orderNumber": f_order,
-                }
-                if f_mand:
-                    form_visit_entry["mandatory"] = f_mand
-                if f_cond_oid:
-                    form_visit_entry["collectionExceptionConditionOid"] = f_cond_oid
-                visits_by_form.setdefault(ref_form_oid, []).append(form_visit_entry)
-
-        visit_dict: dict[str, Any] = {
-            "oid": se_oid,
-            "name": se_name,
-            "type": se_type,
-            "repeating": se_repeating,
-            "forms": visit_forms,
-        }
-        if se_category:
-            visit_dict["category"] = se_category
-        if se_desc:
-            visit_dict["description"] = se_desc
-        if se_oid in protocol_se_meta:
-            visit_dict.update(protocol_se_meta[se_oid])
-        visit_dict.update(se_extra)
-        parsed_visits.append(visit_dict)
-
-    if parsed_visits:
-        extra_meta["visits"] = parsed_visits
-
-    # 4. Parse CodeLists into Choice collections
-    parsed_codelists: dict[str, list[Choice]] = {}
-    synthetic_role_codelists: set[str] = set()
-    referenced_item_codelists: set[str] = set()
-    referenced_role_codelists: set[str] = set()
-    for cl_oid, cl_elem in codelist_elems.items():
-        choices: list[Choice] = []
-        _extract_unmapped_attributes(
-            cl_elem,
-            KNOWN_CODELIST_ATTRIBUTES,
-            "CodeList",
-            record_warning,
-            known_imednet=KNOWN_IMEDNET_CODELIST_ATTRIBUTES,
-        )
-        if (_get_imednet_attr(cl_elem, "SyntheticRoleCodeList") or "").strip().lower() == "yes":
-            synthetic_role_codelists.add(cl_oid)
-
-        pos_idx = 1
-        for child in cl_elem:
-            child_tag = _local_tag(child).lower()
-            if child_tag in ("codelistitem", "enumerateditem"):
-                coded_val = _get_attr(child, "CodedValue") or ""
-                extra = _extract_unmapped_attributes(
-                    child,
-                    KNOWN_CODELIST_ITEM_ATTRIBUTES,
-                    "CodeListItem",
-                    record_warning,
-                )
-
-                if child_tag == "codelistitem":
-                    decode_elem = _find_first_child(child, "Decode")
-                    choice_text = _get_translated_text(decode_elem) or coded_val
-                else:
-                    choice_text = coded_val
-
-                pos = _parse_order(child, pos_idx)
-                pos_idx += 1
-
-                choices.append(
-                    Choice(
-                        choiceValue=coded_val,
-                        choiceText=choice_text,
-                        position=pos,
-                        extraAttributes=extra,
-                    )
-                )
-
-        parsed_codelists[cl_oid] = choices
-
-    def _build_variable_from_item_ref(
-        item_ref: ET.Element,
-        *,
-        f_oid: str,
-        ig_oid: str | None,
-        inherited_domain: str | None,
-        inherited_sas_dataset: str | None,
-        fallback_seq: int,
-        not_found_context: str,
-        sibling_refs: list[tuple[str, str | None]] | None = None,
-    ) -> Variable | None:
-        it_oid = _get_attr(item_ref, "ItemOID") or ""
-        ref_extra = _extract_unmapped_attributes(
-            item_ref,
-            KNOWN_ITEM_REF_ATTRIBUTES,
-            "ItemRef",
-            record_warning,
-            known_imednet=KNOWN_IMEDNET_ITEM_REF_ATTRIBUTES,
-        )
-
-        it_def = item_def_elems.get(it_oid)
-        if it_def is None:
-            record_warning(
-                f"ItemRef '{it_oid}' {not_found_context} was not found in MetaDataVersion."
-            )
-            return None
-
-        it_extra = _extract_unmapped_attributes(
-            it_def,
-            KNOWN_ITEM_ATTRIBUTES,
-            "ItemDef",
-            record_warning,
-            known_imednet=KNOWN_IMEDNET_ITEM_ATTRIBUTES,
-        )
-        for k, v in ref_extra.items():
-            it_extra.setdefault(k, v)
-
-        if inherited_domain and inherited_domain.strip():
-            it_extra["Domain"] = inherited_domain.strip()
-        if inherited_sas_dataset and inherited_sas_dataset.strip():
-            it_extra["SASDatasetName"] = inherited_sas_dataset.strip()
-
-        it_extra.update(_extract_item_sdtm_attributes(it_def, record_warning))
-
-        item_units, range_checks = _extract_item_units_and_ranges(
-            it_def,
-            it_oid,
-            measurement_units_by_oid,
-            record_warning,
-        )
-        if item_units:
-            it_extra["measurementUnits"] = item_units
-        if range_checks:
-            it_extra["rangeChecks"] = range_checks
-
-        var_name = _resolve_variable_name(
-            it_def,
-            it_oid,
-            f_oid,
-            ig_oid,
-            sibling_refs=sibling_refs,
-            item_def_elems=item_def_elems,
-        )
-        raw_item_oid = (_get_attr(it_def, "OID") or it_oid).strip()
-
-        method_oid = (_get_attr(item_ref, "MethodOID") or "").strip()
-        if method_oid:
-            it_extra["methodOid"] = method_oid
-            if method_oid in method_def_elems:
-                if f_oid:
-                    method_form_refs[method_oid].add(f_oid)
-                method_target_vars[method_oid].append(var_name)
-            else:
-                record_warning(
-                    f"MethodOID '{method_oid}' on ItemRef '{it_oid}' was not found in MetaDataVersion."
-                )
-
-        role_val = (_get_attr(item_ref, "Role") or "").strip()
-        if role_val:
-            it_extra["Role"] = role_val
-        role_cl_oid = (_get_attr(item_ref, "RoleCodeListOID") or "").strip()
-        if role_cl_oid:
-            it_extra["RoleCodeListOID"] = role_cl_oid
-            if role_cl_oid in parsed_codelists:
-                referenced_role_codelists.add(role_cl_oid)
-            else:
-                record_warning(
-                    f"RoleCodeListOID '{role_cl_oid}' on ItemRef '{it_oid}' "
-                    "was not found in MetaDataVersion."
-                )
-
-        cond_oid = (_get_attr(item_ref, "CollectionExceptionConditionOID") or "").strip()
-        if cond_oid:
-            it_extra["collectionExceptionConditionOid"] = cond_oid
-            if cond_oid in condition_def_elems:
-                if f_oid:
-                    condition_form_refs[cond_oid].add(f_oid)
-                condition_target_vars[cond_oid].append(var_name)
-            else:
-                record_warning(
-                    f"CollectionExceptionConditionOID '{cond_oid}' on ItemRef '{it_oid}' "
-                    "was not found in MetaDataVersion."
-                )
-
-        q_elem = _find_first_child(it_def, "Question")
-        desc_elem = _find_first_child(it_def, "Description")
-        var_label = (
-            _get_translated_text(q_elem)
-            or _get_translated_text(desc_elem)
-            or _get_attr(it_def, "Name")
-        )
-
-        seq = _parse_order(item_ref, fallback_seq)
-
-        req_policy = _get_imednet_attr(item_ref, "RequiredPolicy")
-        mand_val = _get_attr(item_ref, "Mandatory")
-        req: str | None = None
-        if req_policy and req_policy.strip():
-            req = req_policy.strip()
-        elif mand_val:
-            req = _normalize_mandatory(mand_val)
-
-        raw_datatype = _get_attr(it_def, "DataType")
-        if raw_datatype and raw_datatype.strip().lower() in _PRESERVED_ODM_RAW_DATA_TYPES:
-            it_extra["odmDataType"] = raw_datatype.strip()
-        control_type = _get_attr(it_def, "ControlType") or _get_attr(item_ref, "ControlType")
-        imednet_var_type = _get_imednet_attr(it_def, "VariableType")
-
-        cl_ref = _find_first_child(it_def, "CodeListRef")
-        var_choices: list[Choice] = []
-        if cl_ref is not None:
-            cl_oid = _get_attr(cl_ref, "CodeListOID") or ""
-            if cl_oid in parsed_codelists:
-                referenced_item_codelists.add(cl_oid)
-                var_choices = [c.model_copy() for c in parsed_codelists[cl_oid]]
-            else:
-                record_warning(
-                    f"CodeListRef '{cl_oid}' on item '{it_oid}' was not found in MetaDataVersion."
-                )
-
-        var_type = _map_datatype(
-            raw_datatype,
-            it_oid,
-            has_choices=bool(var_choices),
-            control_type=control_type,
-            record_warning=record_warning,
-            imednet_variable_type=imednet_var_type,
-        )
-
-        built_var = Variable(
-            variableName=var_name,
-            label=var_label,
-            variableType=var_type,
-            sequence=seq,
-            required=req,
-            format=_get_attr(it_def, "Length") or _get_imednet_attr(it_def, "Format"),
-            precision=_get_attr(it_def, "SignificantDigits")
-            or _get_imednet_attr(it_def, "Precision"),
-            choices=var_choices,
-            extraAttributes=it_extra,
-        )
-        if raw_item_oid:
-            raw_oid_by_var_id[id(built_var)] = raw_item_oid
-        return built_var
-
-    # 5. Parse Forms and nested ItemGroups/Items
-    raw_oid_by_var_id: dict[int, str] = {}
-    forms: list[Form] = []
-    forms_by_oid: dict[str, Form] = {}
-
-    for form_elem in form_def_elems:
-        f_oid = _get_attr(form_elem, "OID") or ""
-        f_name = _get_attr(form_elem, "Name") or f_oid
-        f_type = normalize_form_type(_get_attr(form_elem, "FormType"), default="Subject")
-        raw_form_id = _get_imednet_attr(form_elem, "FormId")
-        f_id = normalize_form_id(raw_form_id, form_key=f_oid)
-        f_extra = _extract_unmapped_attributes(
-            form_elem,
-            KNOWN_FORM_ATTRIBUTES,
-            "FormDef",
-            record_warning,
-            known_imednet=KNOWN_IMEDNET_FORM_ATTRIBUTES,
-        )
-        if (repeating := _get_attr(form_elem, "Repeating")) and repeating.strip().lower() == "yes":
-            f_extra.setdefault("repeating", repeating.strip())
-        if f_oid in visits_by_form:
-            f_extra["visits"] = visits_by_form[f_oid]
-
-        variables: list[Variable] = []
-        var_seq = 1
-
-        ig_refs = _find_children(form_elem, "ItemGroupRef")
-        ig_refs.sort(key=lambda r: _parse_order(r, 0))
-        direct_item_refs = _find_children(form_elem, "ItemRef")
-        if direct_item_refs:
-            direct_item_refs.sort(key=lambda r: _parse_order(r, 0))
-
-        form_sibling_refs: list[tuple[str, str | None]] = []
-        for ig_ref in ig_refs:
-            ig_oid_preview = _get_attr(ig_ref, "ItemGroupOID") or ""
-            ig_def_preview = item_group_def_elems.get(ig_oid_preview)
-            if ig_def_preview is not None:
-                for ir in _find_children(ig_def_preview, "ItemRef"):
-                    form_sibling_refs.append((_get_attr(ir, "ItemOID") or "", ig_oid_preview))
-        for ir in direct_item_refs:
-            form_sibling_refs.append((_get_attr(ir, "ItemOID") or "", None))
-
-        for ig_ref in ig_refs:
-            ig_oid = _get_attr(ig_ref, "ItemGroupOID") or ""
-            _extract_unmapped_attributes(
-                ig_ref,
-                KNOWN_ITEM_GROUP_REF_ATTRIBUTES,
-                "ItemGroupRef",
-                record_warning,
-            )
-            ig_cond_oid = (_get_attr(ig_ref, "CollectionExceptionConditionOID") or "").strip()
-            if ig_cond_oid:
-                f_extra.setdefault("collectionExceptionConditionOid", ig_cond_oid)
-                if ig_cond_oid in condition_def_elems:
-                    if f_oid:
-                        condition_form_refs[ig_cond_oid].add(f_oid)
-                else:
-                    record_warning(
-                        f"CollectionExceptionConditionOID '{ig_cond_oid}' on ItemGroupRef "
-                        f"'{ig_oid}' was not found in MetaDataVersion."
-                    )
-
-            ig_def = item_group_def_elems.get(ig_oid)
-            if ig_def is None:
-                record_warning(
-                    f"ItemGroupRef '{ig_oid}' referenced in form '{f_oid}' was not found in MetaDataVersion."
-                )
-                continue
-
-            if ig_oid and ig_oid != f"IG_{f_oid}" and "itemGroupOID" not in f_extra:
-                f_extra["itemGroupOID"] = ig_oid
-
-            ig_extra = _extract_unmapped_attributes(
-                ig_def,
-                KNOWN_ITEM_GROUP_ATTRIBUTES,
-                "ItemGroupDef",
-                record_warning,
-            )
-            for k, v in ig_extra.items():
-                if k not in f_extra:
-                    f_extra[k] = v
-
-            ig_domain = _get_attr(ig_def, "Domain")
-            ig_sas_dataset = _get_attr(ig_def, "SASDatasetName")
-            ig_purpose = _get_attr(ig_def, "Purpose")
-            if ig_domain and ig_domain.strip() and "Domain" not in f_extra:
-                f_extra["Domain"] = ig_domain.strip()
-            if ig_sas_dataset and ig_sas_dataset.strip() and "SASDatasetName" not in f_extra:
-                f_extra["SASDatasetName"] = ig_sas_dataset.strip()
-            if ig_purpose and ig_purpose.strip() and "Purpose" not in f_extra:
-                f_extra["Purpose"] = ig_purpose.strip()
-
-            item_refs = _find_children(ig_def, "ItemRef")
-            item_refs.sort(key=lambda r: _parse_order(r, 0))
-
-            for item_ref in item_refs:
-                parsed_var = _build_variable_from_item_ref(
-                    item_ref,
-                    f_oid=f_oid,
-                    ig_oid=ig_oid,
-                    inherited_domain=ig_domain,
-                    inherited_sas_dataset=ig_sas_dataset,
-                    fallback_seq=var_seq,
-                    not_found_context=f"in ItemGroup '{ig_oid}'",
-                    sibling_refs=form_sibling_refs,
-                )
-                if parsed_var is not None:
-                    variables.append(parsed_var)
-                    var_seq += 1
-
-        if direct_item_refs:
-            for item_ref in direct_item_refs:
-                parsed_var = _build_variable_from_item_ref(
-                    item_ref,
-                    f_oid=f_oid,
-                    ig_oid=None,
-                    inherited_domain=f_extra.get("Domain"),
-                    inherited_sas_dataset=f_extra.get("SASDatasetName"),
-                    fallback_seq=var_seq,
-                    not_found_context=f"on Form '{f_oid}'",
-                    sibling_refs=form_sibling_refs,
-                )
-                if parsed_var is not None:
-                    variables.append(parsed_var)
-                    var_seq += 1
-
-        form = Form(
-            formKey=f_oid,
-            formName=f_name,
-            formId=f_id,
-            formType=f_type,
-            variables=variables,
-            extraAttributes=f_extra,
-        )
-        forms.append(form)
-        if f_oid:
-            forms_by_oid[f_oid] = form
-
-    if forms and raw_oid_by_var_id:
-        from ..emit import _allocate_item_oids
-
-        sorted_loaded_forms = sorted(forms, key=lambda f: f.formKey or "")
-        sorted_vars_by_f, default_oid_by_occ, _ = _allocate_item_oids(sorted_loaded_forms)
-        for f_idx, loaded_vars in enumerate(sorted_vars_by_f):
-            for v_idx, loaded_var in enumerate(loaded_vars):
-                raw_oid_val = raw_oid_by_var_id.get(id(loaded_var))
-                default_oid_val = default_oid_by_occ.get((f_idx, v_idx))
-                if raw_oid_val and raw_oid_val != default_oid_val:
-                    loaded_var.extraAttributes.setdefault("itemOID", raw_oid_val)
-
-    standalone_role_cls: list[dict[str, Any]] = []
-    for rcl_oid in referenced_role_codelists:
-        if rcl_oid in referenced_item_codelists or rcl_oid in synthetic_role_codelists:
-            continue
-        rcl_elem = codelist_elems.get(rcl_oid)
-        if rcl_elem is None:
-            continue
-        standalone_role_cls.append(
-            {
-                "oid": rcl_oid,
-                "name": (_get_attr(rcl_elem, "Name") or rcl_oid).strip(),
-                "dataType": (_get_attr(rcl_elem, "DataType") or "text").strip(),
-                "items": [
-                    {
-                        "choiceValue": c.choiceValue,
-                        "choiceText": c.choiceText,
-                        "position": c.position,
-                    }
-                    for c in parsed_codelists.get(rcl_oid, [])
-                ],
-            }
-        )
-    if standalone_role_cls:
-        extra_meta["roleCodeLists"] = standalone_role_cls
-
-    # 5b. Map ConditionDef and MethodDef elements into BusinessLogicRule entries
-    unassigned_logic: list[BusinessLogicRule] = []
-    rule_seq = 1
-
-    for cond_oid, cond_elem in condition_def_elems.items():
-        if (_get_imednet_attr(cond_elem, "RuleSource") or "").strip().lower() == "imednet":
-            container_form, rule = _parse_imednet_condition_rule(
-                cond_elem,
-                rule_seq,
-                no_raw_xml,
-                record_warning,
-            )
-            rule_seq += 1
-            if container_form and container_form in forms_by_oid:
-                forms_by_oid[container_form].businessLogic.append(rule)
-            else:
-                unassigned_logic.append(rule)
-            continue
-
-        rule = _parse_formal_rule_element(
-            cond_elem,
-            "ConditionDef",
-            rule_seq,
-            condition_form_refs.get(cond_oid, set()),
-            cond_oid in condition_protocol_scoped,
-            condition_target_vars.get(cond_oid, []),
-            no_raw_xml,
-            record_warning,
-        )
-        rule_seq += 1
-        if rule.form and rule.form in forms_by_oid:
-            forms_by_oid[rule.form].businessLogic.append(rule)
-        else:
-            unassigned_logic.append(rule)
-
-    for meth_oid, meth_elem in method_def_elems.items():
-        rule = _parse_formal_rule_element(
-            meth_elem,
-            "MethodDef",
-            rule_seq,
-            method_form_refs.get(meth_oid, set()),
-            False,
-            method_target_vars.get(meth_oid, []),
-            no_raw_xml,
-            record_warning,
-        )
-        rule_seq += 1
-        if rule.form and rule.form in forms_by_oid:
-            forms_by_oid[rule.form].businessLogic.append(rule)
-        else:
-            unassigned_logic.append(rule)
-
-    # 6. Build Metadata envelope
-    metadata = Metadata.create(
-        study_key=effective_study_key,
-        source="cdisc_odm",
-        validation_warnings=warnings,
-        extraAttributes=extra_meta,
-    )
-
-    return DataDictionary(
-        metadata=metadata,
-        forms=forms,
-        unassignedBusinessLogic=unassigned_logic,
+    return _parse_mdv_elements_to_datadict(
+        mdv_elements,
+        effective_study_key=effective_study_key,
+        base_extra_meta=extra_meta,
+        measurement_units_by_oid=measurement_units_by_oid,
+        no_raw_xml=no_raw_xml,
+        warnings=warnings,
+        record_warning=record_warning,
+        validate_mdv_attrs=True,
     )
 
 
@@ -1833,6 +2197,69 @@ def _parse_annotation_elem(
     )
 
 
+def _parse_signature_elem(
+    elem: ET.Element,
+    *,
+    known_user_oids: set[str],
+    known_loc_oids: set[str],
+    known_sig_def_oids: set[str],
+    record_warning: Any,
+) -> OdmSignature:
+    for child in elem:
+        ctag = _local_tag(child)
+        if ctag.lower() not in {
+            "userref",
+            "locationref",
+            "signatureref",
+            "datetimestamp",
+            "cryptobindingmanifest",
+        }:
+            record_warning(f"Unknown child element '<{ctag}>' inside <Signature>.")
+
+    user_ref = _find_first_child(elem, "UserRef")
+    loc_ref = _find_first_child(elem, "LocationRef")
+    sig_ref = _find_first_child(elem, "SignatureRef")
+    dt_elem = _find_first_child(elem, "DateTimeStamp")
+    cbm_elem = _find_first_child(elem, "CryptoBindingManifest")
+
+    user_oid = (_get_attr(user_ref, "UserOID") if user_ref is not None else None) or ""
+    if not user_oid:
+        record_warning("<Signature> is missing required UserRef/@UserOID.")
+        user_oid = "USR.UNKNOWN"
+    elif user_oid not in known_user_oids:
+        record_warning(f"Signature UserOID '{user_oid}' not found in AdminData.")
+
+    loc_oid = (_get_attr(loc_ref, "LocationOID") if loc_ref is not None else None) or ""
+    if not loc_oid:
+        record_warning("<Signature> is missing required LocationRef/@LocationOID.")
+        loc_oid = "LOC.UNKNOWN"
+    elif loc_oid not in known_loc_oids:
+        record_warning(f"Signature LocationOID '{loc_oid}' not found in AdminData.")
+
+    sig_oid = (_get_attr(sig_ref, "SignatureOID") if sig_ref is not None else None) or ""
+    if not sig_oid:
+        record_warning("<Signature> is missing required SignatureRef/@SignatureOID.")
+        sig_oid = "SIG.UNKNOWN"
+    elif sig_oid not in known_sig_def_oids:
+        record_warning(f"Signature SignatureOID '{sig_oid}' not found in AdminData.")
+
+    dt_val = dt_elem.text.strip() if (dt_elem is not None and dt_elem.text) else ""
+    if not dt_val:
+        record_warning("<Signature> is missing required <DateTimeStamp> text.")
+        dt_val = "1970-01-01T00:00:00Z"
+
+    return OdmSignature(
+        id=_get_attr(elem, "ID"),
+        userOID=user_oid,
+        locationOID=loc_oid,
+        signatureOID=sig_oid,
+        dateTimeStamp=dt_val,
+        cryptoBindingManifest=(
+            cbm_elem.text.strip() if cbm_elem is not None and cbm_elem.text else None
+        ),
+    )
+
+
 def _parse_item_data_elem(
     elem: ET.Element,
     *,
@@ -1840,14 +2267,16 @@ def _parse_item_data_elem(
     known_codelists: set[str],
     known_user_oids: set[str],
     known_loc_oids: set[str],
+    known_sig_def_oids: set[str],
     known_mu_oids: set[str],
     known_audit_xml_ids: set[str],
+    known_sig_xml_ids: set[str],
     known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmItemData:
     for child in elem:
         ctag = _local_tag(child)
-        if ctag.lower() not in {"auditrecord", "measurementunitref", "annotation"}:
+        if ctag.lower() not in {"auditrecord", "signature", "measurementunitref", "annotation"}:
             record_warning(f"Unknown child element '<{ctag}>' inside <ItemData>.")
 
     item_oid = (_get_attr(elem, "ItemOID") or "").strip()
@@ -1874,6 +2303,19 @@ def _parse_item_data_elem(
                 f"AuditRecord LocationOID '{ar_obj.location_oid}' not found in AdminData."
             )
 
+    sig_elem = _find_first_child(elem, "Signature")
+    sig_obj = (
+        _parse_signature_elem(
+            sig_elem,
+            known_user_oids=known_user_oids,
+            known_loc_oids=known_loc_oids,
+            known_sig_def_oids=known_sig_def_oids,
+            record_warning=record_warning,
+        )
+        if sig_elem is not None
+        else None
+    )
+
     mu_elem = _find_first_child(elem, "MeasurementUnitRef")
     mu_oid = (
         (_get_attr(mu_elem, "MeasurementUnitOID") or "").strip() if mu_elem is not None else None
@@ -1884,6 +2326,9 @@ def _parse_item_data_elem(
     ar_id_ref = (_get_attr(elem, "AuditRecordID") or "").strip() or None
     if ar_id_ref and ar_id_ref not in known_audit_xml_ids:
         record_warning(f"ItemData AuditRecordID '{ar_id_ref}' does not match any AuditRecord/@ID.")
+    sig_id_ref = (_get_attr(elem, "SignatureID") or "").strip() or None
+    if sig_id_ref and sig_id_ref not in known_sig_xml_ids:
+        record_warning(f"ItemData SignatureID '{sig_id_ref}' does not match any Signature/@ID.")
     ann_id_ref = (_get_attr(elem, "AnnotationID") or "").strip() or None
     if ann_id_ref and ann_id_ref not in known_ann_xml_ids:
         record_warning(f"ItemData AnnotationID '{ann_id_ref}' does not match any Annotation/@ID.")
@@ -1899,9 +2344,11 @@ def _parse_item_data_elem(
         isNull=is_null,
         transactionType=_get_attr(elem, "TransactionType"),
         auditRecordID=ar_id_ref,
+        signatureID=sig_id_ref,
         annotationID=ann_id_ref,
         measurementUnitOID=mu_oid or None,
         auditRecord=ar_obj,
+        signature=sig_obj,
         annotations=anns,
     )
 
@@ -1914,14 +2361,16 @@ def _parse_item_group_data_elem(
     known_codelists: set[str],
     known_user_oids: set[str],
     known_loc_oids: set[str],
+    known_sig_def_oids: set[str],
     known_mu_oids: set[str],
     known_audit_xml_ids: set[str],
+    known_sig_xml_ids: set[str],
     known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmItemGroupData:
     for child in elem:
         ctag = _local_tag(child)
-        if ctag.lower() not in {"auditrecord", "annotation", "itemdata"}:
+        if ctag.lower() not in {"auditrecord", "signature", "annotation", "itemdata"}:
             record_warning(f"Unknown child element '<{ctag}>' inside <ItemGroupData>.")
 
     ig_oid = (_get_attr(elem, "ItemGroupOID") or "").strip()
@@ -1940,6 +2389,24 @@ def _parse_item_group_data_elem(
                 f"AuditRecord LocationOID '{ar_obj.location_oid}' not found in AdminData."
             )
 
+    sig_elem = _find_first_child(elem, "Signature")
+    sig_obj = (
+        _parse_signature_elem(
+            sig_elem,
+            known_user_oids=known_user_oids,
+            known_loc_oids=known_loc_oids,
+            known_sig_def_oids=known_sig_def_oids,
+            record_warning=record_warning,
+        )
+        if sig_elem is not None
+        else None
+    )
+    sig_id_ref = (_get_attr(elem, "SignatureID") or "").strip() or None
+    if sig_id_ref and sig_id_ref not in known_sig_xml_ids:
+        record_warning(
+            f"ItemGroupData SignatureID '{sig_id_ref}' does not match any Signature/@ID."
+        )
+
     anns = tuple(
         _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
         for idx, ann_el in enumerate(_find_children(elem, "Annotation"), 1)
@@ -1951,8 +2418,10 @@ def _parse_item_group_data_elem(
             known_codelists=known_codelists,
             known_user_oids=known_user_oids,
             known_loc_oids=known_loc_oids,
+            known_sig_def_oids=known_sig_def_oids,
             known_mu_oids=known_mu_oids,
             known_audit_xml_ids=known_audit_xml_ids,
+            known_sig_xml_ids=known_sig_xml_ids,
             known_ann_xml_ids=known_ann_xml_ids,
             record_warning=record_warning,
         )
@@ -1963,7 +2432,9 @@ def _parse_item_group_data_elem(
         itemGroupOID=ig_oid or "UNKNOWN",
         itemGroupRepeatKey=_get_attr(elem, "ItemGroupRepeatKey"),
         transactionType=_get_attr(elem, "TransactionType"),
+        signatureID=sig_id_ref,
         auditRecord=ar_obj,
+        signature=sig_obj,
         annotations=anns,
         items=items,
     )
@@ -1978,14 +2449,16 @@ def _parse_form_data_elem(
     known_codelists: set[str],
     known_user_oids: set[str],
     known_loc_oids: set[str],
+    known_sig_def_oids: set[str],
     known_mu_oids: set[str],
     known_audit_xml_ids: set[str],
+    known_sig_xml_ids: set[str],
     known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmFormData:
     for child in elem:
         ctag = _local_tag(child)
-        if ctag.lower() not in {"auditrecord", "annotation", "itemgroupdata"}:
+        if ctag.lower() not in {"auditrecord", "signature", "annotation", "itemgroupdata"}:
             record_warning(f"Unknown child element '<{ctag}>' inside <FormData>.")
 
     form_oid = (_get_attr(elem, "FormOID") or "").strip()
@@ -2003,6 +2476,22 @@ def _parse_form_data_elem(
             record_warning(
                 f"AuditRecord LocationOID '{ar_obj.location_oid}' not found in AdminData."
             )
+    sig_elem = _find_first_child(elem, "Signature")
+    sig_obj = (
+        _parse_signature_elem(
+            sig_elem,
+            known_user_oids=known_user_oids,
+            known_loc_oids=known_loc_oids,
+            known_sig_def_oids=known_sig_def_oids,
+            record_warning=record_warning,
+        )
+        if sig_elem is not None
+        else None
+    )
+    sig_id_ref = (_get_attr(elem, "SignatureID") or "").strip() or None
+    if sig_id_ref and sig_id_ref not in known_sig_xml_ids:
+        record_warning(f"FormData SignatureID '{sig_id_ref}' does not match any Signature/@ID.")
+
     anns = tuple(
         _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
         for idx, ann_el in enumerate(_find_children(elem, "Annotation"), 1)
@@ -2015,8 +2504,10 @@ def _parse_form_data_elem(
             known_codelists=known_codelists,
             known_user_oids=known_user_oids,
             known_loc_oids=known_loc_oids,
+            known_sig_def_oids=known_sig_def_oids,
             known_mu_oids=known_mu_oids,
             known_audit_xml_ids=known_audit_xml_ids,
+            known_sig_xml_ids=known_sig_xml_ids,
             known_ann_xml_ids=known_ann_xml_ids,
             record_warning=record_warning,
         )
@@ -2026,7 +2517,9 @@ def _parse_form_data_elem(
         formOID=form_oid or "UNKNOWN",
         formRepeatKey=_get_attr(elem, "FormRepeatKey"),
         transactionType=_get_attr(elem, "TransactionType"),
+        signatureID=sig_id_ref,
         auditRecord=ar_obj,
+        signature=sig_obj,
         annotations=anns,
         itemGroups=igs,
     )
@@ -2037,6 +2530,10 @@ def _parse_admin_data_elem(elem: ET.Element, record_warning: Any) -> OdmAdminDat
         ctag = _local_tag(child)
         if ctag.lower() not in {"user", "location", "signaturedef"}:
             record_warning(f"Unknown child element '<{ctag}>' inside <AdminData>.")
+
+    def _child_txt(parent_el: ET.Element, tag: str) -> str | None:
+        found = _find_first_child(parent_el, tag)
+        return found.text.strip() if (found is not None and found.text) else None
 
     users: list[OdmUser] = []
     for u_el in _find_children(elem, "User"):
@@ -2049,11 +2546,6 @@ def _parse_admin_data_elem(elem: ET.Element, record_warning: Any) -> OdmAdminDat
             for lr in _find_children(u_el, "LocationRef")
             if (ref_oid := (_get_attr(lr, "LocationOID") or "").strip())
         )
-
-        def _child_txt(parent_el: ET.Element, tag: str) -> str | None:
-            found = _find_first_child(parent_el, tag)
-            return found.text.strip() if (found is not None and found.text) else None
-
         users.append(
             OdmUser(
                 oid=u_oid,
@@ -2099,10 +2591,53 @@ def _parse_admin_data_elem(elem: ET.Element, record_warning: Any) -> OdmAdminDat
             )
         )
 
+    sig_defs: list[OdmSignatureDef] = []
+    for sd_el in _find_children(elem, "SignatureDef"):
+        sd_extra = _extract_unmapped_attributes(
+            sd_el,
+            KNOWN_SIGNATURE_DEF_ATTRIBUTES,
+            "SignatureDef",
+            record_warning,
+        )
+        for sd_child in sd_el:
+            sd_ctag = _local_tag(sd_child)
+            if sd_ctag.lower() not in {"meaning", "legalreason"}:
+                record_warning(f"Unknown child element '<{sd_ctag}>' inside <SignatureDef>.")
+        sd_oid = (_get_attr(sd_el, "OID") or "").strip()
+        if not sd_oid:
+            record_warning("<SignatureDef> inside <AdminData> is missing required OID attribute.")
+            continue
+        meaning = _child_txt(sd_el, "Meaning") or ""
+        if not meaning:
+            record_warning(f"<SignatureDef OID='{sd_oid}'> is missing required <Meaning>.")
+            meaning = sd_oid
+        legal_reason = _child_txt(sd_el, "LegalReason") or ""
+        if not legal_reason:
+            record_warning(f"<SignatureDef OID='{sd_oid}'> is missing required <LegalReason>.")
+            legal_reason = meaning
+        raw_meth = (_get_attr(sd_el, "Methodology") or "").strip() or None
+        meth_val: Literal["Digital", "Electronic"] | None = None
+        if raw_meth in ("Digital", "Electronic"):
+            meth_val = "Digital" if raw_meth == "Digital" else "Electronic"
+        elif raw_meth is not None:
+            record_warning(
+                f"Unsupported Methodology '{raw_meth}' on <SignatureDef OID='{sd_oid}'>."
+            )
+        sig_defs.append(
+            OdmSignatureDef(
+                oid=sd_oid,
+                meaning=meaning,
+                legalReason=legal_reason,
+                methodology=meth_val,
+                extraAttributes=sd_extra,
+            )
+        )
+
     return OdmAdminData(
         studyOID=_get_attr(elem, "StudyOID"),
         users=tuple(users),
         locations=tuple(locations),
+        signatureDefs=tuple(sig_defs),
     )
 
 
@@ -2115,9 +2650,10 @@ def load_odm_archive(
 ) -> OdmArchive:
     """Parse a full CDISC ODM 1.3 / 1.3.2 XML snapshot into a read-only :class:`OdmArchive`.
 
-    Enforces ``defusedxml`` parsing and preserves ``DataDictionary`` metadata alongside
-    ``<AdminData>``, ``<ReferenceData>``, ``<ClinicalData>``, ``<AuditRecord>``, and
-    ``<Annotation>`` elements.
+    Enforces ``defusedxml`` parsing and preserves ``DataDictionary`` metadata, multiple
+    ``<MetaDataVersion>`` snapshots (including ``<Include>``), ``<AdminData>`` (including
+    ``<SignatureDef>``), ``<ReferenceData>``, ``<ClinicalData>``, ``<AuditRecord>``,
+    ``<Signature>``, and ``<Annotation>`` elements.
     """
     warnings: list[str] = []
 
@@ -2156,7 +2692,24 @@ def load_odm_archive(
     )
     warnings.extend(dd.metadata.validationWarnings)
 
-    # Collect known metadata OIDs from <Study>/<MetaDataVersion> and <BasicDefinitions>
+    # Extract study-level base extraAttributes and MeasurementUnits for per-MDV resolution
+    study_elems_only = _find_children(study_only_root, "Study")
+    primary_study_el = study_elems_only[0] if study_elems_only else None
+    base_extra_meta: dict[str, Any] = {}
+    mu_by_oid: dict[str, dict[str, Any]] = {}
+    if "studyName" in dd.metadata.extraAttributes:
+        base_extra_meta["studyName"] = dd.metadata.extraAttributes["studyName"]
+    if "studyDescription" in dd.metadata.extraAttributes:
+        base_extra_meta["studyDescription"] = dd.metadata.extraAttributes["studyDescription"]
+    if "protocolName" in dd.metadata.extraAttributes:
+        base_extra_meta["protocolName"] = dd.metadata.extraAttributes["protocolName"]
+    if "measurementUnits" in dd.metadata.extraAttributes:
+        base_extra_meta["measurementUnits"] = dd.metadata.extraAttributes["measurementUnits"]
+        for u_entry in dd.metadata.extraAttributes["measurementUnits"]:
+            if isinstance(u_entry, dict) and u_entry.get("oid"):
+                mu_by_oid[str(u_entry["oid"])] = dict(u_entry)
+
+    # Collect known metadata OIDs and construct per-MDV snapshots with <Include> resolution
     known_mdv_oids: set[str] = set()
     known_se_oids: set[str] = set()
     known_form_oids: set[str] = set()
@@ -2171,10 +2724,17 @@ def load_odm_archive(
         if oid := (_get_attr(mu_el, "OID") or "").strip():
             known_mu_oids.add(oid)
 
-    for idx_m, mdv_el in enumerate(_find_descendants(study_only_root, "MetaDataVersion")):
+    mdv_elems_list = (
+        _find_children(primary_study_el, "MetaDataVersion")
+        if primary_study_el is not None
+        else _find_descendants(study_only_root, "MetaDataVersion")
+    )
+    mdv_elem_by_oid: dict[str, ET.Element] = {}
+    for idx_m, mdv_el in enumerate(mdv_elems_list):
         m_oid = (_get_attr(mdv_el, "OID") or "").strip()
         if m_oid:
             known_mdv_oids.add(m_oid)
+            mdv_elem_by_oid[m_oid] = mdv_el
             if idx_m == 0:
                 first_mdv_oid = m_oid
                 first_mdv_name = _get_attr(mdv_el, "Name")
@@ -2194,18 +2754,117 @@ def load_odm_archive(
             if oid := (_get_attr(cl_el, "OID") or "").strip():
                 known_codelists.add(oid)
 
+    def _resolve_mdv_chain(target_oid: str, visited: set[str]) -> list[ET.Element]:
+        target_el = mdv_elem_by_oid[target_oid]
+        inc_child = _find_first_child(target_el, "Include")
+        if inc_child is None:
+            return [target_el]
+        inc_study = (_get_attr(inc_child, "StudyOID") or "").strip()
+        inc_mdv = (_get_attr(inc_child, "MetaDataVersionOID") or "").strip()
+        if not inc_study or not inc_mdv:
+            record_warning(
+                f"<Include> in MetaDataVersion '{target_oid}' is missing StudyOID or MetaDataVersionOID."
+            )
+            return [target_el]
+        if inc_mdv in visited:
+            record_warning(
+                f"Circular <Include> reference detected for MetaDataVersionOID '{inc_mdv}'."
+            )
+            return [target_el]
+        if inc_mdv not in mdv_elem_by_oid:
+            record_warning(
+                f"MetaDataVersion '{target_oid}' Include references unknown MetaDataVersionOID '{inc_mdv}'."
+            )
+            return [target_el]
+        return [*_resolve_mdv_chain(inc_mdv, visited | {target_oid}), target_el]
+
+    parsed_mdv_models: list[OdmMetaDataVersion] = []
+    oids_by_mdv: dict[str, tuple[set[str], set[str], set[str], set[str], set[str]]] = {}
+    for mdv_el in mdv_elems_list:
+        m_oid = (_get_attr(mdv_el, "OID") or first_mdv_oid).strip()
+        m_name = (_get_attr(mdv_el, "Name") or m_oid).strip()
+        m_desc = _get_attr(mdv_el, "Description")
+        inc_child = _find_first_child(mdv_el, "Include")
+        m_include: OdmMetaDataVersionInclude | None = None
+        if inc_child is not None:
+            inc_study = (
+                _get_attr(inc_child, "StudyOID") or dd.metadata.studyKey or "STUDY_001"
+            ).strip()
+            inc_mdv = (_get_attr(inc_child, "MetaDataVersionOID") or "").strip()
+            if inc_mdv:
+                m_include = OdmMetaDataVersionInclude(
+                    studyOID=inc_study,
+                    metaDataVersionOID=inc_mdv,
+                )
+        chain = _resolve_mdv_chain(m_oid, {m_oid}) if m_oid in mdv_elem_by_oid else [mdv_el]
+        if len(mdv_elems_list) == 1 and m_include is None:
+            m_dd = copy.deepcopy(dd)
+        else:
+            mdv_local_warnings: list[str] = []
+            m_dd = _parse_mdv_elements_to_datadict(
+                chain,
+                effective_study_key=dd.metadata.studyKey,
+                base_extra_meta=base_extra_meta,
+                measurement_units_by_oid=mu_by_oid,
+                no_raw_xml=no_raw_xml,
+                warnings=mdv_local_warnings,
+                record_warning=record_warning,
+                validate_mdv_attrs=False,
+            )
+            if m_include is not None:
+                m_dd.metadata.extraAttributes["odmLocalDefinitions"] = (
+                    _extract_local_mdv_definition_oids(mdv_el)
+                )
+
+        eff_se: set[str] = set()
+        eff_forms: set[str] = set()
+        eff_igs: set[str] = set()
+        eff_items: set[str] = set()
+        eff_cls: set[str] = set()
+        for chain_mdv in chain:
+            for se_el in _find_children(chain_mdv, "StudyEventDef"):
+                if oid := (_get_attr(se_el, "OID") or "").strip():
+                    eff_se.add(oid)
+            for fd_el in _find_children(chain_mdv, "FormDef"):
+                if oid := (_get_attr(fd_el, "OID") or "").strip():
+                    eff_forms.add(oid)
+            for ig_el in _find_children(chain_mdv, "ItemGroupDef"):
+                if oid := (_get_attr(ig_el, "OID") or "").strip():
+                    eff_igs.add(oid)
+            for it_el in _find_children(chain_mdv, "ItemDef"):
+                if oid := (_get_attr(it_el, "OID") or "").strip():
+                    eff_items.add(oid)
+            for cl_el in _find_children(chain_mdv, "CodeList"):
+                if oid := (_get_attr(cl_el, "OID") or "").strip():
+                    eff_cls.add(oid)
+        oids_by_mdv[m_oid] = (eff_se, eff_forms, eff_igs, eff_items, eff_cls)
+
+        parsed_mdv_models.append(
+            OdmMetaDataVersion(
+                oid=m_oid,
+                name=m_name,
+                description=m_desc,
+                include=m_include,
+                dataDictionary=m_dd,
+            )
+        )
+
     known_audit_xml_ids: set[str] = set()
+    known_sig_xml_ids: set[str] = set()
     known_ann_xml_ids: set[str] = set()
     for desc_el in root.iter():
         dtag = _local_tag(desc_el).lower()
         if dtag == "auditrecord" and (xid := (_get_attr(desc_el, "ID") or "").strip()):
             known_audit_xml_ids.add(xid)
+        elif dtag == "signature" and (xid := (_get_attr(desc_el, "ID") or "").strip()):
+            known_sig_xml_ids.add(xid)
         elif dtag == "annotation" and (xid := (_get_attr(desc_el, "ID") or "").strip()):
             known_ann_xml_ids.add(xid)
 
     admin_containers: list[OdmAdminData] = []
     known_user_oids: set[str] = set()
     known_loc_oids: set[str] = set()
+    known_sig_def_oids: set[str] = set()
     for admin_el in _find_children(root, "AdminData"):
         parsed_admin = _parse_admin_data_elem(admin_el, record_warning)
         admin_containers.append(parsed_admin)
@@ -2213,6 +2872,8 @@ def load_odm_archive(
             known_user_oids.add(u.oid)
         for loc in parsed_admin.locations:
             known_loc_oids.add(loc.oid)
+        for sd in parsed_admin.signature_defs:
+            known_sig_def_oids.add(sd.oid)
 
     for parsed_admin in admin_containers:
         for loc in parsed_admin.locations:
@@ -2233,32 +2894,70 @@ def load_odm_archive(
     for ref_el in _find_children(root, "ReferenceData"):
         for child in ref_el:
             ctag = _local_tag(child)
-            if ctag.lower() not in {"itemgroupdata", "auditrecords", "annotations"}:
+            if ctag.lower() not in {"itemgroupdata", "auditrecords", "signatures", "annotations"}:
                 record_warning(f"Unknown child element '<{ctag}>' inside <ReferenceData>.")
         r_study = (_get_attr(ref_el, "StudyOID") or dd.metadata.studyKey or "STUDY_001").strip()
         r_mdv = (_get_attr(ref_el, "MetaDataVersionOID") or first_mdv_oid).strip()
         if r_mdv not in known_mdv_oids:
             record_warning(f"ReferenceData references unknown MetaDataVersionOID '{r_mdv}'.")
+        _, _, r_ig_oids, r_item_oids, r_cl_oids = oids_by_mdv.get(
+            r_mdv,
+            (known_se_oids, known_form_oids, known_ig_oids, known_item_oids, known_codelists),
+        )
         ref_igs = tuple(
             _parse_item_group_data_elem(
                 ig_el,
-                known_ig_oids=known_ig_oids,
-                known_item_oids=known_item_oids,
-                known_codelists=known_codelists,
+                known_ig_oids=r_ig_oids,
+                known_item_oids=r_item_oids,
+                known_codelists=r_cl_oids,
                 known_user_oids=known_user_oids,
                 known_loc_oids=known_loc_oids,
+                known_sig_def_oids=known_sig_def_oids,
                 known_mu_oids=known_mu_oids,
                 known_audit_xml_ids=known_audit_xml_ids,
+                known_sig_xml_ids=known_sig_xml_ids,
                 known_ann_xml_ids=known_ann_xml_ids,
                 record_warning=record_warning,
             )
             for ig_el in _find_children(ref_el, "ItemGroupData")
         )
+        ref_audits: list[OdmAuditRecord] = []
+        for ars_el in _find_children(ref_el, "AuditRecords"):
+            for ar_el in _find_children(ars_el, "AuditRecord"):
+                parsed_ar = _parse_audit_record_elem(ar_el, record_warning)
+                if parsed_ar.user_oid not in known_user_oids:
+                    record_warning(
+                        f"AuditRecord UserOID '{parsed_ar.user_oid}' not found in AdminData."
+                    )
+                if parsed_ar.location_oid not in known_loc_oids:
+                    record_warning(
+                        f"AuditRecord LocationOID '{parsed_ar.location_oid}' not found in AdminData."
+                    )
+                ref_audits.append(parsed_ar)
+        ref_sigs: list[OdmSignature] = []
+        for sigs_el in _find_children(ref_el, "Signatures"):
+            for sig_el in _find_children(sigs_el, "Signature"):
+                ref_sigs.append(
+                    _parse_signature_elem(
+                        sig_el,
+                        known_user_oids=known_user_oids,
+                        known_loc_oids=known_loc_oids,
+                        known_sig_def_oids=known_sig_def_oids,
+                        record_warning=record_warning,
+                    )
+                )
+        ref_anns: list[OdmAnnotation] = []
+        for anns_el in _find_children(ref_el, "Annotations"):
+            for idx_ra, ann_el in enumerate(_find_children(anns_el, "Annotation"), 1):
+                ref_anns.append(_parse_annotation_elem(ann_el, idx_ra, r_cl_oids, record_warning))
         ref_containers.append(
             OdmReferenceData(
                 studyOID=r_study,
                 metaDataVersionOID=r_mdv,
                 itemGroups=ref_igs,
+                auditRecords=tuple(ref_audits),
+                signatures=tuple(ref_sigs),
+                annotations=tuple(ref_anns),
             )
         )
 
@@ -2273,6 +2972,10 @@ def load_odm_archive(
         c_mdv = (_get_attr(clin_el, "MetaDataVersionOID") or first_mdv_oid).strip()
         if c_mdv not in known_mdv_oids:
             record_warning(f"ClinicalData references unknown MetaDataVersionOID '{c_mdv}'.")
+        c_se_oids, c_form_oids, c_ig_oids, c_item_oids, c_cl_oids = oids_by_mdv.get(
+            c_mdv,
+            (known_se_oids, known_form_oids, known_ig_oids, known_item_oids, known_codelists),
+        )
 
         subjects: list[OdmSubjectData] = []
         for subj_el in _find_children(clin_el, "SubjectData"):
@@ -2280,6 +2983,7 @@ def load_odm_archive(
                 ctag = _local_tag(child)
                 if ctag.lower() not in {
                     "auditrecord",
+                    "signature",
                     "investigatorref",
                     "siteref",
                     "annotation",
@@ -2318,8 +3022,25 @@ def load_odm_archive(
                     record_warning(
                         f"AuditRecord LocationOID '{s_ar.location_oid}' not found in AdminData."
                     )
+            s_sig_el = _find_first_child(subj_el, "Signature")
+            s_sig = (
+                _parse_signature_elem(
+                    s_sig_el,
+                    known_user_oids=known_user_oids,
+                    known_loc_oids=known_loc_oids,
+                    known_sig_def_oids=known_sig_def_oids,
+                    record_warning=record_warning,
+                )
+                if s_sig_el is not None
+                else None
+            )
+            s_sig_id = (_get_attr(subj_el, "SignatureID") or "").strip() or None
+            if s_sig_id and s_sig_id not in known_sig_xml_ids:
+                record_warning(
+                    f"SubjectData SignatureID '{s_sig_id}' does not match any Signature/@ID."
+                )
             s_anns = tuple(
-                _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
+                _parse_annotation_elem(ann_el, idx, c_cl_oids, record_warning)
                 for idx, ann_el in enumerate(_find_children(subj_el, "Annotation"), 1)
             )
 
@@ -2327,12 +3048,12 @@ def load_odm_archive(
             for se_el in _find_children(subj_el, "StudyEventData"):
                 for child in se_el:
                     ctag = _local_tag(child)
-                    if ctag.lower() not in {"auditrecord", "annotation", "formdata"}:
+                    if ctag.lower() not in {"auditrecord", "signature", "annotation", "formdata"}:
                         record_warning(f"Unknown child element '<{ctag}>' inside <StudyEventData>.")
                 se_oid = (_get_attr(se_el, "StudyEventOID") or "").strip()
                 if not se_oid:
                     record_warning("<StudyEventData> is missing required StudyEventOID attribute.")
-                elif se_oid not in known_se_oids:
+                elif se_oid not in c_se_oids:
                     record_warning(
                         f"StudyEventData StudyEventOID '{se_oid}' was not found in MetaDataVersion."
                     )
@@ -2351,21 +3072,40 @@ def load_odm_archive(
                         record_warning(
                             f"AuditRecord LocationOID '{se_ar.location_oid}' not found in AdminData."
                         )
+                se_sig_el = _find_first_child(se_el, "Signature")
+                se_sig = (
+                    _parse_signature_elem(
+                        se_sig_el,
+                        known_user_oids=known_user_oids,
+                        known_loc_oids=known_loc_oids,
+                        known_sig_def_oids=known_sig_def_oids,
+                        record_warning=record_warning,
+                    )
+                    if se_sig_el is not None
+                    else None
+                )
+                se_sig_id = (_get_attr(se_el, "SignatureID") or "").strip() or None
+                if se_sig_id and se_sig_id not in known_sig_xml_ids:
+                    record_warning(
+                        f"StudyEventData SignatureID '{se_sig_id}' does not match any Signature/@ID."
+                    )
                 se_anns = tuple(
-                    _parse_annotation_elem(ann_el, idx, known_codelists, record_warning)
+                    _parse_annotation_elem(ann_el, idx, c_cl_oids, record_warning)
                     for idx, ann_el in enumerate(_find_children(se_el, "Annotation"), 1)
                 )
                 se_forms = tuple(
                     _parse_form_data_elem(
                         fd_el,
-                        known_form_oids=known_form_oids,
-                        known_ig_oids=known_ig_oids,
-                        known_item_oids=known_item_oids,
-                        known_codelists=known_codelists,
+                        known_form_oids=c_form_oids,
+                        known_ig_oids=c_ig_oids,
+                        known_item_oids=c_item_oids,
+                        known_codelists=c_cl_oids,
                         known_user_oids=known_user_oids,
                         known_loc_oids=known_loc_oids,
+                        known_sig_def_oids=known_sig_def_oids,
                         known_mu_oids=known_mu_oids,
                         known_audit_xml_ids=known_audit_xml_ids,
+                        known_sig_xml_ids=known_sig_xml_ids,
                         known_ann_xml_ids=known_ann_xml_ids,
                         record_warning=record_warning,
                     )
@@ -2376,7 +3116,9 @@ def load_odm_archive(
                         studyEventOID=se_oid or "SE.UNSCHEDULED",
                         studyEventRepeatKey=_get_attr(se_el, "StudyEventRepeatKey"),
                         transactionType=_get_attr(se_el, "TransactionType"),
+                        signatureID=se_sig_id,
                         auditRecord=se_ar,
+                        signature=se_sig,
                         annotations=se_anns,
                         forms=se_forms,
                     )
@@ -2385,14 +3127,16 @@ def load_odm_archive(
             direct_forms = tuple(
                 _parse_form_data_elem(
                     fd_el,
-                    known_form_oids=known_form_oids,
-                    known_ig_oids=known_ig_oids,
-                    known_item_oids=known_item_oids,
-                    known_codelists=known_codelists,
+                    known_form_oids=c_form_oids,
+                    known_ig_oids=c_ig_oids,
+                    known_item_oids=c_item_oids,
+                    known_codelists=c_cl_oids,
                     known_user_oids=known_user_oids,
                     known_loc_oids=known_loc_oids,
+                    known_sig_def_oids=known_sig_def_oids,
                     known_mu_oids=known_mu_oids,
                     known_audit_xml_ids=known_audit_xml_ids,
+                    known_sig_xml_ids=known_sig_xml_ids,
                     known_ann_xml_ids=known_ann_xml_ids,
                     record_warning=record_warning,
                 )
@@ -2405,7 +3149,9 @@ def load_odm_archive(
                     transactionType=_get_attr(subj_el, "TransactionType"),
                     investigatorUserOID=inv_oid or None,
                     siteLocationOID=site_oid or None,
+                    signatureID=s_sig_id,
                     auditRecord=s_ar,
+                    signature=s_sig,
                     annotations=s_anns,
                     studyEvents=tuple(study_events),
                     forms=direct_forms,
@@ -2426,12 +3172,23 @@ def load_odm_archive(
                     )
                 global_audits.append(parsed_ar)
 
+        global_sigs: list[OdmSignature] = []
+        for sigs_el in _find_children(clin_el, "Signatures"):
+            for sig_el in _find_children(sigs_el, "Signature"):
+                global_sigs.append(
+                    _parse_signature_elem(
+                        sig_el,
+                        known_user_oids=known_user_oids,
+                        known_loc_oids=known_loc_oids,
+                        known_sig_def_oids=known_sig_def_oids,
+                        record_warning=record_warning,
+                    )
+                )
+
         global_anns: list[OdmAnnotation] = []
         for anns_el in _find_children(clin_el, "Annotations"):
             for idx_a, ann_el in enumerate(_find_children(anns_el, "Annotation"), 1):
-                global_anns.append(
-                    _parse_annotation_elem(ann_el, idx_a, known_codelists, record_warning)
-                )
+                global_anns.append(_parse_annotation_elem(ann_el, idx_a, c_cl_oids, record_warning))
 
         clin_containers.append(
             OdmClinicalData(
@@ -2439,6 +3196,7 @@ def load_odm_archive(
                 metaDataVersionOID=c_mdv,
                 subjects=tuple(subjects),
                 auditRecords=tuple(global_audits),
+                signatures=tuple(global_sigs),
                 annotations=tuple(global_anns),
             )
         )
@@ -2461,6 +3219,7 @@ def load_odm_archive(
         metaDataVersionOID=first_mdv_oid,
         metaDataVersionName=first_mdv_name,
         dataDictionary=dd,
+        metaDataVersions=tuple(parsed_mdv_models),
         adminData=tuple(admin_containers),
         referenceData=tuple(ref_containers),
         clinicalData=tuple(clin_containers),

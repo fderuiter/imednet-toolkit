@@ -29,6 +29,7 @@ from ._contracts import (
     coerce_optional_bool as _coerce_optional_bool,
 )
 from ._contracts import (
+    extract_schema_variable_type,
     is_disabled_form,
     is_enrollment_form,
     is_non_subject_form,
@@ -196,12 +197,7 @@ class StudySnapshot(ImednetBaseModel):
                 )
                 req_bool = _coerce_optional_bool(dd_var.required)
                 var_oid = v_extra.get("variableOid", v_extra.get("itemOid"))
-                raw_odm_dt = v_extra.get("odmDataType")
-                eff_var_type = (
-                    raw_odm_dt.strip()
-                    if isinstance(raw_odm_dt, str) and raw_odm_dt.strip()
-                    else (dd_var.variableType or "Text")
-                )
+                eff_var_type = extract_schema_variable_type(dd_var) or "Text"
                 variables.append(
                     Variable(
                         study_key=study_key,
@@ -370,12 +366,19 @@ class AsyncStudySchemaInspector(_StudySchemaInspectorBase):
 class StudySchemaInspector(_StudySchemaInspectorBase):
     """Fetch and index all structural metadata for an iMednet study."""
 
-    supports_async = True
-
     def __init__(self, sdk: ImednetFacade | AsyncImednetFacade) -> None:
         """Initialize the study schema inspector."""
         super().__init__()
         self._sdk = sdk
+
+    def _resolve_async_facade(self) -> AsyncImednetFacade:
+        """Return an async facade (native or sync-adapted) for canonical async execution."""
+        if is_async_facade(self._sdk):
+            return cast("AsyncImednetFacade", self._sdk)
+        return cast(
+            "AsyncImednetFacade",
+            SyncToAsyncFacadeAdapter(cast("ImednetFacade", self._sdk)),
+        )
 
     def inspect(self, study_key: str, *, force_refresh: bool = False) -> StudySnapshot:
         """Synchronously fetch and return a study snapshot."""
@@ -387,21 +390,21 @@ class StudySchemaInspector(_StudySchemaInspectorBase):
             )
         if not force_refresh and study_key in self._cache:
             return self._cache[study_key]
-        sync_sdk = cast("ImednetFacade", self._sdk)
+        adapter = self._resolve_async_facade()
         return run_sync_over_async(
-            lambda: self._inspect_async(
-                SyncToAsyncFacadeAdapter(sync_sdk), study_key, force_refresh=force_refresh
-            )
+            lambda: self._inspect_async(adapter, study_key, force_refresh=force_refresh)
         )
 
     @deprecated(
         "StudySchemaInspector.async_inspect() is deprecated; "
-        "use await sdk.workflows.uat_inspector.inspect(...) instead."
+        "use sdk.workflows.uat_inspector.inspect(...) on ImednetSDK or "
+        "await async_sdk.workflows.uat_inspector.inspect(...) on AsyncImednetSDK instead.",
+        category=DeprecationWarning,
     )
     async def async_inspect(self, study_key: str, *, force_refresh: bool = False) -> StudySnapshot:
         """Deprecated async alias for fetching metadata concurrently."""
         return await self._inspect_async(
-            cast("AsyncImednetFacade", self._sdk), study_key, force_refresh=force_refresh
+            self._resolve_async_facade(), study_key, force_refresh=force_refresh
         )
 
 

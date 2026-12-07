@@ -143,12 +143,16 @@ _CANONICAL_VARIABLE_TYPES: dict[str, str] = {
     "date": "Date",
     "date ymd": "Date",
     "date mdy": "Date",
-    "date dmy": "Date",
+    "date dmy": "Date DMY",
     "partialdate": "Date",
     "incompletedate": "Date",
     "datetime": "DateTime",
     "date/time": "DateTime",
     "date time": "DateTime",
+    "datetime dmy": "DateTime DMY",
+    "date/time dmy": "DateTime DMY",
+    "date time dmy": "DateTime DMY",
+    "datetime seconds dmy": "DateTime DMY",
     "date/time precision": "DateTime",
     "datetime precision": "DateTime",
     "durationdatetime": "DateTime",
@@ -176,8 +180,8 @@ _CANONICAL_VARIABLE_TYPES: dict[str, str] = {
     "single select": "Single Select",
     "coded": "Single Select",
     "sql": "Single Select",
-    "checkbox": "Multi Select",
-    "check box": "Multi Select",
+    "checkbox": "Checkbox",
+    "check box": "Checkbox",
     "multiselect": "Multi Select",
     "multi select": "Multi Select",
     "calc": "Calculation",
@@ -341,6 +345,73 @@ def normalize_measurement_units(extra_attrs: dict[str, Any] | None) -> list[dict
     return units
 
 
+_HARD_MIN_BOUND_ATTR_KEYS = (
+    "hardMin",
+    "hard_min",
+    "lowerBound",
+    "lower_bound",
+    "rangeMin",
+    "range_min",
+    "minValue",
+    "min_value",
+    "min",
+    "minimum",
+)
+_SOFT_MIN_BOUND_ATTR_KEYS = (
+    "textValidationMin",
+    "text_validation_min",
+    "softMin",
+    "soft_min",
+)
+_HARD_MAX_BOUND_ATTR_KEYS = (
+    "hardMax",
+    "hard_max",
+    "upperBound",
+    "upper_bound",
+    "rangeMax",
+    "range_max",
+    "maxValue",
+    "max_value",
+    "max",
+    "maximum",
+)
+_SOFT_MAX_BOUND_ATTR_KEYS = (
+    "textValidationMax",
+    "text_validation_max",
+    "softMax",
+    "soft_max",
+)
+
+
+def _lookup_first_non_empty_bound(extra_attrs: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    lower_map = {str(k).lower(): v for k, v in extra_attrs.items()}
+    for k in keys:
+        val = extra_attrs.get(k)
+        if val is None or not str(val).strip():
+            val = lower_map.get(k.lower())
+        if val is not None and not isinstance(val, bool) and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _resolve_bound_severity_override(
+    extra_attrs: dict[str, Any],
+    specific_key: str,
+) -> str | None:
+    for key in (specific_key, "boundSeverity", "softHard"):
+        raw = extra_attrs.get(key)
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low == "hard":
+                return "Hard"
+            if low == "soft":
+                return "Soft"
+    annotation = str(extra_attrs.get("fieldAnnotation") or "")
+    if "@HARD" in annotation.upper():
+        return "Hard"
+    return None
+
+
 def normalize_variable_bounds(extra_attrs: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Extract and normalize validation bounds or ODM RangeChecks from extraAttributes.
 
@@ -383,21 +454,29 @@ def normalize_variable_bounds(extra_attrs: dict[str, Any] | None) -> list[dict[s
             return normalized_checks
 
     bounds: list[dict[str, Any]] = []
-    min_val: Any = None
-    for k in ("textValidationMin", "minValue", "min", "minimum"):
-        if k in extra_attrs and extra_attrs[k] is not None and str(extra_attrs[k]).strip():
-            min_val = str(extra_attrs[k]).strip()
-            break
-    if min_val is not None:
-        bounds.append({"comparator": "GE", "softHard": "Soft", "checkValue": min_val})
+    min_override = _resolve_bound_severity_override(extra_attrs, "minBoundSeverity")
+    hard_min = _lookup_first_non_empty_bound(extra_attrs, _HARD_MIN_BOUND_ATTR_KEYS)
+    soft_min = _lookup_first_non_empty_bound(extra_attrs, _SOFT_MIN_BOUND_ATTR_KEYS)
+    if hard_min is not None:
+        bounds.append(
+            {"comparator": "GE", "softHard": min_override or "Hard", "checkValue": hard_min}
+        )
+    if soft_min is not None and (hard_min is None or soft_min != hard_min):
+        bounds.append(
+            {"comparator": "GE", "softHard": min_override or "Soft", "checkValue": soft_min}
+        )
 
-    max_val: Any = None
-    for k in ("textValidationMax", "maxValue", "max", "maximum"):
-        if k in extra_attrs and extra_attrs[k] is not None and str(extra_attrs[k]).strip():
-            max_val = str(extra_attrs[k]).strip()
-            break
-    if max_val is not None:
-        bounds.append({"comparator": "LE", "softHard": "Soft", "checkValue": max_val})
+    max_override = _resolve_bound_severity_override(extra_attrs, "maxBoundSeverity")
+    hard_max = _lookup_first_non_empty_bound(extra_attrs, _HARD_MAX_BOUND_ATTR_KEYS)
+    soft_max = _lookup_first_non_empty_bound(extra_attrs, _SOFT_MAX_BOUND_ATTR_KEYS)
+    if hard_max is not None:
+        bounds.append(
+            {"comparator": "LE", "softHard": max_override or "Hard", "checkValue": hard_max}
+        )
+    if soft_max is not None and (hard_max is None or soft_max != hard_max):
+        bounds.append(
+            {"comparator": "LE", "softHard": max_override or "Soft", "checkValue": soft_max}
+        )
 
     return bounds
 

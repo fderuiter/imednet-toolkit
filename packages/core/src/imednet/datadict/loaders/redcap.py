@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -133,6 +134,55 @@ SUPPORTED_FIELD_TYPES = {
     "sql",
 }
 
+_REDCAP_FIELD_TYPE_HEADERS = frozenset({"field type", "fieldtype", "field_type"})
+_IMEDNET_LOGIC_CAMEL_HEADERS = frozenset(
+    {"logic", "logicXml", "logicRawXml", "businessLogic", "ruleXml"}
+)
+
+
+def detect_imednet_standalone_csv_kind(fieldnames: Sequence[str | None]) -> str | None:
+    """Return the iMednet CSV filename kind if *fieldnames* match a standalone iMednet CSV."""
+    cleaned = [col.strip() for col in fieldnames if col and col.strip()]
+    if not cleaned:
+        return None
+    raw_lowers = {col.lower() for col in cleaned}
+    if raw_lowers & _REDCAP_FIELD_TYPE_HEADERS:
+        return None
+    camels = {to_camel_case(col) for col in cleaned}
+    if "choiceValue" in camels or "choiceText" in camels:
+        return "CHOICES.csv"
+    if (
+        (camels & _IMEDNET_LOGIC_CAMEL_HEADERS)
+        or "xml" in raw_lowers
+        or ({"type", "status", "id"} <= camels and "variableName" not in camels)
+    ):
+        return "BUSINESS_LOGIC.csv"
+    if "variableName" in camels and (
+        "variableType" in camels
+        or "sequence" in camels
+        or "precision" in camels
+        or "formKey" in camels
+        or (
+            camels
+            <= {
+                "form",
+                "formKey",
+                "variableName",
+                "label",
+                "required",
+                "requiredField",
+                "format",
+            }
+            and ("form" in camels or "formKey" in camels)
+        )
+    ):
+        return "QUESTIONS.csv"
+    if ("formKey" in camels or "formId" in camels or "formType" in camels) and (
+        "variableName" not in camels
+    ):
+        return "FORMS.csv"
+    return None
+
 
 def _read_source_text(source: Path | str | TextIO | BinaryIO) -> str:
     """Read CSV content from path, string buffer, or stream into str."""
@@ -195,6 +245,12 @@ def _map_field_type(
         return "Text"
 
     if ft == "text":
+        if (
+            vt in ("datetime_dmy", "datetime dmy", "datetime_seconds_dmy", "datetime seconds dmy")
+            or vt.startswith(("datetime_dmy", "datetime_seconds_dmy"))
+            or ("datetime" in vt and vt.endswith("dmy"))
+        ):
+            return "DateTime DMY"
         if "datetime" in vt:
             return "DateTime"
         if vt in ("date_dmy", "date dmy") or vt.startswith("date_dmy"):
@@ -309,6 +365,13 @@ def load_from_redcap(
         )
         return DataDictionary(metadata=metadata, forms=[])
 
+    standalone_kind = detect_imednet_standalone_csv_kind(reader.fieldnames)
+    if standalone_kind is not None:
+        raise ValueError(
+            f"Standalone iMednet CSV file '{standalone_kind}' detected; "
+            "provide a 4-file CSV directory or .zip archive instead."
+        )
+
     # Map column headers to canonical names
     header_map: dict[str, str] = {}
     for raw_col in reader.fieldnames:
@@ -319,6 +382,16 @@ def load_from_redcap(
             header_map[raw_col] = COLUMN_ALIASES[cleaned_col]
         else:
             header_map[raw_col] = to_camel_case(raw_col.strip())
+
+    mapped_canonical_cols = set(header_map.values())
+    missing_required_cols = [
+        req_col for req_col in ("variableName", "fieldType") if req_col not in mapped_canonical_cols
+    ]
+    if missing_required_cols:
+        record_warning(
+            "Malformed REDCap CSV header: missing required column(s) "
+            f"{', '.join(missing_required_cols)}."
+        )
 
     # 2. Iterate rows and group variables by form
     forms_order: list[str] = []

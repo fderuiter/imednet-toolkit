@@ -1,5 +1,27 @@
 {
   "$defs": {
+    "Alias": {
+      "additionalProperties": false,
+      "description": "A CDISC/CDASH/SDTM terminology alias element (``<Alias>``).",
+      "properties": {
+        "context": {
+          "default": "CDASH",
+          "description": "Alias context (e.g. CDASH, SDTM, CDISC)",
+          "title": "Context",
+          "type": "string"
+        },
+        "name": {
+          "description": "Alias target identifier or terminology name",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Alias",
+      "type": "object"
+    },
     "BusinessLogicRule": {
       "additionalProperties": false,
       "description": "An edit check, workflow trigger, or business logic rule.",
@@ -112,6 +134,14 @@
           "description": "Verbatim XML string (optional, omitted with --no-raw-xml)",
           "title": "Logicrawxml"
         },
+        "aliases": {
+          "description": "CDASH/SDTM aliases on this rule",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
         "extraAttributes": {
           "additionalProperties": true,
           "description": "Additional rule properties or unknown columns",
@@ -149,6 +179,27 @@
           "description": "Display order sequence",
           "title": "Position"
         },
+        "rank": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional numeric rank on ODM CodeListItem or EnumeratedItem",
+          "title": "Rank"
+        },
+        "aliases": {
+          "description": "CDASH/SDTM aliases for this coded item",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
         "extraAttributes": {
           "additionalProperties": true,
           "description": "Unknown columns for this choice",
@@ -161,6 +212,105 @@
         "choiceValue"
       ],
       "title": "Choice",
+      "type": "object"
+    },
+    "CodeList": {
+      "additionalProperties": false,
+      "description": "A CDISC ODM ``<CodeList>`` definition for controlled terminology.",
+      "properties": {
+        "oid": {
+          "description": "Unique OID for the CodeList",
+          "title": "Oid",
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Human-readable CodeList name",
+          "title": "Name"
+        },
+        "dataType": {
+          "default": "text",
+          "description": "ODM DataType of coded values",
+          "title": "Datatype",
+          "type": "string"
+        },
+        "sasFormatName": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SAS format name",
+          "title": "Sasformatname"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional CodeList description",
+          "title": "Description"
+        },
+        "choices": {
+          "description": "Coded items in this CodeList",
+          "items": {
+            "$ref": "#/$defs/Choice"
+          },
+          "title": "Choices",
+          "type": "array"
+        },
+        "externalCodeList": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "External dictionary reference attributes (Dictionary, Version, ref, href)",
+          "title": "Externalcodelist"
+        },
+        "aliases": {
+          "description": "CDASH/SDTM aliases on this CodeList",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
+        "extraAttributes": {
+          "additionalProperties": true,
+          "description": "Additional CodeList attributes",
+          "title": "Extraattributes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "oid"
+      ],
+      "title": "CodeList",
       "type": "object"
     },
     "Form": {
@@ -222,12 +372,28 @@
           "title": "Variables",
           "type": "array"
         },
+        "itemGroups": {
+          "description": "Ordered ItemGroups defined on this form",
+          "items": {
+            "$ref": "#/$defs/ItemGroup"
+          },
+          "title": "Itemgroups",
+          "type": "array"
+        },
         "businessLogic": {
           "description": "Form-scoped business logic rules",
           "items": {
             "$ref": "#/$defs/BusinessLogicRule"
           },
           "title": "Businesslogic",
+          "type": "array"
+        },
+        "aliases": {
+          "description": "CDASH/SDTM aliases on this form",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
           "type": "array"
         },
         "extraAttributes": {
@@ -241,6 +407,213 @@
         "formKey"
       ],
       "title": "Form",
+      "type": "object"
+    },
+    "ItemGroup": {
+      "additionalProperties": false,
+      "description": "A CDISC ODM ``<ItemGroupDef>`` grouping variables within a Form or ReferenceData.",
+      "properties": {
+        "oid": {
+          "description": "Unique OID for the ItemGroupDef",
+          "title": "Oid",
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Human-readable ItemGroupDef name",
+          "title": "Name"
+        },
+        "repeating": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the ItemGroup repeats",
+          "title": "Repeating"
+        },
+        "isReferenceData": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the ItemGroup defines non-subject ReferenceData",
+          "title": "Isreferencedata"
+        },
+        "mandatory": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the ItemGroupRef is mandatory on its parent Form",
+          "title": "Mandatory"
+        },
+        "orderNumber": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Display order of the ItemGroupRef within its parent Form",
+          "title": "Ordernumber"
+        },
+        "sasDatasetName": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SAS dataset name",
+          "title": "Sasdatasetname"
+        },
+        "domain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "SDTM domain code",
+          "title": "Domain"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CDISC Origin classification",
+          "title": "Origin"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ItemGroup role",
+          "title": "Role"
+        },
+        "purpose": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CDISC Purpose classification",
+          "title": "Purpose"
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ItemGroup comment",
+          "title": "Comment"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ItemGroup description",
+          "title": "Description"
+        },
+        "collectionExceptionConditionOid": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Referenced ConditionDef OID on ItemGroupRef",
+          "title": "Collectionexceptionconditionoid"
+        },
+        "variables": {
+          "description": "Ordered variables belonging to this ItemGroup",
+          "items": {
+            "$ref": "#/$defs/Variable"
+          },
+          "title": "Variables",
+          "type": "array"
+        },
+        "aliases": {
+          "description": "CDASH/SDTM aliases on this ItemGroup",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
+        "extraAttributes": {
+          "additionalProperties": true,
+          "description": "Additional ItemGroup attributes",
+          "title": "Extraattributes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "oid"
+      ],
+      "title": "ItemGroup",
       "type": "object"
     },
     "Metadata": {
@@ -298,6 +671,14 @@
             "type": "string"
           },
           "title": "Validationwarnings",
+          "type": "array"
+        },
+        "aliases": {
+          "description": "Protocol or study-level CDISC aliases",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
           "type": "array"
         },
         "extraAttributes": {
@@ -397,12 +778,33 @@
           "description": "Date/Time or number precision",
           "title": "Precision"
         },
+        "codeListOid": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Referenced ODM CodeList OID when applicable",
+          "title": "Codelistoid"
+        },
         "choices": {
           "description": "Allowed choices for categorical variables",
           "items": {
             "$ref": "#/$defs/Choice"
           },
           "title": "Choices",
+          "type": "array"
+        },
+        "aliases": {
+          "description": "CDASH/SDTM aliases on this variable",
+          "items": {
+            "$ref": "#/$defs/Alias"
+          },
+          "title": "Aliases",
           "type": "array"
         },
         "extraAttributes": {
@@ -430,6 +832,22 @@
         "$ref": "#/$defs/Form"
       },
       "title": "Forms",
+      "type": "array"
+    },
+    "referenceItemGroups": {
+      "description": "Standalone ReferenceData ItemGroup definitions not attached to a Form",
+      "items": {
+        "$ref": "#/$defs/ItemGroup"
+      },
+      "title": "Referenceitemgroups",
+      "type": "array"
+    },
+    "codeLists": {
+      "description": "Study-level CDISC ODM CodeList definitions",
+      "items": {
+        "$ref": "#/$defs/CodeList"
+      },
+      "title": "Codelists",
       "type": "array"
     },
     "unassignedBusinessLogic": {

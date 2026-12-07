@@ -895,3 +895,198 @@ def test_cli_validate_dataset_json_routing_json_output_and_secret_redaction(
     assert parsed_err["valid"] is False
     assert parsed_err["error_count"] >= 3
     assert all(api_secret not in err for err in parsed_err["errors"])
+
+
+def test_cli_validate_rejects_standalone_imednet_csvs_and_strict_csv_redcap_errors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict validate rejects standalone iMednet CSV files, invalid MM-DD-YYYY timestamps, orphan rows, and malformed REDCap CSVs with exit code 1."""
+    import zipfile
+
+    standalone_csvs = {
+        "FORMS.csv": "Form Key,Form Name,Date Created\nDM,Demographics,03-15-2026\n",
+        "QUESTIONS.csv": "Form Key,Variable Name,Label,Variable Type\nDM,SUBJID,Subject ID,Text\n",
+        "CHOICES.csv": "Form Key,Variable Name,Choice Value,Choice Text,Position\nDM,SEX,M,Male,1\n",
+        "BUSINESS_LOGIC.csv": "ID,Name,Type,Status,Form,Sequence,Logic\n1,R1,Form,Active,DM,1,\n",
+    }
+    for name, content in standalone_csvs.items():
+        csv_path = tmp_path / name
+        csv_path.write_text(content, encoding="utf-8")
+
+        with pytest.raises(SystemExit) as exc_txt:
+            app(["datadict", "validate", str(csv_path)])
+        assert exc_txt.value.code == 1
+        cap_txt = capsys.readouterr()
+        assert "Validation failed" in cap_txt.err
+
+        with pytest.raises(SystemExit) as exc_json:
+            app(["datadict", "validate", str(csv_path), "--format", "json"])
+        assert exc_json.value.code == 1
+        cap_json = capsys.readouterr()
+        payload = json.loads(cap_json.out)
+        assert payload["valid"] is False
+        assert payload["error_count"] >= 1
+
+    # 4-file CSV directory with invalid MM-DD-YYYY timestamp fails strict validation
+    bad_ts_dir = tmp_path / "bad_ts_export"
+    bad_ts_dir.mkdir()
+    (bad_ts_dir / "FORMS.csv").write_text(
+        "Form Key,Form Name,Date Created\nDM,Demographics,2026-03-15\n",
+        encoding="utf-8",
+    )
+    (bad_ts_dir / "QUESTIONS.csv").write_text(
+        "Form Key,Variable Name,Label,Variable Type\nDM,SUBJID,Subject ID,Text\n",
+        encoding="utf-8",
+    )
+    (bad_ts_dir / "CHOICES.csv").write_text(
+        "Form Key,Variable Name,Choice Value,Choice Text,Position\n",
+        encoding="utf-8",
+    )
+    (bad_ts_dir / "BUSINESS_LOGIC.csv").write_text(
+        "ID,Name,Type,Status,Form,Sequence,Logic\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_dir:
+        app(["datadict", "validate", str(bad_ts_dir)])
+    assert exc_dir.value.code == 1
+    capsys.readouterr()
+
+    # ZIP archive with orphan QUESTIONS.csv row fails strict validation
+    orphan_zip = tmp_path / "orphan_export.zip"
+    with zipfile.ZipFile(orphan_zip, "w") as zf:
+        zf.writestr("FORMS.csv", "Form Key,Form Name\nDM,Demographics\n")
+        zf.writestr(
+            "QUESTIONS.csv",
+            "Form Key,Variable Name,Label,Variable Type\nMISSING_FORM,V1,Label,Text\n",
+        )
+        zf.writestr("CHOICES.csv", "Form Key,Variable Name,Choice Value,Choice Text,Position\n")
+        zf.writestr("BUSINESS_LOGIC.csv", "ID,Name,Type,Status,Form,Sequence,Logic\n")
+
+    with pytest.raises(SystemExit) as exc_zip:
+        app(["datadict", "validate", str(orphan_zip), "--format", "json"])
+    assert exc_zip.value.code == 1
+    zip_payload = json.loads(capsys.readouterr().out)
+    assert zip_payload["valid"] is False
+    assert zip_payload["error_count"] >= 1
+
+    # Malformed REDCap CSV (unrecognized field type) fails strict validation
+    bad_redcap = tmp_path / "bad_redcap.csv"
+    bad_redcap.write_text(
+        "Variable / Field Name,Form Name,Section Header,Field Type,Field Label,"
+        "Choices, Calculations, OR Slider Labels\n"
+        "subj_id,demographics,,not_a_valid_redcap_type,Subject ID,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_rc:
+        app(["datadict", "validate", str(bad_redcap)])
+    assert exc_rc.value.code == 1
+    capsys.readouterr()
+
+
+def test_cli_to_odm_preserves_multi_mdv_signatures_reference_data_and_phi_masking(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict to-odm preserves multi-MDV ODM archives, ReferenceData, 21 CFR Part 11 signatures, and default PHI masking."""
+    source_odm = tmp_path / "source_archive.xml"
+    source_odm.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" '
+        'FileType="Snapshot" FileOID="F.MULTI" CreationDateTime="2026-03-15T10:00:00Z" ODMVersion="1.3.2">\n'
+        '  <Study OID="S.MULTI">\n'
+        "    <GlobalVariables>\n"
+        "      <StudyName>Multi MDV Study</StudyName>\n"
+        "      <StudyDescription>Desc</StudyDescription>\n"
+        "      <ProtocolName>PROTO-MULTI</ProtocolName>\n"
+        "    </GlobalVariables>\n"
+        '    <MetaDataVersion OID="MDV.1" Name="Version 1">\n'
+        '      <FormDef OID="FORM.DM" Name="Demographics" Repeating="No">\n'
+        '        <ItemGroupRef ItemGroupOID="IG.DM" Mandatory="Yes" OrderNumber="1"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG.DM" Name="Demographics" Repeating="No" Origin="CRF">\n'
+        '        <ItemRef ItemOID="IT.BRTHDAT" Mandatory="No" OrderNumber="1"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.BRTHDAT" Name="BRTHDAT" DataType="date">\n'
+        '        <Question><TranslatedText xml:lang="en">Birth Date</TranslatedText></Question>\n'
+        "      </ItemDef>\n"
+        '      <ItemGroupDef OID="IG.REF.LAB" Name="Lab Ranges" Repeating="Yes">\n'
+        '        <ItemRef ItemOID="IT.REF.HI" Mandatory="Yes" OrderNumber="1"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.REF.HI" Name="REF_HI" DataType="float"/>\n'
+        "    </MetaDataVersion>\n"
+        '    <MetaDataVersion OID="MDV.2" Name="Version 2">\n'
+        '      <Include StudyOID="S.MULTI" MetaDataVersionOID="MDV.1"/>\n'
+        '      <FormDef OID="FORM.VS" Name="Vital Signs" Repeating="No">\n'
+        '        <ItemGroupRef ItemGroupOID="IG.VS" Mandatory="Yes" OrderNumber="1"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG.VS" Name="Vitals" Repeating="No">\n'
+        '        <ItemRef ItemOID="IT.HR" Mandatory="Yes" OrderNumber="1"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.HR" Name="HR" DataType="integer"/>\n'
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        '  <AdminData StudyOID="S.MULTI">\n'
+        '    <User OID="USR.1"><LoginName>pi_user</LoginName></User>\n'
+        '    <Location OID="LOC.1" Name="Site 01" LocationType="Site">\n'
+        '      <MetaDataVersionRef StudyOID="S.MULTI" MetaDataVersionOID="MDV.2" EffectiveDate="2026-03-01"/>\n'
+        "    </Location>\n"
+        '    <SignatureDef OID="SIGDEF.PI" Methodology="Electronic">\n'
+        "      <Meaning>Principal Investigator Approval</Meaning>\n"
+        "      <LegalReason>21 CFR Part 11 attestation</LegalReason>\n"
+        "    </SignatureDef>\n"
+        "  </AdminData>\n"
+        '  <ReferenceData StudyOID="S.MULTI" MetaDataVersionOID="MDV.1">\n'
+        '    <ItemGroupData ItemGroupOID="IG.REF.LAB" ItemGroupRepeatKey="1">\n'
+        '      <ItemData ItemOID="IT.REF.HI" Value="120.5"/>\n'
+        "    </ItemGroupData>\n"
+        "  </ReferenceData>\n"
+        '  <ClinicalData StudyOID="S.MULTI" MetaDataVersionOID="MDV.2">\n'
+        '    <SubjectData SubjectKey="SUBJ-01">\n'
+        '      <FormData FormOID="FORM.DM">\n'
+        '        <ItemGroupData ItemGroupOID="IG.DM">\n'
+        '          <ItemData ItemOID="IT.BRTHDAT" Value="1980-05-20"/>\n'
+        "        </ItemGroupData>\n"
+        '        <Signature ID="SIG.1">\n'
+        '          <UserRef UserOID="USR.1"/>\n'
+        '          <LocationRef LocationOID="LOC.1"/>\n'
+        '          <SignatureRef SignatureOID="SIGDEF.PI"/>\n'
+        "          <DateTimeStamp>2026-03-15T09:30:00Z</DateTimeStamp>\n"
+        "        </Signature>\n"
+        "      </FormData>\n"
+        "    </SubjectData>\n"
+        "  </ClinicalData>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+
+    out_masked = tmp_path / "out_masked.xml"
+    app(["datadict", "to-odm", str(source_odm), "--output", str(out_masked)])
+    capsys.readouterr()
+
+    masked_text = out_masked.read_text(encoding="utf-8")
+    assert 'MetaDataVersion OID="MDV.1"' in masked_text
+    assert 'MetaDataVersion OID="MDV.2"' in masked_text
+    assert "<Include " in masked_text
+    assert "<SignatureDef " in masked_text
+    assert "<Signature " in masked_text
+    assert "<ReferenceData " in masked_text
+    assert "1980-05-20" not in masked_text
+    assert "***MASKED***" in masked_text
+
+    # Output passes ODM 1.3.2 XSD + referential validation
+    app(["datadict", "validate", str(out_masked)])
+    assert "Validation passed" in capsys.readouterr().out
+
+    # Also test from-odm --archive -> to-odm JSON archive round-trip
+    archive_json_path = tmp_path / "archive.json"
+    app(["datadict", "from-odm", str(source_odm), "--archive", "--output", str(archive_json_path)])
+    capsys.readouterr()
+
+    out_from_json = tmp_path / "out_from_archive_json.xml"
+    app(["datadict", "to-odm", str(archive_json_path), "--output", str(out_from_json)])
+    capsys.readouterr()
+    from_json_text = out_from_json.read_text(encoding="utf-8")
+    assert 'MetaDataVersion OID="MDV.1"' in from_json_text
+    assert 'MetaDataVersion OID="MDV.2"' in from_json_text
+    assert "***MASKED***" in from_json_text

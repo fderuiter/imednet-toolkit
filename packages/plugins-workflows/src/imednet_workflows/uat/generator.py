@@ -56,6 +56,8 @@ from ._contracts import (
     YES_NO_TYPES as _YES_NO_TYPES,
 )
 from ._contracts import (
+    clamp_temporal_date_str,
+    clamp_temporal_datetime_str,
     coerce_variable_scalar,
     lookup_schema_form_variables,
     normalize_variable_type,
@@ -179,6 +181,10 @@ class SyntheticRecordGenerator:
                 updates["min_value"] = constraints.min_value
             if v.max_value is None and constraints.max_value is not None:
                 updates["max_value"] = constraints.max_value
+            if v.min_temporal is None and constraints.min_temporal is not None:
+                updates["min_temporal"] = constraints.min_temporal
+            if v.max_temporal is None and constraints.max_temporal is not None:
+                updates["max_temporal"] = constraints.max_temporal
             if v.max_length is None and constraints.max_length is not None:
                 updates["max_length"] = constraints.max_length
             if not v.required and constraints.required_policy == "yes":
@@ -492,16 +498,35 @@ class SyntheticRecordGenerator:
             return float(min(max(val, min_f), max_f))
 
         if v_norm in _DATE_TYPES:
-            if spec.global_date_value:
-                return spec.global_date_value.isoformat()
-            return date.today().isoformat()
+            base_date = spec.global_date_value or date.today()
+            return clamp_temporal_date_str(
+                base_date,
+                var_spec.min_temporal,
+                var_spec.max_temporal,
+                allow_dmy="dmy" in v_norm,
+            )
 
         if v_norm in _DATETIME_TYPES:
+            allow_dmy = "dmy" in v_norm
             if spec.global_date_value:
-                return f"{spec.global_date_value.isoformat()}T12:00:00+00:00"
-            if self._seeded or spec.seed is not None:
-                return f"{date.today().isoformat()}T12:00:00+00:00"
-            return datetime.now(UTC).isoformat()
+                gd = spec.global_date_value
+                base_dt = datetime(gd.year, gd.month, gd.day, 12, 0, 0)
+                default_iso = f"{gd.isoformat()}T12:00:00+00:00"
+            elif self._seeded or spec.seed is not None:
+                today = date.today()
+                base_dt = datetime(today.year, today.month, today.day, 12, 0, 0)
+                default_iso = f"{today.isoformat()}T12:00:00+00:00"
+            else:
+                now_utc = datetime.now(UTC)
+                base_dt = now_utc.replace(tzinfo=None)
+                default_iso = now_utc.isoformat()
+            return clamp_temporal_datetime_str(
+                base_dt,
+                var_spec.min_temporal,
+                var_spec.max_temporal,
+                allow_dmy=allow_dmy,
+                default_iso=default_iso,
+            )
 
         if v_norm in _TIME_TYPES:
             return "12:00:00"

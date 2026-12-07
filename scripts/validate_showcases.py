@@ -633,6 +633,7 @@ import ast
 import importlib.util
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import airflow
@@ -665,84 +666,102 @@ for dag_file in sorted(airflow_dir.glob("*.py")):
         errors.append(f"{dag_file}: Could not create module spec")
         continue
     module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        errors.append(f"{dag_file}: Failed to import DAG under Airflow {airflow.__version__}: {exc}")
-        continue
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always", DeprecationWarning)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            errors.append(f"{dag_file}: Failed to import DAG under Airflow {airflow.__version__}: {exc}")
+            continue
 
-    dags = [val for val in vars(module).values() if isinstance(val, dag_classes)]
-    if not dags:
-        errors.append(f"{dag_file}: Did not define any airflow.DAG object")
-        continue
+        dags = [val for val in vars(module).values() if isinstance(val, dag_classes)]
+        if not dags:
+            errors.append(f"{dag_file}: Did not define any airflow.DAG object")
+            continue
 
-    for dag in dags:
-        if getattr(dag, "schedule", "UNSET") is not None:
-            errors.append(f"{dag_file}: Expected dag.schedule to be None, got {dag.schedule!r}")
+        for dag in dags:
+            if getattr(dag, "schedule", "UNSET") is not None:
+                errors.append(f"{dag_file}: Expected dag.schedule to be None, got {dag.schedule!r}")
 
-        for task_obj in dag.tasks:
-            if isinstance(task_obj, ImednetExportOperator):
-                out_csv = export_root / f"{dag.dag_id}_{task_obj.task_id}.csv"
-                study_key = "STUDY" if task_obj.study_key in ("STUDY_KEY", "{{ params.study_key }}") else task_obj.study_key
-                run_op = ImednetExportOperator(
-                    task_id=f"sim_{task_obj.task_id}",
-                    study_key=study_key,
-                    destination=task_obj.destination,
-                    output_path=str(out_csv),
-                    export_func=task_obj.export_func,
-                    export_kwargs=dict(task_obj.export_kwargs),
-                    imednet_conn_id=task_obj.imednet_conn_id,
-                )
-                try:
-                    run_op.execute(context={})
-                except Exception as exc:
-                    errors.append(
-                        f"{dag_file}:{task_obj.task_id}: CSV export failed: {type(exc).__name__}: {exc}"
+            for task_obj in dag.tasks:
+                if isinstance(task_obj, ImednetExportOperator):
+                    out_csv = export_root / f"{dag.dag_id}_{task_obj.task_id}.csv"
+                    study_key = "STUDY" if task_obj.study_key in ("STUDY_KEY", "{{ params.study_key }}") else task_obj.study_key
+                    run_op = ImednetExportOperator(
+                        task_id=f"sim_{task_obj.task_id}",
+                        study_key=study_key,
+                        destination=task_obj.destination,
+                        output_path=str(out_csv),
+                        export_func=task_obj.export_func,
+                        export_kwargs=dict(task_obj.export_kwargs),
+                        imednet_conn_id=task_obj.imednet_conn_id,
                     )
-                    continue
-                if not out_csv.is_file() or out_csv.stat().st_size == 0:
-                    errors.append(f"{dag_file}:{task_obj.task_id}: Expected non-empty CSV at {out_csv}")
-            elif type(task_obj).__name__ == "MappedOperator" and getattr(task_obj, "operator_class", None) is ImednetExportOperator:
-                discover_fn = getattr(module, "discover_export_targets", None)
-                raw_fn = getattr(discover_fn, "function", None)
-                if callable(raw_fn):
                     try:
-                        targets = raw_fn()
+                        run_op.execute(context={})
                     except Exception as exc:
-                        errors.append(f"{dag_file}: Discovery task failed: {type(exc).__name__}: {exc}")
-                        continue
-                    if not targets:
-                        errors.append(f"{dag_file}: Discovery task returned zero targets")
-                        continue
-                    partial_kw = dict(getattr(task_obj, "partial_kwargs", {}))
-                    wrote_non_empty = False
-                    for idx, target in enumerate(targets):
-                        study_key = target["study_key"]
-                        out_csv = Path(target["output_path"])
-                        out_csv.parent.mkdir(parents=True, exist_ok=True)
-                        run_op = ImednetExportOperator(
-                            task_id=f"sim_mapped_{idx}",
-                            study_key=study_key,
-                            destination=partial_kw.get("destination"),
-                            output_path=str(out_csv),
-                            export_func=partial_kw.get("export_func"),
-                            export_kwargs=dict(target.get("export_kwargs") or {}),
-                            imednet_conn_id=partial_kw.get("imednet_conn_id", "imednet_default"),
-                        )
-                        try:
-                            run_op.execute(context={})
-                        except Exception as exc:
-                            errors.append(
-                                f"{dag_file}: Mapped CSV export for '{study_key}' failed: "
-                                f"{type(exc).__name__}: {exc}"
-                            )
-                            break
-                        if study_key == "STUDY" and out_csv.is_file() and out_csv.stat().st_size > 0:
-                            wrote_non_empty = True
-                    if not errors and not wrote_non_empty:
                         errors.append(
-                            f"{dag_file}: Mapped CSV export for 'STUDY' did not produce a non-empty file"
+                            f"{dag_file}:{task_obj.task_id}: CSV export failed: {type(exc).__name__}: {exc}"
                         )
+                        continue
+                    if not out_csv.is_file() or out_csv.stat().st_size == 0:
+                        errors.append(f"{dag_file}:{task_obj.task_id}: Expected non-empty CSV at {out_csv}")
+                elif type(task_obj).__name__ == "MappedOperator" and getattr(task_obj, "operator_class", None) is ImednetExportOperator:
+                    discover_fn = getattr(module, "discover_export_targets", None)
+                    raw_fn = getattr(discover_fn, "function", None)
+                    if callable(raw_fn):
+                        try:
+                            targets = raw_fn()
+                        except Exception as exc:
+                            errors.append(f"{dag_file}: Discovery task failed: {type(exc).__name__}: {exc}")
+                            continue
+                        if not targets:
+                            errors.append(f"{dag_file}: Discovery task returned zero targets")
+                            continue
+                        partial_kw = dict(getattr(task_obj, "partial_kwargs", {}))
+                        wrote_non_empty = False
+                        for idx, target in enumerate(targets):
+                            study_key = target["study_key"]
+                            out_csv = Path(target["output_path"])
+                            out_csv.parent.mkdir(parents=True, exist_ok=True)
+                            run_op = ImednetExportOperator(
+                                task_id=f"sim_mapped_{idx}",
+                                study_key=study_key,
+                                destination=partial_kw.get("destination"),
+                                output_path=str(out_csv),
+                                export_func=partial_kw.get("export_func"),
+                                export_kwargs=dict(target.get("export_kwargs") or {}),
+                                imednet_conn_id=partial_kw.get("imednet_conn_id", "imednet_default"),
+                            )
+                            try:
+                                run_op.execute(context={})
+                            except Exception as exc:
+                                errors.append(
+                                    f"{dag_file}: Mapped CSV export for '{study_key}' failed: "
+                                    f"{type(exc).__name__}: {exc}"
+                                )
+                                break
+                            if study_key == "STUDY" and out_csv.is_file() and out_csv.stat().st_size > 0:
+                                wrote_non_empty = True
+                        if not errors and not wrote_non_empty:
+                            errors.append(
+                                f"{dag_file}: Mapped CSV export for 'STUDY' did not produce a non-empty file"
+                            )
+
+    resolved_dag_file = dag_file.resolve()
+    for caught in caught_warnings:
+        if not issubclass(caught.category, DeprecationWarning):
+            continue
+        msg_text = str(caught.message)
+        warn_path = Path(caught.filename).resolve() if caught.filename else None
+        if (
+            "export_func" in msg_text
+            or "apache_airflow_providers_imednet" in msg_text
+            or "imednet" in (caught.filename or "")
+            or warn_path == resolved_dag_file
+        ):
+            errors.append(
+                f"{dag_file}: Unexpected DeprecationWarning emitted during showcase validation: {msg_text}"
+            )
 
 if errors:
     for err in errors:
