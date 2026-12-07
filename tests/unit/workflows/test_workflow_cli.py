@@ -879,7 +879,26 @@ def test_workflows_validate_standards_reports_scores_and_enforces_min_score(
     assert any("unprefixedVar" in w for w in report_payload["warnings"])
     assert "Secret Patient" not in res_json.stdout
 
-    # Passing explicit permissive --min-score exits 0 when score >= min_score
+    # Governed ERROR violations fail even permissive --min-score unless --allow-standards-errors is set
+    res_block_errors = runner.invoke(
+        cli.app,
+        [
+            "workflows",
+            "validate-standards",
+            "STUDY_STD",
+            "--profile",
+            "drug",
+            "--domain",
+            "AE",
+            "--min-score",
+            "0",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_block_errors.exit_code == 1
+    assert json.loads(res_block_errors.stdout)["items"][0]["passed"] is False
+
     res_pass_threshold = runner.invoke(
         cli.app,
         [
@@ -892,6 +911,7 @@ def test_workflows_validate_standards_reports_scores_and_enforces_min_score(
             "AE",
             "--min-score",
             "0",
+            "--allow-standards-errors",
             "--format",
             "json",
         ],

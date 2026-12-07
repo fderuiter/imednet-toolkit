@@ -1,5 +1,8 @@
 """Export-sink error types."""
 
+from collections.abc import Sequence
+from typing import Any
+
 from .base import ImednetError
 
 
@@ -23,3 +26,34 @@ class ExportBatchError(ExportError):
         """
         super().__init__(message)
         self.batch_id = batch_id
+
+
+class StandardsValidationError(ExportError):
+    """Raised when study records fail pre-write CDISC standards readiness validation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        score: float | None = None,
+        min_standards_score: float | None = None,
+        profile: str | None = None,
+        violations: Sequence[Any] = (),
+        report: Any | None = None,
+    ) -> None:
+        """Initialize a standards validation error.
+
+        Args:
+            message: Masked human-readable failure diagnostic.
+            score: Evaluated CDISC standards readiness score across the study stream.
+            min_standards_score: Configured minimum standards readiness threshold, if set.
+            profile: Name of the evaluated standards profile.
+            violations: Tuple of validation violations observed across the study stream.
+            report: Optional evaluated StandardsReadinessReport snapshot.
+        """
+        super().__init__(message)
+        self.score = score
+        self.min_standards_score = min_standards_score
+        self.profile = profile
+        self.violations = tuple(violations)
+        self.report = report

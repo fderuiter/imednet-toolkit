@@ -163,14 +163,31 @@ def _add_streaming_export_args(
         dest="standards_profile",
         choices=PROFILE_REGISTRY.list_profiles(),
         default=None,
-        help="CDISC standards readiness profile used to validate study batches.",
+        help="CDISC standards readiness profile evaluated across the study stream before writes.",
     )
     parser.add_argument(
         "--min-standards-score",
         dest="min_standards_score",
         type=float,
         default=None,
-        help="Minimum CDISC StandardsReadinessValidator score (0-100) required per batch.",
+        help="Minimum study-wide CDISC StandardsReadinessValidator score (0-100) required before writes.",
+    )
+    parser.add_argument(
+        "--unconfigured-domain-policy",
+        dest="unconfigured_domain_policy",
+        choices=["warn", "error", "ignore"],
+        default=None,
+        help=(
+            "Policy for unmapped non-SDTM forms during study readiness checks "
+            "(defaults to 'warn' when --sdtm-domain is omitted and 'error' when set)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-standards-errors",
+        dest="allow_standards_errors",
+        action="store_true",
+        default=False,
+        help="Allow governed ERROR-severity standards violations when study score meets --min-standards-score.",
     )
     parser.add_argument(
         "--naming-convention",
@@ -263,6 +280,11 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
             print_error("Error: --min-standards-score must be between 0 and 100.")
             sys.exit(1)
         opts["min_standards_score"] = min_standards_score
+    unconfigured_domain_policy = getattr(args, "unconfigured_domain_policy", None)
+    if unconfigured_domain_policy is not None:
+        opts["unconfigured_domain_policy"] = unconfigured_domain_policy
+    if getattr(args, "allow_standards_errors", False):
+        opts["allow_standards_errors"] = True
     naming_convention = getattr(args, "naming_convention", None)
     if naming_convention is not None:
         opts["naming_convention"] = naming_convention
