@@ -9,12 +9,24 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .logic import LogicTreeEvaluator, extract_variable_constraints, parse_logic_xml
-from .models import BusinessLogicRule, DataDictionary, Form
+from .logic import (
+    LogicTreeEvaluator,
+    _is_dmy_variable,
+    _parse_comparable_temporal,
+    extract_variable_constraints,
+    parse_logic_xml,
+)
+from .models import BusinessLogicRule, DataDictionary, Form, Variable
 from .normalize import _is_file_target, _safe_is_file, normalize_form_id
 
 SCHEMA_PATH = Path(__file__).parent / "resources" / "data-dictionary-1.0.0.schema.json"
 _RULE_VALIDATOR = LogicTreeEvaluator()
+_API_PARTIAL_METADATA_NOTICE = (
+    "Business logic rules and choices, required variable policies, and numeric or length "
+    "bounds are not exposed by the standard REST API (/variables) and require an offline "
+    "CSV, CDISC ODM XML, or REDCap data dictionary export. Forms and variables loaded "
+    "successfully."
+)
 
 __all__ = [
     "SCHEMA_PATH",
@@ -192,12 +204,96 @@ def _validate_rule_semantics(
                         )
 
 
+def _validate_variable_semantics(
+    var: Variable,
+    v_loc: str,
+    *,
+    seen_vars: set[str],
+    container_label: str,
+    errors: list[str],
+    vars_bucket: set[str] | None = None,
+) -> None:
+    """Validate duplicate variableName/choiceValue and inverted numeric/length/temporal bounds."""
+    vn = var.variableName.strip()
+    if vn in seen_vars:
+        errors.append(f"[{v_loc}.variableName] Duplicate variableName '{vn}' on {container_label}")
+    else:
+        seen_vars.add(vn)
+        if vars_bucket is not None:
+            vars_bucket.add(vn)
+
+    seen_choices: set[str] = set()
+    for c_idx, choice in enumerate(var.choices):
+        cv = choice.choiceValue
+        if cv in seen_choices:
+            errors.append(
+                f"[{v_loc}.choices.{c_idx}.choiceValue] Duplicate choiceValue '{cv}' "
+                f"on variable '{vn}'"
+            )
+        else:
+            seen_choices.add(cv)
+
+    constraints = extract_variable_constraints(var)
+    if (
+        constraints.min_value is not None
+        and constraints.max_value is not None
+        and constraints.min_value > constraints.max_value
+    ):
+        errors.append(
+            f"[{v_loc}] Inverted numeric bounds on variable '{vn}': "
+            f"minValue ({constraints.min_value}) > maxValue ({constraints.max_value})"
+        )
+    if (
+        constraints.min_length is not None
+        and constraints.max_length is not None
+        and constraints.min_length > constraints.max_length
+    ):
+        errors.append(
+            f"[{v_loc}] Inverted length bounds on variable '{vn}': "
+            f"minLength ({constraints.min_length}) > maxLength ({constraints.max_length})"
+        )
+    if constraints.min_temporal is not None and constraints.max_temporal is not None:
+        allow_dmy = _is_dmy_variable(var)
+        min_dt = _parse_comparable_temporal(constraints.min_temporal, allow_dmy=allow_dmy)
+        max_dt = _parse_comparable_temporal(constraints.max_temporal, allow_dmy=allow_dmy)
+        if min_dt is not None and max_dt is not None and min_dt > max_dt:
+            errors.append(
+                f"[{v_loc}] Inverted temporal bounds on variable '{vn}': "
+                f"min ({constraints.min_temporal}) > max ({constraints.max_temporal})"
+            )
+
+
 def _validate_semantics(dd: DataDictionary) -> list[str]:
-    """Validate duplicate keys, broken references, and inverted variable bounds."""
+    """Validate duplicate keys, broken references, loader warnings, and inverted variable bounds."""
     errors: list[str] = []
+    for w_idx, warn_msg in enumerate(dd.metadata.validationWarnings):
+        cleaned_warn = str(warn_msg).strip()
+        if not cleaned_warn:
+            continue
+        if dd.metadata.source == "api" and cleaned_warn == _API_PARTIAL_METADATA_NOTICE:
+            continue
+        errors.append(f"[metadata.validationWarnings.{w_idx}] {cleaned_warn}")
+
     forms_by_key: dict[str, Form] = {}
     vars_by_form: dict[str, set[str]] = {}
     seen_form_ids: dict[str, str] = {}
+    known_codelist_oids: set[str] = set()
+
+    for cl_idx, cl in enumerate(dd.codeLists):
+        cl_oid = cl.oid.strip()
+        if cl_oid in known_codelist_oids:
+            errors.append(f"[codeLists.{cl_idx}.oid] Duplicate CodeList oid '{cl_oid}'")
+        elif cl_oid:
+            known_codelist_oids.add(cl_oid)
+        seen_cl_choices: set[str] = set()
+        for c_idx, choice in enumerate(cl.choices):
+            if choice.choiceValue in seen_cl_choices:
+                errors.append(
+                    f"[codeLists.{cl_idx}.choices.{c_idx}.choiceValue] "
+                    f"Duplicate choiceValue '{choice.choiceValue}' on CodeList '{cl_oid}'"
+                )
+            else:
+                seen_cl_choices.add(choice.choiceValue)
 
     # Pass 1: Check duplicate formKeys, formIds, variableNames, choiceValues, and inverted bounds
     for f_idx, form in enumerate(dd.forms):
@@ -219,48 +315,65 @@ def _validate_semantics(dd: DataDictionary) -> list[str]:
             else:
                 seen_form_ids[fid_key] = fk
 
+        seen_form_ig_oids: set[str] = set()
+        for g_idx, ig in enumerate(form.itemGroups):
+            ig_oid = ig.oid.strip()
+            if ig_oid in seen_form_ig_oids:
+                errors.append(
+                    f"[forms.{f_idx}.itemGroups.{g_idx}.oid] "
+                    f"Duplicate ItemGroup oid '{ig_oid}' on form '{fk}'"
+                )
+            elif ig_oid:
+                seen_form_ig_oids.add(ig_oid)
+
         seen_vars: set[str] = set()
         for v_idx, var in enumerate(form.variables):
-            vn = var.variableName.strip()
-            v_loc = f"forms.{f_idx}.variables.{v_idx}"
-            if vn in seen_vars:
-                errors.append(
-                    f"[{v_loc}.variableName] Duplicate variableName '{vn}' on form '{fk}'"
-                )
-            else:
-                seen_vars.add(vn)
-                if fk in vars_by_form:
-                    vars_by_form[fk].add(vn)
-
-            seen_choices: set[str] = set()
-            for c_idx, choice in enumerate(var.choices):
-                cv = choice.choiceValue
-                if cv in seen_choices:
-                    errors.append(
-                        f"[{v_loc}.choices.{c_idx}.choiceValue] Duplicate choiceValue '{cv}' "
-                        f"on variable '{vn}'"
-                    )
-                else:
-                    seen_choices.add(cv)
-
-            constraints = extract_variable_constraints(var)
+            _validate_variable_semantics(
+                var,
+                f"forms.{f_idx}.variables.{v_idx}",
+                seen_vars=seen_vars,
+                container_label=f"form '{fk}'",
+                errors=errors,
+                vars_bucket=vars_by_form.get(fk),
+            )
             if (
-                constraints.min_value is not None
-                and constraints.max_value is not None
-                and constraints.min_value > constraints.max_value
+                dd.codeLists
+                and var.codeListOid
+                and var.codeListOid.strip()
+                and var.codeListOid.strip() not in known_codelist_oids
             ):
                 errors.append(
-                    f"[{v_loc}] Inverted numeric bounds on variable '{vn}': "
-                    f"minValue ({constraints.min_value}) > maxValue ({constraints.max_value})"
+                    f"[forms.{f_idx}.variables.{v_idx}.codeListOid] "
+                    f"Broken reference: CodeList '{var.codeListOid.strip()}' does not exist"
                 )
+
+    seen_ref_ig_oids: set[str] = set()
+    for rg_idx, ref_ig in enumerate(dd.referenceItemGroups):
+        rg_oid = ref_ig.oid.strip()
+        if rg_oid in seen_ref_ig_oids:
+            errors.append(
+                f"[referenceItemGroups.{rg_idx}.oid] Duplicate ReferenceData ItemGroup oid '{rg_oid}'"
+            )
+        elif rg_oid:
+            seen_ref_ig_oids.add(rg_oid)
+        seen_rg_vars: set[str] = set()
+        for rv_idx, rvar in enumerate(ref_ig.variables):
+            _validate_variable_semantics(
+                rvar,
+                f"referenceItemGroups.{rg_idx}.variables.{rv_idx}",
+                seen_vars=seen_rg_vars,
+                container_label=f"referenceItemGroup '{rg_oid}'",
+                errors=errors,
+            )
             if (
-                constraints.min_length is not None
-                and constraints.max_length is not None
-                and constraints.min_length > constraints.max_length
+                dd.codeLists
+                and rvar.codeListOid
+                and rvar.codeListOid.strip()
+                and rvar.codeListOid.strip() not in known_codelist_oids
             ):
                 errors.append(
-                    f"[{v_loc}] Inverted length bounds on variable '{vn}': "
-                    f"minLength ({constraints.min_length}) > maxLength ({constraints.max_length})"
+                    f"[referenceItemGroups.{rg_idx}.variables.{rv_idx}.codeListOid] "
+                    f"Broken reference: CodeList '{rvar.codeListOid.strip()}' does not exist"
                 )
 
     # Collect all known rule IDs for OID reference checks
@@ -283,6 +396,16 @@ def _validate_semantics(dd: DataDictionary) -> list[str]:
                 f"[forms.{f_idx}.extraAttributes.collectionExceptionConditionOid] "
                 f"Broken reference: condition '{f_cond.strip()}' does not exist"
             )
+        for g_idx, ig in enumerate(form.itemGroups):
+            if (
+                ig.collectionExceptionConditionOid
+                and ig.collectionExceptionConditionOid.strip()
+                and ig.collectionExceptionConditionOid.strip() not in all_rule_ids
+            ):
+                errors.append(
+                    f"[forms.{f_idx}.itemGroups.{g_idx}.collectionExceptionConditionOid] "
+                    f"Broken reference: condition '{ig.collectionExceptionConditionOid.strip()}' does not exist"
+                )
         for v_idx, var in enumerate(form.variables):
             v_loc = f"forms.{f_idx}.variables.{v_idx}.extraAttributes"
             m_oid = var.extraAttributes.get("methodOid")
@@ -306,6 +429,30 @@ def _validate_semantics(dd: DataDictionary) -> list[str]:
                 seen_rule_ids=seen_rule_ids,
                 errors=errors,
             )
+
+    for rg_idx, ref_ig in enumerate(dd.referenceItemGroups):
+        if (
+            ref_ig.collectionExceptionConditionOid
+            and ref_ig.collectionExceptionConditionOid.strip()
+            and ref_ig.collectionExceptionConditionOid.strip() not in all_rule_ids
+        ):
+            errors.append(
+                f"[referenceItemGroups.{rg_idx}.collectionExceptionConditionOid] "
+                f"Broken reference: condition '{ref_ig.collectionExceptionConditionOid.strip()}' does not exist"
+            )
+        for rv_idx, rvar in enumerate(ref_ig.variables):
+            rv_loc = f"referenceItemGroups.{rg_idx}.variables.{rv_idx}.extraAttributes"
+            m_oid = rvar.extraAttributes.get("methodOid")
+            if isinstance(m_oid, str) and m_oid.strip() and m_oid.strip() not in all_rule_ids:
+                errors.append(
+                    f"[{rv_loc}.methodOid] Broken reference: method '{m_oid.strip()}' does not exist"
+                )
+            c_oid = rvar.extraAttributes.get("collectionExceptionConditionOid")
+            if isinstance(c_oid, str) and c_oid.strip() and c_oid.strip() not in all_rule_ids:
+                errors.append(
+                    f"[{rv_loc}.collectionExceptionConditionOid] "
+                    f"Broken reference: condition '{c_oid.strip()}' does not exist"
+                )
 
     for r_idx, rule in enumerate(dd.unassignedBusinessLogic):
         _validate_rule_semantics(

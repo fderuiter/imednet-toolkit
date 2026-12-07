@@ -1763,3 +1763,364 @@ def test_dataset_json_scalar_types_coercion_strict_timestamps_and_single_pass_va
     )
     with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
         to_dataset_json(bypassed_env)
+
+
+def test_lossless_odm_archive_multi_mdv_signatures_refdata_codelists_and_spi_exports() -> None:
+    """load_odm_archive and to_odm_xml round-trip multiple MetaDataVersions, <Include>, multi-group forms, typed ReferenceData + audits/annotations, 21 CFR Part 11 signatures, CodeList Rank/SASFormatName, and CDASH Aliases."""
+    from imednet.datadict import (
+        Alias,
+        CodeList,
+        ItemGroup,
+        OdmMetaDataVersion,
+        OdmMetaDataVersionInclude,
+        OdmSignature,
+        OdmSignatureDef,
+        load_odm_archive,
+        to_odm_xml,
+        validate_odm_xml,
+    )
+    from imednet.spi import cdisc as spi_cdisc
+    from imednet.spi import models as spi_models
+
+    # Verify SPI re-exports match core models
+    for sym in (
+        "OdmArchive",
+        "OdmMetaDataVersion",
+        "OdmMetaDataVersionInclude",
+        "OdmSignature",
+        "OdmSignatureDef",
+    ):
+        assert getattr(spi_cdisc, sym) is not None
+        assert getattr(spi_models, sym) is not None
+    assert Alias is not None and CodeList is not None and ItemGroup is not None
+    assert (
+        OdmMetaDataVersion is not None
+        and OdmMetaDataVersionInclude is not None
+        and OdmSignature is not None
+        and OdmSignatureDef is not None
+    )
+
+    rich_odm_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3"
+     FileType="Transactional"
+     FileOID="FILE.LOSSLESS.01"
+     CreationDateTime="2026-04-01T12:00:00Z"
+     ODMVersion="1.3.2">
+  <Study OID="STUDY.LOSSLESS">
+    <GlobalVariables>
+      <StudyName>Lossless Exchange Study</StudyName>
+      <StudyDescription>Full ODM 1.3.2 Archive</StudyDescription>
+      <ProtocolName>PROTO-LOSSLESS</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.1.0" Name="Protocol v1.0" Description="Initial">
+      <Protocol>
+        <Description><TranslatedText xml:lang="en">Protocol Desc</TranslatedText></Description>
+        <StudyEventRef StudyEventOID="SE.BASE" OrderNumber="1" Mandatory="Yes"/>
+        <Alias Context="CDASH" Name="PROT_ALIAS"/>
+      </Protocol>
+      <StudyEventDef OID="SE.BASE" Name="Baseline" Repeating="No" Type="Scheduled">
+        <Description><TranslatedText xml:lang="en">Baseline Visit</TranslatedText></Description>
+        <FormRef FormOID="FORM.PE" OrderNumber="1" Mandatory="Yes"/>
+        <Alias Context="SDTM" Name="VISIT1"/>
+      </StudyEventDef>
+      <FormDef OID="FORM.PE" Name="Physical Exam" Repeating="No">
+        <Description><TranslatedText xml:lang="en">Multi-group PE form</TranslatedText></Description>
+        <ItemGroupRef ItemGroupOID="IG.PE.HEADER" OrderNumber="1" Mandatory="Yes"/>
+        <ItemGroupRef ItemGroupOID="IG.PE.VITALS" OrderNumber="2" Mandatory="No"/>
+        <Alias Context="CDASH" Name="PE"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.PE.HEADER" Name="Exam Header" Repeating="No" SASDatasetName="PEHDR" Origin="CRF" Role="Header" Purpose="Tabulation" Comment="Header group">
+        <Description><TranslatedText xml:lang="en">PE Header</TranslatedText></Description>
+        <ItemRef ItemOID="IT.PEDAT" OrderNumber="1" Mandatory="Yes" Role="Timing"/>
+        <Alias Context="CDASH" Name="PE_HDR"/>
+      </ItemGroupDef>
+      <ItemGroupDef OID="IG.PE.VITALS" Name="Exam Vitals" Repeating="Yes" Domain="VS" Origin="eDT" Role="Measurement">
+        <ItemRef ItemOID="IT.SYSBP" OrderNumber="1" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.POS" OrderNumber="2" Mandatory="No"/>
+      </ItemGroupDef>
+      <ItemGroupDef OID="IG.REF.NORMAL" Name="Lab Normal Ranges" Repeating="Yes" Origin="Assigned" Role="Reference">
+        <Description><TranslatedText xml:lang="en">Standalone Reference Table</TranslatedText></Description>
+        <ItemRef ItemOID="IT.REF.TEST" OrderNumber="1" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.REF.ULN" OrderNumber="2" Mandatory="Yes"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.PEDAT" Name="PEDAT" DataType="date" SASFieldName="PEDAT">
+        <Question><TranslatedText xml:lang="en">Exam Date</TranslatedText></Question>
+        <RangeCheck Comparator="GE" SoftHard="Soft">
+          <CheckValue>2026-01-01</CheckValue>
+          <ErrorMessage><TranslatedText xml:lang="en">Before 2026</TranslatedText></ErrorMessage>
+        </RangeCheck>
+        <Alias Context="CDASH" Name="PEDAT"/>
+      </ItemDef>
+      <ItemDef OID="IT.SYSBP" Name="SYSBP" DataType="integer" Length="3">
+        <Question><TranslatedText xml:lang="en">Systolic BP</TranslatedText></Question>
+        <RangeCheck Comparator="GE" SoftHard="Hard">
+          <CheckValue>50</CheckValue>
+        </RangeCheck>
+        <RangeCheck Comparator="LE" SoftHard="Soft">
+          <CheckValue>220</CheckValue>
+        </RangeCheck>
+      </ItemDef>
+      <ItemDef OID="IT.POS" Name="VSPOS" DataType="text" Length="10">
+        <Question><TranslatedText xml:lang="en">Position</TranslatedText></Question>
+        <CodeListRef CodeListOID="CL.POS"/>
+      </ItemDef>
+      <ItemDef OID="IT.REF.TEST" Name="LBTESTCD" DataType="text" Length="8">
+        <CodeListRef CodeListOID="CL.EXT.LOINC"/>
+      </ItemDef>
+      <ItemDef OID="IT.REF.ULN" Name="LBSTNRHI" DataType="float" Length="8" SignificantDigits="2"/>
+      <CodeList OID="CL.POS" Name="Body Position" DataType="text" SASFormatName="$POSFMT">
+        <Description><TranslatedText xml:lang="en">Measurement position</TranslatedText></Description>
+        <CodeListItem CodedValue="SITTING" Rank="0.00001" OrderNumber="1">
+          <Decode><TranslatedText xml:lang="en">Sitting</TranslatedText></Decode>
+          <Alias Context="NCI" Name="C62122"/>
+        </CodeListItem>
+        <CodeListItem CodedValue="STANDING" Rank="2" OrderNumber="2">
+          <Decode><TranslatedText xml:lang="en">Standing</TranslatedText></Decode>
+        </CodeListItem>
+        <Alias Context="SDTM" Name="POSITION"/>
+      </CodeList>
+      <CodeList OID="CL.EXT.LOINC" Name="LOINC Dictionary" DataType="text">
+        <ExternalCodeList Dictionary="LOINC" Version="2.77" href="https://loinc.org"/>
+      </CodeList>
+    </MetaDataVersion>
+    <MetaDataVersion OID="MDV.2.0" Name="Protocol v2.0">
+      <Include StudyOID="STUDY.LOSSLESS" MetaDataVersionOID="MDV.1.0"/>
+      <FormDef OID="FORM.ADDON" Name="Amendment Form" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.ADDON" OrderNumber="1" Mandatory="Yes"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.ADDON" Name="Amendment Group" Repeating="No">
+        <ItemRef ItemOID="IT.ADDON" OrderNumber="1" Mandatory="Yes"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.ADDON" Name="ADDON_NOTE" DataType="text" Length="100"/>
+    </MetaDataVersion>
+  </Study>
+  <AdminData StudyOID="STUDY.LOSSLESS">
+    <User OID="USR.PI" UserType="Investigator">
+      <LoginName>dr_smith</LoginName>
+      <DisplayName>Dr. Smith</DisplayName>
+    </User>
+    <Location OID="LOC.01" Name="General Hospital" LocationType="Site">
+      <MetaDataVersionRef StudyOID="STUDY.LOSSLESS" MetaDataVersionOID="MDV.1.0" EffectiveDate="2026-01-01"/>
+      <MetaDataVersionRef StudyOID="STUDY.LOSSLESS" MetaDataVersionOID="MDV.2.0" EffectiveDate="2026-03-01"/>
+    </Location>
+    <SignatureDef OID="SIGDEF.1" Methodology="Electronic">
+      <Meaning>Investigator Approval</Meaning>
+      <LegalReason>I attest that the data are accurate per 21 CFR Part 11.</LegalReason>
+    </SignatureDef>
+  </AdminData>
+  <ReferenceData StudyOID="STUDY.LOSSLESS" MetaDataVersionOID="MDV.1.0">
+    <ItemGroupData ItemGroupOID="IG.REF.NORMAL" ItemGroupRepeatKey="1" TransactionType="Insert">
+      <AuditRecord ID="AUD.REF.1">
+        <UserRef UserOID="USR.PI"/>
+        <LocationRef LocationOID="LOC.01"/>
+        <DateTimeStamp>2026-01-10T08:00:00Z</DateTimeStamp>
+        <ReasonForChange>Initial reference load</ReasonForChange>
+      </AuditRecord>
+      <Signature ID="SIG.REF.INLINE">
+        <UserRef UserOID="USR.PI"/>
+        <LocationRef LocationOID="LOC.01"/>
+        <SignatureRef SignatureOID="SIGDEF.1"/>
+        <DateTimeStamp>2026-01-10T08:05:00Z</DateTimeStamp>
+      </Signature>
+      <Annotation SeqNum="1" ID="ANN.REF.1">
+        <Comment>Verified reference range</Comment>
+      </Annotation>
+      <ItemData ItemOID="IT.REF.TEST" Value="GLUC" AuditRecordID="AUD.REF.1" SignatureID="SIG.REF.POOL" AnnotationID="ANN.REF.1"/>
+      <ItemData ItemOID="IT.REF.ULN" Value="110.25"/>
+    </ItemGroupData>
+    <AuditRecords>
+      <AuditRecord ID="AUD.REF.POOL">
+        <UserRef UserOID="USR.PI"/>
+        <LocationRef LocationOID="LOC.01"/>
+        <DateTimeStamp>2026-01-10T08:00:00Z</DateTimeStamp>
+      </AuditRecord>
+    </AuditRecords>
+    <Signatures>
+      <Signature ID="SIG.REF.POOL">
+        <UserRef UserOID="USR.PI"/>
+        <LocationRef LocationOID="LOC.01"/>
+        <SignatureRef SignatureOID="SIGDEF.1"/>
+        <DateTimeStamp>2026-01-10T08:06:00Z</DateTimeStamp>
+      </Signature>
+    </Signatures>
+    <Annotations>
+      <Annotation SeqNum="1" ID="ANN.REF.POOL">
+        <Comment>Pool annotation</Comment>
+      </Annotation>
+    </Annotations>
+  </ReferenceData>
+  <ClinicalData StudyOID="STUDY.LOSSLESS" MetaDataVersionOID="MDV.2.0">
+    <SubjectData SubjectKey="SUBJ-101">
+      <StudyEventData StudyEventOID="SE.BASE">
+        <FormData FormOID="FORM.PE">
+          <Signature ID="SIG.FORM.1">
+            <UserRef UserOID="USR.PI"/>
+            <LocationRef LocationOID="LOC.01"/>
+            <SignatureRef SignatureOID="SIGDEF.1"/>
+            <DateTimeStamp>2026-03-15T15:00:00Z</DateTimeStamp>
+          </Signature>
+          <ItemGroupData ItemGroupOID="IG.PE.HEADER">
+            <ItemData ItemOID="IT.PEDAT" Value="2026-03-15"/>
+          </ItemGroupData>
+          <ItemGroupData ItemGroupOID="IG.PE.VITALS" ItemGroupRepeatKey="1">
+            <ItemData ItemOID="IT.SYSBP" Value="122" SignatureID="SIG.CLIN.POOL"/>
+            <ItemData ItemOID="IT.POS" Value="SITTING"/>
+          </ItemGroupData>
+        </FormData>
+        <FormData FormOID="FORM.ADDON">
+          <ItemGroupData ItemGroupOID="IG.ADDON">
+            <ItemData ItemOID="IT.ADDON" Value="Amendment recorded"/>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+    <Signatures>
+      <Signature ID="SIG.CLIN.POOL">
+        <UserRef UserOID="USR.PI"/>
+        <LocationRef LocationOID="LOC.01"/>
+        <SignatureRef SignatureOID="SIGDEF.1"/>
+        <DateTimeStamp>2026-03-15T15:05:00Z</DateTimeStamp>
+      </Signature>
+    </Signatures>
+  </ClinicalData>
+</ODM>"""
+
+    assert validate_odm_xml(rich_odm_xml) == []
+    archive = load_odm_archive(rich_odm_xml)
+
+    # 1. Multiple MetaDataVersions + <Include>
+    assert len(archive.metadata_versions) == 2
+    mdv1, mdv2 = archive.metadata_versions
+    assert mdv1.oid == "MDV.1.0"
+    assert mdv2.oid == "MDV.2.0"
+    assert mdv2.include is not None
+    assert mdv2.include.study_oid == "STUDY.LOSSLESS"
+    assert mdv2.include.metadata_version_oid == "MDV.1.0"
+
+    # 2. Multi-ItemGroup form + standalone ReferenceData definitions + CodeLists + Aliases
+    pe_form = next(f for f in mdv1.data_dictionary.forms if f.formKey == "FORM.PE")
+    assert len(pe_form.itemGroups) == 2
+    assert [ig.oid for ig in pe_form.itemGroups] == ["IG.PE.HEADER", "IG.PE.VITALS"]
+    assert pe_form.itemGroups[0].origin == "CRF"
+    assert pe_form.itemGroups[0].role == "Header"
+    assert [v.variableName for v in pe_form.variables] == ["IT.PEDAT", "IT.SYSBP", "IT.POS"]
+    assert any(a.name == "PE" and a.context == "CDASH" for a in pe_form.aliases)
+
+    assert len(mdv1.data_dictionary.referenceItemGroups) == 1
+    ref_ig = mdv1.data_dictionary.referenceItemGroups[0]
+    assert ref_ig.oid == "IG.REF.NORMAL"
+    assert [v.variableName for v in ref_ig.variables] == ["IT.REF.TEST", "IT.REF.ULN"]
+
+    cl_by_oid = {cl.oid: cl for cl in mdv1.data_dictionary.codeLists}
+    assert cl_by_oid["CL.POS"].sasFormatName == "$POSFMT"
+    assert cl_by_oid["CL.POS"].choices[0].rank == pytest.approx(0.00001)
+    assert cl_by_oid["CL.EXT.LOINC"].externalCodeList is not None
+    assert (
+        cl_by_oid["CL.EXT.LOINC"].externalCodeList.get("dictionary")
+        or cl_by_oid["CL.EXT.LOINC"].externalCodeList.get("Dictionary")
+    ) == "LOINC"
+
+    # 3. 21 CFR Part 11 signatures & ReferenceData audits/annotations
+    assert len(archive.admin_data[0].signature_defs) == 1
+    assert archive.admin_data[0].signature_defs[0].oid == "SIGDEF.1"
+    assert len(archive.reference_data[0].signatures) == 1
+    assert len(archive.reference_data[0].audit_records) == 1
+    assert len(archive.reference_data[0].annotations) == 1
+    assert archive.reference_data[0].item_group_data[0].signature is not None
+    assert archive.reference_data[0].item_group_data[0].items[0].signature_id == "SIG.REF.POOL"
+    assert len(archive.clinical_data[0].signatures) == 1
+
+    # 4. Serialize back to ODM XML and verify lossless XSD + semantic round-trip
+    emitted_xml = to_odm_xml(archive, mask_phi=False)
+    assert validate_odm_xml(emitted_xml) == []
+    assert 'Rank="0.00001"' in emitted_xml
+    assert "1e-05" not in emitted_xml
+    assert 'SASFormatName="$POSFMT"' in emitted_xml
+
+    reloaded = load_odm_archive(emitted_xml)
+    assert len(reloaded.metadata_versions) == 2
+    assert reloaded.metadata_versions[1].include == mdv2.include
+    assert len(reloaded.admin_data[0].signature_defs) == 1
+    assert len(reloaded.reference_data[0].signatures) == 1
+    assert len(reloaded.clinical_data[0].signatures) == 1
+    reloaded_pe = next(
+        f for f in reloaded.metadata_versions[0].data_dictionary.forms if f.formKey == "FORM.PE"
+    )
+    assert [ig.oid for ig in reloaded_pe.itemGroups] == ["IG.PE.HEADER", "IG.PE.VITALS"]
+    assert len(reloaded.metadata_versions[0].data_dictionary.referenceItemGroups) == 1
+
+
+def test_redcap_to_odm_roundtrip_preserves_dmy_checkbox_identifier_phi_masking_and_rules() -> None:
+    """REDCap DataDictionary round-trips through to_odm_xml and load_from_cdisc_odm preserving Date DMY, DateTime DMY, Checkbox, identifier PHI masking, branchingLogic, and calculation."""
+    import io
+
+    from imednet.datadict import (
+        build_odm_archive,
+        load_from_cdisc_odm,
+        load_from_redcap,
+        load_odm_archive,
+        to_odm_xml,
+        validate_odm_xml,
+    )
+
+    redcap_csv = (
+        "Variable / Field Name,Form Name,Section Header,Field Type,Field Label,"
+        "\"Choices, Calculations, OR Slider Labels\",Field Note,Text Validation Type OR Show Slider Number,"
+        "Text Validation Min,Text Validation Max,Identifier?,Branching Logic (Show field only if...),"
+        "Required Field?,Custom Alignment,Question Number (surveys only),Matrix Group Name,"
+        "Matrix Ranking?,Field Annotation\n"
+        "national_code,enrollment,,text,National Code,,,,,,"
+        "y,,y,,,,,\n"
+        "visit_dmy,enrollment,,text,Visit Date (DMY),,,date_dmy,01-01-2026,31-12-2026,"
+        ",,,y,,,,\n"
+        "dose_dtm_dmy,enrollment,,text,Dose DateTime (DMY),,,datetime_dmy,,,"
+        ",,,,,,@READONLY\n"
+        "symptoms,enrollment,,checkbox,Symptoms,\"1, Fever | 2, Cough\",,,,,"
+        ",[visit_dmy] != '',y,,,,,\n"
+        "bmi_calc,enrollment,,calc,BMI,[weight] / ([height]*[height]),,,,,"
+        ",,,,,,,\n"
+    )
+    dd = load_from_redcap(io.StringIO(redcap_csv), strict=True)
+    vars_by_name = {v.variableName: v for v in dd.forms[0].variables}
+    assert vars_by_name["visit_dmy"].variableType == "Date DMY"
+    assert vars_by_name["dose_dtm_dmy"].variableType == "DateTime DMY"
+    assert vars_by_name["symptoms"].variableType == "Checkbox"
+    assert vars_by_name["national_code"].extraAttributes.get("identifier") == "y"
+
+    # Build ODM archive with clinical record containing custom identifier="y" field; default mask_phi=True masks it!
+    archive_with_clin = build_odm_archive(
+        "S.REDCAP",
+        data_dictionary=dd,
+        records=[
+            {
+                "recordId": 1,
+                "subjectKey": "SUBJ-RC1",
+                "formKey": "enrollment",
+                "recordData": {
+                    "national_code": "SECRET-ID-9988",
+                    "visit_dmy": "2026-05-25",
+                },
+            }
+        ],
+    )
+    masked_xml = to_odm_xml(archive_with_clin)  # default mask_phi=True
+    assert validate_odm_xml(masked_xml) == []
+    assert "SECRET-ID-9988" not in masked_xml
+    assert "***MASKED***" in masked_xml
+
+    roundtripped_archive = load_odm_archive(masked_xml)
+    rt_vars = {v.variableName: v for v in roundtripped_archive.data_dictionary.forms[0].variables}
+    assert rt_vars["visit_dmy"].variableType == "Date DMY"
+    assert rt_vars["dose_dtm_dmy"].variableType == "DateTime DMY"
+    assert rt_vars["symptoms"].variableType == "Checkbox"
+    assert rt_vars["national_code"].extraAttributes.get("identifier") == "y"
+    assert rt_vars["symptoms"].extraAttributes.get("branchingLogic") == "[visit_dmy] != ''"
+    assert (
+        rt_vars["bmi_calc"].extraAttributes.get("calculation") == "[weight] / ([height]*[height])"
+    )
+
+    # Pure metadata ODM XML also round-trips cleanly via load_from_cdisc_odm
+    meta_only_dd = load_from_cdisc_odm(to_odm_xml(dd))
+    assert {v.variableName: v.variableType for v in meta_only_dd.forms[0].variables}[
+        "symptoms"
+    ] == "Checkbox"

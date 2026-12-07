@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import re
 import sys
@@ -13,6 +15,7 @@ from typing import Any, NoReturn, cast
 
 from imednet.datadict import load_from_api, load_from_cdisc_odm, load_from_csv, load_from_redcap
 from imednet.datadict.loaders.api import can_load_from_api
+from imednet.datadict.loaders.redcap import detect_imednet_standalone_csv_kind
 from imednet.datadict.models import DataDictionary
 from imednet.errors import (
     ApiError,
@@ -213,10 +216,28 @@ def guard_stdin_dash_tty(file_arg: str | None) -> None:
         sys.exit(1)
 
 
+def _reject_standalone_imednet_csv(path: Path) -> None:
+    """Inspect *path*'s CSV header row and reject standalone iMednet 4-file CSV exports."""
+    raw_text = path.read_text(encoding="utf-8-sig")
+    if not raw_text.strip():
+        return
+    reader = csv.reader(io.StringIO(raw_text))
+    headers = next(reader, None)
+    if headers is None:
+        return
+    standalone_kind = detect_imednet_standalone_csv_kind(headers)
+    if standalone_kind is not None:
+        raise ValueError(
+            f"Standalone iMednet CSV file '{standalone_kind}' detected at '{path}'; "
+            "provide a 4-file CSV directory or .zip archive instead."
+        )
+
+
 def load_offline_schema(
     schema_source: str | Path,
     *,
     study_key: str | None = None,
+    strict: bool = False,
 ) -> DataDictionary:
     """Load an offline :class:`DataDictionary` from JSON, ODM XML, REDCap CSV, ZIP, or CSV dir."""
     eff_study_key = study_key if study_key else None
@@ -224,19 +245,20 @@ def load_offline_schema(
     if not path.exists():
         raise ValueError(f"Schema path not found: '{schema_source}'")
     if path.is_dir():
-        return load_from_csv(path, study_key=eff_study_key)
+        return load_from_csv(path, study_key=eff_study_key, strict=strict)
     suffix = path.suffix.lower()
     if suffix == ".zip":
-        return load_from_csv(path, study_key=eff_study_key)
+        return load_from_csv(path, study_key=eff_study_key, strict=strict)
     if suffix == ".json":
         dd = DataDictionary.model_validate_json(path.read_text(encoding="utf-8"))
         if eff_study_key:
             dd.metadata.studyKey = eff_study_key
         return dd
     if suffix == ".xml":
-        return load_from_cdisc_odm(path, study_key=eff_study_key)
+        return load_from_cdisc_odm(path, study_key=eff_study_key, strict=strict)
     if suffix == ".csv":
-        return load_from_redcap(path, study_key=eff_study_key)
+        _reject_standalone_imednet_csv(path)
+        return load_from_redcap(path, study_key=eff_study_key, strict=strict)
     raise ValueError(
         f"Unsupported schema file format '{path.suffix}'. "
         "Expected .json, .xml, .csv, .zip, or directory."
