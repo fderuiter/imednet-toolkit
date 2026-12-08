@@ -249,7 +249,7 @@ class Query(ImednetBaseModel):
     )
     status: QueryStatus = Field(
         default=QueryStatus.OPEN,
-        json_schema_extra={"wire": False},
+        json_schema_extra={"wire": False, "sdk_only": True},
     )
 
     @model_validator(mode="wrap")

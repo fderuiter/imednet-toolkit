@@ -24,6 +24,7 @@ class RouteContract:
     allowed_query_params: frozenset[str]
     filter_attributes: frozenset[str] = frozenset()
     sort_attributes: frozenset[str] = frozenset()
+    allow_record_data_sort: bool = False
     is_synthetic: bool = False
 
 
@@ -95,6 +96,7 @@ def build_simulation_route_table() -> tuple[RouteContract, ...]:
         reg_name = ep_index.get(resource)
         filter_attrs: frozenset[str] = frozenset()
         sort_attrs: frozenset[str] = frozenset()
+        allow_record_data_sort = False
         if reg_name is not None:
             ep_cls = ENDPOINT_REGISTRY[reg_name]
             raw_filter = getattr(ep_cls, "FILTER_ATTRIBUTES", None)
@@ -103,6 +105,7 @@ def build_simulation_route_table() -> tuple[RouteContract, ...]:
             raw_sort = getattr(ep_cls, "SORT_ATTRIBUTES", None)
             if raw_sort is not None:
                 sort_attrs = frozenset(raw_sort)
+            allow_record_data_sort = bool(getattr(ep_cls, "ALLOW_RECORD_DATA_SORT", False))
 
         routes.append(
             RouteContract(
@@ -112,6 +115,7 @@ def build_simulation_route_table() -> tuple[RouteContract, ...]:
                 allowed_query_params=frozenset(op.query_params),
                 filter_attributes=filter_attrs,
                 sort_attributes=sort_attrs,
+                allow_record_data_sort=allow_record_data_sort,
             )
         )
 

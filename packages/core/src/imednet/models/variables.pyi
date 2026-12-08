@@ -11,7 +11,9 @@ class Variable(ImednetBaseModel):
 
     label: str | None = Field(default=None, alias="label")
     variable_oid: str | None = Field(default=None, alias="variableOid")
-    required: bool | str | None = Field(default=None, alias="required")
+    required: bool | str | None = Field(
+        default=None, alias="required", json_schema_extra={"sdk_only": True}
+    )
     study_key: str | None = Field(default=None, alias="studyKey")
     variable_id: int | None = Field(default=None, alias="variableId")
     variable_type: str | None = Field(default=None, alias="variableType")

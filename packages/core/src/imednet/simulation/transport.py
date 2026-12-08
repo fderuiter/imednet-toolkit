@@ -74,6 +74,7 @@ def _parse_sort_specs(
     raw_sorts: list[str],
     *,
     allowed_sort_attributes: Collection[str] | None = None,
+    allow_record_data_sort: bool = False,
 ) -> list[dict[str, str]]:
     """Parse repeated `sort` query values into `{'property': ..., 'direction': ...}` specs."""
     specs: list[dict[str, str]] = []
@@ -109,7 +110,16 @@ def _parse_sort_specs(
                 attribute="sort",
                 value=raw,
             )
-        if allowed_sort_attributes is not None and prop not in allowed_sort_attributes:
+        is_record_data_prop = (
+            allow_record_data_sort
+            and prop.startswith("recordData.")
+            and len(prop) > len("recordData.")
+        )
+        if (
+            allowed_sort_attributes is not None
+            and prop not in allowed_sort_attributes
+            and not is_record_data_prop
+        ):
             raise _QueryParamError(
                 f"Unsupported sort property '{prop}'.",
                 attribute="sort",
@@ -144,6 +154,18 @@ def _apply_sort(
         present: list[tuple[tuple[int, float, str], int, dict[str, Any]]] = []
         missing: list[dict[str, Any]] = []
         for idx, item in enumerate(result):
+            if prop.startswith("recordData."):
+                var_name = prop[len("recordData.") :]
+                record_data = item.get("recordData")
+                if not isinstance(record_data, Mapping) or var_name not in record_data:
+                    missing.append(item)
+                    continue
+                val = record_data.get(var_name)
+                if val is None:
+                    missing.append(item)
+                else:
+                    present.append((_normalize_sort_value(val), idx, item))
+                continue
             val = item.get(prop)
             if prop not in item or val is None:
                 missing.append(item)
@@ -455,7 +477,13 @@ class SimulationTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             raw_sorts = list(request.url.params.get_list("sort"))
             if not raw_sorts and "sort" in params:
                 raw_sorts = [params["sort"]]
-            sort_specs = _parse_sort_specs(raw_sorts, allowed_sort_attributes=route.sort_attributes)
+            sort_specs = _parse_sort_specs(
+                raw_sorts,
+                allowed_sort_attributes=route.sort_attributes,
+                allow_record_data_sort=(
+                    route.allow_record_data_sort and not project_none_record_data
+                ),
+            )
             if sort_specs:
                 items = _apply_sort(items, sort_specs)
 
