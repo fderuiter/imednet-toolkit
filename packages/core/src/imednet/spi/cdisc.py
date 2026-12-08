@@ -68,6 +68,7 @@ from imednet.models.sdtm import (
     deduplicate_sdtm_rows,
     extract_sdtm_composite_key,
     format_nested_variable_name,
+    normalize_sdtm_dataframe_columns,
     prefix_colliding_variable_name,
 )
 
@@ -125,6 +126,7 @@ __all__ = [
     "map_revisions_to_audit_records",
     "map_sites_and_users_to_admin_data",
     "normalize_odm_datetime",
+    "normalize_sdtm_dataframe_columns",
     "prefix_colliding_variable_name",
     "to_dataset_json",
     "to_dataset_json_file",

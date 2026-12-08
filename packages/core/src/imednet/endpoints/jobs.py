@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from imednet.core.context import sdk_governance_context
 from imednet.core.endpoint.dispatch import execute_operation
 from imednet.core.endpoint.edc_mixin import EdcAsyncGetEndpoint, EdcSyncGetEndpoint
 from imednet.core.endpoint.operations.get import PathGetOperation
@@ -142,9 +143,10 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         self._validate_study_key(study_key)
         validate_path_segment(batch_id, name="batch_id")
         poller = JobPoller(self.get, fetch_result=self.fetch_result if resolve_results else None)
-        if on_progress is None:
-            return poller.run(study_key, batch_id, interval, timeout)
-        return poller.run(study_key, batch_id, interval, timeout, on_progress=on_progress)
+        with sdk_governance_context(self):
+            if on_progress is None:
+                return poller.run(study_key, batch_id, interval, timeout)
+            return poller.run(study_key, batch_id, interval, timeout, on_progress=on_progress)
 
     def poll_many(
         self,
@@ -163,12 +165,18 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         self._validate_study_key(study_key)
         for batch_id in batch_ids:
             validate_path_segment(batch_id, name="batch_id")
-        return JobPoller(
-            self.get,
-            fetch_result=self.fetch_result if resolve_results else None,
-        ).poll_many(
-            study_key, batch_ids, interval, timeout, on_progress=on_progress, fail_fast=fail_fast
-        )
+        with sdk_governance_context(self):
+            return JobPoller(
+                self.get,
+                fetch_result=self.fetch_result if resolve_results else None,
+            ).poll_many(
+                study_key,
+                batch_ids,
+                interval,
+                timeout,
+                on_progress=on_progress,
+                fail_fast=fail_fast,
+            )
 
 
 class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # type: ignore[misc]
@@ -222,9 +230,10 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
             self.get,
             fetch_result=self.fetch_result if resolve_results else None,
         )
-        if on_progress is None:
-            return await poller.run(study_key, batch_id, interval, timeout)
-        return await poller.run(study_key, batch_id, interval, timeout, on_progress=on_progress)
+        with sdk_governance_context(self):
+            if on_progress is None:
+                return await poller.run(study_key, batch_id, interval, timeout)
+            return await poller.run(study_key, batch_id, interval, timeout, on_progress=on_progress)
 
     async def poll_many(
         self,
@@ -243,9 +252,15 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         self._validate_study_key(study_key)
         for batch_id in batch_ids:
             validate_path_segment(batch_id, name="batch_id")
-        return await AsyncJobPoller(
-            self.get,
-            fetch_result=self.fetch_result if resolve_results else None,
-        ).async_poll_many(
-            study_key, batch_ids, interval, timeout, on_progress=on_progress, fail_fast=fail_fast
-        )
+        with sdk_governance_context(self):
+            return await AsyncJobPoller(
+                self.get,
+                fetch_result=self.fetch_result if resolve_results else None,
+            ).async_poll_many(
+                study_key,
+                batch_ids,
+                interval,
+                timeout,
+                on_progress=on_progress,
+                fail_fast=fail_fast,
+            )

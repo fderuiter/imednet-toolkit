@@ -41,6 +41,14 @@ imednet.utils.batch\_coordinator module
    :members:
    :show-inheritance:
 
+imednet.utils.batch\_results module
+-----------------------------------
+
+.. automodule:: imednet.utils.batch_results
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.utils.dates module
 --------------------------
 
@@ -101,6 +109,14 @@ imednet.utils.pandas module
 ---------------------------
 
 .. automodule:: imednet.utils.pandas
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
+imednet.utils.post\_filter module
+---------------------------------
+
+.. automodule:: imednet.utils.post_filter
    :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
    :members:
    :show-inheritance:

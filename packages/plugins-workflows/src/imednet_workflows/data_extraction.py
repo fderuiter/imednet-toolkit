@@ -7,12 +7,18 @@ from imednet.spi.cdisc import OdmAuditRecord, map_revisions_to_audit_records
 from imednet.spi.models import Record, RecordRevision
 from imednet.spi.sink_base import is_record_deleted
 from imednet.spi.utils import (
+    PostFilterSliceIterator,
+    PostFilterSlicePlan,
     SyncToAsyncFacadeAdapter,
     call_async_facade_method,
+    collect_post_filtered_async,
+    extract_post_filter_slice,
+    filter_supported_fallback_kwargs,
     is_async_facade,
     matches_revision_date_bound,
     matches_revision_date_bounds,
     parse_revision_timestamp_utc,
+    resolve_endpoint_list_callable,
     resolve_enrichment_pipeline,
     run_sync_over_async,
     sdk_governance_context,
@@ -46,43 +52,7 @@ def _prepare_record_criteria_filters(
     return final_record_filter_dict, effective_rdf
 
 
-class _FilteredRecordIterator(Iterator[Record]):
-    """Lazy iterator over ``Record`` items preserving underlying ``has_more`` pagination state."""
-
-    def __init__(
-        self,
-        raw_source: Iterable[Record],
-        predicate: Callable[[Record], bool],
-        on_complete: Callable[[int], None] | None = None,
-    ) -> None:
-        self._raw_source = raw_source
-        self._iterator = iter(raw_source)
-        self._predicate = predicate
-        self._on_complete = on_complete
-        self._yielded = 0
-        self._done = False
-
-    @property
-    def has_more(self) -> bool:
-        """Return True when unread pages or buffered records remain in ``raw_source``."""
-        return not self._done and bool(getattr(self._raw_source, "has_more", False))
-
-    def __iter__(self) -> "_FilteredRecordIterator":
-        return self
-
-    def __next__(self) -> Record:
-        while True:
-            try:
-                rec = next(self._iterator)
-            except StopIteration:
-                if not self._done:
-                    self._done = True
-                    if self._on_complete is not None:
-                        self._on_complete(self._yielded)
-                raise
-            if self._predicate(rec):
-                self._yielded += 1
-                return rec
+_DEFAULT_RECORD_PAGE_SIZE = 100
 
 
 class AsyncDataExtractionWorkflow:
@@ -107,6 +77,22 @@ class AsyncDataExtractionWorkflow:
         **other_filters: Any,
     ) -> list[Record]:
         """Asynchronously extract records matching combined subject, visit, and record filters."""
+        final_record_filter_dict, effective_rdf = _prepare_record_criteria_filters(
+            record_filter,
+            record_data_filter,
+            other_filters,
+        )
+        has_local_checks = (not include_deleted) or bool(subject_filter) or bool(visit_filter)
+        if has_local_checks:
+            slice_plan = extract_post_filter_slice(
+                final_record_filter_dict,
+                default_page_size=_DEFAULT_RECORD_PAGE_SIZE,
+            )
+            if slice_plan.upstream_page_size is not None:
+                final_record_filter_dict["size"] = slice_plan.upstream_page_size
+        else:
+            slice_plan = PostFilterSlicePlan()
+
         matching_subject_keys: set[str] | None = None
         if subject_filter:
             if on_progress:
@@ -129,7 +115,7 @@ class AsyncDataExtractionWorkflow:
             visits = list(
                 await call_async_facade_method(self._sdk, "get_visits", study_key, **visit_filter)
             )
-            if matching_subject_keys:
+            if matching_subject_keys is not None:
                 visits = [v for v in visits if v.subject_key in matching_subject_keys]
 
             matching_visit_ids = {v.visit_id for v in visits if v.visit_id is not None}
@@ -140,37 +126,45 @@ class AsyncDataExtractionWorkflow:
                     on_progress("No visits matched criteria; returning 0 records.")
                 return []
 
-        final_record_filter_dict, effective_rdf = _prepare_record_criteria_filters(
-            record_filter,
-            record_data_filter,
-            other_filters,
-        )
-
         if on_progress:
             on_progress(f"Querying records for study '{study_key}'...")
-        records: list[Record] = list(
-            await call_async_facade_method(
+
+        records_list_fn = resolve_endpoint_list_callable(self._sdk, "records", "get_records")
+        if records_list_fn is not None:
+            list_kwargs = dict(final_record_filter_dict)
+            if effective_rdf is not None:
+                list_kwargs["record_data_filter"] = effective_rdf
+            raw_source: Any = records_list_fn(study_key=study_key, **list_kwargs)
+        else:
+            fallback_kwargs = filter_supported_fallback_kwargs(
+                getattr(self._sdk, "get_records", None),
+                final_record_filter_dict,
+            )
+            raw_source = await call_async_facade_method(
                 self._sdk,
                 "get_records",
                 study_key=study_key,
                 record_data_filter=effective_rdf,
-                **final_record_filter_dict,
+                **fallback_kwargs,
             )
+
+        if matching_subject_keys and on_progress:
+            on_progress("Filtering records by matched subject keys...")
+        if matching_visit_ids and on_progress:
+            on_progress("Filtering records by matched visit IDs...")
+
+        def _matches_record(rec: Record) -> bool:
+            if not include_deleted and is_record_deleted(rec):
+                return False
+            if matching_subject_keys is not None and rec.subject_key not in matching_subject_keys:
+                return False
+            return not (matching_visit_ids is not None and rec.visit_id not in matching_visit_ids)
+
+        result_records = await collect_post_filtered_async(
+            raw_source,
+            _matches_record if has_local_checks else None,
+            slice_plan=slice_plan,
         )
-
-        if not include_deleted:
-            records = [r for r in records if not is_record_deleted(r)]
-
-        if matching_subject_keys:
-            if on_progress:
-                on_progress("Filtering records by matched subject keys...")
-            records = [r for r in records if r.subject_key in matching_subject_keys]
-        if matching_visit_ids:
-            if on_progress:
-                on_progress("Filtering records by matched visit IDs...")
-            records = [r for r in records if r.visit_id in matching_visit_ids]
-
-        result_records = list(records)
         if on_progress:
             on_progress(f"Extraction complete: found {len(result_records)} matching records.")
 
@@ -194,19 +188,43 @@ class AsyncDataExtractionWorkflow:
             end_date=end_date,
         )
 
-        revisions: list[RecordRevision] = list(
-            await call_async_facade_method(
+        rev_predicate: Callable[[RecordRevision], bool] | None = None
+        if local_date_bounds:
+            slice_plan = extract_post_filter_slice(
+                upstream_filters,
+                default_page_size=_DEFAULT_RECORD_PAGE_SIZE,
+            )
+            if slice_plan.upstream_page_size is not None:
+                upstream_filters["size"] = slice_plan.upstream_page_size
+            bounds = tuple(local_date_bounds)
+            rev_predicate = lambda rev: matches_revision_date_bounds(rev, bounds)  # noqa: E731
+        else:
+            slice_plan = PostFilterSlicePlan()
+
+        revisions_list_fn = resolve_endpoint_list_callable(
+            self._sdk,
+            "record_revisions",
+            "get_record_revisions",
+        )
+        if revisions_list_fn is not None:
+            raw_revisions: Any = revisions_list_fn(study_key=study_key, **upstream_filters)
+        else:
+            fallback_kwargs = filter_supported_fallback_kwargs(
+                getattr(self._sdk, "get_record_revisions", None),
+                upstream_filters,
+            )
+            raw_revisions = await call_async_facade_method(
                 self._sdk,
                 "get_record_revisions",
                 study_key,
-                **upstream_filters,
+                **fallback_kwargs,
             )
+
+        return await collect_post_filtered_async(
+            raw_revisions,
+            rev_predicate,
+            slice_plan=slice_plan,
         )
-        if local_date_bounds:
-            revisions = [
-                rev for rev in revisions if matches_revision_date_bounds(rev, local_date_bounds)
-            ]
-        return revisions
 
     async def extract_odm_audit_records(
         self,
@@ -304,14 +322,28 @@ class DataExtractionWorkflow:
         **other_filters: Any,
     ) -> Iterator[Record]:
         """Lazily yield records matching combined subject, visit, and record filters."""
-        import inspect
-
         ensure_sync_workflow_mode(
             is_async_facade(self._sdk),
             "DataExtractionWorkflow",
             "iter_records_by_criteria",
             "extract_records_by_criteria",
         )
+
+        final_record_filter_dict, effective_rdf = _prepare_record_criteria_filters(
+            record_filter,
+            record_data_filter,
+            other_filters,
+        )
+        has_local_checks = (not include_deleted) or bool(subject_filter) or bool(visit_filter)
+        if has_local_checks:
+            slice_plan = extract_post_filter_slice(
+                final_record_filter_dict,
+                default_page_size=_DEFAULT_RECORD_PAGE_SIZE,
+            )
+            if slice_plan.upstream_page_size is not None:
+                final_record_filter_dict["size"] = slice_plan.upstream_page_size
+        else:
+            slice_plan = PostFilterSlicePlan()
 
         matching_subject_keys: set[str] | None = None
         if subject_filter:
@@ -324,7 +356,12 @@ class DataExtractionWorkflow:
             if not matching_subject_keys:
                 if on_progress:
                     on_progress("No subjects matched criteria; returning 0 records.")
-                return iter(())
+                return PostFilterSliceIterator(
+                    (),
+                    lambda _: True,
+                    take=0,
+                    explicit_page=slice_plan.page,
+                )
 
         matching_visit_ids: set[int] | None = None
         if visit_filter:
@@ -339,51 +376,27 @@ class DataExtractionWorkflow:
             if not matching_visit_ids:
                 if on_progress:
                     on_progress("No visits matched criteria; returning 0 records.")
-                return iter(())
-
-        final_record_filter_dict, effective_rdf = _prepare_record_criteria_filters(
-            record_filter,
-            record_data_filter,
-            other_filters,
-        )
+                return PostFilterSliceIterator(
+                    (),
+                    lambda _: True,
+                    take=0,
+                    explicit_page=slice_plan.page,
+                )
 
         if on_progress:
             on_progress(f"Querying records for study '{study_key}'...")
 
-        sdk_dict = getattr(self._sdk, "__dict__", {})
-        mock_children = getattr(self._sdk, "_mock_children", {})
-        is_mock_sdk = type(self._sdk).__module__.startswith("unittest.mock")
-        has_explicit_records = "records" in sdk_dict or "records" in mock_children
-        has_explicit_get_records = "get_records" in sdk_dict or "get_records" in mock_children
-        if is_mock_sdk and has_explicit_get_records and not has_explicit_records:
-            records_ep = None
-        else:
-            records_ep = getattr(self._sdk, "records", None)
-        records_list_fn = getattr(records_ep, "list", None) if records_ep is not None else None
-        use_records_list = callable(records_list_fn)
-        if use_records_list and has_explicit_get_records:
-            ep_dict = getattr(records_ep, "__dict__", {})
-            ep_mock_children = getattr(records_ep, "_mock_children", {})
-            if "list" not in ep_dict and "list" not in ep_mock_children:
-                use_records_list = False
-
-        if use_records_list and records_list_fn is not None:
+        records_list_fn = resolve_endpoint_list_callable(self._sdk, "records", "get_records")
+        if records_list_fn is not None:
             list_kwargs = dict(final_record_filter_dict)
             if effective_rdf is not None:
                 list_kwargs["record_data_filter"] = effective_rdf
-            raw_source: Iterable[Record] = records_list_fn(study_key, **list_kwargs)
+            raw_source: Iterable[Record] = records_list_fn(study_key=study_key, **list_kwargs)
         else:
-            fallback_kwargs = dict(final_record_filter_dict)
-            if "size" in fallback_kwargs:
-                try:
-                    sig = inspect.signature(self._sdk.get_records)
-                    has_var_kw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                    if not has_var_kw and "size" not in sig.parameters:
-                        fallback_kwargs.pop("size", None)
-                except (TypeError, ValueError):
-                    pass
+            fallback_kwargs = filter_supported_fallback_kwargs(
+                getattr(self._sdk, "get_records", None),
+                final_record_filter_dict,
+            )
             raw_source = self._sdk.get_records(
                 study_key=study_key,
                 record_data_filter=effective_rdf,
@@ -401,22 +414,14 @@ class DataExtractionWorkflow:
             if on_progress:
                 on_progress(f"Extraction complete: found {count} matching records.")
 
-        if hasattr(raw_source, "has_more"):
-            return _FilteredRecordIterator(
-                raw_source,
-                _matches,
-                on_complete=_notify_complete if on_progress else None,
-            )
-
-        def _yield_filtered() -> Iterator[Record]:
-            count = 0
-            for rec in raw_source:
-                if _matches(rec):
-                    count += 1
-                    yield rec
-            _notify_complete(count)
-
-        return _yield_filtered()
+        return PostFilterSliceIterator(
+            raw_source,
+            _matches if has_local_checks else (lambda _: True),
+            skip=slice_plan.skip,
+            take=slice_plan.take,
+            explicit_page=slice_plan.page,
+            on_complete=_notify_complete if on_progress else None,
+        )
 
     def extract_audit_trail(
         self,

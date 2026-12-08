@@ -157,26 +157,27 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
                 kw.pop("resolve_results", None)
             return ep.poll_many(sk, bids, **kw)
 
-        return _submit_records_batch_sync(
-            study_key,
-            records_data,
-            email_notify,
-            validate_study_key_fn=self._validate_study_key,
-            create_records_fn=self.create,
-            poll_single_fn=_poll_one,
-            poll_many_fn=_poll_many,
-            sdk=_build_sync_schema_adapter(getattr(self, "_client", None)),
-            schema=schema,
-            chunk_size=chunk_size,
-            skip_validation=skip_validation,
-            wait_for_completion=wait_for_completion,
-            timeout=timeout,
-            interval=interval,
-            on_progress=on_progress,
-            dry_run=dry_run,
-            collect_errors=collect_errors,
-            resolve_results=resolve_results,
-        )
+        with sdk_governance_context(self):
+            return _submit_records_batch_sync(
+                study_key,
+                records_data,
+                email_notify,
+                validate_study_key_fn=self._validate_study_key,
+                create_records_fn=self.create,
+                poll_single_fn=_poll_one,
+                poll_many_fn=_poll_many,
+                sdk=_build_sync_schema_adapter(getattr(self, "_client", None)),
+                schema=schema,
+                chunk_size=chunk_size,
+                skip_validation=skip_validation,
+                wait_for_completion=wait_for_completion,
+                timeout=timeout,
+                interval=interval,
+                on_progress=on_progress,
+                dry_run=dry_run,
+                collect_errors=collect_errors,
+                resolve_results=resolve_results,
+            )
 
     def to_dataframe(
         self,
@@ -248,26 +249,27 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
                 kw.pop("resolve_results", None)
             return ep.poll_many(sk, bids, **kw)
 
-        return await _submit_records_batch_async(
-            study_key,
-            records_data,
-            email_notify,
-            validate_study_key_fn=self._validate_study_key,
-            create_records_fn=self.create,
-            poll_single_fn=_poll_one,
-            poll_many_fn=_poll_many,
-            sdk=_build_async_schema_adapter(getattr(self, "_async_client", None)),
-            schema=schema,
-            chunk_size=chunk_size,
-            skip_validation=skip_validation,
-            wait_for_completion=wait_for_completion,
-            timeout=timeout,
-            interval=interval,
-            on_progress=on_progress,
-            dry_run=dry_run,
-            collect_errors=collect_errors,
-            resolve_results=resolve_results,
-        )
+        with sdk_governance_context(self):
+            return await _submit_records_batch_async(
+                study_key,
+                records_data,
+                email_notify,
+                validate_study_key_fn=self._validate_study_key,
+                create_records_fn=self.create,
+                poll_single_fn=_poll_one,
+                poll_many_fn=_poll_many,
+                sdk=_build_async_schema_adapter(getattr(self, "_async_client", None)),
+                schema=schema,
+                chunk_size=chunk_size,
+                skip_validation=skip_validation,
+                wait_for_completion=wait_for_completion,
+                timeout=timeout,
+                interval=interval,
+                on_progress=on_progress,
+                dry_run=dry_run,
+                collect_errors=collect_errors,
+                resolve_results=resolve_results,
+            )
 
     async def to_dataframe(
         self,

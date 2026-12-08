@@ -1079,10 +1079,10 @@ async def test_uniform_naming_convention_across_hive_parquet_hierarchical_json_l
     sdtm_camel_df = rm.sdtm_dataframe(
         "S_NAMING", "VS", naming_convention="camelCase", preserve_record_id=True
     )
-    assert "studyid" in sdtm_camel_df.columns
-    assert "vsseq" in sdtm_camel_df.columns
-    assert "recordId" in sdtm_camel_df.columns
-    assert "sysBp" in sdtm_camel_df.columns
+    assert "STUDYID" in sdtm_camel_df.columns
+    assert "VSSEQ" in sdtm_camel_df.columns
+    assert "RECORD_ID" in sdtm_camel_df.columns
+    assert "SYSBP" in sdtm_camel_df.columns
 
     sdtm_camel_dj = rm.sdtm_dataset_json(
         "S_NAMING", "VS", naming_convention="camelCase", preserve_record_id=True
@@ -1090,10 +1090,10 @@ async def test_uniform_naming_convention_across_hive_parquet_hierarchical_json_l
     assert validate_dataset_json(to_dataset_json(sdtm_camel_dj)) == []
     assert sdtm_camel_dj.item_group_oid == "IG.VS"
     dj_item_names = [it.name for it in sdtm_camel_dj.columns]
-    assert "studyid" in dj_item_names
-    assert "vsseq" in dj_item_names
-    assert "recordId" in dj_item_names
-    assert "sysBp" in dj_item_names
+    assert "STUDYID" in dj_item_names
+    assert "VSSEQ" in dj_item_names
+    assert "RECORD_ID" in dj_item_names
+    assert "SYSBP" in dj_item_names
 
     # AsyncRecordMapper parity
     async_sdk = MagicMock()
@@ -1120,6 +1120,6 @@ async def test_uniform_naming_convention_across_hive_parquet_hierarchical_json_l
     assert validate_dataset_json(to_dataset_json(adj)) == []
     assert adj.item_group_oid == "IG.VS"
     adj_names = [it.name for it in adj.columns]
-    assert "studyid" in adj_names
-    assert "record_id" in adj_names
-    assert "sys_bp" in adj_names
+    assert "STUDYID" in adj_names
+    assert "RECORD_ID" in adj_names
+    assert "SYSBP" in adj_names

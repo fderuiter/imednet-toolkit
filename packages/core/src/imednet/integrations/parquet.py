@@ -15,6 +15,7 @@ from ..models.sdtm import (
     _dtc_sort_key,
     _record_id_sort_key,
     coalesce_sdtm_dm_row,
+    normalize_sdtm_dataframe_columns,
 )
 from ..models.standards import (
     SDTM_DOMAIN_SPECS,
@@ -43,6 +44,7 @@ from .export import (
     _dedupe_df_by_record_id,
     _dedupe_df_by_sdtm_key,
     _df_sdtm_keys,
+    _extract_max_sdtm_seq_from_df,
     _filter_df_excluding_record_ids,
     _filter_df_excluding_sdtm_keys,
     _find_df_record_id_col,
@@ -62,7 +64,6 @@ from .sink_base import (
     commit_sdtm_lineage,
     extract_record_form_ref,
     extract_record_id,
-    rehydrate_sdtm_lineage,
     resolve_voided_sdtm_keys,
     should_preserve_sdtm_record_id,
     stamp_tabular_batch,
@@ -449,6 +450,10 @@ def export_to_hive_parquet(
         superseded_sdtm_keys: dict[str, set[SdtmKeyTuple]] = {
             ctx.form_key: set() for ctx in contexts
         }
+        reassigned_sdtm_keys: dict[str, set[SdtmKeyTuple]] = {
+            ctx.form_key: set() for ctx in contexts
+        }
+        seeded_target_domains: set[str] = set()
         in_run_sdtm_keys: dict[str, set[SdtmKeyTuple]] = {ctx.form_key: set() for ctx in contexts}
         in_run_record_ids: dict[str, set[str]] = {ctx.form_key: set() for ctx in contexts}
         dm_touched_forms: set[str] = set()
@@ -496,11 +501,13 @@ def export_to_hive_parquet(
                                 voided_ids[ctx.form_key].discard(cid)
                     return session.stage_dm_rows(dm_rows, lineage_entries=dm_lineage_out)
 
-                domain_counters, seq_overrides, _ = rehydrate_sdtm_lineage(
+                session, *_ = _get_or_create_sdtm_lineage_session(
                     ctx,
                     study_key=study_key,
                     stream_name=ctx.stream_name,
                 )
+                domain_counters = session.domain_seq_counters
+                seq_overrides = session.seq_overrides
                 session_id = id(domain_counters)
                 if ctx._synced_sdtm_session_id != session_id:
                     dom_wm = domain_counters.setdefault(target_domain, {})
@@ -512,6 +519,35 @@ def export_to_hive_parquet(
                             )
                         domain_counters[target_domain] = ctx.seq_counters
                     ctx._synced_sdtm_session_id = session_id
+                if (
+                    (is_incremental or not config.idempotent)
+                    and target_domain not in seeded_target_domains
+                    and not session.has_domain_watermarks(target_domain)
+                ):
+                    seeded_target_domains.add(target_domain)
+                    pandas_seed_mod = _ensure_pandas()
+                    seeded_wm: dict[str, int] = {}
+                    for sib_ctx in ctx.domain_group_contexts or [ctx]:
+                        for pf in preexisting_files.get(sib_ctx.form_key, []):
+                            if not pf.exists():
+                                continue
+                            with contextlib.suppress(Exception):
+                                pf_df = pandas_seed_mod.read_parquet(pf, engine="pyarrow")
+                                part_wm = _extract_max_sdtm_seq_from_df(
+                                    pf_df,
+                                    domain=target_domain,
+                                    study_key=study_key,
+                                )
+                                for usub, seq_val in part_wm.items():
+                                    if seq_val > seeded_wm.get(usub, 0):
+                                        seeded_wm[usub] = seq_val
+                    if seeded_wm:
+                        session.seed_watermarks(target_domain, seeded_wm)
+                        for subj_key, wm_val in seeded_wm.items():
+                            ctx.seq_counters[subj_key] = max(
+                                ctx.seq_counters.get(subj_key, 0),
+                                wm_val,
+                            )
                 lineage_out: dict[str, dict[str, Any]] = {}
                 df = transform_records_to_sdtm(
                     batch_records,
@@ -527,6 +563,12 @@ def export_to_hive_parquet(
                     seq_overrides=seq_overrides,
                     lineage_out=lineage_out,
                 )
+                if config.naming_convention is not None and not df.empty:
+                    df = normalize_sdtm_dataframe_columns(
+                        df,
+                        domain=target_domain,
+                        naming_convention=config.naming_convention,
+                    )
                 if df.empty:
                     return 0
                 has_rec_id_col = _find_df_record_id_col(df) is not None
@@ -620,6 +662,11 @@ def export_to_hive_parquet(
                     study_key=study_key,
                     stream_name=ctx.stream_name,
                 )
+                reassigned_now = set(session.consume_superseded_sdtm_keys()) - batch_skeys
+                if is_incremental and config.idempotent and reassigned_now:
+                    for sib_ctx in ctx.domain_group_contexts or [ctx]:
+                        superseded_sdtm_keys[sib_ctx.form_key].update(reassigned_now)
+                        reassigned_sdtm_keys[sib_ctx.form_key].update(reassigned_now)
                 in_run_sdtm_keys[ctx.form_key].update(batch_skeys)
                 in_run_record_ids[ctx.form_key].update(batch_cids)
                 written = len(df)
@@ -702,6 +749,11 @@ def export_to_hive_parquet(
                     )
                     dm_touched_forms.add(ctx.form_key)
                     return max(len(cids), len(batch))
+                session, *_ = _get_or_create_sdtm_lineage_session(
+                    ctx,
+                    study_key=study_key,
+                    stream_name=ctx.stream_name,
+                )
                 entries = resolve_voided_sdtm_keys(
                     batch,
                     ctx,
@@ -715,7 +767,8 @@ def export_to_hive_parquet(
                     for entry in entries
                     if (skey := _lineage_entry_to_sdtm_key(entry)) is not None
                 ]
-                superseded_sdtm_keys[ctx.form_key].update(skeys)
+                for sib_ctx in ctx.domain_group_contexts or [ctx]:
+                    superseded_sdtm_keys[sib_ctx.form_key].update(skeys)
             return max(len(cids), len(skeys))
 
         def _flush_hive_dm_partitions() -> None:
@@ -732,7 +785,7 @@ def export_to_hive_parquet(
             ]
             if not dm_contexts:
                 return
-            dm_sessions = [
+            raw_dm_sessions = [
                 (
                     dm_ctx,
                     _get_or_create_sdtm_lineage_session(
@@ -743,6 +796,12 @@ def export_to_hive_parquet(
                 )
                 for dm_ctx in dm_contexts
             ]
+            seen_session_ids: set[int] = set()
+            dm_sessions: list[tuple[_FormExportContext, Any]] = []
+            for dm_ctx, sess in raw_dm_sessions:
+                if id(sess) not in seen_session_ids:
+                    seen_session_ids.add(id(sess))
+                    dm_sessions.append((dm_ctx, sess))
             touched_subjects: list[tuple[str, str]] = []
             seen_touched: set[tuple[str, str]] = set()
             for _, sess in dm_sessions:
@@ -855,6 +914,12 @@ def export_to_hive_parquet(
                 cols = [c for c in dm_std_vars if c in raw_dm_df.columns]
                 extra_cols = [c for c in raw_dm_df.columns if c not in dm_std_vars]
                 dm_df = raw_dm_df[cols + extra_cols]
+                if config.naming_convention is not None and not dm_df.empty:
+                    dm_df = normalize_sdtm_dataframe_columns(
+                        dm_df,
+                        domain="DM",
+                        naming_convention=config.naming_convention,
+                    )
                 stamp_tabular_batch(
                     dm_df,
                     mask_phi=effective_mask_phi,
@@ -883,11 +948,10 @@ def export_to_hive_parquet(
                         append_fn=_append_jsonl_manifest,
                     )
 
-            if is_incremental and config.idempotent and affected_dm_skeys:
-                for dm_ctx in dm_contexts:
-                    superseded_sdtm_keys[dm_ctx.form_key].update(affected_dm_skeys)
-
             for dm_ctx, sess in dm_sessions:
+                reassigned_dm = set(sess.consume_superseded_sdtm_keys())
+                if reassigned_dm:
+                    affected_dm_skeys.update(reassigned_dm)
                 _, dm_mutations, _ = sess.flush_dm_rows(preserve_record_id=preserve_rec_id)
                 if dm_mutations:
                     commit_sdtm_lineage(
@@ -896,6 +960,10 @@ def export_to_hive_parquet(
                         study_key=study_key,
                         stream_name=dm_ctx.stream_name,
                     )
+
+            if is_incremental and config.idempotent and affected_dm_skeys:
+                for dm_ctx in dm_contexts:
+                    superseded_sdtm_keys[dm_ctx.form_key].update(affected_dm_skeys)
 
         def _reconcile_partitions_before_checkpoints() -> None:
             _flush_hive_dm_partitions()
@@ -939,25 +1007,40 @@ def export_to_hive_parquet(
                             )
                     non_dm_skeys = {sk for sk in superseded_sdtm_keys[fk] if sk[1] != "DM"}
                     if non_dm_skeys:
-                        legacy_sdtm_files = [
-                            pf
-                            for pf in pre_files
-                            if pf.exists()
-                            and _find_df_record_id_col(
-                                pandas_module.read_parquet(pf, engine="pyarrow")
-                            )
-                            is None
-                        ]
-                        if legacy_sdtm_files:
-                            _prune_hive_partition_sdtm_keys(
-                                legacy_sdtm_files,
-                                non_dm_skeys,
-                                pyarrow_module=pyarrow_module,
-                                storage_engine=storage_engine,
-                                base_dir=base_dir,
-                                study_key=study_key,
-                                form_key=fk,
-                            )
+                        reassigned_non_dm = {sk for sk in reassigned_sdtm_keys[fk] if sk[1] != "DM"}
+                        if reassigned_non_dm:
+                            existing_pre = [pf for pf in pre_files if pf.exists()]
+                            if existing_pre:
+                                _prune_hive_partition_sdtm_keys(
+                                    existing_pre,
+                                    reassigned_non_dm,
+                                    pyarrow_module=pyarrow_module,
+                                    storage_engine=storage_engine,
+                                    base_dir=base_dir,
+                                    study_key=study_key,
+                                    form_key=fk,
+                                )
+                        legacy_non_dm = non_dm_skeys - reassigned_non_dm
+                        if legacy_non_dm:
+                            legacy_sdtm_files = [
+                                pf
+                                for pf in pre_files
+                                if pf.exists()
+                                and _find_df_record_id_col(
+                                    pandas_module.read_parquet(pf, engine="pyarrow")
+                                )
+                                is None
+                            ]
+                            if legacy_sdtm_files:
+                                _prune_hive_partition_sdtm_keys(
+                                    legacy_sdtm_files,
+                                    legacy_non_dm,
+                                    pyarrow_module=pyarrow_module,
+                                    storage_engine=storage_engine,
+                                    base_dir=base_dir,
+                                    study_key=study_key,
+                                    form_key=fk,
+                                )
                 needs_run_dedup = (
                     any(cnt > 1 for cnt in active_id_counts[fk].values())
                     or bool(voided_ids[fk] & set(active_id_counts[fk]))

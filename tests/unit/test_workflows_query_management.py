@@ -824,3 +824,192 @@ async def test_get_queries_for_subject_pushdown_and_conflict_fallback() -> None:
     )
     assert calls == [("STUDY", {"subject_key": "OTHER"})]
     assert fallback_conflict_subj == []
+
+
+async def test_query_management_workflow_post_filter_limit_page_size_and_lazy_streaming(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Acceptance Criterion 5 & Req 7: QueryManagementWorkflow methods evaluate page/size/limit after status and Site checks."""
+    import httpx
+    import respx
+
+    from imednet.sdk import AsyncImednetSDK, ImednetSDK
+    from imednet_workflows.query_management import AsyncQueryManagementWorkflow
+
+    monkeypatch.setenv("IMEDNET_TRIAGE_DB_PATH", str(tmp_path / "triage.sqlite3"))
+
+    # Page 0: items 1..6 CLOSED or wrong site, items 7..10 OPEN on target site Subjects SUB1/SUB2
+    # Page 1: should NOT be fetched when limit=2 is satisfied on Page 0!
+    page0_queries = [
+        {"annotationId": 1, "subjectKey": "SUB1", "status": "CLOSED"},
+        {"annotationId": 2, "subjectKey": "SUB2", "status": "CANCELLED"},
+        {"annotationId": 3, "subjectKey": "OTHER_SITE", "status": "OPEN"},
+        {"annotationId": 4, "subjectKey": "SUB1", "status": "ANSWERED"},
+        {"annotationId": 5, "subjectKey": "OTHER_SITE", "status": "ANSWERED"},
+        {"annotationId": 6, "subjectKey": "SUB1", "status": "CLOSED"},
+        {
+            "annotationId": 7,
+            "subjectKey": "SUB1",
+            "status": "OPEN",
+            "queryComments": [{"sequence": 1, "closed": False, "comment": "Open 7"}],
+        },
+        {
+            "annotationId": 8,
+            "subjectKey": "SUB2",
+            "status": "OPEN",
+            "queryComments": [{"sequence": 1, "closed": False, "comment": "Open 8"}],
+        },
+        {
+            "annotationId": 9,
+            "subjectKey": "SUB1",
+            "status": "OPEN",
+            "queryComments": [{"sequence": 1, "closed": False, "comment": "Open 9"}],
+        },
+        {
+            "annotationId": 10,
+            "subjectKey": "SUB2",
+            "status": "OPEN",
+            "queryComments": [{"sequence": 1, "closed": False, "comment": "Open 10"}],
+        },
+    ]
+    page1_queries = [
+        {"annotationId": 11, "subjectKey": "SUB1", "status": "OPEN"},
+    ]
+
+    with respx.mock:
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"subjectId": 1, "subjectKey": "SUB1", "siteName": "North"},
+                        {"subjectId": 2, "subjectKey": "SUB2", "siteName": "North"},
+                    ],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+
+        def _respond_queries(request: httpx.Request) -> httpx.Response:
+            page_num = int(request.url.params.get("page", "0"))
+            rows = page0_queries if page_num == 0 else page1_queries
+            return httpx.Response(
+                200,
+                json={
+                    "data": rows,
+                    "pagination": {
+                        "currentPage": page_num,
+                        "size": 500,
+                        "totalPages": 2,
+                        "totalElements": 11,
+                    },
+                },
+            )
+
+        q_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/queries").mock(
+            side_effect=_respond_queries
+        )
+
+        sdk = ImednetSDK(api_key="k", security_key="s", base_url="https://api.test")
+        wf = QueryManagementWorkflow(sdk)
+
+        # 1. get_open_queries with limit=2 skips leading closed/cancelled items 1..2 and stops after Page 0
+        q_route.calls.clear()
+        open_2 = wf.get_open_queries("STUDY", additional_filter={"limit": 2})
+        assert [q.annotation_id for q in open_2] == [3, 7]
+        assert q_route.call_count == 1  # Lazy stop after Page 0!
+
+        # 2. get_unresolved_queries with limit=2 includes ANSWERED item 4 + OPEN item 3
+        q_route.calls.clear()
+        unres_2 = wf.get_unresolved_queries("STUDY", additional_filter={"limit": 2})
+        assert [q.annotation_id for q in unres_2] == [3, 4]
+        assert q_route.call_count == 1
+
+        # 3. list_queries with site_key + status=OPEN + limit=2 skips OTHER_SITE and CLOSED items
+        q_route.calls.clear()
+        site_open_2 = wf.list_queries(
+            "STUDY",
+            status="OPEN",
+            site_key="North",
+            additional_filter={"limit": 2},
+        )
+        assert [q.annotation_id for q in site_open_2] == [7, 8]
+        assert q_route.call_count == 1
+
+        # 4. get_queries_by_site with page=0, size=2 and limit=2
+        q_route.calls.clear()
+        by_site_2 = wf.get_queries_by_site(
+            "STUDY",
+            "North",
+            additional_filter={"status": "OPEN", "page": 1, "size": 2},
+        )
+        assert [q.annotation_id for q in by_site_2] == [9, 10]
+        assert q_route.call_count == 1
+
+        # 5. sync_queries_to_triage with limit=2 returns 2 triaged open items
+        q_route.calls.clear()
+        triaged = wf.sync_queries_to_triage(
+            "STUDY",
+            additional_filter={"status": "OPEN", "limit": 2},
+        )
+        assert [t.item_id for t in triaged] == ["STUDY:3", "STUDY:7"]
+        assert q_route.call_count == 1
+
+        # 6. extract_odm_annotations with status=OPEN and limit=2
+        q_route.calls.clear()
+        annotations = wf.extract_odm_annotations(
+            "STUDY",
+            additional_filter={"status": "OPEN", "limit": 2},
+        )
+        assert len(annotations) == 2
+        assert q_route.call_count == 1
+
+        # Async parity on AsyncImednetSDK
+        async with AsyncImednetSDK(
+            api_key="k",
+            security_key="s",
+            base_url="https://api.test",
+        ) as async_sdk:
+            async_wf = AsyncQueryManagementWorkflow(async_sdk)
+            q_route.calls.clear()
+            async_open = await async_wf.get_open_queries("STUDY", additional_filter={"limit": 2})
+            assert [q.annotation_id for q in async_open] == [3, 7]
+            assert q_route.call_count == 1
+
+            q_route.calls.clear()
+            async_site = await async_wf.get_queries_by_site(
+                "STUDY",
+                "North",
+                additional_filter={"limit": 2},
+            )
+            assert [q.annotation_id for q in async_site] == [1, 2]
+            assert q_route.call_count == 1
+
+    # Also verify MagicMock fallback honors post-filter limit when leading queries are closed
+    mock_sdk = MagicMock()
+    mock_sdk.get_queries.return_value = [
+        Query(annotation_id=1, status=QueryStatus.CLOSED),
+        Query(annotation_id=2, status=QueryStatus.CLOSED),
+        Query(annotation_id=3, status=QueryStatus.OPEN),
+        Query(annotation_id=4, status=QueryStatus.OPEN),
+        Query(annotation_id=5, status=QueryStatus.OPEN),
+    ]
+    mock_wf = QueryManagementWorkflow(mock_sdk)
+    mock_res = mock_wf.get_open_queries("STUDY", additional_filter={"limit": 2})
+    assert [q.annotation_id for q in mock_res] == [3, 4]
+    # limit was popped before calling fallback get_queries so fallback wasn't prematurely truncated
+    assert "limit" not in mock_sdk.get_queries.call_args.kwargs
+
+    # Also verify MagicMock with explicit keyword-only queries.list.side_effect = lambda **_kw
+    kw_list_sdk = MagicMock()
+    kw_list_sdk.queries.list.side_effect = lambda **_kw: iter(
+        [
+            Query(annotation_id=1, status=QueryStatus.CLOSED),
+            Query(annotation_id=2, status=QueryStatus.OPEN),
+            Query(annotation_id=3, status=QueryStatus.OPEN),
+        ]
+    )
+    kw_wf = QueryManagementWorkflow(kw_list_sdk)
+    assert [
+        q.annotation_id for q in kw_wf.get_open_queries("STUDY", additional_filter={"limit": 1})
+    ] == [2]

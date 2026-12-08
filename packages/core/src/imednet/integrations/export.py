@@ -41,6 +41,7 @@ from imednet.integrations.sink_base import (
     _SDTM_RECORDS_SORT,
     BoundedFormBufferRouter,
     ExportSink,
+    SdtmLineageSession,
     SinkConfig,
     StateProviderProtocol,
     TabularBatchStamp,
@@ -50,6 +51,8 @@ from imednet.integrations.sink_base import (
     _get_or_create_sdtm_lineage_session,
     _has_prior_ledger_checkpoint,
     _is_bound_real_records_endpoint,
+    _merge_lineage_mapping,
+    _read_provider_lineage_payload,
     _RecordSpool,
     _StudyStandardsGateSession,
     _try_fetch_study_forms,
@@ -80,8 +83,10 @@ from imednet.integrations.sink_base import (
     stamp_tabular_batch,
 )
 from imednet.models.sdtm import (
+    _get_case_insensitive_sdtm_value,
     format_iso8601_dtc,
     format_nested_variable_name,
+    normalize_sdtm_dataframe_columns,
     prefix_colliding_variable_name,
 )
 from imednet.models.standards import (
@@ -1184,9 +1189,9 @@ def _parse_sdtm_seq_int(value: Any) -> int | None:
 
 def _extract_row_sdtm_key(row: Mapping[str, Any]) -> SdtmKeyTuple | None:
     """Extract canonical ``(STUDYID, DOMAIN, USUBJID, seq_col, seq_val)`` from a tabular row."""
-    raw_study = row.get("STUDYID")
-    raw_domain = row.get("DOMAIN")
-    raw_usubjid = row.get("USUBJID")
+    raw_study = _get_case_insensitive_sdtm_value(row, "STUDYID")
+    raw_domain = _get_case_insensitive_sdtm_value(row, "DOMAIN")
+    raw_usubjid = _get_case_insensitive_sdtm_value(row, "USUBJID")
     if (
         _is_missing_scalar(raw_study)
         or _is_missing_scalar(raw_domain)
@@ -1201,10 +1206,73 @@ def _extract_row_sdtm_key(row: Mapping[str, Any]) -> SdtmKeyTuple | None:
     if domain == "DM":
         return (study_id, "DM", usubjid, None, None)
     seq_col = f"{domain}SEQ"
-    seq_val = _parse_sdtm_seq_int(row.get(seq_col))
+    seq_val = _parse_sdtm_seq_int(_get_case_insensitive_sdtm_value(row, seq_col))
     if seq_val is None:
         return None
     return (study_id, domain, usubjid, seq_col, seq_val)
+
+
+def _extract_max_sdtm_seq_from_rows(
+    rows: Iterable[Any],
+    *,
+    domain: str,
+    study_key: str | None = None,
+) -> dict[str, int]:
+    """Compute per-subject maximum ``<DOMAIN>SEQ`` watermarks from existing target rows."""
+    dom_upper = domain.strip().upper()
+    if not dom_upper or dom_upper == "DM":
+        return {}
+    seq_col = f"{dom_upper}SEQ"
+    seeded: dict[str, int] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if study_key:
+            raw_st = _get_case_insensitive_sdtm_value(row, "STUDYID")
+            if not _is_missing_scalar(raw_st) and str(raw_st).strip() not in ("", study_key):
+                continue
+        raw_dom = _get_case_insensitive_sdtm_value(row, "DOMAIN")
+        if not _is_missing_scalar(raw_dom):
+            row_dom = str(raw_dom).strip().upper()
+            if row_dom and row_dom != dom_upper:
+                continue
+        raw_usub = _get_case_insensitive_sdtm_value(row, "USUBJID")
+        if _is_missing_scalar(raw_usub):
+            continue
+        usub = str(raw_usub).strip()
+        if not usub:
+            continue
+        seq_val = _parse_sdtm_seq_int(_get_case_insensitive_sdtm_value(row, seq_col))
+        if seq_val is not None and seq_val > seeded.get(usub, 0):
+            seeded[usub] = seq_val
+    return seeded
+
+
+def _extract_max_sdtm_seq_from_df(
+    df: pd.DataFrame,
+    *,
+    domain: str,
+    study_key: str | None = None,
+) -> dict[str, int]:
+    """Compute per-subject maximum ``<DOMAIN>SEQ`` watermarks from an existing DataFrame."""
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return {}
+    dom_upper = domain.strip().upper()
+    if not dom_upper or dom_upper == "DM":
+        return {}
+    upper_col_map = {str(c).strip().upper(): c for c in df.columns}
+    if "USUBJID" not in upper_col_map or f"{dom_upper}SEQ" not in upper_col_map:
+        return {}
+    keep_cols = [
+        upper_col_map[k]
+        for k in ("STUDYID", "DOMAIN", "USUBJID", f"{dom_upper}SEQ")
+        if k in upper_col_map
+    ]
+    return _extract_max_sdtm_seq_from_rows(
+        df[keep_cols].to_dict(orient="records"),
+        domain=dom_upper,
+        study_key=study_key,
+    )
 
 
 def _lineage_entry_to_sdtm_key(entry: Mapping[str, Any]) -> SdtmKeyTuple | None:
@@ -1246,7 +1314,9 @@ def _resolve_sink_voided_sdtm_keys(sink: Any, records: Sequence[Any]) -> list[Sd
 
 def _df_sdtm_keys(df: pd.DataFrame) -> list[SdtmKeyTuple | None]:
     """Extract canonical ``SdtmKeyTuple`` per row of ``df``."""
-    if df.empty or not {"STUDYID", "DOMAIN", "USUBJID"} <= set(df.columns):
+    if df.empty or not {"STUDYID", "DOMAIN", "USUBJID"} <= {
+        str(c).strip().upper() for c in df.columns
+    }:
         return [None] * len(df)
     records = df.to_dict(orient="records")
     return [_extract_row_sdtm_key(r) for r in records]
@@ -1536,6 +1606,30 @@ class TabularCSVSink(ExportSink):
         self._voided_sdtm_keys: set[SdtmKeyTuple] = set()
         self._csv_columns: list[str] | None = None
 
+    def seed_sdtm_counters(
+        self,
+        *,
+        domain: str,
+        study_key: str | None = None,
+    ) -> dict[str, int]:
+        """Scan an existing CSV destination for per-subject maximum ``<DOMAIN>SEQ`` values."""
+        if not isinstance(self.path, str):
+            return {}
+        dest = Path(self.path)
+        if not dest.exists() or dest.stat().st_size == 0:
+            return {}
+        sep = str(self._cfg.pandas_kwargs.get("sep", ","))
+        try:
+            with open(self.path, encoding="utf-8", newline="") as src_f:
+                reader = csv.DictReader(src_f, delimiter=sep)
+                return _extract_max_sdtm_seq_from_rows(
+                    reader,
+                    domain=domain,
+                    study_key=study_key if study_key is not None else self._cfg.study_key,
+                )
+        except Exception:
+            return {}
+
     def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
         """Write a batch of records to the sink."""
         df = _prepare_tabular_batch_df(
@@ -1752,7 +1846,6 @@ class TabularCSVSink(ExportSink):
             delta_rows = list(csv.DictReader(io.StringIO(rendered_delta), delimiter=sep))
 
         exclude_ids = delta_ids | self._voided_ids
-        exclude_sdtm = delta_sdtm_keys | self._voided_sdtm_keys
 
         def _stream_merge(tmp_path: str) -> None:
             with (
@@ -1779,10 +1872,12 @@ class TabularCSVSink(ExportSink):
                     row_study = _extract_row_study_key(row)
                     if self._cfg.as_sdtm:
                         row_skey = _extract_row_sdtm_key(row)
-                        if (
-                            row_skey is not None
-                            and row_skey in exclude_sdtm
-                            and (row_cid is None or row_skey[1] == "DM")
+                        if row_skey is not None and (
+                            row_skey in self._voided_sdtm_keys
+                            or (
+                                row_skey in delta_sdtm_keys
+                                and (row_cid is None or row_skey[1] == "DM")
+                            )
                         ):
                             continue
                     if (
@@ -2549,11 +2644,41 @@ def _filter_arrow_table_excluding_sdtm_keys(
     """Filter an Arrow table to exclude rows matching ``exclude_keys``."""
     if not exclude_keys or tbl.num_rows == 0:
         return tbl
-    col_names = set(tbl.column_names)
-    if not {"STUDYID", "DOMAIN", "USUBJID"} <= col_names:
+    upper_col_names = {str(c).strip().upper() for c in tbl.column_names}
+    if not {"STUDYID", "DOMAIN", "USUBJID"} <= upper_col_names:
         return tbl
     py_rows = tbl.to_pylist()
     mask = [_extract_row_sdtm_key(r) not in exclude_keys for r in py_rows]
+    if all(mask):
+        return tbl
+    return tbl.filter(pa.array(mask, type=pa.bool_()))
+
+
+def _filter_arrow_table_for_sdtm_reconcile(
+    pa: Any,
+    tbl: Any,
+    *,
+    voided_keys: set[SdtmKeyTuple],
+    delta_keys: set[SdtmKeyTuple],
+) -> Any:
+    """Filter Arrow rows that were voided/superseded or lacked ``RECORD_ID`` and matched delta."""
+    if tbl.num_rows == 0 or (not voided_keys and not delta_keys):
+        return tbl
+    upper_col_names = {str(c).strip().upper() for c in tbl.column_names}
+    if not {"STUDYID", "DOMAIN", "USUBJID"} <= upper_col_names:
+        return tbl
+    py_rows = tbl.to_pylist()
+    mask: list[bool] = []
+    for row in py_rows:
+        row_skey = _extract_row_sdtm_key(row)
+        if row_skey is None:
+            mask.append(True)
+            continue
+        row_cid = _extract_row_canonical_id(row)
+        should_drop = row_skey in voided_keys or (
+            row_skey in delta_keys and (row_cid is None or row_skey[1] == "DM")
+        )
+        mask.append(not should_drop)
     if all(mask):
         return tbl
     return tbl.filter(pa.array(mask, type=pa.bool_()))
@@ -2591,6 +2716,49 @@ class TabularParquetSink(ExportSink):
     def set_contract_types(self, contract_types: Mapping[str, str | None]) -> None:
         """Configure contract-derived column types prior to streaming batches."""
         self._contract_types = dict(contract_types)
+
+    def seed_sdtm_counters(
+        self,
+        *,
+        domain: str,
+        study_key: str | None = None,
+    ) -> dict[str, int]:
+        """Scan an existing Parquet destination for per-subject maximum ``<DOMAIN>SEQ`` values."""
+        dom_upper = domain.strip().upper()
+        if not dom_upper or dom_upper == "DM" or not isinstance(self.path, str):
+            return {}
+        dest = Path(self.path)
+        if not dest.exists() or dest.stat().st_size == 0:
+            return {}
+        try:
+            import pyarrow.parquet as pq
+
+            seeded: dict[str, int] = {}
+            target_study = study_key if study_key is not None else self._cfg.study_key
+            with cast(Any, pq).ParquetFile(self.path) as pf:
+                upper_map = {str(n).strip().upper(): str(n) for n in pf.schema_arrow.names}
+                if "USUBJID" not in upper_map or f"{dom_upper}SEQ" not in upper_map:
+                    return {}
+                read_cols = [
+                    upper_map[k]
+                    for k in ("STUDYID", "DOMAIN", "USUBJID", f"{dom_upper}SEQ")
+                    if k in upper_map
+                ]
+                for record_batch in pf.iter_batches(
+                    batch_size=max(1, self._cfg.batch_size),
+                    columns=read_cols,
+                ):
+                    batch_seeded = _extract_max_sdtm_seq_from_rows(
+                        record_batch.to_pylist(),
+                        domain=dom_upper,
+                        study_key=target_study,
+                    )
+                    for usub, seq_val in batch_seeded.items():
+                        if seq_val > seeded.get(usub, 0):
+                            seeded[usub] = seq_val
+            return seeded
+        except Exception:
+            return {}
 
     def _use_staged_delta(self) -> bool:
         return bool(self._is_incremental_sync and self._cfg.idempotent)
@@ -2974,13 +3142,12 @@ class TabularParquetSink(ExportSink):
                                 study_key=self._cfg.study_key,
                             )
                             if self._cfg.as_sdtm and kept_tbl.num_rows > 0:
-                                dm_exclude = {k for k in exclude_prev_sdtm if k[1] == "DM"}
-                                if dm_exclude:
-                                    kept_tbl = _filter_arrow_table_excluding_sdtm_keys(
-                                        pa,
-                                        kept_tbl,
-                                        dm_exclude,
-                                    )
+                                kept_tbl = _filter_arrow_table_for_sdtm_reconcile(
+                                    pa,
+                                    kept_tbl,
+                                    voided_keys=self._voided_sdtm_keys,
+                                    delta_keys=set(self._delta_sdtm_key_counts),
+                                )
                         else:
                             kept_tbl = _filter_arrow_table_excluding_sdtm_keys(
                                 pa,
@@ -3112,14 +3279,13 @@ def _execute_chunked_sql_id_delete(
         return 0
 
     preparer = engine.dialect.identifier_preparer
-    matched_any_table = False
+    max_deleted = 0
     with engine.begin() as conn:
         for t_name in target_tables:
             existing_cols = {c["name"] for c in inspector.get_columns(t_name)}
             id_col = next((col for col in candidate_cols if col in existing_cols), None)
             if id_col is None:
                 continue
-            matched_any_table = True
             study_col = next(
                 (col for col in ("STUDYID", "study_key", "studyKey") if col in existing_cols),
                 None,
@@ -3129,6 +3295,7 @@ def _execute_chunked_sql_id_delete(
             quoted_study = (
                 preparer.quote(study_col) if (study_col is not None and study_key) else None
             )
+            table_deleted = 0
             for start in range(0, len(record_ids), 500):
                 chunk = record_ids[start : start + 500]
                 params: dict[str, Any] = {f"id_{idx}": rid for idx, rid in enumerate(chunk)}
@@ -3143,8 +3310,14 @@ def _execute_chunked_sql_id_delete(
                     stmt = sa_text(
                         f"DELETE FROM {quoted_table} WHERE {quoted_col} IN ({placeholders})"
                     )
-                conn.execute(stmt, params)
-    return len(record_ids) if matched_any_table else 0
+                res = conn.execute(stmt, params)
+                rc = getattr(res, "rowcount", None)
+                if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0:
+                    table_deleted += rc
+                else:
+                    table_deleted += len(chunk)
+            max_deleted = max(max_deleted, table_deleted)
+    return max_deleted
 
 
 class TabularSQLSink(ExportSink):
@@ -3160,6 +3333,7 @@ class TabularSQLSink(ExportSink):
         self._is_first_batch = True
         self._cfg = config
         self._contract_types: dict[str, str | None] = {}
+        self._pending_superseded_sdtm_keys: set[SdtmKeyTuple] = set()
         self._is_incremental_sync = _is_incremental_config(config)
         explicit_if_exists = self._cfg.pandas_kwargs.pop("if_exists", None)
         if explicit_if_exists is not None and not (
@@ -3174,6 +3348,64 @@ class TabularSQLSink(ExportSink):
     def set_contract_types(self, contract_types: Mapping[str, str | None]) -> None:
         """Configure contract-derived column types prior to streaming batches."""
         self._contract_types = dict(contract_types)
+
+    def seed_sdtm_counters(
+        self,
+        *,
+        domain: str,
+        study_key: str | None = None,
+    ) -> dict[str, int]:
+        """Query existing SQL table(s) for per-subject maximum ``<DOMAIN>SEQ`` watermarks."""
+        dom_upper = domain.strip().upper()
+        if not dom_upper or dom_upper == "DM" or isinstance(self.engine, NonCallableMock):
+            return {}
+        try:
+            from sqlalchemy import inspect as sa_inspect
+            from sqlalchemy import text as sa_text
+
+            inspector = sa_inspect(self.engine)
+            target_tables = _resolve_sql_target_tables(inspector, self.table)
+            if not target_tables:
+                return {}
+            preparer = self.engine.dialect.identifier_preparer
+            target_study = study_key if study_key is not None else self._cfg.study_key
+            seeded: dict[str, int] = {}
+            with self.engine.begin() as conn:
+                for t_name in target_tables:
+                    col_map = {c["name"].upper(): c["name"] for c in inspector.get_columns(t_name)}
+                    usub_col = col_map.get("USUBJID")
+                    seq_col = col_map.get(f"{dom_upper}SEQ")
+                    if usub_col is None or seq_col is None:
+                        continue
+                    q_tbl = preparer.quote(t_name)
+                    q_usub = preparer.quote(usub_col)
+                    q_seq = preparer.quote(seq_col)
+                    where_clauses = [f"{q_usub} IS NOT NULL", f"{q_seq} IS NOT NULL"]
+                    params: dict[str, Any] = {}
+                    study_col = col_map.get("STUDYID")
+                    if study_col is not None and target_study:
+                        where_clauses.append(f"{preparer.quote(study_col)} = :study_key")
+                        params["study_key"] = target_study
+                    dom_col = col_map.get("DOMAIN")
+                    if dom_col is not None:
+                        where_clauses.append(f"{preparer.quote(dom_col)} = :domain")
+                        params["domain"] = dom_upper
+                    where_sql = " AND ".join(where_clauses)
+                    stmt = sa_text(
+                        f"SELECT {q_usub}, MAX({q_seq}) FROM {q_tbl} "
+                        f"WHERE {where_sql} GROUP BY {q_usub}"
+                    )
+                    rows = conn.execute(stmt, params).fetchall()
+                    for raw_usub, raw_max in rows:
+                        if _is_missing_scalar(raw_usub):
+                            continue
+                        usub = str(raw_usub).strip()
+                        seq_int = _parse_sdtm_seq_int(raw_max)
+                        if usub and seq_int is not None and seq_int > seeded.get(usub, 0):
+                            seeded[usub] = seq_int
+            return seeded
+        except Exception:
+            return {}
 
     def _delete_existing_record_ids(self, record_ids: Sequence[Any]) -> int:
         """Delete existing rows matching ``(STUDYID, RECORD_ID)`` when the destination table exists."""
@@ -3202,13 +3434,14 @@ class TabularSQLSink(ExportSink):
         q_domain = preparer.quote("DOMAIN")
         q_usubjid = preparer.quote("USUBJID")
 
-        deleted_keys: set[SdtmKeyTuple] = set()
+        max_deleted = 0
         with self.engine.begin() as conn:
             for t_name in target_tables:
                 existing_cols = {c["name"] for c in inspector.get_columns(t_name)}
                 if not {"STUDYID", "DOMAIN", "USUBJID"} <= existing_cols:
                     continue
                 q_table = preparer.quote(t_name)
+                table_deleted = 0
                 for skey in sdtm_keys:
                     study_id, domain, usubjid, seq_col, seq_val = skey
                     if seq_col is None or domain == "DM":
@@ -3216,11 +3449,10 @@ class TabularSQLSink(ExportSink):
                             f"DELETE FROM {q_table} "
                             f"WHERE {q_study} = :study_id AND {q_domain} = :domain AND {q_usubjid} = :usubjid"
                         )
-                        conn.execute(
+                        res = conn.execute(
                             stmt,
                             {"study_id": study_id, "domain": domain, "usubjid": usubjid},
                         )
-                        deleted_keys.add(skey)
                     elif seq_col in existing_cols and seq_val is not None:
                         q_seq = preparer.quote(seq_col)
                         stmt = sa_text(
@@ -3228,7 +3460,7 @@ class TabularSQLSink(ExportSink):
                             f"WHERE {q_study} = :study_id AND {q_domain} = :domain "
                             f"AND {q_usubjid} = :usubjid AND {q_seq} = :seq_val"
                         )
-                        conn.execute(
+                        res = conn.execute(
                             stmt,
                             {
                                 "study_id": study_id,
@@ -3237,8 +3469,15 @@ class TabularSQLSink(ExportSink):
                                 "seq_val": seq_val,
                             },
                         )
-                        deleted_keys.add(skey)
-        return len(deleted_keys)
+                    else:
+                        continue
+                    rc = getattr(res, "rowcount", None)
+                    if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0:
+                        table_deleted += rc
+                    else:
+                        table_deleted += 1
+                max_deleted = max(max_deleted, table_deleted)
+        return max_deleted
 
     def _append_to_existing_part_tables(
         self,
@@ -3379,14 +3618,22 @@ class TabularSQLSink(ExportSink):
 
                 if self._is_incremental_sync and self._cfg.idempotent:
                     deleted_by_id = 0
+                    ids: list[Any] = []
+                    has_id_col = False
                     for candidate_col in ("recordId", "record_id", "RECORD_ID"):
                         if candidate_col in df.columns:
+                            has_id_col = True
                             ids = [rid for rid in df[candidate_col].tolist() if pd.notna(rid)]
                             deleted_by_id = self._delete_existing_record_ids(ids)
                             break
                     if self._cfg.as_sdtm:
                         skeys = [k for k in _df_sdtm_keys(df) if k is not None]
-                        if deleted_by_id == 0:
+                        if self._pending_superseded_sdtm_keys:
+                            pending_sup = list(self._pending_superseded_sdtm_keys - set(skeys))
+                            self._pending_superseded_sdtm_keys.clear()
+                            if pending_sup:
+                                self._delete_existing_sdtm_keys(pending_sup)
+                        if not has_id_col or deleted_by_id < len(ids):
                             if skeys:
                                 self._delete_existing_sdtm_keys(skeys)
                         else:
@@ -3478,12 +3725,12 @@ class TabularSQLSink(ExportSink):
         def _do_delete() -> int:
             deleted = self._delete_existing_record_ids(record_ids) if record_ids else 0
             if skeys:
-                if deleted == 0:
-                    deleted = self._delete_existing_sdtm_keys(skeys)
+                if not record_ids or deleted < len(record_ids):
+                    deleted += self._delete_existing_sdtm_keys(skeys)
                 else:
                     dm_skeys = [k for k in skeys if k[1] == "DM"]
                     if dm_skeys:
-                        self._delete_existing_sdtm_keys(dm_skeys)
+                        deleted += self._delete_existing_sdtm_keys(dm_skeys)
             return deleted
 
         return self._execute_with_retry(
@@ -3494,6 +3741,14 @@ class TabularSQLSink(ExportSink):
 
     def flush(self) -> None:
         """Flush the sink, writing an empty SDTM schema snapshot on full zero-row export."""
+        if (
+            self._pending_superseded_sdtm_keys
+            and self._cfg.idempotent
+            and not isinstance(self.engine, NonCallableMock)
+        ):
+            pending_sup = list(self._pending_superseded_sdtm_keys)
+            self._pending_superseded_sdtm_keys.clear()
+            self._delete_existing_sdtm_keys(pending_sup)
         if (
             self._cfg.as_sdtm
             and self._is_first_batch
@@ -3544,6 +3799,7 @@ class TabularDuckDBSink(ExportSink):
         self._cfg = config
         self._contract_types: dict[str, str | None] = dict(contract_types) if contract_types else {}
         self._untyped_null_cols: set[str] = set()
+        self._pending_superseded_sdtm_keys: set[SdtmKeyTuple] = set()
         self._is_first_batch = True
         self._is_incremental_sync = _is_incremental_config(config)
         self._owns_conn = conn is None and conn_factory is None
@@ -3568,6 +3824,57 @@ class TabularDuckDBSink(ExportSink):
     def set_contract_types(self, contract_types: Mapping[str, str | None]) -> None:
         """Configure contract-derived column types prior to streaming batches."""
         self._contract_types = dict(contract_types)
+
+    def seed_sdtm_counters(
+        self,
+        *,
+        domain: str,
+        study_key: str | None = None,
+    ) -> dict[str, int]:
+        """Query existing DuckDB table for per-subject maximum ``<DOMAIN>SEQ`` watermarks."""
+        dom_upper = domain.strip().upper()
+        if not dom_upper or dom_upper == "DM" or not self._table_exists():
+            return {}
+        try:
+            conn = self._ensure_conn()
+            col_map = {
+                str(row[1]).upper(): str(row[1])
+                for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
+            }
+            usub_col = col_map.get("USUBJID")
+            seq_col = col_map.get(f"{dom_upper}SEQ")
+            if usub_col is None or seq_col is None:
+                return {}
+            q_tbl = _quote_duckdb_identifier(self.table_name)
+            q_usub = _quote_duckdb_column(usub_col)
+            q_seq = _quote_duckdb_column(seq_col)
+            where_clauses = [f"{q_usub} IS NOT NULL", f"{q_seq} IS NOT NULL"]
+            params: list[Any] = []
+            target_study = study_key if study_key is not None else self._cfg.study_key
+            study_col = col_map.get("STUDYID")
+            if study_col is not None and target_study:
+                where_clauses.append(f"{_quote_duckdb_column(study_col)} = ?")
+                params.append(target_study)
+            dom_col = col_map.get("DOMAIN")
+            if dom_col is not None:
+                where_clauses.append(f"{_quote_duckdb_column(dom_col)} = ?")
+                params.append(dom_upper)
+            where_sql = " AND ".join(where_clauses)
+            rows = conn.execute(
+                f"SELECT {q_usub}, MAX({q_seq}) FROM {q_tbl} WHERE {where_sql} GROUP BY {q_usub}",
+                params,
+            ).fetchall()
+            seeded: dict[str, int] = {}
+            for raw_usub, raw_max in rows:
+                if _is_missing_scalar(raw_usub):
+                    continue
+                usub = str(raw_usub).strip()
+                seq_int = _parse_sdtm_seq_int(raw_max)
+                if usub and seq_int is not None and seq_int > seeded.get(usub, 0):
+                    seeded[usub] = seq_int
+            return seeded
+        except Exception:
+            return {}
 
     def _table_exists(self) -> bool:
         if (
@@ -3602,15 +3909,26 @@ class TabularDuckDBSink(ExportSink):
         quoted_col = _quote_duckdb_column(id_col)
         if study_col is not None and self._cfg.study_key:
             quoted_study = _quote_duckdb_column(study_col)
-            conn.execute(
+            res = conn.execute(
                 f"DELETE FROM {quoted_tbl} WHERE {quoted_study} = ? AND {quoted_col} IN ({placeholders})",
                 [self._cfg.study_key, *record_ids],
             )
         else:
-            conn.execute(
+            res = conn.execute(
                 f"DELETE FROM {quoted_tbl} WHERE {quoted_col} IN ({placeholders})",
                 list(record_ids),
             )
+        fetched = res.fetchone() if hasattr(res, "fetchone") else None
+        if (
+            isinstance(fetched, tuple)
+            and len(fetched) >= 1
+            and isinstance(fetched[0], int)
+            and not isinstance(fetched[0], bool)
+        ):
+            return max(0, int(fetched[0]))
+        rc = getattr(res, "rowcount", None)
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0:
+            return rc
         return len(record_ids)
 
     def _delete_sdtm_keys(self, sdtm_keys: Sequence[SdtmKeyTuple]) -> int:
@@ -3626,18 +3944,28 @@ class TabularDuckDBSink(ExportSink):
         deleted = 0
         for study_id, domain, usubjid, seq_col, seq_val in sdtm_keys:
             if seq_col is None or domain == "DM":
-                conn.execute(
+                res = conn.execute(
                     f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? AND "USUBJID" = ?',
                     [study_id, domain, usubjid],
                 )
-                deleted += 1
             elif seq_col in cols and seq_val is not None:
                 quoted_seq = _quote_duckdb_column(seq_col)
-                conn.execute(
+                res = conn.execute(
                     f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
                     f'AND "USUBJID" = ? AND {quoted_seq} = ?',
                     [study_id, domain, usubjid, seq_val],
                 )
+            else:
+                continue
+            fetched = res.fetchone() if hasattr(res, "fetchone") else None
+            if (
+                isinstance(fetched, tuple)
+                and len(fetched) >= 1
+                and isinstance(fetched[0], int)
+                and not isinstance(fetched[0], bool)
+            ):
+                deleted += max(0, int(fetched[0]))
+            else:
                 deleted += 1
         return deleted
 
@@ -3693,14 +4021,22 @@ class TabularDuckDBSink(ExportSink):
                 else:
                     if self._is_incremental_sync and self._cfg.idempotent:
                         deleted_by_id = 0
+                        ids: list[Any] = []
+                        has_id_col = False
                         for candidate_col in ("recordId", "record_id", "RECORD_ID"):
                             if candidate_col in df.columns:
+                                has_id_col = True
                                 ids = [rid for rid in df[candidate_col].tolist() if pd.notna(rid)]
                                 deleted_by_id = self._delete_record_ids(ids)
                                 break
                         if self._cfg.as_sdtm:
                             skeys = [k for k in _df_sdtm_keys(df) if k is not None]
-                            if deleted_by_id == 0:
+                            if self._pending_superseded_sdtm_keys:
+                                pending_sup = list(self._pending_superseded_sdtm_keys - set(skeys))
+                                self._pending_superseded_sdtm_keys.clear()
+                                if pending_sup:
+                                    self._delete_sdtm_keys(pending_sup)
+                            if not has_id_col or deleted_by_id < len(ids):
                                 if skeys:
                                     self._delete_sdtm_keys(skeys)
                             else:
@@ -3728,12 +4064,12 @@ class TabularDuckDBSink(ExportSink):
         def _do_delete() -> int:
             deleted = self._delete_record_ids(record_ids) if record_ids else 0
             if skeys:
-                if deleted == 0:
-                    deleted = self._delete_sdtm_keys(skeys)
+                if not record_ids or deleted < len(record_ids):
+                    deleted += self._delete_sdtm_keys(skeys)
                 else:
                     dm_skeys = [k for k in skeys if k[1] == "DM"]
                     if dm_skeys:
-                        self._delete_sdtm_keys(dm_skeys)
+                        deleted += self._delete_sdtm_keys(dm_skeys)
             return deleted
 
         return self._execute_with_retry(
@@ -3744,6 +4080,10 @@ class TabularDuckDBSink(ExportSink):
 
     def flush(self) -> None:
         """Replace target with empty snapshot on full zero-row export; keep intact on incremental."""
+        if self._pending_superseded_sdtm_keys and self._cfg.idempotent:
+            pending_sup = list(self._pending_superseded_sdtm_keys)
+            self._pending_superseded_sdtm_keys.clear()
+            self._delete_sdtm_keys(pending_sup)
         if self._is_first_batch and self._cfg.idempotent and not self._is_incremental_sync:
             conn = self._ensure_conn()
             if not isinstance(conn, NonCallableMock):
@@ -3770,6 +4110,7 @@ class _TabularCollectingSink(ExportSink):
         on_flush: Any,
         *,
         pass_voided_ids: bool = False,
+        seed_counters_fn: Callable[[str, str | None], dict[str, int]] | None = None,
     ) -> None:
         super().__init__(config)
         self._frames: list[pd.DataFrame] = []
@@ -3777,6 +4118,20 @@ class _TabularCollectingSink(ExportSink):
         self._voided_sdtm_keys: set[SdtmKeyTuple] = set()
         self._on_flush = on_flush
         self._pass_voided_ids = pass_voided_ids
+        self._seed_counters_fn = seed_counters_fn
+
+    def seed_sdtm_counters(
+        self,
+        *,
+        domain: str,
+        study_key: str | None = None,
+    ) -> dict[str, int]:
+        if self._seed_counters_fn is None:
+            return {}
+        return self._seed_counters_fn(
+            domain,
+            study_key if study_key is not None else self.config.study_key,
+        )
 
     def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
         _ = batch_id
@@ -3920,6 +4275,10 @@ class _TabularTransformSink(ExportSink):
         self._dm_flush_batch_counter: int = 0
         self._form_domain_map: dict[Any, str] = dict(form_domain_map) if form_domain_map else {}
         self._meta_cols = {name for name, _ in _RECORD_META_CONTRACT_TYPES}
+        self._domain_sdtm_session: SdtmLineageSession | None = None
+        self._domain_group_contexts: list[_FormExportContext] = []
+        self._domain_seed_fn: Callable[[str, str | None], dict[str, int]] | None = None
+        self._seeded_target_domains: set[str] = set()
 
     def _maybe_refresh_added_variables(self, records: Sequence[Any]) -> None:
         if self._refresh_variables_fn is None or not records:
@@ -3966,10 +4325,38 @@ class _TabularTransformSink(ExportSink):
             "_sdtm_lineage",
             "_sdtm_seq_watermarks",
             "_sdtm_lineage_session",
+            "_domain_sdtm_session",
         ):
             if hasattr(self, attr):
                 with contextlib.suppress(Exception):
                     setattr(self._inner, attr, getattr(self, attr))
+
+    def _should_seed_target_watermarks(self) -> bool:
+        if not self._cfg.idempotent:
+            return True
+        if _is_incremental_config(self._cfg):
+            return True
+        return getattr(self._inner, "_initial_if_exists", None) == "append"
+
+    def _seed_domain_counters_from_target(self, domain: str) -> dict[str, int]:
+        study_key = getattr(self, "_active_study_key", None) or self._cfg.study_key
+        if self._domain_seed_fn is not None:
+            return self._domain_seed_fn(domain, study_key)
+        seed_fn = getattr(self._inner, "seed_sdtm_counters", None)
+        if callable(seed_fn):
+            return cast(dict[str, int], seed_fn(domain=domain, study_key=study_key))
+        return {}
+
+    def _propagate_superseded_sdtm_keys(self, keys: Iterable[SdtmKeyTuple]) -> None:
+        key_set = {k for k in keys if k is not None}
+        if not key_set:
+            return
+        voided_attr = getattr(self._inner, "_voided_sdtm_keys", None)
+        if isinstance(voided_attr, set):
+            voided_attr.update(key_set)
+        pending_attr = getattr(self._inner, "_pending_superseded_sdtm_keys", None)
+        if isinstance(pending_attr, set):
+            pending_attr.update(key_set)
 
     def _resolve_record_domain(self, rec: Any) -> str:
         if self._cfg.sdtm_domain:
@@ -4085,6 +4472,17 @@ class _TabularTransformSink(ExportSink):
                 ):
                     for subj_key, wm_val in self._seq_counters.items():
                         dom_counters[subj_key] = max(dom_counters.get(subj_key, 0), wm_val)
+                if (
+                    dom not in self._seeded_target_domains
+                    and self._should_seed_target_watermarks()
+                    and not session.has_domain_watermarks(dom)
+                ):
+                    self._seeded_target_domains.add(dom)
+                    seeded_wm = self._seed_domain_counters_from_target(dom)
+                    if seeded_wm:
+                        session.seed_watermarks(dom, seeded_wm)
+                        for subj_key, wm_val in seeded_wm.items():
+                            dom_counters[subj_key] = max(dom_counters.get(subj_key, 0), wm_val)
                 dom_df = transform_records_to_sdtm(
                     dom_records,
                     domain=dom,
@@ -4099,6 +4497,12 @@ class _TabularTransformSink(ExportSink):
                     seq_overrides=seq_overrides,
                     lineage_out=lineage_out,
                 )
+                if self._cfg.naming_convention is not None and not dom_df.empty:
+                    dom_df = normalize_sdtm_dataframe_columns(
+                        dom_df,
+                        domain=dom,
+                        naming_convention=self._cfg.naming_convention,
+                    )
                 if not dom_df.empty and "USUBJID" in dom_df.columns:
                     batch_subjects = [str(s) for s in dom_df["USUBJID"].unique() if s is not None]
                     if (
@@ -4123,6 +4527,14 @@ class _TabularTransformSink(ExportSink):
             if df.empty:
                 return dm_staged_written
             commit_sdtm_lineage(self, lineage_out)
+            superseded_keys = set(session.consume_superseded_sdtm_keys())
+            if superseded_keys:
+                active_skeys = {k for k in _df_sdtm_keys(df) if k is not None}
+                remaining_superseded = superseded_keys - active_skeys
+                self._propagate_superseded_sdtm_keys(remaining_superseded)
+                for sib_ctx in self._domain_group_contexts:
+                    if sib_ctx.sink is not None and sib_ctx.sink is not self:
+                        sib_ctx.sink._propagate_superseded_sdtm_keys(remaining_superseded)
             self._sync_active_context_to_inner()
             return self._inner.write_batch(cast(Any, df), batch_id=batch_id) + dm_staged_written
 
@@ -4195,30 +4607,54 @@ class _TabularTransformSink(ExportSink):
             return reconciled + max(0, len(records) - len(passthrough))
         return self._inner.reconcile_deleted(records, batch_id=batch_id)
 
-    def flush(self) -> None:
+    def flush_pending_sdtm(self) -> None:
         self._sync_active_context_to_inner()
-        if self._cfg.as_sdtm:
-            session, *_ = _get_or_create_sdtm_lineage_session(self)
-            if session.has_pending_dm_work():
-                preserve_rec_id = should_preserve_sdtm_record_id(self._cfg)
-                dm_rows, dm_lineage_mutations, _ = session.flush_dm_rows(
-                    preserve_record_id=preserve_rec_id
-                )
-                if dm_rows:
-                    raw_dm_df = pd.DataFrame(dm_rows)
-                    std_vars = list(SDTM_DOMAIN_SPECS["DM"]["variables"])
-                    cols = [c for c in std_vars if c in raw_dm_df.columns]
-                    extra_cols = [c for c in raw_dm_df.columns if c not in std_vars]
-                    ordered_dm_df = raw_dm_df[cols + extra_cols]
-                    dm_df = self._finalize_sdtm_df_for_inner(ordered_dm_df)
-                    if not dm_df.empty:
-                        self._dm_flush_batch_counter += 1
-                        study_prefix = self._cfg.study_key or "UNKNOWN"
-                        dm_batch_id = f"{study_prefix}/DM/flush/{self._dm_flush_batch_counter}"
-                        self._sync_active_context_to_inner()
-                        self._inner.write_batch(cast(Any, dm_df), batch_id=dm_batch_id)
-                if dm_lineage_mutations:
-                    commit_sdtm_lineage(self, dm_lineage_mutations)
+        if not self._cfg.as_sdtm:
+            return
+        session, *_ = _get_or_create_sdtm_lineage_session(self)
+        if session.has_pending_dm_work():
+            preserve_rec_id = should_preserve_sdtm_record_id(self._cfg)
+            dm_rows, dm_lineage_mutations, _ = session.flush_dm_rows(
+                preserve_record_id=preserve_rec_id
+            )
+            superseded_dm_keys = set(session.consume_superseded_sdtm_keys())
+            active_dm_skeys: set[SdtmKeyTuple] = set()
+            if dm_rows:
+                raw_dm_df = pd.DataFrame(dm_rows)
+                std_vars = list(SDTM_DOMAIN_SPECS["DM"]["variables"])
+                cols = [c for c in std_vars if c in raw_dm_df.columns]
+                extra_cols = [c for c in raw_dm_df.columns if c not in std_vars]
+                ordered_dm_df = raw_dm_df[cols + extra_cols]
+                if self._cfg.naming_convention is not None and not ordered_dm_df.empty:
+                    ordered_dm_df = normalize_sdtm_dataframe_columns(
+                        ordered_dm_df,
+                        domain="DM",
+                        naming_convention=self._cfg.naming_convention,
+                    )
+                dm_df = self._finalize_sdtm_df_for_inner(ordered_dm_df)
+                active_dm_skeys = {k for k in _df_sdtm_keys(dm_df) if k is not None}
+                self._propagate_superseded_sdtm_keys(superseded_dm_keys - active_dm_skeys)
+                for sib_ctx in self._domain_group_contexts:
+                    if sib_ctx.sink is not None and sib_ctx.sink is not self:
+                        sib_ctx.sink._propagate_superseded_sdtm_keys(
+                            superseded_dm_keys | active_dm_skeys
+                        )
+                if not dm_df.empty:
+                    self._dm_flush_batch_counter += 1
+                    study_prefix = self._cfg.study_key or "UNKNOWN"
+                    dm_batch_id = f"{study_prefix}/DM/flush/{self._dm_flush_batch_counter}"
+                    self._sync_active_context_to_inner()
+                    self._inner.write_batch(cast(Any, dm_df), batch_id=dm_batch_id)
+            elif superseded_dm_keys:
+                self._propagate_superseded_sdtm_keys(superseded_dm_keys)
+                for sib_ctx in self._domain_group_contexts:
+                    if sib_ctx.sink is not None and sib_ctx.sink is not self:
+                        sib_ctx.sink._propagate_superseded_sdtm_keys(superseded_dm_keys)
+            if dm_lineage_mutations:
+                commit_sdtm_lineage(self, dm_lineage_mutations)
+
+    def flush(self) -> None:
+        self.flush_pending_sdtm()
         self._inner.flush()
 
     def close(self) -> None:
@@ -5112,9 +5548,23 @@ def export_to_excel(
                     study_key=study_key,
                 )
                 if config.as_sdtm and not prev_kept.empty:
-                    dm_exclude = {k for k in (delta_sdtm | voided_sdtm) if k[1] == "DM"}
-                    if dm_exclude:
-                        prev_kept = _filter_df_excluding_sdtm_keys(prev_kept, dm_exclude)
+                    row_dicts = prev_kept.to_dict(orient="records")
+                    keep_mask: list[bool] = []
+                    for rdict in row_dicts:
+                        row_skey = _extract_row_sdtm_key(rdict)
+                        if row_skey is None:
+                            keep_mask.append(True)
+                            continue
+                        row_cid = _extract_row_canonical_id(rdict)
+                        should_drop = row_skey in voided_sdtm or (
+                            row_skey in delta_sdtm and (row_cid is None or row_skey[1] == "DM")
+                        )
+                        keep_mask.append(not should_drop)
+                    if not all(keep_mask):
+                        prev_kept = _preserve_df_stamp_and_sdtm_attr(
+                            prev_kept,
+                            prev_kept.loc[keep_mask].reset_index(drop=True),
+                        )
             else:
                 prev_kept = _filter_df_excluding_sdtm_keys(prev_df, delta_sdtm | voided_sdtm)
 
@@ -5184,7 +5634,24 @@ def export_to_excel(
             preserve_siblings=dest_exists and has_native_to_excel,
         )
 
-    sink = _TabularCollectingSink(config, _write_or_reconcile_excel, pass_voided_ids=True)
+    def _seed_excel_sdtm_counters(dom: str, target_study: str | None) -> dict[str, int]:
+        if not (Path(path).exists() and Path(path).stat().st_size > 0):
+            return {}
+        try:
+            return _extract_max_sdtm_seq_from_df(
+                _read_existing_excel(path),
+                domain=dom,
+                study_key=target_study,
+            )
+        except Exception:
+            return {}
+
+    sink = _TabularCollectingSink(
+        config,
+        _write_or_reconcile_excel,
+        pass_voided_ids=True,
+        seed_counters_fn=_seed_excel_sdtm_counters if config.as_sdtm else None,
+    )
     _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel")
 
 
@@ -5330,16 +5797,26 @@ def _merge_flat_json_records(
     """Upsert ``delta_records`` by canonical ``(STUDYID, RECORD_ID)`` (or ``(STUDYID, 'DM', USUBJID)`` for DM) and drop voided rows."""
     voided_sdtm = voided_sdtm_keys or set()
     delta_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    delta_sdtm_map: dict[SdtmKeyTuple, tuple[Any, ...]] = {}
     unkeyed_delta: list[dict[str, Any]] = []
     for drec in delta_records:
         skey = _extract_row_sdtm_key(drec) if as_sdtm else None
         if skey is not None and skey[1] == "DM":
-            delta_by_key[("__SDTM_DM__", skey)] = drec
+            dm_comp = ("__SDTM_DM__", skey)
+            delta_by_key[dm_comp] = drec
+            delta_sdtm_map[skey] = dm_comp
             continue
         cid = _extract_row_canonical_id(drec)
         if cid is not None:
             dstudy = _extract_row_study_key(drec) or study_key or ""
-            delta_by_key[(dstudy, cid)] = drec
+            rec_comp = (dstudy, cid)
+            delta_by_key[rec_comp] = drec
+            if skey is not None:
+                delta_sdtm_map[skey] = rec_comp
+        elif skey is not None:
+            sdtm_comp = ("__SDTM_KEY__", skey)
+            delta_by_key[sdtm_comp] = drec
+            delta_sdtm_map[skey] = sdtm_comp
         else:
             unkeyed_delta.append(drec)
 
@@ -5350,12 +5827,18 @@ def _merge_flat_json_records(
         if isinstance(erec, Mapping):
             skey = _extract_row_sdtm_key(erec) if as_sdtm else None
             is_dm = skey is not None and skey[1] == "DM"
-            if is_dm and skey in voided_sdtm:
+            if skey is not None and skey in voided_sdtm:
                 continue
             cid = _extract_row_canonical_id(erec)
             estudy = _extract_row_study_key(erec) or study_key or ""
             comp_key: tuple[Any, ...] | None = (
-                ("__SDTM_DM__", skey) if is_dm else ((estudy, cid) if cid is not None else None)
+                ("__SDTM_DM__", skey)
+                if is_dm
+                else (
+                    (estudy, cid)
+                    if cid is not None
+                    else (delta_sdtm_map.get(skey) if skey is not None else None)
+                )
             )
             if (
                 cid is not None
@@ -5381,7 +5864,7 @@ def _merge_flat_json_records(
         merged.append(erec)
 
     for comp_key, drec in delta_by_key.items():
-        if comp_key[0] == "__SDTM_DM__":
+        if comp_key[0] in ("__SDTM_DM__", "__SDTM_KEY__"):
             is_voided = comp_key[1] in voided_sdtm
             cid_d = _extract_row_canonical_id(drec)
             skey_d = _extract_row_study_key(drec) or study_key or ""
@@ -5393,7 +5876,10 @@ def _merge_flat_json_records(
                 is_voided = True
         else:
             skey_d, cid_d = comp_key
-            is_voided = cid_d in voided_ids and (not study_key or not skey_d or skey_d == study_key)
+            drec_skey = _extract_row_sdtm_key(drec) if as_sdtm else None
+            is_voided = (
+                cid_d in voided_ids and (not study_key or not skey_d or skey_d == study_key)
+            ) or (drec_skey is not None and drec_skey in voided_sdtm)
         if comp_key not in placed_keys and not is_voided:
             merged.append(drec)
     merged.extend(unkeyed_delta)
@@ -6094,7 +6580,25 @@ def export_to_json(
             )
         _dump_json_payload(path, merged_records, config, skip_sanitize=True)
 
-    sink = _TabularCollectingSink(config, _write_or_reconcile_json, pass_voided_ids=True)
+    def _seed_json_sdtm_counters(dom: str, target_study: str | None) -> dict[str, int]:
+        if not (Path(path).exists() and Path(path).stat().st_size > 0):
+            return {}
+        with contextlib.suppress(Exception), open(path, encoding="utf-8") as existing_f:
+            loaded = json.load(existing_f)
+            if isinstance(loaded, list):
+                return _extract_max_sdtm_seq_from_rows(
+                    loaded,
+                    domain=dom,
+                    study_key=target_study,
+                )
+        return {}
+
+    sink = _TabularCollectingSink(
+        config,
+        _write_or_reconcile_json,
+        pass_voided_ids=True,
+        seed_counters_fn=_seed_json_sdtm_counters if config.as_sdtm else None,
+    )
     _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
 
 
@@ -6301,6 +6805,8 @@ class _FormExportContext:
     _sdtm_seq_watermarks: dict[str, int] = field(default_factory=dict)
     _sdtm_lineage_session: dict[tuple[str, str, int], Any] = field(default_factory=dict)
     _synced_sdtm_session_id: int | None = None
+    _domain_sdtm_session: SdtmLineageSession | None = None
+    domain_group_contexts: list[_FormExportContext] = field(default_factory=list)
 
 
 def _build_form_export_contexts(
@@ -6403,6 +6909,24 @@ def _build_form_export_contexts(
                 sdtm_domain=form_domain,
             )
         )
+    if as_sdtm and contexts:
+        by_domain: dict[tuple[str, str], list[_FormExportContext]] = {}
+        for ctx in contexts:
+            dom_code = resolve_sdtm_domain(ctx.sdtm_domain or ctx.form_key, fallback="AE")
+            by_domain.setdefault((study_key, dom_code), []).append(ctx)
+        for group_ctxs in by_domain.values():
+            shared_seq_counters: dict[str, int] = {}
+            shared_record_seqs: dict[str, int] = {}
+            shared_lineage: dict[str, dict[str, Any]] = {}
+            shared_watermarks: dict[str, int] = {}
+            shared_session_map: dict[tuple[str, str, int], Any] = {}
+            for ctx in group_ctxs:
+                ctx.seq_counters = shared_seq_counters
+                ctx.record_seqs = shared_record_seqs
+                ctx._sdtm_lineage = shared_lineage
+                ctx._sdtm_seq_watermarks = shared_watermarks
+                ctx._sdtm_lineage_session = shared_session_map
+                ctx.domain_group_contexts = group_ctxs
     return contexts, all_variables
 
 
@@ -6424,12 +6948,16 @@ def _stream_records_across_forms(
     )
     use_checkpoint = opts["incremental"] or opts["state_provider"] is not None
     provider: StateProviderProtocol | None = None
+    lineage_provider: StateProviderProtocol | None = None
     if use_checkpoint:
         provider = (
             cast(StateProviderProtocol, opts["state_provider"])
             if opts["state_provider"] is not None
             else get_state_provider(ledger_path=opts["ledger_path"])
         )
+        lineage_provider = provider
+    elif config.as_sdtm and opts["ledger_path"] is not None:
+        lineage_provider = get_state_provider(ledger_path=opts["ledger_path"])
 
     if not contexts:
         if check_standards:
@@ -6506,14 +7034,16 @@ def _stream_records_across_forms(
                     else:
                         ctx_meta = {}
                         ctx.tx["metadata"] = ctx_meta
-                    if config.as_sdtm:
-                        bind_sdtm_stream_metadata(ctx_meta, ctx.seq_counters, ctx.record_seqs)
-                    if ctx.sink is not None and hasattr(ctx.sink, "bind_stream_metadata"):
+                    if (
+                        not config.as_sdtm
+                        and ctx.sink is not None
+                        and hasattr(ctx.sink, "bind_stream_metadata")
+                    ):
                         ctx.sink.bind_stream_metadata(ctx_meta)
                 else:
                     ctx.watermark = opts["modified_since"]
 
-                ctx._active_state_provider = provider
+                ctx._active_state_provider = lineage_provider
                 ctx._active_stream_name = ctx.stream_name
                 ctx._active_study_key = study_key
                 ctx._active_tx = ctx.tx
@@ -6521,15 +7051,88 @@ def _stream_records_across_forms(
                     [ctx.form],
                     study_key=study_key,
                 )
+
+            domain_sessions_by_group: list[
+                tuple[str, SdtmLineageSession, list[_FormExportContext]]
+            ] = []
+            if config.as_sdtm:
+                grouped_ctxs: dict[str, list[_FormExportContext]] = {}
+                for ctx in contexts:
+                    dom_code = resolve_sdtm_domain(
+                        ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
+                        fallback="AE",
+                    )
+                    grouped_ctxs.setdefault(dom_code, []).append(ctx)
+                for dom_code, group_ctxs in grouped_ctxs.items():
+                    merged_lin: dict[str, dict[str, Any]] = {}
+                    merged_wm: dict[str, int] = {}
+                    merged_seq_counters: dict[str, int] = {}
+                    merged_record_seqs: dict[str, int] = {}
+                    for g_ctx in group_ctxs:
+                        if lineage_provider is not None and (
+                            g_ctx.tx is None or g_ctx.tx.get("_lineage_hydrated") is not True
+                        ):
+                            p_lin, p_wm = _read_provider_lineage_payload(
+                                lineage_provider,
+                                study_key,
+                                g_ctx.stream_name,
+                            )
+                            _merge_lineage_mapping(merged_lin, merged_wm, p_lin, p_wm)
+                        if isinstance(g_ctx.tx, dict):
+                            g_meta = g_ctx.tx.get("metadata")
+                            if isinstance(g_meta, Mapping):
+                                _merge_lineage_mapping(
+                                    merged_lin,
+                                    merged_wm,
+                                    g_meta.get("sdtm_lineage"),
+                                    g_meta.get("sdtm_seq_watermarks"),
+                                )
+                                raw_sc = g_meta.get("sdtm_seq_counters")
+                                if isinstance(raw_sc, Mapping):
+                                    for sk, sv in raw_sc.items():
+                                        if isinstance(sv, int) and not isinstance(sv, bool):
+                                            sk_s = str(sk)
+                                            merged_seq_counters[sk_s] = max(
+                                                merged_seq_counters.get(sk_s, 0),
+                                                sv,
+                                            )
+                                raw_rs = g_meta.get("sdtm_record_seqs")
+                                if isinstance(raw_rs, Mapping):
+                                    for rk, rv in raw_rs.items():
+                                        if isinstance(rv, int) and not isinstance(rv, bool):
+                                            merged_record_seqs[str(rk)] = rv
+                    domain_session = SdtmLineageSession.from_payload(
+                        study_key,
+                        f"domain:{dom_code}",
+                        lineage=merged_lin,
+                        watermarks=merged_wm,
+                    )
+                    if dom_code != "DM" and merged_seq_counters:
+                        domain_session.seed_watermarks(dom_code, merged_seq_counters)
+                    shared_sc = (
+                        domain_session.domain_seq_counters.setdefault(dom_code, {})
+                        if dom_code != "DM"
+                        else merged_seq_counters
+                    )
+                    shared_rs = dict(merged_record_seqs)
+                    for g_ctx in group_ctxs:
+                        g_ctx.seq_counters = shared_sc
+                        g_ctx.record_seqs = shared_rs
+                        g_ctx._domain_sdtm_session = domain_session
+                        g_ctx.domain_group_contexts = group_ctxs
+                    domain_sessions_by_group.append((dom_code, domain_session, group_ctxs))
+
+            for ctx in contexts:
                 if ctx.sink is not None:
                     for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
                         if target_obj is not None:
                             with contextlib.suppress(Exception):
-                                target_obj._active_state_provider = provider
+                                target_obj._active_state_provider = lineage_provider
                                 target_obj._active_stream_name = ctx.stream_name
                                 target_obj._active_study_key = study_key
                                 target_obj._active_tx = ctx.tx
                                 target_obj._active_form_domain_map = ctx._active_form_domain_map
+                                target_obj._domain_sdtm_session = ctx._domain_sdtm_session
 
             if all(ctx.watermark is not None for ctx in contexts):
                 study_watermark: datetime | None = min(
@@ -6823,6 +7426,37 @@ def _stream_records_across_forms(
             if on_before_checkpoints is not None:
                 on_before_checkpoints()
 
+            if config.as_sdtm and domain_sessions_by_group:
+                for _dom_code, domain_session, group_ctxs in domain_sessions_by_group:
+                    if domain_session.deleted_lineage_ids:
+                        persisted_lineage: dict[str, dict[str, Any] | None] = {
+                            **domain_session.full_lineage,
+                            **dict.fromkeys(domain_session.deleted_lineage_ids, None),
+                        }
+                    else:
+                        persisted_lineage = dict(domain_session.full_lineage)
+                    persisted_wm = dict(domain_session.watermarks)
+                    for g_ctx in group_ctxs:
+                        if isinstance(g_ctx.tx, dict):
+                            g_meta = g_ctx.tx.setdefault("metadata", {})
+                            if not isinstance(g_meta, dict):
+                                g_meta = {}
+                                g_ctx.tx["metadata"] = g_meta
+                            g_meta["sdtm_lineage"] = dict(persisted_lineage)
+                            g_meta["sdtm_seq_watermarks"] = dict(persisted_wm)
+                            g_meta["sdtm_seq_counters"] = dict(g_ctx.seq_counters)
+                            g_meta["sdtm_record_seqs"] = dict(g_ctx.record_seqs)
+                        elif lineage_provider is not None and (persisted_lineage or persisted_wm):
+                            record_fn = getattr(lineage_provider, "record_sdtm_lineage", None)
+                            if callable(record_fn):
+                                with contextlib.suppress(Exception):
+                                    record_fn(
+                                        study_key,
+                                        g_ctx.stream_name,
+                                        lineage_updates=dict(persisted_lineage),
+                                        seq_watermarks=dict(persisted_wm),
+                                    )
+
             for ctx in contexts:
                 if ctx.tx is not None:
                     ctx.tx["records_processed"] = ctx.total_written + ctx.total_reconciled
@@ -6842,6 +7476,7 @@ def _stream_records_across_forms(
             ctx._active_study_key = None
             ctx._active_form_domain_map.clear()
             ctx._synced_sdtm_session_id = None
+            ctx._domain_sdtm_session = None
             if stream_failed:
                 ctx.seq_counters.clear()
                 ctx.record_seqs.clear()
@@ -6856,6 +7491,7 @@ def _stream_records_across_forms(
                             "_active_stream_name",
                             "_active_study_key",
                             "_active_form_domain_map",
+                            "_domain_sdtm_session",
                         ):
                             with contextlib.suppress(Exception):
                                 setattr(target_obj, attr_name, None)
@@ -7047,6 +7683,30 @@ def _enter_form_transform_sink(
         refresh_whitelist=study_variable_whitelist,
         use_explicit_refresh_whitelist=True,
     )
+    if form_config.as_sdtm:
+        transform_sink._seq_counters = ctx.seq_counters
+        transform_sink._record_seqs = ctx.record_seqs
+        transform_sink._sdtm_lineage = ctx._sdtm_lineage
+        transform_sink._sdtm_seq_watermarks = ctx._sdtm_seq_watermarks
+        transform_sink._sdtm_lineage_session = ctx._sdtm_lineage_session
+        transform_sink._domain_group_contexts = ctx.domain_group_contexts
+
+        def _seed_across_domain_forms(dom: str, target_study: str | None) -> dict[str, int]:
+            merged_seed: dict[str, int] = {}
+            for sib in ctx.domain_group_contexts or [ctx]:
+                sib_inner = getattr(sib.sink, "_inner", None) if sib.sink is not None else None
+                seed_fn = getattr(sib_inner, "seed_sdtm_counters", None)
+                if callable(seed_fn):
+                    part = cast(
+                        dict[str, int],
+                        seed_fn(domain=dom, study_key=target_study),
+                    )
+                    for usub, seq_val in part.items():
+                        if seq_val > merged_seed.get(usub, 0):
+                            merged_seed[usub] = seq_val
+            return merged_seed
+
+        transform_sink._domain_seed_fn = _seed_across_domain_forms
     ctx.sink = sink_stack.enter_context(transform_sink)
 
 
@@ -7222,6 +7882,12 @@ def export_to_duckdb_by_form(
 
             on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
 
+            def _finalize_and_flush_ddb_sinks() -> None:
+                for ctx in contexts:
+                    if ctx.sink is not None:
+                        ctx.sink.flush_pending_sdtm()
+                sink_stack.close()
+
             _stream_records_across_forms(
                 sdk,
                 study_key,
@@ -7230,7 +7896,7 @@ def export_to_duckdb_by_form(
                 all_variables,
                 on_active_batch=on_active_batch,
                 on_voided_batch=on_voided_batch,
-                on_before_checkpoints=sink_stack.close,
+                on_before_checkpoints=_finalize_and_flush_ddb_sinks,
             )
     finally:
         if shared_conn is not None:
@@ -7347,6 +8013,9 @@ def export_to_sql_by_form(
         on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
 
         def _finalize_and_flush_sql_sinks() -> None:
+            for ctx in contexts:
+                if ctx.sink is not None:
+                    ctx.sink.flush_pending_sdtm()
             if (
                 not is_incremental
                 and config.idempotent
@@ -7354,7 +8023,9 @@ def export_to_sql_by_form(
                 and not isinstance(engine, NonCallableMock)
             ):
                 for ctx in contexts:
-                    if not ctx.wrote_any:
+                    if not ctx.wrote_any and not (
+                        config.as_sdtm and getattr(ctx.sink, "_dm_flush_batch_counter", 0) > 0
+                    ):
                         empty_df = _build_empty_contract_df(ctx.contract_types)
                         sql_sink = cast(TabularSQLSink, ctx.sink._inner)
 

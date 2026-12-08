@@ -753,25 +753,39 @@ def _seed_sdtm_counters_from_envelope(
     """Ensure ``domain_seq_counters`` never assigns below existing ``<DOM>SEQ`` values on disk."""
     dom = env.name.strip().upper()
     seq_col = f"{dom}SEQ"
-    col_names = [c.name for c in env.columns]
-    if "USUBJID" not in col_names or seq_col not in col_names:
+    col_names_upper = [c.name.upper() for c in env.columns]
+    if "USUBJID" not in col_names_upper or seq_col not in col_names_upper:
         return
-    usubjid_idx = col_names.index("USUBJID")
-    seq_idx = col_names.index(seq_col)
+    usubjid_idx = col_names_upper.index("USUBJID")
+    seq_idx = col_names_upper.index(seq_col)
     dom_bucket = domain_seq_counters.setdefault(dom, {})
     for row in env.rows:
         if len(row) <= max(usubjid_idx, seq_idx):
             continue
         usubjid = row[usubjid_idx]
         seq_val = row[seq_idx]
-        if (
-            isinstance(usubjid, str)
-            and usubjid.strip()
-            and isinstance(seq_val, int)
-            and not isinstance(seq_val, bool)
-            and seq_val > dom_bucket.get(usubjid, 0)
-        ):
-            dom_bucket[usubjid] = seq_val
+        if not isinstance(usubjid, str) or not usubjid.strip() or isinstance(seq_val, bool):
+            continue
+        usubjid_clean = usubjid.strip()
+        seq_int: int | None = None
+        if isinstance(seq_val, int):
+            seq_int = seq_val
+        elif isinstance(seq_val, float) and seq_val.is_integer():
+            seq_int = int(seq_val)
+        if seq_int is not None and seq_int > dom_bucket.get(usubjid_clean, 0):
+            dom_bucket[usubjid_clean] = seq_int
+
+
+def _get_ci_row_val(row: Mapping[str, Any], key_upper: str) -> Any:
+    if key_upper in row:
+        return row[key_upper]
+    key_lower = key_upper.lower()
+    if key_lower in row:
+        return row[key_lower]
+    for k, v in row.items():
+        if isinstance(k, str) and k.upper() == key_upper:
+            return v
+    return None
 
 
 def _merge_dataset_json_envelopes(
@@ -786,30 +800,80 @@ def _merge_dataset_json_envelopes(
     file_oid_override: str | None = None,
 ) -> DatasetJsonEnvelope:
     """Merge an existing flat Dataset-JSON v1.1 envelope with delta updates and voided deletions."""
-    prior_col_names = [col.name for col in prior_env.columns]
-    prior_rows: list[dict[str, Any]] = [
-        dict(zip(prior_col_names, row, strict=False)) for row in prior_env.rows
-    ]
+    dom_upper = prior_env.name.strip().upper()
+    is_dm_envelope = dom_upper == "DM"
+    is_sdtm_envelope = (
+        is_dm_envelope
+        or bool(recomputed_dm_rows)
+        or bool(voided_sdtm_keys)
+        or any(c.name.upper() == "STUDYID" for c in prior_env.columns)
+        or (delta_env is not None and any(c.name.upper() == "STUDYID" for c in delta_env.columns))
+    )
+
+    def _canon_col_name(raw_name: str, prefer_upper_map: Mapping[str, str]) -> str:
+        if not is_sdtm_envelope:
+            return raw_name
+        up = raw_name.upper()
+        if up in prefer_upper_map:
+            return prefer_upper_map[up]
+        return raw_name
+
+    prefer_upper: dict[str, str] = {}
+    if is_sdtm_envelope:
+        from imednet.models.sdtm import get_sdtm_domain_variables
+
+        for std_v in (
+            *get_sdtm_domain_variables(dom_upper),
+            "STUDYID",
+            "DOMAIN",
+            "USUBJID",
+            f"{dom_upper}SEQ",
+            "RECORD_ID",
+            "VISITNUM",
+            "VISIT",
+            "SITEID",
+        ):
+            prefer_upper[std_v.upper()] = std_v.upper()
+        if delta_env is not None:
+            for d_col in delta_env.columns:
+                if d_col.name == d_col.name.upper():
+                    prefer_upper[d_col.name.upper()] = d_col.name.upper()
+        for p_col in prior_env.columns:
+            if p_col.name == p_col.name.upper():
+                prefer_upper.setdefault(p_col.name.upper(), p_col.name.upper())
+
+    def _rows_from_env(env_obj: DatasetJsonEnvelope) -> list[dict[str, Any]]:
+        out_rows: list[dict[str, Any]] = []
+        col_names = [col.name for col in env_obj.columns]
+        for raw_tuple in env_obj.rows:
+            row_dict: dict[str, Any] = {}
+            for c_name, cell_val in zip(col_names, raw_tuple, strict=False):
+                c_canon = _canon_col_name(c_name, prefer_upper)
+                if c_canon not in row_dict or cell_val is not None:
+                    row_dict[c_canon] = cell_val
+            out_rows.append(row_dict)
+        return out_rows
+
+    prior_col_names = [_canon_col_name(col.name, prefer_upper) for col in prior_env.columns]
+    prior_rows: list[dict[str, Any]] = _rows_from_env(prior_env)
 
     delta_rows: list[dict[str, Any]] = []
     if delta_env is not None:
-        delta_col_names = [col.name for col in delta_env.columns]
-        delta_rows = [dict(zip(delta_col_names, row, strict=False)) for row in delta_env.rows]
+        delta_rows = _rows_from_env(delta_env)
 
-    is_dm_envelope = prior_env.name.strip().upper() == "DM"
     if is_dm_envelope and recomputed_dm_rows:
         recomputed_by_subj: dict[tuple[str, str], dict[str, Any]] = {}
         for r_dm in recomputed_dm_rows:
-            st_val = str(r_dm.get("STUDYID") or "").strip()
-            usub_val = str(r_dm.get("USUBJID") or "").strip()
+            st_val = str(_get_ci_row_val(r_dm, "STUDYID") or "").strip()
+            usub_val = str(_get_ci_row_val(r_dm, "USUBJID") or "").strip()
             if st_val and usub_val:
                 recomputed_by_subj[(st_val, usub_val)] = dict(r_dm)
         updated_delta: list[dict[str, Any]] = []
         seen_recomputed: set[tuple[str, str]] = set()
         for d_row in delta_rows:
             d_key = (
-                str(d_row.get("STUDYID") or "").strip(),
-                str(d_row.get("USUBJID") or "").strip(),
+                str(_get_ci_row_val(d_row, "STUDYID") or "").strip(),
+                str(_get_ci_row_val(d_row, "USUBJID") or "").strip(),
             )
             if d_key in recomputed_by_subj:
                 updated_delta.append(recomputed_by_subj[d_key])
@@ -826,19 +890,27 @@ def _merge_dataset_json_envelopes(
             val = row.get(k)
             if val is not None and not isinstance(val, bool) and str(val).strip():
                 return str(val).strip()
+        ci_val = _get_ci_row_val(row, "RECORD_ID")
+        if ci_val is not None and not isinstance(ci_val, bool) and str(ci_val).strip():
+            return str(ci_val).strip()
         return None
 
     def _row_sdtm_sig(row: Mapping[str, Any]) -> tuple[Any, ...] | None:
-        st_id = row.get("STUDYID")
-        usubjid = row.get("USUBJID")
+        st_id = _get_ci_row_val(row, "STUDYID")
+        usubjid = _get_ci_row_val(row, "USUBJID")
         if not st_id or not usubjid:
             return None
-        dom = str(row.get("DOMAIN") or prior_env.name).strip().upper()
+        dom = str(_get_ci_row_val(row, "DOMAIN") or prior_env.name).strip().upper()
         if dom == "DM":
             return (str(st_id), "DM", str(usubjid), None, None)
         seq_col = f"{dom}SEQ"
-        if seq_col in row and row.get(seq_col) is not None:
-            return (str(st_id), dom, str(usubjid), seq_col, row.get(seq_col))
+        seq_val = _get_ci_row_val(row, seq_col)
+        if seq_val is not None and not isinstance(seq_val, bool):
+            try:
+                seq_norm: Any = int(seq_val)
+            except (TypeError, ValueError):
+                seq_norm = seq_val
+            return (str(st_id), dom, str(usubjid), seq_col, seq_norm)
         return None
 
     superseded_ids = {
@@ -869,19 +941,49 @@ def _merge_dataset_json_envelopes(
     if is_dm_envelope:
         combined_rows = deduplicate_sdtm_rows(combined_rows, prefer_record_id=True)
 
-    prior_cols_by_name: dict[str, DatasetJsonColumn] = {
-        col.name: col for col in prior_env.columns if col.name != "ITEMGROUPDATASEQ"
-    }
-    delta_cols_by_name: dict[str, DatasetJsonColumn] = (
-        {col.name: col for col in delta_env.columns if col.name != "ITEMGROUPDATASEQ"}
-        if delta_env is not None
-        else {}
-    )
-    ordered_names = [n for n in prior_col_names if n != "ITEMGROUPDATASEQ"]
+    def _normalize_col_def(col_obj: DatasetJsonColumn, canon_name: str) -> DatasetJsonColumn:
+        if col_obj.name == canon_name:
+            return col_obj
+        new_label = canon_name if col_obj.label == col_obj.name else col_obj.label
+        return DatasetJsonColumn(
+            itemOID=f"IT.{dom_upper}.{make_oid_slug(canon_name, canon_name)}",
+            name=canon_name,
+            label=new_label,
+            dataType=col_obj.data_type,
+            targetDataType=col_obj.target_data_type,
+            length=col_obj.length,
+            displayFormat=col_obj.display_format,
+            keySequence=col_obj.key_sequence,
+        )
+
+    prior_cols_by_name: dict[str, DatasetJsonColumn] = {}
+    for col in prior_env.columns:
+        if col.name.upper() == "ITEMGROUPDATASEQ":
+            continue
+        c_canon = _canon_col_name(col.name, prefer_upper)
+        if c_canon not in prior_cols_by_name or col.name == c_canon:
+            prior_cols_by_name[c_canon] = _normalize_col_def(col, c_canon)
+
+    delta_cols_by_name: dict[str, DatasetJsonColumn] = {}
     if delta_env is not None:
-        for d_col in delta_env.columns:
-            if d_col.name != "ITEMGROUPDATASEQ" and d_col.name not in prior_cols_by_name:
-                ordered_names.append(d_col.name)
+        for col in delta_env.columns:
+            if col.name.upper() == "ITEMGROUPDATASEQ":
+                continue
+            c_canon = _canon_col_name(col.name, prefer_upper)
+            if c_canon not in delta_cols_by_name or col.name == c_canon:
+                delta_cols_by_name[c_canon] = _normalize_col_def(col, c_canon)
+
+    ordered_names: list[str] = []
+    seen_ordered: set[str] = set()
+    for n in prior_col_names:
+        if n.upper() != "ITEMGROUPDATASEQ" and n not in seen_ordered:
+            seen_ordered.add(n)
+            ordered_names.append(n)
+    if delta_env is not None:
+        for d_name in delta_cols_by_name:
+            if d_name.upper() != "ITEMGROUPDATASEQ" and d_name not in seen_ordered:
+                seen_ordered.add(d_name)
+                ordered_names.append(d_name)
     if is_dm_envelope and recomputed_dm_rows:
         for r_dm in recomputed_dm_rows:
             for col_name, cell_val in r_dm.items():
@@ -907,29 +1009,29 @@ def _merge_dataset_json_envelopes(
 
     unified_cols_by_name: dict[str, DatasetJsonColumn] = {}
     for col_name in ordered_names:
-        p_col = prior_cols_by_name.get(col_name)
+        p_col_opt = prior_cols_by_name.get(col_name)
         d_col_opt = delta_cols_by_name.get(col_name)
-        if p_col is not None:
-            if p_col.data_type == "string" and not kept_prior and d_col_opt is not None:
+        if p_col_opt is not None:
+            if p_col_opt.data_type == "string" and not kept_prior and d_col_opt is not None:
                 pref_col = d_col_opt
             elif (
-                p_col.target_data_type is None
+                p_col_opt.target_data_type is None
                 and d_col_opt is not None
-                and d_col_opt.data_type == p_col.data_type
+                and d_col_opt.data_type == p_col_opt.data_type
                 and d_col_opt.target_data_type is not None
             ):
                 pref_col = DatasetJsonColumn(
-                    itemOID=p_col.item_oid,
-                    name=p_col.name,
-                    label=p_col.label,
-                    dataType=p_col.data_type,
+                    itemOID=p_col_opt.item_oid,
+                    name=p_col_opt.name,
+                    label=p_col_opt.label,
+                    dataType=p_col_opt.data_type,
                     targetDataType=d_col_opt.target_data_type,
-                    length=p_col.length,
-                    displayFormat=p_col.display_format,
-                    keySequence=p_col.key_sequence,
+                    length=p_col_opt.length,
+                    displayFormat=p_col_opt.display_format,
+                    keySequence=p_col_opt.key_sequence,
                 )
             else:
-                pref_col = p_col
+                pref_col = p_col_opt
         else:
             assert d_col_opt is not None
             pref_col = d_col_opt
@@ -1251,19 +1353,26 @@ class _DatasetJsonSink(ExportSink):
                     return [], set(), {}
                 if lineage_updates:
                     sdtm_session.stage_dm_rows([], lineage_entries=lineage_updates)
-                if not sdtm_session.has_pending_dm_work():
-                    return (
-                        [],
-                        set(),
-                        {k: dict(v) for k, v in lineage_updates.items()},
-                    )
-                dm_rows, dm_mutations, auth_subjs = sdtm_session.flush_dm_rows(
-                    preserve_record_id=effective_preserve_rec_id
-                )
                 combined_mutations: dict[str, dict[str, Any] | None] = {
                     k: dict(v) for k, v in lineage_updates.items()
                 }
+                for void_rid in self._voided_ids:
+                    if void_rid in sdtm_session.full_lineage and void_rid not in combined_mutations:
+                        combined_mutations[void_rid] = None
+                self._voided_sdtm_keys.update(
+                    sdtm_session.collect_superseded_sdtm_keys(combined_mutations)
+                )
+                if not sdtm_session.has_pending_dm_work():
+                    self._voided_sdtm_keys.update(sdtm_session.consume_superseded_sdtm_keys())
+                    return ([], set(), combined_mutations)
+                dm_rows, dm_mutations, auth_subjs = sdtm_session.flush_dm_rows(
+                    preserve_record_id=effective_preserve_rec_id
+                )
                 combined_mutations.update(dm_mutations)
+                self._voided_sdtm_keys.update(
+                    sdtm_session.collect_superseded_sdtm_keys(combined_mutations)
+                )
+                self._voided_sdtm_keys.update(sdtm_session.consume_superseded_sdtm_keys())
                 return dm_rows, auth_subjs, combined_mutations
 
             if is_dir_target:
@@ -1278,7 +1387,15 @@ class _DatasetJsonSink(ExportSink):
                             p_env = load_dataset_json(existing_file)
                             prior_by_oid[p_env.item_group_oid] = (existing_file, p_env)
                             if effective_sdtm and domain_seq_counters is not None:
-                                _seed_sdtm_counters_from_envelope(p_env, domain_seq_counters)
+                                p_dom = p_env.name.strip().upper()
+                                if sdtm_session is None or not sdtm_session.has_domain_watermarks(
+                                    p_dom
+                                ):
+                                    _seed_sdtm_counters_from_envelope(p_env, domain_seq_counters)
+                                    if sdtm_session is not None and p_dom in domain_seq_counters:
+                                        sdtm_session.seed_watermarks(
+                                            p_dom, domain_seq_counters[p_dom]
+                                        )
                         except Exception as exc:
                             logger.warning(
                                 "Skipping unreadable Dataset-JSON file '%s': %s",
@@ -1384,7 +1501,11 @@ class _DatasetJsonSink(ExportSink):
                 try:
                     prior_envelope = load_dataset_json(self._path)
                     if effective_sdtm and domain_seq_counters is not None:
-                        _seed_sdtm_counters_from_envelope(prior_envelope, domain_seq_counters)
+                        p_dom = prior_envelope.name.strip().upper()
+                        if sdtm_session is None or not sdtm_session.has_domain_watermarks(p_dom):
+                            _seed_sdtm_counters_from_envelope(prior_envelope, domain_seq_counters)
+                            if sdtm_session is not None and p_dom in domain_seq_counters:
+                                sdtm_session.seed_watermarks(p_dom, domain_seq_counters[p_dom])
                 except Exception as exc:
                     logger.warning(
                         "Unable to merge existing Dataset-JSON archive at '%s'; writing fresh envelope: %s",

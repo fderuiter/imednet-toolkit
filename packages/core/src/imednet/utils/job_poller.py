@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, NoReturn, Protocol, cast, runtime_checkable
 
+from imednet.core.context import resolve_active_study_sensitivity_registry, study_context
 from imednet.errors.base import ImednetError
 from imednet.errors.client import ClientError
 from imednet.models.jobs import (
@@ -25,6 +26,7 @@ from imednet.models.jobs import (
     normalize_job_state,
     validate_job_transition,
 )
+from imednet.utils.batch_results import NormalizedBatchResult, batch_item_has_error
 from imednet.utils.security import (
     sanitize_diagnostic_payload,
     sanitize_diagnostic_text,
@@ -158,96 +160,25 @@ class _ResultPayloadError(ClientError, ValueError):
     """Raised when a terminal job resultUrl payload is non-JSON or malformed."""
 
 
-def _append_sanitized_error_collection(
-    extracted: list[dict[str, Any]],
-    collection: Any,
-    *,
-    registry: Any = None,
-) -> None:
-    """Append sanitized error entries from a list, dict, or scalar error value."""
-    if isinstance(collection, list):
-        for err_item in collection:
-            if isinstance(err_item, dict):
-                extracted.append(
-                    cast(dict[str, Any], sanitize_diagnostic_payload(err_item, registry=registry))
-                )
-            elif err_item is not None:
-                extracted.append(
-                    {"error": sanitize_diagnostic_text(str(err_item), registry=registry)}
-                )
-    elif isinstance(collection, dict):
-        for var_name, err_val in collection.items():
-            extracted.append(
-                cast(
-                    dict[str, Any],
-                    sanitize_diagnostic_payload(
-                        {"variable": str(var_name), "error": err_val},
-                        registry=registry,
-                    ),
-                )
-            )
-    elif collection:
-        extracted.append({"error": sanitize_diagnostic_text(str(collection), registry=registry)})
-
-
 def _extract_record_errors(
     status: JobStatus | Any,
     *,
     registry: Any = None,
 ) -> list[dict[str, Any]]:
     """Extract sanitized per-record and variable-level error entries from a JobStatus results payload."""
-    from collections.abc import Mapping
-
-    if isinstance(status, (list, tuple)):
-        results: Any = list(status)
-    elif isinstance(status, Mapping) and "results" in status:
-        results = status.get("results")
-    else:
-        results = getattr(status, "results", None)
-    extracted: list[dict[str, Any]] = []
-    if isinstance(results, list):
-        for item in results:
-            if isinstance(item, dict) and JobStatus._item_has_error(item):
-                extracted.append(
-                    cast(dict[str, Any], sanitize_diagnostic_payload(item, registry=registry))
-                )
-    elif isinstance(results, dict):
-        for list_key in ("records", "data", "items"):
-            nested_records = results.get(list_key)
-            if isinstance(nested_records, list):
-                for item in nested_records:
-                    if isinstance(item, dict) and JobStatus._item_has_error(item):
-                        extracted.append(
-                            cast(
-                                dict[str, Any],
-                                sanitize_diagnostic_payload(item, registry=registry),
-                            )
-                        )
-        for err_key in (
-            "errors",
-            "variableErrors",
-            "variable_errors",
-            "fieldErrors",
-            "field_errors",
-            "validationErrors",
-            "validation_errors",
-        ):
-            if results.get(err_key):
-                _append_sanitized_error_collection(
-                    extracted,
-                    results.get(err_key),
-                    registry=registry,
-                )
-        if not extracted and (results.get("error") or JobStatus._item_has_error(results)):
-            extracted.append(
-                cast(dict[str, Any], sanitize_diagnostic_payload(results, registry=registry))
-            )
-    return extracted
+    resolved_registry = (
+        resolve_active_study_sensitivity_registry(status=status) if registry is None else registry
+    )
+    normalized = NormalizedBatchResult.from_status(status)
+    return [
+        cast(dict[str, Any], sanitize_diagnostic_payload(entry, registry=resolved_registry))
+        for entry in normalized.error_entries
+    ]
 
 
 def job_item_has_error(item: dict[str, Any]) -> bool:
     """Return True when a job result item reports record-level or variable-level errors."""
-    return JobStatus._item_has_error(item)
+    return batch_item_has_error(item)
 
 
 def extract_record_errors(
@@ -436,28 +367,39 @@ def _format_job_failure_details(
     result_error: str | None,
 ) -> str:
     """Append record failure and resultUrl error diagnostics to a base message."""
+    from collections.abc import Mapping
+
     extras: list[str] = []
     failed_count = getattr(status, "failed_records", 0)
-    if isinstance(failed_count, int) and failed_count > 0:
+    if isinstance(failed_count, bool) or not isinstance(failed_count, int) or failed_count <= 0:
+        _, _, norm_failed = NormalizedBatchResult.from_status(status).compute_counts()
+        if isinstance(norm_failed, int) and norm_failed > 0:
+            failed_count = norm_failed
+    if isinstance(failed_count, int) and not isinstance(failed_count, bool) and failed_count > 0:
         extras.append(f"failed_records={failed_count}")
     if result_error and result_error not in base_message:
         extras.append(f"result_error={result_error}")
     if record_errors:
-        summaries: list[str] = []
+        summaries: list[Any] = []
         for entry in record_errors[:5]:
-            detail = (
-                entry.get("error")
-                or entry.get("message")
-                or entry.get("description")
-                or entry.get("variableErrors")
-                or entry.get("variable_errors")
-                or entry.get("fieldErrors")
-                or entry.get("validationErrors")
-                or entry.get("errors")
-                or entry
-            )
-            summaries.append(str(detail))
-        extras.append(f"record_errors={summaries}")
+            if isinstance(entry, Mapping):
+                detail: Any = (
+                    entry.get("error")
+                    or entry.get("message")
+                    or entry.get("description")
+                    or entry.get("variableErrors")
+                    or entry.get("variable_errors")
+                    or entry.get("fieldErrors")
+                    or entry.get("field_errors")
+                    or entry.get("validationErrors")
+                    or entry.get("validation_errors")
+                    or entry.get("errors")
+                    or dict(entry)
+                )
+            else:
+                detail = entry
+            summaries.append(detail)
+        extras.append(f"record_errors={json.dumps(summaries, ensure_ascii=False, default=str)}")
     if extras:
         return f"{base_message} ({'; '.join(extras)})"
     return base_message
@@ -475,27 +417,39 @@ class JobFailedError(ImednetError):
         result_error: str | None = None,
         poll_summary: JobPollSummary | None = None,
         partial_summary: Any | None = None,
+        registry: Any = None,
     ) -> None:
         """Initialize the JobFailedError with attached record and batch diagnostics."""
+        resolved_registry = (
+            resolve_active_study_sensitivity_registry(status=status)
+            if registry is None
+            else registry
+        )
         resolved_errors = (
-            cast(list[dict[str, Any]], sanitize_diagnostic_payload(record_errors))
+            cast(
+                list[dict[str, Any]],
+                sanitize_diagnostic_payload(record_errors, registry=resolved_registry),
+            )
             if record_errors is not None
-            else _extract_record_errors(status)
+            else _extract_record_errors(status, registry=resolved_registry)
         )
         raw_res_err = (
             result_error if result_error is not None else getattr(status, "result_error", None)
         )
         resolved_result_error = (
-            sanitize_diagnostic_text(raw_res_err)
+            sanitize_diagnostic_text(raw_res_err, registry=resolved_registry)
             if isinstance(raw_res_err, str) and raw_res_err
             else None
         )
-        sanitized_base = sanitize_diagnostic_text(message)
-        formatted_message = _format_job_failure_details(
-            sanitized_base,
-            status,
-            resolved_errors,
-            resolved_result_error,
+        sanitized_base = sanitize_diagnostic_text(message, registry=resolved_registry)
+        formatted_message = sanitize_diagnostic_text(
+            _format_job_failure_details(
+                sanitized_base,
+                status,
+                resolved_errors,
+                resolved_result_error,
+            ),
+            registry=resolved_registry,
         )
         super().__init__(formatted_message)
         self.status = status
@@ -508,6 +462,8 @@ class JobFailedError(ImednetError):
 def evaluate_job_state(
     job: JobStatus | Any,
     previous_state: JobState | str | None = None,
+    *,
+    registry: Any = None,
 ) -> bool:
     """Evaluate a job's status.
 
@@ -516,6 +472,7 @@ def evaluate_job_state(
     Args:
         job: The job or job status object to evaluate.
         previous_state: The optional previous state to verify monotonic progression from.
+        registry: Optional study SensitivityRegistry for PHI masking in failure diagnostics.
 
     Returns:
         True if the job completed successfully.
@@ -540,21 +497,38 @@ def evaluate_job_state(
     if prev is not None and isinstance(current_state_val, (str, JobState)):
         validate_job_transition(prev, current_state_val)
 
-    failed_count = getattr(job, "failed_records", 0)
+    is_terminal = bool(getattr(job, "is_terminal", False))
+    failed_count = getattr(job, "failed_records", None)
+    if is_terminal and (
+        isinstance(failed_count, bool) or not isinstance(failed_count, int) or failed_count <= 0
+    ):
+        _, _, norm_failed = NormalizedBatchResult.from_status(job).compute_counts()
+        if isinstance(norm_failed, int) and norm_failed > 0:
+            failed_count = norm_failed
     has_failed_records = (
-        getattr(job, "is_terminal", False) and isinstance(failed_count, int) and failed_count > 0
+        is_terminal
+        and isinstance(failed_count, int)
+        and not isinstance(failed_count, bool)
+        and failed_count > 0
     )
     res_err = getattr(job, "result_error", None)
-    has_result_error = (
-        getattr(job, "is_terminal", False) and isinstance(res_err, str) and bool(res_err)
-    )
+    has_result_error = is_terminal and isinstance(res_err, str) and bool(res_err)
     if getattr(job, "is_failed", False) or has_failed_records or has_result_error:
         batch_id = getattr(job, "batch_id", getattr(job, "batchId", "unknown"))
-        raise JobFailedError(f"Job {batch_id} ended in state {job.state}", job)
-    return getattr(job, "is_terminal", False)
+        raise JobFailedError(
+            f"Job {batch_id} ended in state {job.state}",
+            job,
+            registry=registry,
+        )
+    return is_terminal
 
 
-def _attach_fetched_result(status: JobStatus | Any, res: Any) -> JobStatus | Any:
+def _attach_fetched_result(
+    status: JobStatus | Any,
+    res: Any,
+    *,
+    registry: Any = None,
+) -> JobStatus | Any:
     """Attach a fetched ``resultUrl`` JSON payload to ``status`` or raise on non-JSON bodies."""
     parsed: Any
     if isinstance(res, (dict, list)):
@@ -573,7 +547,15 @@ def _attach_fetched_result(status: JobStatus | Any, res: Any) -> JobStatus | Any
                 f"Expected JSON object or array from resultUrl, got {type(parsed).__name__}"
             )
     except Exception as exc:
-        redacted_err = sanitize_diagnostic_text(str(exc)) or "Invalid JSON in resultUrl body"
+        resolved_registry = (
+            resolve_active_study_sensitivity_registry(status=status)
+            if registry is None
+            else registry
+        )
+        redacted_err = (
+            sanitize_diagnostic_text(str(exc), registry=resolved_registry)
+            or "Invalid JSON in resultUrl body"
+        )
         status.results = None
         status.result_error = redacted_err
         raise _ResultPayloadError(f"Non-JSON resultUrl response: {redacted_err}") from exc
@@ -612,9 +594,14 @@ def _raise_fetch_result_error(
     batch_id: str,
     status: JobStatus | Any,
     exc: Exception,
+    *,
+    registry: Any = None,
 ) -> NoReturn:
     """Redact credentials and PHI, record ``result_error``, log, and raise :class:`JobFailedError`."""
-    redacted_err = sanitize_diagnostic_text(str(exc))
+    resolved_registry = (
+        resolve_active_study_sensitivity_registry(status=status) if registry is None else registry
+    )
+    redacted_err = sanitize_diagnostic_text(str(exc), registry=resolved_registry)
     status.result_error = redacted_err
     logger.error(
         "[JobPoller] batch_id=%s FAILED fetching resultUrl: %s",
@@ -625,6 +612,7 @@ def _raise_fetch_result_error(
         f"Job {batch_id} failed to fetch resultUrl: {redacted_err}",
         status,
         result_error=redacted_err,
+        registry=resolved_registry,
     ) from exc
 
 
@@ -633,6 +621,7 @@ def fetch_terminal_job_result(
     fetch_result: Callable[[str], Any] | None,
     *,
     batch_id: str | None = None,
+    registry: Any = None,
 ) -> JobStatus | Any:
     """Fetch and attach ``resultUrl`` output for a terminal ``Job`` status when available."""
     if not getattr(status, "is_terminal", False) or not callable(fetch_result):
@@ -648,9 +637,9 @@ def fetch_terminal_job_result(
     )
     try:
         res = fetch_result(cast(str, result_url))
-        return _attach_fetched_result(status, res)
+        return _attach_fetched_result(status, res, registry=registry)
     except Exception as exc:
-        _raise_fetch_result_error(resolved_batch_id, status, exc)
+        _raise_fetch_result_error(resolved_batch_id, status, exc, registry=registry)
 
 
 def resolve_async_sdk_result_fetcher(sdk: Any) -> Callable[[str], Awaitable[Any]] | None:
@@ -693,6 +682,7 @@ async def fetch_terminal_job_result_async(
     fetch_result: Callable[[str], Awaitable[Any]] | None,
     *,
     batch_id: str | None = None,
+    registry: Any = None,
 ) -> JobStatus | Any:
     """Asynchronously fetch and attach ``resultUrl`` output for a terminal ``Job`` status."""
     if not getattr(status, "is_terminal", False) or not callable(fetch_result):
@@ -708,9 +698,9 @@ async def fetch_terminal_job_result_async(
     )
     try:
         res = await fetch_result(cast(str, result_url))
-        return _attach_fetched_result(status, res)
+        return _attach_fetched_result(status, res, registry=registry)
     except Exception as exc:
-        _raise_fetch_result_error(resolved_batch_id, status, exc)
+        _raise_fetch_result_error(resolved_batch_id, status, exc, registry=registry)
 
 
 class BaseJobPoller:
@@ -1018,18 +1008,21 @@ class JobPoller(BaseJobPoller):
     ) -> JobStatus:
         """Synchronously poll a job until completion or cooperative stop_event signal."""
         poll = self._prepare_poll(study_key, batch_id)
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise _PollAbortedError
-            result = self._get_job(study_key, batch_id)
-            event = self._record_poll_step(poll, result, timeout, on_progress)
-            if event.is_terminal:
-                if self._fetch_result is not None:
-                    if stop_event is not None and stop_event.is_set():
-                        raise _PollAbortedError
-                    fetch_terminal_job_result(event.status, self._fetch_result, batch_id=batch_id)
-                return self._finalize_poll(event)
-            self._wait_or_abort(interval, stop_event)
+        with study_context(study_key):
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise _PollAbortedError
+                result = self._get_job(study_key, batch_id)
+                event = self._record_poll_step(poll, result, timeout, on_progress)
+                if event.is_terminal:
+                    if self._fetch_result is not None:
+                        if stop_event is not None and stop_event.is_set():
+                            raise _PollAbortedError
+                        fetch_terminal_job_result(
+                            event.status, self._fetch_result, batch_id=batch_id
+                        )
+                    return self._finalize_poll(event)
+                self._wait_or_abort(interval, stop_event)
 
     def poll_many(
         self,
@@ -1161,13 +1154,14 @@ class AsyncJobPoller(BaseJobPoller):
     ) -> JobStatus:
         """Asynchronously poll a job until completion."""
         poll = self._prepare_poll(study_key, batch_id)
-        while True:
-            result = await self._get_job(study_key, batch_id)
-            event = self._record_poll_step(poll, result, timeout, on_progress)
-            if event.is_terminal:
-                await self._fetch_terminal_result(batch_id, event.status)
-                return self._finalize_poll(event)
-            await asyncio.sleep(interval)
+        with study_context(study_key):
+            while True:
+                result = await self._get_job(study_key, batch_id)
+                event = self._record_poll_step(poll, result, timeout, on_progress)
+                if event.is_terminal:
+                    await self._fetch_terminal_result(batch_id, event.status)
+                    return self._finalize_poll(event)
+                await asyncio.sleep(interval)
 
     async def async_poll_many(
         self,

@@ -22,6 +22,7 @@ from imednet.integrations.sink_base import (
     SdtmLineageSession,
     SinkConfig,
     StateProviderProtocol,
+    _get_or_create_sdtm_lineage_session,
     _redact_uri,
     _require_optional_dep,
     apply_quality_gate,
@@ -106,6 +107,7 @@ __all__ = [
     "filter_forms_by_sdtm_domain",
     "format_nested_variable_name",
     "format_variable_name",
+    "get_or_create_sdtm_lineage_session",
     "get_sdtm_domain_variables",
     "get_state_provider",
     "is_incremental_sink_config",
@@ -187,6 +189,21 @@ def build_sink_mapper(
     if custom_pipeline is not None and hasattr(custom_pipeline, "process"):
         mapper.register_pipeline(config.study_key, custom_pipeline)
     return mapper
+
+
+def get_or_create_sdtm_lineage_session(
+    sink_or_config: Any,
+    *,
+    study_key: str | None = None,
+    stream_name: str | None = None,
+) -> SdtmLineageSession:
+    """Return the active or newly hydrated :class:`SdtmLineageSession` for *sink_or_config*."""
+    session, *_ = _get_or_create_sdtm_lineage_session(
+        sink_or_config,
+        study_key=study_key,
+        stream_name=stream_name,
+    )
+    return session
 
 
 def redact_uri(uri: str) -> str:

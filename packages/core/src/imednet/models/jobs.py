@@ -16,6 +16,7 @@ from imednet.models.engine import ModelEngine
 class JobState(str, Enum):
     """Enumeration of valid job states."""
 
+    CREATED = "CREATED"
     PENDING = "PENDING"
     QUEUED = "QUEUED"
     OPEN = "OPEN"
@@ -56,6 +57,7 @@ TERMINAL_JOB_STATES: set[JobState] = {
 }
 
 ACTIVE_JOB_STATES: set[JobState] = {
+    JobState.CREATED,
     JobState.PENDING,
     JobState.QUEUED,
     JobState.OPEN,
@@ -76,6 +78,20 @@ FAILED_JOB_STATES: set[JobState] = {
 }
 
 ALLOWED_JOB_TRANSITIONS: dict[JobState, set[JobState]] = {
+    JobState.CREATED: {
+        JobState.CREATED,
+        JobState.PENDING,
+        JobState.QUEUED,
+        JobState.OPEN,
+        JobState.RUNNING,
+        JobState.PROCESSING,
+        JobState.COMPLETED,
+        JobState.COMPLETE,
+        JobState.SUCCESS,
+        JobState.FAILED,
+        JobState.CANCELLED,
+        JobState.TIMEOUT,
+    },
     JobState.PENDING: {
         JobState.PENDING,
         JobState.QUEUED,
@@ -284,6 +300,7 @@ class JobStatus(Job):
     """Extended job information returned when polling."""
 
     progress: int | None = Field(default=None, alias="progress")
+    total: int | None = Field(default=None, alias="total")
     result_url: str | None = Field(default=None, alias="resultUrl")
     results: Any = Field(default=None)
     record_total_count: int | None = Field(default=None, alias="totalRecords")
@@ -330,211 +347,55 @@ class JobStatus(Job):
     @staticmethod
     def _item_has_error(item: dict[str, Any]) -> bool:
         """Return True when a result record entry reports record-level or variable-level errors."""
-        status_upper = str(item.get("status") or "").strip().upper()
-        if status_upper in {"FAIL", "FAILED", "ERROR", "INVALID", "REJECTED"}:
-            return True
-        if item.get("success") is False:
-            return True
-        for err_key in (
-            "error",
-            "errors",
-            "variableErrors",
-            "variable_errors",
-            "fieldErrors",
-            "field_errors",
-            "validationErrors",
-            "validation_errors",
-        ):
-            if item.get(err_key):
-                return True
-        return False
+        from imednet.utils.batch_results import batch_item_has_error
+
+        return batch_item_has_error(item)
 
     @classmethod
     def _item_is_successful(cls, item: dict[str, Any], *, job_failed: bool = False) -> bool:
         """Return True when a result record entry succeeded without errors."""
-        if cls._item_has_error(item):
-            return False
-        if item.get("success") is True:
-            return True
-        status_upper = str(item.get("status") or "").strip().upper()
-        if status_upper in {
-            "PASS",
-            "SUCCESS",
-            "COMPLETED",
-            "COMPLETE",
-            "CREATED",
-            "UPDATED",
-            "OK",
-            "RECORD COMPLETE",
-            "RECORD INCOMPLETE",
-            "DATA COMPLETE",
-            "INCOMPLETE",
-            "PARTIAL",
-            "LOCKED",
-            "FROZEN",
-            "SIGNED",
-            "VERIFIED",
-            "APPROVED",
-        }:
-            return True
-        if status_upper in {
-            "CANCELLED",
-            "CANCELED",
-            "ABORTED",
-            "SKIPPED",
-            "DELETED",
-            "PENDING",
-            "OPEN",
-            "PROCESSING",
-            "QUEUED",
-        }:
-            return False
-        if job_failed:
-            return False
-        return any(
-            item.get(id_key) not in (None, "")
-            for id_key in (
-                "recordId",
-                "record_id",
-                "recordOid",
-                "record_oid",
-                "subjectKey",
-                "subject_key",
-                "subjectId",
-                "subject_id",
-                "subjectOid",
-                "subject_oid",
-            )
-        )
+        from imednet.utils.batch_results import batch_item_is_successful
+
+        return batch_item_is_successful(item, job_failed=job_failed)
 
     @classmethod
     def _count_dict_record_failures(cls, results: dict[str, Any]) -> int:
         """Count failed record or variable entries inside a dict ``results`` payload."""
-        err_count = 0
-        for top_err_key in (
-            "errors",
-            "variableErrors",
-            "variable_errors",
-            "fieldErrors",
-            "field_errors",
-            "validationErrors",
-            "validation_errors",
-        ):
-            errors_val = results.get(top_err_key)
-            if isinstance(errors_val, (list, dict)):
-                err_count = max(err_count, len(errors_val))
-            elif errors_val:
-                err_count = max(err_count, 1)
+        from imednet.utils.batch_results import NormalizedBatchResult
 
-        if err_count == 0 and (results.get("error") or cls._item_has_error(results)):
-            err_count = 1
+        return NormalizedBatchResult.from_payload(results).dict_failure_count
 
-        for list_key in ("records", "data", "items"):
-            records_val = results.get(list_key)
-            if isinstance(records_val, list):
-                rec_failures = sum(
-                    1 for r in records_val if isinstance(r, dict) and cls._item_has_error(r)
-                )
-                err_count = max(err_count, rec_failures)
-        return err_count
+    def _normalized_results(self) -> tuple[int | None, int | None, int | None]:
+        """Compute normalized ``(total, successful, failed)`` counts without mutating ``results``."""
+        from imednet.utils.batch_results import NormalizedBatchResult, parse_nonneg_counter
+
+        fallback_tot = parse_nonneg_counter(self.record_total_count)
+        if fallback_tot is None:
+            fallback_tot = parse_nonneg_counter(self.total)
+        fallback_succ = parse_nonneg_counter(self.record_success_count)
+        fallback_fail = parse_nonneg_counter(self.record_failure_count)
+        return NormalizedBatchResult.from_payload(self.results).compute_counts(
+            fallback_total=fallback_tot,
+            fallback_succeeded=fallback_succ,
+            fallback_failed=fallback_fail,
+            job_failed=super().is_failed,
+            job_successful=super().is_successful,
+        )
 
     @property
     def total_records(self) -> int | None:
         """Return the total number of records processed, or None when unknown."""
-        if isinstance(self.results, list):
-            if len(self.results) == 0:
-                if self.record_total_count is not None:
-                    return int(self.record_total_count)
-                if self.record_success_count is not None or self.record_failure_count is not None:
-                    return int(self.record_success_count or 0) + int(self.record_failure_count or 0)
-                return 0
-            if self.record_total_count is not None:
-                return max(len(self.results), int(self.record_total_count))
-            return len(self.results)
-        if isinstance(self.results, dict):
-            if "total" in self.results and self.results.get("total") is not None:
-                return int(self.results["total"])
-            err_count = self._count_dict_record_failures(self.results)
-            for list_key in ("records", "data", "items"):
-                records_val = self.results.get(list_key)
-                if isinstance(records_val, list) and len(records_val) > 0:
-                    return max(len(records_val), int(self.record_total_count or 0), err_count)
-            if self.record_total_count is not None:
-                return max(int(self.record_total_count), err_count)
-            if (
-                "success" in self.results and self.results.get("success") is not None
-            ) or err_count > 0:
-                return int(self.results.get("success", 0) or 0) + err_count
-            return None
-        if self.record_total_count is not None:
-            return int(self.record_total_count)
-        if self.results:
-            return 1
-        return None
+        return self._normalized_results()[0]
 
     @property
     def successful_records(self) -> int | None:
         """Return the total number of successful records processed, or None when unknown."""
-        job_failed = super().is_failed
-        if isinstance(self.results, list):
-            if len(self.results) == 0:
-                return (
-                    int(self.record_success_count) if self.record_success_count is not None else 0
-                )
-            return sum(
-                1
-                for r in self.results
-                if isinstance(r, dict) and self._item_is_successful(r, job_failed=job_failed)
-            )
-        if isinstance(self.results, dict):
-            if "success" in self.results and self.results.get("success") is not None:
-                return int(self.results["success"])
-            for list_key in ("records", "data", "items"):
-                records_val = self.results.get(list_key)
-                if isinstance(records_val, list) and len(records_val) > 0:
-                    return sum(
-                        1
-                        for r in records_val
-                        if isinstance(r, dict)
-                        and self._item_is_successful(r, job_failed=job_failed)
-                    )
-            if self.record_success_count is not None:
-                return int(self.record_success_count)
-            return None
-        if self.record_success_count is not None:
-            return int(self.record_success_count)
-        if self.results:
-            return 1 if super().is_successful else 0
-        return None
+        return self._normalized_results()[1]
 
     @property
     def failed_records(self) -> int | None:
         """Return the total number of failed records processed, or None when unknown."""
-        if isinstance(self.results, list):
-            if len(self.results) == 0:
-                return (
-                    int(self.record_failure_count) if self.record_failure_count is not None else 0
-                )
-            counted = sum(
-                1 for r in self.results if isinstance(r, dict) and self._item_has_error(r)
-            )
-            if self.record_failure_count is not None:
-                return max(counted, int(self.record_failure_count))
-            return counted
-        if isinstance(self.results, dict):
-            err_count = self._count_dict_record_failures(self.results)
-            if "failed" in self.results and self.results.get("failed") is not None:
-                return max(int(self.results["failed"]), err_count)
-            if err_count > 0:
-                return max(err_count, int(self.record_failure_count or 0))
-            if self.record_failure_count is not None:
-                return int(self.record_failure_count)
-            return None
-        if self.record_failure_count is not None:
-            return int(self.record_failure_count)
-        if self.results:
-            return 1 if super().is_failed else 0
-        return None
+        return self._normalized_results()[2]
 
     @property
     def is_successful(self) -> bool:
