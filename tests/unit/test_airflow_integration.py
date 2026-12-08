@@ -24,7 +24,7 @@ def test_imednet_hook_returns_sdk(monkeypatch):
 
     conn = MagicMock()
     conn.login = "KEY"
-    conn.password = "SEC"
+    conn.password = "SEC"  # pragma: allowlist secret
     conn.extra_dejson = {"base_url": "https://example.com"}
 
     import airflow.sdk.bases.hook as hooks_base
@@ -181,7 +181,7 @@ def test_imednet_hook_non_dict_extras(monkeypatch):
 
     conn = MagicMock()
     conn.login = "KEY"
-    conn.password = "SEC"
+    conn.password = "SEC"  # pragma: allowlist secret
     conn.extra_dejson = "not-a-dict"
 
     import airflow.sdk.bases.hook as hooks_base
@@ -214,7 +214,7 @@ def test_imednet_hook_get_extra_json_fallback(monkeypatch):
     conn.extra_dejson = None
     conn.get_extra = MagicMock(
         return_value=(
-            '{"api_key":"GET_EXTRA_KEY","security_key":"GET_EXTRA_SEC","base_url":"https://get-extra"}'
+            '{"api_key":"GET_EXTRA_KEY","security_key":"GET_EXTRA_SEC","base_url":"https://get-extra"}'  # pragma: allowlist secret
         )
     )
 
@@ -248,9 +248,7 @@ def test_imednet_hook_extra_json_string_fallback(monkeypatch):
     conn.password = None
     conn.extra_dejson = None
     conn.get_extra = MagicMock(return_value="   ")
-    conn.extra = (
-        '{"api_key":"EXTRA_FIELD_KEY","security_key":"EXTRA_FIELD_SEC","base_url":"https://extra"}'
-    )
+    conn.extra = '{"api_key":"EXTRA_FIELD_KEY","security_key":"EXTRA_FIELD_SEC","base_url":"https://extra"}'  # pragma: allowlist secret
 
     import airflow.sdk.bases.hook as hooks_base
 
@@ -336,7 +334,7 @@ def test_imednet_hook_non_object_extra_json_fails_fast(monkeypatch, raw_json, ex
 
     conn = MagicMock()
     conn.login = "KEY"
-    conn.password = "SEC"
+    conn.password = "SEC"  # pragma: allowlist secret
     conn.extra_dejson = {}
     conn.get_extra = MagicMock(return_value=None)
     conn.extra = raw_json
@@ -367,7 +365,7 @@ def test_imednet_hook_empty_and_whitespace_extras_allowed(monkeypatch, empty_val
 
     conn = MagicMock()
     conn.login = "KEY"
-    conn.password = "SEC"
+    conn.password = "SEC"  # pragma: allowlist secret
     conn.host = "edc-staging.example.com"
     conn.port = None
     conn.schema = None
@@ -425,7 +423,7 @@ def test_imednet_hook_test_connection_fails_fast_on_malformed_extra_json(monkeyp
     secret_val = "secret-in-broken-json-12345"  # pragma: allowlist secret
     conn = MagicMock()
     conn.login = "KEY"
-    conn.password = "SEC"
+    conn.password = "SEC"  # pragma: allowlist secret
     conn.extra_dejson = {}
     conn.get_extra = MagicMock(return_value=None)
     conn.extra = f'{{"base_url": "https://staging.example.com", "api_key": "{secret_val}",}}'
@@ -488,8 +486,11 @@ def test_imednet_hook_non_string_login(monkeypatch):
 
     conn = MagicMock()
     conn.login = 123
-    conn.password = "SEC"
-    conn.extra_dejson = {"base_url": "https://example.com", "api_key": "FALLBACK_KEY"}
+    conn.password = "SEC"  # pragma: allowlist secret
+    conn.extra_dejson = {
+        "base_url": "https://example.com",
+        "api_key": "FALLBACK_KEY",  # pragma: allowlist secret
+    }
 
     import airflow.sdk.bases.hook as hooks_base
 
@@ -567,8 +568,11 @@ def test_imednet_hook_describe_connection_redacts_credentials(monkeypatch):
 
     conn = MagicMock()
     conn.login = "KEY"
-    conn.password = "SEC"
-    conn.extra_dejson = {"base_url": "https://example.com", "api_key": "EXTRA_KEY"}
+    conn.password = "SEC"  # pragma: allowlist secret
+    conn.extra_dejson = {
+        "base_url": "https://example.com",
+        "api_key": "EXTRA_KEY",  # pragma: allowlist secret
+    }
 
     import airflow.sdk.bases.hook as hooks_base
 
@@ -603,8 +607,11 @@ def test_imednet_hook_prefers_extras_over_environment(monkeypatch):
 
     conn = MagicMock()
     conn.login = "LOGIN_KEY"
-    conn.password = "LOGIN_SEC"
-    conn.extra_dejson = {"api_key": "EXTRA_KEY", "security_key": "EXTRA_SEC"}
+    conn.password = "LOGIN_SEC"  # pragma: allowlist secret
+    conn.extra_dejson = {
+        "api_key": "EXTRA_KEY",  # pragma: allowlist secret
+        "security_key": "EXTRA_SEC",
+    }
 
     import airflow.sdk.bases.hook as hooks_base
 
@@ -637,7 +644,7 @@ def test_imednet_hook_study_discovery_serialization_safe(monkeypatch):
             return {
                 "studyKey": "S-001",
                 "dateModified": datetime(2025, 1, 1, tzinfo=timezone.utc),
-                "api_key": "SECRET",
+                "api_key": "SECRET",  # pragma: allowlist secret
                 "flags": ("a", "b"),
             }
 
@@ -776,7 +783,7 @@ def test_to_primitive_nested_sensitive_keys_are_redacted(monkeypatch):
     data = {
         "studyKey": "S-001",
         "meta": {
-            "api_key": "SECRET",
+            "api_key": "SECRET",  # pragma: allowlist secret
             "security_key": "ALSO_SECRET",
             "description": "public info",
         },

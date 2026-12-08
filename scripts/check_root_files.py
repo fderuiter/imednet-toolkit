@@ -21,6 +21,7 @@ def main():
         "CONTEXT.md",
         "CONTEXT-MAP.md",
         "imednet.postman_collection.json",
+        ".gitattributes",
         ".gitignore",
         "pyproject.toml",
         "uv.lock",

@@ -252,6 +252,10 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                 sys.exit(1)
             except ExportError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)
+                if exc.__cause__ is not None:
+                    cause_msg = _redact_secrets(str(exc.__cause__), sdk=sdk)
+                    if cause_msg:
+                        msg = f"{msg} ({cause_msg})"
                 print_error(f"Export Error: {msg}")
                 sys.exit(1)
             except KeyboardInterrupt:

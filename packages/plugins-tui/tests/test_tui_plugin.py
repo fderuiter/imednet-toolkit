@@ -6171,6 +6171,166 @@ async def test_tui_app_panes_mask_default_and_study_phi_and_honor_no_mask_phi(
 
 
 @pytest.mark.asyncio
+async def test_tui_selected_site_id_masked_in_chrome_and_logs_and_honors_no_mask_phi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selected site_id is masked in container chrome and LogViewer while preserving raw SDK filtering."""
+    from types import SimpleNamespace
+
+    from textual.widgets import Label, ListItem
+
+    from imednet.models.study_config import StudyConfiguration
+
+    active_phi_fields: list[str] = ["site_id"]
+
+    def _resolve_cfg(study_key: str) -> StudyConfiguration | None:
+        if study_key == "STUDY-SITE-PHI":
+            return StudyConfiguration(
+                study_key="STUDY-SITE-PHI", phi_fields=list(active_phi_fields)
+            )
+        return None
+
+    monkeypatch.setattr("imednet_tui.app.resolve_study_configuration", _resolve_cfg)
+    monkeypatch.setattr("imednet.cli.utils.export.resolve_study_configuration", _resolve_cfg)
+
+    subject_calls: list[tuple[str, str | None]] = []
+
+    class _SitePhiFacade:
+        def get_studies(self, **_kw: Any) -> list[Any]:
+            return [SimpleNamespace(study_key="STUDY-SITE-PHI", study_name="Site PHI Study")]
+
+        def get_sites(self, _study_key: str, **_kw: Any) -> list[Any]:
+            return [SimpleNamespace(site_id="SITE-PHI-901", site_name="Clinic Alpha")]
+
+        def get_subjects(self, study_key: str, **filters: Any) -> list[Any]:
+            subject_calls.append((study_key, filters.get("site_id")))
+            return [
+                SimpleNamespace(
+                    subject_id=701,
+                    subject_key="SUBJ-701",
+                    site_id="SITE-PHI-901",
+                    site_name="Clinic Alpha",
+                    subject_status="Enrolled",
+                    date_created="2026-01-01",
+                )
+            ]
+
+        def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            return JobStatus(
+                batch_id=batch_id,
+                study_key=study_key,
+                state=JobState.COMPLETED,
+                progress=100,
+            )
+
+    def _site_labels(widget: SiteList) -> list[str]:
+        return [
+            str(item.query_one(Label).render())
+            for item in widget.children
+            if isinstance(item, ListItem)
+        ]
+
+    # 1. Default mask_phi=True masks site_id across all 5 chrome & LogViewer surfaces
+    masked_app = ImednetTuiApp(_SitePhiFacade(), study_key="STUDY-SITE-PHI")
+    async with masked_app.run_test(size=(120, 40)) as pilot:
+        await _settle(pilot)
+        dash = masked_app._get_dashboard()
+        assert dash is not None
+        site_list = dash.query_one(SiteList)
+        sites_box = dash.query_one("#sites-box", Container)
+        subjects_box = dash.query_one("#subjects-box", Container)
+
+        assert _site_labels(site_list) == ["Clinic Alpha (***MASKED***)"]
+
+        # Select site via SiteList UI interaction
+        site_list.focus()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert dash.selected_site_id == "SITE-PHI-901"
+        assert ("STUDY-SITE-PHI", "SITE-PHI-901") in subject_calls
+        assert _site_labels(site_list) == ["[Filter] Clinic Alpha (***MASKED***)"]
+        assert str(sites_box.border_title) == "Sites [****MASKED***]"
+        assert str(subjects_box.border_title) == "Subjects [Site: Clinic Alpha (***MASKED***)]"
+        assert "Site filter: ***MASKED*** (Esc to clear)" in str(subjects_box.border_subtitle)
+        assert "SITE-PHI-901" not in str(sites_box.border_title)
+        assert "SITE-PHI-901" not in str(subjects_box.border_title)
+        assert "SITE-PHI-901" not in str(subjects_box.border_subtitle)
+
+        log_text = "\n".join(str(line) for line in dash.log_viewer.lines)
+        assert "Selected Site: Clinic Alpha (ID: ***MASKED***)" in log_text
+        assert "SITE-PHI-901" not in log_text
+
+        # Clear site filter via Escape -> cleared log entry also masks site_id
+        await pilot.press("escape")
+        await _settle(pilot)
+        assert dash.selected_site_id is None
+        assert str(sites_box.border_title) == "Sites"
+        assert str(subjects_box.border_title) == "Subjects"
+        log_text = "\n".join(str(line) for line in dash.log_viewer.lines)
+        assert "Cleared Site Filter (ID: ***MASKED***)" in log_text
+        assert "SITE-PHI-901" not in log_text
+
+        # Direct two-argument SiteSelected dispatch still masks site_id via active_phi_registry()
+        site_list.post_message(SiteList.SiteSelected("SITE-PHI-902", "Clinic Beta"))
+        await _settle(pilot)
+        assert dash.selected_site_id == "SITE-PHI-902"
+        assert ("STUDY-SITE-PHI", "SITE-PHI-902") in subject_calls
+        assert str(sites_box.border_title) == "Sites [****MASKED***]"
+        assert str(subjects_box.border_title) == "Subjects [Site: Clinic Beta (***MASKED***)]"
+        assert "SITE-PHI-902" not in str(subjects_box.border_subtitle)
+        log_text = "\n".join(str(line) for line in dash.log_viewer.lines)
+        assert "Selected Site: Clinic Beta (ID: ***MASKED***)" in log_text
+        assert "SITE-PHI-902" not in log_text
+
+        # Clear filter, then enable both site_name and site_id masking -> badge collapses
+        await pilot.press("escape")
+        await _settle(pilot)
+        active_phi_fields[:] = ["site_id", "site_name"]
+        masked_app.action_refresh_data()
+        await _settle(pilot)
+
+        site_list.focus()
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert str(subjects_box.border_title) == "Subjects [Site: ***MASKED***]"
+
+        # Removing site_id from phi_fields + refresh updates chrome on active filter
+        active_phi_fields[:] = []
+        masked_app.action_refresh_data()
+        await _settle(pilot)
+        assert "SITE-PHI-901" in str(sites_box.border_title)
+        assert "SITE-PHI-901" in str(subjects_box.border_title)
+        assert "SITE-PHI-901" in str(subjects_box.border_subtitle)
+
+    # 2. mask_phi=False shows raw site_id in chrome and logs
+    active_phi_fields[:] = ["site_id"]
+    unmasked_app = ImednetTuiApp(_SitePhiFacade(), study_key="STUDY-SITE-PHI", mask_phi=False)
+    async with unmasked_app.run_test(size=(120, 40)) as pilot:
+        await _settle(pilot)
+        dash = unmasked_app._get_dashboard()
+        assert dash is not None
+        site_list = dash.query_one(SiteList)
+        sites_box = dash.query_one("#sites-box", Container)
+        subjects_box = dash.query_one("#subjects-box", Container)
+
+        site_list.focus()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert str(sites_box.border_title) == "Sites [*SITE-PHI-901]"
+        assert str(subjects_box.border_title) == "Subjects [Site: Clinic Alpha (SITE-PHI-901)]"
+        assert "Site filter: SITE-PHI-901 (Esc to clear)" in str(subjects_box.border_subtitle)
+        log_text = "\n".join(str(line) for line in dash.log_viewer.lines)
+        assert "Selected Site: Clinic Alpha (ID: SITE-PHI-901)" in log_text
+
+        await pilot.press("escape")
+        await _settle(pilot)
+        log_text = "\n".join(str(line) for line in dash.log_viewer.lines)
+        assert "Cleared Site Filter (ID: SITE-PHI-901)" in log_text
+
+
+@pytest.mark.asyncio
 async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() -> None:
     """Default startup without --study shows distinct unselected, loading, and empty states at 80x24."""
     sites_gate = asyncio.Event()
