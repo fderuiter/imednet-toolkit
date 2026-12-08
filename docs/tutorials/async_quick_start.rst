@@ -23,27 +23,28 @@ Install the package from PyPI:
 
    pip install imednet
 
-Set your credentials by copying the environment template or exporting them directly:
+Export your credentials to your shell environment (or enable offline simulation mode):
 
 .. code-block:: bash
 
-   # Option 1: Use a .env file (recommended)
-   cp .env.example .env
-
-   # Option 2: Export directly to your shell
    export IMEDNET_API_KEY="your_api_key"
    export IMEDNET_SECURITY_KEY="your_security_key"
    # Optional: Custom base URL for the API endpoint
    # export IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
+   # Or run offline without live API keys:
+   # export IMEDNET_SIMULATION_MODE="true"
 
-List studies asynchronously and poll a job:
+List studies asynchronously and optionally poll a job:
 
 .. note::
-   Ensure you've run ``cp .env.example .env`` or exported keys to your shell before running this script.
+   Export ``IMEDNET_API_KEY`` and ``IMEDNET_SECURITY_KEY`` (or
+   ``IMEDNET_SIMULATION_MODE=true``) in your shell before running this script.
+   ``load_config()`` reads ``os.environ`` directly without reading ``.env`` files.
 
 .. testcode::
 
    import asyncio
+   import os
    from imednet import AsyncImednetSDK, load_config
    from imednet.utils import configure_json_logging
 
@@ -58,8 +59,11 @@ List studies asynchronously and poll a job:
            studies = [s async for s in sdk.studies.list()]
            for study in studies:
                print(f"{study.study_name} ({study.study_key})")
-           status = await sdk.poll_job("STUDY", "BATCH", interval=2, timeout=60)
-           print(status)
+           job_study = os.getenv("IMEDNET_JOB_STUDY_KEY")
+           batch_id = os.getenv("IMEDNET_BATCH_ID")
+           if job_study and batch_id:
+               status = await sdk.poll_job(job_study, batch_id, interval=2, timeout=60)
+               print(status)
 
 
    asyncio.run(main())

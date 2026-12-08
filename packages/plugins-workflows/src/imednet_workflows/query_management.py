@@ -129,10 +129,18 @@ class _QueryManagementBase:
         """Resolve a TriageStore instance bound to the active SDK governance context."""
         if store is not None and not isinstance(store, (str, Path)):
             return store
+        raw_sdk = getattr(self, "_sdk", None)
+        if isinstance(raw_sdk, SyncToAsyncFacadeAdapter):
+            raw_sdk = raw_sdk.sync_sdk
         with self._governance_context():
             eps = list(entry_points(group="imednet.stores", name="TriageStore"))
             store_cls: Any = eps[0].load() if eps else TriageStore
             if store is None:
+                if raw_sdk is not None:
+                    try:
+                        return store_cls(sdk=raw_sdk)  # type: ignore[no-any-return]
+                    except TypeError:
+                        return store_cls()  # type: ignore[no-any-return]
                 return store_cls()  # type: ignore[no-any-return]
             return store_cls(store)  # type: ignore[no-any-return]
 
@@ -230,15 +238,79 @@ class _QueryManagementBase:
             target_status = TriageStatus.NEW
 
         if isinstance(query, Mapping):
+            raw_subj = (
+                query.get("subject_key")
+                if query.get("subject_key") is not None
+                else query.get("subjectKey")
+            )
+            raw_rec = (
+                query.get("record_id")
+                if query.get("record_id") is not None
+                else query.get("recordId")
+            )
+            raw_var = query.get("variable")
+            raw_qtype = (
+                query.get("type")
+                if query.get("type") is not None
+                else (
+                    query.get("annotation_type")
+                    if query.get("annotation_type") is not None
+                    else query.get("annotationType")
+                )
+            )
+            raw_desc = query.get("description")
             comments = (
                 query.get("query_comments")
                 if query.get("query_comments") is not None
                 else query.get("queryComments")
             )
         else:
+            raw_subj = getattr(query, "subject_key", None)
+            if raw_subj is None:
+                raw_subj = getattr(query, "subjectKey", None)
+            raw_rec = getattr(query, "record_id", None)
+            if raw_rec is None:
+                raw_rec = getattr(query, "recordId", None)
+            raw_var = getattr(query, "variable", None)
+            raw_qtype = getattr(query, "type", None)
+            if raw_qtype is None:
+                raw_qtype = getattr(query, "annotation_type", None)
+            if raw_qtype is None:
+                raw_qtype = getattr(query, "annotationType", None)
+            raw_desc = getattr(query, "description", None)
             comments = getattr(query, "query_comments", None)
             if comments is None:
                 comments = getattr(query, "queryComments", None)
+
+        subject_key = (
+            raw_subj.strip()
+            if isinstance(raw_subj, str) and raw_subj.strip()
+            else (existing.subject_key if existing is not None else None)
+        )
+        record_id: int | None = None
+        if raw_rec is not None and not isinstance(raw_rec, bool):
+            try:
+                record_id = int(raw_rec)
+            except (TypeError, ValueError):
+                record_id = None
+        if record_id is None and existing is not None:
+            record_id = existing.record_id
+        variable = (
+            raw_var.strip()
+            if isinstance(raw_var, str) and raw_var.strip()
+            else (existing.variable if existing is not None else None)
+        )
+        query_type = (
+            raw_qtype.strip()
+            if isinstance(raw_qtype, str) and raw_qtype.strip()
+            else (existing.query_type if existing is not None else None)
+        )
+        scrubbed_desc: str | None = (
+            sanitize_diagnostic_text(raw_desc.strip(), registry=active_registry)
+            if isinstance(raw_desc, str) and raw_desc.strip()
+            else (existing.description if existing is not None else None)
+        )
+
         annotations: list[TriageAnnotation] = []
         seen_ids: set[str] = set()
         for c_idx, comment_obj in enumerate(comments or [], start=1):
@@ -288,38 +360,32 @@ class _QueryManagementBase:
                 )
             )
 
-        if not annotations:
-            raw_desc = (
-                query.get("description")
-                if isinstance(query, Mapping)
-                else getattr(query, "description", None)
+        if not annotations and isinstance(raw_desc, str) and raw_desc.strip():
+            desc_comment = sanitize_diagnostic_text(
+                raw_desc.strip(),
+                registry=active_registry,
             )
-            if isinstance(raw_desc, str) and raw_desc.strip():
-                scrubbed_desc = sanitize_diagnostic_text(
-                    raw_desc.strip(),
-                    registry=active_registry,
+            raw_created = (
+                (
+                    query.get("date_created")
+                    if query.get("date_created") is not None
+                    else query.get("dateCreated")
                 )
-                raw_created = (
-                    (
-                        query.get("date_created")
-                        if query.get("date_created") is not None
-                        else query.get("dateCreated")
-                    )
-                    if isinstance(query, Mapping)
-                    else (
-                        getattr(query, "date_created", None)
-                        if getattr(query, "date_created", None) is not None
-                        else getattr(query, "dateCreated", None)
-                    )
+                if isinstance(query, Mapping)
+                else (
+                    getattr(query, "date_created", None)
+                    if getattr(query, "date_created", None) is not None
+                    else getattr(query, "dateCreated", None)
                 )
-                annotations.append(
-                    TriageAnnotation(
-                        annotation_id="description",
-                        user_id="system",
-                        comment=scrubbed_desc,
-                        timestamp=cls._parse_comment_timestamp(raw_created),
-                    )
+            )
+            annotations.append(
+                TriageAnnotation(
+                    annotation_id="description",
+                    user_id="system",
+                    comment=desc_comment,
+                    timestamp=cls._parse_comment_timestamp(raw_created),
                 )
+            )
 
         return TriageItem(
             item_id=item_id,
@@ -327,6 +393,11 @@ class _QueryManagementBase:
             status=target_status,
             assignee=existing.assignee if existing is not None else None,
             severity=existing.severity if existing is not None else default_severity,
+            subject_key=subject_key,
+            record_id=record_id,
+            variable=variable,
+            query_type=query_type,
+            description=scrubbed_desc,
             annotations=annotations,
         )
 

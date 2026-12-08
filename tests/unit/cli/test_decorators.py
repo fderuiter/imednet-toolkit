@@ -183,3 +183,63 @@ def test_with_sdk_distinguishes_local_client_errors_from_http_api_errors(
     assert expected_prefix in err
     assert forbidden_prefix not in err
     assert "Unexpected error:" not in err
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_label"),
+    [
+        ("request_error", "Network Error:"),
+        ("circuit_breaker", "Network Error:"),
+        ("config_error", "Configuration Error:"),
+        ("export_config_error", "Export Configuration Error:"),
+    ],
+)
+@pytest.mark.parametrize("raise_in_get_sdk", [False, True])
+def test_with_sdk_maps_network_and_config_errors_and_catches_custom_get_sdk(
+    capsys: pytest.CaptureFixture[str],
+    exc_factory: str,
+    expected_label: str,
+    raise_in_get_sdk: bool,
+) -> None:
+    """@with_sdk catches custom get_sdk() failures inside try and maps network/config errors to plain labels."""
+    from imednet.cli.decorators import with_sdk
+    from imednet.errors import (
+        CircuitBreakerError,
+        ConfigurationError,
+        ExportConfigurationError,
+        RequestError,
+    )
+
+    exc_map = {
+        "request_error": RequestError("Connection timed out"),
+        "circuit_breaker": CircuitBreakerError("Circuit breaker open"),
+        "config_error": ConfigurationError("Missing API key"),
+        "export_config_error": ExportConfigurationError("Invalid export target"),
+    }
+    exc_to_raise = exc_map[exc_factory]
+
+    fake_sdk = MagicMock()
+
+    def custom_get_sdk() -> object:
+        if raise_in_get_sdk:
+            raise exc_to_raise
+        return fake_sdk
+
+    custom_get_sdk.__module__ = "custom.cli.module"
+
+    def _cmd_body(_sdk: object) -> None:
+        raise exc_to_raise
+
+    _cmd_body.__globals__["get_sdk"] = custom_get_sdk
+    try:
+        wrapped = with_sdk(_cmd_body)
+        with pytest.raises(SystemExit) as exc_info:
+            wrapped()
+    finally:
+        _cmd_body.__globals__.pop("get_sdk", None)
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert expected_label in err
+    assert "Unexpected error:" not in err
+    assert "ExportConfigurationError:" not in err

@@ -60,7 +60,11 @@ def _is_diagnostic_text_model_field(
     if fname in {"reason_for_change", "comment"}:
         return True
     if fname == "description":
-        return type(model_obj).__name__ == "Query" or "query_comments" in model_fields
+        return (
+            type(model_obj).__name__ in {"Query", "TriageItem"}
+            or "query_comments" in model_fields
+            or "item_id" in model_fields
+        )
     return False
 
 
