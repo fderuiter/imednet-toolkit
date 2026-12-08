@@ -508,7 +508,7 @@ class _OdmArchiveSink(ExportSink):
                         fh,
                         mask_phi=self.config.mask_phi,
                         custom_phi_keys=self._phi_keys or None,
-                        validate_xsd=True,
+                        validate_xsd=False,
                     )
                 xsd_errors = validate_odm_xml(tmp_path)
                 if xsd_errors:
