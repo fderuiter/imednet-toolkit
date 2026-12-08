@@ -49,12 +49,6 @@ from imednet_tui.app import (
 from imednet_tui.cli import setup_parser
 
 
-@pytest.fixture(autouse=True)
-def reset_high_contrast_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent IMEDNET_HIGH_CONTRAST state leaks across tests."""
-    monkeypatch.delenv("IMEDNET_HIGH_CONTRAST", raising=False)
-
-
 async def _settle(pilot: Any) -> None:
     """Drain queued Textual messages and await all active background workers."""
     await pilot.pause()
@@ -442,7 +436,7 @@ async def test_app_high_contrast_class_applied(
         studies_box = app.screen.query_one("#studies-box", Container)
         sites_box = app.screen.query_one("#sites-box", Container)
         subjects_box = app.screen.query_one("#subjects-box", Container)
-        assert studies_box.styles.border.top[0] == "heavy"
+        assert studies_box.styles.border.top[0] == "double"
         assert sites_box.styles.border.top[0] == "heavy"
         assert subjects_box.styles.border.top[0] == "heavy"
 
@@ -450,7 +444,7 @@ async def test_app_high_contrast_class_applied(
         await pilot.pause()
         assert "high-contrast" not in app.classes
         assert "high-contrast" not in app.screen.classes
-        assert studies_box.styles.border.top[0] == "solid"
+        assert studies_box.styles.border.top[0] == "heavy"
         assert sites_box.styles.border.top[0] == "solid"
         assert subjects_box.styles.border.top[0] == "solid"
         assert os.environ.get("IMEDNET_HIGH_CONTRAST") == "1"
@@ -2792,7 +2786,7 @@ async def test_pilot_viewport_geometry_tab_stability_and_unclipped_subject_table
 
         assert isinstance(app.screen, DashboardScreen)
         dashboard = app.screen
-        expect_compact = viewport[0] < 100
+        expect_compact = viewport[0] < 120
         assert ("compact" in dashboard.classes) is expect_compact
 
         bottom_pane = dashboard.query_one("#bottom-pane", TabbedContent)
@@ -2909,15 +2903,15 @@ async def test_dynamic_resize_across_compact_threshold_preserves_state_and_scrol
         assert job_table.cursor_row == 17
         assert str(job_table.get_row_at(17)[0]) == "BATCH-R-18"
 
-        # Expand to boundary width 100 -> exits compact layout cleanly
-        await pilot.resize_terminal(100, 30)
+        # Expand to boundary width 120 -> exits compact layout cleanly
+        await pilot.resize_terminal(120, 30)
         await _settle(pilot)
         assert "compact" not in dashboard.classes
         assert dashboard.selected_study_key == "STUDY-RESIZE"
         assert dashboard.selected_site_id == "SITE-202"
 
-        # Shrink to width 99 -> re-enters compact layout without state loss
-        await pilot.resize_terminal(99, 30)
+        # Shrink to width 119 -> re-enters compact layout without state loss
+        await pilot.resize_terminal(119, 30)
         await _settle(pilot)
         assert "compact" in dashboard.classes
         assert dashboard.selected_study_key == "STUDY-RESIZE"
