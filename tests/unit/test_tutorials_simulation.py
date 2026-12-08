@@ -16,11 +16,14 @@ from scripts.validate_showcases import (
 
 from imednet import ImednetSDK
 from imednet.cli import app
+from imednet.datadict import DataDictionary
 from imednet.errors import ConfigurationError
 from imednet.models.forms import Form
 from imednet.models.queries import Query
+from imednet.models.record_revisions import RecordRevision
 from imednet.models.records import Record
 from imednet.models.studies import Study
+from imednet.models.variables import Variable
 from imednet.simulation import SimulationTransport
 from imednet.simulation.state import get_default_simulation_state
 
@@ -140,11 +143,19 @@ def test_showcase_js_sdk_snippets_execute_under_simulation_transport(
     exec(compile(snippets[scenario], f"showcase.js:{scenario}", "exec"), namespace)
     capsys.readouterr()
 
+    if scenario == "datadict":
+        dd = namespace.get("datadict")
+        assert isinstance(dd, DataDictionary) and len(dd.forms) > 0
+        assert namespace.get("issues") == []
+        return
+
     expected_models: dict[str, type[object]] = {
         "records": Record,
         "studies": Study,
         "forms": Form,
+        "variables": Variable,
         "queries": Query,
+        "audit": RecordRevision,
     }
     items = namespace.get(scenario)
     assert isinstance(items, list) and len(items) > 0
@@ -152,6 +163,9 @@ def test_showcase_js_sdk_snippets_execute_under_simulation_transport(
     if scenario == "records":
         df = namespace.get("df")
         assert df is not None and len(df) > 0
+    elif scenario == "audit":
+        validated_chain = namespace.get("validated_chain")
+        assert isinstance(validated_chain, list) and len(validated_chain) > 0
 
 
 def test_documented_cli_query_scope_filter_succeeds_in_simulation(
