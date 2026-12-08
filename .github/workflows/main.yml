@@ -126,13 +126,10 @@ jobs:
       - name: Determine Impacted Packages
         id: set-matrix
         env:
-          ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+          ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
+          ALL_OLD_NEW_RENAMED_FILES: ${{ steps.changed-files.outputs.all_old_new_renamed_files }}
         run: |
-          if [ -z "$ALL_CHANGED_FILES" ]; then
-            PLAN=$(echo "" | python3 scripts/ci_plan.py)
-          else
-            PLAN=$(echo "$ALL_CHANGED_FILES" | tr ',' '\n' | python3 scripts/ci_plan.py)
-          fi
+          PLAN=$(printf '%s\n%s\n' "${ALL_CHANGED_FILES:-}" "${ALL_OLD_NEW_RENAMED_FILES:-}" | tr ',' '\n' | python3 scripts/ci_plan.py)
           echo "Impacted packages: $PLAN"
           echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"

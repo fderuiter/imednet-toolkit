@@ -1307,7 +1307,7 @@ class AsyncExportSink(ABC):
 # ---------------------------------------------------------------------------
 
 # Regex that matches the user-info component of a URI
-# e.g.  mongodb://user:pass@host  ->  mongodb://***@host
+# e.g.  mongodb://user:pass@host  ->  mongodb://***@host  # pragma: allowlist secret
 _URI_USERINFO_RE = re.compile(r"(://)[^@/\s\"']+@")
 _URL_IN_TEXT_RE = re.compile(r'''[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'>]*[^\s"'>.,;:!?\)\]]''')
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
@@ -1363,7 +1363,7 @@ def _redact_uri(uri: str) -> str:
     """Replace user-info in *uri* with ``***`` to prevent credential leakage.
 
     Examples:
-        >>> _redact_uri("mongodb://user:pass@localhost:27017/db")
+        >>> _redact_uri("mongodb://user:pass@localhost:27017/db")  # pragma: allowlist secret
         'mongodb://***@localhost:27017/db'
         >>> _redact_uri("neo4j+s://bolt.example.com")
         'neo4j+s://bolt.example.com'

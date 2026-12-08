@@ -224,6 +224,73 @@ def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_relea
         }
 
 
+def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames():
+    packages = {
+        "core": {"name": "imednet", "deps": []},
+        "plugins-sinks": {"name": "imednet-plugins-sinks", "deps": ["imednet"]},
+        "plugins-tui": {"name": "imednet-tui", "deps": ["imednet"]},
+        "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
+    }
+
+    deleted_core_with_docs = plan_ci_impact(
+        ["packages/core/src/imednet/nonexistent_deleted.py", "docs/index.rst"],
+        packages,
+    )
+    assert deleted_core_with_docs == {
+        "build": ["core"],
+        "test": ["core", "plugins-sinks", "plugins-tui", "plugins-workflows"],
+        "quality": True,
+    }
+
+    deleted_leaf_with_docs = plan_ci_impact(
+        ["packages/plugins-tui/src/imednet_tui/nonexistent_deleted.py", "docs/index.rst"],
+        packages,
+    )
+    assert deleted_leaf_with_docs == {
+        "build": ["plugins-tui"],
+        "test": ["plugins-tui"],
+        "quality": True,
+    }
+
+    renamed_code_to_docs = plan_ci_impact(
+        [
+            "docs/foo.md",
+            "packages/core/src/imednet/foo.py",
+            "docs/foo.md",
+        ],
+        packages,
+    )
+    assert renamed_code_to_docs == {
+        "build": ["core"],
+        "test": ["core", "plugins-sinks", "plugins-tui", "plugins-workflows"],
+        "quality": True,
+    }
+
+    renamed_across_packages = plan_ci_impact(
+        [
+            "packages/plugins-tui/src/imednet_tui/moved.py",
+            "packages/plugins-sinks/src/imednet_sinks/moved.py",
+            "packages/plugins-tui/src/imednet_tui/moved.py",
+        ],
+        packages,
+    )
+    assert renamed_across_packages == {
+        "build": ["plugins-sinks", "plugins-tui"],
+        "test": ["plugins-sinks", "plugins-tui"],
+        "quality": True,
+    }
+
+    deleted_removed_package = plan_ci_impact(
+        ["packages/removed-pkg/src/removed_pkg/module.py", "docs/index.rst"],
+        packages,
+    )
+    assert deleted_removed_package == {
+        "build": list(packages.keys()),
+        "test": list(packages.keys()),
+        "quality": True,
+    }
+
+
 def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks():
     packages = {
         "core": {

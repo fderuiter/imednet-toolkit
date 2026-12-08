@@ -4,17 +4,10 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "imednet-v*.*.*"
-      - "imednet-workflows-v*.*.*"
-      - "apache-airflow-providers-imednet-v*.*.*"
-      - "imednet-plugins-sinks-v*.*.*"
-      - "imednet-tui-v*.*.*"
-      - "v*.*.*"
   workflow_dispatch: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 permissions: {}
@@ -27,16 +20,20 @@ jobs:
     name: Plan Release Execution
     if: |
       (github.repository == 'fderuiter/imednet-toolkit' || !github.event.repository.fork) && (
-        startsWith(github.ref, 'refs/tags/imednet-v') ||
-        startsWith(github.ref, 'refs/tags/imednet-workflows-v') ||
-        startsWith(github.ref, 'refs/tags/apache-airflow-providers-imednet-v') ||
-        startsWith(github.ref, 'refs/tags/imednet-plugins-sinks-v') ||
-        startsWith(github.ref, 'refs/tags/imednet-tui-v') ||
-        startsWith(github.ref, 'refs/tags/v') ||
         (
-          github.ref == 'refs/heads/main' && (
-            github.event_name == 'workflow_dispatch' ||
-            startsWith(github.event.head_commit.message, 'chore: release main')
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          startsWith(github.event.head_commit.message, 'chore: release main')
+        ) ||
+        (
+          github.event_name == 'workflow_dispatch' && (
+            github.ref == 'refs/heads/main' ||
+            startsWith(github.ref, 'refs/tags/imednet-v') ||
+            startsWith(github.ref, 'refs/tags/imednet-workflows-v') ||
+            startsWith(github.ref, 'refs/tags/apache-airflow-providers-imednet-v') ||
+            startsWith(github.ref, 'refs/tags/imednet-plugins-sinks-v') ||
+            startsWith(github.ref, 'refs/tags/imednet-tui-v') ||
+            startsWith(github.ref, 'refs/tags/v')
           )
         )
       )
@@ -536,6 +533,8 @@ jobs:
             echo "No release packages resolved from plan output." >&2
             exit 1
           fi
+          max_attempts="${RELEASE_WAIT_ATTEMPTS:-12}"
+          poll_interval="${RELEASE_WAIT_SECONDS:-10}"
           for pkg in "${RELEASE_PACKAGES[@]}"; do
             case "$pkg" in
               core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
@@ -557,12 +556,23 @@ jobs:
           print(f"{data['project']['name']}-v{data['project']['version']}")
           PY
             )
-            if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$release_tag" "${sum_file}#SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
-              echo "Attached SHA256SUMS to GitHub Release $release_tag"
-            else
-              echo "No GitHub Release found for tag $release_tag; skipping per-package asset upload."
+            release_ready=0
+            for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+              if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                release_ready=1
+                break
+              fi
+              if (( attempt < max_attempts )); then
+                echo "Waiting for GitHub Release $release_tag (attempt $attempt/$max_attempts)..."
+                sleep "$poll_interval"
+              fi
+            done
+            if (( release_ready == 0 )); then
+              echo "Timed out waiting for GitHub Release $release_tag after $max_attempts attempts." >&2
+              exit 1
             fi
+            gh release upload "$release_tag" "${sum_file}#SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+            echo "Attached SHA256SUMS to GitHub Release $release_tag"
           done
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
