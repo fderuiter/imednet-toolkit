@@ -207,7 +207,14 @@ has an independent version and changelog:
 Automated publishing runs once from the merged release commit pushed to `main`
 (`chore: release main`), where `scripts/release_plan.py` resolves all version-bumped workspace
 packages for a single serialized run. Manual recovery is supported via `workflow_dispatch` on
-`main` or a release tag ref. Jobs use `skip-existing` so repeated runs are idempotent.
+`main` (with an optional comma-separated `packages` input such as `plugins-tui` or
+`core,plugins-sinks`, defaulting to all five active packages when omitted) or a release tag ref.
+Before signing SLSA build provenance attestations or uploading distributions, each `publish` job
+queries `https://pypi.org/pypi/<name>/<version>/json` and skips attestation, PyPI upload, and
+checksum artifact upload when that version is already published on PyPI. The post-publish
+`release-assets` job attaches `SHA256SUMS` to GitHub Releases without `--clobber` (skipping any
+release that already has a `SHA256SUMS` asset so published checksums remain immutable) and still
+attaches checksums for packages that succeeded if another package in the `publish` matrix fails.
 
 ```
 chore: release main commit (or manual workflow_dispatch)
