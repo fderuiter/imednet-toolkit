@@ -1842,7 +1842,8 @@ async def test_pilot_simulation_my_study_site_filter_and_cross_study_job_isolati
             await _settle(pilot)
             assert dashboard.selected_site_id == "103"
             assert subject_table.row_count == 1
-            assert str(subject_table.get_row_at(0)[1]) == "103"
+            assert str(subject_table.get_row_at(0)[0]) == "SUB1"
+            assert str(subject_table.get_row_at(0)[1]) == "Main Site"
 
             # Foreign STUDY BATCH-* job resolves to NOT_FOUND in MY_STUDY, while JOB-1002 stays RUNNING (50%)
             job_monitor.track_job(study_batch.batch_id)
@@ -5513,3 +5514,318 @@ async def test_tui_job_monitor_created_lifecycle_and_study_scoped_phi_resolution
     assert "RAW-TUI-TAG-SECRET" not in mon._detail_text
     assert "RAW-TUI-INDIRECT-TAG" not in mon._detail_text
     assert "SUBJ-901" in mon._detail_text
+
+
+@pytest.mark.asyncio
+async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() -> None:
+    """Default startup without --study shows distinct unselected, loading, and empty states at 80x24."""
+    sites_gate = asyncio.Event()
+    subjects_gate = asyncio.Event()
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(
+        return_value=[MagicMock(study_key="EMPTY-STUDY", study_name="Empty Study")]
+    )
+
+    async def _gated_sites(study_key: str, **filters: Any) -> list[Any]:
+        await sites_gate.wait()
+        return []
+
+    async def _gated_subjects(study_key: str, **filters: Any) -> list[Any]:
+        await subjects_gate.wait()
+        return []
+
+    sdk.get_sites = AsyncMock(side_effect=_gated_sites)
+    sdk.get_subjects = AsyncMock(side_effect=_gated_subjects)
+
+    app = ImednetTuiApp(sdk)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+
+        # Unselected state on launch without --study
+        assert study_list.pane_state == "ready"
+        assert study_list.index == 0
+        assert dashboard.selected_study_key is None
+        assert site_list.pane_state == "unselected"
+        assert subject_table.pane_state == "unselected"
+
+        studies_ph = dashboard.query_one("#studies-placeholder", Static)
+        sites_ph = dashboard.query_one("#sites-placeholder", Static)
+        subjects_ph = dashboard.query_one("#subjects-placeholder", Static)
+        assert "visible" not in studies_ph.classes
+        assert "visible" in sites_ph.classes
+        assert "visible" in subjects_ph.classes
+        assert str(sites_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
+        assert str(subjects_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
+
+        # Activate zero-item Study -> enters loading state before gates release
+        study_list.post_message(StudyList.StudySelected("EMPTY-STUDY", "Empty Study"))
+        await pilot.pause()
+        assert site_list.pane_state == "loading"
+        assert subject_table.pane_state == "loading"
+        assert "Loading Sites..." in str(sites_ph.render())
+        assert "Loading Subjects..." in str(subjects_ph.render())
+
+        # Release gates -> transitions to empty state distinct from unselected guidance
+        sites_gate.set()
+        subjects_gate.set()
+        await _settle(pilot)
+
+        assert site_list.pane_state == "empty"
+        assert subject_table.pane_state == "empty"
+        assert "visible" in sites_ph.classes
+        assert "visible" in subjects_ph.classes
+        assert str(sites_ph.render()) == "No Sites found for this Study."
+        assert str(subjects_ph.render()) == "No Subjects found matching the criteria."
+        assert str(sites_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
+        assert str(subjects_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "error_cls"),
+    [
+        (401, "UnauthorizedError"),
+        (404, "NotFoundError"),
+        (500, "ServerError"),
+    ],
+)
+async def test_api_errors_persist_inline_and_log_after_5_5s_and_clear_on_retry_at_80x24(
+    status_code: int,
+    error_cls: str,
+) -> None:
+    """401/404/500 errors keep inline retry banners and sanitized LogViewer lines after 5.5s, and 'r' clears them."""
+    from imednet.errors.api import NotFoundError as CoreNotFoundError
+    from imednet.errors.api import ServerError, UnauthorizedError
+
+    err_map = {
+        "UnauthorizedError": UnauthorizedError,
+        "NotFoundError": CoreNotFoundError,
+        "ServerError": ServerError,
+    }
+    exc_type = err_map[error_cls]
+    secret_token = "tok_live_SECRET_REDACT_999"  # pragma: allowlist secret
+    err_instance = exc_type(
+        f"HTTP {status_code} failure api_key={secret_token}",
+        status_code=status_code,
+    )
+
+    should_fail = True
+
+    async def _get_studies(**filters: Any) -> list[Any]:
+        if should_fail:
+            raise err_instance
+        return [MagicMock(study_key="ST-RECOVER", study_name="Recovered Study")]
+
+    async def _get_sites(study_key: str, **filters: Any) -> list[Any]:
+        if should_fail:
+            raise err_instance
+        return [MagicMock(site_id="101", site_name="Recovered Site")]
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Any]:
+        if should_fail:
+            raise err_instance
+        return [
+            Subject(
+                subject_id=201,
+                subject_key="SUB-REC-1",
+                site_id=101,
+                site_name="Recovered Site",
+                subject_status="Enrolled",
+            )
+        ]
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(side_effect=_get_studies)
+    sdk.get_sites = AsyncMock(side_effect=_get_sites)
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk, study_key="ST-RECOVER")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+
+        # Wait 5.5s so Textual's 5-second toast expires; inline notices and LogViewer must persist
+        await asyncio.sleep(5.5)
+        await pilot.pause()
+
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+        job_monitor = dashboard.query_one(JobMonitor)
+
+        assert study_list.pane_state == "error"
+        assert site_list.pane_state == "error"
+        assert subject_table.pane_state == "error"
+
+        studies_ph = dashboard.query_one("#studies-placeholder", Static)
+        sites_ph = dashboard.query_one("#sites-placeholder", Static)
+        subjects_ph = dashboard.query_one("#subjects-placeholder", Static)
+        for ph in (studies_ph, sites_ph, subjects_ph):
+            assert "visible" in ph.classes
+            assert "error" in ph.classes
+            rendered = str(ph.render())
+            assert "Press 'r' to retry" in rendered
+            assert secret_token not in rendered
+
+        log_text = "\n".join(str(line) for line in dashboard.log_viewer.lines)
+        assert "Error loading Studies:" in log_text
+        assert "Error loading Sites for Study 'ST-RECOVER':" in log_text
+        assert "Error loading Subjects for Study 'ST-RECOVER':" in log_text
+        assert secret_token not in log_text
+
+        job_notice = str(dashboard.query_one("#job_monitor_notice", Static).render())
+        if status_code == 404:
+            assert "was not found (missing)" in job_notice
+            assert "ST-RECOVER" in job_notice
+
+        # Recover on retry ('r') via action_refresh_data
+        should_fail = False
+        await pilot.press("r")
+        await _settle(pilot)
+
+        assert study_list.pane_state == "ready"
+        assert site_list.pane_state == "ready"
+        assert subject_table.pane_state == "ready"
+        for ph in (studies_ph, sites_ph, subjects_ph):
+            assert "visible" not in ph.classes
+            assert "error" not in ph.classes
+        assert "was not found (missing)" not in str(job_monitor.render())
+
+
+@pytest.mark.asyncio
+async def test_site_filter_badges_persist_on_cursor_move_and_clear_on_escape_at_80x24() -> None:
+    """Selecting Site 101 and moving cursor to Site 102 keeps filter badges visible until Escape clears them."""
+    from textual.widgets import Label
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(
+        return_value=[MagicMock(study_key="ST-FILTER", study_name="Filter Study")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[
+            MagicMock(site_id="101", site_name="North Site"),
+            MagicMock(site_id="102", site_name="South Site"),
+        ]
+    )
+
+    all_subjects = [
+        Subject(
+            subject_id=1,
+            subject_key="SUB-101",
+            site_id=101,
+            site_name="North Site",
+            subject_status="Enrolled",
+        ),
+        Subject(
+            subject_id=2,
+            subject_key="SUB-102",
+            site_id=102,
+            site_name="South Site",
+            subject_status="Screened",
+        ),
+    ]
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Any]:
+        site_id = filters.get("site_id")
+        if site_id is not None:
+            return [s for s in all_subjects if str(s.site_id) == str(site_id)]
+        return list(all_subjects)
+
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk, study_key="ST-FILTER")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+        site_list = dashboard.query_one(SiteList)
+        sites_box = dashboard.query_one("#sites-box", Container)
+        subjects_box = dashboard.query_one("#subjects-box", Container)
+
+        # Select Site 101
+        site_list.focus()
+        await pilot.pause()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert dashboard.selected_site_id == "101"
+        assert "101" in str(sites_box.border_title)
+        assert "Esc" in str(sites_box.border_subtitle)
+        assert "101" in str(subjects_box.border_title)
+        assert "101" in str(subjects_box.border_subtitle)
+        site_101_item = site_list.children[0]
+        assert "active-site-filter" in site_101_item.classes
+        assert str(site_101_item.query_one(Label).render()) == "[Filter] North Site (101)"
+
+        # Move cursor to Site 102 without activating -> badges remain visible
+        await pilot.press("down")
+        await pilot.pause()
+        assert site_list.index == 1
+        assert dashboard.selected_site_id == "101"
+        assert "101" in str(sites_box.border_title)
+        assert "101" in str(subjects_box.border_title)
+        assert "101" in str(subjects_box.border_subtitle)
+        assert "active-site-filter" in site_101_item.classes
+        assert str(site_101_item.query_one(Label).render()) == "[Filter] North Site (101)"
+
+        # Escape clears the filter and restores default borders/labels
+        await pilot.press("escape")
+        await _settle(pilot)
+        assert dashboard.selected_site_id is None
+        assert sites_box.border_title == "Sites"
+        assert sites_box.border_subtitle == ""
+        assert subjects_box.border_title == "Subjects"
+        assert subjects_box.border_subtitle == ""
+        assert "active-site-filter" not in site_101_item.classes
+        assert str(site_101_item.query_one(Label).render()) == "North Site (101)"
+
+
+@pytest.mark.asyncio
+async def test_simulation_study_displays_subject_key_and_site_name_in_high_contrast_at_80x24() -> (
+    None
+):
+    """Loading simulation Study STUDY displays subject_key SUB1 and site_name SITE with high-contrast styling."""
+    from textual.color import Color
+
+    from imednet.simulation import SimulationState, SimulationTransport
+
+    sim_state = SimulationState()
+    transport = SimulationTransport(state=sim_state)
+
+    async with AsyncImednetSDK(simulation_mode=True, transport=transport) as sdk:
+        app = ImednetTuiApp(sdk, study_key="STUDY", high_contrast=True)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _settle(pilot)
+            assert isinstance(app.screen, DashboardScreen)
+            dashboard = app.screen
+            assert "high-contrast" in dashboard.classes
+            assert "compact" in dashboard.classes
+
+            subject_table = dashboard.query_one(SubjectTable)
+            col_labels = [str(col.label) for col in subject_table.columns.values()]
+            assert col_labels == ["Subject Key", "Site", "Status", "Created"]
+            assert subject_table.row_count == 1
+            row = [str(cell) for cell in subject_table.get_row_at(0)]
+            assert row[0] == "SUB1"
+            assert row[1] == "SITE"
+            assert row[2] == "Enrolled"
+
+            # Verify high-contrast monochrome legibility on placeholders (normal + error)
+            subjects_ph = dashboard.query_one("#subjects-placeholder", Static)
+            assert subjects_ph.styles.background == Color(0, 0, 0)
+            assert subjects_ph.styles.color == Color(255, 255, 255)
+            subjects_ph.add_class("visible")
+            subjects_ph.add_class("error")
+            await pilot.pause()
+            assert subjects_ph.styles.background == Color(255, 255, 255)
+            assert subjects_ph.styles.color == Color(0, 0, 0)
