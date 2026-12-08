@@ -33,8 +33,8 @@ from ..utils import (
     simulation_mode_context,
 )
 
-NEO4J_PASSWORD_ENV = "IMEDNET_NEO4J_PASSWORD"  # noqa: S105  # pragma: allowlist secret
-SNOWFLAKE_PASSWORD_ENV = "IMEDNET_SNOWFLAKE_PASSWORD"  # noqa: S105  # pragma: allowlist secret
+_NEO4J_ENV_VAR = "IMEDNET_NEO4J_PASSWORD"  # pragma: allowlist secret
+_SNOWFLAKE_ENV_VAR = "IMEDNET_SNOWFLAKE_PASSWORD"  # pragma: allowlist secret
 
 
 def _resolve_export_password(
@@ -1012,8 +1012,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         nargs="?",
         default=None,
         help=(
-            "Deprecated positional Neo4j password. Prefer --password-stdin or "
-            f"{NEO4J_PASSWORD_ENV}."
+            f"Deprecated positional Neo4j password. Prefer --password-stdin or {_NEO4J_ENV_VAR}."
         ),
     )
     n_parser.add_argument(
@@ -1078,7 +1077,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             n_parser,
             args,
             positional_password=positional_password,
-            env_var=NEO4J_PASSWORD_ENV,
+            env_var=_NEO4J_ENV_VAR,
             target_label="Neo4j",
         )
         stream_kwargs = _extract_streaming_kwargs(args)
@@ -1222,7 +1221,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             s_parser,
             args,
             positional_password=positional_password,
-            env_var=SNOWFLAKE_PASSWORD_ENV,
+            env_var=_SNOWFLAKE_ENV_VAR,
             target_label="Snowflake",
         )
         stream_kwargs = _extract_streaming_kwargs(args)
