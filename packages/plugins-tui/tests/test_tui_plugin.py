@@ -2419,17 +2419,20 @@ async def test_inline_batch_input_suppresses_shortcuts_and_polls_immediately() -
         batch_input = app.screen.query_one("#batch_id_input", Input)
         job_table = app.screen.query_one("#job_table", JobTable)
 
-        # Submit while no text entered does nothing
+        # Submit while no text entered does nothing and returns focus to #job_table
         batch_input.focus()
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
         assert job_table.row_count == 0
+        assert app.focused is job_table
 
         initial_dark = app.theme
         initial_hc = app.high_contrast_enabled
 
-        # Verify check_action suppresses single-key shortcuts while Input is focused
+        # Re-focus #batch_id_input and verify check_action suppresses single-key shortcuts
+        batch_input.focus()
+        await pilot.pause()
         assert app.check_action("quit", ()) is False
         assert app.check_action("toggle_dark", ()) is False
         assert app.check_action("toggle_high_contrast", ()) is False
@@ -2457,9 +2460,7 @@ async def test_inline_batch_input_suppresses_shortcuts_and_polls_immediately() -
         assert row0 == ["qdhra-batch-1", "COMPLETED", "100%", "25", "3", "2026-06-01T12:00:00Z"]
         assert row1 == ["qdrh-batch-2", "COMPLETED", "100%", "25", "3", "2026-06-01T12:00:00Z"]
 
-        # Move focus to JobTable via Tab and verify single-key shortcuts work again
-        await pilot.press("tab")
-        await pilot.pause()
+        # Valid submit returns focus to JobTable so single-key shortcuts work immediately
         assert app.focused is job_table
         assert app.check_action("toggle_high_contrast", ()) is True
         await pilot.press("h")
@@ -2527,6 +2528,8 @@ async def test_study_switching_isolates_tracked_batches_and_retains_prior_list()
         assert ("STUDY-TWO", "S1-BATCH-B") not in polled_pairs
 
         # Add a job in STUDY-TWO
+        batch_input.focus()
+        await pilot.pause()
         batch_input.value = "S2-BATCH-ONLY"
         await pilot.press("enter")
         await _settle(pilot)
@@ -4931,10 +4934,13 @@ async def test_batch_input_stages_queued_before_study_and_preserves_invalid_inpu
         sdk.get_job.assert_not_called()
 
         # Mixed valid + invalid input preserves text in #batch_id_input without adding BATCH-GOOD-1
+        batch_input.focus()
+        await pilot.pause()
         batch_input.value = "BATCH-GOOD-1 ../bad"
         await pilot.press("enter")
         await pilot.pause()
 
+        assert app.focused is batch_input
         assert batch_input.value == "BATCH-GOOD-1 ../bad"
         assert job_table.row_count == 2
         assert "BATCH-GOOD-1" not in [
@@ -6209,8 +6215,13 @@ async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() 
         assert "visible" not in studies_ph.classes
         assert "visible" in sites_ph.classes
         assert "visible" in subjects_ph.classes
-        assert str(sites_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
-        assert str(subjects_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
+        assert (
+            str(sites_ph.render()) == "Press Enter or Space on a Study to load Sites and Subjects"
+        )
+        assert (
+            str(subjects_ph.render())
+            == "Press Enter or Space on a Study to load Sites and Subjects"
+        )
 
         # Activate zero-item Study -> enters loading state before gates release
         study_list.post_message(StudyList.StudySelected("EMPTY-STUDY", "Empty Study"))
@@ -6231,8 +6242,13 @@ async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() 
         assert "visible" in subjects_ph.classes
         assert str(sites_ph.render()) == "No Sites found for this Study."
         assert str(subjects_ph.render()) == "No Subjects found matching the criteria."
-        assert str(sites_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
-        assert str(subjects_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
+        assert (
+            str(sites_ph.render()) != "Press Enter or Space on a Study to load Sites and Subjects"
+        )
+        assert (
+            str(subjects_ph.render())
+            != "Press Enter or Space on a Study to load Sites and Subjects"
+        )
 
 
 @pytest.mark.asyncio
@@ -6556,3 +6572,280 @@ def test_posix_pty_imednet_tui_batch_exits_cleanly_on_q() -> None:
         assert proc.returncode == 0
     finally:
         os.close(master_fd)
+
+
+@pytest.mark.asyncio
+async def test_space_selects_study_and_site_and_toggles_site_filter() -> None:
+    """Space selects items in StudyList and SiteList and toggles the active site filter."""
+    from imednet.models.sites import Site
+    from imednet.models.studies import Study
+    from imednet.models.subjects import Subject
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(
+        return_value=[Study(study_key="STUDY-SPACE", study_name="Space Study")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[Site(study_key="STUDY-SPACE", site_id=10, site_name="Site Ten")]
+    )
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Subject]:
+        assert study_key == "STUDY-SPACE"
+        all_subjects = [
+            Subject(
+                study_key="STUDY-SPACE", subject_key="SUB-10", site_id=10, site_name="Site Ten"
+            ),
+            Subject(
+                study_key="STUDY-SPACE", subject_key="SUB-20", site_id=20, site_name="Site Twenty"
+            ),
+        ]
+        if "site_id" in filters:
+            return [s for s in all_subjects if str(s.site_id) == str(filters["site_id"])]
+        return all_subjects
+
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+
+        study_list.focus()
+        await pilot.pause()
+        await pilot.press("space")
+        await _settle(pilot)
+        assert dashboard.selected_study_key == "STUDY-SPACE"
+        assert site_list.item_count == 1
+        assert subject_table.row_count == 2
+
+        site_list.focus()
+        await pilot.pause()
+        await pilot.press("space")
+        await _settle(pilot)
+        assert dashboard.selected_site_id == "10"
+        assert subject_table.row_count == 1
+
+        # Re-pressing Space on the active site toggles off the site filter
+        await pilot.press("space")
+        await _settle(pilot)
+        assert dashboard.selected_site_id is None
+        assert subject_table.row_count == 2
+
+
+@pytest.mark.asyncio
+async def test_batch_input_submit_focus_and_escape_draft_clear() -> None:
+    """Valid/empty submit returns focus to #job_table; invalid keeps focus; Escape clears draft."""
+    from imednet.models.jobs import JobState, JobStatus
+    from imednet.models.studies import Study
+    from imednet_tui.app import JobTable
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(
+        return_value=[Study(study_key="STUDY-FOCUS", study_name="Focus Study")]
+    )
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
+        return_value=JobStatus(batch_id="BATCH-OK", state=JobState.COMPLETED, progress=100)
+    )
+
+    app = ImednetTuiApp(sdk, study_key="STUDY-FOCUS")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        batch_input = dashboard.query_one("#batch_id_input", Input)
+        job_table = dashboard.query_one("#job_table", JobTable)
+
+        # Valid submit clears input, tracks job, returns focus to #job_table, and re-enables shortcuts
+        batch_input.focus()
+        await pilot.pause()
+        assert app.focused is batch_input
+        assert app.check_action("quit", ()) is False
+        batch_input.value = "BATCH-OK"
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert batch_input.value == ""
+        assert app.focused is job_table
+        assert app.check_action("quit", ()) is True
+        assert job_table.row_count == 1
+
+        # Empty submit returns focus to #job_table
+        batch_input.focus()
+        await pilot.pause()
+        batch_input.value = "   "
+        await pilot.press("enter")
+        await pilot.pause()
+        assert batch_input.value == ""
+        assert app.focused is job_table
+
+        # Invalid submit keeps focus and text in #batch_id_input
+        batch_input.focus()
+        await pilot.pause()
+        batch_input.value = "../invalid"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.focused is batch_input
+        assert batch_input.value == "../invalid"
+
+        # Escape clears draft text and moves focus to #job_table
+        await pilot.press("escape")
+        await pilot.pause()
+        assert batch_input.value == ""
+        assert app.focused is job_table
+        assert app.check_action("quit", ()) is True
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_load_all_and_resets_on_scope_change() -> None:
+    """Manual refresh preserves load_all=True state, while switching study or site filter resets it."""
+    from imednet.models.sites import Site
+    from imednet.models.studies import Study
+    from imednet.models.subjects import Subject
+    from imednet_tui.app import DEFAULT_FETCH_LIMIT
+
+    total_items = DEFAULT_FETCH_LIMIT + 5
+    studies = [
+        Study(study_key=f"STUDY-{i:03d}", study_name=f"Study {i:03d}") for i in range(total_items)
+    ]
+    sites_by_study = {
+        "STUDY-000": [
+            Site(study_key="STUDY-000", site_id=i, site_name=f"Site {i:03d}")
+            for i in range(total_items)
+        ],
+        "STUDY-001": [
+            Site(study_key="STUDY-001", site_id=i, site_name=f"Other Site {i:03d}")
+            for i in range(total_items)
+        ],
+    }
+
+    async def _get_studies(**_filters: Any) -> list[Study]:
+        return list(studies)
+
+    async def _get_sites(study_key: str, **_filters: Any) -> list[Site]:
+        return list(sites_by_study.get(study_key, []))
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Subject]:
+        site_id = int(filters["site_id"]) if "site_id" in filters else 0
+        return [
+            Subject(
+                study_key=study_key,
+                subject_key=f"{study_key}-S{site_id}-SUB-{i:03d}",
+                site_id=site_id,
+                site_name=f"Site {site_id:03d}",
+            )
+            for i in range(total_items)
+        ]
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(side_effect=_get_studies)
+    sdk.get_sites = AsyncMock(side_effect=_get_sites)
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk, study_key="STUDY-000")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+
+        # Initial load is bounded to DEFAULT_FETCH_LIMIT
+        assert study_list.item_count == DEFAULT_FETCH_LIMIT
+        assert site_list.item_count == DEFAULT_FETCH_LIMIT
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+        assert study_list.load_all_active is False
+        assert site_list.load_all_active is False
+        assert subject_table.load_all_active is False
+
+        # Press 'a' -> expands all three panes
+        await pilot.press("a")
+        await _settle(pilot)
+        assert study_list.item_count == total_items
+        assert site_list.item_count == total_items
+        assert subject_table.row_count == total_items
+        assert study_list.load_all_active is True
+        assert site_list.load_all_active is True
+        assert subject_table.load_all_active is True
+
+        # Press 'r' -> preserves expanded state across all three panes
+        await pilot.press("r")
+        await _settle(pilot)
+        assert study_list.item_count == total_items
+        assert site_list.item_count == total_items
+        assert subject_table.row_count == total_items
+        assert study_list.load_all_active is True
+        assert site_list.load_all_active is True
+        assert subject_table.load_all_active is True
+
+        # Selecting a site filter resets subject_table.load_all_active to False
+        dashboard.on_site_list_site_selected(SiteList.SiteSelected("0", "Site 000"))
+        await _settle(pilot)
+        assert subject_table.load_all_active is False
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+        assert site_list.load_all_active is True
+
+        # Expand filtered subjects, then clear site filter -> resets subject_table.load_all_active
+        await pilot.press("a")
+        await _settle(pilot)
+        assert subject_table.load_all_active is True
+        assert subject_table.row_count == total_items
+
+        dashboard.clear_site_filter()
+        await _settle(pilot)
+        assert subject_table.load_all_active is False
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+
+        # Switching to another study resets site_list and subject_table load_all_active
+        dashboard.on_study_list_study_selected(StudyList.StudySelected("STUDY-001", "Study 001"))
+        await _settle(pilot)
+        assert study_list.load_all_active is True
+        assert site_list.load_all_active is False
+        assert subject_table.load_all_active is False
+        assert site_list.item_count == DEFAULT_FETCH_LIMIT
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_unmasked_phi_header_chrome_and_high_contrast() -> None:
+    """mask_phi=False appends PHI UNMASKED subtitle and applies warning header styling."""
+    from textual.color import Color
+    from textual.widgets import Header
+
+    with ImednetSDK(simulation_mode=True) as sim_sdk:
+        # Default mask_phi=True keeps subtitle and classes unchanged
+        masked_app = ImednetTuiApp(sim_sdk)
+        async with masked_app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            dashboard = masked_app.screen
+            assert isinstance(dashboard, DashboardScreen)
+            assert masked_app.sub_title == "Env: Simulation"
+            assert not masked_app.has_class("phi-unmasked")
+            assert not dashboard.has_class("phi-unmasked")
+            default_header_bg = dashboard.query_one(Header).styles.background
+
+        # mask_phi=False appends subtitle warning and applies .phi-unmasked styles
+        unmasked_app = ImednetTuiApp(sim_sdk, mask_phi=False)
+        async with unmasked_app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            dashboard = unmasked_app.screen
+            assert isinstance(dashboard, DashboardScreen)
+            assert unmasked_app.sub_title == "Env: Simulation | PHI UNMASKED"
+            assert unmasked_app.has_class("phi-unmasked")
+            assert dashboard.has_class("phi-unmasked")
+            header = dashboard.query_one(Header)
+            assert header.styles.background != default_header_bg
+            assert header.styles.color == Color(0, 0, 0)
+
+            # Toggling high-contrast switches to inverted monochrome warning header
+            await pilot.press("h")
+            await pilot.pause()
+            assert unmasked_app.has_class("high-contrast")
+            assert unmasked_app.has_class("phi-unmasked")
+            assert header.styles.background == Color(255, 255, 255)
+            assert header.styles.color == Color(0, 0, 0)
