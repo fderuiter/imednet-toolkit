@@ -144,8 +144,16 @@ def test_triage_store_migrates_legacy_schema(tmp_path: Path) -> None:
         }
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
 
-    assert {"created_at", "updated_at"}.issubset(columns)
-    assert version == 2
+    assert {
+        "created_at",
+        "updated_at",
+        "subject_key",
+        "record_id",
+        "variable",
+        "query_type",
+        "description",
+    }.issubset(columns)
+    assert version == 3
 
 
 def test_triage_store_masks_sensitive_operational_errors(
@@ -351,7 +359,7 @@ def test_triage_store_migrates_v1_schema_preserving_data_and_composite_pks(
             )
         ]
 
-    assert version == 2
+    assert version == 3
     assert ann_pk_cols == ["item_id", "annotation_id"]
     assert hist_pk_cols == ["item_id", "transition_id"]
 
@@ -890,3 +898,153 @@ def test_triage_store_explicit_db_path_precedence_and_ambient_phi_governance(
     assert item is not None
     assert all("CANARY_EXPLICIT_MRN_999" not in a.comment for a in item.annotations)
     assert any("***MASKED***" in a.comment for a in item.annotations)
+
+
+def test_triage_store_v2_to_v3_migration_preserves_data_and_persists_clinical_context(
+    tmp_path: Path,
+) -> None:
+    """Verify schema v2 SQLite files migrate in place to v3 without losing data and persist clinical fields."""
+    db_path = tmp_path / "v2_triage.sqlite3"
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE triage_items (
+                item_id TEXT PRIMARY KEY,
+                study_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                assignee TEXT,
+                severity TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """)
+        conn.execute("""
+            CREATE TABLE triage_annotations (
+                annotation_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                comment TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                PRIMARY KEY (item_id, annotation_id),
+                FOREIGN KEY(item_id) REFERENCES triage_items(item_id) ON DELETE CASCADE
+            )
+            """)
+        conn.execute("""
+            CREATE TABLE triage_history (
+                transition_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                from_status TEXT NOT NULL,
+                to_status TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                comment TEXT,
+                timestamp TEXT NOT NULL,
+                PRIMARY KEY (item_id, transition_id),
+                FOREIGN KEY(item_id) REFERENCES triage_items(item_id) ON DELETE CASCADE
+            )
+            """)
+        conn.execute(
+            "INSERT INTO triage_items VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("DEMO:1", "DEMO", TriageStatus.UNDER_REVIEW.value, "alice", "high", now, now),
+        )
+        conn.execute(
+            "INSERT INTO triage_annotations VALUES (?, ?, ?, ?, ?)",
+            ("ann-1", "DEMO:1", "alice", "v2 note", now),
+        )
+        conn.execute(
+            "INSERT INTO triage_history VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "tr-1",
+                "DEMO:1",
+                TriageStatus.NEW.value,
+                TriageStatus.UNDER_REVIEW.value,
+                "alice",
+                "started",
+                now,
+            ),
+        )
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+
+    store = TriageStore(db_path)
+    # Re-opening must be idempotent
+    store = TriageStore(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(triage_items)").fetchall()
+        }
+    assert version == 3
+    assert {"subject_key", "record_id", "variable", "query_type", "description"}.issubset(columns)
+
+    migrated = store.get_triage_item("DEMO:1")
+    assert migrated is not None
+    assert migrated.assignee == "alice"
+    assert migrated.status == TriageStatus.UNDER_REVIEW
+    assert [a.comment for a in migrated.annotations] == ["v2 note"]
+    assert len(migrated.history) == 1
+    assert migrated.subject_key is None
+    assert migrated.record_id is None
+
+    # Persist clinical Query context and verify description PHI scrubbing while subject_key/record_id stay exempt
+    store.upsert_item(
+        TriageItem(
+            item_id="DEMO:701",
+            study_key="DEMO",
+            status=TriageStatus.NEW,
+            severity="medium",
+            subject_key="SUBJ-001",
+            record_id=601,
+            variable="V_AGE",
+            query_type="record",
+            description="Check age for patient_name=Jane_Doe ssn=123-45-6789",
+        )
+    )
+    loaded = store.get_triage_item("DEMO:701")
+    assert loaded is not None
+    assert loaded.subject_key == "SUBJ-001"
+    assert loaded.record_id == 601
+    assert loaded.variable == "V_AGE"
+    assert loaded.query_type == "record"
+    assert loaded.description is not None
+    assert "Jane_Doe" not in loaded.description
+    assert "123-45-6789" not in loaded.description
+
+    queued = store.get_queue("DEMO")
+    by_id = {it.item_id: it for it in queued}
+    assert by_id["DEMO:701"].subject_key == "SUBJ-001"
+    assert by_id["DEMO:701"].record_id == 601
+    assert by_id["DEMO:701"].variable == "V_AGE"
+    assert by_id["DEMO:701"].query_type == "record"
+
+
+def test_triage_store_isolates_simulation_origin_with_posix_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify simulation SDKs and IMEDNET_SIMULATION_MODE route to ~/.imednet/simulation/triage.sqlite3."""
+    import os
+    import stat
+
+    from imednet.sdk import ImednetSDK
+
+    sim_home = tmp_path / "sim_home"
+    monkeypatch.setenv("HOME", str(sim_home))
+    monkeypatch.delenv("IMEDNET_TRIAGE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    sim_sdk = ImednetSDK(simulation_mode=True)
+    sim_store = TriageStore(sdk=sim_sdk)
+    expected_sim_db = sim_home / ".imednet" / "simulation" / "triage.sqlite3"
+    assert sim_store.db_path == expected_sim_db
+    assert expected_sim_db.exists()
+    assert not (sim_home / ".imednet" / "edc.prod.imednetapi.com").exists()
+
+    if os.name == "posix":
+        assert stat.S_IMODE(expected_sim_db.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(expected_sim_db.stat().st_mode) == 0o600
+
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "1")
+    env_sim_store = TriageStore()
+    assert env_sim_store.db_path == expected_sim_db
+    assert not (sim_home / ".imednet" / "edc.prod.imednetapi.com").exists()
