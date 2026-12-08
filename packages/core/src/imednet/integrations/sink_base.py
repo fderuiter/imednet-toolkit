@@ -304,14 +304,29 @@ def get_state_provider(
     return cast(StateProviderProtocol, provider)
 
 
+_NON_RETRYABLE_FS_ERRORS: tuple[type[OSError], ...] = (
+    FileNotFoundError,
+    FileExistsError,
+    PermissionError,
+    NotADirectoryError,
+    IsADirectoryError,
+)
+
+
 class _SinkRetryPolicy(OperationRetryPolicy):
-    """Keep deterministic configuration and input failures out of retries."""
+    """Keep deterministic configuration, input, and filesystem failures out of retries."""
 
     def should_retry(self, exception: Exception) -> bool:
         """Retry destination failures, preserving the existing driver fallback."""
         return not isinstance(
             exception,
-            (ExportConfigurationError, StandardsValidationError, ValueError, TypeError),
+            (
+                ExportConfigurationError,
+                StandardsValidationError,
+                ValueError,
+                TypeError,
+                *_NON_RETRYABLE_FS_ERRORS,
+            ),
         )
 
 
@@ -1077,6 +1092,9 @@ class ExportSink(ABC):
             except ValueError as exc:
                 last_raw_exc = exc
                 raise ValueError("Invalid export batch input.") from None
+            except _NON_RETRYABLE_FS_ERRORS as exc:
+                last_raw_exc = exc
+                raise type(exc)("Export destination path error.") from None
             except Exception as exc:
                 last_raw_exc = exc
                 raise RuntimeError("Export destination operation failed.") from None
@@ -1256,6 +1274,9 @@ class AsyncExportSink(ABC):
             except ValueError as exc:
                 last_raw_exc = exc
                 raise ValueError("Invalid export batch input.") from None
+            except _NON_RETRYABLE_FS_ERRORS as exc:
+                last_raw_exc = exc
+                raise type(exc)("Export destination path error.") from None
             except Exception as exc:
                 last_raw_exc = exc
                 raise RuntimeError("Export destination operation failed.") from None

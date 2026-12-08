@@ -251,12 +251,14 @@ class TestTabularCSVSinkRetryAndSanitization:
     """Test suite for TabularCSVSink retries, backoff, and error suppression."""
 
     @pytest.mark.parametrize("retries,expected_sleeps", [(0, []), (2, [0.25, 0.5])])
-    def test_tabular_csv_sink_retries_and_backoff(self, monkeypatch, retries, expected_sleeps):
+    def test_tabular_csv_sink_retries_and_backoff(
+        self, monkeypatch, tmp_path, retries, expected_sleeps
+    ):
         """Assert configured retry attempts and exponential backoff on transient failure."""
         sleeps = []
         monkeypatch.setattr("tenacity.nap.time.sleep", sleeps.append)
         cfg = TabularSinkConfig(study_key="STUDY", max_retries=retries, retry_backoff=0.25)
-        sink = TabularCSVSink("/fake/path.csv", cfg)
+        sink = TabularCSVSink(tmp_path / "path.csv", cfg)
 
         call_count = 0
 
@@ -275,12 +277,12 @@ class TestTabularCSVSinkRetryAndSanitization:
         assert caught.value.batch_id == "csv_batch_1"
         assert sink._is_first_batch is True
 
-    def test_tabular_csv_sink_success_after_transient_error(self, monkeypatch):
+    def test_tabular_csv_sink_success_after_transient_error(self, monkeypatch, tmp_path):
         """Assert that successful execution stops retries and flips _is_first_batch."""
         sleeps = []
         monkeypatch.setattr("tenacity.nap.time.sleep", sleeps.append)
         cfg = TabularSinkConfig(study_key="STUDY", max_retries=3, retry_backoff=0.25)
-        sink = TabularCSVSink("/fake/path.csv", cfg)
+        sink = TabularCSVSink(tmp_path / "path.csv", cfg)
 
         mock_file = MagicMock()
         mock_ctx = MagicMock()
@@ -306,7 +308,7 @@ class TestTabularCSVSinkRetryAndSanitization:
 
     @pytest.mark.parametrize("error_type", [ExportConfigurationError, ValueError, TypeError])
     def test_tabular_csv_sink_permanent_failures_fail_immediately_and_redact(
-        self, monkeypatch, caplog, error_type
+        self, monkeypatch, tmp_path, caplog, error_type
     ):
         """Verify non-transient errors fail on first attempt without leaking driver messages."""
         sleeps = []
@@ -314,7 +316,7 @@ class TestTabularCSVSinkRetryAndSanitization:
         tracer = MagicMock()
         sentinel = "secret-csv-credential-token"
         cfg = TabularSinkConfig(study_key="STUDY", max_retries=2, tracer=tracer)
-        sink = TabularCSVSink("/fake/path.csv", cfg)
+        sink = TabularCSVSink(tmp_path / "path.csv", cfg)
 
         call_count = 0
 
@@ -334,13 +336,55 @@ class TestTabularCSVSinkRetryAndSanitization:
         assert sentinel not in caplog.text
         assert sentinel not in str(tracer.mock_calls)
 
-    def test_tabular_csv_sink_transient_failure_redacted_before_tracing(self, monkeypatch, caplog):
+    @pytest.mark.parametrize(
+        "error_type",
+        [
+            FileNotFoundError,
+            FileExistsError,
+            PermissionError,
+            NotADirectoryError,
+            IsADirectoryError,
+        ],
+    )
+    def test_tabular_csv_sink_deterministic_fs_errors_fail_immediately_and_redact(
+        self, monkeypatch, tmp_path, caplog, error_type
+    ):
+        """Verify deterministic filesystem errors stop retries on attempt 1 without leaking raw text."""
+        sleeps = []
+        monkeypatch.setattr("tenacity.nap.time.sleep", sleeps.append)
+        tracer = MagicMock()
+        sentinel = "fs-error-driver-secret-value"  # pragma: allowlist secret
+        cfg = TabularSinkConfig(study_key="STUDY", max_retries=3, retry_backoff=0.25, tracer=tracer)
+        sink = TabularCSVSink(tmp_path / "path.csv", cfg)
+
+        call_count = 0
+
+        def failing_open(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            raise error_type(sentinel)
+
+        monkeypatch.setattr(export_mod, "open", failing_open, raising=False)
+
+        with pytest.raises(ExportBatchError, match="after 1 attempts") as caught:
+            sink.write_batch([{"col": "val"}], batch_id="csv_fs_fail")
+
+        assert call_count == 1
+        assert sleeps == []
+        assert isinstance(caught.value.__cause__, error_type)
+        assert sentinel not in str(caught.value)
+        assert sentinel not in caplog.text
+        assert sentinel not in str(tracer.mock_calls)
+
+    def test_tabular_csv_sink_transient_failure_redacted_before_tracing(
+        self, monkeypatch, tmp_path, caplog
+    ):
         """Assert transient driver messages are redacted from error, log, and tracer."""
         monkeypatch.setattr("tenacity.nap.time.sleep", lambda _: None)
         tracer = MagicMock()
         sentinel = "secret-csv-transient-token"
         cfg = TabularSinkConfig(study_key="STUDY", max_retries=0, tracer=tracer)
-        sink = TabularCSVSink("/fake/path.csv", cfg)
+        sink = TabularCSVSink(tmp_path / "path.csv", cfg)
 
         def failing_open(*args, **kwargs):
             raise RuntimeError(sentinel)
@@ -354,10 +398,10 @@ class TestTabularCSVSinkRetryAndSanitization:
         assert sentinel not in caplog.text
         assert sentinel not in str(tracer.mock_calls)
 
-    def test_tabular_csv_sink_empty_batch_returns_zero(self, monkeypatch):
+    def test_tabular_csv_sink_empty_batch_returns_zero(self, monkeypatch, tmp_path):
         """Assert empty batches return 0 immediately without invoking retry or open."""
         cfg = TabularSinkConfig(study_key="STUDY")
-        sink = TabularCSVSink("/fake/path.csv", cfg)
+        sink = TabularCSVSink(tmp_path / "path.csv", cfg)
         failing_open = MagicMock(side_effect=AssertionError("open should not be called"))
         monkeypatch.setattr(export_mod, "open", failing_open, raising=False)
 
