@@ -4783,6 +4783,218 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         assert ov_dims["scrollWidth"] <= ov_dims["innerWidth"], (
                             f"Horizontal overflow on {ov_rel} at 375x667: {ov_dims}"
                         )
+
+                    # 7e. Page utility controls (.content-icon-container): region landmark,
+                    # 24x24px target size (desktop 1280x900 & mobile 390x844), & 4-mode focus rings
+                    utility_audit_pages = (
+                        "index.html",
+                        "how-to/cli.html",
+                        "explanation/parsing.html",
+                        "genindex.html",
+                        "py-modindex.html",
+                        "search.html",
+                    )
+                    for vp_w, vp_h in ((1280, 900), (390, 844)):
+                        link_page.set_viewport_size({"width": vp_w, "height": vp_h})
+                        audited_view = 0
+                        audited_edit = 0
+                        audited_theme = 0
+                        for util_rel in utility_audit_pages:
+                            link_page.goto(
+                                f"http://127.0.0.1:{port}/{util_rel}",
+                                wait_until="load",
+                            )
+                            link_page.add_script_tag(content=axe_js_source)
+                            util_check = link_page.evaluate(
+                                """async () => {
+                                    const containers = Array.from(
+                                        document.querySelectorAll('.content-icon-container')
+                                    ).map((c) => ({
+                                        role: c.getAttribute('role'),
+                                        ariaLabel: c.getAttribute('aria-label')
+                                    }));
+
+                                    const isVisible = (el) => {
+                                        let cur = el;
+                                        while (cur && cur.nodeType === 1) {
+                                            const cs = getComputedStyle(cur);
+                                            if (cs.display === 'none' || cs.visibility === 'hidden') {
+                                                return false;
+                                            }
+                                            cur = cur.parentElement;
+                                        }
+                                        const r = el.getBoundingClientRect();
+                                        return r.width > 0 || r.height > 0;
+                                    };
+
+                                    const undersized = [];
+                                    const counts = { view: 0, edit: 0, theme: 0 };
+                                    for (const [sel, kind] of [
+                                        ['.content-icon-container .view-this-page a', 'view'],
+                                        ['.content-icon-container .edit-this-page a', 'edit'],
+                                        ['.content-icon-container .theme-toggle', 'theme']
+                                    ]) {
+                                        for (const el of document.querySelectorAll(sel)) {
+                                            if (!isVisible(el)) continue;
+                                            counts[kind] += 1;
+                                            const r = el.getBoundingClientRect();
+                                            if (r.width < 24.0 - 0.05 || r.height < 24.0 - 0.05) {
+                                                undersized.push({
+                                                    kind,
+                                                    width: Number(r.width.toFixed(2)),
+                                                    height: Number(r.height.toFixed(2))
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    const axeRes = await window.axe.run(document, {
+                                        rules: { region: { enabled: true } },
+                                        runOnly: { type: 'rule', values: ['region'] }
+                                    });
+                                    const utilityRegionViolations = [];
+                                    for (const v of axeRes.violations) {
+                                        for (const n of v.nodes) {
+                                            const targets = (n.target || []).join(' ');
+                                            if (
+                                                targets.includes('content-icon-container') ||
+                                                targets.includes('view-this-page') ||
+                                                targets.includes('edit-this-page') ||
+                                                targets.includes('theme-toggle') ||
+                                                targets.includes('toc-content-icon')
+                                            ) {
+                                                utilityRegionViolations.push({
+                                                    target: n.target,
+                                                    summary: n.failureSummary
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    return {
+                                        containers,
+                                        counts,
+                                        undersized,
+                                        utilityRegionViolations
+                                    };
+                                }"""
+                            )
+                            assert len(util_check["containers"]) >= 1, (
+                                f"Expected .content-icon-container on {util_rel}"
+                            )
+                            for container_info in util_check["containers"]:
+                                assert container_info == {
+                                    "role": "region",
+                                    "ariaLabel": "Page utilities",
+                                }, (
+                                    f"Unexpected .content-icon-container landmark attrs on {util_rel}: "
+                                    f"{container_info}"
+                                )
+                            assert util_check["utilityRegionViolations"] == [], (
+                                f"axe-core region violations on {util_rel} at {vp_w}x{vp_h}: "
+                                f"{util_check['utilityRegionViolations']}"
+                            )
+                            assert util_check["undersized"] == [], (
+                                f"Undersized page utility controls on {util_rel} at {vp_w}x{vp_h}: "
+                                f"{util_check['undersized']}"
+                            )
+                            audited_view += util_check["counts"]["view"]
+                            audited_edit += util_check["counts"]["edit"]
+                            audited_theme += util_check["counts"]["theme"]
+
+                        assert audited_view >= 3, (
+                            f"Expected >= 3 visible View links at {vp_w}x{vp_h}, got {audited_view}"
+                        )
+                        assert audited_edit >= 3, (
+                            f"Expected >= 3 visible Edit links at {vp_w}x{vp_h}, got {audited_edit}"
+                        )
+                        if vp_w >= 1280:
+                            assert audited_theme >= 6, (
+                                f"Expected >= 6 visible desktop theme toggles at {vp_w}x{vp_h}, "
+                                f"got {audited_theme}"
+                            )
+
+                    # Verify View and Edit keyboard focus outlines across default, prefers-contrast, and forced-colors
+                    link_page.set_viewport_size({"width": 1280, "height": 900})
+                    link_page.goto(
+                        f"http://127.0.0.1:{port}/index.html",
+                        wait_until="load",
+                    )
+                    link_page.add_script_tag(content=contrast_helper_js)
+                    link_page.add_script_tag(content=outline_helper_js)
+
+                    utility_link_selectors = (
+                        ".content-icon-container .view-this-page a",
+                        ".content-icon-container .edit-this-page a",
+                    )
+                    for theme in ("light", "dark"):
+                        link_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                        for util_sel in utility_link_selectors:
+                            link_page.locator(util_sel).first.focus()
+                            link_page.keyboard.press("Shift")
+                            util_std = link_page.evaluate(
+                                f"window.__checkToggleOutline({json.dumps(util_sel)})"
+                            )
+                            assert util_std["matches"] is True
+                            assert util_std["style"] == "solid" and util_std["width"] == "2px"
+                            assert util_std["contrast"] >= 4.5
+
+                    link_page.emulate_media(contrast="more")
+                    for theme in ("light", "dark"):
+                        link_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                        for util_sel in utility_link_selectors:
+                            link_page.locator(util_sel).first.focus()
+                            link_page.keyboard.press("Shift")
+                            util_hc = link_page.evaluate(
+                                f"window.__checkToggleOutline({json.dumps(util_sel)})"
+                            )
+                            assert util_hc["matches"] is True
+                            assert util_hc["style"] == "solid" and util_hc["width"] == "2px"
+                            assert util_hc["contrast"] >= 7.0
+                    link_page.emulate_media(contrast="no-preference")
+
+                    link_page.emulate_media(forced_colors="active")
+                    fc_util_sys = link_page.evaluate(
+                        """() => {
+                            const p = document.createElement('span');
+                            p.style.cssText = 'forced-color-adjust: none !important; background-color: ButtonFace !important; color: ButtonText !important; outline: 2px solid Highlight !important; display: none;';
+                            document.body.appendChild(p);
+                            const cs = getComputedStyle(p);
+                            const out = {
+                                buttonFace: cs.backgroundColor,
+                                buttonText: cs.color,
+                                highlight: cs.outlineColor
+                            };
+                            p.remove();
+                            return out;
+                        }"""
+                    )
+                    for util_sel in utility_link_selectors:
+                        link_page.locator(util_sel).first.focus()
+                        link_page.keyboard.press("Shift")
+                        util_fc = link_page.evaluate(
+                            f"window.__checkToggleOutline({json.dumps(util_sel)})"
+                        )
+                        assert util_fc["matches"] is True
+                        assert util_fc["style"] == "solid" and util_fc["width"] == "2px"
+                        assert util_fc["color"] == fc_util_sys["highlight"]
+                        util_fc_base = link_page.evaluate(
+                            """(sel) => {
+                                const el = document.querySelector(sel);
+                                const cs = getComputedStyle(el);
+                                return {
+                                    bg: cs.backgroundColor,
+                                    color: cs.color,
+                                    borderWidth: parseFloat(cs.borderTopWidth) || 0
+                                };
+                            }""",
+                            util_sel,
+                        )
+                        assert util_fc_base["bg"] == fc_util_sys["buttonFace"]
+                        assert util_fc_base["color"] == fc_util_sys["buttonText"]
+                        assert util_fc_base["borderWidth"] >= 1.0
+                    link_page.emulate_media(forced_colors="none")
+                    link_page.evaluate("document.body.setAttribute('data-theme', 'light')")
                 finally:
                     link_page.close()
 
