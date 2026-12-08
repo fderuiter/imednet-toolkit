@@ -39,23 +39,18 @@ List studies asynchronously and optionally poll a job:
 .. note::
    Export ``IMEDNET_API_KEY`` and ``IMEDNET_SECURITY_KEY`` (or
    ``IMEDNET_SIMULATION_MODE=true``) in your shell before running this script.
-   ``load_config()`` reads ``os.environ`` directly without reading ``.env`` files.
+   ``AsyncImednetSDK()`` loads configuration from ``os.environ`` automatically.
 
 .. testcode::
 
    import asyncio
    import os
-   from imednet import AsyncImednetSDK, load_config
+   from imednet import AsyncImednetSDK
    from imednet.utils import configure_json_logging
 
    async def main() -> None:
        configure_json_logging()
-       cfg = load_config()
-       async with AsyncImednetSDK(
-           api_key=cfg.api_key,
-           security_key=cfg.security_key,
-           base_url=cfg.base_url,
-       ) as sdk:
+       async with AsyncImednetSDK() as sdk:
            studies = [s async for s in sdk.studies.list()]
            for study in studies:
                print(f"{study.study_name} ({study.study_key})")

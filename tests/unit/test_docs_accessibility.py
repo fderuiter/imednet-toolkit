@@ -185,25 +185,33 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
         @staticmethod
         def audit_directory(
             root_dir: Path,
-        ) -> tuple[int, list[str], dict[str, list[tuple[str, str | None]]]]:
+        ) -> tuple[int, list[str], dict[str, list[tuple[str, str | None]]], dict[str, int]]:
             from html.parser import HTMLParser
 
             class _Parser(HTMLParser):
                 def __init__(self) -> None:
                     super().__init__()
                     self.headings: list[tuple[str, str | None, str]] = []
+                    self.h1_count: int = 0
                     self._stack: list[tuple[str, set[str]]] = []
 
                 def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
                     attr_map = dict(attrs)
                     classes = set((attr_map.get("class") or "").split())
+                    if tag == "h1":
+                        self.h1_count += 1
                     if attr_map.get("role") == "heading":
                         in_sidebar = any("sidebar-tree" in c for _, c in self._stack)
                         in_toctree = any("toctree-wrapper" in c for _, c in self._stack)
+                        is_card_rubric = bool(classes & {"role-card-title", "diataxis-card-title"})
                         zone = (
                             "sidebar-tree"
                             if in_sidebar
-                            else ("toctree-wrapper" if in_toctree else "other")
+                            else (
+                                "toctree-wrapper"
+                                if in_toctree
+                                else ("card-rubric" if is_card_rubric else "other")
+                            )
                         )
                         self.headings.append((zone, attr_map.get("aria-level"), tag))
                     self._stack.append((tag, classes))
@@ -217,6 +225,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
             total_headings = 0
             violations: list[str] = []
             by_page: dict[str, list[tuple[str, str | None]]] = {}
+            h1_counts: dict[str, int] = {}
             valid_levels = {"1", "2", "3", "4", "5", "6"}
 
             for html_file in sorted(root_dir.rglob("*.html")):
@@ -224,6 +233,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 parser = _Parser()
                 parser.feed(html_file.read_text(encoding="utf-8", errors="ignore"))
                 by_page[rel] = [(zone, lvl) for zone, lvl, _tag in parser.headings]
+                h1_counts[rel] = parser.h1_count
                 for zone, lvl, tag in parser.headings:
                     total_headings += 1
                     if lvl not in valid_levels:
@@ -234,9 +244,9 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         violations.append(
                             f"{rel}: .sidebar-tree heading expected aria-level='2', got {lvl!r}"
                         )
-            return total_headings, violations, by_page
+            return total_headings, violations, by_page, h1_counts
 
-    total_role_headings, heading_violations, page_headings = (
+    total_role_headings, heading_violations, page_headings, page_h1_counts = (
         _HeadingRoleAuditParser.audit_directory(html_dir)
     )
     assert total_role_headings > 0, (
@@ -245,6 +255,21 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
     assert heading_violations == [], (
         "Invalid or missing aria-level on [role='heading'] elements:\n"
         + "\n".join(heading_violations[:25])
+    )
+    assert page_h1_counts.get("index.html") == 1, (
+        f"Expected exactly one <h1> on index.html, got {page_h1_counts.get('index.html')}"
+    )
+    idx_card_levels = [
+        lvl for zone, lvl in page_headings.get("index.html", []) if zone == "card-rubric"
+    ]
+    assert idx_card_levels == ["3"] * 7, (
+        f"Expected seven aria-level='3' card headings on index.html, got {idx_card_levels}"
+    )
+    not_found_card_levels = [
+        lvl for zone, lvl in page_headings.get("404.html", []) if zone == "card-rubric"
+    ]
+    assert not_found_card_levels == ["3"] * 3, (
+        f"Expected three aria-level='3' card headings on 404.html, got {not_found_card_levels}"
     )
     idx_wrapper_levels = [
         lvl for zone, lvl in page_headings.get("index.html", []) if zone == "toctree-wrapper"
@@ -1260,6 +1285,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
 
                 # Verify [role="heading"] aria-level hierarchy & caption styling in Chromium
+                assert idx_page.locator("h1").count() == 1
                 idx_heading_audit = idx_page.evaluate(
                     """() => {
                         return Array.from(document.querySelectorAll('[role="heading"]')).map((el) => {
@@ -1270,23 +1296,33 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                 ariaLevel: el.getAttribute('aria-level'),
                                 inSidebar: !!el.closest('.sidebar-tree'),
                                 inToctreeWrapper: !!el.closest('.toctree-wrapper'),
+                                isCardRubric: (
+                                    el.classList.contains('role-card-title')
+                                    || el.classList.contains('diataxis-card-title')
+                                ),
                                 borderBottomStyle: cs.borderBottomStyle,
                                 borderBottomWidth: parseFloat(cs.borderBottomWidth)
                             };
                         });
                     }"""
                 )
-                assert len(idx_heading_audit) == 5
+                assert len(idx_heading_audit) == 12
                 idx_wrapper_texts = [h["text"] for h in idx_heading_audit if h["inToctreeWrapper"]]
                 assert idx_wrapper_texts == []
                 idx_sidebar_texts = [h["text"] for h in idx_heading_audit if h["inSidebar"]]
+                assert len(idx_sidebar_texts) == 5
                 assert "Maintainer & Contributor:" in idx_sidebar_texts
+                idx_card_rubrics = [h for h in idx_heading_audit if h["isCardRubric"]]
+                assert len(idx_card_rubrics) == 7
                 for h_item in idx_heading_audit:
                     assert h_item["ariaLevel"] in {"1", "2", "3", "4", "5", "6"}, (
                         f"index.html [role='heading'] ({h_item['text']!r}) has invalid aria-level={h_item['ariaLevel']!r}"
                     )
                     if h_item["inSidebar"]:
                         assert h_item["ariaLevel"] == "2"
+                    if h_item["isCardRubric"]:
+                        assert h_item["tag"] == "P"
+                        assert h_item["ariaLevel"] == "3"
                     if h_item["inToctreeWrapper"]:
                         assert h_item["ariaLevel"] == "3"
                         assert h_item["borderBottomWidth"] == 0.0, (
@@ -4783,6 +4819,218 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         assert ov_dims["scrollWidth"] <= ov_dims["innerWidth"], (
                             f"Horizontal overflow on {ov_rel} at 375x667: {ov_dims}"
                         )
+
+                    # 7e. Page utility controls (.content-icon-container): region landmark,
+                    # 24x24px target size (desktop 1280x900 & mobile 390x844), & 4-mode focus rings
+                    utility_audit_pages = (
+                        "index.html",
+                        "how-to/cli.html",
+                        "explanation/parsing.html",
+                        "genindex.html",
+                        "py-modindex.html",
+                        "search.html",
+                    )
+                    for vp_w, vp_h in ((1280, 900), (390, 844)):
+                        link_page.set_viewport_size({"width": vp_w, "height": vp_h})
+                        audited_view = 0
+                        audited_edit = 0
+                        audited_theme = 0
+                        for util_rel in utility_audit_pages:
+                            link_page.goto(
+                                f"http://127.0.0.1:{port}/{util_rel}",
+                                wait_until="load",
+                            )
+                            link_page.add_script_tag(content=axe_js_source)
+                            util_check = link_page.evaluate(
+                                """async () => {
+                                    const containers = Array.from(
+                                        document.querySelectorAll('.content-icon-container')
+                                    ).map((c) => ({
+                                        role: c.getAttribute('role'),
+                                        ariaLabel: c.getAttribute('aria-label')
+                                    }));
+
+                                    const isVisible = (el) => {
+                                        let cur = el;
+                                        while (cur && cur.nodeType === 1) {
+                                            const cs = getComputedStyle(cur);
+                                            if (cs.display === 'none' || cs.visibility === 'hidden') {
+                                                return false;
+                                            }
+                                            cur = cur.parentElement;
+                                        }
+                                        const r = el.getBoundingClientRect();
+                                        return r.width > 0 || r.height > 0;
+                                    };
+
+                                    const undersized = [];
+                                    const counts = { view: 0, edit: 0, theme: 0 };
+                                    for (const [sel, kind] of [
+                                        ['.content-icon-container .view-this-page a', 'view'],
+                                        ['.content-icon-container .edit-this-page a', 'edit'],
+                                        ['.content-icon-container .theme-toggle', 'theme']
+                                    ]) {
+                                        for (const el of document.querySelectorAll(sel)) {
+                                            if (!isVisible(el)) continue;
+                                            counts[kind] += 1;
+                                            const r = el.getBoundingClientRect();
+                                            if (r.width < 24.0 - 0.05 || r.height < 24.0 - 0.05) {
+                                                undersized.push({
+                                                    kind,
+                                                    width: Number(r.width.toFixed(2)),
+                                                    height: Number(r.height.toFixed(2))
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    const axeRes = await window.axe.run(document, {
+                                        rules: { region: { enabled: true } },
+                                        runOnly: { type: 'rule', values: ['region'] }
+                                    });
+                                    const utilityRegionViolations = [];
+                                    for (const v of axeRes.violations) {
+                                        for (const n of v.nodes) {
+                                            const targets = (n.target || []).join(' ');
+                                            if (
+                                                targets.includes('content-icon-container') ||
+                                                targets.includes('view-this-page') ||
+                                                targets.includes('edit-this-page') ||
+                                                targets.includes('theme-toggle') ||
+                                                targets.includes('toc-content-icon')
+                                            ) {
+                                                utilityRegionViolations.push({
+                                                    target: n.target,
+                                                    summary: n.failureSummary
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    return {
+                                        containers,
+                                        counts,
+                                        undersized,
+                                        utilityRegionViolations
+                                    };
+                                }"""
+                            )
+                            assert len(util_check["containers"]) >= 1, (
+                                f"Expected .content-icon-container on {util_rel}"
+                            )
+                            for container_info in util_check["containers"]:
+                                assert container_info == {
+                                    "role": "region",
+                                    "ariaLabel": "Page utilities",
+                                }, (
+                                    f"Unexpected .content-icon-container landmark attrs on {util_rel}: "
+                                    f"{container_info}"
+                                )
+                            assert util_check["utilityRegionViolations"] == [], (
+                                f"axe-core region violations on {util_rel} at {vp_w}x{vp_h}: "
+                                f"{util_check['utilityRegionViolations']}"
+                            )
+                            assert util_check["undersized"] == [], (
+                                f"Undersized page utility controls on {util_rel} at {vp_w}x{vp_h}: "
+                                f"{util_check['undersized']}"
+                            )
+                            audited_view += util_check["counts"]["view"]
+                            audited_edit += util_check["counts"]["edit"]
+                            audited_theme += util_check["counts"]["theme"]
+
+                        assert audited_view >= 3, (
+                            f"Expected >= 3 visible View links at {vp_w}x{vp_h}, got {audited_view}"
+                        )
+                        assert audited_edit >= 3, (
+                            f"Expected >= 3 visible Edit links at {vp_w}x{vp_h}, got {audited_edit}"
+                        )
+                        if vp_w >= 1280:
+                            assert audited_theme >= 6, (
+                                f"Expected >= 6 visible desktop theme toggles at {vp_w}x{vp_h}, "
+                                f"got {audited_theme}"
+                            )
+
+                    # Verify View and Edit keyboard focus outlines across default, prefers-contrast, and forced-colors
+                    link_page.set_viewport_size({"width": 1280, "height": 900})
+                    link_page.goto(
+                        f"http://127.0.0.1:{port}/index.html",
+                        wait_until="load",
+                    )
+                    link_page.add_script_tag(content=contrast_helper_js)
+                    link_page.add_script_tag(content=outline_helper_js)
+
+                    utility_link_selectors = (
+                        ".content-icon-container .view-this-page a",
+                        ".content-icon-container .edit-this-page a",
+                    )
+                    for theme in ("light", "dark"):
+                        link_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                        for util_sel in utility_link_selectors:
+                            link_page.locator(util_sel).first.focus()
+                            link_page.keyboard.press("Shift")
+                            util_std = link_page.evaluate(
+                                f"window.__checkToggleOutline({json.dumps(util_sel)})"
+                            )
+                            assert util_std["matches"] is True
+                            assert util_std["style"] == "solid" and util_std["width"] == "2px"
+                            assert util_std["contrast"] >= 4.5
+
+                    link_page.emulate_media(contrast="more")
+                    for theme in ("light", "dark"):
+                        link_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                        for util_sel in utility_link_selectors:
+                            link_page.locator(util_sel).first.focus()
+                            link_page.keyboard.press("Shift")
+                            util_hc = link_page.evaluate(
+                                f"window.__checkToggleOutline({json.dumps(util_sel)})"
+                            )
+                            assert util_hc["matches"] is True
+                            assert util_hc["style"] == "solid" and util_hc["width"] == "2px"
+                            assert util_hc["contrast"] >= 7.0
+                    link_page.emulate_media(contrast="no-preference")
+
+                    link_page.emulate_media(forced_colors="active")
+                    fc_util_sys = link_page.evaluate(
+                        """() => {
+                            const p = document.createElement('span');
+                            p.style.cssText = 'forced-color-adjust: none !important; background-color: ButtonFace !important; color: ButtonText !important; outline: 2px solid Highlight !important; display: none;';
+                            document.body.appendChild(p);
+                            const cs = getComputedStyle(p);
+                            const out = {
+                                buttonFace: cs.backgroundColor,
+                                buttonText: cs.color,
+                                highlight: cs.outlineColor
+                            };
+                            p.remove();
+                            return out;
+                        }"""
+                    )
+                    for util_sel in utility_link_selectors:
+                        link_page.locator(util_sel).first.focus()
+                        link_page.keyboard.press("Shift")
+                        util_fc = link_page.evaluate(
+                            f"window.__checkToggleOutline({json.dumps(util_sel)})"
+                        )
+                        assert util_fc["matches"] is True
+                        assert util_fc["style"] == "solid" and util_fc["width"] == "2px"
+                        assert util_fc["color"] == fc_util_sys["highlight"]
+                        util_fc_base = link_page.evaluate(
+                            """(sel) => {
+                                const el = document.querySelector(sel);
+                                const cs = getComputedStyle(el);
+                                return {
+                                    bg: cs.backgroundColor,
+                                    color: cs.color,
+                                    borderWidth: parseFloat(cs.borderTopWidth) || 0
+                                };
+                            }""",
+                            util_sel,
+                        )
+                        assert util_fc_base["bg"] == fc_util_sys["buttonFace"]
+                        assert util_fc_base["color"] == fc_util_sys["buttonText"]
+                        assert util_fc_base["borderWidth"] >= 1.0
+                    link_page.emulate_media(forced_colors="none")
+                    link_page.evaluate("document.body.setAttribute('data-theme', 'light')")
                 finally:
                     link_page.close()
 

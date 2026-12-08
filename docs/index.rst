@@ -328,6 +328,7 @@ This documentation is organized according to the Diátaxis framework into four m
       Problem-oriented recipes for CLI usage, Data Dictionaries, 21 CFR Part 11 audits, exports, and clinical workflows.
 
       * :doc:`how-to/cli`
+      * :doc:`how-to/troubleshooting`
       * :doc:`how-to/data_dictionary`
       * :doc:`how-to/audit_compliance`
       * :doc:`how-to/export_destinations`
@@ -372,6 +373,7 @@ This documentation is organized according to the Diátaxis framework into four m
    :caption: How-to Guides:
 
    how-to/cli
+   how-to/troubleshooting
    how-to/data_dictionary
    how-to/audit_compliance
    how-to/logging_and_tracing
@@ -452,7 +454,7 @@ This documentation is organized according to the Diátaxis framework into four m
    reference/security_exceptions
 
 Indices and tables
-==================
+------------------
 
 * :ref:`genindex`
 * :ref:`modindex`

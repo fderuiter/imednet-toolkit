@@ -460,6 +460,16 @@ body[data-theme="dark"] img.toggler {
     margin-bottom: 0.5rem;
 }
 
+.content-icon-container .view-this-page a,
+.content-icon-container .edit-this-page a,
+.content-icon-container .theme-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+}
+
 /* Role-based landing portal grid and pathway cards */
 .role-cards-grid {
     display: grid;
@@ -1749,6 +1759,8 @@ body[data-theme="dark"] .explorer-dataframe-table tbody tr:hover {
 .drawer-close-btn:focus-visible,
 img.toggler:focus-visible,
 .theme-toggle:focus-visible,
+.content-icon-container .view-this-page a:focus-visible,
+.content-icon-container .edit-this-page a:focus-visible,
 .skip-to-content:focus-visible,
 .sidebar-tree .reference:focus-visible,
 .toc-tree a:focus-visible,
@@ -2350,6 +2362,8 @@ img.toggler:focus-visible,
     .drawer-close-btn:focus-visible,
     img.toggler:focus-visible,
     .theme-toggle:focus-visible,
+    .content-icon-container .view-this-page a:focus-visible,
+    .content-icon-container .edit-this-page a:focus-visible,
     .skip-to-content:focus-visible,
     .sidebar-tree .reference:focus-visible,
     .toc-tree a:focus-visible,
@@ -2625,7 +2639,9 @@ img.toggler:focus-visible,
     .toc-header-icon:not(.no-toc),
     .toc-content-icon:not(.no-toc),
     button.drawer-close-btn,
-    img.toggler {
+    img.toggler,
+    .content-icon-container .view-this-page a,
+    .content-icon-container .edit-this-page a {
         forced-color-adjust: none;
         background-color: ButtonFace !important;
         color: ButtonText !important;
@@ -2697,6 +2713,8 @@ img.toggler:focus-visible,
     .drawer-close-btn:focus-visible,
     img.toggler:focus-visible,
     .theme-toggle:focus-visible,
+    .content-icon-container .view-this-page a:focus-visible,
+    .content-icon-container .edit-this-page a:focus-visible,
     .skip-to-content:focus-visible,
     .sidebar-tree .reference:focus-visible,
     .toc-tree a:focus-visible,
