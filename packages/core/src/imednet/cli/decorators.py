@@ -19,13 +19,16 @@ from imednet.errors import (
     ApiError,
     AuthenticationError,
     AuthorizationError,
+    CircuitBreakerError,
     ClientError,
+    ConfigurationError,
     ExportConfigurationError,
     ExportError,
     ForbiddenError,
     NotFoundError,
     PathTraversalValidationError,
     RateLimitError,
+    RequestError,
     UnauthorizedError,
     ValidationError,
 )
@@ -178,22 +181,23 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
             )
 
         mod_get_sdk = func.__globals__.get("get_sdk")
-        with _context_mod.offline_dry_run_context(is_offline_dry_run):
-            if (
-                callable(mod_get_sdk)
-                and getattr(mod_get_sdk, "__module__", None) != "imednet.cli.utils.context"
-            ):
-                sdk = mod_get_sdk()
-            else:
-                sdk = _context_mod.get_sdk()
         raw_study_arg = bound.arguments.get("study_key")
         cli_study_ctx = (
             study_context(raw_study_arg)
             if isinstance(raw_study_arg, str) and raw_study_arg.strip()
             else nullcontext()
         )
+        sdk: Any = None
         with cli_study_ctx:
             try:
+                with _context_mod.offline_dry_run_context(is_offline_dry_run):
+                    if (
+                        callable(mod_get_sdk)
+                        and getattr(mod_get_sdk, "__module__", None) != "imednet.cli.utils.context"
+                    ):
+                        sdk = mod_get_sdk()
+                    else:
+                        sdk = _context_mod.get_sdk()
                 return func(sdk, *args, **kwargs)
             except SystemExit:
                 raise
@@ -217,6 +221,14 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                 msg = _redact_secrets(str(exc), sdk=sdk)
                 print_error(f"Not Found: {msg}")
                 sys.exit(1)
+            except (RequestError, CircuitBreakerError) as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Network Error: {msg}")
+                sys.exit(1)
+            except ConfigurationError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Configuration Error: {msg}")
+                sys.exit(1)
             except ClientError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)
                 if isinstance(exc, ApiError) and exc.status_code is not None:
@@ -236,7 +248,7 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                 sys.exit(1)
             except ExportConfigurationError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"ExportConfigurationError: {msg}")
+                print_error(f"Export Configuration Error: {msg}")
                 sys.exit(1)
             except ExportError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)

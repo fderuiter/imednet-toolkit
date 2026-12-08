@@ -81,10 +81,11 @@ def _render_list_results(
     no_interactive: bool,
     load_remaining: Callable[[], list[Any]] | None,
     drain_on_fallback: bool = True,
+    mask_phi: bool = True,
 ) -> None:
     """Render fetched SDK items via ``display_list`` with optional table ``row_mapper``."""
-    if resolved_format == "json":
-        display_list(items, name, output_format="json")
+    if resolved_format in {"json", "csv"}:
+        display_list(items, name, output_format=resolved_format, mask_phi=mask_phi)
         return
 
     if row_mapper is not None:
@@ -185,8 +186,10 @@ def register_list_command(
             return
         from .export import resolve_records_export_target
 
-        if output and explicit_output_format == "json":
-            print_error("Choose --format json for stdout or --output for a file.")
+        if output and explicit_output_format in {"json", "csv"}:
+            print_error(
+                f"Choose --format {explicit_output_format} for stdout or --output for a file."
+            )
             sys.exit(1)
         if resolve_records_export_target(output, export_filename_prefix) is None:
             print_error(
@@ -208,7 +211,7 @@ def register_list_command(
         help=list_help or f"List all items of type {name}.",
     )
 
-    add_output_format(list_parser)
+    add_output_format(list_parser, allow_csv=True)
     add_no_interactive(list_parser)
     add_simulation_arg(list_parser)
     add_mask_phi_arg(list_parser)
@@ -283,7 +286,7 @@ def register_list_command(
             _prepared_query: tuple[dict[str, Any], int | None] | None = None,
             _extra_kwargs: Mapping[str, Any] | None = None,
         ) -> None:
-            resolved_format = resolve_output_format(output_format)
+            resolved_format = resolve_output_format(output_format, allow_csv=True)
             if _prepared_query is None:
                 _validate_export_output(output, output_format)
                 req_kwargs, effective_limit = _prepare_query(
@@ -300,7 +303,7 @@ def register_list_command(
             else:
                 req_kwargs, effective_limit = _prepared_query
             call_kwargs = _merge_call_kwargs(_extra_kwargs, req_kwargs, multi_bound_attributes)
-            skip_remainder = resolved_format == "json" or (
+            skip_remainder = resolved_format in {"json", "csv"} or (
                 export_filename_prefix is not None and bool(output)
             )
             with fetching_status(name, study_key):
@@ -368,6 +371,7 @@ def register_list_command(
                 no_interactive=no_interactive,
                 load_remaining=load_remaining,
                 drain_on_fallback=limit is None,
+                mask_phi=mask_phi,
             )
 
         def _dispatch_study_list(args: argparse.Namespace) -> None:
@@ -378,7 +382,7 @@ def register_list_command(
             output = getattr(args, "output", None)
             mask_phi = bool(getattr(args, "mask_phi", True))
             _validate_export_output(output, args.output_format)
-            resolved_format = resolve_output_format(args.output_format)
+            resolved_format = resolve_output_format(args.output_format, allow_csv=True)
             filter_values = getattr(args, filter_dest, None) if include_filter else None
             extra_kwargs = dict(extra_kwargs_fn(args)) if extra_kwargs_fn is not None else None
             prepared = (
@@ -436,7 +440,7 @@ def register_list_command(
             _prepared_query: tuple[dict[str, Any], int | None] | None = None,
             _extra_kwargs: Mapping[str, Any] | None = None,
         ) -> None:
-            resolved_format = resolve_output_format(output_format)
+            resolved_format = resolve_output_format(output_format, allow_csv=True)
             req_kwargs, effective_limit = (
                 _prepared_query
                 if _prepared_query is not None
@@ -454,7 +458,7 @@ def register_list_command(
             call_kwargs = _merge_call_kwargs(_extra_kwargs, req_kwargs, multi_bound_attributes)
             with fetching_status(name):
                 source_no_study = getattr(sdk, attr).list(**call_kwargs)
-                if resolved_format == "json" and effective_limit is not None:
+                if resolved_format in {"json", "csv"} and effective_limit is not None:
                     items = list(itertools.islice(source_no_study, effective_limit))
                     if hasattr(source_no_study, "close"):
                         source_no_study.close()
@@ -487,12 +491,13 @@ def register_list_command(
                 no_interactive=no_interactive,
                 load_remaining=load_remaining,
                 drain_on_fallback=limit is None,
+                mask_phi=mask_phi,
             )
 
         def _dispatch_no_study_list(args: argparse.Namespace) -> None:
             no_interactive = getattr(args, "no_interactive", False)
             mask_phi = bool(getattr(args, "mask_phi", True))
-            resolved_format = resolve_output_format(args.output_format)
+            resolved_format = resolve_output_format(args.output_format, allow_csv=True)
             filter_values = getattr(args, filter_dest, None) if include_filter else None
             extra_kwargs = dict(extra_kwargs_fn(args)) if extra_kwargs_fn is not None else None
             prepared = (

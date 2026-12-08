@@ -24,8 +24,8 @@ Role-Based Pathways & Interactive Showcase
       .. raw:: html
 
          <div class="role-card-action">
-            <button type="button" class="role-card-launch-btn" data-persona-target="panel-integration" aria-label="Run Interactive Queries - Open Integration Engineer Live Console">
-               <span>⚡ Run Interactive Queries</span>
+            <button type="button" class="role-card-launch-btn" data-persona-target="panel-integration" aria-label="Explore SDK &amp; REST Scenarios - Open Integration Engineer Scenario Explorer">
+               <span>⚡ Explore SDK &amp; REST Scenarios</span>
             </button>
          </div>
 
@@ -45,7 +45,7 @@ Role-Based Pathways & Interactive Showcase
       .. raw:: html
 
          <div class="role-card-action">
-            <button type="button" class="role-card-launch-btn" data-persona-target="panel-datamanager" aria-label="Inspect Form Schemas - Open Clinical Data Manager Live Explorer">
+            <button type="button" class="role-card-launch-btn" data-persona-target="panel-datamanager" aria-label="Inspect Form Schemas - Open Clinical Data Manager Scenario Explorer">
                <span>📋 Inspect Form Schemas</span>
             </button>
          </div>
@@ -67,8 +67,8 @@ Role-Based Pathways & Interactive Showcase
       .. raw:: html
 
          <div class="role-card-action">
-            <button type="button" class="role-card-launch-btn" data-persona-target="panel-auditor" aria-label="Verify Audit Trails - Open Regulatory Auditor Live Verification">
-               <span>🛡️ Verify Audit Trails</span>
+            <button type="button" class="role-card-launch-btn" data-persona-target="panel-auditor" aria-label="Inspect Audit Trails - Open Regulatory Auditor Scenario Explorer">
+               <span>🛡️ Inspect Audit Trails</span>
             </button>
          </div>
 
@@ -85,7 +85,7 @@ Role-Based Pathways & Interactive Showcase
          <div class="showcase-header-content">
             <div class="showcase-header-text">
                <h3>Simulation Scenario Explorer</h3>
-               <p>Inspect verified Python SDK and REST snippets alongside instant simulation previews for Study, Form, Variable, Record, and Query resources.</p>
+               <p>Inspect verified Python SDK, CLI, and REST snippets alongside instant simulation previews for Study, Form, Variable, Record, and Query resources.</p>
             </div>
             <div class="showcase-client-badge">
                <span>Instant Simulation Preview (Offline Fixtures)</span>
@@ -118,6 +118,7 @@ Role-Based Pathways & Interactive Showcase
                      <option value="records">Study Records (Vital Signs — F_VS)</option>
                      <option value="studies">Clinical Studies Catalog</option>
                      <option value="forms">Study Form Schemas</option>
+                     <option value="variables">Study Variables Catalog</option>
                      <option value="queries">Open Study Queries</option>
                   </select>
                </div>
@@ -163,6 +164,10 @@ Role-Based Pathways & Interactive Showcase
       <div id="panel-datamanager" class="showcase-panel" role="tabpanel" tabindex="0" aria-labelledby="tab-datamanager" hidden>
          <div class="explorer-toolbar">
             <div class="explorer-controls-left">
+               <div class="mode-segmented-toggle" role="group" aria-label="Clinical Data Manager Snippet Format">
+                  <button type="button" id="cdm-mode-sdk" class="mode-pill-btn active" aria-pressed="true">Python SDK</button>
+                  <button type="button" id="cdm-mode-cli" class="mode-pill-btn" aria-pressed="false">CLI Command</button>
+               </div>
                <div class="explorer-control-group">
                   <label for="cdm-form-select" class="explorer-control-label">Study Form:</label>
                   <select id="cdm-form-select" class="explorer-select" aria-label="Study Form: Select study form schema to inspect">
@@ -173,11 +178,14 @@ Role-Based Pathways & Interactive Showcase
                   </select>
                </div>
             </div>
-            <div class="explorer-controls-right">
-               <button type="button" id="cdm-validate-btn" class="explorer-run-btn" aria-label="Validate &amp; Render Form — Validate and render form schema">
-                  <span>✓ Validate &amp; Render Form</span>
-               </button>
+         </div>
+
+         <div class="explorer-editor-box">
+            <div class="explorer-editor-header">
+               <span id="cdm-snippet-title">Read-Only Scenario Snippet (STUDY / F_VS)</span>
+               <button type="button" id="cdm-snippet-copy-btn" class="explorer-snippet-copy-btn" aria-label="Copy Code — Copy Data Dictionary scenario snippet">Copy Code</button>
             </div>
+            <pre id="cdm-code-viewer" class="explorer-code-pre"><code id="cdm-code-display" class="language-python"></code></pre>
          </div>
 
          <div class="explorer-metric-bar">
@@ -218,6 +226,10 @@ Role-Based Pathways & Interactive Showcase
       <div id="panel-auditor" class="showcase-panel" role="tabpanel" tabindex="0" aria-labelledby="tab-auditor" hidden>
          <div class="explorer-toolbar">
             <div class="explorer-controls-left">
+               <div class="mode-segmented-toggle" role="group" aria-label="Auditor Snippet Format">
+                  <button type="button" id="aud-mode-sdk" class="mode-pill-btn active" aria-pressed="true">Python SDK</button>
+                  <button type="button" id="aud-mode-cli" class="mode-pill-btn" aria-pressed="false">CLI Command</button>
+               </div>
                <div class="explorer-control-group">
                   <label for="aud-scenario-select" class="explorer-control-label">Audit Scope:</label>
                   <select id="aud-scenario-select" class="explorer-select" aria-label="Audit Scope: Select audit scope">
@@ -226,11 +238,14 @@ Role-Based Pathways & Interactive Showcase
                   </select>
                </div>
             </div>
-            <div class="explorer-controls-right">
-               <button type="button" id="aud-verify-btn" class="explorer-run-btn" aria-label="Verify Audit Integrity — Verify audit trail and accessibility compliance">
-                  <span>🛡️ Verify Audit Integrity</span>
-               </button>
+         </div>
+
+         <div class="explorer-editor-box">
+            <div class="explorer-editor-header">
+               <span id="aud-snippet-title">Read-Only Scenario Snippet (STUDY / REC-601)</span>
+               <button type="button" id="aud-snippet-copy-btn" class="explorer-snippet-copy-btn" aria-label="Copy Code — Copy compliance audit scenario snippet">Copy Code</button>
             </div>
+            <pre id="aud-code-viewer" class="explorer-code-pre"><code id="aud-code-display" class="language-python"></code></pre>
          </div>
 
          <div class="explorer-metric-bar">

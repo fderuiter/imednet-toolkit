@@ -1000,6 +1000,32 @@ def test_simulation_transport_sparse_optional_records_export_and_advance_waterma
     sim_csv = tmp_path / "sim.csv"
     sim_sql = tmp_path / "sim.sqlite"
 
+    # Build an offline DataDictionary explicitly marking the extra variables as optional ("No")
+    offline_forms: dict[str, list[DDVariable]] = {}
+    for var_row in state.variables:
+        fk = str(var_row["formKey"])
+        vname = str(var_row["variableName"])
+        vtype = str(var_row.get("variableType") or "Text")
+        offline_forms.setdefault(fk, []).append(
+            DDVariable(
+                variableName=vname,
+                variableType=vtype,
+                required="No" if vname in {"V_MIDDLE_NAME", "V_VS_NOTES"} else "Yes",
+            )
+        )
+    offline_dd = DataDictionary(
+        forms=[
+            DDForm(
+                formKey=str(f_row["formKey"]),
+                formName=str(f_row.get("formName") or f_row["formKey"]),
+                formId=int(f_row["formId"]),
+                formType=str(f_row.get("formType") or "Subject"),
+                variables=offline_forms.get(str(f_row["formKey"]), []),
+            )
+            for f_row in state.forms
+        ]
+    )
+
     with ImednetSDK(
         api_key="sim-key",  # pragma: allowlist secret
         security_key="sim-sec",  # pragma: allowlist secret
@@ -1010,6 +1036,7 @@ def test_simulation_transport_sparse_optional_records_export_and_advance_waterma
             "STUDY",
             str(sim_csv),
             quality_gate_enabled=True,
+            schema=offline_dd,
             incremental=True,
             stream_name="sim_csv",
             ledger_path=str(ledger_path),
@@ -1020,6 +1047,7 @@ def test_simulation_transport_sparse_optional_records_export_and_advance_waterma
             "records",
             f"sqlite:///{sim_sql}",
             quality_gate_enabled=True,
+            schema=offline_dd,
             incremental=True,
             stream_name="sim_sql",
             ledger_path=str(ledger_path),

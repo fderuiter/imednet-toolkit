@@ -2039,6 +2039,8 @@ class MongoDbSinkConfigFactoryProtocol(Protocol):
         uri: str = "",
         database: str = "",
         collection: str = "",
+        *,
+        schema: Any | None = None,
     ) -> MongoDbSinkConfigProtocol:
         """Instantiate a MongoDB sink configuration."""
         ...
@@ -2198,6 +2200,8 @@ class Neo4jSinkConfigFactoryProtocol(Protocol):
         uri: str = "",
         auth: tuple[str, str] = ("", ""),
         database: str = "neo4j",
+        *,
+        schema: Any | None = None,
     ) -> Neo4jSinkConfigProtocol:
         """Instantiate a Neo4j sink configuration."""
         ...
@@ -2355,11 +2359,11 @@ class SnowflakeSinkConfigFactoryProtocol(Protocol):
         preserve_record_id: bool | None = None,
         unconfigured_domain_policy: Literal["warn", "error", "ignore"] | None = None,
         allow_standards_errors: bool = False,
+        schema: str = "PUBLIC",
         account: str = "",
         user: str = "",
         password: str = "",
         database: str = "",
-        schema: str = "PUBLIC",
         warehouse: str = "",
         stage: str = "",
         table: str = "",

@@ -4,7 +4,7 @@ Export Long SQL Script
 Prerequisites
 -------------
 
-* ``imednet`` package installed
+* ``imednet[export]`` package installed
 * Access to an iMednet environment
 
 Environment variables
@@ -12,9 +12,9 @@ Environment variables
 
 .. code-block:: bash
 
-   export IMEDNET_API_KEY
-   export IMEDNET_SECURITY_KEY
-   # export IMEDNET_BASE_URL
+   export IMEDNET_API_KEY="your_api_key"
+   export IMEDNET_SECURITY_KEY="your_security_key"
+   # export IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
 
 Description
 -----------

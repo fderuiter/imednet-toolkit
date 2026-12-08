@@ -236,7 +236,9 @@ def _populate_subparsers(
 
         def tui_stub(args: argparse.Namespace) -> None:
             print(
-                "The terminal interface plugin is not installed. To install it, run: pip install 'imednet[tui]'",
+                "The terminal interface plugin (imednet-tui) is not installed and is not yet "
+                "published on PyPI. Install it from a repository source checkout:\n"
+                '  pip install -e ./packages/plugins-tui -e "./packages/core[tui]"',
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -330,20 +332,44 @@ def _find_active_subparser(
     return current_parser
 
 
+def _preload_cli_dotenv() -> list[str]:
+    """Non-destructively load ``.env`` variables before CLI argument/env resolution.
+
+    Returns the list of environment variable names newly added to ``os.environ``
+    so :func:`app` can clean them up on exit without leaking state across calls.
+    """
+    added_keys: list[str] = []
+    try:
+        from dotenv import dotenv_values, find_dotenv
+
+        dotenv_path = find_dotenv(usecwd=True)
+        if dotenv_path:
+            for key, value in dotenv_values(dotenv_path).items():
+                if value is not None and key not in os.environ:
+                    os.environ[key] = value
+                    added_keys.append(key)
+    except Exception:  # noqa: S110
+        pass
+    return added_keys
+
+
 def app(args: list[str] | None = None) -> None:
     """Main entrypoint for the CLI."""
     if args is None:
         args = sys.argv[1:]
 
-    parser = _build_scoped_parser(args)
-
-    parsed = parser.parse_args(args)
-
     old_high_contrast = os.environ.get("IMEDNET_HIGH_CONTRAST")
     old_output_format = os.environ.get(OUTPUT_FORMAT_ENV)
     old_non_interactive = os.environ.get(NON_INTERACTIVE_ENV)
     old_simulation_mode = os.environ.get(SIMULATION_MODE_ENV)
+    dotenv_added = _preload_cli_dotenv()
+
     try:
+        parser = _build_scoped_parser(args)
+        parsed = parser.parse_args(args)
+
+        effective_env_format = os.environ.get(OUTPUT_FORMAT_ENV)
+
         if parsed.high_contrast and getattr(parsed, "command", None) != "tui":
             os.environ["IMEDNET_HIGH_CONTRAST"] = "1"
 
@@ -357,12 +383,15 @@ def app(args: list[str] | None = None) -> None:
         if explicit_format is None:
             explicit_format = getattr(parsed, "format", None)
 
-        if explicit_format == "json":
-            os.environ[OUTPUT_FORMAT_ENV] = "json"
+        if explicit_format in {"json", "csv"}:
+            os.environ[OUTPUT_FORMAT_ENV] = explicit_format
         elif explicit_format in {"table", "text", "md"}:
             os.environ.pop(OUTPUT_FORMAT_ENV, None)
-        elif old_output_format is not None and old_output_format.strip().lower() == "json":
-            os.environ[OUTPUT_FORMAT_ENV] = "json"
+        elif effective_env_format is not None and effective_env_format.strip().lower() in {
+            "json",
+            "csv",
+        }:
+            os.environ[OUTPUT_FORMAT_ENV] = effective_env_format.strip().lower()
 
         with cli_execution_guard():
             if hasattr(parsed, "func"):
@@ -371,6 +400,8 @@ def app(args: list[str] | None = None) -> None:
                 active_parser = _find_active_subparser(parser, args)
                 active_parser.print_help()
     finally:
+        for key in dotenv_added:
+            os.environ.pop(key, None)
         if old_high_contrast is not None:
             os.environ["IMEDNET_HIGH_CONTRAST"] = old_high_contrast
         else:

@@ -183,6 +183,7 @@ from ._record_timestamp_bounds import (
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
+    from imednet.validation.cache import ValidationSchemaProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -420,6 +421,7 @@ class SinkConfig:
     preserve_record_id: bool | None = None
     unconfigured_domain_policy: UnconfiguredDomainPolicy | None = None
     allow_standards_errors: bool = False
+    schema: ValidationSchemaProtocol | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         """Validate config properties after initialization."""
@@ -2347,6 +2349,44 @@ def _evaluate_quality_gate_record(
     return True
 
 
+def _resolve_quality_gate_schema(
+    config: SinkConfig,
+    explicit_schema: ValidationSchemaProtocol | None = None,
+) -> ValidationSchemaProtocol | None:
+    """Resolve an explicit or configured validation schema without colliding with DB schema strings."""
+    from imednet.validation.cache import ValidationSchemaProtocol as RuntimeValidationSchemaProtocol
+
+    if explicit_schema is not None:
+        return explicit_schema
+    cfg_schema = getattr(config, "schema", None)
+    if isinstance(cfg_schema, RuntimeValidationSchemaProtocol):
+        return cfg_schema
+    extra = getattr(config, "extra", None)
+    if isinstance(extra, Mapping):
+        extra_schema = extra.get("validation_schema")
+        if isinstance(extra_schema, RuntimeValidationSchemaProtocol):
+            return extra_schema
+    return None
+
+
+def _warn_if_unverified_quality_gate_schema(
+    schema: ValidationSchemaProtocol,
+    *,
+    study_key: str,
+) -> None:
+    """Log one warning when a quality gate runs against an unverified API schema."""
+    from imednet.validation.cache import schema_enforces_required
+
+    if not schema_enforces_required(schema, study_key=study_key):
+        logger.warning(
+            "Quality gate for study '%s' is using an API-hydrated schema without required "
+            "variable policies, choices, bounds, or business logic rules; readiness scores "
+            "reflect populated variables only. Pass an offline DataDictionary via "
+            "SinkConfig.schema or --schema for full constraint enforcement.",
+            study_key,
+        )
+
+
 def apply_quality_gate(
     sdk: Any,
     study_key: str,
@@ -2355,6 +2395,7 @@ def apply_quality_gate(
     *,
     variables: Iterable[Any] | None = None,
     forms: Iterable[Any] | None = None,
+    schema: ValidationSchemaProtocol | None = None,
 ) -> Iterator[Any]:
     """Filter records based on schema readiness and optional CDASH naming checks."""
     cfg_profile = getattr(config, "standards_profile", None)
@@ -2425,13 +2466,18 @@ def apply_quality_gate(
             yield record
         return
 
-    from imednet.validation.cache import SchemaValidator
+    active_schema = _resolve_quality_gate_schema(config, schema)
+    if active_schema is None:
+        from imednet.validation.cache import SchemaValidator
 
-    validator = SchemaValidator(sdk)
-    if variables is None:
-        validator.refresh(study_key)
-    else:
-        _populate_quality_gate_schema(validator.schema, study_key, variables, forms)
+        validator = SchemaValidator(sdk)
+        if variables is None:
+            validator.refresh(study_key)
+        else:
+            _populate_quality_gate_schema(validator.schema, study_key, variables, forms)
+        active_schema = validator.schema
+
+    _warn_if_unverified_quality_gate_schema(active_schema, study_key=study_key)
 
     seen_gate_cdash: set[tuple[str, str]] = set()
     dropped_count = 0
@@ -2439,7 +2485,7 @@ def apply_quality_gate(
     for record in records:
         if _evaluate_quality_gate_record(
             record,
-            schema=validator.schema,
+            schema=active_schema,
             study_key=study_key,
             config=config,
             cfg_domain=cfg_domain,
@@ -2463,6 +2509,7 @@ async def async_apply_quality_gate(
     *,
     variables: Iterable[Any] | None = None,
     forms: Iterable[Any] | None = None,
+    schema: ValidationSchemaProtocol | None = None,
 ) -> AsyncIterator[Any]:
     """Asynchronously filter records based on schema readiness and optional CDASH checks."""
 
@@ -2543,13 +2590,18 @@ async def async_apply_quality_gate(
             yield record
         return
 
-    from imednet.validation.cache import AsyncSchemaValidator
+    active_schema = _resolve_quality_gate_schema(config, schema)
+    if active_schema is None:
+        from imednet.validation.cache import AsyncSchemaValidator
 
-    validator = AsyncSchemaValidator(sdk)
-    if variables is None:
-        await validator.refresh(study_key)
-    else:
-        _populate_quality_gate_schema(validator.schema, study_key, variables, forms)
+        validator = AsyncSchemaValidator(sdk)
+        if variables is None:
+            await validator.refresh(study_key)
+        else:
+            _populate_quality_gate_schema(validator.schema, study_key, variables, forms)
+        active_schema = validator.schema
+
+    _warn_if_unverified_quality_gate_schema(active_schema, study_key=study_key)
 
     seen_gate_cdash: set[tuple[str, str]] = set()
     dropped_count = 0
@@ -2557,7 +2609,7 @@ async def async_apply_quality_gate(
     async for record in _as_async(records):
         if _evaluate_quality_gate_record(
             record,
-            schema=validator.schema,
+            schema=active_schema,
             study_key=study_key,
             config=config,
             cfg_domain=cfg_domain,

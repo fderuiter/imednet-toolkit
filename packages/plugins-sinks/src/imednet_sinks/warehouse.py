@@ -233,7 +233,7 @@ class SnowflakeSinkConfig(SinkConfig):
     user: str = ""
     password: str = field(default="", repr=False)
     database: str = ""
-    schema: str = "PUBLIC"
+    schema: str = "PUBLIC"  # type: ignore[assignment]
     warehouse: str = ""
     stage: str = ""
     table: str = ""

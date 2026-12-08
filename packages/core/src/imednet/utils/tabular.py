@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
-from imednet.core.context import strict_mode_context
 from imednet.errors import ValidationError
 from imednet.utils.typing import JsonDict, RecordsInput
 
@@ -809,18 +808,50 @@ def normalize_record_mapping(
     return out
 
 
+def _format_record_request_validation_error(idx: int, exc: PydanticValidationError) -> str:
+    """Format BaseRecordRequest validation errors into plain, actionable guidance."""
+    extra_keys: list[str] = []
+    other_errors: list[str] = []
+
+    for err in exc.errors(include_url=False, include_input=False):
+        err_type = err.get("type", "")
+        loc = err.get("loc", ())
+        msg = str(err.get("msg", "")).strip().removeprefix("Value error, ")
+
+        if err_type == "extra_forbidden" and loc:
+            key = ".".join(str(part) for part in loc)
+            if key not in extra_keys:
+                extra_keys.append(key)
+        elif loc:
+            loc_str = ".".join(str(part) for part in loc)
+            other_errors.append(f"{loc_str}: {msg}")
+        elif msg:
+            other_errors.append(msg)
+
+    parts: list[str] = []
+    if extra_keys:
+        keys_display = ", ".join(extra_keys)
+        parts.append(
+            f"unexpected top-level field(s): {keys_display}. "
+            'Nest clinical variable values inside "data": {...} '
+            "(or pass -d KEY=VALUE in the CLI)."
+        )
+    if other_errors:
+        parts.append("; ".join(other_errors))
+
+    detail = " ".join(parts) if parts else "validation failed."
+    return f"Invalid record request payload at index {idx}: {detail}"
+
+
 def _validate_record_request_payloads(records: Sequence[Mapping[str, Any]]) -> None:
     """Validate normalized record dictionaries against :class:`BaseRecordRequest`."""
     from imednet.models.records import BaseRecordRequest
 
-    with strict_mode_context(True):
-        for idx, rec in enumerate(records):
-            try:
-                BaseRecordRequest.model_validate(rec)
-            except PydanticValidationError as exc:
-                raise ValidationError(
-                    f"Invalid record request payload at index {idx}: {exc}"
-                ) from exc
+    for idx, rec in enumerate(records):
+        try:
+            BaseRecordRequest.model_validate(rec)
+        except PydanticValidationError as exc:
+            raise ValidationError(_format_record_request_validation_error(idx, exc)) from exc
 
 
 def normalize_record_payload_item(item: BaseRecordRequest | Mapping[str, Any]) -> JsonDict:

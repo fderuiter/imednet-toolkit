@@ -108,9 +108,161 @@ def prevalidated_records(
         _PREVALIDATED_SCOPES.reset(token)
 
 
+UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID = "unverified_schema_constraints"
+UNVERIFIED_SCHEMA_CONSTRAINTS_MESSAGE = (
+    "API-hydrated schema does not expose required variable policies, choices, "
+    "bounds, or business logic rules; only variable existence and scalar types "
+    "were checked. Provide an offline CSV, CDISC ODM XML, or REDCap data "
+    "dictionary for full constraint validation."
+)
+
+
+@dataclass(frozen=True)
+class SchemaCapabilities:
+    """Constraint enforcement capabilities known for a validation schema."""
+
+    enforces_required: bool = False
+    enforces_choices: bool = False
+    enforces_bounds: bool = False
+    enforces_rules: bool = False
+
+
+def _variable_has_explicit_required(var: Any) -> bool:
+    """Return True if *var* defines an explicit non-empty ``required`` attribute."""
+    raw = getattr(var, "required", None)
+    if raw is None:
+        extra = getattr(var, "extraAttributes", getattr(var, "extra_attributes", None))
+        if isinstance(extra, Mapping):
+            for key in ("required", "requiredField", "required_field"):
+                if extra.get(key) is not None:
+                    raw = extra.get(key)
+                    break
+    if isinstance(raw, bool):
+        return True
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    return False
+
+
+def get_schema_capabilities(
+    schema: ValidationSchemaProtocol,
+    *,
+    study_key: str | None = None,
+) -> SchemaCapabilities:
+    """Return :class:`SchemaCapabilities` for ``schema`` (partition-aware for caches)."""
+    if isinstance(schema, BaseSchemaCache):
+        return schema._study_capabilities_for(study_key=study_key)
+    return SchemaCapabilities(
+        enforces_required=bool(getattr(schema, "enforces_required", True)),
+        enforces_choices=bool(getattr(schema, "enforces_choices", True)),
+        enforces_bounds=bool(getattr(schema, "enforces_bounds", True)),
+        enforces_rules=bool(getattr(schema, "enforces_rules", True)),
+    )
+
+
+def schema_enforces_required(
+    schema: ValidationSchemaProtocol,
+    *,
+    study_key: str | None = None,
+) -> bool:
+    """Return True when ``schema`` reliably enforces ``required`` variable policies."""
+    return get_schema_capabilities(schema, study_key=study_key).enforces_required
+
+
+def _unverified_schema_warning_message(schema: ValidationSchemaProtocol) -> str:
+    """Return a PHI-safe warning message for schemas that do not enforce required policies."""
+    if isinstance(schema, DataDictionary) and schema.metadata.validationWarnings:
+        first = schema.metadata.validationWarnings[0].strip()
+        if first:
+            return first
+    return UNVERIFIED_SCHEMA_CONSTRAINTS_MESSAGE
+
+
+def _unverified_readiness_reason(form_key: str) -> str:
+    """Return a PHI-safe readiness reason referencing only the form identifier."""
+    return (
+        f"Unverified schema constraints for form '{form_key}': API schema does not expose "
+        "required variable policies, choices, bounds, or rules; score reflects populated "
+        "variables only."
+    )
+
+
+def _append_unverified_schema_warning(
+    warnings: list[RecordValidationIssue],
+    schema: ValidationSchemaProtocol,
+    *,
+    record_index: int = 0,
+    form_key: str | None = None,
+) -> None:
+    """Append one deduplicated ``unverified_schema_constraints`` warning to ``warnings``."""
+    if any(w.rule_id == UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID for w in warnings):
+        return
+    warnings.append(
+        RecordValidationIssue(
+            record_index=record_index,
+            form_key=form_key,
+            variable_name=None,
+            message=_unverified_schema_warning_message(schema),
+            rule_id=UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID,
+            severity="warning",
+        )
+    )
+
+
+def merge_schema_warnings(
+    schema: ValidationSchemaProtocol | None,
+    report: BatchValidationReport | None,
+    *,
+    study_key: str | None = None,
+    form_key: str | None = None,
+) -> None:
+    """Merge unverified-schema and ``DataDictionary.metadata.validationWarnings`` into ``report``."""
+    if schema is None or report is None:
+        return
+    if not schema_enforces_required(schema, study_key=study_key):
+        _append_unverified_schema_warning(report.warnings, schema, form_key=form_key)
+    if isinstance(schema, DataDictionary) and schema.metadata.validationWarnings:
+        existing_messages = {w.message for w in report.warnings}
+        for warn_text in schema.metadata.validationWarnings:
+            cleaned = warn_text.strip()
+            if not cleaned or cleaned in existing_messages:
+                continue
+            existing_messages.add(cleaned)
+            report.warnings.append(
+                RecordValidationIssue(
+                    record_index=0,
+                    form_key=form_key,
+                    variable_name=None,
+                    message=cleaned,
+                    rule_id="schema_metadata_warning",
+                    severity="warning",
+                )
+            )
+
+
 @runtime_checkable
 class ValidationSchemaProtocol(Protocol):
     """Unified schema protocol implemented by BaseSchemaCache and DataDictionary."""
+
+    @property
+    def enforces_required(self) -> bool:
+        """Return True if this schema reliably carries ``required`` variable policies."""
+        ...
+
+    @property
+    def enforces_choices(self) -> bool:
+        """Return True if this schema carries choice/codelist constraints."""
+        ...
+
+    @property
+    def enforces_bounds(self) -> bool:
+        """Return True if this schema carries numeric/temporal range or length bounds."""
+        ...
+
+    @property
+    def enforces_rules(self) -> bool:
+        """Return True if this schema carries business logic / edit-check rules."""
+        ...
 
     def variables_for_form(self, form_key: str) -> Mapping[str, Any]:
         """Return a mapping of variable names to variable definitions for ``form_key``."""
@@ -278,6 +430,58 @@ class BaseSchemaCache(Generic[_TClient]):
         self._known_forms: set[tuple[str, str] | str] = set()
         self._disabled_forms: set[tuple[str, str] | str] = set()
         self._refreshed_studies: set[str] = set()
+        self._study_capabilities: dict[str, SchemaCapabilities] = {}
+
+    def _study_capabilities_for(self, study_key: str | None = None) -> SchemaCapabilities:
+        """Resolve capability flags for ``study_key`` or the active study context."""
+        caps_map: dict[str, SchemaCapabilities] = getattr(self, "_study_capabilities", None) or {}
+        refreshed: set[str] = getattr(self, "_refreshed_studies", None) or set()
+        if study_key is not None:
+            if study_key in caps_map:
+                return caps_map[study_key]
+            if study_key not in refreshed and "" in caps_map:
+                return caps_map[""]
+            return SchemaCapabilities()
+
+        ctx_study = get_study_context()
+        if ctx_study:
+            if ctx_study in caps_map:
+                return caps_map[ctx_study]
+            if ctx_study in refreshed:
+                return SchemaCapabilities()
+
+        if "" in caps_map:
+            return caps_map[""]
+        if len(caps_map) == 1:
+            return next(iter(caps_map.values()))
+        if caps_map:
+            return SchemaCapabilities(
+                enforces_required=all(c.enforces_required for c in caps_map.values()),
+                enforces_choices=all(c.enforces_choices for c in caps_map.values()),
+                enforces_bounds=all(c.enforces_bounds for c in caps_map.values()),
+                enforces_rules=all(c.enforces_rules for c in caps_map.values()),
+            )
+        return SchemaCapabilities()
+
+    @property
+    def enforces_required(self) -> bool:
+        """Return True if the active study partition has explicit ``required`` policies."""
+        return self._study_capabilities_for().enforces_required
+
+    @property
+    def enforces_choices(self) -> bool:
+        """Return True if the active study partition enforces choice constraints."""
+        return self._study_capabilities_for().enforces_choices
+
+    @property
+    def enforces_bounds(self) -> bool:
+        """Return True if the active study partition enforces range or length bounds."""
+        return self._study_capabilities_for().enforces_bounds
+
+    @property
+    def enforces_rules(self) -> bool:
+        """Return True if the active study partition enforces business logic rules."""
+        return self._study_capabilities_for().enforces_rules
 
     @property
     def is_prevalidated(self) -> bool:
@@ -350,6 +554,9 @@ class BaseSchemaCache(Generic[_TClient]):
                 or (study_key == "" and isinstance(k, str))
             ]:
                 disabled_forms.discard(df_key)
+        caps_map = getattr(self, "_study_capabilities", None)
+        if caps_map is not None:
+            caps_map.pop(study_key, None)
 
     def _register_partition_form_meta(
         self,
@@ -420,6 +627,8 @@ class BaseSchemaCache(Generic[_TClient]):
             self._disabled_forms = set()
         if getattr(self, "_retired_form_variables", None) is None:
             self._retired_form_variables = {}
+        if getattr(self, "_study_capabilities", None) is None:
+            self._study_capabilities = {}
         if study_key is not None:
             self._clear_study_partition(study_key)
             self._refreshed_studies.add(study_key)
@@ -428,6 +637,12 @@ class BaseSchemaCache(Generic[_TClient]):
                     self._register_partition_form_meta(study_key, fk, fid_int, is_disabled)
             for var in vars_list:
                 self._register_partition_variable(study_key, var)
+            self._study_capabilities[study_key] = SchemaCapabilities(
+                enforces_required=any(_variable_has_explicit_required(v) for v in vars_list),
+                enforces_choices=False,
+                enforces_bounds=False,
+                enforces_rules=False,
+            )
             return
 
         target_studies = (
@@ -440,8 +655,18 @@ class BaseSchemaCache(Generic[_TClient]):
         for fk, fid_int, form_sk, is_disabled in extracted_forms:
             if fk is not None:
                 self._register_partition_form_meta(form_sk, fk, fid_int, is_disabled)
+        vars_by_study: dict[str, list[Variable]] = {sk: [] for sk in target_studies}
         for var in vars_list:
-            self._register_partition_variable(var.study_key or "", var)
+            var_sk = var.study_key or ""
+            self._register_partition_variable(var_sk, var)
+            vars_by_study.setdefault(var_sk, []).append(var)
+        for sk, sk_vars in vars_by_study.items():
+            self._study_capabilities[sk] = SchemaCapabilities(
+                enforces_required=any(_variable_has_explicit_required(v) for v in sk_vars),
+                enforces_choices=False,
+                enforces_bounds=False,
+                enforces_rules=False,
+            )
 
     async def _refresh_async(
         self,
@@ -1894,6 +2119,13 @@ def _validate_record_data_impl(
     def _finish() -> BatchValidationReport | None:
         if not collect_errors:
             return None
+        if not schema_enforces_required(schema, study_key=study_key):
+            _append_unverified_schema_warning(
+                warnings,
+                schema,
+                record_index=record_index,
+                form_key=form_key,
+            )
         return BatchValidationReport(
             total_records=1,
             valid_records=0 if errors else 1,
@@ -2215,6 +2447,8 @@ def calculate_readiness_score(
     valid_count = 0
     reasons: list[str] = []
     resolved_indicators: dict[str, tuple[str, Any, str]] = {}
+    enforces_required = schema_enforces_required(schema, study_key=study_key)
+    has_unverified_omission = False
 
     if not variables:
         if not data_map:
@@ -2257,6 +2491,8 @@ def calculate_readiness_score(
                     reasons.append(f"Auto Query warning for variable {name}: variable is missing")
             if not reasons:
                 reasons.append("Empty record data")
+            if not enforces_required:
+                reasons.append(_unverified_readiness_reason(form_key))
             return 0.0, reasons
 
         known_for_indicators = {**retired_variables, **variables}
@@ -2349,10 +2585,14 @@ def calculate_readiness_score(
                 reasons.append(f"Missing required variable: {name}")
             elif constraints.required_policy == "auto_query":
                 reasons.append(f"Auto Query warning for variable {name}: variable is missing")
-                if has_clinical_data:
+                if has_clinical_data and enforces_required:
                     valid_count += 1
-            elif has_clinical_data:
+                elif not enforces_required:
+                    has_unverified_omission = True
+            elif has_clinical_data and enforces_required:
                 valid_count += 1
+            elif not enforces_required:
+                has_unverified_omission = True
             else:
                 reasons.append(f"Missing expected variable: {name}")
             continue
@@ -2376,6 +2616,9 @@ def calculate_readiness_score(
                     raise ValidationError("Required variable is empty")
                 if constraints.required_policy == "auto_query":
                     reasons.append(f"Auto Query warning for variable {name}: value is empty")
+                if not enforces_required:
+                    has_unverified_omission = True
+                    continue
                 if not has_clinical_data:
                     continue
             elif not is_cache:
@@ -2425,6 +2668,11 @@ def calculate_readiness_score(
                 reasons.append(f"Rule {err.rule_name} failed: {err.message}")
             for warn in report.warnings:
                 reasons.append(f"Rule {warn.rule_name} warning: {warn.message}")
+
+    if not enforces_required and has_unverified_omission:
+        unverified_reason = _unverified_readiness_reason(form_key)
+        if unverified_reason not in reasons:
+            reasons.append(unverified_reason)
 
     score = (valid_count / expected_count) * 100.0
     return score, reasons
@@ -2718,15 +2966,26 @@ def validate_record_entry(
                                     )
                                 )
                 if formless_errors:
+                    formless_warnings: list[RecordValidationIssue] = []
+                    if not schema_enforces_required(schema, study_key=eff_study_key):
+                        _append_unverified_schema_warning(
+                            formless_warnings, schema, record_index=record_index
+                        )
                     return BatchValidationReport(
                         total_records=1,
                         valid_records=0,
                         invalid_records=1,
                         errors=formless_errors,
+                        warnings=formless_warnings,
                     )
 
     if collect_errors:
-        return BatchValidationReport(total_records=1, valid_records=1, invalid_records=0)
+        entry_warnings: list[RecordValidationIssue] = []
+        if not schema_enforces_required(schema, study_key=eff_study_key):
+            _append_unverified_schema_warning(entry_warnings, schema, record_index=record_index)
+        return BatchValidationReport(
+            total_records=1, valid_records=1, invalid_records=0, warnings=entry_warnings
+        )
     return None
 
 
@@ -2739,6 +2998,7 @@ def validate_records_batch(
 ) -> BatchValidationReport:
     """Validate a sequence of records against *schema*, aggregating errors when requested."""
     aggregated = BatchValidationReport(total_records=len(records))
+    seen_unverified_warning = False
     for idx, rec in enumerate(records):
         rec_dict = (
             rec
@@ -2760,7 +3020,12 @@ def validate_records_batch(
             else:
                 aggregated.invalid_records += 1
                 aggregated.errors.extend(entry_report.errors)
-            aggregated.warnings.extend(entry_report.warnings)
+            for warn in entry_report.warnings:
+                if warn.rule_id == UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID:
+                    if seen_unverified_warning:
+                        continue
+                    seen_unverified_warning = True
+                aggregated.warnings.append(warn)
         else:
             validate_record_entry(
                 schema,
@@ -2770,6 +3035,12 @@ def validate_records_batch(
                 record_index=idx,
             )
             aggregated.valid_records += 1
+    if (
+        collect_errors
+        and not seen_unverified_warning
+        and not schema_enforces_required(schema, study_key=study_key)
+    ):
+        _append_unverified_schema_warning(aggregated.warnings, schema)
     return aggregated
 
 

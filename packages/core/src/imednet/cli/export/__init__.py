@@ -25,6 +25,7 @@ from ..utils import (
     add_study_key_args,
     fetching_status,
     is_non_interactive,
+    load_offline_schema,
     parse_filter_args,
     parse_record_data_filter,
     print_error,
@@ -190,6 +191,15 @@ def _add_streaming_export_args(
         help="Minimum Record schema readiness score (0-100) when quality gate is enabled.",
     )
     parser.add_argument(
+        "--schema",
+        dest="schema_source",
+        default=None,
+        help=(
+            "Offline DataDictionary (.json, .xml, .csv, .zip, or directory) or 'api' "
+            "for --quality-gate schema readiness scoring."
+        ),
+    )
+    parser.add_argument(
         "--as-sdtm",
         dest="as_sdtm",
         action="store_true",
@@ -322,6 +332,18 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     min_readiness = getattr(args, "min_schema_readiness_score", None)
     if min_readiness is not None:
         opts["min_schema_readiness_score"] = min_readiness
+    schema_source = getattr(args, "schema_source", None)
+    if schema_source is not None and str(schema_source).strip():
+        cleaned_source = str(schema_source).strip()
+        if cleaned_source.lower() != "api":
+            try:
+                opts["schema"] = load_offline_schema(
+                    cleaned_source,
+                    study_key=getattr(args, "study_key", None),
+                )
+            except ValueError as exc:
+                print_error(f"Error: {exc}")
+                sys.exit(1)
     if getattr(args, "as_sdtm", False):
         opts["as_sdtm"] = True
     sdtm_domain = getattr(args, "sdtm_domain", None)
@@ -1204,6 +1226,11 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             target_label="Snowflake",
         )
         stream_kwargs = _extract_streaming_kwargs(args)
+        validation_schema = stream_kwargs.pop("schema", None)
+        if validation_schema is not None:
+            extra_opts = dict(stream_kwargs.pop("extra", None) or {})
+            extra_opts["validation_schema"] = validation_schema
+            stream_kwargs["extra"] = extra_opts
         with (
             cli_secret_context(password),
             simulation_mode_context(bool(getattr(args, "simulation", False))),
