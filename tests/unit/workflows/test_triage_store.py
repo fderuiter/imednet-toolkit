@@ -557,8 +557,20 @@ def test_triage_store_dynamic_home_and_origin_scoping(
 
     tok = set_base_url_context("")
     try:
+        store_default_empty_ctx = TriageStore()
+        assert (
+            store_default_empty_ctx.db_path
+            == patched_home / ".imednet" / "localhost" / "triage.sqlite3"
+        )
         store_empty_ctx = TriageStore(tmp_path / "ctx_store" / "triage.sqlite3")
-        assert store_empty_ctx.db_path == tmp_path / "ctx_store" / "localhost" / "triage.sqlite3"
+        assert store_empty_ctx.db_path == tmp_path / "ctx_store" / "triage.sqlite3"
+        store_explicit_base = TriageStore(
+            tmp_path / "ctx_store" / "triage.sqlite3",
+            base_url="",
+        )
+        assert (
+            store_explicit_base.db_path == tmp_path / "ctx_store" / "localhost" / "triage.sqlite3"
+        )
     finally:
         reset_base_url_context(tok)
 
@@ -823,3 +835,58 @@ def test_triage_store_get_status_counts_groups_by_study_and_lifecycle(tmp_path: 
         "UNDER_REVIEW": 0,
         "RESOLVED": 0,
     }
+
+
+def test_triage_store_explicit_db_path_precedence_and_ambient_phi_governance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Requirement 1: Explicit db_path avoids origin nesting while retaining ambient PHI governance."""
+    from imednet.models.study_config import StudyConfiguration
+    from imednet.sdk import ImednetSDK
+    from imednet.simulation import SimulationState, create_simulation_transport
+    from imednet_workflows.config_version_control import ConfigVersionStore
+    from imednet_workflows.query_management import QueryManagementWorkflow
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    state = SimulationState()
+    sdk = ImednetSDK(
+        api_key="test-key",  # pragma: allowlist secret
+        security_key="sec-tenant-custom",  # pragma: allowlist secret
+        base_url="https://tenant-explicit.edc.example.test/api/v1/edc",
+        transport=create_simulation_transport(state),
+        simulation_mode=True,
+    )
+    with sdk.study_context("DEMO-STUDY"):
+        ConfigVersionStore().commit_config(
+            "DEMO-STUDY",
+            StudyConfiguration(study_key="DEMO-STUDY", phi_fields=["custom_mrn"]),
+            "Register custom_mrn PHI for explicit db_path test",
+            sdk=sdk,
+        )
+
+    explicit_db = tmp_path / "explicit_dir" / "triage.sqlite3"
+    wf = QueryManagementWorkflow(sdk)
+    synced = wf.sync_queries_to_triage("DEMO-STUDY", store=explicit_db)
+    assert len(synced) == 2
+    assert explicit_db.is_file()
+    assert not (tmp_path / "explicit_dir" / "tenant-explicit.edc.example.test").exists()
+
+    # Direct TriageStore(explicit_db) and TriageStore(explicit_db, sdk=sdk) share the exact SQLite file
+    direct_store = TriageStore(explicit_db)
+    assert direct_store.db_path == explicit_db.resolve()
+    assert {item.item_id for item in direct_store.get_queue("DEMO-STUDY")} == {
+        "DEMO-STUDY:701",
+        "DEMO-STUDY:702",
+    }
+
+    governed_explicit_store = TriageStore(explicit_db, sdk=sdk)
+    assert governed_explicit_store.db_path == explicit_db.resolve()
+    governed_explicit_store.add_annotation(
+        "DEMO-STUDY:701",
+        "reviewer",
+        "Checked custom_mrn=CANARY_EXPLICIT_MRN_999",
+    )
+    item = direct_store.get_triage_item("DEMO-STUDY:701")
+    assert item is not None
+    assert all("CANARY_EXPLICIT_MRN_999" not in a.comment for a in item.annotations)
+    assert any("***MASKED***" in a.comment for a in item.annotations)

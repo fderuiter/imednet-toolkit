@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from .logic import (
     LogicTreeEvaluator,
     _is_dmy_variable,
     _parse_comparable_temporal,
+    _to_finite_float,
     extract_variable_constraints,
     parse_logic_xml,
 )
@@ -236,15 +238,46 @@ def _validate_variable_semantics(
             seen_choices.add(cv)
 
     constraints = extract_variable_constraints(var)
-    if (
-        constraints.min_value is not None
-        and constraints.max_value is not None
-        and constraints.min_value > constraints.max_value
-    ):
-        errors.append(
-            f"[{v_loc}] Inverted numeric bounds on variable '{vn}': "
-            f"minValue ({constraints.min_value}) > maxValue ({constraints.max_value})"
-        )
+    allow_dmy = _is_dmy_variable(var)
+    for severity in ("Hard", "Soft"):
+        sev_min_num: float | None = None
+        sev_max_num: float | None = None
+        sev_min_dt: datetime | None = None
+        sev_max_dt: datetime | None = None
+        sev_min_temporal: str | None = None
+        sev_max_temporal: str | None = None
+        for rc in constraints.range_checks:
+            if rc.soft_hard != severity or len(rc.check_values) != 1:
+                continue
+            raw_val = rc.check_values[0]
+            num_bound = _to_finite_float(raw_val)
+            if num_bound is not None:
+                if rc.comparator in {"GE", "GT"}:
+                    sev_min_num = num_bound if sev_min_num is None else max(sev_min_num, num_bound)
+                elif rc.comparator in {"LE", "LT"}:
+                    sev_max_num = num_bound if sev_max_num is None else min(sev_max_num, num_bound)
+            else:
+                dt_bound = _parse_comparable_temporal(raw_val, allow_dmy=allow_dmy)
+                if dt_bound is not None:
+                    if rc.comparator in {"GE", "GT"}:
+                        if sev_min_dt is None or dt_bound > sev_min_dt:
+                            sev_min_dt = dt_bound
+                            sev_min_temporal = raw_val
+                    elif rc.comparator in {"LE", "LT"} and (
+                        sev_max_dt is None or dt_bound < sev_max_dt
+                    ):
+                        sev_max_dt = dt_bound
+                        sev_max_temporal = raw_val
+        if sev_min_num is not None and sev_max_num is not None and sev_min_num > sev_max_num:
+            errors.append(
+                f"[{v_loc}] Inverted numeric bounds on variable '{vn}': "
+                f"minValue ({sev_min_num}) > maxValue ({sev_max_num})"
+            )
+        if sev_min_dt is not None and sev_max_dt is not None and sev_min_dt > sev_max_dt:
+            errors.append(
+                f"[{v_loc}] Inverted temporal bounds on variable '{vn}': "
+                f"min ({sev_min_temporal}) > max ({sev_max_temporal})"
+            )
     if (
         constraints.min_length is not None
         and constraints.max_length is not None
@@ -254,15 +287,6 @@ def _validate_variable_semantics(
             f"[{v_loc}] Inverted length bounds on variable '{vn}': "
             f"minLength ({constraints.min_length}) > maxLength ({constraints.max_length})"
         )
-    if constraints.min_temporal is not None and constraints.max_temporal is not None:
-        allow_dmy = _is_dmy_variable(var)
-        min_dt = _parse_comparable_temporal(constraints.min_temporal, allow_dmy=allow_dmy)
-        max_dt = _parse_comparable_temporal(constraints.max_temporal, allow_dmy=allow_dmy)
-        if min_dt is not None and max_dt is not None and min_dt > max_dt:
-            errors.append(
-                f"[{v_loc}] Inverted temporal bounds on variable '{vn}': "
-                f"min ({constraints.min_temporal}) > max ({constraints.max_temporal})"
-            )
 
 
 def _validate_semantics(dd: DataDictionary) -> list[str]:
