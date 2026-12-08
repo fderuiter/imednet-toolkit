@@ -2509,6 +2509,30 @@ class JobMonitor(Container):
         with contextlib.suppress(Exception):
             self.query_one("#job_table", JobTable).focus()
 
+    def cancel_batch_input(self) -> None:
+        """Clear ``#batch_id_input``, dismiss any validation warning, and focus ``#job_table``."""
+        with contextlib.suppress(Exception):
+            self.query_one("#batch_id_input", Input).value = ""
+
+        has_validation_warning = self._summary_text.startswith("Validation Warning:")
+        if not has_validation_warning and self.is_mounted:
+            with contextlib.suppress(Exception):
+                notice_text = str(self.query_one("#job_monitor_notice", Static).render())
+                has_validation_warning = notice_text.startswith("Validation Warning:")
+
+        if has_validation_warning:
+            if self.current_study_key:
+                entries = self._study_jobs.get(self.current_study_key, {})
+                if entries:
+                    self._render_study_entries(self.current_study_key, entries)
+                else:
+                    self._render_empty_study_jobs(self.current_study_key)
+            else:
+                self._render_unassigned_jobs()
+
+        with contextlib.suppress(Exception):
+            self.query_one("#job_table", JobTable).focus()
+
     def set_study(self, study_key: str) -> None:
         """Set the active study key, display cached study jobs, and trigger refresh.
 
@@ -2960,16 +2984,17 @@ class DashboardScreen(Screen[None]):
         height: 1fr;
     }
 
-    #studies-box {
-        border: solid green;
-    }
-
-    #sites-box {
-        border: solid blue;
-    }
-
+    #studies-box,
+    #sites-box,
     #subjects-box {
-        border: solid magenta;
+        border: solid $primary;
+        overflow-y: auto;
+    }
+
+    #studies-box:focus-within,
+    #sites-box:focus-within,
+    #subjects-box:focus-within {
+        border: heavy $accent;
     }
 
     #sites-box.filter-active,
@@ -3011,6 +3036,24 @@ class DashboardScreen(Screen[None]):
         column-span: 2;
     }
 
+    DashboardScreen.compact JobMonitor #job_split_pane {
+        layout: vertical;
+    }
+
+    DashboardScreen.compact JobMonitor #job_table {
+        min-height: 3;
+    }
+
+    DashboardScreen.compact JobMonitor #job_detail_panel {
+        border-left: none;
+        border-top: solid $primary;
+    }
+
+    DashboardScreen.compact JobMonitor #job_detail_panel:focus {
+        border-left: none;
+        border-top: double $accent;
+    }
+
     #truncation-notice {
         display: none;
         height: 1;
@@ -3030,7 +3073,6 @@ class DashboardScreen(Screen[None]):
     .pane-placeholder {
         display: none;
         height: auto;
-        max-height: 3;
         padding: 0 1;
         color: $text-muted;
     }
@@ -3040,6 +3082,8 @@ class DashboardScreen(Screen[None]):
     }
 
     .pane-placeholder.error {
+        height: auto;
+        overflow-y: auto;
         background: $error 20%;
         color: $text;
         text-style: bold;
@@ -3088,22 +3132,28 @@ class DashboardScreen(Screen[None]):
         border: none;
     }
 
-    DashboardScreen.high-contrast #studies-box {
-        border: heavy white;
-        background: black;
-        color: white;
-    }
-
-    DashboardScreen.high-contrast #sites-box {
-        border: heavy white;
-        background: black;
-        color: white;
-    }
-
+    DashboardScreen.high-contrast #studies-box,
+    DashboardScreen.high-contrast #sites-box,
     DashboardScreen.high-contrast #subjects-box {
         border: heavy white;
         background: black;
         color: white;
+    }
+
+    DashboardScreen.high-contrast #studies-box:focus-within,
+    DashboardScreen.high-contrast #sites-box:focus-within,
+    DashboardScreen.high-contrast #subjects-box:focus-within {
+        border: double white;
+    }
+
+    DashboardScreen.high-contrast.compact JobMonitor #job_detail_panel {
+        border-left: none;
+        border-top: heavy white;
+    }
+
+    DashboardScreen.high-contrast.compact JobMonitor #job_detail_panel:focus {
+        border-left: none;
+        border-top: double white;
     }
 
     DashboardScreen.high-contrast #bottom-pane {
@@ -3414,6 +3464,13 @@ class DashboardScreen(Screen[None]):
 
     def sync_pane_placeholder(self, widget: Any) -> None:
         """Render explicit unselected, loading, empty, or error placeholder text for a pane."""
+        studies_empty = False
+        if isinstance(widget, (SiteList, SubjectTable)) and self.selected_study_key is None:
+            with contextlib.suppress(Exception):
+                studies_empty = (
+                    getattr(self.query_one(StudyList), "pane_state", "unselected") == "empty"
+                )
+
         if isinstance(widget, StudyList):
             placeholder_id = "#studies-placeholder"
             entity_label = "Studies"
@@ -3422,12 +3479,20 @@ class DashboardScreen(Screen[None]):
         elif isinstance(widget, SiteList):
             placeholder_id = "#sites-placeholder"
             entity_label = "Sites"
-            unselected_text = "Press Enter or Space on a Study to load Sites and Subjects"
+            unselected_text = (
+                "No Studies available."
+                if studies_empty
+                else "Press Enter or Space on a Study to load Sites and Subjects"
+            )
             empty_text = "No Sites found for this Study."
         elif isinstance(widget, SubjectTable):
             placeholder_id = "#subjects-placeholder"
             entity_label = "Subjects"
-            unselected_text = "Press Enter or Space on a Study to load Sites and Subjects"
+            unselected_text = (
+                "No Studies available."
+                if studies_empty
+                else "Press Enter or Space on a Study to load Sites and Subjects"
+            )
             empty_text = (
                 "No Subjects found matching the Site filter."
                 if widget.current_site_id is not None
@@ -3462,6 +3527,13 @@ class DashboardScreen(Screen[None]):
                 placeholder.update(unselected_text)
                 placeholder.add_class("visible")
                 placeholder.remove_class("error")
+
+        if isinstance(widget, StudyList) and self.selected_study_key is None:
+            for dependent_cls in (SiteList, SubjectTable):
+                with contextlib.suppress(Exception):
+                    dependent = self.query_one(dependent_cls)
+                    if getattr(dependent, "pane_state", "unselected") == "unselected":
+                        self.sync_pane_placeholder(dependent)
 
     def sync_container_chrome(self) -> None:
         """Coordinate container ``border_title`` filter badges and ``border_subtitle`` notices."""
@@ -3585,8 +3657,8 @@ class DashboardScreen(Screen[None]):
         job_monitor.set_study(study_key)
 
     def _sync_compact_layout(self, width: int) -> None:
-        """Toggle compact 2-column grid layout when terminal width drops below 100."""
-        self.set_class(width < 100, "compact")
+        """Toggle compact 2-column grid layout when terminal width drops below 120."""
+        self.set_class(width < 120, "compact")
 
     def on_resize(self, event: Resize) -> None:
         """Reflow dashboard grid responsively when terminal dimensions change.
@@ -3965,6 +4037,8 @@ class ImednetTuiApp(App[None]):
         del parameters
         if action in self._SINGLE_KEY_ACTIONS and isinstance(self.focused, Input):
             return False
+        if action == "toggle_dark" and self.high_contrast_enabled:
+            return False
         if action == "load_all":
             screen = self._get_dashboard()
             return screen is not None and screen.has_truncated_views()
@@ -4003,6 +4077,8 @@ class ImednetTuiApp(App[None]):
             if isinstance(screen, DashboardScreen):
                 screen.set_class(self.high_contrast_enabled, "high-contrast")
         self._rerender_job_monitors()
+        with contextlib.suppress(Exception):
+            self.refresh_bindings()
 
     def on_mount(self) -> None:
         """Configure application title, contrast mode, and dashboard screen on mount."""
@@ -4049,9 +4125,8 @@ class ImednetTuiApp(App[None]):
             jobs_tab_active = screen.query_one("#bottom-pane", TabbedContent).active == "jobs-tab"
         if jobs_tab_active:
             if isinstance(self.focused, Input) and self.focused.id == "batch_id_input":
-                self.focused.value = ""
                 with contextlib.suppress(Exception):
-                    screen.query_one("#job_table", JobTable).focus()
+                    screen.query_one(JobMonitor).cancel_batch_input()
                 return
             with contextlib.suppress(Exception):
                 detail_was_focused = isinstance(self.focused, JobDetailPanel)
