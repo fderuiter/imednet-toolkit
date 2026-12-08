@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import errno
 import io
 import json
@@ -21,7 +22,11 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
-from .terminal import is_json_output_mode, supports_ansi_color, supports_live_status
+from .terminal import (
+    is_machine_output_mode,
+    supports_ansi_color,
+    supports_live_status,
+)
 
 if TYPE_CHECKING:
     from imednet.utils.job_poller import JobStatusEvent
@@ -397,6 +402,7 @@ class Status:
         self._lock = threading.Lock()
         self._interactive = False
         self._entered = False
+        self._cleared = False
         self._frames: Sequence[str] = _SPINNER_FRAMES
         self._lines_rendered: int = 1
         self._announce_non_interactive = announce_non_interactive
@@ -435,7 +441,7 @@ class Status:
         if self._interactive and self._entered:
             self._render_frame()
             return
-        if is_json_output_mode():
+        if is_machine_output_mode():
             return
         stream = self.console.stream
         try:
@@ -448,43 +454,45 @@ class Status:
         stream = self.console.stream
         try:
             with self._lock:
+                if self._stop_event.is_set() or self._cleared:
+                    return
                 current_msg = self._msg
-            if not supports_ansi_color(stream):
-                current_msg = _SGR_REGEX.sub("", current_msg)
-            elapsed = time.monotonic() - self._start_time
-            has_timer = bool(re.search(r"\(\d+\.?\d*s\)", current_msg))
-            timer_suffix = "" if has_timer else f" ({elapsed:.1f}s)"
+                if not supports_ansi_color(stream):
+                    current_msg = _SGR_REGEX.sub("", current_msg)
+                elapsed = time.monotonic() - self._start_time
+                has_timer = bool(re.search(r"\(\d+\.?\d*s\)", current_msg))
+                timer_suffix = "" if has_timer else f" ({elapsed:.1f}s)"
 
-            frame = self._frames[frame_idx % len(self._frames)]
-            content = f"{frame} {current_msg}{timer_suffix}"
-
-            cols = self.console.width
-            if cols > 0:
-                max_width = max(1, cols - 1)
-                content = _truncate_visible(content, max_width)
-
-            clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
-            line = f"{clear_seq}{content}"
-
-            vis_len = _display_width(_ANSI_REGEX.sub("", content))
-            lines_by_width = max(1, (vis_len + cols - 1) // cols) if cols > 0 else 1
-            lines_by_newlines = content.count("\n") + 1
-            self._lines_rendered = max(lines_by_width, lines_by_newlines)
-
-            try:
-                stream.write(line)
-                stream.flush()
-            except UnicodeEncodeError:
-                self._frames = _ASCII_SPINNER_FRAMES
                 frame = self._frames[frame_idx % len(self._frames)]
                 content = f"{frame} {current_msg}{timer_suffix}"
+
+                cols = self.console.width
                 if cols > 0:
                     max_width = max(1, cols - 1)
                     content = _truncate_visible(content, max_width)
+
                 clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
                 line = f"{clear_seq}{content}"
-                stream.write(line)
-                stream.flush()
+
+                vis_len = _display_width(_ANSI_REGEX.sub("", content))
+                lines_by_width = max(1, (vis_len + cols - 1) // cols) if cols > 0 else 1
+                lines_by_newlines = content.count("\n") + 1
+                self._lines_rendered = max(lines_by_width, lines_by_newlines)
+
+                try:
+                    stream.write(line)
+                    stream.flush()
+                except UnicodeEncodeError:
+                    self._frames = _ASCII_SPINNER_FRAMES
+                    frame = self._frames[frame_idx % len(self._frames)]
+                    content = f"{frame} {current_msg}{timer_suffix}"
+                    if cols > 0:
+                        max_width = max(1, cols - 1)
+                        content = _truncate_visible(content, max_width)
+                    clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
+                    line = f"{clear_seq}{content}"
+                    stream.write(line)
+                    stream.flush()
         except (BrokenPipeError, OSError, ValueError):
             pass
 
@@ -499,11 +507,14 @@ class Status:
     def __enter__(self) -> Status:
         """Enter the status context and begin live rendering or static output."""
         self._entered = True
+        self._cleared = False
+        self._lines_rendered = 1
         self._start_time = time.monotonic()
         self._interactive = self.console.is_interactive()
         stream = self.console.stream
 
         if self._interactive:
+            self.console._register_status(self)
             try:
                 stream.write(_CURSOR_HIDE)
                 stream.flush()
@@ -513,14 +524,14 @@ class Status:
             self._thread = threading.Thread(target=self._run_spinner, daemon=True)
             self._thread.start()
         else:
-            is_json_mode = is_json_output_mode()
+            is_machine_mode = is_machine_output_mode()
 
             is_string_io = (
                 isinstance(stream, io.StringIO) or stream.__class__.__name__ == "StringIO"
             )
             is_test_captured = stream is sys.stderr and is_string_io
 
-            if self._announce_non_interactive and not is_json_mode and not is_test_captured:
+            if self._announce_non_interactive and not is_machine_mode and not is_test_captured:
                 try:
                     clean_msg = _ANSI_REGEX.sub("", self._msg)
                     print(clean_msg, file=stream, flush=True)
@@ -529,13 +540,20 @@ class Status:
 
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit the status context, stop spinner rendering, and restore cursor."""
+    def stop_and_clear(self) -> None:
+        """Stop spinner rendering, clear rendered lines, and restore cursor (idempotent)."""
         self._entered = False
-        if self._interactive:
-            self._stop_event.set()
-            if self._thread and self._thread.is_alive():
-                self._thread.join(timeout=1.0)
+        self.console._unregister_status(self)
+        if not self._interactive:
+            return
+        self._stop_event.set()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        with self._lock:
+            if self._cleared:
+                return
+            self._cleared = True
             stream = self.console.stream
             try:
                 clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
@@ -543,6 +561,10 @@ class Status:
                 stream.flush()
             except (BrokenPipeError, OSError, ValueError):
                 pass
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit the status context, stop spinner rendering, and restore cursor."""
+        self.stop_and_clear()
 
 
 class Console:
@@ -557,6 +579,36 @@ class Console:
         """
         self._stream = stream
         self._width = width
+        self._status_lock = threading.Lock()
+        self._active_statuses: list[Status] = []
+
+    def _register_status(self, status: Status) -> None:
+        with self._status_lock:
+            if status not in self._active_statuses:
+                self._active_statuses.append(status)
+
+    def _unregister_status(self, status: Status) -> None:
+        with self._status_lock:
+            if status in self._active_statuses:
+                self._active_statuses.remove(status)
+
+    @property
+    def active_status(self) -> Status | None:
+        """Return the most recently entered active interactive Status, if any."""
+        with self._status_lock:
+            return self._active_statuses[-1] if self._active_statuses else None
+
+    def clear_active_status(self, stream: Any = None) -> None:
+        """Stop and clear any active interactive status spinners writing to ``stream``."""
+        with self._status_lock:
+            if stream is None:
+                targets = list(reversed(self._active_statuses))
+            else:
+                targets = [
+                    st for st in reversed(self._active_statuses) if st.console.stream is stream
+                ]
+        for st in targets:
+            st.stop_and_clear()
 
     @property
     def stream(self) -> Any:
@@ -815,6 +867,81 @@ def _project_item_to_row(
     return {k: getattr(item, k, None) for k in field_keys}
 
 
+def _dump_csv_row(item: Any, fields: list[str] | None = None) -> dict[str, Any]:
+    """Convert an item to a flat dict row suitable for RFC 4180 CSV emission."""
+    from imednet.utils.serialization import flatten
+
+    if fields:
+        if isinstance(item, dict):
+            return {k: item.get(k) for k in fields}
+        return {k: getattr(item, k, None) for k in fields}
+    if isinstance(item, BaseModel):
+        try:
+            row: dict[str, Any] = item.model_dump(by_alias=True, warnings=False)
+        except TypeError:
+            row = item.model_dump(by_alias=True)
+    elif hasattr(item, "model_dump"):
+        try:
+            row = dict(item.model_dump(by_alias=True, warnings=False))
+        except TypeError:
+            row = dict(item.model_dump(by_alias=True))
+    elif isinstance(item, dict):
+        row = dict(item)
+    else:
+        return {"value": item}
+
+    for rec_key in ("recordData", "record_data"):
+        rec_val = row.get(rec_key)
+        if isinstance(rec_val, dict):
+            row.pop(rec_key)
+            flat_rec = flatten(rec_val)
+            for var_key, var_val in flat_rec.items():
+                target_key = f"recordData.{var_key}" if var_key in row else var_key
+                row[target_key] = var_val
+            break
+    return row
+
+
+def emit_csv(
+    items: Sequence[Any],
+    fields: list[str] | None = None,
+    *,
+    mask_phi: bool = True,
+) -> None:
+    """Emit PHI-masked, formula-sanitized RFC 4180 CSV rows to stdout."""
+    if not items:
+        return
+
+    from imednet.utils import sanitize_csv_formula
+    from imednet.utils.security import global_sensitivity_registry, mask_clinical_phi
+
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        row = _dump_csv_row(item, fields=fields)
+        if mask_phi:
+            row = mask_clinical_phi(row, registry=global_sensitivity_registry)
+        sanitized: dict[str, Any] = {}
+        for key, value in row.items():
+            if isinstance(value, (dict, list)):
+                serialized: Any = json.dumps(value, default=str)
+            elif isinstance(value, (datetime, date)):
+                serialized = value.isoformat()
+            elif isinstance(value, Enum):
+                serialized = value.value
+            else:
+                serialized = value
+            sanitized[key] = sanitize_csv_formula(serialized)
+        rows.append(sanitized)
+
+    fieldnames = list(fields) if fields else list(dict.fromkeys(k for row in rows for k in row))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    if write_stdout(buf.getvalue(), end=""):
+        flush_stdout()
+
+
 def display_list(
     items: Sequence[Any],
     label: str,
@@ -829,13 +956,17 @@ def display_list(
     on_load_all: Callable[[], Any] | None = None,
     entity_kind: str | None = None,
     drain_on_fallback: bool = True,
+    mask_phi: bool = True,
 ) -> None:
-    """Display a human table or one versioned JSON response without progress text."""
+    """Display a human table, RFC 4180 CSV, or one versioned JSON response without progress text."""
     from .args import resolve_output_format
 
-    resolved_format = resolve_output_format(output_format)
+    resolved_format = resolve_output_format(output_format, allow_csv=True)
     if resolved_format == "json":
         emit_json(items, label.replace(" ", "_"))
+        return
+    if resolved_format == "csv":
+        emit_csv(items, fields=fields, mask_phi=mask_phi)
         return
     if resolved_format != "table":
         raise ValueError("Unsupported output format")
@@ -966,6 +1097,7 @@ def print_error(
     - Strips ANSI escape sequences when writing to non-interactive (non-tty) streams.
     """
     target = sys.stderr if file is None else file
+    console.clear_active_status(target)
     try:
         formatted = sep.join(str(obj) for obj in objects)
         if not supports_ansi_color(target):

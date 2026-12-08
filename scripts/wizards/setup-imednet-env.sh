@@ -83,17 +83,40 @@ open_url() {
   fi
 }
 
+# _is_non_interactive_env returns 0 when IMEDNET_NON_INTERACTIVE is truthy.
+_is_non_interactive_env() {
+  case "${IMEDNET_NON_INTERACTIVE:-}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# require_interactive_tty aborts before mutating .env when stdin is not a TTY
+# or when IMEDNET_NON_INTERACTIVE is enabled.
+require_interactive_tty() {
+  if _is_non_interactive_env; then
+    printf 'Error: Interactive setup wizard cannot run when IMEDNET_NON_INTERACTIVE=%s.\n' "${IMEDNET_NON_INTERACTIVE}" >&2
+    exit 1
+  fi
+  if [[ ! -t 0 ]]; then
+    printf 'Error: Interactive TTY required on stdin (refusing to run with closed or redirected stdin).\n' >&2
+    exit 1
+  fi
+}
+
 # pause "msg" waits for the human to confirm they've done the manual part.
 pause() {
+  require_interactive_tty
   printf '  %s%s%s ' "$DIM" "${1:-Press Enter to continue}" "$RESET"
-  read -r _ || true
+  read -r _ || exit 1
 }
 
 # confirm "question" is a y/N gate; returns success on yes.
 confirm() {
+  require_interactive_tty
   local reply=""
   printf '  %s? %s [y/N] ' "$YELLOW" "$1"
-  read -r reply || true
+  read -r reply || exit 1
   [[ "$reply" =~ ^[Yy] ]]
 }
 
@@ -107,6 +130,7 @@ _existing() {
 # ask KEY "Prompt" reads a value into $KEY. Offers the existing .env value as
 # a default on re-runs (Enter keeps it). Visible input (non-secret).
 ask() {
+  require_interactive_tty
   local key="$1" prompt="$2" current input
   current=$(_existing "$key" || true)
   if [[ -n "$current" ]]; then
@@ -114,13 +138,14 @@ ask() {
   else
     printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
   fi
-  read -r input || true
+  read -r input || exit 1
   [[ -z "$input" && -n "$current" ]] && input="$current"
   printf -v "$key" '%s' "$input"
 }
 
 # ask_secret KEY "Prompt" is like ask, but input is hidden.
 ask_secret() {
+  require_interactive_tty
   local key="$1" prompt="$2" current input
   current=$(_existing "$key" || true)
   if [[ -n "$current" ]]; then
@@ -128,7 +153,7 @@ ask_secret() {
   else
     printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
   fi
-  read -rs input || true
+  read -rs input || exit 1
   printf '\n'
   [[ -z "$input" && -n "$current" ]] && input="$current"
   printf -v "$key" '%s' "$input"
@@ -195,6 +220,7 @@ finish() {
 
 TOTAL_STAGES=6
 
+require_interactive_tty
 banner "iMedNet EDC Environment & Developer Workspace Setup"
 
 # ── Stage 1: Tooling & PATH Verification ──────────────────────────────────
@@ -332,26 +358,51 @@ if [[ -z "$IMEDNET_BASE_URL" ]]; then
 fi
 write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
 
-step "Opening your EDC portal in the browser..."
-open_url "$IMEDNET_BASE_URL"
-pause "Log in to the EDC portal, then press Enter..."
+say "Choose how you want to authenticate:"
+say "  1) API Key & Security Key (default)"
+say "  2) OIDC Bearer Token (IMEDNET_OIDC_TOKEN)"
+say "  3) Offline Simulation Mode (IMEDNET_SIMULATION_MODE=true)"
+ask IMEDNET_AUTH_MODE "Select authentication mode [1/2/3, default 1]:"
+IMEDNET_AUTH_MODE="${IMEDNET_AUTH_MODE:-1}"
 
-say "Retrieve your API credentials from your iMedNet EDC account."
-step "In the EDC portal, navigate to User Profile / Settings → API Access."
-step "Copy the API Key and Security Key."
-note "Per repository rules, keys are entered masked and stored only in git-ignored .env."
-ask_secret IMEDNET_API_KEY "Paste your IMEDNET_API_KEY:"
-write_env IMEDNET_API_KEY "$IMEDNET_API_KEY"
-ask_secret IMEDNET_SECURITY_KEY "Paste your IMEDNET_SECURITY_KEY:"
-write_env IMEDNET_SECURITY_KEY "$IMEDNET_SECURITY_KEY"
+case "$IMEDNET_AUTH_MODE" in
+  3|[Ss][Ii][Mm]|[Ss][Ii][Mm][Uu][Ll][Aa][Tt][Ii][Oo][Nn])
+    say "Configuring offline simulation mode (no live API credentials required)."
+    write_env IMEDNET_SIMULATION_MODE "true"
+    ;;
+  2|[Oo][Ii][Dd][Cc])
+    write_env IMEDNET_SIMULATION_MODE "false"
+    say "Provide your OIDC bearer token for iMedNet API authentication."
+    note "Per repository rules, tokens are entered masked and stored only in git-ignored .env."
+    ask_secret IMEDNET_OIDC_TOKEN "Paste your IMEDNET_OIDC_TOKEN:"
+    write_env IMEDNET_OIDC_TOKEN "$IMEDNET_OIDC_TOKEN"
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+      if confirm "Sync this OIDC token to GitHub Actions secrets via gh?"; then
+        set_secret IMEDNET_OIDC_TOKEN "$IMEDNET_OIDC_TOKEN"
+        set_var IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+      fi
+    fi
+    ;;
+  *)
+    write_env IMEDNET_SIMULATION_MODE "false"
+    say "Retrieve your API credentials from your iMedNet EDC account."
+    step "In the EDC portal, navigate to User Profile / Settings → API Access."
+    step "Copy the API Key and Security Key."
+    note "Per repository rules, keys are entered masked and stored only in git-ignored .env."
+    ask_secret IMEDNET_API_KEY "Paste your IMEDNET_API_KEY:"
+    write_env IMEDNET_API_KEY "$IMEDNET_API_KEY"
+    ask_secret IMEDNET_SECURITY_KEY "Paste your IMEDNET_SECURITY_KEY:"
+    write_env IMEDNET_SECURITY_KEY "$IMEDNET_SECURITY_KEY"
 
-if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  if confirm "Sync these credentials to GitHub Actions secrets via gh?"; then
-    set_secret IMEDNET_API_KEY "$IMEDNET_API_KEY"
-    set_secret IMEDNET_SECURITY_KEY "$IMEDNET_SECURITY_KEY"
-    set_var IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
-  fi
-fi
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+      if confirm "Sync these credentials to GitHub Actions secrets via gh?"; then
+        set_secret IMEDNET_API_KEY "$IMEDNET_API_KEY"
+        set_secret IMEDNET_SECURITY_KEY "$IMEDNET_SECURITY_KEY"
+        set_var IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+      fi
+    fi
+    ;;
+esac
 
 # ── Stage 5: Study Configuration & Safety Guardrails ──────────────────────
 stage "Study Configuration & Safety Guardrails"
@@ -380,11 +431,18 @@ fi
 stage "SDK Self-Test & Verification"
 say "Verifying that your .env file can be loaded by the SDK..."
 
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
 if command -v uv >/dev/null 2>&1; then
-  uv run python -c "from imednet.config import load_config; cfg = load_config(); print('  ✓ Config loaded successfully. Base URL:', cfg.base_url)" || warn "Could not run python check via uv. Run 'uv sync --locked --all-packages --all-extras' to install dependencies."
+  uv run python -c "from imednet.config import load_config; cfg = load_config(); print('  ✓ Config loaded successfully. Base URL:', cfg.base_url)" || warn "Could not verify SDK config via uv. Check your credentials in $ENV_FILE or run 'uv sync --locked --all-packages --all-extras'."
   uv run imednet --help >/dev/null 2>&1 && say "  ✓ imednet CLI is installed and accessible." || true
 elif command -v python >/dev/null 2>&1; then
-  python -c "from imednet.config import load_config; cfg = load_config(); print('  ✓ Config loaded successfully. Base URL:', cfg.base_url)" || warn "Could not run python check. Ensure virtual environment is activated."
+  python -c "from imednet.config import load_config; cfg = load_config(); print('  ✓ Config loaded successfully. Base URL:', cfg.base_url)" || warn "Could not verify SDK config. Check your credentials in $ENV_FILE or ensure your virtual environment is activated."
 fi
 
 say ""

@@ -6,6 +6,9 @@ import argparse
 import asyncio
 import logging
 import os
+import select
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -1706,6 +1709,185 @@ async def test_pilot_sync_simulation_sdk_selection_logs_refresh_and_contrast() -
         assert imednet_logger.level == logging.WARNING
     finally:
         imednet_logger.setLevel(saved_level)
+
+
+@pytest.mark.asyncio
+async def test_pilot_sync_simulation_sdk_batch_launch_warnings_and_refresh() -> None:
+    """Sync ImednetSDK --batch launch, #batch_id_input warnings, and 'r' refresh never deadlock."""
+    imednet_logger = logging.getLogger("imednet")
+    tui_logger = logging.getLogger("imednet_tui")
+    saved_imednet_level = imednet_logger.level
+    saved_tui_level = tui_logger.level
+
+    async def _exercise() -> None:
+        with ImednetSDK(simulation_mode=True) as sdk:
+            app = ImednetTuiApp(
+                sdk,
+                study_key="DEMO-STUDY",
+                batch_ids=["BATCH", "MISSING-BATCH"],
+            )
+            async with app.run_test(size=(100, 30)) as pilot:
+                await _settle(pilot)
+                assert isinstance(app.screen, DashboardScreen)
+                dashboard = app.screen
+                job_monitor = dashboard.query_one(JobMonitor)
+                assert dashboard.selected_study_key == "DEMO-STUDY"
+                assert job_monitor.current_study_key == "DEMO-STUDY"
+
+                # Submit invalid and missing batch IDs through #batch_id_input to trigger
+                # main-loop warnings concurrently with worker-thread HTTP RequestMonitor logs.
+                batch_input = dashboard.query_one("#batch_id_input", Input)
+                batch_input.focus()
+                await pilot.pause()
+                batch_input.value = "../bad-segment"
+                await pilot.press("enter")
+                await _settle(pilot)
+
+                batch_input.value = "MISSING-INPUT-BATCH"
+                await pilot.press("enter")
+                await _settle(pilot)
+
+                # Exit input focus and trigger full study/job refresh via 'r'
+                await pilot.press("escape")
+                await pilot.pause()
+                await pilot.press("r")
+                await _settle(pilot)
+
+                log_text = "\n".join(str(line) for line in dashboard.log_viewer.lines)
+                assert "http_request" in log_text
+                assert "not found" in log_text.lower() or "invalid" in log_text.lower()
+
+    try:
+        await asyncio.wait_for(_exercise(), timeout=15.0)
+    finally:
+        imednet_logger.setLevel(saved_imednet_level)
+        tui_logger.setLevel(saved_tui_level)
+
+
+@pytest.mark.asyncio
+async def test_textual_log_handler_cross_thread_sanitization_detach_and_closed_loop() -> None:
+    """Worker-thread log records sanitize before delivery and safely ignore detached/closed state."""
+    from imednet.spi.utils import SensitivityRegistry
+
+    loop = asyncio.get_running_loop()
+    app_thread_id = threading.get_ident()
+
+    reg_study_a = SensitivityRegistry()
+    reg_study_a.add_sensitive_key("customSecretField")
+    reg_study_b = SensitivityRegistry()
+    active_reg = reg_study_a
+
+    class _FakeAttachedWidget(LogViewer):
+        def __init__(self) -> None:
+            super().__init__()
+            self._attached = True
+            self.written: list[str] = []
+
+        @property
+        def is_attached(self) -> bool:  # type: ignore[override]
+            return self._attached
+
+    widget = _FakeAttachedWidget()
+    recorded: list[str] = []
+
+    def _capture_write_lines(self: Any, lines: Any, scroll_end: Any = None) -> Any:
+        recorded.extend(str(line) for line in lines)
+        return self
+
+    handler = TextualLogHandler(
+        widget,
+        registry_resolver=lambda: active_reg,
+        loop=loop,
+        app_thread_id=app_thread_id,
+    )
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    with patch.object(tui_app_mod.Log, "write_lines", _capture_write_lines):
+        # Emit from a worker thread while Study A (masking customSecretField) is active,
+        # then switch to Study B before the event loop runs the scheduled callback.
+        done = threading.Event()
+
+        def _worker_log() -> None:
+            rec = logging.LogRecord(
+                name="imednet.test",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="payload customSecretField=TOP-SECRET-123",
+                args=(),
+                exc_info=None,
+            )
+            handler.emit(rec)
+            done.set()
+
+        worker = threading.Thread(target=_worker_log)
+        worker.start()
+        assert done.wait(timeout=5.0)
+        worker.join(timeout=5.0)
+
+        # Switch active registry before event loop drains call_soon_threadsafe
+        active_reg = reg_study_b
+        await asyncio.sleep(0)
+
+        assert len(recorded) == 1
+        assert "TOP-SECRET-123" not in recorded[0]
+        assert "***MASKED***" in recorded[0]
+
+        # Detached widget ignores scheduled delivery
+        widget._attached = False
+        done.clear()
+        worker2 = threading.Thread(target=_worker_log)
+        worker2.start()
+        assert done.wait(timeout=5.0)
+        worker2.join(timeout=5.0)
+        await asyncio.sleep(0)
+        assert len(recorded) == 1
+
+    # Closed loop does not raise RuntimeError
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    closed_handler = TextualLogHandler(
+        widget,
+        registry_resolver=lambda: reg_study_a,
+        loop=closed_loop,
+        app_thread_id=app_thread_id,
+    )
+    closed_errors: list[BaseException] = []
+
+    def _worker_closed() -> None:
+        try:
+            rec = logging.LogRecord(
+                name="imednet.test",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="after close",
+                args=(),
+                exc_info=None,
+            )
+            closed_handler.emit(rec)
+        except BaseException as exc:  # pragma: no cover
+            closed_errors.append(exc)
+
+    worker3 = threading.Thread(target=_worker_closed)
+    worker3.start()
+    worker3.join(timeout=5.0)
+    assert closed_errors == []
+
+    # DashboardScreen.active_phi_registry skips query_one on worker threads
+    with ImednetSDK(simulation_mode=True) as sdk:
+        screen = DashboardScreen(sdk, initial_study_key="DEMO-STUDY")
+        screen._app_thread_id = app_thread_id
+        with patch.object(screen, "query_one", side_effect=AssertionError("must not query_one")):
+            worker_reg: list[Any] = []
+
+            def _worker_registry() -> None:
+                worker_reg.append(screen.active_phi_registry())
+
+            t_reg = threading.Thread(target=_worker_registry)
+            t_reg.start()
+            t_reg.join(timeout=5.0)
+            assert len(worker_reg) == 1
 
 
 @pytest.mark.asyncio
@@ -5772,3 +5954,82 @@ async def test_study_key_legibility_site_filter_markers_and_footer_gating_across
         bottom_pane.active = "logs-tab"
         await pilot.pause()
         assert app.check_action("handle_escape", ()) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX PTY test requires pty module")
+def test_posix_pty_imednet_tui_batch_exits_cleanly_on_q() -> None:
+    """Launching `imednet tui --simulation --batch` in a real POSIX PTY exits 0 on 'q'."""
+    import pty
+
+    master_fd, slave_fd = pty.openpty()
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLUMNS"] = "100"
+    env["LINES"] = "30"
+    env.pop("CI", None)
+    env.pop("IMEDNET_NO_INTERACTIVE", None)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from imednet.cli import app; app(sys.argv[1:])",
+            "tui",
+            "--simulation",
+            "--study",
+            "DEMO-STUDY",
+            "--batch",
+            "BATCH",
+            "--batch",
+            "MISSING-BATCH",
+        ],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    try:
+        output_chunks: list[bytes] = []
+        deadline = time.monotonic() + 12.0
+        quit_sent_at: float | None = None
+        first_output_at: float | None = None
+
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if chunk:
+                    output_chunks.append(chunk)
+                    if first_output_at is None:
+                        first_output_at = time.monotonic()
+
+            now = time.monotonic()
+            if (
+                first_output_at is not None
+                and quit_sent_at is None
+                and now - first_output_at >= 0.8
+            ):
+                os.write(master_fd, b"q")
+                quit_sent_at = now
+            elif quit_sent_at is not None and now - quit_sent_at >= 1.5:
+                os.write(master_fd, b"q")
+                quit_sent_at = now
+
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            pytest.fail(
+                "imednet tui --simulation --batch deadlocked in POSIX PTY and required SIGKILL"
+            )
+
+        assert proc.returncode == 0
+    finally:
+        os.close(master_fd)
