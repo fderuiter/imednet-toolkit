@@ -11,12 +11,8 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-from imednet.datadict import load_from_api, load_from_cdisc_odm, load_from_csv, load_from_redcap
-from imednet.datadict.loaders.api import can_load_from_api
-from imednet.datadict.loaders.redcap import detect_imednet_standalone_csv_kind
-from imednet.datadict.models import DataDictionary
 from imednet.errors import (
     ApiError,
     AuthenticationError,
@@ -29,7 +25,6 @@ from imednet.errors import (
     ValidationError,
 )
 from imednet.models.jobs import Job, JobStatus
-from imednet.sdk import ImednetSDK
 from imednet.utils.batch_coordinator import (
     DEFAULT_BATCH_CHUNK_SIZE,
     BatchSubmissionSummary,
@@ -67,6 +62,10 @@ from .args import add_output_format, add_simulation_arg, resolve_output_format
 from .context import fetching_status
 from .output import display_list, emit_json, format_job_progress, print_error
 from .terminal import is_json_output_mode, is_non_interactive, is_tty, supports_live_status
+
+if TYPE_CHECKING:
+    from imednet.datadict.models import DataDictionary
+    from imednet.sdk import ImednetSDK
 
 _WRITE_RESOURCE_LABELS: dict[str, str] = {
     "records_create": "record submission jobs",
@@ -225,6 +224,8 @@ def _reject_standalone_imednet_csv(path: Path) -> None:
     headers = next(reader, None)
     if headers is None:
         return
+    from imednet.datadict.loaders.redcap import detect_imednet_standalone_csv_kind
+
     standalone_kind = detect_imednet_standalone_csv_kind(headers)
     if standalone_kind is not None:
         raise ValueError(
@@ -245,19 +246,29 @@ def load_offline_schema(
     if not path.exists():
         raise ValueError(f"Schema path not found: '{schema_source}'")
     if path.is_dir():
+        from imednet.datadict import load_from_csv
+
         return load_from_csv(path, study_key=eff_study_key, strict=strict)
     suffix = path.suffix.lower()
     if suffix == ".zip":
+        from imednet.datadict import load_from_csv
+
         return load_from_csv(path, study_key=eff_study_key, strict=strict)
     if suffix == ".json":
+        from imednet.datadict.models import DataDictionary
+
         dd = DataDictionary.model_validate_json(path.read_text(encoding="utf-8"))
         if eff_study_key:
             dd.metadata.studyKey = eff_study_key
         return dd
     if suffix == ".xml":
+        from imednet.datadict import load_from_cdisc_odm
+
         return load_from_cdisc_odm(path, study_key=eff_study_key, strict=strict)
     if suffix == ".csv":
         _reject_standalone_imednet_csv(path)
+        from imednet.datadict import load_from_redcap
+
         return load_from_redcap(path, study_key=eff_study_key, strict=strict)
     raise ValueError(
         f"Unsupported schema file format '{path.suffix}'. "
@@ -274,8 +285,12 @@ def resolve_cli_schema(
 ) -> ValidationSchemaProtocol | None:
     """Resolve ``--schema`` from disk or live study API variables."""
     if not schema_source:
-        if dry_run and can_load_from_api(sdk):
-            return load_from_api(sdk, study_key)
+        if dry_run:
+            from imednet.datadict import load_from_api
+            from imednet.datadict.loaders.api import can_load_from_api
+
+            if can_load_from_api(sdk):
+                return load_from_api(sdk, study_key)
         return None
     if schema_source.strip().lower() == "api":
         cache = SchemaCache()

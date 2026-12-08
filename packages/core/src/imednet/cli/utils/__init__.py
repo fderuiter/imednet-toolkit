@@ -21,8 +21,6 @@ from .args import (
     resolve_output_format,
     resolve_study_key,
 )
-from .commands import get_model_value, register_list_command
-from .context import fetching_status, get_sdk, simulation_mode_context
 from .output import (
     _HC_STATUS_COLOR_MAP,
     _STATUS_COLOR_MAP,
@@ -54,10 +52,23 @@ from .terminal import (
     supports_interactive_stdin,
     supports_live_status,
 )
-from .write_helpers import load_offline_schema, parse_email_notify, resolve_cli_schema
 
 if TYPE_CHECKING:
+    from .commands import get_model_value, register_list_command
+    from .context import fetching_status, get_sdk, simulation_mode_context
     from .grid import InteractiveDataGrid, is_interactive_terminal, run_interactive_grid
+    from .write_helpers import load_offline_schema, parse_email_notify, resolve_cli_schema
+
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "fetching_status": (".context", "fetching_status"),
+    "get_model_value": (".commands", "get_model_value"),
+    "get_sdk": (".context", "get_sdk"),
+    "load_offline_schema": (".write_helpers", "load_offline_schema"),
+    "parse_email_notify": (".write_helpers", "parse_email_notify"),
+    "register_list_command": (".commands", "register_list_command"),
+    "resolve_cli_schema": (".write_helpers", "resolve_cli_schema"),
+    "simulation_mode_context": (".context", "simulation_mode_context"),
+}
 
 __all__ = [
     "NON_INTERACTIVE_ENV",
@@ -116,31 +127,41 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily load interactive grid symbols so standard CLI startup avoids importing curses."""
-    if name == "grid":
-        import importlib
-        import sys
+if not TYPE_CHECKING:
 
-        mod = sys.modules.get(f"{__name__}.grid")
-        if mod is None:
-            mod = importlib.import_module(".grid", __name__)
-        globals().pop("grid", None)
-        return mod
-    if name in ("InteractiveDataGrid", "is_interactive_terminal", "run_interactive_grid"):
-        try:
+    def __getattr__(name: str) -> Any:
+        """Lazily load heavy CLI utility helpers so startup avoids importing SDK/curses/pandas."""
+        if name in _LAZY_ATTRS:
             import importlib
 
-            grid_mod = importlib.import_module(".grid", __name__)
+            mod_name, attr_name = _LAZY_ATTRS[name]
+            mod = importlib.import_module(mod_name, __name__)  # nosem
+            val = getattr(mod, attr_name)
+            globals()[name] = val
+            return val
+        if name == "grid":
+            import importlib
+            import sys
+
+            mod = sys.modules.get(f"{__name__}.grid")
+            if mod is None:
+                mod = importlib.import_module(".grid", __name__)
             globals().pop("grid", None)
-            return getattr(grid_mod, name)
-        except (ImportError, AttributeError):
-            if name == "is_interactive_terminal":
-                return lambda: False
-            if name == "run_interactive_grid":
-                return lambda *args, **kwargs: False
-            raise
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+            return mod
+        if name in ("InteractiveDataGrid", "is_interactive_terminal", "run_interactive_grid"):
+            try:
+                import importlib
+
+                grid_mod = importlib.import_module(".grid", __name__)
+                globals().pop("grid", None)
+                return getattr(grid_mod, name)
+            except (ImportError, AttributeError):
+                if name == "is_interactive_terminal":
+                    return lambda: False
+                if name == "run_interactive_grid":
+                    return lambda *args, **kwargs: False
+                raise
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

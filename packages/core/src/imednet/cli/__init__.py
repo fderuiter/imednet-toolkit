@@ -11,18 +11,8 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
-from .decorators import _redact_secrets, cli_execution_guard, with_sdk
-from .utils import (
-    NON_INTERACTIVE_ENV,
-    OUTPUT_FORMAT_ENV,
-    SIMULATION_MODE_ENV,
-    add_high_contrast,
-    add_no_interactive,
-    add_simulation_arg,
-    get_sdk,
-    parse_filter_args,
-    parse_record_data_filter,
-)
+from .utils.args import add_high_contrast, add_no_interactive, add_simulation_arg
+from .utils.terminal import NON_INTERACTIVE_ENV, OUTPUT_FORMAT_ENV, SIMULATION_MODE_ENV
 
 if TYPE_CHECKING:
     from ..integrations import SinkConfig
@@ -38,6 +28,9 @@ if TYPE_CHECKING:
         export_to_sql,
         export_to_sql_by_form,
     )
+    from .decorators import with_sdk
+    from .utils.args import parse_filter_args, parse_record_data_filter
+    from .utils.context import get_sdk
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "SinkConfig": ("imednet.integrations.sink_base", "SinkConfig"),
@@ -51,6 +44,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "export_to_parquet": ("imednet.integrations.export", "export_to_parquet"),
     "export_to_sql": ("imednet.integrations.export", "export_to_sql"),
     "export_to_sql_by_form": ("imednet.integrations.export", "export_to_sql_by_form"),
+    "get_sdk": ("imednet.cli.utils.context", "get_sdk"),
+    "parse_filter_args": ("imednet.cli.utils.args", "parse_filter_args"),
+    "parse_record_data_filter": ("imednet.cli.utils.args", "parse_record_data_filter"),
+    "with_sdk": ("imednet.cli.decorators", "with_sdk"),
 }
 
 for _lazy_name in _LAZY_ATTRS:
@@ -244,6 +241,8 @@ def _populate_subparsers(
             plugin_setup(subparsers)
             registered_plugins.add(entry_point.name)
         except Exception as e:
+            from .decorators import _redact_secrets
+
             print(
                 f"Warning: Failed to load CLI plugin '{entry_point.name}': {_redact_secrets(str(e))}",
                 file=sys.stderr,
@@ -426,6 +425,8 @@ def app(args: list[str] | None = None) -> None:
             "csv",
         }:
             os.environ[OUTPUT_FORMAT_ENV] = effective_env_format.strip().lower()
+
+        from .decorators import cli_execution_guard
 
         with cli_execution_guard():
             if hasattr(parsed, "func"):
