@@ -2819,165 +2819,184 @@ def validate_record_entry(
         is_datadict_like = isinstance(forms_attr, Sequence) and not isinstance(
             schema, BaseSchemaCache
         )
-        if is_datadict_like or collect_errors:
-            form_keys: Iterable[str]
-            if isinstance(schema, BaseSchemaCache):
-                form_keys = schema.forms_for_study(eff_study_key) if eff_study_key else schema.forms
-            elif isinstance(forms_attr, Sequence):
-                form_keys = [
-                    str(getattr(f, "form_key", None) or getattr(f, "formKey", ""))
-                    for f in forms_attr
-                    if getattr(f, "form_key", None) or getattr(f, "formKey", None)
-                ]
-            else:
-                form_keys = ()
+        form_keys: Iterable[str]
+        if isinstance(schema, BaseSchemaCache):
+            form_keys = schema.forms_for_study(eff_study_key) if eff_study_key else schema.forms
+        elif isinstance(forms_attr, Sequence):
+            form_keys = [
+                str(getattr(f, "form_key", None) or getattr(f, "formKey", ""))
+                for f in forms_attr
+                if getattr(f, "form_key", None) or getattr(f, "formKey", None)
+            ]
+        else:
+            form_keys = ()
 
-            known_vars: dict[str, list[Any]] = {}
-            for candidate_fk in form_keys:
-                f_vars = (
-                    schema.variables_for_form(candidate_fk, study_key=eff_study_key)
-                    if isinstance(schema, BaseSchemaCache)
-                    else schema.variables_for_form(candidate_fk)
-                )
-                for v_name, v_obj in f_vars.items():
-                    known_vars.setdefault(v_name, []).append(v_obj)
+        known_vars: dict[str, list[Any]] = {}
+        for candidate_fk in form_keys:
+            f_vars = (
+                schema.variables_for_form(candidate_fk, study_key=eff_study_key)
+                if isinstance(schema, BaseSchemaCache)
+                else schema.variables_for_form(candidate_fk)
+            )
+            for v_name, v_obj in f_vars.items():
+                known_vars.setdefault(v_name, []).append(v_obj)
 
-            if known_vars:
-                multi_choice_known_vars: dict[str, Any] = {}
-                multi_choice_candidates: dict[str, list[Any]] = {}
-                for v_name, v_list in known_vars.items():
-                    mc_list = [
-                        vo
-                        for vo in v_list
-                        if _normalize_variable_type_key(_effective_variable_type(vo))
-                        in _MULTI_CHOICE_TYPE_KEYS
-                    ]
-                    if mc_list:
-                        multi_choice_known_vars[v_name] = mc_list[0]
-                        multi_choice_candidates[v_name] = mc_list
+        multi_choice_known_vars: dict[str, Any] = {}
+        multi_choice_candidates: dict[str, list[Any]] = {}
+        for v_name, v_list in known_vars.items():
+            mc_list = [
+                vo
+                for vo in v_list
+                if _normalize_variable_type_key(_effective_variable_type(vo))
+                in _MULTI_CHOICE_TYPE_KEYS
+            ]
+            if mc_list:
+                multi_choice_known_vars[v_name] = mc_list[0]
+                multi_choice_candidates[v_name] = mc_list
 
-                formless_errors: list[RecordValidationIssue] = []
-                for var_name, var_val in raw_data.items():
-                    candidates = known_vars.get(var_name)
-                    if not candidates:
-                        resolved_ind = _resolve_multiselect_indicator(
-                            var_name, multi_choice_known_vars
+        formless_errors: list[RecordValidationIssue] = []
+        for var_name, var_val in raw_data.items():
+            candidates = known_vars.get(var_name)
+            resolved_ind = (
+                None
+                if candidates
+                else _resolve_multiselect_indicator(var_name, multi_choice_known_vars)
+            )
+            if _contains_masked_sentinel(var_val):
+                shown_var = var_name
+                if resolved_ind is not None:
+                    p_name, _, p_suffix = resolved_ind
+                    if p_suffix and (
+                        global_sensitivity_registry.is_sensitive(var_name)
+                        or global_sensitivity_registry.is_sensitive(p_name)
+                    ):
+                        shown_var = f"{p_name}___{MASKED_SENTINEL}"
+                elif "___" in var_name:
+                    p_name, _, p_suffix = var_name.rpartition("___")
+                    if (
+                        p_name
+                        and p_suffix
+                        and (
+                            global_sensitivity_registry.is_sensitive(var_name)
+                            or global_sensitivity_registry.is_sensitive(p_name)
                         )
-                        if resolved_ind is None:
-                            msg = f"Unknown variable {var_name}"
-                            if not collect_errors:
-                                raise ValidationError(msg)
-                            formless_errors.append(
-                                RecordValidationIssue(
-                                    record_index=record_index,
-                                    form_key=None,
-                                    variable_name=var_name,
-                                    message=msg,
-                                    rule_id="unknown_variable",
-                                )
-                            )
-                            continue
-
-                        parent_name, _, suffix = resolved_ind
-                        is_sens = global_sensitivity_registry.is_sensitive(
-                            var_name
-                        ) or global_sensitivity_registry.is_sensitive(parent_name)
-                        shown_ind_name = (
-                            f"{parent_name}___{MASKED_SENTINEL}" if is_sens and suffix else var_name
-                        )
-                        if _contains_masked_sentinel(var_val):
-                            phi_msg = (
-                                f"Variable '{shown_ind_name}' contains masked PHI sentinel "
-                                f"'{MASKED_SENTINEL}'"
-                            )
-                            if not collect_errors:
-                                raise ValidationError(phi_msg)
-                            formless_errors.append(
-                                RecordValidationIssue(
-                                    record_index=record_index,
-                                    form_key=None,
-                                    variable_name=shown_ind_name,
-                                    message=phi_msg,
-                                    rule_id="masked_phi",
-                                )
-                            )
-                            continue
-                        if var_val is not None and var_val != "":
-                            try:
-                                _validate_checkbox_indicator_value(var_val)
-                            except ValidationError as exc:
-                                if not collect_errors:
-                                    raise
-                                formless_errors.append(
-                                    RecordValidationIssue(
-                                        record_index=record_index,
-                                        form_key=None,
-                                        variable_name=shown_ind_name,
-                                        message=str(exc),
-                                        rule_id="invalid_type",
-                                    )
-                                )
-                        if is_datadict_like:
-                            allowed_choices: list[str] = []
-                            seen_choices: set[str] = set()
-                            for cand in multi_choice_candidates.get(parent_name, ()):
-                                for ch in extract_variable_constraints(cand).choices:
-                                    if ch not in seen_choices:
-                                        seen_choices.add(ch)
-                                        allowed_choices.append(ch)
-                            if not suffix or suffix not in seen_choices:
-                                shown_suffix = MASKED_SENTINEL if is_sens else suffix
-                                choice_msg = (
-                                    f"Invalid choice '{shown_suffix}' for variable "
-                                    f"'{shown_ind_name}'. Allowed values: {allowed_choices}"
-                                )
-                                if not collect_errors:
-                                    raise ValidationError(choice_msg)
-                                formless_errors.append(
-                                    RecordValidationIssue(
-                                        record_index=record_index,
-                                        form_key=None,
-                                        variable_name=shown_ind_name,
-                                        message=choice_msg,
-                                        rule_id="choice",
-                                    )
-                                )
-                        continue
-                    if not _is_empty_value(var_val):
-                        distinct_types = {
-                            _normalize_variable_type_key(_effective_variable_type(vo))
-                            for vo in candidates
-                        }
-                        distinct_types.discard("")
-                        if len(distinct_types) == 1:
-                            vtype = _effective_variable_type(candidates[0])
-                            try:
-                                _check_type(vtype, var_val, name=var_name)
-                            except ValidationError as exc:
-                                if not collect_errors:
-                                    raise
-                                formless_errors.append(
-                                    RecordValidationIssue(
-                                        record_index=record_index,
-                                        form_key=None,
-                                        variable_name=var_name,
-                                        message=str(exc),
-                                        rule_id="invalid_type",
-                                    )
-                                )
-                if formless_errors:
-                    formless_warnings: list[RecordValidationIssue] = []
-                    if not schema_enforces_required(schema, study_key=eff_study_key):
-                        _append_unverified_schema_warning(
-                            formless_warnings, schema, record_index=record_index
-                        )
-                    return BatchValidationReport(
-                        total_records=1,
-                        valid_records=0,
-                        invalid_records=1,
-                        errors=formless_errors,
-                        warnings=formless_warnings,
+                    ):
+                        shown_var = f"{p_name}___{MASKED_SENTINEL}"
+                phi_msg = f"Variable '{shown_var}' contains masked PHI sentinel '{MASKED_SENTINEL}'"
+                if not collect_errors:
+                    raise ValidationError(phi_msg)
+                formless_errors.append(
+                    RecordValidationIssue(
+                        record_index=record_index,
+                        form_key=None,
+                        variable_name=shown_var,
+                        message=phi_msg,
+                        rule_id="masked_phi",
                     )
+                )
+                continue
+
+            if not known_vars:
+                continue
+
+            if not candidates:
+                if resolved_ind is None:
+                    msg = f"Unknown variable {var_name}"
+                    if not collect_errors:
+                        raise ValidationError(msg)
+                    formless_errors.append(
+                        RecordValidationIssue(
+                            record_index=record_index,
+                            form_key=None,
+                            variable_name=var_name,
+                            message=msg,
+                            rule_id="unknown_variable",
+                        )
+                    )
+                    continue
+
+                parent_name, _, suffix = resolved_ind
+                is_sens = global_sensitivity_registry.is_sensitive(
+                    var_name
+                ) or global_sensitivity_registry.is_sensitive(parent_name)
+                shown_ind_name = (
+                    f"{parent_name}___{MASKED_SENTINEL}" if is_sens and suffix else var_name
+                )
+                if var_val is not None and var_val != "":
+                    try:
+                        _validate_checkbox_indicator_value(var_val)
+                    except ValidationError as exc:
+                        if not collect_errors:
+                            raise
+                        formless_errors.append(
+                            RecordValidationIssue(
+                                record_index=record_index,
+                                form_key=None,
+                                variable_name=shown_ind_name,
+                                message=str(exc),
+                                rule_id="invalid_type",
+                            )
+                        )
+                if is_datadict_like:
+                    allowed_choices: list[str] = []
+                    seen_choices: set[str] = set()
+                    for cand in multi_choice_candidates.get(parent_name, ()):
+                        for ch in extract_variable_constraints(cand).choices:
+                            if ch not in seen_choices:
+                                seen_choices.add(ch)
+                                allowed_choices.append(ch)
+                    if not suffix or suffix not in seen_choices:
+                        shown_suffix = MASKED_SENTINEL if is_sens else suffix
+                        choice_msg = (
+                            f"Invalid choice '{shown_suffix}' for variable "
+                            f"'{shown_ind_name}'. Allowed values: {allowed_choices}"
+                        )
+                        if not collect_errors:
+                            raise ValidationError(choice_msg)
+                        formless_errors.append(
+                            RecordValidationIssue(
+                                record_index=record_index,
+                                form_key=None,
+                                variable_name=shown_ind_name,
+                                message=choice_msg,
+                                rule_id="choice",
+                            )
+                        )
+                continue
+            if not _is_empty_value(var_val):
+                distinct_types = {
+                    _normalize_variable_type_key(_effective_variable_type(vo)) for vo in candidates
+                }
+                distinct_types.discard("")
+                if len(distinct_types) == 1:
+                    vtype = _effective_variable_type(candidates[0])
+                    try:
+                        _check_type(vtype, var_val, name=var_name)
+                    except ValidationError as exc:
+                        if not collect_errors:
+                            raise
+                        formless_errors.append(
+                            RecordValidationIssue(
+                                record_index=record_index,
+                                form_key=None,
+                                variable_name=var_name,
+                                message=str(exc),
+                                rule_id="invalid_type",
+                            )
+                        )
+        if formless_errors:
+            formless_warnings: list[RecordValidationIssue] = []
+            if not schema_enforces_required(schema, study_key=eff_study_key):
+                _append_unverified_schema_warning(
+                    formless_warnings, schema, record_index=record_index
+                )
+            return BatchValidationReport(
+                total_records=1,
+                valid_records=0,
+                invalid_records=1,
+                errors=formless_errors,
+                warnings=formless_warnings,
+            )
 
     if collect_errors:
         entry_warnings: list[RecordValidationIssue] = []
@@ -3078,8 +3097,15 @@ class BaseSchemaValidator(_ValidatorMixin, Generic[_TClient]):
         if form_key:
             return form_key, not self.schema._has_form(form_key, study_key=study_key)
         _, fid = _extract_form_ref(record)
-        if fid is not None and not isinstance(fid, bool):
-            return None, True
+        if fid is not None:
+            return None, not isinstance(fid, bool)
+        if _has_existing_record_target(record):
+            if study_key is not None:
+                refreshed: set[str] = getattr(self.schema, "_refreshed_studies", None) or set()
+                if study_key not in refreshed and not self.schema.forms_for_study(study_key):
+                    return None, True
+            elif not self.schema.forms:
+                return None, True
         return None, False
 
 
@@ -3141,23 +3167,15 @@ class SchemaValidator(BaseSchemaValidator["ImednetFacade"]):
             if isinstance(record, Mapping)
             else normalize_record_payload_item(record)
         )
-        form_key, needs_refresh = self._needs_refresh(rec_dict, study_key=study_key)
+        _, needs_refresh = self._needs_refresh(rec_dict, study_key=study_key)
         if needs_refresh:
             self.refresh(study_key)
-            if form_key is None:
-                form_key = self._resolve_form_key(rec_dict, study_key=study_key)
-        if form_key is None:
-            _, fid = _extract_form_ref(rec_dict)
-            if fid is not None:
-                raise ValidationError(f"Unknown form ID {fid}")
-        if form_key:
-            validate_record_data(
-                self.schema,
-                form_key,
-                rec_dict.get("recordData", rec_dict.get("data", {})),
-                study_key=study_key,
-                allow_disabled_form=_has_existing_record_target(rec_dict),
-            )
+        validate_record_entry(
+            self.schema,
+            rec_dict,
+            study_key=study_key,
+            collect_errors=False,
+        )
 
     @overload
     def validate_batch(
@@ -3260,23 +3278,15 @@ class AsyncSchemaValidator(BaseSchemaValidator["AsyncImednetFacade"]):
             if isinstance(record, Mapping)
             else normalize_record_payload_item(record)
         )
-        form_key, needs_refresh = self._needs_refresh(rec_dict, study_key=study_key)
+        _, needs_refresh = self._needs_refresh(rec_dict, study_key=study_key)
         if needs_refresh:
             await self.refresh(study_key)
-            if form_key is None:
-                form_key = self._resolve_form_key(rec_dict, study_key=study_key)
-        if form_key is None:
-            _, fid = _extract_form_ref(rec_dict)
-            if fid is not None:
-                raise ValidationError(f"Unknown form ID {fid}")
-        if form_key:
-            validate_record_data(
-                self.schema,
-                form_key,
-                rec_dict.get("recordData", rec_dict.get("data", {})),
-                study_key=study_key,
-                allow_disabled_form=_has_existing_record_target(rec_dict),
-            )
+        validate_record_entry(
+            self.schema,
+            rec_dict,
+            study_key=study_key,
+            collect_errors=False,
+        )
 
     @overload
     async def validate_batch(

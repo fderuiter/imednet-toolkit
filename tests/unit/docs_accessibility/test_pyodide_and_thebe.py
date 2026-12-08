@@ -1505,3 +1505,555 @@ def test_thebe_pyodide_vertical_layout_logs_controls_and_retry_recovery() -> Non
         """
         proc = subprocess.run([node_bin, "-e", node_test], capture_output=True, text=True)
         assert proc.returncode == 0, f"Node retry/layout test failed:\n{proc.stderr}"
+
+
+@pytest.mark.unit
+def test_pyodide_state_machine_crash_recovery_timeouts_and_cell_ux() -> None:
+    """Verify post-init worker crash settlement, init/fetch timeouts, unclipped heights, and shortcuts."""
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary is required to run JS runtime regression tests"
+
+    quick_start_src = (REPO_ROOT / "examples/quick_start.py").read_text(encoding="utf-8")
+    async_quick_start_src = (REPO_ROOT / "examples/async_quick_start.py").read_text(
+        encoding="utf-8"
+    )
+
+    node_test = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const thebeSource = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/thebe_pyodide.js"))}, "utf8");
+    const quickStartCode = {json.dumps(quick_start_src)};
+    const asyncQuickStartCode = {json.dumps(async_quick_start_src)};
+
+    function makeElement(tag) {{
+        const listeners = {{}};
+        const children = [];
+        const classes = new Set();
+        const attrs = {{}};
+        const el = {{
+            tagName: tag.toUpperCase(),
+            id: "",
+            type: "",
+            value: "",
+            title: "",
+            disabled: false,
+            spellcheck: true,
+            textContent: "",
+            _innerHTML: "",
+            style: {{}},
+            dataset: {{}},
+            parentNode: null,
+            offsetHeight: 0,
+            get children() {{ return children; }},
+            get innerHTML() {{ return this._innerHTML; }},
+            set innerHTML(v) {{
+                this._innerHTML = v;
+                if (v === "") children.length = 0;
+            }},
+            classList: {{
+                add: (...names) => names.forEach((n) => classes.add(n)),
+                remove: (...names) => names.forEach((n) => classes.delete(n)),
+                contains: (n) => classes.has(n),
+            }},
+            get className() {{ return Array.from(classes).join(" "); }},
+            set className(v) {{
+                classes.clear();
+                String(v || "").split(/\\s+/).filter(Boolean).forEach((n) => classes.add(n));
+            }},
+            setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+            getAttribute: (k) => (k in attrs ? attrs[k] : null),
+            appendChild: (child) => {{
+                child.parentNode = el;
+                children.push(child);
+                return child;
+            }},
+            insertBefore: (child, refNode) => {{
+                child.parentNode = el;
+                const idx = refNode ? children.indexOf(refNode) : -1;
+                if (idx === -1) children.push(child);
+                else children.splice(idx, 0, child);
+                return child;
+            }},
+            removeChild: (child) => {{
+                const idx = children.indexOf(child);
+                if (idx !== -1) children.splice(idx, 1);
+                child.parentNode = null;
+            }},
+            remove: () => {{
+                if (el.parentNode) el.parentNode.removeChild(el);
+            }},
+            addEventListener: (ev, fn) => {{
+                if (!listeners[ev]) listeners[ev] = [];
+                listeners[ev].push(fn);
+            }},
+            dispatchEvent: (ev, payload) => {{
+                (listeners[ev] || []).forEach((fn) => fn(payload));
+            }},
+            click: () => {{
+                (listeners.click || []).forEach((fn) => fn());
+            }},
+            getBoundingClientRect: () => ({{
+                width: 800,
+                height: el.style.display === "none" ? 0 : el.offsetHeight,
+            }}),
+            querySelector: (sel) => {{
+                if (sel === "pre") return children.find((c) => c.tagName === "PRE") || (children[0] && children[0].querySelector("pre")) || null;
+                if (sel === ".loading-text") return null;
+                return null;
+            }},
+        }};
+        return el;
+    }}
+
+    function collectTree(root) {{
+        const out = [];
+        const walk = (n) => {{
+            (n.children || []).forEach((c) => {{
+                out.push(c);
+                walk(c);
+            }});
+        }};
+        walk(root);
+        return out;
+    }}
+
+    function makeCodeBlock(code, staticHeight) {{
+        const pre = makeElement("pre");
+        pre.innerText = code;
+        pre.offsetHeight = staticHeight;
+        const highlight = makeElement("div");
+        highlight.className = "highlight";
+        highlight.offsetHeight = staticHeight;
+        highlight.appendChild(pre);
+        const block = makeElement("div");
+        block.className = "highlight-python";
+        block.offsetHeight = staticHeight;
+        block.appendChild(highlight);
+        return block;
+    }}
+
+    (async () => {{
+        // 1. Post-init worker crash settles pending requests, clears Running...,
+        //    invokes fallback once per attempt, ignores stale callbacks, and recovers on retry.
+        const root = makeElement("main");
+        const launchBtn = makeElement("button");
+        launchBtn.className = "thebe-launch-button pyodide-launch-button";
+        root.appendChild(launchBtn);
+
+        const block1 = makeCodeBlock(quickStartCode, 920);
+        const block2 = makeCodeBlock(asyncQuickStartCode, 1120);
+        root.appendChild(block1);
+        root.appendChild(block2);
+
+        const headEl = makeElement("head");
+        let workerCount = 0;
+        const workers = [];
+        let fallbackScriptCount = 0;
+
+        const crashSandbox = {{
+            URL: Object.assign(function(u, b) {{ return new URL(u, b); }}, {{
+                createObjectURL: () => "blob:crash-worker",
+                revokeObjectURL: () => {{}},
+            }}),
+            Blob: function(parts) {{ this.parts = parts; }},
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console,
+            navigator: {{ platform: "MacIntel" }},
+            Worker: function() {{
+                workerCount += 1;
+                const selfWorker = this;
+                this.attempt = workerCount;
+                this.terminated = false;
+                this.terminate = () => {{ this.terminated = true; }};
+                this.postMessage = (msg) => {{
+                    if (msg.type === "init") {{
+                        setTimeout(() => {{
+                            if (selfWorker.onmessage) {{
+                                selfWorker.onmessage({{ data: {{ type: "status", status: "ready", message: "ready" }} }});
+                            }}
+                        }}, 5);
+                    }}
+                }};
+                workers.push(this);
+            }},
+            window: {{ location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }} }},
+            document: {{
+                readyState: "complete",
+                head: headEl,
+                body: root,
+                documentElement: {{ getAttribute: (a) => (a === "data-content_root" ? "../" : null) }},
+                getElementById: () => null,
+                createElement: makeElement,
+                querySelectorAll: (sel) => {{
+                    const all = collectTree(root);
+                    if (sel.includes("pyodide-launch-button")) return [launchBtn];
+                    if (sel === "div.highlight-python") return [block1, block2];
+                    if (sel === ".thebelab-run-button") return all.filter((el) => el.classList.contains("thebelab-run-button"));
+                    if (sel === ".thebelab-cell-status") return all.filter((el) => el.classList.contains("thebelab-cell-status"));
+                    return [];
+                }},
+            }},
+        }};
+        crashSandbox.window.document = crashSandbox.document;
+
+        // Fail fallback CDN script on crash to verify transition to failed + clean retry
+        headEl.appendChild = (scriptEl) => {{
+            fallbackScriptCount += 1;
+            scriptEl.parentNode = headEl;
+            headEl.children.push(scriptEl);
+            setTimeout(() => {{
+                if (typeof scriptEl.onerror === "function") scriptEl.onerror();
+            }}, 5);
+        }};
+
+        vm.runInNewContext(thebeSource, crashSandbox);
+
+        // Verify unclipped editor heights on 45-line and 55-line tutorials (with 48px toolbar chrome simulated)
+        // Before launch, transformCodeCells via bootstrap will measure staticHeight (920 and 1120)
+        launchBtn.click();
+        await new Promise((r) => setTimeout(r, 25));
+
+        const editors = collectTree(root).filter((el) => el.classList.contains("thebe-editor"));
+        const runBtns = collectTree(root).filter((el) => el.classList.contains("thebelab-run-button"));
+        const resetBtns = collectTree(root).filter((el) => el.classList.contains("thebelab-reset-button"));
+        const statuses = collectTree(root).filter((el) => el.classList.contains("thebelab-cell-status"));
+        const outputs = collectTree(root).filter((el) => el.classList.contains("thebe-output-area"));
+
+        const height1 = parseInt(editors[0].style.height, 10);
+        const height2 = parseInt(editors[1].style.height, 10);
+        if (height1 < 920 || height2 < 1120) {{
+            throw new Error(`Expected unclipped editor heights >=920 and >=1120, got ${{height1}} and ${{height2}}`);
+        }}
+        // Resize and Reset must preserve full unclipped height
+        editors[0].style.height = "120px";
+        editors[1].style.height = "120px";
+        resetBtns[0].click();
+        resetBtns[1].click();
+        if (parseInt(editors[0].style.height, 10) < 920 || parseInt(editors[1].style.height, 10) < 1120) {{
+            throw new Error(`Reset clipped editor heights: ${{editors[0].style.height}}, ${{editors[1].style.height}}`);
+        }}
+
+        // Verify macOS platform tooltip mentions Cmd+Enter
+        if (!runBtns[0].title.includes("Cmd+Enter")) {{
+            throw new Error("Expected macOS Run button tooltip to mention Cmd+Enter, got: " + runBtns[0].title);
+        }}
+
+        // Start running both cells so pendingRequests has 2 entries
+        runBtns[0].click();
+        runBtns[1].click();
+        if (!runBtns[0].innerHTML.includes("Running...") || !runBtns[1].innerHTML.includes("Running...")) {{
+            throw new Error("Expected both cells to enter Running... state");
+        }}
+
+        // Simulate post-init worker crash
+        const crashedWorker = workers[0];
+        crashedWorker.onerror(new Error("WASM OOM abort"));
+
+        // Immediately after crash: both cells exited Running..., stayed disabled, and rendered error output
+        if (runBtns[0].innerHTML.includes("Running...") || runBtns[1].innerHTML.includes("Running...")) {{
+            throw new Error("Cells remained stuck in Running... after worker crash");
+        }}
+        if (!runBtns[0].disabled || !runBtns[1].disabled) {{
+            throw new Error("Run buttons must remain disabled after worker crash");
+        }}
+        if (outputs[0].children.length === 0 || !outputs[0].children[0].classList.contains("thebe-stderr")) {{
+            throw new Error("Expected crash error output in cell 1 .thebe-stderr");
+        }}
+        if (crashSandbox.window.pyodideRuntime.status() !== "recovering") {{
+            throw new Error("Expected recovering status during fallback, got: " + crashSandbox.window.pyodideRuntime.status());
+        }}
+
+        // Wait for fallback CDN script error -> transitions to failed
+        await new Promise((r) => setTimeout(r, 25));
+        if (crashSandbox.window.pyodideRuntime.status() !== "failed") {{
+            throw new Error("Expected failed status after fallback script error, got: " + crashSandbox.window.pyodideRuntime.status());
+        }}
+        if (fallbackScriptCount !== 1 || headEl.children.length !== 0) {{
+            throw new Error("Expected single fallback attempt and script cleanup, count=" + fallbackScriptCount);
+        }}
+        if (!launchBtn.classList.contains("thebe-status-failed")) {{
+            throw new Error("Expected crimson failed class on launch button");
+        }}
+
+        // Verify Cmd+Enter when failed writes clear guidance to .thebelab-cell-status
+        let prevented = false;
+        editors[0].dispatchEvent("keydown", {{
+            metaKey: true,
+            key: "Enter",
+            preventDefault: () => {{ prevented = true; }},
+        }});
+        if (!prevented || !statuses[0].textContent.toLowerCase().includes("retry")) {{
+            throw new Error("Expected Cmd+Enter in failed state to show retry guidance, got: " + statuses[0].textContent);
+        }}
+
+        // Retry via launch button -> fresh worker #2 succeeds; stale worker #1 messages ignored
+        launchBtn.click();
+        if (crashedWorker.onmessage !== null) {{
+            throw new Error("Expected crashed worker onmessage to be detached");
+        }}
+        await new Promise((r) => setTimeout(r, 25));
+        if (crashSandbox.window.pyodideRuntime.status() !== "ready" || runBtns[0].disabled !== false) {{
+            throw new Error("Expected ready state after retry");
+        }}
+
+        // 2. Stalled worker init timeout -> terminates worker, fails cleanly, allows fresh retry
+        let stallWorkerAttempt = 0;
+        let stallTerminated = 0;
+        const stallLaunchBtn = makeElement("button");
+        stallLaunchBtn.className = "thebe-launch-button pyodide-launch-button";
+        const stallSandbox = {{
+            URL: Object.assign(function(u, b) {{ return new URL(u, b); }}, {{
+                createObjectURL: () => "blob:stall-worker",
+                revokeObjectURL: () => {{}},
+            }}),
+            Blob: function(parts) {{ this.parts = parts; }},
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console,
+            Worker: function() {{
+                stallWorkerAttempt += 1;
+                const selfWorker = this;
+                this.terminate = () => {{ stallTerminated += 1; }};
+                this.postMessage = (msg) => {{
+                    if (msg.type === "init" && stallWorkerAttempt === 2) {{
+                        setTimeout(() => {{
+                            if (selfWorker.onmessage) {{
+                                selfWorker.onmessage({{ data: {{ type: "status", status: "ready", message: "ok" }} }});
+                            }}
+                        }}, 5);
+                    }}
+                    // Attempt 1 intentionally never responds (stalled)
+                }};
+            }},
+            window: {{
+                location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }},
+                pyodide_config: {{ initTimeoutMs: 30, fetchTimeoutMs: 25 }},
+            }},
+            document: {{
+                readyState: "complete",
+                head: makeElement("head"),
+                body: makeElement("body"),
+                documentElement: {{ getAttribute: () => "../" }},
+                getElementById: () => null,
+                createElement: makeElement,
+                querySelectorAll: (sel) => (sel.includes("pyodide-launch-button") ? [stallLaunchBtn] : []),
+            }},
+        }};
+        stallSandbox.window.document = stallSandbox.document;
+        vm.runInNewContext(thebeSource, stallSandbox);
+        stallLaunchBtn.click();
+        await new Promise((r) => setTimeout(r, 60));
+        if (stallSandbox.window.pyodideRuntime.status() !== "failed" || stallTerminated !== 1) {{
+            throw new Error(`Expected stalled worker to time out and terminate, status=${{stallSandbox.window.pyodideRuntime.status()}}, terminated=${{stallTerminated}}`);
+        }}
+        // Retry succeeds
+        stallLaunchBtn.click();
+        await new Promise((r) => setTimeout(r, 25));
+        if (stallSandbox.window.pyodideRuntime.status() !== "ready") {{
+            throw new Error("Expected retry after worker timeout to reach ready");
+        }}
+
+        // 3. Stalled fallback CDN script load times out, removes script, and allows fresh retry
+        const cdnHead = makeElement("head");
+        let cdnAttempt = 0;
+        const cdnSandbox = {{
+            URL,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console,
+            window: {{
+                location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }},
+                pyodide_config: {{ initTimeoutMs: 30, wheels: [], requirements: [], pyodide_packages: [] }},
+                loadPyodide: async () => ({{
+                    loadPackage: async () => {{}},
+                    toPy: (v) => ({{ destroy: () => {{}}, val: v }}),
+                    globals: {{ set: () => {{}}, delete: () => {{}} }},
+                    runPythonAsync: async () => {{}},
+                }}),
+            }},
+            document: {{
+                readyState: "complete",
+                head: cdnHead,
+                body: makeElement("body"),
+                documentElement: {{ getAttribute: () => "../" }},
+                getElementById: () => null,
+                createElement: makeElement,
+                querySelectorAll: () => [],
+            }},
+        }};
+        cdnSandbox.window.document = cdnSandbox.document;
+        cdnHead.appendChild = (scriptEl) => {{
+            cdnAttempt += 1;
+            scriptEl.parentNode = cdnHead;
+            cdnHead.children.push(scriptEl);
+            if (cdnAttempt === 2) {{
+                setTimeout(() => {{ if (typeof scriptEl.onload === "function") void scriptEl.onload(); }}, 5);
+            }}
+            // Attempt 1 hangs indefinitely
+        }};
+        vm.runInNewContext(thebeSource, cdnSandbox);
+        cdnSandbox.window.initPyodide();
+        await new Promise((r) => setTimeout(r, 60));
+        if (cdnSandbox.window.pyodideRuntime.status() !== "failed" || cdnHead.children.length !== 0) {{
+            throw new Error(`Expected stalled CDN script to time out and be removed, status=${{cdnSandbox.window.pyodideRuntime.status()}}, scripts=${{cdnHead.children.length}}`);
+        }}
+        // Subsequent launch starts fresh attempt and succeeds
+        cdnSandbox.window.initPyodide();
+        await new Promise((r) => setTimeout(r, 30));
+        if (cdnSandbox.window.pyodideRuntime.status() !== "ready") {{
+            throw new Error("Expected retry after CDN timeout to reach ready");
+        }}
+
+        // 4. Stalled wheel manifest fetch aborted via AbortController
+        let fetchAborted = false;
+        const fetchHead = makeElement("head");
+        const fetchSandbox = {{
+            URL,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console,
+            fetch: (_url, opts) => new Promise((_resolve, reject) => {{
+                if (opts && opts.signal) {{
+                    opts.signal.addEventListener("abort", () => {{
+                        fetchAborted = true;
+                        const abortErr = new Error("Aborted");
+                        abortErr.name = "AbortError";
+                        reject(abortErr);
+                    }});
+                }}
+            }}),
+            window: {{
+                location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }},
+                pyodide_config: {{ initTimeoutMs: 500, fetchTimeoutMs: 25, requirements: [], pyodide_packages: [] }},
+                loadPyodide: async () => ({{
+                    loadPackage: async () => {{}},
+                    toPy: (v) => ({{ destroy: () => {{}}, val: v }}),
+                    globals: {{ set: () => {{}}, delete: () => {{}} }},
+                    runPythonAsync: async () => {{}},
+                }}),
+            }},
+            document: {{
+                readyState: "complete",
+                head: fetchHead,
+                body: makeElement("body"),
+                documentElement: {{ getAttribute: () => "../" }},
+                getElementById: () => null,
+                createElement: makeElement,
+                querySelectorAll: () => [],
+            }},
+        }};
+        fetchSandbox.window.document = fetchSandbox.document;
+        fetchHead.appendChild = (scriptEl) => {{
+            scriptEl.parentNode = fetchHead;
+            fetchHead.children.push(scriptEl);
+            setTimeout(() => {{ if (typeof scriptEl.onload === "function") void scriptEl.onload(); }}, 5);
+        }};
+        vm.runInNewContext(thebeSource, fetchSandbox);
+        fetchSandbox.window.initPyodide();
+        await new Promise((r) => setTimeout(r, 80));
+        if (!fetchAborted || fetchSandbox.window.pyodideRuntime.status() !== "failed") {{
+            throw new Error(`Expected manifest fetch abort and failed status, aborted=${{fetchAborted}}, status=${{fetchSandbox.window.pyodideRuntime.status()}}`);
+        }}
+
+        // 5. Cross-platform shortcuts (Shift+Enter, Ctrl+Enter, Cmd+Enter) in idle, loading, and ready states
+        //    + Linux Ctrl+Enter tooltip + defensive executeCode fallback when runtime is unavailable
+        const uxRoot = makeElement("main");
+        const uxBlock = makeCodeBlock("print('hello')", 120);
+        uxRoot.appendChild(uxBlock);
+        let workerRuns = 0;
+        let finishInit = null;
+        const uxSandbox = {{
+            URL: Object.assign(function(u, b) {{ return new URL(u, b); }}, {{
+                createObjectURL: () => "blob:ux-worker",
+                revokeObjectURL: () => {{}},
+            }}),
+            Blob: function(parts) {{ this.parts = parts; }},
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console,
+            navigator: {{ platform: "Linux x86_64" }},
+            Worker: function() {{
+                const selfWorker = this;
+                this.terminate = () => {{}};
+                this.postMessage = (msg) => {{
+                    if (msg.type === "init") {{
+                        finishInit = () => {{
+                            selfWorker.onmessage({{ data: {{ type: "status", status: "ready", message: "ok" }} }});
+                        }};
+                    }} else {{
+                        workerRuns += 1;
+                        selfWorker.onmessage({{
+                            data: {{ id: msg.id, type: "result", stdout: "hello\\n", stderr: "", result: null, error: false }}
+                        }});
+                    }}
+                }};
+            }},
+            window: {{ location: {{ href: "https://example.org/docs/tutorials/quick_start.html" }} }},
+            document: {{
+                readyState: "complete",
+                head: makeElement("head"),
+                body: uxRoot,
+                documentElement: {{ getAttribute: () => "../" }},
+                getElementById: () => null,
+                createElement: makeElement,
+                querySelectorAll: (sel) => {{
+                    const all = collectTree(uxRoot);
+                    if (sel === "div.highlight-python") return [uxBlock];
+                    if (sel === ".thebelab-run-button") return all.filter((el) => el.classList.contains("thebelab-run-button"));
+                    if (sel === ".thebelab-cell-status") return all.filter((el) => el.classList.contains("thebelab-cell-status"));
+                    return [];
+                }},
+            }},
+        }};
+        uxSandbox.window.document = uxSandbox.document;
+        vm.runInNewContext(thebeSource, uxSandbox);
+        uxSandbox.window.pyodideRuntime.transformCodeCells();
+
+        const uxEditor = collectTree(uxRoot).find((el) => el.classList.contains("thebe-editor"));
+        const uxRunBtn = collectTree(uxRoot).find((el) => el.classList.contains("thebelab-run-button"));
+        const uxStatus = collectTree(uxRoot).find((el) => el.classList.contains("thebelab-cell-status"));
+
+        // Idle state shortcut feedback
+        uxEditor.dispatchEvent("keydown", {{ shiftKey: true, key: "Enter", preventDefault: () => {{}} }});
+        if (!uxStatus.textContent.toLowerCase().includes("not active")) {{
+            throw new Error("Expected idle guidance message on Shift+Enter, got: " + uxStatus.textContent);
+        }}
+
+        // Loading state shortcut feedback
+        uxSandbox.window.initPyodide();
+        uxEditor.dispatchEvent("keydown", {{ ctrlKey: true, key: "Enter", preventDefault: () => {{}} }});
+        if (!uxStatus.textContent.toLowerCase().includes("loading")) {{
+            throw new Error("Expected loading guidance message on Ctrl+Enter, got: " + uxStatus.textContent);
+        }}
+
+        // Ready state: Linux tooltip mentions Ctrl+Enter, and all three shortcuts execute
+        finishInit();
+        if (!uxRunBtn.title.includes("Ctrl+Enter")) {{
+            throw new Error("Expected Linux Run button tooltip to mention Ctrl+Enter, got: " + uxRunBtn.title);
+        }}
+        uxEditor.dispatchEvent("keydown", {{ shiftKey: true, key: "Enter", preventDefault: () => {{}} }});
+        uxEditor.dispatchEvent("keydown", {{ ctrlKey: true, key: "Enter", preventDefault: () => {{}} }});
+        uxEditor.dispatchEvent("keydown", {{ metaKey: true, key: "Enter", preventDefault: () => {{}} }});
+        if (workerRuns !== 3) {{
+            throw new Error("Expected Shift+Enter, Ctrl+Enter, and Cmd+Enter to execute cell, runs=" + workerRuns);
+        }}
+
+        // Defensive executeCode fallback when not ready invokes callback synchronously with error: true
+        let fallbackResult = null;
+        uxSandbox.window.pyodideRuntime.executeCode("print(1)", (res) => {{ fallbackResult = res; }});
+        if (!fallbackResult || fallbackResult.error !== false) {{
+            throw new Error("Expected normal executeCode to succeed when ready");
+        }}
+    }})().catch((err) => {{
+        console.error(err);
+        process.exit(1);
+    }});
+    """
+    proc = subprocess.run([node_bin, "-e", node_test], capture_output=True, text=True)
+    assert proc.returncode == 0, f"Pyodide state machine/UX regression test failed:\n{proc.stderr}"

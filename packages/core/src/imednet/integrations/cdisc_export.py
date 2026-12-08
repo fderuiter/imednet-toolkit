@@ -1077,14 +1077,14 @@ class _DatasetJsonSink(ExportSink):
             forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
             visits = _safe_fetch_sdk_items(self._sdk, self._study_key, "visits", "get_visits")
             variables = (
-                []
-                if effective_sdtm
-                else _safe_fetch_sdk_items(
+                _safe_fetch_sdk_items(
                     self._sdk,
                     self._study_key,
                     "variables",
                     "get_variables",
                 )
+                if (not effective_sdtm or self.config.mask_phi)
+                else []
             )
             effective_preserve_rec_id = should_preserve_sdtm_record_id(
                 self.config,

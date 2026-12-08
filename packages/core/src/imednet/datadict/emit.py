@@ -8,7 +8,7 @@ import re
 
 # Serialization only: this module never parses XML; defusedxml has no Element builder.
 import xml.etree.ElementTree as ET  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
@@ -1085,6 +1085,77 @@ def _iter_cdisc_identifier_tokens(*identifiers: str | None) -> list[str]:
     return tokens
 
 
+_TRUTHY_IDENTIFIER_TOKENS: frozenset[str] = frozenset({"y", "yes", "true", "1"})
+
+
+def _attr_or_key(obj: Any, *names: str) -> Any:
+    """Read the first non-None attribute or mapping key from *obj*."""
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        return None
+    for name in names:
+        val = getattr(obj, name, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _is_truthy_identifier_flag(value: Any) -> bool:
+    """Return True when an ODM/CDISC ``identifier`` attribute value is truthy."""
+    return value is True or (
+        isinstance(value, str) and value.strip().lower() in _TRUTHY_IDENTIFIER_TOKENS
+    )
+
+
+def _collect_cdisc_identifier_phi_keys(
+    *,
+    data_dictionary: DataDictionary | None = None,
+    data_dictionaries: Iterable[DataDictionary] = (),
+    variables: Iterable[Any] = (),
+) -> set[str]:
+    """Collect ``variableName`` and ``itemOID`` PHI keys for identifier-flagged variables."""
+    phi_keys: set[str] = set()
+
+    def _record_variable(raw_var: Any) -> None:
+        raw_extra = _attr_or_key(raw_var, "extraAttributes", "extra_attributes")
+        extra_map = raw_extra if isinstance(raw_extra, Mapping) else None
+        ident_flag = _attr_or_key(raw_var, "identifier")
+        if ident_flag is None and extra_map is not None:
+            ident_flag = extra_map.get("identifier")
+        if not _is_truthy_identifier_flag(ident_flag):
+            return
+        var_name = _attr_or_key(raw_var, "variableName", "variable_name", "name")
+        if isinstance(var_name, str) and var_name.strip():
+            phi_keys.add(var_name.strip())
+        item_oid = _attr_or_key(raw_var, "itemOID", "item_oid", "variableOid", "variable_oid")
+        if item_oid is None and extra_map is not None:
+            item_oid = extra_map.get("itemOID") or extra_map.get("item_oid")
+        if isinstance(item_oid, str) and item_oid.strip():
+            phi_keys.add(item_oid.strip())
+
+    dictionaries: list[DataDictionary] = list(data_dictionaries)
+    if data_dictionary is not None:
+        dictionaries.append(data_dictionary)
+
+    for dd_entry in dictionaries:
+        for form_entry in dd_entry.forms:
+            for var_entry in form_entry.variables:
+                _record_variable(var_entry)
+            for ig_entry in form_entry.itemGroups:
+                for var_entry in ig_entry.variables:
+                    _record_variable(var_entry)
+        for ref_ig_entry in dd_entry.referenceItemGroups:
+            for var_entry in ref_ig_entry.variables:
+                _record_variable(var_entry)
+
+    for raw_var in variables:
+        _record_variable(raw_var)
+
+    return phi_keys
+
+
 def _is_cdisc_identifier_sensitive(
     registry: SensitivityRegistry,
     *identifiers: str | None,
@@ -1260,6 +1331,7 @@ def _build_annotation_elem(
     pool_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
+    mask_comment: bool = False,
     registry: SensitivityRegistry,
 ) -> ET.Element:
     attribs: dict[str, str] = {"SeqNum": str(ann.seq_num)}
@@ -1283,9 +1355,12 @@ def _build_annotation_elem(
         if ann.sponsor_or_site:
             c_attribs["SponsorOrSite"] = ann.sponsor_or_site
         c_elem = ET.SubElement(ann_elem, f"{{{ODM_NS}}}Comment", c_attribs)
-        c_elem.text = (
-            _scrub_clinical_free_text(ann.comment, registry=registry) if mask_phi else ann.comment
-        )
+        if mask_phi and mask_comment:
+            c_elem.text = MASKED_SENTINEL
+        elif mask_phi:
+            c_elem.text = _scrub_clinical_free_text(ann.comment, registry=registry)
+        else:
+            c_elem.text = ann.comment
     for flg in ann.flags:
         f_elem = ET.SubElement(ann_elem, f"{{{ODM_NS}}}Flag")
         fv_elem = ET.SubElement(
@@ -1317,6 +1392,7 @@ def _build_item_data_elem(
     pool_audit_ids: set[str] | None = None,
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
+    sensitive_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1329,13 +1405,12 @@ def _build_item_data_elem(
         attribs["TransactionType"] = item.transaction_type
 
     var_name, var_label = item_meta_by_oid.get(item.item_oid, (item.item_oid, None))
-    raw_val = item.value
-    if (
+    is_sensitive_item = bool(
         mask_phi
-        and raw_val is not None
-        and not item.is_null
         and _is_cdisc_identifier_sensitive(registry, item.item_oid, var_name, label=var_label)
-    ):
+    )
+    raw_val = item.value
+    if is_sensitive_item and raw_val is not None and not item.is_null:
         raw_val = MASKED_SENTINEL
 
     if item.is_null or raw_val is None:
@@ -1401,6 +1476,8 @@ def _build_item_data_elem(
             resolved_ann_ref = item.annotation_id
         if resolved_ann_ref in valid_idrefs:
             attribs["AnnotationID"] = resolved_ann_ref
+            if is_sensitive_item and sensitive_ann_ids is not None:
+                sensitive_ann_ids.add(resolved_ann_ref)
 
     id_elem = ET.SubElement(parent, f"{{{ODM_NS}}}ItemData", attribs)
     if item.audit_record is not None:
@@ -1439,6 +1516,7 @@ def _build_item_data_elem(
             pool_ann_ids=pool_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
+            mask_comment=is_sensitive_item,
             registry=registry,
         )
     return id_elem
@@ -1457,6 +1535,7 @@ def _build_item_group_data_elem(
     pool_audit_ids: set[str] | None = None,
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
+    sensitive_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1523,6 +1602,7 @@ def _build_item_group_data_elem(
             pool_audit_ids=pool_audit_ids,
             pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
+            sensitive_ann_ids=sensitive_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1543,6 +1623,7 @@ def _build_form_data_elem(
     pool_audit_ids: set[str] | None = None,
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
+    sensitive_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1609,6 +1690,7 @@ def _build_form_data_elem(
             pool_audit_ids=pool_audit_ids,
             pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
+            sensitive_ann_ids=sensitive_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1628,6 +1710,7 @@ def _build_subject_data_elem(
     pool_audit_ids: set[str] | None = None,
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
+    sensitive_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1761,6 +1844,7 @@ def _build_subject_data_elem(
                 pool_audit_ids=pool_audit_ids,
                 pool_sig_ids=pool_sig_ids,
                 pool_ann_ids=pool_ann_ids,
+                sensitive_ann_ids=sensitive_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1785,6 +1869,7 @@ def _build_subject_data_elem(
                 pool_audit_ids=pool_audit_ids,
                 pool_sig_ids=pool_sig_ids,
                 pool_ann_ids=pool_ann_ids,
+                sensitive_ann_ids=sensitive_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1897,6 +1982,7 @@ def _build_reference_data_elem(
     pool_audit_ids: set[str] | None = None,
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
+    sensitive_ann_ids: set[str] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1908,6 +1994,7 @@ def _build_reference_data_elem(
             "MetaDataVersionOID": ref.metadata_version_oid,
         },
     )
+    active_sensitive_ann_ids = sensitive_ann_ids if sensitive_ann_ids is not None else set()
     for ig in ref.item_groups:
         _build_item_group_data_elem(
             ref_elem,
@@ -1921,6 +2008,7 @@ def _build_reference_data_elem(
             pool_audit_ids=pool_audit_ids,
             pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
+            sensitive_ann_ids=active_sensitive_ann_ids,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1960,6 +2048,7 @@ def _build_reference_data_elem(
             preallocated_ann_ids or [None] * len(ref.annotations),
             strict=True,
         ):
+            ann_lookup_id = pre_ann_id if pre_ann_id is not None else ann.id
             _build_annotation_elem(
                 anns_elem,
                 ann,
@@ -1967,6 +2056,7 @@ def _build_reference_data_elem(
                 preallocated_id=pre_ann_id,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
+                mask_comment=bool(ann_lookup_id and ann_lookup_id in active_sensitive_ann_ids),
                 registry=registry,
             )
     return ref_elem
@@ -3067,28 +3157,11 @@ def write_odm_xml_stream(
 
     # Build PHI sensitivity registry incorporating variables marked with identifier="y" / True
     identifier_phi_keys: set[str] = set(custom_phi_keys or ())
-    for mdv_entry in mdv_entries:
-        mdv_dd = mdv_entry.data_dictionary
-        all_mdv_vars: list[Variable] = []
-        for f_entry in mdv_dd.forms:
-            all_mdv_vars.extend(f_entry.variables)
-            for ig_entry in f_entry.itemGroups:
-                all_mdv_vars.extend(ig_entry.variables)
-        for ref_ig_entry in mdv_dd.referenceItemGroups:
-            all_mdv_vars.extend(ref_ig_entry.variables)
-        for v_entry in all_mdv_vars:
-            ident_flag = v_entry.extraAttributes.get("identifier")
-            is_ident = ident_flag is True or (
-                isinstance(ident_flag, str)
-                and ident_flag.strip().lower() in {"y", "yes", "true", "1"}
-            )
-            if is_ident:
-                identifier_phi_keys.add(v_entry.variableName)
-                if (
-                    isinstance(pres_oid := v_entry.extraAttributes.get("itemOID"), str)
-                    and pres_oid.strip()
-                ):
-                    identifier_phi_keys.add(pres_oid.strip())
+    identifier_phi_keys.update(
+        _collect_cdisc_identifier_phi_keys(
+            data_dictionaries=(mdv_entry.data_dictionary for mdv_entry in mdv_entries),
+        )
+    )
     registry = build_study_sensitivity_registry(identifier_phi_keys or None)
 
     effective_clin_list = list(clin_list)
@@ -3273,6 +3346,7 @@ def write_odm_xml_stream(
         )
 
     def _emit_with_optional_subject_spool(handle: Any, is_binary: bool) -> None:
+        sensitive_ann_ids: set[str] = set()
         # Build ReferenceData elements first to preserve document-order xs:ID allocation
         ref_elems: list[ET.Element] = [
             _build_reference_data_elem(
@@ -3289,6 +3363,7 @@ def write_odm_xml_stream(
                 pool_audit_ids=pool_raw_ar_ids,
                 pool_sig_ids=pool_raw_sig_ids,
                 pool_ann_ids=pool_raw_ann_ids,
+                sensitive_ann_ids=sensitive_ann_ids,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -3327,6 +3402,7 @@ def write_odm_xml_stream(
                         pool_audit_ids=pool_raw_ar_ids,
                         pool_sig_ids=pool_raw_sig_ids,
                         pool_ann_ids=pool_raw_ann_ids,
+                        sensitive_ann_ids=sensitive_ann_ids,
                         allow_remove=allow_remove,
                         mask_phi=mask_phi,
                         registry=registry,
@@ -3455,6 +3531,7 @@ def write_odm_xml_stream(
                             pool_audit_ids=pool_raw_ar_ids,
                             pool_sig_ids=pool_raw_sig_ids,
                             pool_ann_ids=pool_raw_ann_ids,
+                            sensitive_ann_ids=sensitive_ann_ids,
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
                             registry=registry,
@@ -3521,6 +3598,7 @@ def write_odm_xml_stream(
                         pool_ann_ids_by_clin[c_idx],
                         strict=True,
                     ):
+                        ann_lookup_id = pre_ann_id if pre_ann_id is not None else ann.id
                         _build_annotation_elem(
                             anns_elem,
                             ann,
@@ -3528,6 +3606,7 @@ def write_odm_xml_stream(
                             preallocated_id=pre_ann_id,
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
+                            mask_comment=bool(ann_lookup_id and ann_lookup_id in sensitive_ann_ids),
                             registry=registry,
                         )
                     ET.indent(anns_elem, space=indent, level=2)

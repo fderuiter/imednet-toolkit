@@ -47,7 +47,10 @@ from imednet.utils.tabular import MASKED_SENTINEL
 from .emit import (
     ODM_NS,
     _allocate_item_oids,
+    _attr_or_key,
+    _collect_cdisc_identifier_phi_keys,
     _is_cdisc_identifier_sensitive,
+    _is_truthy_identifier_flag,
     _scrub_clinical_free_text,
 )
 from .exchange import (
@@ -95,20 +98,6 @@ _NCNAME_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _SDTM_BIRTH_DATE_TOKENS = frozenset(
     {"brthdtc", "brthdat", "birthdate", "dob", "dateofbirth", "birthdt"}
 )
-
-
-def _attr_or_key(obj: Any, *names: str) -> Any:
-    """Read the first non-None attribute or mapping key from *obj*."""
-    if isinstance(obj, Mapping):
-        for name in names:
-            if name in obj and obj[name] is not None:
-                return obj[name]
-        return None
-    for name in names:
-        val = getattr(obj, name, None)
-        if val is not None:
-            return val
-    return None
 
 
 def make_oid_slug(raw: Any, fallback: str = "UNKNOWN") -> str:
@@ -214,7 +203,11 @@ def _pad_hms(hms_raw: str) -> str:
     return hms_raw
 
 
-def _parse_utc_odm_datetime(value: Any) -> str | None:
+def _parse_utc_odm_datetime(
+    value: Any,
+    *,
+    date_order: Literal["MDY", "DMY"] = "MDY",
+) -> str | None:
     """Parse *value* into a canonical UTC ``YYYY-MM-DDTHH:MM:SSZ`` string or return ``None``."""
     if isinstance(value, bool):
         return None
@@ -245,7 +238,8 @@ def _parse_utc_odm_datetime(value: Any) -> str | None:
 
     m_mdy_dt = _MDY_OR_YMD_DT_RE.fullmatch(raw)
     if m_mdy_dt:
-        mo_s, day_s, yr_s, hms_s, tz_s = m_mdy_dt.groups()
+        first_s, second_s, yr_s, hms_s, tz_s = m_mdy_dt.groups()
+        mo_s, day_s = (second_s, first_s) if date_order == "DMY" else (first_s, second_s)
         try:
             cal_d = date(int(yr_s), int(mo_s), int(day_s))
             iso_str = f"{cal_d.isoformat()}T{_pad_hms(hms_s)}{_normalize_tz_suffix(tz_s)}"
@@ -272,14 +266,15 @@ def _parse_utc_odm_datetime(value: Any) -> str | None:
             return None
 
     if re.fullmatch(r"\d{1,2}-\d{1,2}-\d{4}", raw):
-        mo_i, day_i, yr_i = (int(part) for part in raw.split("-"))
+        first_i, second_i, yr_i = (int(part) for part in raw.split("-"))
+        mo_i, day_i = (second_i, first_i) if date_order == "DMY" else (first_i, second_i)
         try:
             cal_d = date(yr_i, mo_i, day_i)
             return f"{cal_d.isoformat()}T00:00:00Z"
         except ValueError:
             return None
 
-    norm_date = normalize_iso_date(raw, date_order="MDY")
+    norm_date = normalize_iso_date(raw, date_order=date_order)
     if isinstance(norm_date, str) and _DATASET_JSON_ISO_DATE_RE.fullmatch(norm_date):
         try:
             date.fromisoformat(norm_date)
@@ -400,6 +395,13 @@ def build_datadict_from_sdk_metadata(
                             position=_attr_or_key(ch, "position") or idx,
                         )
                     )
+        raw_extra = _attr_or_key(raw_var, "extraAttributes", "extra_attributes")
+        ident_flag = _attr_or_key(raw_var, "identifier")
+        if ident_flag is None and isinstance(raw_extra, Mapping):
+            ident_flag = raw_extra.get("identifier")
+        extra_attrs: dict[str, Any] = {}
+        if _is_truthy_identifier_flag(ident_flag):
+            extra_attrs["identifier"] = ident_flag
         var_model = Variable(
             variableName=v_name,
             variableType=normalize_variable_type(str(v_type) if v_type is not None else None)
@@ -408,6 +410,7 @@ def build_datadict_from_sdk_metadata(
             sequence=int(v_seq) if isinstance(v_seq, int) and not isinstance(v_seq, bool) else None,
             required="Yes" if v_req in (True, "Yes", "yes", "true", "1") else "No",
             choices=choices_list,
+            extraAttributes=extra_attrs,
         )
         fk = _attr_or_key(raw_var, "form_key", "formKey")
         fid = _attr_or_key(raw_var, "form_id", "formId")
@@ -1006,12 +1009,6 @@ def build_odm_archive(
     include_deleted: bool = False,
 ) -> OdmArchive:
     """Build a complete, deterministic CDISC ODM 1.3.2 :class:`OdmArchive` snapshot."""
-    merged_phi_keys: set[str] = set(custom_phi_keys or ())
-    pipe_phi = getattr(enrichment_pipeline, "phi_keys", None)
-    if isinstance(pipe_phi, Iterable) and not isinstance(pipe_phi, (str, bytes)):
-        merged_phi_keys.update(str(k) for k in pipe_phi if k)
-    effective_phi_keys: Collection[str] | None = merged_phi_keys or None
-    reg = build_study_sensitivity_registry(effective_phi_keys)
     allow_remove = file_type == "Transactional"
     records_list = [
         rec
@@ -1042,6 +1039,18 @@ def build_odm_archive(
         study_name=str(s_name) if s_name else None,
         study_description=str(s_desc) if s_desc else None,
     )
+    merged_phi_keys: set[str] = set(custom_phi_keys or ())
+    pipe_phi = getattr(enrichment_pipeline, "phi_keys", None)
+    if isinstance(pipe_phi, Iterable) and not isinstance(pipe_phi, (str, bytes)):
+        merged_phi_keys.update(str(k) for k in pipe_phi if k)
+    merged_phi_keys.update(
+        _collect_cdisc_identifier_phi_keys(
+            data_dictionary=dd,
+            variables=variables_list,
+        )
+    )
+    effective_phi_keys: Collection[str] | None = merged_phi_keys or None
+    reg = build_study_sensitivity_registry(effective_phi_keys)
     if metadata_version_oid == "MDV.001":
         dd_mdv_oid = dd.metadata.extraAttributes.get("metaDataVersionOID")
         if isinstance(dd_mdv_oid, str) and dd_mdv_oid.strip():
@@ -2587,6 +2596,17 @@ def _infer_dataset_json_type_from_variable_type(var_type: str | None) -> Dataset
     return "string"
 
 
+def _infer_dataset_json_date_order_from_variable_type(
+    var_type: str | None,
+) -> Literal["MDY", "DMY"]:
+    if var_type is None:
+        return "MDY"
+    vt = (normalize_variable_type(var_type) or "").lower()
+    if vt in {"date dmy", "datetime dmy"}:
+        return "DMY"
+    return "MDY"
+
+
 def _infer_dataset_json_type_from_values(values: Sequence[Any]) -> DatasetJsonItemType:
     non_null = [v for v in values if v is not None]
     if not non_null:
@@ -2600,7 +2620,11 @@ def _infer_dataset_json_type_from_values(values: Sequence[Any]) -> DatasetJsonIt
     return "string"
 
 
-def _normalize_dataset_json_date(val: Any) -> str | None:
+def _normalize_dataset_json_date(
+    val: Any,
+    *,
+    date_order: Literal["MDY", "DMY"] = "MDY",
+) -> str | None:
     if isinstance(val, bool):
         return None
     if isinstance(val, datetime):
@@ -2614,12 +2638,13 @@ def _normalize_dataset_json_date(val: Any) -> str | None:
     if not s:
         return None
     if re.fullmatch(r"\d{1,2}-\d{1,2}-\d{4}", s):
-        mo_i, day_i, yr_i = (int(part) for part in s.split("-"))
+        first_i, second_i, yr_i = (int(part) for part in s.split("-"))
+        mo_i, day_i = (second_i, first_i) if date_order == "DMY" else (first_i, second_i)
         try:
             return date(yr_i, mo_i, day_i).isoformat()
         except ValueError:
             return None
-    norm = normalize_iso_date(s, date_order="MDY")
+    norm = normalize_iso_date(s, date_order=date_order)
     if isinstance(norm, str) and _DATASET_JSON_ISO_DATE_RE.fullmatch(norm):
         try:
             date.fromisoformat(norm)
@@ -2628,7 +2653,8 @@ def _normalize_dataset_json_date(val: Any) -> str | None:
             return None
     m_mdy_dt = _MDY_OR_YMD_DT_RE.fullmatch(s)
     if m_mdy_dt:
-        mo_s, day_s, yr_s, _, _ = m_mdy_dt.groups()
+        first_s, second_s, yr_s, _, _ = m_mdy_dt.groups()
+        mo_s, day_s = (second_s, first_s) if date_order == "DMY" else (first_s, second_s)
         try:
             return date(int(yr_s), int(mo_s), int(day_s)).isoformat()
         except ValueError:
@@ -2679,7 +2705,10 @@ def _normalize_dataset_json_time(val: Any) -> str | None:
 
 
 def _try_coerce_dataset_json_cell(
-    val: Any, target_type: DatasetJsonItemType
+    val: Any,
+    target_type: DatasetJsonItemType,
+    *,
+    date_order: Literal["MDY", "DMY"] = "MDY",
 ) -> tuple[DatasetJsonScalar, bool]:
     """Attempt to coerce *val* to *target_type*, returning ``(coerced_value, succeeded)``."""
     if val is None:
@@ -2785,11 +2814,11 @@ def _try_coerce_dataset_json_cell(
         return None, False
 
     if target_type == "date":
-        norm_d = _normalize_dataset_json_date(val)
+        norm_d = _normalize_dataset_json_date(val, date_order=date_order)
         return (norm_d, True) if norm_d is not None else (None, False)
 
     if target_type == "datetime":
-        norm_dt = _parse_utc_odm_datetime(val)
+        norm_dt = _parse_utc_odm_datetime(val, date_order=date_order)
         return (norm_dt, True) if norm_dt is not None else (None, False)
 
     if target_type == "time":
@@ -2819,9 +2848,14 @@ def _try_coerce_dataset_json_cell(
     return str(val), True
 
 
-def _coerce_dataset_json_cell(val: Any, target_type: DatasetJsonItemType) -> DatasetJsonScalar:
+def _coerce_dataset_json_cell(
+    val: Any,
+    target_type: DatasetJsonItemType,
+    *,
+    date_order: Literal["MDY", "DMY"] = "MDY",
+) -> DatasetJsonScalar:
     """Coerce a cell scalar to match the declared Dataset-JSON column ``dataType``."""
-    coerced, ok = _try_coerce_dataset_json_cell(val, target_type)
+    coerced, ok = _try_coerce_dataset_json_cell(val, target_type, date_order=date_order)
     return coerced if ok else None
 
 
@@ -2866,6 +2900,12 @@ def build_dataset_json_bundle(
     pipe_phi = getattr(effective_pipeline, "phi_keys", None)
     if isinstance(pipe_phi, Iterable) and not isinstance(pipe_phi, (str, bytes)):
         merged_phi_keys.update(str(k) for k in pipe_phi if k)
+    merged_phi_keys.update(
+        _collect_cdisc_identifier_phi_keys(
+            data_dictionary=data_dictionary,
+            variables=variables,
+        )
+    )
     effective_phi_keys: Collection[str] | None = merged_phi_keys or None
     reg = build_study_sensitivity_registry(effective_phi_keys)
 
@@ -2980,6 +3020,7 @@ def build_dataset_json_bundle(
                 int | None,
                 str | None,
                 DatasetJsonTargetDataType | None,
+                Literal["MDY", "DMY"],
             ],
         ],
     ] = {}
@@ -2991,6 +3032,7 @@ def build_dataset_json_bundle(
             int | None,
             str | None,
             DatasetJsonTargetDataType | None,
+            Literal["MDY", "DMY"],
         ],
     ] = {}
     for raw_v in variables:
@@ -3012,9 +3054,9 @@ def build_dataset_json_bundle(
             for ek, ev in dd_extra_by_form_var[(fk_resolved, vn_s)].items():
                 v_extra.setdefault(ek, ev)
 
-        vtype = _infer_dataset_json_type_from_variable_type(
-            _attr_or_key(raw_v, "variable_type", "variableType")
-        )
+        raw_vtype = _attr_or_key(raw_v, "variable_type", "variableType")
+        vtype = _infer_dataset_json_type_from_variable_type(raw_vtype)
+        vdate_order = _infer_dataset_json_date_order_from_variable_type(raw_vtype)
         odm_dt_hint = (
             str(v_extra.get("odmDataType") or v_extra.get("dataType") or "").strip().lower()
         )
@@ -3044,7 +3086,7 @@ def build_dataset_json_bundle(
             "decimal",
         }:
             pres_target_dt = cast(DatasetJsonTargetDataType, raw_target_dt.strip().lower())
-        info = (vlbl, vtype, vseq, pres_item_oid, pres_target_dt)
+        info = (vlbl, vtype, vseq, pres_item_oid, pres_target_dt, vdate_order)
         global_var_meta.setdefault(vn_s, info)
         if fk_resolved:
             var_meta_by_form.setdefault(fk_resolved, {})[vn_s] = info
@@ -3410,7 +3452,14 @@ def build_dataset_json_bundle(
             for src_var, tgt_var in renamed_pairs.items():
                 src_info = form_vmeta.get(src_var) or global_var_meta.get(src_var)
                 if src_info is not None and tgt_var not in form_vmeta:
-                    form_vmeta[tgt_var] = (tgt_var, src_info[1], src_info[2], None, src_info[4])
+                    form_vmeta[tgt_var] = (
+                        tgt_var,
+                        src_info[1],
+                        src_info[2],
+                        None,
+                        src_info[4],
+                        src_info[5],
+                    )
                 if mask_phi:
                     src_lbl = src_info[0] if src_info is not None else None
                     if reg.is_sensitive(src_var) or (
@@ -3541,6 +3590,7 @@ def build_dataset_json_bundle(
                 row_dicts.append(row_map)
 
             items_out: list[DatasetJsonColumn] = []
+            col_date_order_by_name: dict[str, Literal["MDY", "DMY"]] = {}
             metadata_oids_lower: set[str] = {"itemgroupdataseq"} | {
                 f"IT.{fk_s}.{make_oid_slug(m_col)}".lower() for m_col, _, _, _ in meta_defs
             }
@@ -3599,8 +3649,13 @@ def build_dataset_json_bundle(
                     v_info[1] if v_info else _infer_dataset_json_type_from_values(col_vals)
                 )
                 target_data_type: DatasetJsonTargetDataType | None = v_info[4] if v_info else None
+                col_date_order: Literal["MDY", "DMY"] = v_info[5] if v_info else "MDY"
+                col_date_order_by_name[target_col] = col_date_order
                 if any(v == MASKED_SENTINEL for v in col_vals) or any(
-                    not _try_coerce_dataset_json_cell(v, declared_type)[1] for v in col_vals
+                    not _try_coerce_dataset_json_cell(v, declared_type, date_order=col_date_order)[
+                        1
+                    ]
+                    for v in col_vals
                 ):
                     declared_type = "string"
                     target_data_type = None
@@ -3615,7 +3670,14 @@ def build_dataset_json_bundle(
                 )
 
             tuple_rows = tuple(
-                tuple(_coerce_dataset_json_cell(r.get(it.name), it.data_type) for it in items_out)
+                tuple(
+                    _coerce_dataset_json_cell(
+                        r.get(it.name),
+                        it.data_type,
+                        date_order=col_date_order_by_name.get(it.name, "MDY"),
+                    )
+                    for it in items_out
+                )
                 for r in row_dicts
             )
             ig_oid = form_ig_oid_by_key.get(fk_s, f"IG.{make_oid_slug(fk_s)}")
