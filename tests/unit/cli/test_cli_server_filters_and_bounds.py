@@ -1324,3 +1324,175 @@ def test_cli_sort_validation_word_connectors_and_secret_redaction(
     assert seen_params[0].get("filter") == "formKey==F_DM;recordId>=600"
     assert seen_params[0].get("recordDataFilter") == "V_AGE>=30,V_AGE<=20"
     assert seen_params[0].get_list("sort") == ["subjectKey,asc", "recordData.V_AGE,desc"]
+
+
+@respx.mock
+def test_cli_local_predicates_preserve_endpoint_page_size_for_queries_revisions_and_workflows(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Acceptance Criterion 4 & Req 6: CLI list commands with local predicates fetch at PAGE_SIZE instead of size=limit."""
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", _make_sdk)
+    monkeypatch.setattr("imednet.cli.utils.grid.is_interactive_terminal", lambda: False)
+
+    # 1. queries list STUDY --status OPEN --limit 5 --format json
+    # Leading 10 items are CLOSED, items 11..16 are OPEN -> single size=500 fetch instead of 3x size=5 fetches!
+    query_rows = [
+        {
+            "annotationId": idx,
+            "subjectKey": f"SUBJ-{idx}",
+            "status": "CLOSED" if idx <= 10 else "OPEN",
+            "queryComments": [
+                {
+                    "sequence": 1,
+                    "closed": idx <= 10,
+                    "comment": f"ssn=123-45-678{idx % 10}",
+                }
+            ],
+        }
+        for idx in range(1, 17)
+    ]
+    q_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/queries").mock(
+        return_value=httpx.Response(
+            200,
+            json=_paginated_payload(query_rows, page=0, size=500, total_pages=1, total_items=16),
+        )
+    )
+
+    cli.app(["queries", "list", "STUDY", "--status", "OPEN", "--limit", "5", "--format", "json"])
+    q_out = capfd.readouterr().out
+    q_env = json.loads(q_out)
+    assert q_route.call_count == 1
+    assert q_route.calls[0].request.url.params["size"] == "500"
+    assert [row["annotationId"] for row in q_env["items"]] == [11, 12, 13, 14, 15]
+    # Default mask_phi=True governance preserved in JSON output
+    assert "123-45-678" not in q_out
+
+    # 2. record-revisions list STUDY --start-date ... --end-date ... --limit 5 --format json
+    rev_rows = [
+        {
+            "studyKey": "STUDY",
+            "recordRevisionId": idx,
+            "recordId": idx,
+            "recordRevision": 1,
+            "dateCreated": ("2026-02-15T10:00:00Z" if idx <= 10 else "2026-01-20T10:00:00Z"),
+        }
+        for idx in range(1, 17)
+    ]
+    rev_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/recordRevisions").mock(
+        return_value=httpx.Response(
+            200,
+            json=_paginated_payload(rev_rows, page=0, size=100, total_pages=1, total_items=16),
+        )
+    )
+
+    cli.app(
+        [
+            "record-revisions",
+            "list",
+            "STUDY",
+            "--start-date",
+            "2026-01-10",
+            "--end-date",
+            "2026-01-31",
+            "--limit",
+            "5",
+            "--format",
+            "json",
+        ]
+    )
+    rev_out = json.loads(capfd.readouterr().out)
+    assert rev_route.call_count == 1
+    assert rev_route.calls[0].request.url.params["size"] == "100"
+    assert [row["recordRevisionId"] for row in rev_out["items"]] == [11, 12, 13, 14, 15]
+
+    # 3. workflows extract-records with --subject-filter and --limit 5 fetches records at PAGE_SIZE=100
+    respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+        return_value=httpx.Response(
+            200,
+            json=_paginated_payload(
+                [
+                    {"subjectId": 1, "subjectKey": "SUB-NORTH-1", "siteName": "North"},
+                    {"subjectId": 2, "subjectKey": "SUB-NORTH-2", "siteName": "North"},
+                ],
+                page=0,
+                size=100,
+                total_pages=1,
+            ),
+        )
+    )
+    rec_rows = [
+        {
+            "recordId": idx,
+            "studyKey": "STUDY",
+            "subjectKey": "SUB-SOUTH" if idx <= 10 else "SUB-NORTH-1",
+            "formKey": "AE",
+        }
+        for idx in range(1, 17)
+    ]
+    rec_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(
+        return_value=httpx.Response(
+            200,
+            json=_paginated_payload(rec_rows, page=0, size=100, total_pages=1, total_items=16),
+        )
+    )
+    cli.app(
+        [
+            "workflows",
+            "extract-records",
+            "STUDY",
+            "--subject-filter",
+            "siteName==North",
+            "--limit",
+            "5",
+            "--format",
+            "json",
+        ]
+    )
+    wf_out = json.loads(capfd.readouterr().out)
+    assert rec_route.call_count == 1
+    assert rec_route.calls[0].request.url.params["size"] == "100"
+    assert [row["recordId"] for row in wf_out["items"]] == [11, 12, 13, 14, 15]
+
+
+@respx.mock
+def test_cli_queries_list_filtered_interactive_load_all_remainder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify interactive [a] remainder loading works with post-filter slice iterators on queries list."""
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", _make_sdk)
+    monkeypatch.setattr("imednet.cli.utils.grid.is_interactive_terminal", lambda: True)
+
+    query_rows = [
+        {
+            "annotationId": idx,
+            "subjectKey": "SUBJ-1",
+            "status": "CLOSED" if idx <= 4 else "OPEN",
+        }
+        for idx in range(1, 10)
+    ]
+    respx.get("https://api.test/api/v1/edc/studies/STUDY/queries").mock(
+        return_value=httpx.Response(
+            200,
+            json=_paginated_payload(query_rows, page=0, size=500, total_pages=1, total_items=9),
+        )
+    )
+
+    captured_grids: list[dict[str, Any]] = []
+
+    def _fake_run_grid(
+        *,
+        items: list[dict[str, Any]],
+        on_load_all: Any = None,
+        **kwargs: Any,
+    ) -> bool:
+        projected_more, _ = on_load_all() if on_load_all is not None else ([], [])
+        captured_grids.append({"initial": items, "more": projected_more})
+        return True
+
+    monkeypatch.setattr("imednet.cli.utils.grid.run_interactive_grid", _fake_run_grid)
+    cli.app(["queries", "list", "STUDY", "--status", "OPEN", "--limit", "2"])
+
+    assert len(captured_grids) == 1
+    assert [r["annotation_id"] for r in captured_grids[0]["initial"]] == [5, 6]
+    assert [r["annotation_id"] for r in captured_grids[0]["more"]] == [7, 8, 9]

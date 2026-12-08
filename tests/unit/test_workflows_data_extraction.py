@@ -339,3 +339,230 @@ def test_data_extraction_date_helpers_and_progress_callbacks() -> None:
         dateCreated=("<=", "2026-02-01T00:00:00Z"),
     )
     assert [r.record_revision_id for r in revs] == [1]
+
+
+async def test_data_extraction_workflow_post_filter_limit_page_size_and_iterator_parity() -> None:
+    """Acceptance Criteria 3 & 6 & Req 8: DataExtractionWorkflow methods evaluate page/size/limit after revision, Subject, Visit, and deletion checks."""
+    import httpx
+    import respx
+
+    from imednet.sdk import AsyncImednetSDK, ImednetSDK
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    # Records Page 0:
+    # 1..2 deleted=True on S1/V10
+    # 3..4 wrong subject S_OTHER
+    # 5..6 wrong visit V99
+    # 7..10 valid S1/V10 records!
+    # Page 1: should NOT be fetched when limit=2 is satisfied on Page 0!
+    page0_records = [
+        {"recordId": 1, "subjectKey": "S1", "visitId": 10, "deleted": True},
+        {"recordId": 2, "subjectKey": "S1", "visitId": 10, "deleted": True},
+        {"recordId": 3, "subjectKey": "S_OTHER", "visitId": 10, "deleted": False},
+        {"recordId": 4, "subjectKey": "S_OTHER", "visitId": 10, "deleted": False},
+        {"recordId": 5, "subjectKey": "S1", "visitId": 99, "deleted": False},
+        {"recordId": 6, "subjectKey": "S1", "visitId": 99, "deleted": False},
+        {"recordId": 7, "subjectKey": "S1", "visitId": 10, "deleted": False},
+        {"recordId": 8, "subjectKey": "S2", "visitId": 20, "deleted": False},
+        {"recordId": 9, "subjectKey": "S1", "visitId": 10, "deleted": False},
+        {"recordId": 10, "subjectKey": "S2", "visitId": 20, "deleted": False},
+    ]
+    page1_records = [
+        {"recordId": 11, "subjectKey": "S1", "visitId": 10, "deleted": False},
+    ]
+
+    # Revisions Page 0:
+    # 1..5 outside end_date (2026-02-20), 6..9 inside [2026-01-10, 2026-01-31]
+    page0_revisions = [
+        {
+            "studyKey": "STUDY",
+            "recordRevisionId": idx,
+            "recordId": idx,
+            "recordOid": f"OID-{idx}",
+            "recordRevision": 1,
+            "user": "alice",
+            "dateCreated": ("2026-02-20T10:00:00Z" if idx <= 5 else "2026-01-20T10:00:00Z"),
+        }
+        for idx in range(1, 10)
+    ]
+
+    with respx.mock:
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"subjectId": 1, "subjectKey": "S1"},
+                        {"subjectId": 2, "subjectKey": "S2"},
+                    ],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/visits").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"visitId": 10, "subjectKey": "S1"},
+                        {"visitId": 20, "subjectKey": "S2"},
+                    ],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+
+        def _respond_records(request: httpx.Request) -> httpx.Response:
+            page_num = int(request.url.params.get("page", "0"))
+            rows = page0_records if page_num == 0 else page1_records
+            return httpx.Response(
+                200,
+                json={
+                    "data": rows,
+                    "pagination": {
+                        "currentPage": page_num,
+                        "size": 100,
+                        "totalPages": 2,
+                        "totalElements": 11,
+                    },
+                },
+            )
+
+        rec_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(
+            side_effect=_respond_records
+        )
+        rev_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/recordRevisions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": page0_revisions,
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": 100,
+                        "totalPages": 2,
+                        "totalElements": 20,
+                    },
+                },
+            )
+        )
+
+        sdk = ImednetSDK(api_key="k", security_key="s", base_url="https://api.test")
+        wf = DataExtractionWorkflow(sdk)
+
+        # 1. iter_records_by_criteria exposes .cursor and .has_more and returns limit=2 matched items lazily
+        rec_route.calls.clear()
+        it = wf.iter_records_by_criteria(
+            "STUDY",
+            subject_filter={"site_name": "North"},
+            visit_filter={"interval_name": "Screening"},
+            limit=2,
+        )
+        assert it.cursor is None
+        assert it.has_more is True
+        first = next(it)
+        assert first.record_id == 7
+        assert it.cursor is not None
+        assert it.has_more is True
+        second = next(it)
+        assert second.record_id == 8
+        assert it.has_more is False
+        assert it.cursor is None
+        assert list(it) == []
+        assert rec_route.call_count == 1  # Page 1 never fetched!
+
+        # 2. extract_records_by_criteria with page=1, size=2 returns [9, 10]
+        rec_route.calls.clear()
+        sliced_records = wf.extract_records_by_criteria(
+            "STUDY",
+            subject_filter={"site_name": "North"},
+            visit_filter={"interval_name": "Screening"},
+            page=1,
+            size=2,
+        )
+        assert [r.record_id for r in sliced_records] == [9, 10]
+        assert rec_route.call_count == 1
+
+        # 3. extract_audit_trail & extract_odm_audit_records return limit=2 matched items after end_date check
+        rev_route.calls.clear()
+        audit_2 = wf.extract_audit_trail(
+            "STUDY",
+            start_date="2026-01-10",
+            end_date="2026-01-31",
+            limit=2,
+        )
+        assert [r.record_revision_id for r in audit_2] == [6, 7]
+        assert rev_route.call_count == 1
+
+        rev_route.calls.clear()
+        odm_audit_2 = wf.extract_odm_audit_records(
+            "STUDY",
+            start_date="2026-01-10",
+            end_date="2026-01-31",
+            limit=2,
+        )
+        assert len(odm_audit_2) == 2
+        assert rev_route.call_count == 1
+
+        # 4. Async parity on AsyncDataExtractionWorkflow
+        async with AsyncImednetSDK(
+            api_key="k",
+            security_key="s",
+            base_url="https://api.test",
+        ) as async_sdk:
+            async_wf = AsyncDataExtractionWorkflow(async_sdk)
+            rec_route.calls.clear()
+            async_recs = await async_wf.extract_records_by_criteria(
+                "STUDY",
+                subject_filter={"site_name": "North"},
+                visit_filter={"interval_name": "Screening"},
+                limit=2,
+            )
+            assert [r.record_id for r in async_recs] == [7, 8]
+            assert rec_route.call_count == 1
+
+            rev_route.calls.clear()
+            async_audit = await async_wf.extract_audit_trail(
+                "STUDY",
+                start_date="2026-01-10",
+                end_date="2026-01-31",
+                limit=2,
+            )
+            assert [r.record_revision_id for r in async_audit] == [6, 7]
+            assert rev_route.call_count == 1
+
+        # 5. Early empty-match iterator on iter_records_by_criteria still exposes .cursor and .has_more
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [], "pagination": {"currentPage": 0, "size": 100, "totalPages": 0}},
+            )
+        )
+        empty_it = wf.iter_records_by_criteria("STUDY", subject_filter={"site_name": "Empty"})
+        assert empty_it.cursor is None
+        assert empty_it.has_more is False
+        assert list(empty_it) == []
+
+
+def test_data_extraction_workflow_supports_keyword_only_endpoint_list_mocks() -> None:
+    """Regression test: MagicMock SDKs with keyword-only .list.side_effect = lambda **_kw work cleanly."""
+    active_rec = Record(record_id=1, subject_key="S1", deleted=False)
+    voided_rec = Record(record_id=2, subject_key="S1", deleted=True)
+    in_rev = RecordRevision(record_revision_id=10, date_created="2026-01-15T12:00:00Z")
+    out_rev = RecordRevision(record_revision_id=11, date_created="2026-03-01T00:00:00Z")
+
+    sdk = MagicMock()
+    sdk.records.list.side_effect = lambda **_kw: iter([active_rec, voided_rec])
+    sdk.get_records.side_effect = lambda *_a, **_kw: [active_rec, voided_rec]
+    sdk.record_revisions.list.side_effect = lambda **_kw: iter([in_rev, out_rev])
+
+    wf = DataExtractionWorkflow(sdk)
+    assert [r.record_id for r in wf.extract_records_by_criteria("S1")] == [1]
+    assert [r.record_id for r in wf.extract_records_by_criteria("S1", include_deleted=True)] == [
+        1,
+        2,
+    ]
+    assert [r.record_id for r in wf.iter_records_by_criteria("S1")] == [1]
+    assert [
+        rev.record_revision_id
+        for rev in wf.extract_audit_trail("S1", start_date="2026-01-01", end_date="2026-02-01")
+    ] == [10]

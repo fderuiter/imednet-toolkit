@@ -324,13 +324,25 @@ class _SyncEndpointAsyncAdapter:
         offload = self._offload_threads
 
         async def _gen() -> AsyncIterator[Any]:
-            if offload:
-                items = await maybe_to_thread(lambda: list(list_fn(*args, **kwargs)))
-                for item in items:
-                    yield item
-            else:
-                for item in list_fn(*args, **kwargs):
-                    yield item
+            sentinel = object()
+            sync_iter: Iterator[Any] | None = None
+            try:
+                if offload:
+                    offloaded_iter = await maybe_to_thread(lambda: iter(list_fn(*args, **kwargs)))
+                    sync_iter = offloaded_iter
+                    while True:
+                        nxt = await maybe_to_thread(next, offloaded_iter, sentinel)
+                        if nxt is sentinel:
+                            break
+                        yield nxt
+                else:
+                    direct_iter = iter(list_fn(*args, **kwargs))
+                    sync_iter = direct_iter
+                    for item in direct_iter:
+                        yield item
+            finally:
+                if sync_iter is not None and hasattr(sync_iter, "close"):
+                    sync_iter.close()
 
         return _gen()
 

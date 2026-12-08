@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
@@ -19,16 +19,22 @@ from imednet.spi.models import (
     calculate_legacy_status,
 )
 from imednet.spi.utils import (
+    PostFilterSlicePlan,
     SensitivityRegistry,
     SyncToAsyncFacadeAdapter,
     build_study_sensitivity_registry,
     call_async_facade_method,
+    collect_post_filtered_async,
+    extract_post_filter_slice,
     extract_sdk_base_url,
+    filter_supported_fallback_kwargs,
     is_async_facade,
+    matches_query_status_bounds,
     maybe_to_thread,
     normalize_iso_date,
     parse_iso_datetime,
     reset_base_url_context,
+    resolve_endpoint_list_callable,
     resolve_enrichment_pipeline,
     resolve_sdk_base_url,
     resolve_study_configuration,
@@ -36,9 +42,10 @@ from imednet.spi.utils import (
     sanitize_diagnostic_text,
     sdk_governance_context,
     set_base_url_context,
+    split_query_status_filters,
 )
 
-from ._filter_bounds import filter_queries_by_subject_keys, plan_site_subject_query_filters
+from ._filter_bounds import matches_query_subject_keys, plan_site_subject_query_filters
 from ._workflow_helpers import ensure_sync_workflow_mode
 from .triage_store import TriageStore
 
@@ -341,10 +348,117 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
     """Canonical asynchronous workflow for clinical discrepancy management."""
 
     supports_async = True
+    _QUERY_PAGE_SIZE = 500
 
     def __init__(self, sdk: AsyncImednetFacade) -> None:
         """Initialize the asynchronous query management workflow."""
         self._sdk = sdk
+
+    async def _fetch_filtered_queries(
+        self,
+        study_key: str,
+        raw_filters: Mapping[str, Any],
+        *,
+        predicate: Callable[[Query], bool] | None = None,
+    ) -> list[Query]:
+        """Stream or fetch queries, evaluating local status/site predicates before page/size/limit."""
+        upstream_filters, local_status_preds = split_query_status_filters(dict(raw_filters))
+        active_predicate: Callable[[Query], bool] | None
+        if local_status_preds and predicate is not None:
+            status_bounds = tuple(local_status_preds)
+            active_predicate = lambda q: (  # noqa: E731
+                matches_query_status_bounds(q, status_bounds) and predicate(q)
+            )
+        elif local_status_preds:
+            status_bounds = tuple(local_status_preds)
+            active_predicate = lambda q: matches_query_status_bounds(q, status_bounds)  # noqa: E731
+        else:
+            active_predicate = predicate
+
+        if active_predicate is not None:
+            slice_plan = extract_post_filter_slice(
+                upstream_filters,
+                default_page_size=self._QUERY_PAGE_SIZE,
+            )
+            if slice_plan.upstream_page_size is not None:
+                upstream_filters["size"] = slice_plan.upstream_page_size
+        else:
+            slice_plan = PostFilterSlicePlan()
+
+        list_fn = resolve_endpoint_list_callable(self._sdk, "queries", "get_queries")
+        if list_fn is not None:
+            raw_stream = list_fn(study_key=study_key, **upstream_filters)
+            return await collect_post_filtered_async(
+                raw_stream,
+                active_predicate,
+                slice_plan=slice_plan,
+            )
+
+        fallback_kwargs = filter_supported_fallback_kwargs(
+            getattr(self._sdk, "get_queries", None),
+            upstream_filters,
+        )
+        raw_queries = await call_async_facade_method(
+            self._sdk,
+            "get_queries",
+            study_key,
+            **fallback_kwargs,
+        )
+        return await collect_post_filtered_async(
+            raw_queries,
+            active_predicate,
+            slice_plan=slice_plan,
+        )
+
+    async def _fetch_site_queries(
+        self,
+        study_key: str,
+        site_key: str,
+        additional_filter: dict[str, Any | tuple[str, Any] | list[Any]] | None = None,
+        *,
+        extra_predicate: Callable[[Query], bool] | None = None,
+        **kwargs: Any,
+    ) -> list[Query]:
+        """Retrieve site queries applying multi-subject site and extra predicates before slicing."""
+        merged_preview: dict[str, Any] = dict(additional_filter) if additional_filter else {}
+        merged_preview.update(kwargs)
+        if any(key in merged_preview for key in ("page", "size", "limit")):
+            extract_post_filter_slice(
+                dict(merged_preview),
+                default_page_size=self._QUERY_PAGE_SIZE,
+            )
+
+        subjects = await call_async_facade_method(
+            self._sdk, "get_subjects", study_key, site_name=site_key
+        )
+        subject_keys, final_filter_dict, filter_locally = plan_site_subject_query_filters(
+            subjects,
+            additional_filter,
+            kwargs,
+        )
+        if not subject_keys:
+            return []
+
+        merged = dict(final_filter_dict)
+        merged.update(kwargs)
+
+        site_predicate: Callable[[Query], bool] | None
+        if filter_locally:
+            allowed = set(subject_keys)
+            if extra_predicate is not None:
+                site_predicate = lambda q: (  # noqa: E731
+                    matches_query_subject_keys(q, allowed) and extra_predicate(q)
+                )
+            else:
+                site_predicate = lambda q: matches_query_subject_keys(q, allowed)  # noqa: E731
+        else:
+            site_predicate = extra_predicate
+
+        return await self._fetch_filtered_queries(
+            study_key,
+            merged,
+            predicate=site_predicate,
+        )
 
     async def list_queries(
         self,
@@ -363,48 +477,88 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
             if isinstance(status, QueryStatus)
             else (QueryStatus(status) if status is not None else None)
         )
-        if site_key is not None:
-            queries = await self.get_queries_by_site(
+
+        if site_key is None and subject_key is None:
+            if unresolved_only and target_status is None:
+                return await self.get_unresolved_queries(
+                    study_key,
+                    additional_filter=additional_filter,
+                    **kwargs,
+                )
+            if target_status == QueryStatus.OPEN and not unresolved_only:
+                return await self.get_open_queries(
+                    study_key,
+                    additional_filter=additional_filter,
+                    include_answered=False,
+                    **kwargs,
+                )
+
+        if (
+            site_key is not None
+            and subject_key is None
+            and not unresolved_only
+            and target_status is None
+        ):
+            return await self.get_queries_by_site(
                 study_key,
                 site_key,
                 additional_filter=additional_filter,
                 **kwargs,
             )
-            if subject_key is not None:
-                queries = [q for q in queries if getattr(q, "subject_key", None) == subject_key]
-        elif subject_key is not None:
-            queries = await self.get_queries_for_subject(
+
+        if (
+            subject_key is not None
+            and site_key is None
+            and not unresolved_only
+            and target_status is None
+        ):
+            return await self.get_queries_for_subject(
                 study_key,
                 subject_key,
                 additional_filter=additional_filter,
                 **kwargs,
             )
-        elif unresolved_only:
-            queries = await self.get_unresolved_queries(
+
+        status_predicate: Callable[[Query], bool] | None = None
+        if unresolved_only or target_status is not None:
+
+            def _matches_status(q: Query) -> bool:
+                if unresolved_only and not self._is_query_open(q, include_answered=True):
+                    return False
+                return target_status is None or self._resolve_query_status(q) == target_status
+
+            status_predicate = _matches_status
+
+        if site_key is not None:
+            site_extra_pred = status_predicate
+            if subject_key is not None:
+                expected_subj = subject_key
+                if status_predicate is not None:
+                    base_pred = status_predicate
+                    site_extra_pred = lambda q: (  # noqa: E731
+                        getattr(q, "subject_key", None) == expected_subj and base_pred(q)
+                    )
+                else:
+                    site_extra_pred = lambda q: getattr(q, "subject_key", None) == expected_subj  # noqa: E731
+            return await self._fetch_site_queries(
                 study_key,
+                site_key,
                 additional_filter=additional_filter,
+                extra_predicate=site_extra_pred,
                 **kwargs,
-            )
-        elif target_status == QueryStatus.OPEN:
-            queries = await self.get_open_queries(
-                study_key,
-                additional_filter=additional_filter,
-                include_answered=False,
-                **kwargs,
-            )
-        else:
-            filters = dict(additional_filter) if additional_filter else {}
-            queries = list(
-                await call_async_facade_method(
-                    self._sdk, "get_queries", study_key, **filters, **kwargs
-                )
             )
 
-        if unresolved_only:
-            queries = [q for q in queries if self._is_query_open(q, include_answered=True)]
-        if target_status is not None:
-            queries = [q for q in queries if self._resolve_query_status(q) == target_status]
-        return queries
+        merged: dict[str, Any] = {}
+        if subject_key is not None:
+            merged["subject_key"] = subject_key
+        if additional_filter:
+            merged.update(additional_filter)
+        merged.update(kwargs)
+        return await self._fetch_filtered_queries(
+            study_key,
+            merged,
+            predicate=status_predicate,
+        )
 
     async def get_open_queries(
         self,
@@ -414,15 +568,13 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
         **kwargs: Any,
     ) -> list[Query]:
         """Asynchronously retrieve open queries (and optionally answered queries)."""
-        filters = dict(additional_filter) if additional_filter else {}
-        all_matching_queries = await call_async_facade_method(
-            self._sdk, "get_queries", study_key, **filters, **kwargs
+        merged: dict[str, Any] = dict(additional_filter) if additional_filter else {}
+        merged.update(kwargs)
+        return await self._fetch_filtered_queries(
+            study_key,
+            merged,
+            predicate=lambda query: self._is_query_open(query, include_answered=include_answered),
         )
-        return [
-            query
-            for query in all_matching_queries
-            if self._is_query_open(query, include_answered=include_answered)
-        ]
 
     async def get_unresolved_queries(
         self,
@@ -449,11 +601,8 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
         final_filter_dict: dict[str, Any] = {"subject_key": subject_key}
         if additional_filter:
             final_filter_dict.update(additional_filter)
-        return list(
-            await call_async_facade_method(
-                self._sdk, "get_queries", study_key, **final_filter_dict, **kwargs
-            )
-        )
+        final_filter_dict.update(kwargs)
+        return await self._fetch_filtered_queries(study_key, final_filter_dict)
 
     async def get_queries_by_site(
         self,
@@ -463,27 +612,16 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
         **kwargs: Any,
     ) -> list[Query]:
         """Asynchronously retrieve all queries for active, keyed subjects at a site."""
-        subjects = await call_async_facade_method(
-            self._sdk, "get_subjects", study_key, site_name=site_key
+        return await self._fetch_site_queries(
+            study_key,
+            site_key,
+            additional_filter=additional_filter,
+            **kwargs,
         )
-        subject_keys, final_filter_dict, filter_locally = plan_site_subject_query_filters(
-            subjects,
-            additional_filter,
-            kwargs,
-        )
-        if not subject_keys:
-            return []
-
-        queries = await call_async_facade_method(
-            self._sdk, "get_queries", study_key, **final_filter_dict, **kwargs
-        )
-        if not filter_locally:
-            return list(queries)
-        return filter_queries_by_subject_keys(queries, subject_keys)
 
     async def get_query_state_counts(self, study_key: str, **kwargs: Any) -> dict[str, int]:
         """Asynchronously count queries grouped by their current QueryStatus values."""
-        all_queries = await call_async_facade_method(self._sdk, "get_queries", study_key, **kwargs)
+        all_queries = await self._fetch_filtered_queries(study_key, kwargs)
         state_counts = QueryStateCounts({s.value: 0 for s in QueryStatus})
         for query in all_queries:
             status_key = self._resolve_query_status(query).value
@@ -509,12 +647,9 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
                     **kwargs,
                 )
             else:
-                filters = dict(additional_filter) if additional_filter else {}
-                queries = list(
-                    await call_async_facade_method(
-                        self._sdk, "get_queries", study_key, **filters, **kwargs
-                    )
-                )
+                merged: dict[str, Any] = dict(additional_filter) if additional_filter else {}
+                merged.update(kwargs)
+                queries = await self._fetch_filtered_queries(study_key, merged)
             return await maybe_to_thread(
                 self._persist_triage_queries_sync,
                 study_key,
@@ -543,12 +678,9 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
                 **kwargs,
             )
         else:
-            filters = dict(additional_filter) if additional_filter else {}
-            queries = list(
-                await call_async_facade_method(
-                    self._sdk, "get_queries", study_key, **filters, **kwargs
-                )
-            )
+            merged: dict[str, Any] = dict(additional_filter) if additional_filter else {}
+            merged.update(kwargs)
+            queries = await self._fetch_filtered_queries(study_key, merged)
         with sdk_governance_context(self._sdk):
             return self._queries_to_odm_annotations(
                 study_key,

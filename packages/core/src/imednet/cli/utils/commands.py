@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import sys
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any
@@ -238,6 +239,7 @@ def register_list_command(
         has_output_file: bool = False,
         no_interactive: bool,
         disallow_study_key: bool,
+        extra_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], int | None]:
         target_model, target_allowed_attrs, target_sort_attrs, target_allow_rd = (
             _ensure_query_metadata()
@@ -256,6 +258,7 @@ def register_list_command(
             multi_bound_attributes=multi_bound_attributes,
             sort_attributes=target_sort_attrs,
             allow_record_data_sort=target_allow_rd,
+            extra_filter_kwargs=extra_kwargs,
         )
 
     if requires_study_key:
@@ -297,15 +300,26 @@ def register_list_command(
                     has_output_file=bool(output),
                     no_interactive=no_interactive,
                     disallow_study_key=True,
+                    extra_kwargs=_extra_kwargs,
                 )
             else:
                 req_kwargs, effective_limit = _prepared_query
             call_kwargs = _merge_call_kwargs(_extra_kwargs, req_kwargs, multi_bound_attributes)
+            skip_remainder = resolved_format == "json" or (
+                export_filename_prefix is not None and bool(output)
+            )
             with fetching_status(name, study_key):
-                items, truncated, load_remaining = collect_list_items_with_remainder(
-                    getattr(sdk, attr).list(study_key, **call_kwargs),
-                    effective_limit,
-                )
+                source = getattr(sdk, attr).list(study_key, **call_kwargs)
+                if skip_remainder and effective_limit is not None:
+                    items = list(itertools.islice(source, effective_limit))
+                    if hasattr(source, "close"):
+                        source.close()
+                    truncated, load_remaining = False, None
+                else:
+                    items, truncated, load_remaining = collect_list_items_with_remainder(
+                        source,
+                        effective_limit,
+                    )
             if export_filename_prefix is not None and output:
                 from .export import export_list_to_file
 
@@ -382,6 +396,7 @@ def register_list_command(
                     has_output_file=bool(output),
                     no_interactive=no_interactive,
                     disallow_study_key=True,
+                    extra_kwargs=extra_kwargs,
                 )
                 if preflight_query
                 else None
@@ -438,14 +453,22 @@ def register_list_command(
                     resolved_format=resolved_format,
                     no_interactive=no_interactive,
                     disallow_study_key=False,
+                    extra_kwargs=_extra_kwargs,
                 )
             )
             call_kwargs = _merge_call_kwargs(_extra_kwargs, req_kwargs, multi_bound_attributes)
             with fetching_status(name):
-                items, truncated, load_remaining = collect_list_items_with_remainder(
-                    getattr(sdk, attr).list(**call_kwargs),
-                    effective_limit,
-                )
+                source_no_study = getattr(sdk, attr).list(**call_kwargs)
+                if resolved_format == "json" and effective_limit is not None:
+                    items = list(itertools.islice(source_no_study, effective_limit))
+                    if hasattr(source_no_study, "close"):
+                        source_no_study.close()
+                    truncated, load_remaining = False, None
+                else:
+                    items, truncated, load_remaining = collect_list_items_with_remainder(
+                        source_no_study,
+                        effective_limit,
+                    )
             if mask_phi:
                 from .export import mask_cli_models
 
@@ -486,6 +509,7 @@ def register_list_command(
                     resolved_format=resolved_format,
                     no_interactive=no_interactive,
                     disallow_study_key=False,
+                    extra_kwargs=extra_kwargs,
                 )
                 if preflight_query
                 else None
