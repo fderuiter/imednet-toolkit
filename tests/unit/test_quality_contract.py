@@ -1635,3 +1635,47 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             text=True,
         )
         assert res.returncode == expected_rc
+
+
+def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert "version" not in compose
+
+    services = compose["services"]
+    for service_name, expected_cmd in (
+        ("mongodb", "mongosh"),
+        ("neo4j", "cypher-shell"),
+    ):
+        assert service_name in services, f"Missing {service_name} service in docker-compose.yml"
+        healthcheck = services[service_name].get("healthcheck")
+        assert isinstance(healthcheck, dict), (
+            f"{service_name} service must define a healthcheck block"
+        )
+        test_cmd = healthcheck.get("test")
+        assert isinstance(test_cmd, list) and test_cmd, (
+            f"{service_name} healthcheck must define a non-empty test command"
+        )
+        assert expected_cmd in " ".join(str(part) for part in test_cmd)
+        for key in ("interval", "timeout", "retries", "start_period"):
+            assert key in healthcheck, f"{service_name} healthcheck missing {key}"
+
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    sandbox_steps = pipeline["jobs"]["integration-sandbox"]["steps"]
+    sandbox_step = next(
+        s for s in sandbox_steps if s.get("name") == "Run Hermetic Integration Sandbox"
+    )
+    run_script = sandbox_step["run"]
+
+    assert "docker compose up -d --wait" in run_script
+    assert "--wait-timeout" in run_script
+    assert "sleep 15" not in run_script
+    assert "trap 'docker compose down -v' EXIT" in run_script
+    assert run_script.index("trap 'docker compose down -v' EXIT") < run_script.index(
+        "docker compose up -d --wait"
+    )
+    assert "docker compose ps" in run_script
+    assert "docker compose logs" in run_script
+    assert (
+        "IMEDNET_TEST_CONTAINERS=1 pytest "
+        "packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v"
+    ) in run_script
