@@ -858,7 +858,7 @@ async def test_job_monitor_wire_payload_missing_and_invalid_state_via_async_sdk(
 
 @pytest.mark.asyncio
 async def test_job_monitor_tracked_job_failure_retains_failed_state() -> None:
-    """Test that a tracked job whose get_job() raises is retained as FAILED rather than dropped."""
+    """Test that a tracked job whose get_job() raises is retained as POLL_ERROR rather than dropped."""
     sdk = MagicMock(spec=ImednetFacade)
     sdk.get_job = MagicMock(side_effect=RuntimeError("Internal job lookup error"))
 
@@ -871,7 +871,8 @@ async def test_job_monitor_tracked_job_failure_retains_failed_state() -> None:
     assert "Active & Recent Jobs (1)" in rendered
     assert "Active & Recent Jobs (0)" not in rendered
     assert "BATCH-ERR-101" in rendered
-    assert "FAILED" in rendered
+    assert "POLL_ERROR" in rendered
+    assert "Poll error: Internal job lookup error" in rendered
 
 
 @pytest.mark.asyncio
@@ -936,7 +937,8 @@ async def test_job_monitor_with_real_jobs_endpoint_via_facade() -> None:
 
     rendered = str(monitor.render())
     assert "Active & Recent Jobs (1)" in rendered
-    assert "FAILED" in rendered
+    assert "POLL_ERROR" in rendered
+    assert "Poll error: Connection timed out" in rendered
     assert "BATCH-REAL-ERR" in rendered
 
 
@@ -1335,7 +1337,7 @@ async def test_job_monitor_semaphore_bounds_maximum_concurrency() -> None:
 async def test_job_monitor_partial_network_timeout_does_not_abort_batch(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Network timeout on one tracked job displays FAILED while sibling jobs succeed."""
+    """Network timeout on one tracked job displays POLL_ERROR while sibling jobs succeed."""
 
     async def _get_job_async(study_key: str, batch_id: str) -> JobStatus:
         assert study_key == "STUDY-PARTIAL-FAIL"
@@ -1360,8 +1362,14 @@ async def test_job_monitor_partial_network_timeout_does_not_abort_batch(
     assert "BATCH-OK-1" in rendered
     assert "BATCH-TIMEOUT" in rendered
     assert "BATCH-OK-2" in rendered
-    assert "FAILED" in rendered
+    assert "POLL_ERROR" in rendered
+    assert "FAILED" not in rendered
+    assert "Poll error: Gateway timeout connecting to iMednet Jobs API" in rendered
     assert "COMPLETED" in rendered
+
+    timeout_entry = monitor._entries_for_study("STUDY-PARTIAL-FAIL")["BATCH-TIMEOUT"]
+    assert timeout_entry.is_terminal is False
+    assert timeout_entry.warning == "Poll error: Gateway timeout connecting to iMednet Jobs API"
 
     assert any("Failed to poll job BATCH-TIMEOUT" in record.message for record in caplog.records)
 
@@ -3504,21 +3512,47 @@ async def test_transient_poll_errors_stay_retryable_and_recover() -> None:
         await _settle(pilot)
         job_monitor = app.screen.query_one(JobMonitor)
         job_table = app.screen.query_one("#job_table", JobTable)
+        notice = job_monitor.query_one("#job_monitor_notice", Static)
+        detail_panel = job_monitor.query_one("#job_detail_panel", JobDetailPanel)
 
-        # Poll 1: BATCH-FLAKY failed transiently -> FAILED placeholder, timer still active
+        # Poll 1: BATCH-FLAKY failed transiently -> non-terminal POLL_ERROR placeholder, timer active
         assert attempts == {"BATCH-FLAKY": 1, "BATCH-ACTIVE-ERR": 1}
         assert job_monitor.is_polling_active is True
-        assert str(job_table.get_row_at(0)[1]) == "FAILED"
+        flaky_state_cell = job_table.get_row_at(0)[1]
+        assert str(flaky_state_cell) == "POLL_ERROR"
         assert str(job_table.get_row_at(1)[1]) == "RUNNING"
+        notice_poll1 = str(notice.render())
+        assert "2 active" in notice_poll1
+        assert "Poll error: 503 Gateway Timeout" in notice_poll1
 
-        # Poll 2 (background refresh): BATCH-FLAKY recovers to RUNNING; BATCH-ACTIVE-ERR hits
-        # a transient error while preserving RUNNING and staying non-terminal
+        # Inspect BATCH-FLAKY in JobDetailPanel -> shows gateway error, not terminal FAILED state
+        job_table.focus()
+        job_table.move_cursor(row=0)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert detail_panel.has_class("visible")
+        panel_poll1 = str(detail_panel.render())
+        assert "Status: POLL_ERROR" in panel_poll1
+        assert "Diagnostic: Poll error: 503 Gateway Timeout" in panel_poll1
+        assert "terminal state" not in panel_poll1
+        assert "FAILED" not in panel_poll1
+
+        # Poll 2 (background refresh): BATCH-FLAKY recovers to RUNNING and clears warning;
+        # BATCH-ACTIVE-ERR hits a transient error while preserving RUNNING and staying non-terminal
         await job_monitor.refresh_jobs()
         await _settle(pilot)
         assert attempts == {"BATCH-FLAKY": 2, "BATCH-ACTIVE-ERR": 2}
         assert job_monitor.is_polling_active is True
         assert str(job_table.get_row_at(0)[1]) == "RUNNING"
         assert str(job_table.get_row_at(1)[1]) == "RUNNING"
+        panel_poll2 = str(detail_panel.render())
+        assert "Status: RUNNING" in panel_poll2
+        assert "503 Gateway Timeout" not in panel_poll2
+        assert "No errors reported." in panel_poll2
+        notice_poll2 = str(notice.render())
+        assert "BATCH-ACTIVE-ERR: Poll error: Temporary socket reset" in notice_poll2
+        assert "503 Gateway Timeout" not in notice_poll2
 
         # Poll 3 (background refresh): both finish COMPLETED -> timer pauses automatically
         await job_monitor.refresh_jobs()
@@ -3527,6 +3561,60 @@ async def test_transient_poll_errors_stay_retryable_and_recover() -> None:
         assert job_monitor.is_polling_active is False
         assert str(job_table.get_row_at(0)[1]) == "COMPLETED"
         assert str(job_table.get_row_at(1)[1]) == "COMPLETED"
+        assert "Warning:" not in str(notice.render())
+
+
+@pytest.mark.asyncio
+async def test_initial_transient_poll_error_empty_message_and_detail_fallbacks() -> None:
+    """Verify empty transient error fallback, warning styling, and guarded terminal diagnostics."""
+    from imednet_tui.app import (
+        _resolve_entry_state_color,
+        _resolve_job_status_style,
+        _TrackedJobEntry,
+        _TrackedJobPlaceholder,
+    )
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_job = AsyncMock(side_effect=RuntimeError("   "))
+
+    monitor = JobMonitor(sdk)
+    monitor.current_study_key = "STUDY-EMPTY-ERR"
+    monitor.track_job("BATCH-BLANK")
+    await monitor.refresh_jobs()
+
+    entry = monitor._entries_for_study("STUDY-EMPTY-ERR")["BATCH-BLANK"]
+    assert entry.is_terminal is False
+    assert isinstance(entry.last_job, _TrackedJobPlaceholder)
+    assert entry.last_job.state == "POLL_ERROR"
+    assert entry.warning is not None
+    assert entry.warning.startswith("Poll error: ")
+    assert _resolve_entry_state_color(entry, "POLL_ERROR", theme_mode="dark") == (
+        _resolve_job_status_style("warning", "dark")
+    )
+
+    detail_with_warning = monitor._format_job_detail_text("BATCH-BLANK")
+    assert detail_with_warning is not None
+    assert "Diagnostic: Poll error:" in detail_with_warning
+    assert "No errors reported." not in detail_with_warning
+
+    # Clearing warning on a POLL_ERROR placeholder still emits retry diagnostic fallback
+    entry.warning = None
+    detail_poll_error_fallback = monitor._format_job_detail_text("BATCH-BLANK")
+    assert detail_poll_error_fallback is not None
+    assert "polling will retry" in detail_poll_error_fallback.lower()
+    assert "terminal state" not in detail_poll_error_fallback
+
+    # Non-terminal FAILED placeholder must not emit a terminal-state diagnostic
+    non_terminal_failed = _TrackedJobEntry(
+        job_id="BATCH-NONTERM",
+        last_job=_TrackedJobPlaceholder("BATCH-NONTERM", "FAILED", is_terminal=False),
+        is_terminal=False,
+        warning=None,
+    )
+    monitor._entries_for_study("STUDY-EMPTY-ERR")["BATCH-NONTERM"] = non_terminal_failed
+    detail_non_terminal = monitor._format_job_detail_text("BATCH-NONTERM")
+    assert detail_non_terminal is not None
+    assert "terminal state" not in detail_non_terminal
 
 
 @pytest.mark.asyncio
