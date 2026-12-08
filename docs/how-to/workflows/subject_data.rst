@@ -63,4 +63,3 @@ disable):
 
    imednet subject-data DEMO-STUDY SUBJ-001 --simulation --no-interactive
    imednet subject-data DEMO-STUDY SUBJ-001 --simulation --format json
-
