@@ -81,7 +81,7 @@ class JobsOperationDef:
     PATH = "jobs"
     MODEL = JobStatus
 
-    @execute_operation  # type: ignore
+    @execute_operation
     def get(self, study_key: str | None, item_id: ItemId) -> PathGetOperation[JobStatus]:
         """Get a single Job by ID."""
         self._require_item_id(item_id)  # type: ignore
@@ -200,7 +200,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
                 continue
             fetch_external = getattr(client, "fetch_external_url", None)
             if callable(fetch_external):
-                return await fetch_external(current_url)  # type: ignore[misc]
+                return await fetch_external(current_url)
             try:
                 return await client.get(current_url)
             except httpx.InvalidURL as exc:
