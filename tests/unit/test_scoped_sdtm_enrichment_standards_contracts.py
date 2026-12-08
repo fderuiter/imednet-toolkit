@@ -96,26 +96,26 @@ def test_safety_profiles_accept_cdisc_ae_severities_and_grades(
         assert any(v.field == "aeSeverity" and v.severity == "ERROR" for v in bool_violations)
 
 
-@pytest.mark.parametrize("dd_serious", [True, False, "Y", "N", "y", "n"])
-def test_standards_readiness_validator_scores_valid_dd_and_ae_at_100_with_terminology(
-    dd_serious: Any,
+@pytest.mark.parametrize("de_serious", [True, False, "Y", "N", "y", "n"])
+def test_standards_readiness_validator_scores_valid_de_and_ae_at_100_with_terminology(
+    de_serious: Any,
 ) -> None:
-    """Req 2 & Req 3 / AC 2: StandardsReadinessValidator with NORMALIZATION_TERMINOLOGY scores valid DD and AE at 100.0."""
+    """Req 2 & Req 3 / AC 2: StandardsReadinessValidator with NORMALIZATION_TERMINOLOGY scores valid DE and AE at 100.0."""
     validator = StandardsReadinessValidator(
         profile=DeviceSafetyProfile(),
         normalizer=CategoricalNormalizer(NORMALIZATION_TERMINOLOGY),
     )
     report = validator.score_records(
         records_by_domain={
-            "DD": [
+            "DE": [
                 {
                     "subjectKey": "SUBJ-01",
-                    "ddTerm": "Sensor drift",
-                    "ddCategory": "HARDWARE",
-                    "ddDate": "2026-04-01",
-                    "ddSerious": dd_serious,
-                    "ddRelationship": "RELATED",
-                    "ddActionTaken": "REPLACED",
+                    "deTerm": "Sensor drift",
+                    "deCategory": "HARDWARE",
+                    "deDate": "2026-04-01",
+                    "deSerious": de_serious,
+                    "deRelationship": "RELATED",
+                    "deActionTaken": "REPLACED",
                 }
             ],
             "AE": [

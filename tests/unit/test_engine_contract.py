@@ -505,12 +505,12 @@ def test_model_engine_tracer_none_and_unknown_or_any_fields(monkeypatch):
 
 
 def test_generate_stubs_matches_committed_pyi_files(tmp_path):
-    """Verify ModelEngine.generate_stubs reproduces all 17 committed .pyi stubs byte-for-byte."""
+    """Verify ModelEngine.generate_stubs reproduces all 18 committed .pyi stubs byte-for-byte."""
     import shutil
 
     models_dir = ROOT_DIR / "packages" / "core" / "src" / "imednet" / "models"
     committed_stubs = sorted(models_dir.glob("*.pyi"))
-    assert len(committed_stubs) == 17
+    assert len(committed_stubs) == 18
 
     for py_file in sorted(models_dir.glob("*.py")):
         shutil.copy2(py_file, tmp_path / py_file.name)
@@ -765,12 +765,12 @@ def test_dynamic_models_preserve_runtime_module_doc_all_and_field_descriptions()
 
 
 def test_generated_stubs_emit_none_defaults_and_wrap_lines_within_100_chars():
-    """Verify all 17 .pyi stubs emit defaults on optional fields and wrap <= 100 chars."""
+    """Verify all 18 .pyi stubs emit defaults on optional fields and wrap <= 100 chars."""
     import ast
 
     models_dir = ROOT_DIR / "packages" / "core" / "src" / "imednet" / "models"
     pyi_files = sorted(models_dir.glob("*.pyi"))
-    assert len(pyi_files) == 17
+    assert len(pyi_files) == 18
     assert engine._run_cli([str(models_dir), "--check"]) == 0
 
     found_classes: dict[str, ast.ClassDef] = {}
@@ -825,7 +825,6 @@ def test_non_aliased_model_modules_do_not_generate_stubs():
 
     models_dir = ROOT_DIR / "packages" / "core" / "src" / "imednet" / "models"
     for skipped_stem in (
-        "triage",
         "verification",
         "standards",
         "sdtm",

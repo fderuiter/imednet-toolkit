@@ -5,7 +5,7 @@ import os
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class FieldDefinition(BaseModel):
@@ -26,6 +26,8 @@ class ModelDefinition(BaseModel):
 
 class OperationDefinition(BaseModel):
     """Internal contract for an API HTTP operation."""
+
+    model_config = ConfigDict(protected_namespaces=())
 
     name: str
     method: str

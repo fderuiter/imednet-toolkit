@@ -90,7 +90,8 @@ def test_missing_required_fields(model_cls: type[BaseModel]) -> None:
         model_cls.model_validate({})
         return
     required = [f for f in model_cls.model_fields.values() if f.is_required()]
-    if required:
+    requires_target = model_cls.__name__ in {"BaseRecordRequest", "RegisterSubjectRequest"}
+    if required or requires_target:
         with pytest.raises(ValidationError):
             model_cls.model_validate({})
     else:

@@ -681,31 +681,32 @@ def test_record_mapper_reporting_models_transformation() -> None:
     assert df_pd_alias.iloc[0]["DOMAIN"] == "DV"
     assert "DVTERM" in df_pd_alias.columns
 
-    # 3. DeviceDeficiency model (DD domain)
-    dd_item = DeviceDeficiency(
-        subjectKey="SUBJ-DD-30",
-        ddTerm="Software freeze",
-        ddCategory="SOFTWARE",
-        ddSerious=True,
-        ddDate=datetime(2026, 3, 10, 9, 0),
+    # 3. DeviceDeficiency model (DE domain)
+    de_item = DeviceDeficiency(
+        subjectKey="SUBJ-DE-30",
+        deTerm="Software freeze",
+        deCategory="SOFTWARE",
+        deSerious=True,
+        deDate=datetime(2026, 3, 10, 9, 0),
     )
-    df_dd = transform_records_to_sdtm([dd_item], domain="DD", study_key="STUDY_REP_01")
-    assert df_dd.iloc[0]["STUDYID"] == "STUDY_REP_01"
-    assert df_dd.iloc[0]["USUBJID"] == "SUBJ-DD-30"
-    assert df_dd.iloc[0]["DOMAIN"] == "DD"
-    assert df_dd.iloc[0]["DDTERM"] == "Software freeze"
-    assert df_dd.iloc[0]["DDCAT"] == "SOFTWARE"
-    assert df_dd.iloc[0]["DDSER"] == "Y"
-    assert df_dd.iloc[0]["DDSTDTC"] == "2026-03-10T09:00:00"
-    assert list(df_dd.columns) == [
+    df_de = transform_records_to_sdtm([de_item], domain="DE", study_key="STUDY_REP_01")
+    assert df_de.iloc[0]["STUDYID"] == "STUDY_REP_01"
+    assert df_de.iloc[0]["USUBJID"] == "SUBJ-DE-30"
+    assert df_de.iloc[0]["DOMAIN"] == "DE"
+    assert df_de.iloc[0]["DETERM"] == "Software freeze"
+    assert df_de.iloc[0]["DECAT"] == "SOFTWARE"
+    assert df_de.iloc[0]["DESER"] == "Y"
+    assert df_de.iloc[0]["DESTDTC"] == "2026-03-10T09:00:00"
+    assert list(df_de.columns) == [
         "STUDYID",
         "DOMAIN",
         "USUBJID",
-        "DDSEQ",
-        "DDTERM",
-        "DDCAT",
-        "DDSER",
-        "DDSTDTC",
+        "DESEQ",
+        "DETERM",
+        "DECAT",
+        "DESER",
+        "DESPID",
+        "DESTDTC",
     ]
 
 

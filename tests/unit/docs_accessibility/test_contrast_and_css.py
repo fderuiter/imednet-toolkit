@@ -327,6 +327,7 @@ def test_high_contrast_and_mermaid_conf_tokens() -> None:
             "color-foreground-primary",
             "color-foreground-secondary",
             "color-foreground-muted",
+            "color-control-border",
             "color-brand-primary",
             "color-brand-content",
             "color-status-success",
@@ -366,6 +367,7 @@ def test_high_contrast_and_mermaid_conf_tokens() -> None:
         assert code_ratio >= 7.0, f"{mode} high-contrast code contrast {code_ratio:.2f}:1 < 7:1"
         for synced_key in (
             "color-background-border",
+            "color-control-border",
             "color-brand-visited",
             "color-brand-button-text",
             "color-badge-success",
@@ -736,6 +738,74 @@ def test_sidebar_search_placeholder_contrast_and_css_contracts() -> None:
     assert "color: CanvasText;" in fc_body
     assert "opacity: 1;" in fc_body
     assert "GrayText" not in fc_body
+
+
+@pytest.mark.unit
+def test_control_border_token_contrast_and_css_bindings() -> None:
+    """Verify --color-control-border meets WCAG 2.2 SC 1.4.11 (>= 3:1 default, >= 7:1 HC) and CSS bindings."""
+    from docs import conf as docs_conf
+
+    light_vars = html_theme_options.get("light_css_variables", {})
+    dark_vars = html_theme_options.get("dark_css_variables", {})
+
+    light_border = light_vars.get("color-control-border")
+    dark_border = dark_vars.get("color-control-border")
+    assert light_border is not None, "color-control-border missing in light_css_variables"
+    assert dark_border is not None, "color-control-border missing in dark_css_variables"
+
+    assert light_vars.get("color-sidebar-search-border") == "var(--color-control-border)"
+    assert dark_vars.get("color-sidebar-search-border") == "var(--color-control-border)"
+
+    for bg in ("#ffffff", "#f8f9fb", "#f2f2f2"):
+        ratio = contrast_ratio(light_border, bg)
+        assert ratio >= 3.0, (
+            f"Light color-control-border ({light_border}) vs {bg} is {ratio:.2f}:1 < 3.0:1"
+        )
+
+    for bg in ("#131416", "#1a1c1e", "#202020"):
+        ratio = contrast_ratio(dark_border, bg)
+        assert ratio >= 3.0, (
+            f"Dark color-control-border ({dark_border}) vs {bg} is {ratio:.2f}:1 < 3.0:1"
+        )
+
+    hc = docs_conf.high_contrast_css_variables
+    for mode in ("light", "dark"):
+        tokens = hc[mode]
+        hc_border = tokens.get("color-control-border")
+        assert hc_border is not None, (
+            f"color-control-border missing in high_contrast_css_variables[{mode!r}]"
+        )
+        for bg_key in ("color-background-primary", "color-background-secondary"):
+            ratio = contrast_ratio(hc_border, tokens[bg_key])
+            assert ratio >= 7.0, (
+                f"High-contrast {mode} color-control-border ({hc_border}) vs {bg_key} "
+                f"({tokens[bg_key]}) is {ratio:.2f}:1 < 7.0:1"
+            )
+
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+
+    for selector in (
+        r"\.thebelab-button",
+        r"\.thebe-editor",
+        r"\.explorer-select",
+        r"\.mode-segmented-toggle",
+        r"\.explorer-snippet-copy-btn",
+        r"\.explorer-textarea",
+        r"\.explorer-output-tabs",
+        r"\.explorer-copy-btn",
+    ):
+        match = re.search(rf"{selector}\s*\{{([^}}]*)\}}", css_content, re.DOTALL)
+        assert match is not None, f"Missing CSS rule block for {selector}"
+        assert "border: 1px solid var(--color-control-border, #6e7781);" in match.group(1), (
+            f"{selector} must bind border to var(--color-control-border, #6e7781)"
+        )
+
+    assert css_content.count("--color-control-border: #1f2328;") >= 1, (
+        "Light @media (prefers-contrast: more) block must override --color-control-border: #1f2328"
+    )
+    assert css_content.count("--color-control-border: #c9d1d9;") >= 2, (
+        "Dark and auto-dark @media (prefers-contrast: more) blocks must override --color-control-border: #c9d1d9"
+    )
 
 
 @pytest.mark.unit

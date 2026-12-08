@@ -3151,3 +3151,54 @@ def test_normalize_sqlite_temporal_helper_preserves_non_sqlite_and_dtype_overrid
     # MagicMock DataFrame is returned untouched
     mock_df = MagicMock()
     assert export_mod._normalize_sqlite_temporal_object_columns(mock_df, sqlite_engine) is mock_df
+
+
+def test_csv_parquet_and_excel_exports_create_missing_parent_directories(tmp_path) -> None:
+    """CSV, Parquet (non-incremental and empty), and Excel exports create missing parent directories."""
+    csv_path = tmp_path / "nested" / "csv_dir" / "records.csv"
+    csv_cfg = export_mod.TabularSinkConfig(study_key="STUDY")
+    with export_mod.TabularCSVSink(csv_path, csv_cfg) as csv_sink:
+        written = csv_sink.write_batch([{"recordId": 1, "val": "ok"}], batch_id="csv/0")
+    assert written == 1
+    assert csv_path.exists()
+    assert pd.read_csv(csv_path).to_dict(orient="records") == [{"recordId": 1, "val": "ok"}]
+
+    pq_path = tmp_path / "nested" / "parquet_dir" / "records.parquet"
+    pq_cfg = export_mod.TabularSinkConfig(study_key="STUDY")
+    with export_mod.TabularParquetSink(pq_path, pq_cfg) as pq_sink:
+        written_pq = pq_sink.write_batch([{"recordId": 2, "val": "pq"}], batch_id="pq/0")
+    assert written_pq == 1
+    assert pq_path.exists()
+    assert pd.read_parquet(pq_path).to_dict(orient="records") == [{"recordId": 2, "val": "pq"}]
+
+    empty_pq_path = tmp_path / "nested" / "empty_parquet_dir" / "empty.parquet"
+    with export_mod.TabularParquetSink(empty_pq_path, pq_cfg) as empty_pq_sink:
+        empty_pq_sink._write_empty_parquet()
+    assert empty_pq_path.exists()
+
+    excel_path = tmp_path / "nested" / "excel_dir" / "records.xlsx"
+    sdk = _make_quality_sdk()
+    sdk.records.list.return_value = []
+    export_mod.export_to_excel(sdk, "STUDY", excel_path)
+    assert excel_path.exists()
+
+
+def test_csv_sink_fails_fast_when_parent_path_is_regular_file(monkeypatch, tmp_path) -> None:
+    """Deterministic path errors when a regular file is used as a parent fail on attempt 1."""
+    from imednet.errors import ExportBatchError
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("tenacity.nap.time.sleep", sleeps.append)
+
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("file content", encoding="utf-8")
+    target = blocker / "nested" / "out.csv"
+
+    cfg = export_mod.TabularSinkConfig(study_key="STUDY", max_retries=3, retry_backoff=0.25)
+    sink = export_mod.TabularCSVSink(target, cfg)
+
+    with pytest.raises(ExportBatchError, match="after 1 attempts") as caught:
+        sink.write_batch([{"col": "val"}], batch_id="csv_not_a_dir")
+
+    assert sleeps == []
+    assert isinstance(caught.value.__cause__, NotADirectoryError)

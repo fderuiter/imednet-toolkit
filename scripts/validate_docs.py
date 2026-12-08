@@ -332,6 +332,8 @@ def check_cli_snippets(repo_root: Path | None = None) -> bool:
     has_errors = False
     checked_count = 0
     seen: set[Path] = set()
+    triage_tmp_dir = tempfile.TemporaryDirectory()
+    triage_db_path = str(Path(triage_tmp_dir.name) / "triage.sqlite3")
     for path in candidates:
         resolved = path.resolve()
         if resolved in seen or not path.is_file():
@@ -417,6 +419,7 @@ def check_cli_snippets(repo_root: Path | None = None) -> bool:
                             exec_args = [placeholder_map.get(t, t) for t in cmd_tokens[1:]]
                             prev_cwd = Path.cwd()
                             prev_non_interactive = os.environ.get("IMEDNET_NON_INTERACTIVE")
+                            prev_triage_db = os.environ.get("IMEDNET_TRIAGE_DB_PATH")
                             out_buf = io.StringIO()
                             err_buf = io.StringIO()
                             reset_default_simulation_state()
@@ -424,6 +427,7 @@ def check_cli_snippets(repo_root: Path | None = None) -> bool:
                                 with tempfile.TemporaryDirectory() as tmp_dir:
                                     os.chdir(tmp_dir)
                                     os.environ["IMEDNET_NON_INTERACTIVE"] = "1"
+                                    os.environ["IMEDNET_TRIAGE_DB_PATH"] = triage_db_path
                                     with (
                                         contextlib.redirect_stdout(out_buf),
                                         contextlib.redirect_stderr(err_buf),
@@ -451,7 +455,12 @@ def check_cli_snippets(repo_root: Path | None = None) -> bool:
                                     os.environ.pop("IMEDNET_NON_INTERACTIVE", None)
                                 else:
                                     os.environ["IMEDNET_NON_INTERACTIVE"] = prev_non_interactive
+                                if prev_triage_db is None:
+                                    os.environ.pop("IMEDNET_TRIAGE_DB_PATH", None)
+                                else:
+                                    os.environ["IMEDNET_TRIAGE_DB_PATH"] = prev_triage_db
 
+    triage_tmp_dir.cleanup()
     if not has_errors:
         print(f"CLI command validation passed ({checked_count} command(s) verified).")
     return has_errors
