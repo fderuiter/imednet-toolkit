@@ -1304,6 +1304,32 @@ def test_incremental_odm_sink_preserves_f_prefixed_form_keys_unique_ids_and_xsd_
     assert len(pool_ar_ids) == len(set(pool_ar_ids)) == 2
     assert len(pool_ann_ids) == len(set(pool_ann_ids)) == 2
 
+    # Verify _OdmArchiveSink.flush validates once per flush (not twice via write_odm_xml_stream)
+    import imednet.datadict.cdisc_builders as cdisc_builders_mod
+    import imednet.integrations.cdisc_export as cdisc_export_mod
+
+    recorded_sources: list[object] = []
+
+    def _spy_validate_odm_xml(source: Any) -> list[str]:
+        recorded_sources.append(source)
+        return validate_odm_xml(source)
+
+    with (
+        patch.object(cdisc_export_mod, "validate_odm_xml", side_effect=_spy_validate_odm_xml),
+        patch.object(cdisc_builders_mod, "validate_odm_xml", side_effect=_spy_validate_odm_xml),
+    ):
+        good_sink = _OdmArchiveSink(
+            sdk,
+            "CDISC_STUDY",
+            odm_file,
+            SinkConfig(study_key="CDISC_STUDY", incremental=True),
+        )
+        good_sink.write_batch([records[2]], batch_id="good-b1")
+        good_sink.flush()
+    assert len(recorded_sources) == 1
+    assert isinstance(recorded_sources[0], Path)
+    xml_after_sync2 = odm_file.read_text(encoding="utf-8")
+
     # Verify _OdmArchiveSink.flush raises ValueError before replacing target file when XSD validation fails
     bad_sink = _OdmArchiveSink(
         sdk,
@@ -1315,6 +1341,53 @@ def test_incremental_odm_sink_preserves_f_prefixed_form_keys_unique_ids_and_xsd_
     bad_sink.write_batch([records[2]], batch_id="bad-b1")
     with pytest.raises(ValueError, match="XSD validation"):
         bad_sink.flush()
+
+    assert odm_file.read_text(encoding="utf-8") == xml_after_sync2
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+    # Verify _OdmArchiveSink.flush validates staged tmp file once and cleans up when validate_odm_xml returns errors
+    recorded_sources.clear()
+
+    def _failing_validate_odm_xml(source: Any) -> list[str]:
+        recorded_sources.append(source)
+        return ["[line 2] synthetic XSD failure"]
+
+    with (
+        patch.object(cdisc_export_mod, "validate_odm_xml", side_effect=_failing_validate_odm_xml),
+        patch.object(cdisc_builders_mod, "validate_odm_xml", side_effect=_failing_validate_odm_xml),
+    ):
+        xsd_err_sink = _OdmArchiveSink(
+            sdk,
+            "CDISC_STUDY",
+            odm_file,
+            SinkConfig(study_key="CDISC_STUDY", incremental=True),
+        )
+        xsd_err_sink.write_batch([records[2]], batch_id="xsd-err-b1")
+        with pytest.raises(ValueError, match="ODM archive failed XSD validation before commit"):
+            xsd_err_sink.flush()
+
+    assert len(recorded_sources) == 1
+    assert isinstance(recorded_sources[0], Path)
+    assert odm_file.read_text(encoding="utf-8") == xml_after_sync2
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+    # Verify temp file cleanup when validate_odm_xml raises an unexpected exception
+    with patch.object(
+        cdisc_export_mod,
+        "validate_odm_xml",
+        side_effect=RuntimeError("validator crashed"),
+    ):
+        err_sink = _OdmArchiveSink(
+            sdk,
+            "CDISC_STUDY",
+            odm_file,
+            SinkConfig(study_key="CDISC_STUDY", incremental=True),
+        )
+        err_sink.write_batch([records[2]], batch_id="err-b1")
+        with pytest.raises(RuntimeError, match="validator crashed"):
+            err_sink.flush()
 
     assert odm_file.read_text(encoding="utf-8") == xml_after_sync2
     assert list(tmp_path.glob("*.tmp")) == []

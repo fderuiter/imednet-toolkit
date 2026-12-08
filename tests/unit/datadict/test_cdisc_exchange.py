@@ -668,6 +668,103 @@ def test_validate_odm_xml_detects_schema_violations() -> None:
     assert len(errors) >= 1
 
 
+def test_validate_odm_xml_caches_compiled_xsd_schema_and_isolates_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_odm_xml compiles the XSD once, isolates error_log across threads, and preserves XXE checks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lxml import etree as lxml_etree  # type: ignore[import-untyped]
+
+    from imednet.datadict import cdisc_builders
+
+    valid_odm = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>Study 1</StudyName>
+      <StudyDescription>Desc</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV1" Name="v1"/>
+  </Study>
+</ODM>
+"""
+    invalid_odm = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="InvalidType" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <UnknownElement/>
+</ODM>
+"""
+    xxe_payload = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="S1"><GlobalVariables><StudyName>&xxe;</StudyName><StudyDescription>D</StudyDescription><ProtocolName>P</ProtocolName></GlobalVariables></Study>
+</ODM>
+"""
+
+    compile_calls = 0
+    real_xml_schema = lxml_etree.XMLSchema
+
+    def _counting_xml_schema(doc: Any) -> Any:
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_xml_schema(doc)
+
+    monkeypatch.setattr(cdisc_builders, "_ODM_XSD_SCHEMA_CACHE", {})
+    monkeypatch.setattr(lxml_etree, "XMLSchema", _counting_xml_schema)
+
+    assert validate_odm_xml(valid_odm) == []
+    assert len(validate_odm_xml(invalid_odm)) >= 1
+    assert validate_odm_xml(valid_odm) == []
+    assert compile_calls == 1
+
+    payloads = [valid_odm if idx % 2 == 0 else invalid_odm for idx in range(16)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(validate_odm_xml, payloads))
+
+    assert compile_calls == 1
+    for idx, errs in enumerate(results):
+        if idx % 2 == 0:
+            assert errs == []
+        else:
+            assert len(errs) >= 1
+
+    xxe_errors = validate_odm_xml(xxe_payload)
+    assert xxe_errors and any(
+        "DefusedXml" in err or "EntitiesForbidden" in err or "DTDForbidden" in err
+        for err in xxe_errors
+    )
+
+
+def test_validate_odm_xml_skips_xsd_cleanly_when_lxml_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_odm_xml skips XSD compilation cleanly when lxml raises ImportError."""
+    import builtins
+
+    valid_odm = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>Study 1</StudyName>
+      <StudyDescription>Desc</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV1" Name="v1"/>
+  </Study>
+</ODM>
+"""
+    real_import = builtins.__import__
+
+    def _block_lxml(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "lxml" or name.startswith("lxml."):
+            raise ImportError("No module named 'lxml'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_lxml)
+    assert validate_odm_xml(valid_odm) == []
+
+
 def test_dataset_json_v11_cdash_and_sdtm_schema_validation_and_roundtrip(tmp_path: Path) -> None:
     """Dataset-JSON v1.1 envelopes validate against official schema for both CDASH Forms and SDTM domains."""
     bundle = _sample_clinical_bundle()

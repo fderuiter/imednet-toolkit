@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -78,6 +79,8 @@ from .normalize import _is_file_target, _safe_is_file, normalize_variable_type
 from .schema import _parse_json_validation_source
 
 ODM_132_XSD_PATH = Path(__file__).parent / "resources" / "cdisc-odm-1.3.2.xsd"
+_ODM_XSD_SCHEMA_LOCK = threading.Lock()
+_ODM_XSD_SCHEMA_CACHE: dict[str, tuple[Any, threading.Lock]] = {}
 DATASET_JSON_110_SCHEMA_PATH = (
     Path(__file__).parent / "resources" / "dataset-json-1.1.0.schema.json"
 )
@@ -3862,6 +3865,20 @@ def validate_dataset_json(
     return _validate_dataset_json_mapping(data)
 
 
+def _get_compiled_odm_xsd_schema(xsd_path: Path, lxml_etree: Any) -> tuple[Any, threading.Lock]:
+    """Return a cached compiled ODM ``lxml.etree.XMLSchema`` and its validation lock."""
+    cache_key = str(xsd_path)
+    with _ODM_XSD_SCHEMA_LOCK:
+        cached = _ODM_XSD_SCHEMA_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        xsd_parser = lxml_etree.XMLParser(resolve_entities=False, no_network=True)
+        xsd_doc = lxml_etree.parse(cache_key, parser=xsd_parser)  # nosemgrep
+        compiled = (lxml_etree.XMLSchema(xsd_doc), threading.Lock())
+        _ODM_XSD_SCHEMA_CACHE[cache_key] = compiled
+        return compiled
+
+
 def validate_odm_xml(source: str | bytes | Path) -> list[str]:
     """Validate an ODM 1.3.2 XML document safely using ``defusedxml`` and ``cdisc-odm-1.3.2.xsd``."""
     xml_bytes: bytes
@@ -3904,12 +3921,12 @@ def validate_odm_xml(source: str | bytes | Path) -> list[str]:
         from lxml import etree as lxml_etree  # type: ignore[import-untyped]  # nosemgrep
 
         parser = lxml_etree.XMLParser(resolve_entities=False, no_network=True)
-        xsd_doc = lxml_etree.parse(str(ODM_132_XSD_PATH), parser=parser)  # nosemgrep
-        xml_schema = lxml_etree.XMLSchema(xsd_doc)
         doc = lxml_etree.fromstring(xml_bytes, parser=parser)  # nosemgrep
-        if not xml_schema.validate(doc):
-            for log_entry in xml_schema.error_log:
-                errors.append(f"[line {log_entry.line}] {log_entry.message}")
+        xml_schema, validate_lock = _get_compiled_odm_xsd_schema(ODM_132_XSD_PATH, lxml_etree)
+        with validate_lock:
+            if not xml_schema.validate(doc):
+                for log_entry in xml_schema.error_log:
+                    errors.append(f"[line {log_entry.line}] {log_entry.message}")
     except ImportError:
         pass
 
