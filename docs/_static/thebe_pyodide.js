@@ -506,6 +506,20 @@ _active_thebe_log_level = [None]
 _log_buf = StringIO()
 _err_stream_buf = StringIO()
 
+class _ThebeStdoutCapture(StringIO):
+    _thebe_capture = True
+
+    def write(self, _text):
+        if _text:
+            _lvl = _active_thebe_log_level[0]
+            if _lvl is not None:
+                if _lvl < logging.ERROR:
+                    _log_buf.write(_text)
+                else:
+                    _err_stream_buf.write(_text)
+                return len(_text)
+        return super().write(_text)
+
 class _ThebeStderrCapture(StringIO):
     _thebe_capture = True
 
@@ -528,17 +542,19 @@ def _thebe_handler_handle(self, record):
     finally:
         _active_thebe_log_level[0] = _prev_lvl
 
-_stdout_buf = StringIO()
+_stdout_buf = _ThebeStdoutCapture()
 _stderr_buf = _ThebeStderrCapture()
 _old_out = sys.stdout
 _old_err = sys.stderr
 _rebound_handlers = []
 for _h in list(logging.getLogger().handlers):
-    if isinstance(_h, logging.StreamHandler) and (
-        _h.stream is _old_err or getattr(_h.stream, "_thebe_capture", False)
-    ):
-        _rebound_handlers.append((_h, _h.stream))
-        _h.stream = _stderr_buf
+    if isinstance(_h, logging.StreamHandler):
+        if _h.stream is _old_out or isinstance(_h.stream, _ThebeStdoutCapture):
+            _rebound_handlers.append((_h, _h.stream))
+            _h.stream = _stdout_buf
+        elif _h.stream is _old_err or getattr(_h.stream, "_thebe_capture", False):
+            _rebound_handlers.append((_h, _h.stream))
+            _h.stream = _stderr_buf
 logging.Handler.handle = _thebe_handler_handle
 sys.stdout = _stdout_buf
 sys.stderr = _stderr_buf
@@ -571,7 +587,10 @@ except (Exception, SystemExit) as _exc:
 finally:
     logging.Handler.handle = _orig_handler_handle
     for _h, _orig_stream in _rebound_handlers:
-        _h.stream = _orig_stream if not getattr(_orig_stream, "_thebe_capture", False) else _old_err
+        if getattr(_orig_stream, "_thebe_capture", False):
+            _h.stream = _old_out if isinstance(_orig_stream, _ThebeStdoutCapture) else _old_err
+        else:
+            _h.stream = _orig_stream
     sys.stdout = _old_out
     sys.stderr = _old_err
 
@@ -992,6 +1011,20 @@ _active_thebe_log_level = [None]
 _log_buf = StringIO()
 _err_stream_buf = StringIO()
 
+class _ThebeStdoutCapture(StringIO):
+    _thebe_capture = True
+
+    def write(self, _text):
+        if _text:
+            _lvl = _active_thebe_log_level[0]
+            if _lvl is not None:
+                if _lvl < logging.ERROR:
+                    _log_buf.write(_text)
+                else:
+                    _err_stream_buf.write(_text)
+                return len(_text)
+        return super().write(_text)
+
 class _ThebeStderrCapture(StringIO):
     _thebe_capture = True
 
@@ -1014,17 +1047,19 @@ def _thebe_handler_handle(self, record):
     finally:
         _active_thebe_log_level[0] = _prev_lvl
 
-_stdout_buf = StringIO()
+_stdout_buf = _ThebeStdoutCapture()
 _stderr_buf = _ThebeStderrCapture()
 _old_out = sys.stdout
 _old_err = sys.stderr
 _rebound_handlers = []
 for _h in list(logging.getLogger().handlers):
-    if isinstance(_h, logging.StreamHandler) and (
-        _h.stream is _old_err or getattr(_h.stream, "_thebe_capture", False)
-    ):
-        _rebound_handlers.append((_h, _h.stream))
-        _h.stream = _stderr_buf
+    if isinstance(_h, logging.StreamHandler):
+        if _h.stream is _old_out or isinstance(_h.stream, _ThebeStdoutCapture):
+            _rebound_handlers.append((_h, _h.stream))
+            _h.stream = _stdout_buf
+        elif _h.stream is _old_err or getattr(_h.stream, "_thebe_capture", False):
+            _rebound_handlers.append((_h, _h.stream))
+            _h.stream = _stderr_buf
 logging.Handler.handle = _thebe_handler_handle
 sys.stdout = _stdout_buf
 sys.stderr = _stderr_buf
@@ -1057,7 +1092,10 @@ except (Exception, SystemExit) as _exc:
 finally:
     logging.Handler.handle = _orig_handler_handle
     for _h, _orig_stream in _rebound_handlers:
-        _h.stream = _orig_stream if not getattr(_orig_stream, "_thebe_capture", False) else _old_err
+        if getattr(_orig_stream, "_thebe_capture", False):
+            _h.stream = _old_out if isinstance(_orig_stream, _ThebeStdoutCapture) else _old_err
+        else:
+            _h.stream = _orig_stream
     sys.stdout = _old_out
     sys.stderr = _old_err
 

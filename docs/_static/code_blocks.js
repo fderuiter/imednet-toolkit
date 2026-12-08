@@ -214,49 +214,128 @@
         }
     }
 
-    function initHeroCopyButtons() {
-        const buttons = document.querySelectorAll(".hero-copy-btn[data-copy-target]");
-        buttons.forEach(function (btn) {
+    function bindCopyButton(btn, options) {
+        if (!btn) {
+            return;
+        }
+        if (btn.dataset) {
             if (btn.dataset.copyWired === "true") {
                 return;
             }
             btn.dataset.copyWired = "true";
-            btn.addEventListener("click", function () {
-                const targetId = btn.getAttribute("data-copy-target");
-                const targetEl = targetId ? document.getElementById(targetId) : null;
-                const text = targetEl ? (targetEl.textContent || "").trim() : "";
-                if (!text) {
-                    return;
+        } else if (btn._copyWired) {
+            return;
+        } else {
+            btn._copyWired = true;
+        }
+
+        const opts = options || {};
+        const getText =
+            typeof opts.getText === "function"
+                ? opts.getText
+                : function () {
+                      return "";
+                  };
+        const resetDelayMs = typeof opts.resetDelayMs === "number" ? opts.resetDelayMs : 1500;
+        const skipEmpty = Boolean(opts.skipEmpty);
+        const baselineText = opts.defaultLabel || (btn.textContent || "").trim() || "Copy";
+        const hasBaselineAriaLabel =
+            typeof btn.hasAttribute === "function"
+                ? btn.hasAttribute("aria-label")
+                : Boolean(btn.getAttribute && btn.getAttribute("aria-label"));
+        const baselineAriaLabel =
+            hasBaselineAriaLabel && typeof btn.getAttribute === "function"
+                ? btn.getAttribute("aria-label") || ""
+                : "";
+
+        function setTemporaryState(tempLabel) {
+            btn.textContent = tempLabel;
+            if (hasBaselineAriaLabel && baselineAriaLabel && typeof btn.setAttribute === "function") {
+                btn.setAttribute("aria-label", tempLabel + " - " + baselineAriaLabel);
+            }
+            if (btn._copyResetTimer) {
+                globalThis.clearTimeout(btn._copyResetTimer);
+            }
+            btn._copyResetTimer = globalThis.setTimeout(function () {
+                btn.textContent = baselineText;
+                if (hasBaselineAriaLabel && typeof btn.setAttribute === "function") {
+                    btn.setAttribute("aria-label", baselineAriaLabel);
                 }
-                const container = btn.closest(".landing-hero-install");
-                const statusEl = container ? container.querySelector(".hero-copy-status") : null;
-                const announce = function (btnLabel, statusMsg) {
-                    btn.textContent = btnLabel;
+                if (typeof opts.onReset === "function") {
+                    opts.onReset();
+                }
+                btn._copyResetTimer = null;
+            }, resetDelayMs);
+        }
+
+        function handleSuccess() {
+            setTemporaryState("Copied!");
+            if (typeof opts.onSuccess === "function") {
+                opts.onSuccess();
+            }
+        }
+
+        function handleFailure() {
+            setTemporaryState("Copy failed");
+            if (typeof opts.onFailure === "function") {
+                opts.onFailure();
+            }
+        }
+
+        btn.addEventListener("click", function () {
+            const text = getText();
+            if (skipEmpty && !text) {
+                return;
+            }
+            if (
+                typeof navigator === "undefined" ||
+                !navigator.clipboard ||
+                typeof navigator.clipboard.writeText !== "function"
+            ) {
+                handleFailure();
+                return;
+            }
+            try {
+                Promise.resolve(navigator.clipboard.writeText(text)).then(
+                    handleSuccess,
+                    handleFailure
+                );
+            } catch (_err) {
+                handleFailure();
+            }
+        });
+    }
+
+    globalThis.__imednetBindCopyButton = bindCopyButton;
+
+    function initHeroCopyButtons() {
+        const buttons = document.querySelectorAll(".hero-copy-btn[data-copy-target]");
+        buttons.forEach(function (btn) {
+            const container = btn.closest(".landing-hero-install");
+            const statusEl = container ? container.querySelector(".hero-copy-status") : null;
+            bindCopyButton(btn, {
+                defaultLabel: (btn.textContent || "").trim() || "Copy",
+                resetDelayMs: 2000,
+                skipEmpty: true,
+                getText: function () {
+                    const targetId = btn.getAttribute("data-copy-target");
+                    const targetEl = targetId ? document.getElementById(targetId) : null;
+                    return targetEl ? (targetEl.textContent || "").trim() : "";
+                },
+                onSuccess: function () {
                     if (statusEl) {
-                        statusEl.textContent = statusMsg;
+                        statusEl.textContent = "Install commands copied to clipboard.";
                     }
-                    if (btn._copyResetTimer) {
-                        globalThis.clearTimeout(btn._copyResetTimer);
+                },
+                onFailure: function () {
+                    if (statusEl) {
+                        statusEl.textContent = "Clipboard unavailable; select and copy manually.";
                     }
-                    btn._copyResetTimer = globalThis.setTimeout(function () {
-                        btn.textContent = "Copy";
-                        if (statusEl) {
-                            statusEl.textContent = "";
-                        }
-                        btn._copyResetTimer = null;
-                    }, 2000);
-                };
-                if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-                    navigator.clipboard.writeText(text).then(
-                        function () {
-                            announce("Copied!", "Install commands copied to clipboard.");
-                        },
-                        function () {
-                            announce("Copy failed", "Clipboard unavailable; select and copy manually.");
-                        }
-                    );
-                } else {
-                    announce("Copy failed", "Clipboard unavailable; select and copy manually.");
+                },
+                onReset: function () {
+                    if (statusEl) {
+                        statusEl.textContent = "";
+                    }
                 }
             });
         });

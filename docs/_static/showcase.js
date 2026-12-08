@@ -1157,18 +1157,6 @@
 
     function bindCopyButton(btn, getText, defaultLabel, statusBadge) {
         if (!btn) return;
-        let resetTimer = null;
-
-        function setTemporaryLabel(tempLabel) {
-            btn.textContent = tempLabel;
-            if (resetTimer) {
-                globalThis.clearTimeout(resetTimer);
-            }
-            resetTimer = globalThis.setTimeout(function () {
-                btn.textContent = defaultLabel;
-                resetTimer = null;
-            }, 1500);
-        }
 
         function announceCopyStatus(message, isDanger) {
             if (!statusBadge) {
@@ -1195,37 +1183,81 @@
             }, 1500);
         }
 
-        function handleCopySuccess() {
-            setTemporaryLabel("Copied!");
+        const onSuccess = function () {
             announceCopyStatus(defaultLabel + " succeeded — Copied to clipboard.", false);
-        }
-
-        function handleCopyFailure() {
-            setTemporaryLabel("Copy failed");
+        };
+        const onFailure = function () {
             announceCopyStatus(
-                defaultLabel + " failed — Clipboard unavailable; select and copy text manually.",
+                defaultLabel +
+                    " failed — Clipboard unavailable; select and copy text manually.",
                 true
             );
+        };
+
+        if (typeof globalThis.__imednetBindCopyButton === "function") {
+            globalThis.__imednetBindCopyButton(btn, {
+                getText: getText,
+                defaultLabel: defaultLabel,
+                resetDelayMs: 1500,
+                onSuccess: onSuccess,
+                onFailure: onFailure
+            });
+            return;
+        }
+
+        // Graceful fallback if showcase.js is executed standalone without code_blocks.js
+        const baselineText = defaultLabel || (btn.textContent || "").trim() || "Copy";
+        const hasBaselineAria =
+            typeof btn.hasAttribute === "function"
+                ? btn.hasAttribute("aria-label")
+                : Boolean(btn.getAttribute && btn.getAttribute("aria-label"));
+        const baselineAria =
+            hasBaselineAria && typeof btn.getAttribute === "function"
+                ? btn.getAttribute("aria-label") || ""
+                : "";
+
+        function setFallbackState(tempLabel) {
+            btn.textContent = tempLabel;
+            if (hasBaselineAria && baselineAria && typeof btn.setAttribute === "function") {
+                btn.setAttribute("aria-label", tempLabel + " - " + baselineAria);
+            }
+            if (btn._copyResetTimer) {
+                globalThis.clearTimeout(btn._copyResetTimer);
+            }
+            btn._copyResetTimer = globalThis.setTimeout(function () {
+                btn.textContent = baselineText;
+                if (hasBaselineAria && typeof btn.setAttribute === "function") {
+                    btn.setAttribute("aria-label", baselineAria);
+                }
+                btn._copyResetTimer = null;
+            }, 1500);
         }
 
         btn.addEventListener("click", function () {
-            const text = getText();
+            const text = typeof getText === "function" ? getText() : "";
             if (
                 typeof navigator === "undefined" ||
                 !navigator.clipboard ||
                 typeof navigator.clipboard.writeText !== "function"
             ) {
-                handleCopyFailure();
+                setFallbackState("Copy failed");
+                onFailure();
                 return;
             }
             try {
-                Promise.resolve(navigator.clipboard.writeText(text))
-                    .then(handleCopySuccess)
-                    .catch(function () {
-                        handleCopyFailure();
-                    });
+                Promise.resolve(navigator.clipboard.writeText(text)).then(
+                    function () {
+                        setFallbackState("Copied!");
+                        onSuccess();
+                    },
+                    function () {
+                        setFallbackState("Copy failed");
+                        onFailure();
+                    }
+                );
             } catch (_err) {
-                handleCopyFailure();
+                setFallbackState("Copy failed");
+                onFailure();
             }
         });
     }

@@ -409,6 +409,9 @@ button.drawer-close-btn:hover {
     .explorer-snippet-copy-btn,
     .explorer-output-tab,
     .explorer-copy-btn,
+    .hero-copy-btn,
+    .diataxis-card,
+    .diataxis-card:hover,
     .thebelab-button,
     .thebe-launch-button {
         transition: none !important;
@@ -2852,6 +2855,16 @@ img.toggler:focus-visible,
 .hero-copy-btn:focus-visible {
     outline: 2px solid var(--color-brand-primary);
     outline-offset: 2px;
+}
+
+@media (prefers-contrast: more) {
+    .hero-copy-btn {
+        border: 2px solid currentColor;
+    }
+
+    .hero-copy-btn:focus-visible {
+        outline: 2px solid var(--color-brand-primary);
+    }
 }
 
 .landing-hero-install-pre {

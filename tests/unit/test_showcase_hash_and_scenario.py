@@ -563,7 +563,9 @@ def test_showcase_accessible_code_blocks_module_scope_and_bindings() -> None:
     assert "subtree: true" in code_blocks_content
     assert 'tabindex", "0"' in code_blocks_content
     assert 'role", "region"' in code_blocks_content
-    assert 'aria-label", "Code snippet"' in code_blocks_content
+    assert '"aria-label"' in code_blocks_content
+    assert '"Code snippet"' in code_blocks_content
+    assert "resolveCodeRegionLabel" in code_blocks_content
     assert "block.clientWidth > 0" in code_blocks_content
     assert "removeAttribute" in code_blocks_content and "tabindex" in code_blocks_content
 
