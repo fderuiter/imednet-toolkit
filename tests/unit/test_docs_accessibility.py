@@ -185,25 +185,33 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
         @staticmethod
         def audit_directory(
             root_dir: Path,
-        ) -> tuple[int, list[str], dict[str, list[tuple[str, str | None]]]]:
+        ) -> tuple[int, list[str], dict[str, list[tuple[str, str | None]]], dict[str, int]]:
             from html.parser import HTMLParser
 
             class _Parser(HTMLParser):
                 def __init__(self) -> None:
                     super().__init__()
                     self.headings: list[tuple[str, str | None, str]] = []
+                    self.h1_count: int = 0
                     self._stack: list[tuple[str, set[str]]] = []
 
                 def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
                     attr_map = dict(attrs)
                     classes = set((attr_map.get("class") or "").split())
+                    if tag == "h1":
+                        self.h1_count += 1
                     if attr_map.get("role") == "heading":
                         in_sidebar = any("sidebar-tree" in c for _, c in self._stack)
                         in_toctree = any("toctree-wrapper" in c for _, c in self._stack)
+                        is_card_rubric = bool(classes & {"role-card-title", "diataxis-card-title"})
                         zone = (
                             "sidebar-tree"
                             if in_sidebar
-                            else ("toctree-wrapper" if in_toctree else "other")
+                            else (
+                                "toctree-wrapper"
+                                if in_toctree
+                                else ("card-rubric" if is_card_rubric else "other")
+                            )
                         )
                         self.headings.append((zone, attr_map.get("aria-level"), tag))
                     self._stack.append((tag, classes))
@@ -217,6 +225,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
             total_headings = 0
             violations: list[str] = []
             by_page: dict[str, list[tuple[str, str | None]]] = {}
+            h1_counts: dict[str, int] = {}
             valid_levels = {"1", "2", "3", "4", "5", "6"}
 
             for html_file in sorted(root_dir.rglob("*.html")):
@@ -224,6 +233,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 parser = _Parser()
                 parser.feed(html_file.read_text(encoding="utf-8", errors="ignore"))
                 by_page[rel] = [(zone, lvl) for zone, lvl, _tag in parser.headings]
+                h1_counts[rel] = parser.h1_count
                 for zone, lvl, tag in parser.headings:
                     total_headings += 1
                     if lvl not in valid_levels:
@@ -234,9 +244,9 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         violations.append(
                             f"{rel}: .sidebar-tree heading expected aria-level='2', got {lvl!r}"
                         )
-            return total_headings, violations, by_page
+            return total_headings, violations, by_page, h1_counts
 
-    total_role_headings, heading_violations, page_headings = (
+    total_role_headings, heading_violations, page_headings, page_h1_counts = (
         _HeadingRoleAuditParser.audit_directory(html_dir)
     )
     assert total_role_headings > 0, (
@@ -245,6 +255,21 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
     assert heading_violations == [], (
         "Invalid or missing aria-level on [role='heading'] elements:\n"
         + "\n".join(heading_violations[:25])
+    )
+    assert page_h1_counts.get("index.html") == 1, (
+        f"Expected exactly one <h1> on index.html, got {page_h1_counts.get('index.html')}"
+    )
+    idx_card_levels = [
+        lvl for zone, lvl in page_headings.get("index.html", []) if zone == "card-rubric"
+    ]
+    assert idx_card_levels == ["3"] * 7, (
+        f"Expected seven aria-level='3' card headings on index.html, got {idx_card_levels}"
+    )
+    not_found_card_levels = [
+        lvl for zone, lvl in page_headings.get("404.html", []) if zone == "card-rubric"
+    ]
+    assert not_found_card_levels == ["3"] * 3, (
+        f"Expected three aria-level='3' card headings on 404.html, got {not_found_card_levels}"
     )
     idx_wrapper_levels = [
         lvl for zone, lvl in page_headings.get("index.html", []) if zone == "toctree-wrapper"
@@ -1260,6 +1285,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
 
                 # Verify [role="heading"] aria-level hierarchy & caption styling in Chromium
+                assert idx_page.locator("h1").count() == 1
                 idx_heading_audit = idx_page.evaluate(
                     """() => {
                         return Array.from(document.querySelectorAll('[role="heading"]')).map((el) => {
@@ -1270,23 +1296,33 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                 ariaLevel: el.getAttribute('aria-level'),
                                 inSidebar: !!el.closest('.sidebar-tree'),
                                 inToctreeWrapper: !!el.closest('.toctree-wrapper'),
+                                isCardRubric: (
+                                    el.classList.contains('role-card-title')
+                                    || el.classList.contains('diataxis-card-title')
+                                ),
                                 borderBottomStyle: cs.borderBottomStyle,
                                 borderBottomWidth: parseFloat(cs.borderBottomWidth)
                             };
                         });
                     }"""
                 )
-                assert len(idx_heading_audit) == 5
+                assert len(idx_heading_audit) == 12
                 idx_wrapper_texts = [h["text"] for h in idx_heading_audit if h["inToctreeWrapper"]]
                 assert idx_wrapper_texts == []
                 idx_sidebar_texts = [h["text"] for h in idx_heading_audit if h["inSidebar"]]
+                assert len(idx_sidebar_texts) == 5
                 assert "Maintainer & Contributor:" in idx_sidebar_texts
+                idx_card_rubrics = [h for h in idx_heading_audit if h["isCardRubric"]]
+                assert len(idx_card_rubrics) == 7
                 for h_item in idx_heading_audit:
                     assert h_item["ariaLevel"] in {"1", "2", "3", "4", "5", "6"}, (
                         f"index.html [role='heading'] ({h_item['text']!r}) has invalid aria-level={h_item['ariaLevel']!r}"
                     )
                     if h_item["inSidebar"]:
                         assert h_item["ariaLevel"] == "2"
+                    if h_item["isCardRubric"]:
+                        assert h_item["tag"] == "P"
+                        assert h_item["ariaLevel"] == "3"
                     if h_item["inToctreeWrapper"]:
                         assert h_item["ariaLevel"] == "3"
                         assert h_item["borderBottomWidth"] == 0.0, (

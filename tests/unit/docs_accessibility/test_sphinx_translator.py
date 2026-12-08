@@ -20,9 +20,13 @@ def test_accessible_html5_translator_toctree_caption_aria_levels(tmp_path: Path)
     class _TranslatorAppStub:
         def __init__(self) -> None:
             self.translators: dict[str, object] = {}
+            self.nodes: dict[object, dict[str, object]] = {}
 
         def set_translator(self, name: str, translator_class: object, **_kwargs: object) -> None:
             self.translators[name] = translator_class
+
+        def add_node(self, node: object, **kwargs: object) -> None:
+            self.nodes[node] = kwargs
 
         def add_autodocumenter(self, *_args: object, **_kwargs: object) -> None:
             pass
@@ -34,6 +38,11 @@ def test_accessible_html5_translator_toctree_caption_aria_levels(tmp_path: Path)
     docs_conf.setup(stub_app)
     assert stub_app.translators["html"] is docs_conf._AccessibleHTML5Translator
     assert stub_app.translators["dirhtml"] is docs_conf._AccessibleHTML5Translator
+    assert stub_app.nodes[nodes.rubric]["override"] is True
+    assert stub_app.nodes[nodes.rubric]["html"] == (
+        docs_conf._AccessibleHTML5Translator.visit_rubric,
+        docs_conf._AccessibleHTML5Translator.depart_rubric,
+    )
 
     # 2. Spin up minimal Sphinx html and dirhtml apps wired with docs/conf.py translator
     src_dir = tmp_path / "src"
@@ -370,3 +379,97 @@ def test_accessible_translator_link_labels_and_viewcode_backlinks(tmp_path: Path
     docs_conf._label_viewcode_backlinks(None, "index", "page.html", untouched_ctx, None)
     docs_conf._label_viewcode_backlinks(None, "_modules/index", "page.html", untouched_ctx, None)
     assert "aria-label=" not in untouched_ctx["body"]
+
+
+@pytest.mark.unit
+def test_accessible_html5_translator_card_rubric_aria_levels(tmp_path: Path) -> None:
+    """Verify _AccessibleHTML5Translator emits contextual aria-level only on card-title rubrics."""
+    from docs import conf as docs_conf
+    from docutils import nodes
+    from docutils.utils import new_document
+    from sphinx.application import Sphinx
+    from sphinx.util.docutils import docutils_namespace
+
+    src_dir = tmp_path / "src_rubric"
+    src_dir.mkdir()
+    (src_dir / "conf.py").write_text(
+        'project = "test"\nextensions = ["myst_parser"]\nhtml_theme = "furo"\nmaster_doc = "index"\n',
+        encoding="utf-8",
+    )
+    (src_dir / "index.rst").write_text("Root\n====\n", encoding="utf-8")
+
+    with docutils_namespace():
+        app = Sphinx(
+            srcdir=str(src_dir),
+            confdir=str(src_dir),
+            outdir=str(tmp_path / "out_rubric"),
+            doctreedir=str(tmp_path / "doctrees_rubric"),
+            buildername="html",
+        )
+        app.set_translator("html", docs_conf._AccessibleHTML5Translator)
+        app.add_node(
+            nodes.rubric,
+            override=True,
+            html=(
+                docs_conf._AccessibleHTML5Translator.visit_rubric,
+                docs_conf._AccessibleHTML5Translator.depart_rubric,
+            ),
+        )
+
+        # Standalone fragment (section_level == 0) clamps to aria-level="2"
+        standalone_partial = app.builder.render_partial(
+            nodes.rubric("", "Standalone Card", classes=["role-card-title"])
+        )["fragment"]
+        assert (
+            '<p aria-level="2" class="role-card-title rubric" role="heading">Standalone Card</p>'
+            in standalone_partial
+        )
+
+        app.builder.prepare_writing({"index"})
+        app.builder.current_docname = "index"
+        app.builder.secnumbers = {}
+        app.builder.fignumbers = {}
+        doc = new_document("index", app.builder.docsettings)
+
+        sec_h1 = nodes.section(ids=["h1-sec"])
+        sec_h1 += nodes.title("", "Welcome")
+
+        sec_h2 = nodes.section(ids=["h2-sec"])
+        sec_h2 += nodes.title("", "Role-Based Pathways")
+        sec_h2 += nodes.rubric("", "Integration Engineers", classes=["role-card-title"])
+        sec_h2 += nodes.rubric("", "Tutorials", classes=["diataxis-card-title"])
+        sec_h2 += nodes.rubric("", "Plain Rubric Note")
+        sec_h2 += nodes.rubric("", "MyST Leveled Rubric", level=4)
+
+        # Nest down to depth 7 (section_level 7 + initial_header_level 1 = 8 -> clamped to 6)
+        parent_sec = sec_h2
+        for depth in range(3, 8):
+            nested = nodes.section(ids=[f"sec-{depth}"])
+            nested += nodes.title("", f"Heading {depth}")
+            if depth in (5, 6, 7):
+                nested += nodes.rubric("", f"Deep Card {depth}", classes=["role-card-title"])
+            parent_sec += nested
+            parent_sec = nested
+
+        sec_h1 += sec_h2
+        doc += sec_h1
+
+        translator = docs_conf._AccessibleHTML5Translator(doc, app.builder)
+        doc.walkabout(translator)
+        rendered = "".join(translator.body)
+
+    assert (
+        '<p aria-level="3" class="role-card-title rubric" role="heading">Integration Engineers</p>'
+        in rendered
+    )
+    assert (
+        '<p aria-level="3" class="diataxis-card-title rubric" role="heading">Tutorials</p>'
+        in rendered
+    )
+    assert '<p class="rubric">Plain Rubric Note</p>' in rendered
+    assert '<h4 class="rubric">MyST Leveled Rubric</h4>' in rendered
+    for depth in (5, 6, 7):
+        assert (
+            f'<p aria-level="6" class="role-card-title rubric" role="heading">Deep Card {depth}</p>'
+            in rendered
+        )
