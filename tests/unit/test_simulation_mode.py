@@ -174,6 +174,12 @@ def test_simulation_codings_and_record_revisions_routes():
         assert rev.record_revision == 1
 
 
+_SIM_AUTH_HEADERS = {
+    "x-api-key": "test-api-key",
+    "x-imn-security-key": "test-security-key",
+}
+
+
 def test_simulation_records_create_returns_202_and_appends_revisions():
     """Verify POST /records returns HTTP 202 and appends audit RecordRevisions."""
     state = SimulationState()
@@ -196,7 +202,9 @@ def test_simulation_records_create_returns_202_and_appends_revisions():
             },
         ]
 
-        raw_resp = httpx.Client(transport=transport, base_url="https://sim.local").post(
+        raw_resp = httpx.Client(
+            transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+        ).post(
             "/api/v1/edc/studies/STUDY/records",
             json=[{"subjectKey": "SUB1", "formKey": "F_DM", "data": {}}],
         )
@@ -242,7 +250,18 @@ def test_simulation_users_contract_fields_and_include_inactive():
 
 
 def test_simulation_strict_mode_zero_additive_drift():
-    """Verify updated simulation contract routes pass IMEDNET_STRICT_MODE=true without drift."""
+    """Verify all 12 collection endpoints, jobs, SchemaValidator, and load_from_api pass IMEDNET_STRICT_MODE=true."""
+    from imednet.datadict.loaders.api import load_from_api
+    from imednet.validation.cache import SchemaValidator
+
+    state = SimulationState()
+    for user in state.users:
+        for role in user.get("roles", []):
+            assert isinstance(role["dateCreated"], list) and len(role["dateCreated"]) == 7
+            assert isinstance(role["dateModified"], list) and len(role["dateModified"]) == 7
+            assert all(type(x) is int for x in role["dateCreated"])
+            assert all(type(x) is int for x in role["dateModified"])
+
     with patch.dict(os.environ, {"IMEDNET_STRICT_MODE": "true"}, clear=True):
         sdk = ImednetSDK(simulation_mode=True)
         assert len(list(sdk.studies.list())) == 3
@@ -255,16 +274,34 @@ def test_simulation_strict_mode_zero_additive_drift():
         assert len(list(sdk.codings.list(study_key="STUDY"))) == 2
         assert len(list(sdk.queries.list(study_key="STUDY"))) == 2
         assert len(list(sdk.intervals.list(study_key="STUDY"))) == 1
+        assert len(list(sdk.variables.list(study_key="STUDY"))) == 21
         assert len(list(sdk.users.list(study_key="STUDY", include_inactive=True))) == 3
+        assert sdk.jobs.get("STUDY", "BATCH").batch_id == "BATCH"
+
+        # Data dictionary & SchemaValidator strict-mode parity
+        assert len(sdk.get_variables("STUDY")) == 21
+        validator = SchemaValidator(sdk)
+        validator.refresh("STUDY")
+        dd = load_from_api(sdk, "STUDY")
+        assert dd.metadata.studyKey == "STUDY"
+        assert len(dd.forms) == 3
+
+        # YYYY-MM-DD Visit date filtering
+        exact_visits = list(sdk.visits.list("STUDY", visit_date="2026-01-10"))
+        assert [v.visit_id for v in exact_visits] == [401]
+        le_visits = list(sdk.visits.list("STUDY", visit_date=("<=", "2026-01-10")))
+        assert [v.visit_id for v in le_visits] == [401]
 
 
 def test_simulation_filter_operators_quotes_and_connectors():
-    """Verify <, <=, >, >=, ==, !=, =~, quoted strings, AND (;), and OR (,) filters."""
+    """Verify <, <=, >, >=, ==, !=, quoted strings, AND (;), OR (,), and strict filter rejections."""
     state = SimulationState()
     transport = create_simulation_transport(state)
     with patch.dict(os.environ, {}, clear=True):
         sdk = ImednetSDK(transport=transport, simulation_mode=True)
-        client = httpx.Client(transport=transport, base_url="https://sim.local")
+        client = httpx.Client(
+            transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+        )
 
         # Quoted string containing whitespace via SDK filter builder
         north_sites = list(sdk.sites.list(study_key="DEMO-STUDY", site_name="North Site"))
@@ -309,13 +346,13 @@ def test_simulation_filter_operators_quotes_and_connectors():
         ne_forms = list(sdk.forms.list(study_key="STUDY", form_id=("!=", 301)))
         assert [f.form_key for f in ne_forms] == ["F_VS", "F_AE"]
 
-        # Regex / contains operator (=~) via HTTP transport filter
+        # Regex operator (=~) is forbidden in standard filter (only allowed in recordDataFilter)
         regex_resp = client.get(
             "/api/v1/edc/studies/STUDY/codings",
             params={"filter": "dictionaryName=~^Med"},
         )
-        assert regex_resp.status_code == 200
-        assert [c["codingId"] for c in regex_resp.json()["data"]] == [1101]
+        assert regex_resp.status_code == 400
+        assert regex_resp.json()["metadata"]["status"] == "BAD_REQUEST"
 
         # OR connector (,) via list of values on PopStudyKeyStrategy endpoint
         or_codings = list(sdk.codings.list(study_key="STUDY", code=["C16576", "W001"]))
@@ -348,38 +385,21 @@ def test_simulation_filter_operators_quotes_and_connectors():
         assert or_resp.status_code == 200
         assert len(or_resp.json()["data"]) == 2
 
-        # Dotted recordData.<key> filter lookup on pinned SimulationState via SimulationTransport
-        dotted_age_resp = client.get(
-            "/api/v1/edc/studies/STUDY/records",
-            params={"filter": "recordData.V_AGE>40"},
-        )
-        assert dotted_age_resp.status_code == 200
-        dotted_age_body = dotted_age_resp.json()
-        assert dotted_age_body["pagination"]["totalElements"] == 1
-        assert [r["recordId"] for r in dotted_age_body["data"]] == [601]
-        assert dotted_age_body["data"][0]["recordData"]["V_AGE"] == 45
-
-        # Dotted snake_case record_data.<key>, != missing-key skip, OR across dotted keys, and SDK kwargs
-        dotted_snake_resp = client.get(
-            "/api/v1/edc/studies/STUDY/records",
-            params={"filter": "record_data.V_WEIGHT>=68.5"},
-        )
-        assert dotted_snake_resp.status_code == 200
-        assert [r["recordId"] for r in dotted_snake_resp.json()["data"]] == [602]
-
-        dotted_ne_resp = client.get(
-            "/api/v1/edc/studies/STUDY/records",
-            params={"filter": "recordData.V_AGE!=50"},
-        )
-        assert dotted_ne_resp.status_code == 200
-        assert [r["recordId"] for r in dotted_ne_resp.json()["data"]] == [601]
-
-        dotted_or_resp = client.get(
-            "/api/v1/edc/studies/STUDY/records",
-            params={"filter": "recordData.V_AGE>40,recordData.V_WEIGHT>60"},
-        )
-        assert dotted_or_resp.status_code == 200
-        assert [r["recordId"] for r in dotted_or_resp.json()["data"]] == [601, 602]
+        # Dotted paths and snake_case keys inside `filter` are rejected with HTTP 400
+        for bad_filter in (
+            "recordData.V_AGE>40",
+            "record_data.V_WEIGHT>=68.5",
+            "recordData.V_AGE!=50",
+            "recordData.V_AGE>40,recordData.V_WEIGHT>60",
+            "form_key==F_DM",
+            "FORMKEY==F_DM",
+        ):
+            bad_f_resp = client.get(
+                "/api/v1/edc/studies/STUDY/records",
+                params={"filter": bad_filter},
+            )
+            assert bad_f_resp.status_code == 400, f"Expected 400 for {bad_filter}"
+            assert bad_f_resp.json()["metadata"]["status"] == "BAD_REQUEST"
 
 
 def test_simulation_record_data_filter_and_missing_keys():
@@ -418,9 +438,9 @@ def test_simulation_record_data_filter_and_missing_keys():
         mid_lt = list(sdk.records.list(study_key="STUDY", record_data_filter="V_WEIGHT<80"))
         assert [r.record_id for r in mid_lt] == [602]
 
-        # != skips records missing V_WEIGHT rather than falsely matching them
+        # != evaluates True on missing keys (matching CompiledRecordPredicate semantics)
         not_heavy = list(sdk.records.list(study_key="STUDY", record_data_filter="V_WEIGHT!=82"))
-        assert [r.record_id for r in not_heavy] == [602]
+        assert [r.record_id for r in not_heavy] == [601, 602, 600]
 
         # Quoted value with comma and =~ regex on recordDataFilter
         quoted_match = list(
@@ -448,21 +468,31 @@ def test_simulation_record_data_filter_and_missing_keys():
         assert len(projected) == 4
         assert all(r.record_data is None for r in projected)
 
-        client = httpx.Client(transport=transport, base_url="https://sim.local")
+        client = httpx.Client(
+            transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+        )
         sorted_proj_resp = client.get(
             "/api/v1/edc/studies/STUDY/records",
-            params={"recordDataFilter": "none", "sort": "recordData.V_WEIGHT,desc"},
+            params={"recordDataFilter": "none", "sort": "recordId,desc"},
         )
         assert sorted_proj_resp.status_code == 200
         assert [r["recordId"] for r in sorted_proj_resp.json()["data"]] == [603, 602, 601, 600]
         assert all(r["recordData"] is None for r in sorted_proj_resp.json()["data"])
+
+        bad_sort_resp = client.get(
+            "/api/v1/edc/studies/STUDY/records",
+            params={"recordDataFilter": "none", "sort": "recordData.V_WEIGHT,desc"},
+        )
+        assert bad_sort_resp.status_code == 400
 
 
 def test_simulation_sort_and_pagination_metadata_envelopes():
     """Verify sort application and contract metadata/pagination keys."""
     state = SimulationState()
     transport = create_simulation_transport(state)
-    client = httpx.Client(transport=transport, base_url="https://sim.local")
+    client = httpx.Client(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    )
 
     with patch.dict(os.environ, {}, clear=True):
         sdk = ImednetSDK(transport=transport, simulation_mode=True)
@@ -519,7 +549,9 @@ def test_simulation_sort_and_pagination_metadata_envelopes():
 def test_simulation_invalid_filters_and_regex_return_400():
     """Verify mixed AND/OR connectors, unclosed quotes, and invalid regex return HTTP 400."""
     transport = create_simulation_transport(SimulationState())
-    client = httpx.Client(transport=transport, base_url="https://sim.local")
+    client = httpx.Client(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    )
 
     # Mixed ';' and ',' connectors
     mixed_resp = client.get(
@@ -651,7 +683,9 @@ async def test_async_sdk_simulation_mode():
                     )
                 ]
 
-    async with httpx.AsyncClient(transport=transport, base_url="https://sim.local") as aclient:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    ) as aclient:
         post_resp = await aclient.post(
             "/api/v1/edc/studies/STUDY/records",
             json=[{"subjectKey": "SUB1", "formKey": "F_DM", "data": {"V_AGE": 60}}],
@@ -678,10 +712,9 @@ async def test_async_sdk_simulation_mode():
 
         async_dotted_resp = await aclient.get(
             "/api/v1/edc/studies/STUDY/records",
-            params={"filter": "recordData.V_AGE>40", "sort": "recordData.V_AGE,desc"},
+            params={"filter": "recordData.V_AGE>40"},
         )
-        assert async_dotted_resp.status_code == 200
-        assert [r["recordData"]["V_AGE"] for r in async_dotted_resp.json()["data"]] == [60, 45]
+        assert async_dotted_resp.status_code == 400
 
 
 def test_simulation_filter_sort_and_state_edge_cases():
@@ -707,7 +740,21 @@ def test_simulation_filter_sort_and_state_edge_cases():
     assert state.get_job_results("STUDY", "AUTO-BATCH") is None
 
     transport = create_simulation_transport(state)
-    client = httpx.Client(transport=transport, base_url="https://sim.local")
+    unauth_client = httpx.Client(transport=transport, base_url="https://sim.local")
+    unauth_resp = unauth_client.get("/api/v1/edc/studies")
+    assert unauth_resp.status_code == 401
+    assert unauth_resp.json()["metadata"]["status"] == "UNAUTHORIZED"
+
+    bearer_client = httpx.Client(
+        transport=transport,
+        base_url="https://sim.local",
+        headers={"Authorization": "Bearer sim-oidc-token"},
+    )
+    assert bearer_client.get("/api/v1/edc/studies").status_code == 200
+
+    client = httpx.Client(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    )
     assert client.get("/api/v1/edc/studies/STUDY/jobs/AUTO-BATCH").status_code == 404
     assert client.get("/api/v1/edc/studies/STUDY/jobs/AUTO-BATCH/results").status_code == 404
     assert client.get("/api/v1/edc/jobs/AUTO-BATCH").status_code == 404
@@ -727,7 +774,7 @@ def test_simulation_filter_sort_and_state_edge_cases():
     )
     assert [c["codingId"] for c in num_str_resp.json()["data"]] == [1102]
 
-    # Filter 'none' bypass, list/dict field handling, non-bool/non-float inequality
+    # Filter 'none' bypass, non-bool/non-float inequality, and unsupported filter attribute rejection
     assert (
         client.get("/api/v1/edc/studies/STUDY/records", params={"filter": "none"}).status_code
         == 200
@@ -741,18 +788,16 @@ def test_simulation_filter_sort_and_state_edge_cases():
         >= 1
     )
     assert (
-        len(
-            client.get(
-                "/api/v1/edc/studies/STUDY/subjects", params={"filter": "keywords!=empty"}
-            ).json()["data"]
-        )
-        >= 1
+        client.get(
+            "/api/v1/edc/studies/STUDY/subjects", params={"filter": "keywords!=empty"}
+        ).status_code
+        == 400
     )
     assert (
         client.get(
             "/api/v1/edc/studies/STUDY/subjects", params={"filter": "keywords=~test"}
-        ).json()["data"]
-        == []
+        ).status_code
+        == 400
     )
     assert (
         len(
@@ -763,21 +808,70 @@ def test_simulation_filter_sort_and_state_edge_cases():
         == 3
     )
 
-    # Repeated multi-field sort, ISO sort, and missing recordData sort
-    sort_resp = client.get(
+    # Repeated multi-field sort with valid sort attributes succeeds, invalid page/size/sort -> 400
+    valid_sort_resp = client.get(
         "/api/v1/edc/studies/STUDY/records",
         params=[
             ("sort", "deleted,asc"),
             ("sort", "dateCreated,desc"),
-            ("sort", "V_AGE,asc"),
-            ("page", "invalid"),
-            ("size", "-5"),
+            ("page", "0"),
+            ("size", "25"),
         ],
     )
-    assert sort_resp.status_code == 200
-    assert [r["recordId"] for r in sort_resp.json()["data"]] == [602, 601, 600]
+    assert valid_sort_resp.status_code == 200
+    assert [r["recordId"] for r in valid_sort_resp.json()["data"]] == [602, 601, 600]
 
-    # Empty result pagination, variables/jobs/direct-jobs/fallback routes, single-dict POST
+    for invalid_paging in (
+        {"page": "invalid"},
+        {"page": "-1"},
+        {"size": "0"},
+        {"size": "-5"},
+        {"size": "501"},
+        {"size": "invalid"},
+        {"sort": "V_AGE,asc"},
+        {"unknownParam": "1"},
+    ):
+        resp = client.get("/api/v1/edc/studies/STUDY/records", params=invalid_paging)
+        assert resp.status_code == 400, f"Expected 400 for {invalid_paging}, got {resp.status_code}"
+
+    # Per-route allowlist: /intervals and /users reject `filter`, non-records reject `recordDataFilter`
+    assert (
+        client.get(
+            "/api/v1/edc/studies/STUDY/intervals", params={"filter": "intervalId==501"}
+        ).status_code
+        == 400
+    )
+    assert (
+        client.get(
+            "/api/v1/edc/studies/STUDY/users", params={"filter": "login==sim_user"}
+        ).status_code
+        == 400
+    )
+    assert (
+        client.get(
+            "/api/v1/edc/studies/STUDY/users", params={"includeInactive": "notabool"}
+        ).status_code
+        == 400
+    )
+    for non_record_path in (
+        "/api/v1/edc/studies",
+        "/api/v1/edc/studies/STUDY/sites",
+        "/api/v1/edc/studies/STUDY/subjects",
+        "/api/v1/edc/studies/STUDY/forms",
+        "/api/v1/edc/studies/STUDY/visits",
+        "/api/v1/edc/studies/STUDY/variables",
+        "/api/v1/edc/studies/STUDY/intervals",
+        "/api/v1/edc/studies/STUDY/codings",
+        "/api/v1/edc/studies/STUDY/queries",
+        "/api/v1/edc/studies/STUDY/recordRevisions",
+        "/api/v1/edc/studies/STUDY/users",
+    ):
+        rdf_resp = client.get(non_record_path, params={"recordDataFilter": "V_AGE>10"})
+        assert rdf_resp.status_code == 400, (
+            f"Expected 400 for recordDataFilter on {non_record_path}"
+        )
+
+    # Empty result pagination and unbacked routes -> HTTP 404
     empty_resp = client.get(
         "/api/v1/edc/studies/STUDY/records", params={"filter": "recordId==999999"}
     )
@@ -785,17 +879,57 @@ def test_simulation_filter_sort_and_state_edge_cases():
     assert empty_resp.json()["data"] == []
 
     assert client.get("/api/v1/edc/studies/STUDY/variables").status_code == 200
-    assert isinstance(client.get("/api/v1/edc/studies/STUDY/jobs").json(), list)
-    assert client.get("/api/v1/edc/jobs/BATCH").json()["batchId"] == "BATCH"
-    assert client.get("/api/v1/edc/unknownResource").json()["data"] == []
-    post_job_resp = client.post(
-        "/api/v1/edc/studies/STUDY/records", json={"subjectKey": "SUB1", "V_AGE": 40}
+    for unbacked_path in (
+        "/api/v1/edc/studies/STUDY",
+        "/api/v1/edc/studies/STUDY/jobs",
+        "/api/v1/edc/jobs",
+        "/api/v1/edc/jobs/BATCH",
+        "/api/v1/edc/jobs/BATCH/results",
+        "/api/v1/edc/unknownResource",
+    ):
+        unbacked_resp = client.get(unbacked_path)
+        assert unbacked_resp.status_code == 404, f"Expected 404 for {unbacked_path}"
+        assert unbacked_resp.json()["metadata"]["status"] == "NOT_FOUND"
+
+    # POST /records validation: requires Content-Type: application/json and non-empty BaseRecordRequest array
+    assert (
+        client.post(
+            "/api/v1/edc/studies/STUDY/records",
+            json={"subjectKey": "SUB1", "V_AGE": 40},
+        ).status_code
+        == 400
     )
-    assert post_job_resp.status_code == 202
-    batch_id = post_job_resp.json()["batchId"]
+    assert client.post("/api/v1/edc/studies/STUDY/records", json=[]).status_code == 400
+    assert (
+        client.post(
+            "/api/v1/edc/studies/STUDY/records",
+            json=[{"subjectKey": "SUB1", "unknownField": 1}],
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/v1/edc/studies/STUDY/records",
+            content=b'[{"subjectKey": "SUB1"}]',
+            headers={"content-type": "text/plain"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/v1/edc/studies/STUDY/records",
+            content=b"{invalid",
+            headers={"content-type": "application/json"},
+        ).status_code
+        == 400
+    )
+    valid_post_resp = client.post(
+        "/api/v1/edc/studies/STUDY/records",
+        json=[{"subjectKey": "SUB1", "formKey": "F_DM", "data": {"V_AGE": 40}}],
+    )
+    assert valid_post_resp.status_code == 202
+    batch_id = valid_post_resp.json()["batchId"]
     assert len(client.get(f"/api/v1/edc/studies/STUDY/jobs/{batch_id}/results").json()) == 1
-    assert len(client.get(f"/api/v1/edc/jobs/{batch_id}/results").json()) == 1
-    assert client.post("/api/v1/edc/studies/STUDY/records", content=b"{invalid").status_code == 202
 
     # Malformed filter & sort syntax -> HTTP 400
     bad_params = [
@@ -822,21 +956,12 @@ def test_simulation_filter_sort_and_state_edge_cases():
         resp = client.get("/api/v1/edc/studies/STUDY/forms", params=params)
         assert resp.status_code == 400, f"Expected 400 for {params}, got {resp.status_code}"
 
-    # Non-dict intermediate segment and nested dotted dict lookup
+    # Dotted paths inside `filter` are rejected with HTTP 400
     non_dict_dotted = client.get(
         "/api/v1/edc/studies/STUDY/records",
         params={"filter": "recordId.nested==601"},
     )
-    assert non_dict_dotted.status_code == 200
-    assert non_dict_dotted.json()["data"] == []
-
-    state.records[0]["recordData"]["nested"] = {"severity": "MILD", "literal.key": "OK"}
-    nested_dotted = client.get(
-        "/api/v1/edc/studies/STUDY/records",
-        params={"filter": "recordData.nested.severity==MILD;recordData.nested.literal.key==OK"},
-    )
-    assert nested_dotted.status_code == 200
-    assert [r["recordId"] for r in nested_dotted.json()["data"]] == [601]
+    assert non_dict_dotted.status_code == 400
 
 
 def test_simulation_filters_sorting_and_subresources():
@@ -1282,7 +1407,9 @@ def test_simulation_study_coherent_foreign_keys_and_cleared_fixtures():
     """Verify synthesized clinical foreign keys across Studies, Query types, and cleared-fixture guards."""
     state = SimulationState()
     transport = create_simulation_transport(state)
-    client = httpx.Client(transport=transport, base_url="https://sim.local")
+    client = httpx.Client(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    )
 
     with patch.dict(os.environ, {"IMEDNET_STRICT_MODE": "true"}, clear=True):
         sdk = ImednetSDK(transport=transport, simulation_mode=True)
@@ -1379,7 +1506,9 @@ def test_simulation_create_records_materializes_unseeded_study_and_isolates_jobs
         "_study_key": "STUDY",
     }
     transport = create_simulation_transport(state)
-    client = httpx.Client(transport=transport, base_url="https://sim.local")
+    client = httpx.Client(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    )
 
     with patch.dict(os.environ, {"IMEDNET_STRICT_MODE": "true"}, clear=True):
         sdk = ImednetSDK(transport=transport, simulation_mode=True)
@@ -1436,12 +1565,11 @@ def test_simulation_create_records_materializes_unseeded_study_and_isolates_jobs
             == 404
         )
         assert client.get(f"/api/v1/edc/studies/MY_STUDY/jobs/{study_batch_id}").status_code == 404
-        assert client.get(f"/api/v1/edc/jobs/{study_batch_id}").status_code == 200
-        assert client.get(f"/api/v1/edc/jobs/{study_batch_id}/results").status_code == 200
+        assert client.get(f"/api/v1/edc/jobs/{study_batch_id}").status_code == 404
+        assert client.get(f"/api/v1/edc/jobs/{study_batch_id}/results").status_code == 404
+        assert client.get("/api/v1/edc/studies/DEMO-STUDY/jobs").status_code == 404
 
-        demo_visible_batches = {
-            j["batchId"] for j in client.get("/api/v1/edc/studies/DEMO-STUDY/jobs").json()
-        }
+        demo_visible_batches = {j["batchId"] for j in state.get_jobs("DEMO-STUDY")}
         assert study_batch_id not in demo_visible_batches
         assert my_study_job.batch_id not in demo_visible_batches
 
@@ -1567,7 +1695,11 @@ def test_simulation_get_job_omits_inline_results_and_serves_result_url_rejection
 
     # Direct HTTP GET /jobs/{batchId} omits "results" while GET /jobs/{batchId}/results returns items
     transport = create_simulation_transport(state)
-    with httpx.Client(transport=transport, base_url="https://edc.prod.imednetapi.com") as client:
+    with httpx.Client(
+        transport=transport,
+        base_url="https://edc.prod.imednetapi.com",
+        headers=_SIM_AUTH_HEADERS,
+    ) as client:
         status_json = client.get("/api/v1/edc/studies/STUDY/jobs/BATCH-REJ-SIM").json()
         assert "results" not in status_json
         results_json = client.get("/api/v1/edc/studies/STUDY/jobs/BATCH-REJ-SIM/results").json()
@@ -1600,3 +1732,97 @@ def test_simulation_get_job_omits_inline_results_and_serves_result_url_rejection
             assert len(exc_info.value.status.results) == 2
             assert "V_WEIGHT" in str(exc_info.value)
             assert "V_SYSBP" in str(exc_info.value)
+
+
+def test_simulation_transport_and_compiled_record_predicate_parity():
+    """Verify identical Record ID matches between SimulationTransport and CompiledRecordPredicate."""
+    from imednet.utils.record_filter_eval import compile_record_predicate
+
+    state = SimulationState()
+    state.records.extend(
+        [
+            {
+                "recordId": 610,
+                "recordOid": "REC-610",
+                "studyKey": "STUDY",
+                "subjectKey": "SUB1",
+                "subjectId": 201,
+                "formId": 301,
+                "formKey": "F_DM",
+                "visitId": 401,
+                "intervalId": 501,
+                "siteId": 101,
+                "recordType": "Standard",
+                "recordStatus": "Complete",
+                "recordData": {"V_AGE": None, "V_FLAG": True},
+                "deleted": None,
+                "dateCreated": "2026-01-10T09:40:00Z",
+                "dateModified": "2026-01-10T09:40:00Z",
+                "lastUpdated": "2026-01-10T09:40:00Z",
+            },
+            {
+                "recordId": 611,
+                "recordOid": "REC-611",
+                "studyKey": "STUDY",
+                "subjectKey": "SUB1",
+                "subjectId": 201,
+                "formId": 301,
+                "formKey": "F_DM",
+                "visitId": 401,
+                "intervalId": 501,
+                "siteId": 101,
+                "recordType": "Standard",
+                "recordStatus": "Complete",
+                "recordData": None,
+                "deleted": True,
+                "dateCreated": "2026-01-10T09:45:00Z",
+                "dateModified": "2026-01-10T09:45:00Z",
+                "lastUpdated": "2026-01-10T09:45:00Z",
+            },
+        ]
+    )
+
+    transport = create_simulation_transport(state)
+    client = httpx.Client(
+        transport=transport, base_url="https://sim.local", headers=_SIM_AUTH_HEADERS
+    )
+    record_models = [Record.model_validate(item) for item in state.get_records("STUDY")]
+
+    parity_cases: list[tuple[str | None, str | None]] = [
+        ("deleted==false", None),
+        ('deleted=="false"', None),
+        ("deleted==FALSE", None),
+        ("deleted!=false", None),
+        ("deleted!=true", None),
+        ("formKey!=F_DM", None),
+        (None, "V_AGE!=45"),
+        (None, "V_WEIGHT!=68.5"),
+        (None, 'V_FLAG=="true"'),
+        (None, "V_FLAG==true"),
+        (None, "V_FLAG!=true"),
+        (None, "V_GENDER=~^fem"),
+        ("deleted!=true", "V_AGE!=45"),
+    ]
+
+    for filter_expr, rdf_expr in parity_cases:
+        params: dict[str, str] = {"size": "100"}
+        extra_filters: dict[str, str] = {}
+        if filter_expr is not None:
+            params["filter"] = filter_expr
+            extra_filters["filter"] = filter_expr
+        if rdf_expr is not None:
+            params["recordDataFilter"] = rdf_expr
+
+        resp = client.get("/api/v1/edc/studies/STUDY/records", params=params)
+        assert resp.status_code == 200, f"Unexpected status for {params}: {resp.text}"
+        sim_ids = [item["recordId"] for item in resp.json()["data"]]
+
+        predicate = compile_record_predicate(
+            extra_filters=extra_filters or None,
+            record_data_filter=rdf_expr,
+        )
+        local_ids = [rec.record_id for rec in record_models if predicate.matches(rec)]
+        assert sim_ids == local_ids, (
+            f"Parity mismatch for filter={filter_expr!r}, recordDataFilter={rdf_expr!r}: "
+            f"sim={sim_ids} != local={local_ids}"
+        )

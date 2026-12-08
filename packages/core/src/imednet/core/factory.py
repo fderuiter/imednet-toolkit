@@ -18,7 +18,18 @@ if TYPE_CHECKING:
     from imednet.core.client import Client
 
 
-def _default_auth(config: Config, *, has_transport: bool = False) -> AuthStrategy:
+def _is_simulation_transport(transport: Any) -> bool:
+    """Return True when *transport* is a SimulationTransport instance."""
+    if transport is None:
+        return False
+    from imednet.simulation.transport import SimulationTransport
+
+    return isinstance(transport, SimulationTransport)
+
+
+def _default_auth(
+    config: Config, *, has_transport: bool = False, is_simulation: bool = False
+) -> AuthStrategy:
     """Resolve the existing OIDC-before-key default policy once."""
     if config.oidc_token:
         from imednet.auth.oidc import build_oidc_auth
@@ -27,6 +38,11 @@ def _default_auth(config: Config, *, has_transport: bool = False) -> AuthStrateg
             config.oidc_token,
             api_key=config.api_key,
             security_key=config.security_key,
+        )
+    if is_simulation:
+        return ApiKeyAuth(
+            config.api_key or "SIMULATED_KEY",
+            config.security_key or "SIMULATED_KEY",
         )
     if has_transport and (not config.api_key or not config.security_key):
         return ApiKeyAuth(config.api_key or "", config.security_key or "")
@@ -57,15 +73,12 @@ class ClientFactory:
             from imednet.simulation import create_simulation_transport
 
             transport = create_simulation_transport()
-            auth = (
-                auth
-                if auth is not None
-                else ApiKeyAuth(
-                    config.api_key or "SIMULATED_KEY", config.security_key or "SIMULATED_KEY"
-                )
-            )
         if auth is None:
-            auth = _default_auth(config, has_transport=transport is not None)
+            auth = _default_auth(
+                config,
+                has_transport=transport is not None,
+                is_simulation=config.simulation_mode or _is_simulation_transport(transport),
+            )
         effective_timeout = config.timeout if timeout is None else timeout
         client = Client(
             timeout=effective_timeout,
@@ -92,15 +105,12 @@ class ClientFactory:
             from imednet.simulation import create_simulation_transport
 
             transport = create_simulation_transport()
-            auth = (
-                auth
-                if auth is not None
-                else ApiKeyAuth(
-                    config.api_key or "SIMULATED_KEY", config.security_key or "SIMULATED_KEY"
-                )
-            )
         if auth is None:
-            auth = _default_auth(config, has_transport=transport is not None)
+            auth = _default_auth(
+                config,
+                has_transport=transport is not None,
+                is_simulation=config.simulation_mode or _is_simulation_transport(transport),
+            )
         effective_timeout = config.timeout if timeout is None else timeout
         async_client = AsyncClient(
             timeout=effective_timeout,

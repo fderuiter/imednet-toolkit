@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import Enum
@@ -67,6 +67,8 @@ def _compile_clause_group(
     raw_expr: str,
     *,
     allow_regex: bool,
+    allowed_attributes: Collection[str] | None = None,
+    forbid_dotted_keys: bool = False,
 ) -> tuple[str, tuple[_CompiledClause, ...]]:
     """Validate and compile a ';' (AND) or ',' (OR) filter string into clauses."""
     if allow_regex:
@@ -86,8 +88,18 @@ def _compile_clause_group(
             raise ValueError(f"Invalid filter clause '{raw_clause}': missing comparison operator")
         attr, op, raw_val = parsed
         validate_filter_key(attr)
-        if "." in attr and any(not part for part in attr.split(".")):
-            raise ValueError(f"Invalid dotted filter key '{attr}': empty path segment")
+        if "." in attr:
+            if forbid_dotted_keys:
+                raise ValueError(
+                    f"Invalid filter attribute '{attr}': dotted paths are not allowed in filter"
+                )
+            if any(not part for part in attr.split(".")):
+                raise ValueError(f"Invalid dotted filter key '{attr}': empty path segment")
+        if allowed_attributes is not None and attr not in allowed_attributes:
+            raise ValueError(
+                f"Unsupported filter attribute '{attr}'. "
+                f"Allowed attributes: {', '.join(sorted(allowed_attributes))}"
+            )
         normalized_op = "==" if op == "=" else op
         text_val, was_quoted = _unquote_filter_scalar(raw_val, raw_expr)
         regex_obj: re.Pattern[str] | None = None
@@ -255,6 +267,42 @@ def _evaluate_group(
     if connector == "or":
         return any(_check(c) for c in clauses)
     return all(_check(c) for c in clauses)
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledFilterGroup:
+    """Compiled AND/OR filter clause group for exact-key mapping evaluation."""
+
+    connector: str = "and"
+    clauses: tuple[_CompiledClause, ...] = ()
+
+    def matches_mapping(self, data: Mapping[str, Any]) -> bool:
+        """Return True when *data* satisfies all compiled clauses by exact key membership."""
+        return _evaluate_group(
+            self.connector,
+            self.clauses,
+            lambda f: _lookup_mapping_value(data, f),
+        )
+
+
+def compile_filter_group(
+    raw_expr: str,
+    *,
+    allow_regex: bool,
+    allowed_attributes: Collection[str] | None = None,
+    forbid_dotted_keys: bool = False,
+) -> CompiledFilterGroup:
+    """Validate and compile a ``filter`` or ``recordDataFilter`` expression."""
+    connector, clauses = _compile_clause_group(
+        raw_expr,
+        allow_regex=allow_regex,
+        allowed_attributes=allowed_attributes,
+        forbid_dotted_keys=forbid_dotted_keys,
+    )
+    return CompiledFilterGroup(connector=connector, clauses=clauses)
+
+
+try_utc_datetime = _try_utc_datetime
 
 
 @dataclass(frozen=True, slots=True)
