@@ -47,7 +47,10 @@ from imednet.utils.tabular import MASKED_SENTINEL
 from .emit import (
     ODM_NS,
     _allocate_item_oids,
+    _attr_or_key,
+    _collect_cdisc_identifier_phi_keys,
     _is_cdisc_identifier_sensitive,
+    _is_truthy_identifier_flag,
     _scrub_clinical_free_text,
 )
 from .exchange import (
@@ -94,20 +97,6 @@ _NCNAME_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _SDTM_BIRTH_DATE_TOKENS = frozenset(
     {"brthdtc", "brthdat", "birthdate", "dob", "dateofbirth", "birthdt"}
 )
-
-
-def _attr_or_key(obj: Any, *names: str) -> Any:
-    """Read the first non-None attribute or mapping key from *obj*."""
-    if isinstance(obj, Mapping):
-        for name in names:
-            if name in obj and obj[name] is not None:
-                return obj[name]
-        return None
-    for name in names:
-        val = getattr(obj, name, None)
-        if val is not None:
-            return val
-    return None
 
 
 def make_oid_slug(raw: Any, fallback: str = "UNKNOWN") -> str:
@@ -399,6 +388,13 @@ def build_datadict_from_sdk_metadata(
                             position=_attr_or_key(ch, "position") or idx,
                         )
                     )
+        raw_extra = _attr_or_key(raw_var, "extraAttributes", "extra_attributes")
+        ident_flag = _attr_or_key(raw_var, "identifier")
+        if ident_flag is None and isinstance(raw_extra, Mapping):
+            ident_flag = raw_extra.get("identifier")
+        extra_attrs: dict[str, Any] = {}
+        if _is_truthy_identifier_flag(ident_flag):
+            extra_attrs["identifier"] = ident_flag
         var_model = Variable(
             variableName=v_name,
             variableType=normalize_variable_type(str(v_type) if v_type is not None else None)
@@ -407,6 +403,7 @@ def build_datadict_from_sdk_metadata(
             sequence=int(v_seq) if isinstance(v_seq, int) and not isinstance(v_seq, bool) else None,
             required="Yes" if v_req in (True, "Yes", "yes", "true", "1") else "No",
             choices=choices_list,
+            extraAttributes=extra_attrs,
         )
         fk = _attr_or_key(raw_var, "form_key", "formKey")
         fid = _attr_or_key(raw_var, "form_id", "formId")
@@ -1005,12 +1002,6 @@ def build_odm_archive(
     include_deleted: bool = False,
 ) -> OdmArchive:
     """Build a complete, deterministic CDISC ODM 1.3.2 :class:`OdmArchive` snapshot."""
-    merged_phi_keys: set[str] = set(custom_phi_keys or ())
-    pipe_phi = getattr(enrichment_pipeline, "phi_keys", None)
-    if isinstance(pipe_phi, Iterable) and not isinstance(pipe_phi, (str, bytes)):
-        merged_phi_keys.update(str(k) for k in pipe_phi if k)
-    effective_phi_keys: Collection[str] | None = merged_phi_keys or None
-    reg = build_study_sensitivity_registry(effective_phi_keys)
     allow_remove = file_type == "Transactional"
     records_list = [
         rec
@@ -1041,6 +1032,18 @@ def build_odm_archive(
         study_name=str(s_name) if s_name else None,
         study_description=str(s_desc) if s_desc else None,
     )
+    merged_phi_keys: set[str] = set(custom_phi_keys or ())
+    pipe_phi = getattr(enrichment_pipeline, "phi_keys", None)
+    if isinstance(pipe_phi, Iterable) and not isinstance(pipe_phi, (str, bytes)):
+        merged_phi_keys.update(str(k) for k in pipe_phi if k)
+    merged_phi_keys.update(
+        _collect_cdisc_identifier_phi_keys(
+            data_dictionary=dd,
+            variables=variables_list,
+        )
+    )
+    effective_phi_keys: Collection[str] | None = merged_phi_keys or None
+    reg = build_study_sensitivity_registry(effective_phi_keys)
     if metadata_version_oid == "MDV.001":
         dd_mdv_oid = dd.metadata.extraAttributes.get("metaDataVersionOID")
         if isinstance(dd_mdv_oid, str) and dd_mdv_oid.strip():
@@ -2763,6 +2766,12 @@ def build_dataset_json_bundle(
     pipe_phi = getattr(effective_pipeline, "phi_keys", None)
     if isinstance(pipe_phi, Iterable) and not isinstance(pipe_phi, (str, bytes)):
         merged_phi_keys.update(str(k) for k in pipe_phi if k)
+    merged_phi_keys.update(
+        _collect_cdisc_identifier_phi_keys(
+            data_dictionary=data_dictionary,
+            variables=variables,
+        )
+    )
     effective_phi_keys: Collection[str] | None = merged_phi_keys or None
     reg = build_study_sensitivity_registry(effective_phi_keys)
 
