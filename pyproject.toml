@@ -64,7 +64,7 @@ known-third-party = ["airflow"]
 
 [tool.ruff.lint]
 select = ["PL", "PIE", "FURB", "E", "F", "I", "N", "SLF", "D", "S", "B", "C4", "SIM", "UP", "PT", "RET", "RUF"]
-ignore = ["FURB110", "PLC0105", "PLC0415", "PLE0704", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", "PLW0108", "PLW0603", "PLW1510", "S106", "ANN", "S101", "E501", "E402", "E701", "E713", "F403", "F405", "N802", "F811"]
+ignore = ["FURB110", "PLC0105", "PLC0415", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", "PLW0108", "PLW0603", "PLW1510", "ANN", "S101", "E501", "E402", "E701", "E713", "F403", "F405", "N802"]
 
 [tool.ruff.lint.pep8-naming]
 classmethod-decorators = ["field_validator", "model_validator"]
@@ -153,15 +153,13 @@ ignore_missing_imports = true
 "packages/core/**/*.py" = ["SLF001"]
 "packages/core/src/imednet/integrations/export.py" = ["D101", "D102", "D107", "S608"]
 "packages/core/src/imednet/integrations/parquet.py" = ["S608"]
-"packages/core/src/imednet/integrations/enrichment.py" = ["S307"]
 "packages/core/src/imednet/utils/job_poller.py" = ["D107"]
 "packages/plugins-workflows/src/imednet_workflows/duckdb_centralizer.py" = ["S608"]
-"packages/plugins-workflows/src/imednet_workflows/extraction_engine.py" = ["S307"]
-"tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+"tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C"]
 "scripts/**/*.py" = ["SLF001", "S", "D", "RUF", "RET"]
 "examples/**/*.py" = ["SLF001", "S", "D", "RUF"]
-"packages/plugins-sinks/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
-"packages/plugins-tui/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+"packages/plugins-sinks/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C"]
+"packages/plugins-tui/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C"]
 
 [tool.ruff.format]
 quote-style = "preserve"

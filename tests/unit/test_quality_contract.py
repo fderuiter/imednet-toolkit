@@ -32,7 +32,7 @@ EXPECTED_RUFF_SELECT = {
     "RET",
     "RUF",
 }
-EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C"]
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "main.yml": {
         "semantic-pr-title": 5,
@@ -189,7 +189,12 @@ def _assert_guardrail_contract(
 
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
+    global_ignores = set(ruff_lint.get("ignore", []))
+    for forbidden_global in ("S106", "PLE0704", "F811"):
+        assert forbidden_global not in global_ignores
     per_file_ignores = ruff_lint["per-file-ignores"]
+    for pattern, rules in per_file_ignores.items():
+        assert "S307" not in rules, f"Unexpected S307 ignore for {pattern}"
     testpaths = project["tool"]["pytest"]["ini_options"]["testpaths"]
     assert set(testpaths) >= {"tests", "packages/plugins-sinks/tests", "packages/plugins-tui/tests"}
     for testpath in testpaths:
@@ -791,6 +796,38 @@ def _mutate_weakened_ruff_select(
     project["tool"]["ruff"]["lint"]["select"].remove("SLF")
 
 
+def _mutate_reintroduced_s106_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("S106")
+
+
+def _mutate_reintroduced_ple0704_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("PLE0704")
+
+
+def _mutate_reintroduced_f811_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("F811")
+
+
+def _mutate_reintroduced_s307_per_file_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["per-file-ignores"][
+        "packages/core/src/imednet/integrations/enrichment.py"
+    ] = ["S307"]
+
+
+def _mutate_reintroduced_test_f821_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["per-file-ignores"]["tests/**/*.py"].append("F821")
+
+
 def _mutate_package_scoped_fmt(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["fmt"] = (
         "ruff format --check {args:packages}"
@@ -1204,6 +1241,11 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_missing_vas,
         _mutate_missing_tui_ignores,
         _mutate_weakened_ruff_select,
+        _mutate_reintroduced_s106_ignore,
+        _mutate_reintroduced_ple0704_ignore,
+        _mutate_reintroduced_f811_ignore,
+        _mutate_reintroduced_s307_per_file_ignore,
+        _mutate_reintroduced_test_f821_ignore,
         _mutate_package_scoped_fmt,
         _mutate_quality_all_packages_arg,
         _mutate_widened_mypy_scope,

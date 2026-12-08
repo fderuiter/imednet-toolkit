@@ -228,6 +228,7 @@ class BaseRequestExecutor(ABC):
     def _resolve_breaker_abort(
         tracker: _AttemptTracker,
         monitor: RequestMonitor,
+        error: CircuitBreakerError,
     ) -> httpx.Response:
         """Re-raise pre-flight open-circuit errors or finalize the prior executed attempt."""
         if tracker.attempts > 0:
@@ -238,7 +239,7 @@ class BaseRequestExecutor(ABC):
                     tracker.last_request_error,
                     attempt_count=tracker.attempts,
                 )
-        raise
+        raise error
 
     @staticmethod
     def _parse_retry_after_seconds(
@@ -375,8 +376,8 @@ class SyncRequestExecutor(BaseRequestExecutor):
                 response = self._extract_or_fail_retry_error(
                     err, monitor, attempt_count=tracker.attempts or None
                 )
-            except CircuitBreakerError:
-                response = self._resolve_breaker_abort(tracker, monitor)
+            except CircuitBreakerError as err:
+                response = self._resolve_breaker_abort(tracker, monitor, err)
             except httpx.RequestError as err:
                 monitor.on_request_error(err, attempt_count=tracker.attempts or None)
             return self._finalize_response(
@@ -458,8 +459,8 @@ class AsyncRequestExecutor(BaseRequestExecutor):
                 response = self._extract_or_fail_retry_error(
                     err, monitor, attempt_count=tracker.attempts or None
                 )
-            except CircuitBreakerError:
-                response = self._resolve_breaker_abort(tracker, monitor)
+            except CircuitBreakerError as err:
+                response = self._resolve_breaker_abort(tracker, monitor, err)
             except httpx.RequestError as err:
                 monitor.on_request_error(err, attempt_count=tracker.attempts or None)
             return self._finalize_response(

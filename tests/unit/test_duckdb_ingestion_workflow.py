@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from builtins import __import__ as builtin_import
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,7 +14,10 @@ import pytest
 
 from imednet.models.record_revisions import RecordRevision
 from imednet.models.records import RecordStatus
-from imednet_workflows.data_extraction import DataExtractionWorkflow
+from imednet_workflows.data_extraction import (
+    AsyncDataExtractionWorkflow,
+    DataExtractionWorkflow,
+)
 from imednet_workflows.duckdb_centralizer import (
     AsyncDuckDBIngestionWorkflow,
     DuckDBIngestionWorkflow,
