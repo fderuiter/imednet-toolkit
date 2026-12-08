@@ -374,6 +374,27 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
             const fgRaw = this.parseRgb(getComputedStyle(el).color);
             const fg = fgRaw && fgRaw.a < 1 ? this.blend(fgRaw, bg) : fgRaw;
             return this.ratio(fg, bg);
+        },
+        borderContrast(el) {
+            const parentBg = this.effectiveBg(el.parentElement || document.body);
+            const cs = getComputedStyle(el);
+            const sides = [
+                ['borderTopStyle', 'borderTopWidth', 'borderTopColor'],
+                ['borderRightStyle', 'borderRightWidth', 'borderRightColor'],
+                ['borderBottomStyle', 'borderBottomWidth', 'borderBottomColor'],
+                ['borderLeftStyle', 'borderLeftWidth', 'borderLeftColor']
+            ];
+            const ratios = [];
+            for (const [styleProp, widthProp, colorProp] of sides) {
+                if (cs[styleProp] !== 'none' && parseFloat(cs[widthProp]) > 0) {
+                    const raw = this.parseRgb(cs[colorProp]);
+                    if (raw && raw.a > 0) {
+                        const bc = raw.a < 1 ? this.blend(raw, parentBg) : raw;
+                        ratios.push(this.ratio(bc, parentBg));
+                    }
+                }
+            }
+            return ratios.length ? Math.min(...ratios) : 0;
         }
     };
     """
@@ -818,6 +839,23 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                     continue
                                 assert val >= 4.5, (
                                     f"{theme} mode {ctrl_name} contrast {val:.2f}:1 < 4.5:1"
+                                )
+
+                            border_ratios = tut_page.evaluate(
+                                """() => {
+                                    const h = window.__wcagHelpers;
+                                    return {
+                                        thebeEditor: h.borderContrast(document.querySelector('.thebe-editor')),
+                                        clearBtn: h.borderContrast(document.querySelector('.thebelab-clear-button')),
+                                        resetBtn: h.borderContrast(document.querySelector('.thebelab-reset-button')),
+                                        copyBtn: h.borderContrast(document.querySelector('.thebelab-copy-button'))
+                                    };
+                                }"""
+                            )
+                            for ctrl_name, b_ratio in border_ratios.items():
+                                assert b_ratio >= 3.0, (
+                                    f"{theme} mode {ctrl_name} border-vs-parent contrast "
+                                    f"{b_ratio:.2f}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)"
                                 )
 
                             tut_page.locator(".thebelab-reset-button").first.hover()
@@ -1715,6 +1753,36 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                     )
                     assert chevron_audit["maxPixelContrast"] >= 4.5
                 idx_page.emulate_media(color_scheme="light", contrast="no-preference")
+
+                # 4b-3. Interactive control border-vs-parent contrast >= 3.0:1 (WCAG 2.2 SC 1.4.11)
+                idx_page.locator("#tab-integration").click()
+                idx_page.locator("#ie-tab-json").click()
+                idx_page.evaluate(
+                    "() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }"
+                )
+                for theme in ("light", "dark"):
+                    idx_page.emulate_media(color_scheme=theme, contrast="no-preference")
+                    idx_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                    idx_border_ratios = idx_page.evaluate(
+                        """() => {
+                            const h = window.__wcagHelpers;
+                            return {
+                                sidebarSearch: h.borderContrast(document.querySelector('.sidebar-search')),
+                                explorerSelect: h.borderContrast(document.querySelector('#panel-integration .explorer-select')),
+                                modeSegmentedToggle: h.borderContrast(document.querySelector('#panel-integration .mode-segmented-toggle')),
+                                explorerOutputTabs: h.borderContrast(document.querySelector('#panel-integration .explorer-output-tabs')),
+                                explorerSnippetCopyBtn: h.borderContrast(document.querySelector('#panel-integration .explorer-snippet-copy-btn')),
+                                explorerCopyBtn: h.borderContrast(document.querySelector('#panel-integration .explorer-copy-btn'))
+                            };
+                        }"""
+                    )
+                    for ctrl_name, b_ratio in idx_border_ratios.items():
+                        assert b_ratio >= 3.0, (
+                            f"index.html {theme} mode {ctrl_name} border-vs-parent contrast "
+                            f"{b_ratio:.2f}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)"
+                        )
+                idx_page.emulate_media(color_scheme="light", contrast="no-preference")
+                idx_page.evaluate("document.body.setAttribute('data-theme', 'light')")
 
                 # 4c. @media (prefers-contrast: more) >= 7.0:1 across auto, light, and dark modes on index.html
                 for color_scheme, theme in (
