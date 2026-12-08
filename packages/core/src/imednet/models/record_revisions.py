@@ -17,28 +17,18 @@ from pydantic import (
     model_validator,
 )
 
-from imednet.models._lifecycle import coerce_field_status
+from imednet.models._lifecycle import coerce_field_status, is_entity_deleted
 from imednet.models.base import ImednetBaseModel
 from imednet.models.engine import ModelEngine
 from imednet.models.records import RecordStatus, normalize_record_status
+from imednet.spi.utils import parse_revision_timestamp_utc
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _parse_revision_timestamp(value: Any) -> datetime | None:
     """Parse an optional revision timestamp into a UTC-normalized datetime."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            parsed = datetime.fromisoformat(text)
-        except ValueError:
-            return None
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-    return None
+    return parse_revision_timestamp_utc(value)
 
 
 def _validate_revision_bounds(
@@ -130,20 +120,20 @@ class RecordRevision(ImednetBaseModel):
                 f"Non-monotonic record_revision: {self.record_revision} must be greater than "
                 f"previous {previous.record_revision}."
             )
-        if not allow_partial and self.record_revision != previous.record_revision + 1:
-            raise ValueError(
-                f"Missing record_revision in chain: expected {previous.record_revision + 1}, "
-                f"got {self.record_revision}."
-            )
-        if (
-            previous.data_revision is not None
-            and self.data_revision is not None
-            and self.data_revision < previous.data_revision
-        ):
-            raise ValueError(
-                f"Decreasing data_revision: {self.data_revision} cannot be less than "
-                f"previous {previous.data_revision}."
-            )
+        if previous.data_revision is not None and self.data_revision is not None:
+            if self.data_revision < previous.data_revision:
+                raise ValueError(
+                    f"Decreasing data_revision: {self.data_revision} cannot be less than "
+                    f"previous {previous.data_revision}."
+                )
+            record_delta = self.record_revision - previous.record_revision
+            data_delta = self.data_revision - previous.data_revision
+            if data_delta > record_delta:
+                raise ValueError(
+                    f"Invalid data_revision jump: {self.data_revision} - {previous.data_revision} "
+                    f"({data_delta}) exceeds record_revision delta "
+                    f"{self.record_revision} - {previous.record_revision} ({record_delta})."
+                )
         prev_dt = _parse_revision_timestamp(getattr(previous, "date_created", None))
         curr_dt = _parse_revision_timestamp(getattr(self, "date_created", None))
         if prev_dt is not None and curr_dt is not None and curr_dt < prev_dt:
@@ -151,9 +141,28 @@ class RecordRevision(ImednetBaseModel):
                 f"Backdated date_created: {getattr(self, 'date_created', None)!r} precedes "
                 f"previous {getattr(previous, 'date_created', None)!r}."
             )
-        if bool(getattr(previous, "deleted", False)) and not bool(getattr(self, "deleted", False)):
+        prev_raw_deleted = getattr(previous, "deleted", None)
+        curr_raw_deleted = getattr(self, "deleted", None)
+        prev_status = normalize_record_status(getattr(previous, "record_status", None))
+        curr_status = normalize_record_status(getattr(self, "record_status", None))
+        if bool(prev_raw_deleted) and not is_entity_deleted(
+            curr_raw_deleted, curr_status, RecordStatus.DELETED
+        ):
             raise ValueError(
                 "Irreversible deletion violated: deleted record cannot revert to active state."
+            )
+        if (
+            prev_status == RecordStatus.DELETED
+            and curr_status != RecordStatus.DELETED
+            and not (curr_status is None and bool(curr_raw_deleted))
+        ):
+            raise ValueError(
+                "Irreversible deletion violated: deleted record cannot revert to active state."
+            )
+        if not allow_partial and self.record_revision != previous.record_revision + 1:
+            raise ValueError(
+                f"Missing record_revision in chain: expected {previous.record_revision + 1}, "
+                f"got {self.record_revision}."
             )
         return True
 
@@ -183,16 +192,85 @@ class RecordRevision(ImednetBaseModel):
 RevisionInput = RecordRevision | dict[str, Any]
 
 
+def _coerce_revision_inputs(revisions: Sequence[RevisionInput]) -> list[RecordRevision]:
+    """Coerce raw dicts or RecordRevision instances into a new list of RecordRevision models."""
+    return [
+        item if isinstance(item, RecordRevision) else RecordRevision.model_validate(item)
+        for item in revisions
+    ]
+
+
+def _revision_chain_sort_key(
+    idx: int,
+    rev: RecordRevision,
+) -> tuple[str, int, int, str, int, int, int, int, int, datetime, int, int, str, int]:
+    """Build a total chronological sort key per (study, record) without mutating inputs."""
+    study_scope = str(getattr(rev, "study_key", None) or "")
+    rec_id = getattr(rev, "record_id", None)
+    rec_oid = getattr(rev, "record_oid", None)
+    if rec_id is not None:
+        if isinstance(rec_id, int) and not isinstance(rec_id, bool):
+            id_tier, id_int, id_str = 0, rec_id, ""
+        else:
+            id_tier, id_int, id_str = 1, 0, str(rec_id)
+    elif rec_oid:
+        id_tier, id_int, id_str = 2, 0, str(rec_oid)
+    else:
+        id_tier, id_int, id_str = 3, 0, ""
+
+    rec_rev = rev.record_revision
+    rev_null_rank, rev_num = (0, 0) if rec_rev is None else (1, int(rec_rev))
+
+    data_rev = rev.data_revision
+    data_null_rank, data_num = (1, 0) if data_rev is None else (0, int(data_rev))
+
+    parsed_dt = _parse_revision_timestamp(getattr(rev, "date_created", None))
+    dt_null_rank, dt_val = (1, _EPOCH_UTC) if parsed_dt is None else (0, parsed_dt)
+
+    rev_id = getattr(rev, "record_revision_id", None)
+    if rev_id is None:
+        rev_id_null_rank, rev_id_int, rev_id_str = 2, 0, ""
+    elif isinstance(rev_id, int) and not isinstance(rev_id, bool):
+        rev_id_null_rank, rev_id_int, rev_id_str = 0, rev_id, ""
+    else:
+        rev_id_null_rank, rev_id_int, rev_id_str = 1, 0, str(rev_id)
+
+    return (
+        study_scope,
+        id_tier,
+        id_int,
+        id_str,
+        rev_null_rank,
+        rev_num,
+        data_null_rank,
+        data_num,
+        dt_null_rank,
+        dt_val,
+        rev_id_null_rank,
+        rev_id_int,
+        rev_id_str,
+        idx,
+    )
+
+
+def sort_record_revision_chain(revisions: Sequence[RevisionInput]) -> list[RecordRevision]:
+    """Return a new chronologically ordered list of RecordRevisions grouped by Record identity."""
+    parsed = _coerce_revision_inputs(revisions)
+    indexed = sorted(
+        enumerate(parsed),
+        key=lambda pair: _revision_chain_sort_key(pair[0], pair[1]),
+    )
+    return [rev for _, rev in indexed]
+
+
 def validate_record_revision_chain(
     revisions: Sequence[RevisionInput],
     *,
     allow_partial: bool = False,
+    allow_window_baseline: bool = False,
 ) -> list[RecordRevision]:
     """Validate strict or partial-slice 21 CFR Part 11 invariants across *revisions*."""
-    parsed: list[RecordRevision] = [
-        item if isinstance(item, RecordRevision) else RecordRevision.model_validate(item)
-        for item in revisions
-    ]
+    parsed = _coerce_revision_inputs(revisions)
     chains: dict[tuple[str, str, Any], list[RecordRevision]] = {}
     for rev in parsed:
         study_scope = str(getattr(rev, "study_key", None) or "")
@@ -211,7 +289,7 @@ def validate_record_revision_chain(
             continue
         if group[0].record_revision is None:
             raise ValueError("RecordRevision chain validation requires non-null record_revision.")
-        if not allow_partial and group[0].record_revision != 1:
+        if not (allow_partial or allow_window_baseline) and group[0].record_revision != 1:
             raise ValueError(
                 f"Missing initial record_revision in chain: expected 1, got {group[0].record_revision}."
             )
@@ -238,5 +316,6 @@ __all__ = [
     "RecordRevision",
     "RevisionInput",
     "is_valid_record_revision_chain",
+    "sort_record_revision_chain",
     "validate_record_revision_chain",
 ]

@@ -331,3 +331,113 @@ def test_cancelled_query_with_closed_flag_resolves_to_cancelled_and_blocks_reope
         QueryComment(sequence=1, closed=True, annotation_status="Query Cancelled"),
     ]
     assert calculate_legacy_status(comment_models) == QueryStatus.CANCELLED
+
+
+def test_derive_query_status_spi_reexport_and_normalization_parity() -> None:
+    """Requirement 5: derive_query_status normalizes closed via parse_bool and treats blank status as missing."""
+    from types import MappingProxyType
+
+    import imednet.models as core_models
+    import imednet.spi.models as spi_models
+    from imednet.models.queries import derive_query_status
+    from imednet.utils.filters import resolve_query_status
+
+    assert core_models.derive_query_status is derive_query_status
+    assert spi_models.derive_query_status is derive_query_status
+
+    cases: list[tuple[dict[str, object], QueryStatus]] = [
+        ({"studyKey": "S1"}, QueryStatus.OPEN),
+        ({"studyKey": "S1", "status": ""}, QueryStatus.OPEN),
+        ({"studyKey": "S1", "status": "   "}, QueryStatus.OPEN),
+        (
+            {
+                "studyKey": "S1",
+                "status": "",
+                "queryComments": [{"sequence": 1, "closed": "1"}],
+            },
+            QueryStatus.CLOSED,
+        ),
+        (
+            {
+                "studyKey": "S1",
+                "status": "   ",
+                "queryComments": [{"sequence": 1, "closed": "1", "annotationStatus": "Cancelled"}],
+            },
+            QueryStatus.CANCELLED,
+        ),
+        (
+            {
+                "studyKey": "S1",
+                "queryComments": [
+                    {"sequence": 1, "closed": "0", "annotationStatus": "Site Answered"}
+                ],
+            },
+            QueryStatus.ANSWERED,
+        ),
+        (
+            {
+                "studyKey": "S1",
+                "queryComments": [{"sequence": 1, "closed": 0, "annotationStatus": "Open"}],
+            },
+            QueryStatus.OPEN,
+        ),
+        (
+            {
+                "studyKey": "S1",
+                "queryComments": [{"sequence": 1, "closed": "", "annotationStatus": "Closed"}],
+            },
+            QueryStatus.CLOSED,
+        ),
+    ]
+
+    for raw_payload, expected_status in cases:
+        readonly_payload = MappingProxyType(raw_payload)
+        assert derive_query_status(raw_payload) == expected_status
+        assert derive_query_status(readonly_payload) == expected_status
+        assert resolve_query_status(readonly_payload) == expected_status
+        assert Query.from_json(dict(raw_payload)).status == expected_status
+        assert Query.model_validate(dict(raw_payload)).status == expected_status
+
+
+def test_query_status_wire_clean_serialization_and_strict_wire_drift() -> None:
+    """Requirement 6: Query.status is omitted from wire serialization and flagged as strict wire drift."""
+    import json
+
+    from pydantic import ValidationError
+
+    from imednet.core.context import strict_mode_context
+    from imednet.models.base import _get_wire_metadata
+
+    wire_fields, _ = _get_wire_metadata(Query)
+    assert "status" not in wire_fields
+    assert "queryComments" in wire_fields
+
+    query = Query(
+        study_key="S1",
+        annotation_id=42,
+        status=QueryStatus.ANSWERED,
+        query_comments=[QueryComment(sequence=1, closed=False, annotation_status="Answered")],
+    )
+    assert query.model_dump()["status"] == QueryStatus.ANSWERED
+    assert query.model_dump(mode="json")["status"] == "ANSWERED"
+    assert "status" not in query.model_dump(by_alias=True)
+    assert "status" not in query.model_dump(mode="json", by_alias=True)
+    assert "status" not in json.loads(query.model_dump_json(by_alias=True))
+    assert json.loads(query.model_dump_json())["status"] == "ANSWERED"
+
+    with strict_mode_context(True):
+        with pytest.raises(ValidationError, match="unexpected fields: status"):
+            Query.from_json({"studyKey": "S1", "status": "OPEN"})
+
+        valid_wire = Query.from_json(
+            {
+                "studyKey": "S1",
+                "annotationId": 42,
+                "queryComments": [{"sequence": 1, "closed": True}],
+            }
+        )
+        assert valid_wire.status == QueryStatus.CLOSED
+        assert Query.from_json(valid_wire.model_dump(by_alias=True)).status == QueryStatus.CLOSED
+
+        py_constructed = Query(study_key="S1", status=QueryStatus.OPEN)
+        assert py_constructed.transition_to(QueryStatus.ANSWERED) == QueryStatus.ANSWERED

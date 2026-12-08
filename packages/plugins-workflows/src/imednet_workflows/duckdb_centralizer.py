@@ -23,7 +23,7 @@ from imednet.spi.utils import (
     is_async_facade,
     mask_clinical_phi,
     maybe_to_thread,
-    parse_iso_datetime,
+    parse_revision_timestamp_utc,
     resolve_cli_phi_fields,
     resolve_enrichment_pipeline,
     sanitize_diagnostic_text,
@@ -49,6 +49,22 @@ def _extractor_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     except (TypeError, ValueError):
         return True
     return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg for p in params)
+
+
+def _resolve_chain_partial_flags(
+    mode: Literal["append", "replace"],
+    *,
+    start_date: str | None,
+    end_date: str | None,
+    allow_partial: bool | None,
+) -> tuple[bool, bool, bool]:
+    """Resolve ``(delta_allow_partial, merged_allow_partial, allow_window_baseline)`` flags."""
+    merged_allow_partial = bool(allow_partial)
+    allow_window_baseline = allow_partial is None and bool(start_date or end_date)
+    delta_allow_partial = (
+        True if mode == "append" else (merged_allow_partial or allow_window_baseline)
+    )
+    return delta_allow_partial, merged_allow_partial, allow_window_baseline
 
 
 _BRONZE_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
@@ -139,6 +155,7 @@ class _DuckDBCentralizerBase:
         study_keys: Sequence[str],
         *,
         allow_partial: bool,
+        allow_window_baseline: bool = False,
     ) -> None:
         """Validate monotonic chain and tombstone invariants across merged bronze_revisions."""
         for sk in study_keys:
@@ -157,9 +174,13 @@ class _DuckDBCentralizerBase:
                 FROM bronze_revisions
                 WHERE study_key = ?
                 ORDER BY
-                    record_id ASC NULLS LAST,
-                    record_oid ASC NULLS LAST,
+                    COALESCE(
+                        CAST(record_id AS VARCHAR),
+                        NULLIF(record_oid, ''),
+                        CAST(record_revision_id AS VARCHAR)
+                    ) ASC NULLS LAST,
                     record_revision ASC NULLS FIRST,
+                    data_revision ASC NULLS LAST,
                     date_created ASC NULLS LAST,
                     record_revision_id ASC NULLS LAST
                 """,
@@ -174,7 +195,9 @@ class _DuckDBCentralizerBase:
                     "record_id": row[2],
                     "record_oid": (
                         f"rev:{row[1]}"
-                        if row[2] is None and row[3] == "***MASKED***" and row[1] is not None
+                        if row[2] is None
+                        and (not row[3] or row[3] == "***MASKED***")
+                        and row[1] is not None
                         else row[3]
                     ),
                     "record_revision": row[4],
@@ -185,7 +208,11 @@ class _DuckDBCentralizerBase:
                 }
                 for row in merged_rows
             ]
-            validate_record_revision_chain(merged_payloads, allow_partial=allow_partial)
+            validate_record_revision_chain(
+                merged_payloads,
+                allow_partial=allow_partial,
+                allow_window_baseline=allow_window_baseline,
+            )
 
     def _ingest_fetched_revisions_sync(
         self,
@@ -196,8 +223,17 @@ class _DuckDBCentralizerBase:
         effective_mask_phi: bool,
         validate_chain: bool = False,
         effective_allow_partial: bool = False,
+        delta_allow_partial: bool | None = None,
+        merged_allow_partial: bool | None = None,
+        allow_window_baseline: bool = False,
     ) -> int:
         """Write extracted RecordRevision models into the DuckDB bronze_revisions table."""
+        resolved_delta_partial = (
+            effective_allow_partial if delta_allow_partial is None else delta_allow_partial
+        )
+        resolved_merged_partial = (
+            effective_allow_partial if merged_allow_partial is None else merged_allow_partial
+        )
         revisions_list = list(revisions)
         rows = self._deduplicate_rows(
             self._to_rows(study_key, revisions_list, mask_phi=effective_mask_phi)
@@ -216,7 +252,7 @@ class _DuckDBCentralizerBase:
                     if validate_chain:
                         validate_record_revision_chain(
                             revisions_list,
-                            allow_partial=effective_allow_partial,
+                            allow_partial=resolved_delta_partial,
                         )
                     self._connection.execute("COMMIT")
                 except BaseException:
@@ -226,11 +262,12 @@ class _DuckDBCentralizerBase:
             elif validate_chain:
                 validate_record_revision_chain(
                     revisions_list,
-                    allow_partial=effective_allow_partial,
+                    allow_partial=resolved_delta_partial,
                 )
                 self._validate_merged_bronze_chains_sync(
                     [study_key],
-                    allow_partial=effective_allow_partial,
+                    allow_partial=resolved_merged_partial,
+                    allow_window_baseline=allow_window_baseline,
                 )
             return 0
 
@@ -324,12 +361,13 @@ class _DuckDBCentralizerBase:
                 if validate_chain:
                     validate_record_revision_chain(
                         revisions_list,
-                        allow_partial=effective_allow_partial,
+                        allow_partial=resolved_delta_partial,
                     )
                     affected_keys = sorted({str(row[0]) for row in rows} | {study_key})
                     self._validate_merged_bronze_chains_sync(
                         affected_keys,
-                        allow_partial=effective_allow_partial,
+                        allow_partial=resolved_merged_partial,
+                        allow_window_baseline=allow_window_baseline,
                     )
                 self._connection.execute("COMMIT")
             except BaseException:
@@ -618,7 +656,10 @@ class _DuckDBCentralizerBase:
             stripped = value.strip()
             if not stripped:
                 return None
-            dt = parse_iso_datetime(stripped)
+            parsed = parse_revision_timestamp_utc(stripped)
+            if parsed is None:
+                raise ValueError(f"Invalid revision timestamp: {value!r}")
+            dt = parsed
         else:
             return str(value)
         if dt.tzinfo is not None and dt.utcoffset() is not None:
@@ -814,8 +855,13 @@ class AsyncDuckDBIngestionWorkflow(_DuckDBCentralizerBase):
         if mode not in {"append", "replace"}:
             raise ValueError("mode must be one of: 'append', 'replace'")
         effective_mask_phi = self._mask_phi if mask_phi is None else bool(mask_phi)
-        effective_allow_partial = (
-            bool(allow_partial) if allow_partial is not None else bool(start_date or end_date)
+        delta_allow_partial, merged_allow_partial, allow_window_baseline = (
+            _resolve_chain_partial_flags(
+                mode,
+                start_date=start_date,
+                end_date=end_date,
+                allow_partial=allow_partial,
+            )
         )
         fetch_kwargs: dict[str, Any] = {}
         if validate_chain and _extractor_accepts_kwarg(self._extractor.extract_audit_trail, "sort"):
@@ -834,7 +880,9 @@ class AsyncDuckDBIngestionWorkflow(_DuckDBCentralizerBase):
             mode=mode,
             effective_mask_phi=effective_mask_phi,
             validate_chain=bool(validate_chain),
-            effective_allow_partial=effective_allow_partial,
+            delta_allow_partial=delta_allow_partial,
+            merged_allow_partial=merged_allow_partial,
+            allow_window_baseline=allow_window_baseline,
         )
 
     async def build_silver_view(self, study_key: str, *, include_deleted: bool = False) -> None:
@@ -890,8 +938,13 @@ class DuckDBIngestionWorkflow(_DuckDBCentralizerBase):
         if mode not in {"append", "replace"}:
             raise ValueError("mode must be one of: 'append', 'replace'")
         effective_mask_phi = self._mask_phi if mask_phi is None else bool(mask_phi)
-        effective_allow_partial = (
-            bool(allow_partial) if allow_partial is not None else bool(start_date or end_date)
+        delta_allow_partial, merged_allow_partial, allow_window_baseline = (
+            _resolve_chain_partial_flags(
+                mode,
+                start_date=start_date,
+                end_date=end_date,
+                allow_partial=allow_partial,
+            )
         )
         fetch_kwargs: dict[str, Any] = {}
         if validate_chain and _extractor_accepts_kwarg(self._extractor.extract_audit_trail, "sort"):
@@ -909,7 +962,9 @@ class DuckDBIngestionWorkflow(_DuckDBCentralizerBase):
             mode=mode,
             effective_mask_phi=effective_mask_phi,
             validate_chain=bool(validate_chain),
-            effective_allow_partial=effective_allow_partial,
+            delta_allow_partial=delta_allow_partial,
+            merged_allow_partial=merged_allow_partial,
+            allow_window_baseline=allow_window_baseline,
         )
 
     def build_silver_view(self, study_key: str, *, include_deleted: bool = False) -> None:

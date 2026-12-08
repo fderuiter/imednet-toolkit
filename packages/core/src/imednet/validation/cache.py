@@ -28,13 +28,10 @@ from typing import (
 
 from imednet.core.context import get_study_context
 from imednet.datadict.logic import (
-    _MAX_BOUND_KEYS,
-    _MIN_BOUND_KEYS,
     LogicTreeEvaluator,
     RangeCheckConstraint,
     _is_dmy_variable,
     _is_retired_variable_flag,
-    _lookup_attr_or_extra,
     _parse_comparable_temporal,
     _to_finite_float,
     extract_variable_constraints,
@@ -1569,37 +1566,6 @@ def _validate_numeric_bounds(
         )
 
 
-def _validate_temporal_bounds(
-    name: str,
-    form_key: str,
-    value: Any,
-    min_temporal: str | None,
-    max_temporal: str | None,
-    *,
-    allow_dmy: bool = False,
-) -> None:
-    if min_temporal is None and max_temporal is None:
-        return
-    actual_dt = _parse_comparable_temporal(value, allow_dmy=allow_dmy)
-    if actual_dt is None:
-        return
-    shown_val = _display_constraint_value(name, value)
-    if min_temporal is not None:
-        min_dt = _parse_comparable_temporal(min_temporal, allow_dmy=allow_dmy)
-        if min_dt is not None and actual_dt < min_dt:
-            raise ValidationError(
-                f"Value {shown_val} for variable '{name}' on form '{form_key}' "
-                f"is earlier than minimum {min_temporal}"
-            )
-    if max_temporal is not None:
-        max_dt = _parse_comparable_temporal(max_temporal, allow_dmy=allow_dmy)
-        if max_dt is not None and actual_dt > max_dt:
-            raise ValidationError(
-                f"Value {shown_val} for variable '{name}' on form '{form_key}' "
-                f"is later than maximum {max_temporal}"
-            )
-
-
 def _matches_single_range_item(
     actual_item: Any,
     check_val: str,
@@ -1709,14 +1675,6 @@ def _format_range_check_message(
     if rc.error_message:
         return f"{base}: {rc.error_message}"
     return base
-
-
-def _explicit_bound_flags(var_obj: Any) -> tuple[bool, bool]:
-    """Return ``(has_explicit_min, has_explicit_max)`` declared outside ``rangeChecks``."""
-    return (
-        _lookup_attr_or_extra(var_obj, _MIN_BOUND_KEYS) is not None,
-        _lookup_attr_or_extra(var_obj, _MAX_BOUND_KEYS) is not None,
-    )
 
 
 def _validate_text_length(
@@ -2123,36 +2081,6 @@ def _validate_record_data_impl(
                 _validate_choice_membership(name, form_key, vtype, value, constraints.choices)
             except ValidationError as exc:
                 _record_error(exc.message, variable_name=name, rule_id="choice", exc=exc)
-        has_exp_min, has_exp_max = _explicit_bound_flags(var_obj)
-        eff_min_val = (
-            constraints.min_value if (not constraints.range_checks or has_exp_min) else None
-        )
-        eff_max_val = (
-            constraints.max_value if (not constraints.range_checks or has_exp_max) else None
-        )
-        if eff_min_val is not None or eff_max_val is not None:
-            try:
-                _validate_numeric_bounds(name, form_key, value, eff_min_val, eff_max_val)
-            except ValidationError as exc:
-                _record_error(exc.message, variable_name=name, rule_id="bounds", exc=exc)
-        eff_min_temp = (
-            constraints.min_temporal if (not constraints.range_checks or has_exp_min) else None
-        )
-        eff_max_temp = (
-            constraints.max_temporal if (not constraints.range_checks or has_exp_max) else None
-        )
-        if eff_min_temp is not None or eff_max_temp is not None:
-            try:
-                _validate_temporal_bounds(
-                    name,
-                    form_key,
-                    value,
-                    eff_min_temp,
-                    eff_max_temp,
-                    allow_dmy=allow_dmy,
-                )
-            except ValidationError as exc:
-                _record_error(exc.message, variable_name=name, rule_id="bounds", exc=exc)
         if constraints.range_checks:
             try:
                 _validate_numeric_bounds(name, form_key, value, None, None)
@@ -2454,34 +2382,6 @@ def calculate_readiness_score(
                 if constraints.choices:
                     _validate_choice_membership(
                         name, form_key, raw_vtype, value, constraints.choices
-                    )
-                has_exp_min, has_exp_max = _explicit_bound_flags(var)
-                eff_min_val = (
-                    constraints.min_value if (not constraints.range_checks or has_exp_min) else None
-                )
-                eff_max_val = (
-                    constraints.max_value if (not constraints.range_checks or has_exp_max) else None
-                )
-                if eff_min_val is not None or eff_max_val is not None:
-                    _validate_numeric_bounds(name, form_key, value, eff_min_val, eff_max_val)
-                eff_min_temp = (
-                    constraints.min_temporal
-                    if (not constraints.range_checks or has_exp_min)
-                    else None
-                )
-                eff_max_temp = (
-                    constraints.max_temporal
-                    if (not constraints.range_checks or has_exp_max)
-                    else None
-                )
-                if eff_min_temp is not None or eff_max_temp is not None:
-                    _validate_temporal_bounds(
-                        name,
-                        form_key,
-                        value,
-                        eff_min_temp,
-                        eff_max_temp,
-                        allow_dmy=allow_dmy,
                     )
                 if constraints.range_checks:
                     _validate_numeric_bounds(name, form_key, value, None, None)

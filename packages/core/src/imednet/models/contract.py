@@ -24,11 +24,22 @@ class ModelDefinition(BaseModel):
     fields: dict[str, FieldDefinition]
 
 
+class OperationDefinition(BaseModel):
+    """Internal contract for an API HTTP operation."""
+
+    name: str
+    method: str
+    path_segments: tuple[str, ...]
+    query_params: tuple[str, ...] = ()
+    model_name: str | None = None
+
+
 class APIContract(BaseModel):
     """Unified API Contract."""
 
     models: dict[str, ModelDefinition] = Field(default_factory=dict)
     paths: dict[str, str] = Field(default_factory=dict)
+    operations: list[OperationDefinition] = Field(default_factory=list)
 
 
 def to_snake(name: str) -> str:
@@ -119,6 +130,26 @@ class ContractBuilder:
                 )
             return ModelDefinition(name=target_name, fields=fields)
 
+        def normalize_postman_path(raw_segments: Any) -> tuple[str, ...]:
+            if not isinstance(raw_segments, list):
+                return ()
+            segs = [
+                str(seg).strip() for seg in raw_segments if isinstance(seg, str) and seg.strip()
+            ]
+            if len(segs) >= 2 and segs[0].lower() == "api" and segs[1].lower() == "v1":
+                segs = segs[2:]
+            if len(segs) >= 1 and segs[0].lower() == "edc":
+                segs = segs[1:]
+            normalized: list[str] = []
+            for seg in segs:
+                if seg.startswith(":"):
+                    normalized.append(f"{{{seg[1:]}}}")
+                elif seg.startswith("{{") and seg.endswith("}}"):
+                    normalized.append(f"{{{seg[2:-2].strip()}}}")
+                else:
+                    normalized.append(seg)
+            return tuple(normalized)
+
         def extract_schemas(items: list[dict[str, Any]]) -> None:
             if not isinstance(items, list):
                 return
@@ -127,73 +158,101 @@ class ContractBuilder:
                     continue
                 if 'item' in item:
                     extract_schemas(item['item'])
-                elif 'response' in item:
-                    if not isinstance(item['response'], list):
-                        continue
-                    for resp in item['response']:
-                        if not isinstance(resp, dict):
-                            continue
-                        if resp.get('name') in name_mapping and 'body' in resp:
-                            body = resp['body']
-                            if body and isinstance(body, str):
-                                try:
-                                    parsed = json.loads(body)
-                                    if not isinstance(parsed, dict):
-                                        continue
-                                    model_name = name_mapping[resp['name']]
-                                    schema_dict = None
-                                    if (
-                                        'data' in parsed
-                                        and isinstance(parsed['data'], list)
-                                        and len(parsed['data']) > 0
-                                    ):
-                                        schema_dict = parsed['data'][0]
-                                    elif 'data' not in parsed and 'metadata' not in parsed:
-                                        schema_dict = parsed
+                else:
+                    item_model_name: str | None = None
+                    if 'response' in item and isinstance(item['response'], list):
+                        for resp in item['response']:
+                            if not isinstance(resp, dict):
+                                continue
+                            if resp.get('name') in name_mapping and 'body' in resp:
+                                item_model_name = name_mapping[resp['name']]
+                                body = resp['body']
+                                if body and isinstance(body, str):
+                                    try:
+                                        parsed = json.loads(body)
+                                        if not isinstance(parsed, dict):
+                                            continue
+                                        model_name = name_mapping[resp['name']]
+                                        schema_dict = None
+                                        if (
+                                            'data' in parsed
+                                            and isinstance(parsed['data'], list)
+                                            and len(parsed['data']) > 0
+                                        ):
+                                            schema_dict = parsed['data'][0]
+                                        elif 'data' not in parsed and 'metadata' not in parsed:
+                                            schema_dict = parsed
 
-                                    if isinstance(schema_dict, dict) and schema_dict:
-                                        self.contract.models[model_name] = build_model_definition(
-                                            model_name, schema_dict
-                                        )
-                                        for key, val in schema_dict.items():
-                                            nested_name = nested_model_mapping.get(
-                                                (model_name, key)
+                                        if isinstance(schema_dict, dict) and schema_dict:
+                                            self.contract.models[model_name] = (
+                                                build_model_definition(model_name, schema_dict)
                                             )
-                                            if (
-                                                nested_name is not None
-                                                and isinstance(val, list)
-                                                and len(val) > 0
-                                                and isinstance(val[0], dict)
-                                            ):
-                                                self.contract.models[nested_name] = (
-                                                    build_model_definition(nested_name, val[0])
+                                            for key, val in schema_dict.items():
+                                                nested_name = nested_model_mapping.get(
+                                                    (model_name, key)
                                                 )
+                                                if (
+                                                    nested_name is not None
+                                                    and isinstance(val, list)
+                                                    and len(val) > 0
+                                                    and isinstance(val[0], dict)
+                                                ):
+                                                    self.contract.models[nested_name] = (
+                                                        build_model_definition(nested_name, val[0])
+                                                    )
 
-                                        # Map path to model dynamically
-                                        req = resp.get('originalRequest', {})
-                                        method = req.get('method', 'GET')
-                                        if method.upper() == 'GET':
-                                            url = req.get('url', {})
-                                            path_segments = url.get('path', [])
-                                            if path_segments:
-                                                # Typically paths are like ['studies'] or ['api', 'v1', 'studies']
-                                                # We want to map the base resource name to the model.
-                                                for p in reversed(path_segments):
-                                                    if (  # noqa: SIM102
-                                                        isinstance(p, str)
-                                                        and not p.startswith(':')
-                                                        and not p.startswith('{{')
-                                                    ):
-                                                        # Keep only alphabetic base resource names to avoid mapping UUIDs or weird paths
-                                                        if (
-                                                            p.isalpha()
-                                                            or p.replace('_', '').isalpha()
+                                            # Map path to model dynamically
+                                            req = resp.get('originalRequest', {})
+                                            method = req.get('method', 'GET')
+                                            if method.upper() == 'GET':
+                                                url = req.get('url', {})
+                                                path_segments = url.get('path', [])
+                                                if path_segments:
+                                                    # Typically paths are like ['studies'] or ['api', 'v1', 'studies']
+                                                    # We want to map the base resource name to the model.
+                                                    for p in reversed(path_segments):
+                                                        if (  # noqa: SIM102
+                                                            isinstance(p, str)
+                                                            and not p.startswith(':')
+                                                            and not p.startswith('{{')
                                                         ):
-                                                            self.contract.paths[p] = model_name
-                                                            break
+                                                            # Keep only alphabetic base resource names to avoid mapping UUIDs or weird paths
+                                                            if (
+                                                                p.isalpha()
+                                                                or p.replace('_', '').isalpha()
+                                                            ):
+                                                                self.contract.paths[p] = model_name
+                                                                break
 
-                                except Exception:  # noqa: S110
-                                    pass
+                                    except Exception:  # noqa: S110
+                                        pass
+
+                    req_obj = item.get('request')
+                    if isinstance(req_obj, dict):
+                        req_method = str(req_obj.get('method', 'GET')).upper()
+                        req_url = req_obj.get('url', {})
+                        if isinstance(req_url, dict):
+                            norm_path = normalize_postman_path(req_url.get('path', []))
+                            raw_query = req_url.get('query', [])
+                            q_params = tuple(
+                                dict.fromkeys(
+                                    str(q['key']).strip()
+                                    for q in raw_query
+                                    if isinstance(q, dict)
+                                    and isinstance(q.get('key'), str)
+                                    and q['key'].strip()
+                                )
+                            )
+                            if norm_path:
+                                self.contract.operations.append(
+                                    OperationDefinition(
+                                        name=str(item.get('name', '')),
+                                        method=req_method,
+                                        path_segments=norm_path,
+                                        query_params=q_params,
+                                        model_name=item_model_name,
+                                    )
+                                )
 
         extract_schemas(data.get('item', []))
 

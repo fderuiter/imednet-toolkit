@@ -339,9 +339,9 @@ def test_datadictionary_choices_bounds_lengths_required_and_xml_rules(
         )
 
     # Numeric min/max bounds
-    with pytest.raises(ValidationError, match="below minimum 18"):
+    with pytest.raises(ValidationError, match="GE 18"):
         validate_record_data(dd, "F_DM", {"SUBJID": "SUBJ01", "AGE": 16, "SEX": "F"})
-    with pytest.raises(ValidationError, match="exceeds maximum 120"):
+    with pytest.raises(ValidationError, match="LE 120"):
         validate_record_data(dd, "F_DM", {"SUBJID": "SUBJ01", "AGE": 130, "SEX": "F"})
 
     # Text min/max lengths
@@ -376,21 +376,47 @@ def test_datadictionary_choices_bounds_lengths_required_and_xml_rules(
 
 
 def test_redcap_loaded_datadictionary_enforces_both_min_and_max_bounds() -> None:
-    """REDCap loader preserves both textValidationMin and textValidationMax for validation."""
+    """REDCap loader evaluates textValidationMin/Max as soft warnings unless @HARD is set."""
     csv_text = (
         "Variable / Field Name,Form Name,Field Type,Field Label,"
         '"Choices, Calculations, or Slider Labels",Text Validation Type OR Show Slider Number,'
-        "Text Validation Min,Text Validation Max,Required Field?\n"
-        "height_cm,vitals,text,Height,,number,50,250,y\n"
+        "Text Validation Min,Text Validation Max,Required Field?,Field Annotation\n"
+        "height_cm,vitals,text,Height,,number,50,250,y,\n"
+        "weight_kg,vitals,text,Weight,,number,30,300,y,@HARD\n"
     )
     dd = load_from_redcap(csv_text, study_key="STUDY")
-    validate_record_data(dd, "vitals", {"height_cm": 175.0})
+    ok_report = validate_record_data(
+        dd, "vitals", {"height_cm": 175.0, "weight_kg": 70.0}, collect_errors=True
+    )
+    assert ok_report is not None
+    assert ok_report.is_valid
+    assert ok_report.errors == []
+    assert ok_report.warnings == []
 
-    with pytest.raises(ValidationError, match="below minimum 50"):
-        validate_record_data(dd, "vitals", {"height_cm": 40.0})
+    # Soft REDCap bounds warn without failing validation or penalizing readiness score
+    for bad_height, expected_comp in ((40.0, "GE 50"), (260.0, "LE 250")):
+        soft_report = validate_record_data(
+            dd, "vitals", {"height_cm": bad_height, "weight_kg": 70.0}, collect_errors=True
+        )
+        assert soft_report is not None
+        assert soft_report.is_valid
+        assert soft_report.errors == []
+        assert len(soft_report.warnings) == 1
+        assert soft_report.warnings[0].rule_id == "range_check_soft"
+        assert soft_report.warnings[0].severity == "warning"
+        assert expected_comp in soft_report.warnings[0].message
 
-    with pytest.raises(ValidationError, match="exceeds maximum 250"):
-        validate_record_data(dd, "vitals", {"height_cm": 260.0})
+        score, reasons = calculate_readiness_score(
+            dd, "vitals", {"height_cm": bad_height, "weight_kg": 70.0}
+        )
+        assert score == 100.0
+        assert any("Soft RangeCheck warning" in r for r in reasons)
+
+    # @HARD annotation promotes REDCap bounds to blocking errors
+    with pytest.raises(ValidationError, match="GE 30"):
+        validate_record_data(dd, "vitals", {"height_cm": 175.0, "weight_kg": 20.0})
+    with pytest.raises(ValidationError, match="LE 300"):
+        validate_record_data(dd, "vitals", {"height_cm": 175.0, "weight_kg": 350.0})
 
 
 @pytest.mark.asyncio
@@ -1078,14 +1104,23 @@ def test_redcap_record_validation_decimals_slider_date_dmy_descriptive_and_check
         },
     )
 
-    # Slider values outside 0..100 are rejected
+    # Slider values outside default soft 0..100 bounds emit non-blocking soft warnings
     for out_of_bounds_slider in (-1, -0.1, 100.5, 150):
-        with pytest.raises(ValidationError):
-            validate_record_data(
-                dd,
-                "exam",
-                {"weight_kg": 72.45, "pain_vas": out_of_bounds_slider, "symptoms___1": 1},
-            )
+        slider_report = validate_record_data(
+            dd,
+            "exam",
+            {"weight_kg": 72.45, "pain_vas": out_of_bounds_slider, "symptoms___1": 1},
+            collect_errors=True,
+        )
+        assert slider_report is not None
+        assert slider_report.is_valid
+        assert slider_report.errors == []
+        assert any(
+            w.variable_name == "pain_vas"
+            and w.rule_id == "range_check_soft"
+            and w.severity == "warning"
+            for w in slider_report.warnings
+        )
 
     # Invalid calendar dates are rejected on date_dmy, whereas 25-05-2026 is accepted only via Date DMY
     for bad_dmy in ("31-02-2026", "29-02-2025", "15-13-2026", "not-a-date"):
@@ -1481,3 +1516,145 @@ def test_checkbox_indicator_readiness_formless_entry_validation_and_temporal_bou
         e.rule_id == "masked_phi" and "1985" not in (e.variable_name or "")
         for e in formless_bad.errors
     )
+
+
+def test_unified_soft_and_hard_bounds_across_loaders_odm_roundtrip_and_readiness() -> None:
+    """CSV, REDCap, JSON, and CDISC ODM share identical soft/hard bound semantics and readiness scoring."""
+    import io
+    import json
+
+    from imednet.datadict import (
+        load_from_cdisc_odm,
+        load_from_csv_files,
+        load_from_redcap,
+        to_odm_xml,
+    )
+
+    # 1. CSV loader with soft numeric + DMY temporal bounds, per-bound overrides, and dual hard/soft bounds
+    forms_csv = "Form Key,Form Name\nVS,Vitals\n"
+    questions_csv = (
+        "Form Key,Variable Name,Label,Variable Type,softMin,softMax,hardMin,hardMax,"
+        "minValue,maxValue,minBoundSeverity,maxBoundSeverity\n"
+        "VS,HR,Heart Rate,Integer,40,,20,,,,,,\n"
+        "VS,TEMP,Temperature,Float,,,,,35.0,42.0,Soft,Hard\n"
+        "VS,VISIT_DMY,Visit Date,Date DMY,01-03-2026,31-03-2026,,,,,,\n"
+    )
+    choices_csv = "Form Key,Variable Name,Choice Value,Choice Text,Position\n"
+    logic_csv = "ID,Name,Type,Status,Form,Sequence,Logic\n"
+    dd_csv = load_from_csv_files(
+        forms_file=io.StringIO(forms_csv),
+        questions_file=io.StringIO(questions_csv),
+        choices_file=io.StringIO(choices_csv),
+        business_logic_file=io.StringIO(logic_csv),
+    )
+
+    # 2. JSON loader with equivalent soft/hard bounds
+    dd_json = DataDictionary.model_validate_json(json.dumps(dd_csv.model_dump(mode="json")))
+
+    # 3. CDISC ODM round-trip via to_odm_xml -> load_from_cdisc_odm
+    odm_xml = to_odm_xml(dd_csv)
+    dd_odm = load_from_cdisc_odm(odm_xml)
+
+    # All three (CSV, JSON, ODM round-trip) must produce identical results on every scenario
+    for label, schema_dd in (("csv", dd_csv), ("json", dd_json), ("odm", dd_odm)):
+        # a) Dual hardMin=20 & softMin=40: value 30 warns and passes with 100.0 readiness
+        soft_hr = validate_record_data(schema_dd, "VS", {"HR": 30}, collect_errors=True)
+        assert soft_hr is not None, label
+        assert soft_hr.is_valid is True, label
+        assert soft_hr.errors == [], label
+        assert len(soft_hr.warnings) == 1, label
+        assert soft_hr.warnings[0].rule_id == "range_check_soft", label
+        score_soft_hr, reasons_soft_hr = calculate_readiness_score(schema_dd, "VS", {"HR": 30})
+        assert score_soft_hr == 100.0, label
+        assert any("Soft RangeCheck warning" in r for r in reasons_soft_hr), label
+
+        # b) Dual hardMin=20 & softMin=40: value 10 fails with blocking error & reduced readiness
+        hard_hr = validate_record_data(schema_dd, "VS", {"HR": 10}, collect_errors=True)
+        assert hard_hr is not None, label
+        assert hard_hr.is_valid is False, label
+        assert any(e.variable_name == "HR" and e.severity == "error" for e in hard_hr.errors), label
+        score_hard_hr, _ = calculate_readiness_score(schema_dd, "VS", {"HR": 10})
+        assert score_hard_hr < 100.0, label
+
+        # c) Per-bound severity override: minBoundSeverity="Soft", maxBoundSeverity="Hard"
+        soft_temp = validate_record_data(schema_dd, "VS", {"TEMP": 34.0}, collect_errors=True)
+        assert soft_temp is not None and soft_temp.is_valid is True, label
+        assert soft_temp.errors == [], label
+        assert len(soft_temp.warnings) == 1 and soft_temp.warnings[0].rule_id == "range_check_soft"
+        score_soft_temp, _ = calculate_readiness_score(schema_dd, "VS", {"TEMP": 34.0})
+        assert score_soft_temp == 100.0, label
+
+        hard_temp = validate_record_data(schema_dd, "VS", {"TEMP": 43.0}, collect_errors=True)
+        assert hard_temp is not None and hard_temp.is_valid is False, label
+        assert any(e.variable_name == "TEMP" for e in hard_temp.errors), label
+        score_hard_temp, _ = calculate_readiness_score(schema_dd, "VS", {"TEMP": 43.0})
+        assert score_hard_temp < 100.0, label
+
+        # d) Soft DMY temporal bounds warn without blocking or penalizing readiness
+        soft_dmy = validate_record_data(
+            schema_dd, "VS", {"VISIT_DMY": "15-04-2026"}, collect_errors=True
+        )
+        assert soft_dmy is not None and soft_dmy.is_valid is True, label
+        assert soft_dmy.errors == [], label
+        assert len(soft_dmy.warnings) == 1 and soft_dmy.warnings[0].rule_id == "range_check_soft"
+        score_soft_dmy, _ = calculate_readiness_score(schema_dd, "VS", {"VISIT_DMY": "15-04-2026"})
+        assert score_soft_dmy == 100.0, label
+
+    # 4. REDCap loader + ODM round-trip parity for soft numeric and DMY temporal bounds
+    redcap_csv = (
+        "Variable / Field Name,Form Name,Field Type,Field Label,"
+        '"Choices, Calculations, or Slider Labels",Text Validation Type OR Show Slider Number,'
+        "Text Validation Min,Text Validation Max,Required Field?\n"
+        "pulse,vs,text,Pulse,,integer,40,180,\n"
+        "visit_dmy,vs,text,Visit Date,,date_dmy,01-03-2026,31-03-2026,\n"
+    )
+    dd_redcap = load_from_redcap(redcap_csv, study_key="STUDY")
+    dd_redcap_odm = load_from_cdisc_odm(to_odm_xml(dd_redcap))
+
+    for label, schema_dd in (("redcap", dd_redcap), ("redcap_odm", dd_redcap_odm)):
+        rep = validate_record_data(
+            schema_dd,
+            "vs",
+            {"pulse": 25, "visit_dmy": "15-04-2026"},
+            collect_errors=True,
+        )
+        assert rep is not None, label
+        assert rep.is_valid is True, label
+        assert rep.errors == [], label
+        assert len(rep.warnings) == 2, label
+        assert all(w.rule_id == "range_check_soft" for w in rep.warnings), label
+        score, _ = calculate_readiness_score(
+            schema_dd, "vs", {"pulse": 25, "visit_dmy": "15-04-2026"}
+        )
+        assert score == 100.0, label
+
+    # 5. Combining explicit hardMax with an ODM rangeChecks entry evaluates both without duplicates
+    combined_dd = DataDictionary(
+        forms=[
+            DDForm(
+                formKey="LB",
+                variables=[
+                    DDVariable(
+                        variableName="GLUC",
+                        variableType="Float",
+                        extraAttributes={
+                            "hardMax": "200",
+                            "rangeChecks": [
+                                {"comparator": "GE", "softHard": "Soft", "checkValue": "70"},
+                                {"comparator": "LE", "softHard": "Hard", "checkValue": "200"},
+                            ],
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    low_rep = validate_record_data(combined_dd, "LB", {"GLUC": 50}, collect_errors=True)
+    assert low_rep is not None and low_rep.is_valid is True
+    assert low_rep.errors == []
+    assert len(low_rep.warnings) == 1
+
+    high_rep = validate_record_data(combined_dd, "LB", {"GLUC": 250}, collect_errors=True)
+    assert high_rep is not None and high_rep.is_valid is False
+    assert len(high_rep.errors) == 1
+    assert high_rep.warnings == []

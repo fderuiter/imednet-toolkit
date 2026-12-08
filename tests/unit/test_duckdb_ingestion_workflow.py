@@ -7,14 +7,17 @@ from builtins import __import__ as builtin_import
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from imednet.models.record_revisions import RecordRevision
 from imednet.models.records import RecordStatus
 from imednet_workflows.data_extraction import DataExtractionWorkflow
-from imednet_workflows.duckdb_centralizer import DuckDBIngestionWorkflow
+from imednet_workflows.duckdb_centralizer import (
+    AsyncDuckDBIngestionWorkflow,
+    DuckDBIngestionWorkflow,
+)
 
 
 def test_ingest_revisions_append_mode() -> None:
@@ -1003,3 +1006,188 @@ async def test_async_ingest_revisions_validate_chain_rolls_back_and_builds_windo
             "FROM silver_records_history WHERE study_key = 'STUDY' ORDER BY record_revision"
         ).fetchall()
         assert rows == [(3, "window_baseline", None), (4, "deleted", False)]
+
+
+@pytest.mark.asyncio
+async def test_duckdb_late_record_oid_incremental_append_and_mm_dd_yyyy_sync_and_async() -> None:
+    """Verify late recordOid assignment, split delta/merged partial flags, and MM-DD-YYYY UTC handling across sync and async DuckDB workflows."""
+    pytest.importorskip("duckdb")
+
+    rev1_no_oid = RecordRevision(
+        study_key="STUDY",
+        record_revision_id=901,
+        record_id=77,
+        record_oid=None,
+        form_key="VS",
+        record_revision=1,
+        data_revision=1,
+        record_status="Record Complete",
+        deleted=False,
+        date_created="01-10-2026 09:00:00",
+        last_updated="01-10-2026 09:00:00",
+    )
+    rev2_signed_with_oid = RecordRevision(
+        study_key="STUDY",
+        record_revision_id=902,
+        record_id=77,
+        record_oid="REC-77",
+        form_key="VS",
+        record_revision=2,
+        data_revision=1,
+        record_status="Signed",
+        deleted=False,
+        date_created="01-11-2026 10:30:00",
+        last_updated="01-11-2026 10:30:00",
+    )
+    rev3_contiguous = RecordRevision(
+        study_key="STUDY",
+        record_revision_id=903,
+        record_id=77,
+        record_oid="REC-77",
+        form_key="VS",
+        record_revision=3,
+        data_revision=2,
+        record_status="Verified",
+        deleted=False,
+        date_created="01-12-2026 11:15:00",
+        last_updated="01-12-2026 11:15:00",
+    )
+    rev5_gapped = RecordRevision(
+        study_key="STUDY",
+        record_revision_id=905,
+        record_id=77,
+        record_oid="REC-77",
+        form_key="VS",
+        record_revision=5,
+        data_revision=3,
+        record_status="Verified",
+        deleted=False,
+        date_created="01-14-2026 12:00:00",
+        last_updated="01-14-2026 12:00:00",
+    )
+    rev4_backdated_mdy = RecordRevision(
+        study_key="STUDY",
+        record_revision_id=904,
+        record_id=77,
+        record_oid="REC-77",
+        form_key="VS",
+        record_revision=4,
+        data_revision=2,
+        record_status="Verified",
+        deleted=False,
+        date_created="01-12-2026 08:00:00",
+        last_updated="01-12-2026 08:00:00",
+    )
+
+    # 1. Synchronous DuckDBIngestionWorkflow
+    sync_sdk = MagicMock()
+    sync_sdk.is_async = False
+    with DuckDBIngestionWorkflow(sync_sdk) as sync_wf:
+        # Late recordOid assignment (rev 1 recordOid=None -> rev 2 recordOid='REC-77') commits
+        sync_sdk.get_record_revisions.return_value = [rev1_no_oid, rev2_signed_with_oid]
+        assert sync_wf.ingest_revisions("STUDY", mode="replace", validate_chain=True) == 2
+
+        # Day 2 contiguous append batch commits even under explicit allow_partial=False
+        sync_sdk.get_record_revisions.return_value = [rev3_contiguous]
+        assert (
+            sync_wf.ingest_revisions(
+                "STUDY",
+                start_date="2026-01-12",
+                end_date="2026-01-12",
+                mode="append",
+                validate_chain=True,
+                allow_partial=False,
+            )
+            == 1
+        )
+
+        # Backdated MM-DD-YYYY revision rolls back cleanly
+        sync_sdk.get_record_revisions.return_value = [rev4_backdated_mdy]
+        with pytest.raises(ValueError, match="Backdated date_created"):
+            sync_wf.ingest_revisions(
+                "STUDY",
+                mode="append",
+                validate_chain=True,
+            )
+
+        # Gapped merge (rev 3 -> rev 5) rolls back by default even when date-bounded
+        sync_sdk.get_record_revisions.return_value = [rev5_gapped]
+        with pytest.raises(ValueError, match="Missing record_revision in chain"):
+            sync_wf.ingest_revisions(
+                "STUDY",
+                start_date="2026-01-14",
+                mode="append",
+                validate_chain=True,
+            )
+
+        stored_sync = sync_wf._connection.execute(
+            "SELECT record_revision, record_oid, date_created "
+            "FROM bronze_revisions WHERE study_key = 'STUDY' ORDER BY record_revision"
+        ).fetchall()
+        assert stored_sync == [
+            (1, None, datetime(2026, 1, 10, 9, 0, 0)),
+            (2, "REC-77", datetime(2026, 1, 11, 10, 30, 0)),
+            (3, "REC-77", datetime(2026, 1, 12, 11, 15, 0)),
+        ]
+
+        # Explicit allow_partial=True permits gapped merge
+        assert (
+            sync_wf.ingest_revisions(
+                "STUDY",
+                start_date="2026-01-14",
+                mode="append",
+                validate_chain=True,
+                allow_partial=True,
+            )
+            == 1
+        )
+
+        # Unparseable non-empty timestamp string raises ValueError
+        with pytest.raises(ValueError, match="Invalid revision timestamp"):
+            sync_wf._optional_timestamp("not-a-valid-timestamp")
+
+    # 2. Asynchronous AsyncDuckDBIngestionWorkflow
+    async_sdk = MagicMock()
+    async_sdk.is_async = True
+    async_sdk.get_record_revisions = AsyncMock(return_value=[rev1_no_oid, rev2_signed_with_oid])
+    async with AsyncDuckDBIngestionWorkflow(async_sdk) as async_wf:
+        assert await async_wf.ingest_revisions("STUDY", mode="replace", validate_chain=True) == 2
+
+        async_sdk.get_record_revisions.return_value = [rev3_contiguous]
+        assert (
+            await async_wf.ingest_revisions(
+                "STUDY",
+                start_date="2026-01-12",
+                end_date="2026-01-12",
+                mode="append",
+                validate_chain=True,
+                allow_partial=False,
+            )
+            == 1
+        )
+
+        async_sdk.get_record_revisions.return_value = [rev5_gapped]
+        with pytest.raises(ValueError, match="Missing record_revision in chain"):
+            await async_wf.ingest_revisions(
+                "STUDY",
+                start_date="2026-01-14",
+                mode="append",
+                validate_chain=True,
+            )
+
+        stored_async = async_wf._connection.execute(
+            "SELECT record_revision, record_oid FROM bronze_revisions "
+            "WHERE study_key = 'STUDY' ORDER BY record_revision"
+        ).fetchall()
+        assert stored_async == [(1, None), (2, "REC-77"), (3, "REC-77")]
+
+        assert (
+            await async_wf.ingest_revisions(
+                "STUDY",
+                start_date="2026-01-14",
+                mode="append",
+                validate_chain=True,
+                allow_partial=True,
+            )
+            == 1
+        )

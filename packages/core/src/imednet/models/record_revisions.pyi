@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Self
 
 from pydantic import (
@@ -17,6 +17,8 @@ from pydantic import (
 
 from imednet.models.base import ImednetBaseModel
 from imednet.models.records import RecordStatus
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 def _parse_revision_timestamp(value: Any) -> datetime | None: ...
 def _validate_revision_bounds(record_revision: int | None, data_revision: int | None) -> None: ...
@@ -105,8 +107,16 @@ class RecordRevision(ImednetBaseModel):
 
 RevisionInput = RecordRevision | dict[str, Any]
 
+def _coerce_revision_inputs(revisions: Sequence[RevisionInput]) -> list[RecordRevision]: ...
+def _revision_chain_sort_key(
+    idx: int, rev: RecordRevision
+) -> tuple[str, int, int, str, int, int, int, int, int, datetime, int, int, str, int]: ...
+def sort_record_revision_chain(revisions: Sequence[RevisionInput]) -> list[RecordRevision]: ...
 def validate_record_revision_chain(
-    revisions: Sequence[RevisionInput], *, allow_partial: bool = False
+    revisions: Sequence[RevisionInput],
+    *,
+    allow_partial: bool = False,
+    allow_window_baseline: bool = False,
 ) -> list[RecordRevision]: ...
 def is_valid_record_revision_chain(
     revisions: Sequence[RevisionInput], *, allow_partial: bool = False
@@ -116,5 +126,6 @@ __all__ = [
     "RecordRevision",
     "RevisionInput",
     "is_valid_record_revision_chain",
+    "sort_record_revision_chain",
     "validate_record_revision_chain",
 ]

@@ -26,6 +26,11 @@ def _timestamp() -> str:
     return faker.date_time().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _date() -> str:
+    """Return a formatted YYYY-MM-DD date string."""
+    return faker.date_time().strftime("%Y-%m-%d")
+
+
 def fake_subject() -> dict[str, Any]:
     """Return a fake subject payload."""
     return {
@@ -250,6 +255,7 @@ def fake_variable() -> dict[str, Any]:
         "formName": faker.word().title(),
         "label": faker.word().title(),
         "blinded": faker.boolean(),
+        "lastUpdated": _timestamp(),
     }
 
 
@@ -295,10 +301,10 @@ def fake_visit() -> dict[str, Any]:
         "intervalName": faker.word().title(),
         "subjectId": faker.random_int(min=1, max=10000),
         "subjectKey": f"{faker.random_int(100, 999)}-{faker.random_int(100, 999)}",
-        "startDate": _timestamp(),
-        "endDate": _timestamp(),
-        "dueDate": _timestamp(),
-        "visitDate": _timestamp(),
+        "startDate": _date(),
+        "endDate": _date(),
+        "dueDate": _date(),
+        "visitDate": _date(),
         "visitDateForm": faker.word().title(),
         "visitDateQuestion": faker.word(),
         "deleted": False,

@@ -17,6 +17,7 @@ from .cdisc_builders import (
     map_queries_to_annotations,
     map_revisions_to_audit_records,
     map_sites_and_users_to_admin_data,
+    merge_odm_archives,
     to_dataset_json,
     to_dataset_json_file,
     validate_dataset_json,
@@ -102,7 +103,7 @@ from .normalize import (
     to_camel_case,
     validate_timestamp,
 )
-from .schema import get_schema, validate
+from .schema import get_schema, validate, validate_odm_archive
 
 __all__ = [
     "Alias",
@@ -170,6 +171,7 @@ __all__ = [
     "map_queries_to_annotations",
     "map_revisions_to_audit_records",
     "map_sites_and_users_to_admin_data",
+    "merge_odm_archives",
     "normalize_form_id",
     "normalize_form_type",
     "normalize_measurement_units",
@@ -186,6 +188,7 @@ __all__ = [
     "to_odm_xml",
     "validate",
     "validate_dataset_json",
+    "validate_odm_archive",
     "validate_odm_xml",
     "validate_regex_pattern",
     "validate_timestamp",

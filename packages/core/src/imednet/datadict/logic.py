@@ -15,7 +15,7 @@ from typing import Any, Literal
 import defusedxml.ElementTree as ET  # noqa: N817
 from defusedxml.common import DefusedXmlException
 
-from .normalize import to_camel_case
+from .normalize import extract_explicit_variable_bounds, to_camel_case
 
 
 def _parse_xml_element(elem: ET.Element) -> Any:
@@ -105,50 +105,6 @@ def parse_logic_xml(xml_content: str | None) -> dict[str, Any] | None:
     # Otherwise return rooted under camelCased root tag
     return {to_camel_case(root.tag): parsed}
 
-
-_HARD_MIN_BOUND_KEYS = (
-    "hardMin",
-    "hard_min",
-    "minValue",
-    "min_value",
-    "lowerBound",
-    "lower_bound",
-    "rangeMin",
-    "range_min",
-    "min",
-    "minimum",
-)
-
-_SOFT_MIN_BOUND_KEYS = (
-    "textValidationMin",
-    "text_validation_min",
-    "softMin",
-    "soft_min",
-)
-
-_MIN_BOUND_KEYS = _HARD_MIN_BOUND_KEYS + _SOFT_MIN_BOUND_KEYS
-
-_HARD_MAX_BOUND_KEYS = (
-    "hardMax",
-    "hard_max",
-    "maxValue",
-    "max_value",
-    "upperBound",
-    "upper_bound",
-    "rangeMax",
-    "range_max",
-    "max",
-    "maximum",
-)
-
-_SOFT_MAX_BOUND_KEYS = (
-    "textValidationMax",
-    "text_validation_max",
-    "softMax",
-    "soft_max",
-)
-
-_MAX_BOUND_KEYS = _HARD_MAX_BOUND_KEYS + _SOFT_MAX_BOUND_KEYS
 
 _MIN_LENGTH_KEYS = (
     "minLength",
@@ -608,46 +564,58 @@ def extract_variable_constraints(var: Any) -> VariableConstraints:
                 required_policy = "auto_query"
 
     allow_dmy = _is_dmy_variable(var)
-    extra_map: Mapping[str, Any] = getattr(var, "extraAttributes", None) or {}
-    annotation_upper = str(extra_map.get("fieldAnnotation") or "").upper()
-    raw_sev_override = (
-        str(extra_map.get("boundSeverity") or extra_map.get("softHard") or "").strip().lower()
-    )
-    sev_override: Literal["Soft", "Hard"] | None = (
-        "Hard"
-        if raw_sev_override == "hard" or "@HARD" in annotation_upper
-        else ("Soft" if raw_sev_override == "soft" else None)
-    )
 
-    raw_hard_min = _lookup_attr_or_extra(var, _HARD_MIN_BOUND_KEYS)
-    raw_soft_min = _lookup_attr_or_extra(var, _SOFT_MIN_BOUND_KEYS)
-    raw_min = raw_hard_min if raw_hard_min is not None else raw_soft_min
-
-    raw_hard_max = _lookup_attr_or_extra(var, _HARD_MAX_BOUND_KEYS)
-    raw_soft_max = _lookup_attr_or_extra(var, _SOFT_MAX_BOUND_KEYS)
-    raw_max = raw_hard_max if raw_hard_max is not None else raw_soft_max
-
-    min_value = _to_finite_float(raw_min)
-    max_value = _to_finite_float(raw_max)
+    explicit_range_checks: list[RangeCheckConstraint] = []
+    min_value: float | None = None
+    max_value: float | None = None
     min_temporal: str | None = None
     max_temporal: str | None = None
-    if (
-        min_value is None
-        and raw_min is not None
-        and not isinstance(raw_min, bool)
-        and _parse_comparable_temporal(str(raw_min), allow_dmy=allow_dmy) is not None
-    ):
-        min_temporal = str(raw_min).strip()
-    if (
-        max_value is None
-        and raw_max is not None
-        and not isinstance(raw_max, bool)
-        and _parse_comparable_temporal(str(raw_max), allow_dmy=allow_dmy) is not None
-    ):
-        max_temporal = str(raw_max).strip()
+    explicit_min_sev: Literal["Soft", "Hard"] | None = None
+    explicit_max_sev: Literal["Soft", "Hard"] | None = None
+    explicit_min_set = False
+    explicit_max_set = False
+
+    for bound in extract_explicit_variable_bounds(var):
+        comp_raw = str(bound.get("comparator") or "").strip().upper()
+        check_val = str(bound.get("checkValue") or "").strip()
+        if comp_raw not in {"GE", "LE"} or not check_val:
+            continue
+        num_bound = _to_finite_float(check_val)
+        dt_bound = (
+            None
+            if num_bound is not None
+            else _parse_comparable_temporal(check_val, allow_dmy=allow_dmy)
+        )
+        if num_bound is None and dt_bound is None:
+            continue
+        soft_hard: Literal["Soft", "Hard"] = (
+            "Soft" if str(bound.get("softHard") or "").strip().lower() == "soft" else "Hard"
+        )
+        comp_lit: RangeCheckComparator = "GE" if comp_raw == "GE" else "LE"
+        explicit_range_checks.append(
+            RangeCheckConstraint(
+                comparator=comp_lit,
+                check_values=(check_val,),
+                soft_hard=soft_hard,
+            )
+        )
+        if comp_lit == "GE" and not explicit_min_set:
+            if num_bound is not None:
+                min_value = num_bound
+            else:
+                min_temporal = check_val
+            explicit_min_sev = soft_hard
+            explicit_min_set = True
+        elif comp_lit == "LE" and not explicit_max_set:
+            if num_bound is not None:
+                max_value = num_bound
+            else:
+                max_temporal = check_val
+            explicit_max_sev = soft_hard
+            explicit_max_set = True
 
     (
-        range_checks,
+        odm_range_checks,
         implied_min,
         implied_max,
         implied_min_temporal,
@@ -655,6 +623,16 @@ def extract_variable_constraints(var: Any) -> VariableConstraints:
         rc_min_sev,
         rc_max_sev,
     ) = _extract_odm_range_checks(var, allow_dmy=allow_dmy)
+
+    merged_range_checks: list[RangeCheckConstraint] = []
+    seen_range_checks: set[tuple[str, tuple[str, ...], str]] = set()
+    for rc in (*odm_range_checks, *explicit_range_checks):
+        dedup_key = (rc.comparator, rc.check_values, rc.soft_hard)
+        if dedup_key not in seen_range_checks:
+            seen_range_checks.add(dedup_key)
+            merged_range_checks.append(rc)
+    range_checks = tuple(merged_range_checks)
+
     if min_value is None and implied_min is not None:
         min_value = implied_min
     if max_value is None and implied_max is not None:
@@ -665,22 +643,10 @@ def extract_variable_constraints(var: Any) -> VariableConstraints:
         max_temporal = implied_max_temporal
 
     min_severity: Literal["Soft", "Hard"] = (
-        sev_override
-        if sev_override is not None
-        else (
-            "Hard"
-            if raw_hard_min is not None
-            else ("Soft" if raw_soft_min is not None else (rc_min_sev or "Hard"))
-        )
+        explicit_min_sev if explicit_min_sev is not None else (rc_min_sev or "Hard")
     )
     max_severity: Literal["Soft", "Hard"] = (
-        sev_override
-        if sev_override is not None
-        else (
-            "Hard"
-            if raw_hard_max is not None
-            else ("Soft" if raw_soft_max is not None else (rc_max_sev or "Hard"))
-        )
+        explicit_max_sev if explicit_max_sev is not None else (rc_max_sev or "Hard")
     )
 
     min_length = _to_non_negative_int(_lookup_attr_or_extra(var, _MIN_LENGTH_KEYS))

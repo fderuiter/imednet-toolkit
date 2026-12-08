@@ -16,7 +16,7 @@ from imednet.spi.models import (
     TriageAnnotation,
     TriageItem,
     TriageStatus,
-    calculate_legacy_status,
+    derive_query_status,
 )
 from imednet.spi.utils import (
     PostFilterSlicePlan,
@@ -45,7 +45,11 @@ from imednet.spi.utils import (
     split_query_status_filters,
 )
 
-from ._filter_bounds import matches_query_subject_keys, plan_site_subject_query_filters
+from ._filter_bounds import (
+    _can_push_down_single_subject,
+    matches_query_subject_keys,
+    plan_site_subject_query_filters,
+)
 from ._workflow_helpers import ensure_sync_workflow_mode
 from .triage_store import TriageStore
 
@@ -80,18 +84,7 @@ class _QueryManagementBase:
     @staticmethod
     def _resolve_query_status(query: Any) -> QueryStatus:
         """Resolve a query's lifecycle status from explicit attribute or comments."""
-        status = getattr(query, "status", None)
-        if isinstance(status, QueryStatus):
-            return status
-        if status is not None:
-            try:
-                return QueryStatus(str(status).strip().upper())
-            except ValueError:
-                return QueryStatus.OPEN
-        comments = getattr(query, "query_comments", None)
-        if comments is None:
-            comments = getattr(query, "queryComments", None)
-        return calculate_legacy_status(comments)
+        return derive_query_status(query)
 
     @classmethod
     def _is_query_open(cls, query: Query, *, include_answered: bool = False) -> bool:
@@ -163,16 +156,45 @@ class _QueryManagementBase:
     @staticmethod
     def _build_triage_item_id(query: Any, study_key: str, index: int) -> str:
         """Construct a deterministic triage item identifier for a clinical query."""
-        ann_id = getattr(query, "annotation_id", None)
-        if ann_id is not None and str(ann_id).strip():
+        if isinstance(query, Mapping):
+            ann_id = (
+                query.get("annotation_id")
+                if query.get("annotation_id") is not None
+                else query.get("annotationId")
+            )
+            subj_key = (
+                query.get("subject_key")
+                if query.get("subject_key") is not None
+                else query.get("subjectKey")
+            )
+            rec_id = (
+                query.get("record_id")
+                if query.get("record_id") is not None
+                else query.get("recordId")
+            )
+            var_name = query.get("variable")
+        else:
+            ann_id = getattr(query, "annotation_id", None)
+            if ann_id is None:
+                ann_id = getattr(query, "annotationId", None)
+            subj_key = getattr(query, "subject_key", None)
+            if subj_key is None:
+                subj_key = getattr(query, "subjectKey", None)
+            rec_id = getattr(query, "record_id", None)
+            if rec_id is None:
+                rec_id = getattr(query, "recordId", None)
+            var_name = getattr(query, "variable", None)
+
+        if ann_id is not None and not isinstance(ann_id, bool) and str(ann_id).strip():
             return f"{study_key}:{str(ann_id).strip()}"
-        subj_key = getattr(query, "subject_key", None)
-        rec_id = getattr(query, "record_id", None)
-        var_name = getattr(query, "variable", None)
         subj_part = (
             subj_key.strip() if isinstance(subj_key, str) and subj_key.strip() else "unkeyed"
         )
-        rec_part = str(rec_id) if rec_id is not None else str(index)
+        rec_part = (
+            str(rec_id).strip()
+            if rec_id is not None and not isinstance(rec_id, bool) and str(rec_id).strip()
+            else str(index)
+        )
         var_part = (
             var_name.strip() if isinstance(var_name, str) and var_name.strip() else f"q{index}"
         )
@@ -207,13 +229,20 @@ class _QueryManagementBase:
         else:
             target_status = TriageStatus.NEW
 
-        comments = getattr(query, "query_comments", None)
-        if comments is None:
-            comments = getattr(query, "queryComments", None)
+        if isinstance(query, Mapping):
+            comments = (
+                query.get("query_comments")
+                if query.get("query_comments") is not None
+                else query.get("queryComments")
+            )
+        else:
+            comments = getattr(query, "query_comments", None)
+            if comments is None:
+                comments = getattr(query, "queryComments", None)
         annotations: list[TriageAnnotation] = []
         seen_ids: set[str] = set()
         for c_idx, comment_obj in enumerate(comments or [], start=1):
-            if isinstance(comment_obj, dict):
+            if isinstance(comment_obj, Mapping):
                 seq = comment_obj.get("sequence")
                 raw_user = comment_obj.get("user")
                 raw_text = comment_obj.get("comment")
@@ -260,20 +289,35 @@ class _QueryManagementBase:
             )
 
         if not annotations:
-            raw_desc = getattr(query, "description", None)
+            raw_desc = (
+                query.get("description")
+                if isinstance(query, Mapping)
+                else getattr(query, "description", None)
+            )
             if isinstance(raw_desc, str) and raw_desc.strip():
                 scrubbed_desc = sanitize_diagnostic_text(
                     raw_desc.strip(),
                     registry=active_registry,
+                )
+                raw_created = (
+                    (
+                        query.get("date_created")
+                        if query.get("date_created") is not None
+                        else query.get("dateCreated")
+                    )
+                    if isinstance(query, Mapping)
+                    else (
+                        getattr(query, "date_created", None)
+                        if getattr(query, "date_created", None) is not None
+                        else getattr(query, "dateCreated", None)
+                    )
                 )
                 annotations.append(
                     TriageAnnotation(
                         annotation_id="description",
                         user_id="system",
                         comment=scrubbed_desc,
-                        timestamp=cls._parse_comment_timestamp(
-                            getattr(query, "date_created", None)
-                        ),
+                        timestamp=cls._parse_comment_timestamp(raw_created),
                     )
                 )
 
@@ -505,7 +549,6 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
                 additional_filter=additional_filter,
                 **kwargs,
             )
-
         if (
             subject_key is not None
             and site_key is None
@@ -532,14 +575,15 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
         if site_key is not None:
             site_extra_pred = status_predicate
             if subject_key is not None:
-                expected_subj = subject_key
+                target_subject = subject_key.strip()
+                allowed_subjects = {target_subject if target_subject else subject_key}
                 if status_predicate is not None:
                     base_pred = status_predicate
                     site_extra_pred = lambda q: (  # noqa: E731
-                        getattr(q, "subject_key", None) == expected_subj and base_pred(q)
+                        matches_query_subject_keys(q, allowed_subjects) and base_pred(q)
                     )
                 else:
-                    site_extra_pred = lambda q: getattr(q, "subject_key", None) == expected_subj  # noqa: E731
+                    site_extra_pred = lambda q: matches_query_subject_keys(q, allowed_subjects)  # noqa: E731
             return await self._fetch_site_queries(
                 study_key,
                 site_key,
@@ -548,16 +592,27 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
                 **kwargs,
             )
 
-        merged: dict[str, Any] = {}
+        merged: dict[str, Any] = dict(additional_filter) if additional_filter else {}
+        combined_predicate = status_predicate
         if subject_key is not None:
-            merged["subject_key"] = subject_key
-        if additional_filter:
-            merged.update(additional_filter)
+            if _can_push_down_single_subject(subject_key, merged, kwargs):
+                merged.pop("subjectKey", None)
+                merged["subject_key"] = subject_key
+            else:
+                target_subject = subject_key.strip()
+                allowed_subjects = {target_subject if target_subject else subject_key}
+                if combined_predicate is not None:
+                    base_pred = combined_predicate
+                    combined_predicate = lambda q: (  # noqa: E731
+                        matches_query_subject_keys(q, allowed_subjects) and base_pred(q)
+                    )
+                else:
+                    combined_predicate = lambda q: matches_query_subject_keys(q, allowed_subjects)  # noqa: E731
         merged.update(kwargs)
         return await self._fetch_filtered_queries(
             study_key,
             merged,
-            predicate=status_predicate,
+            predicate=combined_predicate,
         )
 
     async def get_open_queries(
@@ -598,11 +653,20 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
         **kwargs: Any,
     ) -> list[Query]:
         """Asynchronously retrieve all queries for a specific subject within a study."""
-        final_filter_dict: dict[str, Any] = {"subject_key": subject_key}
-        if additional_filter:
-            final_filter_dict.update(additional_filter)
+        final_filter_dict: dict[str, Any] = dict(additional_filter) if additional_filter else {}
+        if _can_push_down_single_subject(subject_key, final_filter_dict, kwargs):
+            final_filter_dict.pop("subjectKey", None)
+            final_filter_dict["subject_key"] = subject_key
+            final_filter_dict.update(kwargs)
+            return await self._fetch_filtered_queries(study_key, final_filter_dict)
         final_filter_dict.update(kwargs)
-        return await self._fetch_filtered_queries(study_key, final_filter_dict)
+        target_subject = subject_key.strip()
+        allowed_subjects = {target_subject if target_subject else subject_key}
+        return await self._fetch_filtered_queries(
+            study_key,
+            final_filter_dict,
+            predicate=lambda q: matches_query_subject_keys(q, allowed_subjects),
+        )
 
     async def get_queries_by_site(
         self,

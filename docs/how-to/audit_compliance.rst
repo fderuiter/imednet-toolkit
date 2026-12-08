@@ -73,10 +73,12 @@ Under 21 CFR Part 11, full historical revisions for any ``Record`` (grouped by
 ``studyKey`` and ``recordId`` or ``recordOid``) must start at
 ``record_revision == 1``, maintain contiguous ``record_revision`` counters
 (incrementing by ``+1`` without gaps), maintain monotonically non-decreasing
-``data_revision`` counters (``0 <= data_revision <= record_revision``), preserve
-chronological ``date_created`` timestamps (rejecting backdated revisions), and
-treat ``deleted=True`` tombstones as irreversible (never reverting to
-``deleted=False``). When an investigator verifies or signs a ``Record`` without
+``data_revision`` counters (``0 <= data_revision <= record_revision`` and
+advancing by at most the ``record_revision`` step delta), preserve
+chronological ``date_created`` timestamps (across ISO-8601 and ``MM-DD-YYYY``
+formats, rejecting backdated revisions), and treat ``deleted=True`` tombstones
+and terminal ``RecordStatus.DELETED`` states as irreversible (never reverting
+to active states). When an investigator verifies or signs a ``Record`` without
 altering clinical ``Variable`` values, ``record_revision`` increments while
 ``data_revision`` remains unchanged.
 

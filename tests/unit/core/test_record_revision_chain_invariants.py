@@ -9,8 +9,11 @@ import pytest
 from imednet.models.record_revisions import (
     RecordRevision,
     is_valid_record_revision_chain,
+    sort_record_revision_chain,
     validate_record_revision_chain,
 )
+from imednet.models.records import RecordStatus
+from imednet.spi import models as spi_models
 from imednet_workflows.data_extraction import DataExtractionWorkflow
 
 
@@ -138,3 +141,151 @@ def test_strict_and_partial_slice_record_revision_chain_invariants() -> None:
     )
     with pytest.raises(ValueError, match="Backdated date_created"):
         RecordRevision.validate_chain([r4_still_deleted, r5_backdated], allow_partial=True)
+
+
+def test_validate_follows_rejects_mm_dd_yyyy_backdating_data_jumps_and_status_deleted_resurrection() -> (
+    None
+):
+    """Verify MM-DD-YYYY backdating, data_revision step bounds, RecordStatus.DELETED irreversibility, and non-mutating chain sort."""
+    assert spi_models.sort_record_revision_chain is sort_record_revision_chain
+
+    # 1. MM-DD-YYYY backdating vs chronological timestamps
+    mdy_r1 = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid=None,
+        recordRevision=1,
+        dataRevision=0,
+        recordStatus="Record Incomplete",
+        dateCreated="01-15-2026 14:30:00",
+    )
+    mdy_r2_backdated = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=2,
+        dataRevision=1,
+        recordStatus="Record Complete",
+        dateCreated="01-15-2026 12:00:00",
+    )
+    with pytest.raises(ValueError, match="Backdated date_created"):
+        mdy_r2_backdated.validate_follows(mdy_r1)
+    assert is_valid_record_revision_chain([mdy_r1, mdy_r2_backdated]) is False
+
+    mdy_r2_valid = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=2,
+        dataRevision=1,
+        recordStatus="Record Complete",
+        dateCreated="01-15-2026 15:00:00",
+    )
+    assert mdy_r2_valid.validate_follows(mdy_r1) is True
+
+    # 2. data_revision cannot advance faster than record_revision
+    mdy_r2_jumped_data = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=2,
+        dataRevision=2,
+        recordStatus="Record Complete",
+        dateCreated="01-15-2026 15:00:00",
+    )
+    with pytest.raises(ValueError, match="Invalid data_revision jump"):
+        mdy_r2_jumped_data.validate_follows(mdy_r1)
+    assert mdy_r2_jumped_data.can_follow(mdy_r1) is False
+
+    mdy_r4_jumped_partial = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=4,
+        dataRevision=4,
+        recordStatus="Verified",
+        dateCreated="01-17-2026 10:00:00",
+    )
+    with pytest.raises(ValueError, match="Invalid data_revision jump"):
+        mdy_r4_jumped_partial.validate_follows(mdy_r1, allow_partial=True)
+
+    # 3. RecordStatus.DELETED is irreversible across deleted=None and deleted=False payloads
+    status_deleted_none = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=3,
+        dataRevision=1,
+        recordStatus=RecordStatus.DELETED,
+        deleted=None,
+        dateCreated="01-16-2026 09:00:00",
+    )
+    status_deleted_false = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=3,
+        dataRevision=1,
+        recordStatus="Deleted",
+        deleted=False,
+        dateCreated="01-16-2026 09:00:00",
+    )
+    status_still_deleted = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=4,
+        dataRevision=1,
+        recordStatus="Deleted",
+        deleted=False,
+        dateCreated="01-16-2026 10:00:00",
+    )
+    status_resurrected = RecordRevision(
+        studyKey="STUDY_AUDIT",
+        recordId=610,
+        recordOid="REC-610",
+        recordRevision=4,
+        dataRevision=1,
+        recordStatus="Record Complete",
+        deleted=False,
+        dateCreated="01-16-2026 10:00:00",
+    )
+    assert status_still_deleted.validate_follows(status_deleted_false) is True
+    for deleted_prev in (status_deleted_none, status_deleted_false):
+        with pytest.raises(ValueError, match="Irreversible deletion violated"):
+            status_resurrected.validate_follows(deleted_prev)
+        with pytest.raises(ValueError, match="Irreversible deletion violated"):
+            status_resurrected.validate_follows(deleted_prev, allow_partial=True)
+
+    # 4. sort_record_revision_chain is non-mutating while direct validate_record_revision_chain rejects reversed input
+    descending_input = [status_deleted_none, mdy_r2_valid, mdy_r1]
+    original_snapshot = list(descending_input)
+    with pytest.raises(ValueError):
+        validate_record_revision_chain(descending_input)
+    sorted_chain = sort_record_revision_chain(descending_input)
+    assert descending_input == original_snapshot
+    assert [rev.record_revision for rev in sorted_chain] == [1, 2, 3]
+    assert len(validate_record_revision_chain(sorted_chain)) == 3
+
+    heterogeneous = [
+        {"studyKey": "S", "recordRevision": 2, "dataRevision": 1},
+        {"studyKey": "S", "recordRevision": 1, "dataRevision": 1},
+        {"studyKey": "S", "recordOid": "OID-A", "recordRevision": 2, "dataRevision": 2},
+        {"studyKey": "S", "recordOid": "OID-A", "recordRevision": 1, "dataRevision": 1},
+        {
+            "studyKey": "S",
+            "recordId": "STR-ID",
+            "recordRevisionId": "REV-2",
+            "recordRevision": 2,
+            "dataRevision": 1,
+        },
+        {
+            "studyKey": "S",
+            "recordId": "STR-ID",
+            "recordRevisionId": 1,
+            "recordRevision": 1,
+            "dataRevision": 1,
+        },
+    ]
+    sorted_heterogeneous = sort_record_revision_chain(heterogeneous)
+    assert len(validate_record_revision_chain(sorted_heterogeneous)) == 6

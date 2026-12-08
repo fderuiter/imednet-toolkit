@@ -11,6 +11,7 @@ from .dates import (
     normalize_iso_date,
     normalize_utc_timestamp_bound,
     parse_iso_datetime,
+    parse_revision_timestamp_utc,
 )
 from .filters import (
     ALLOWED_OPERATORS,
@@ -167,6 +168,7 @@ __all__ = [
     "parse_int_or_default",
     "parse_iso_datetime",
     "parse_list_or_default",
+    "parse_revision_timestamp_utc",
     "parse_str_or_default",
     "poll_facade_many_async",
     "poll_facade_many_sync",
