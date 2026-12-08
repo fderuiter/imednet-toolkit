@@ -373,7 +373,7 @@ async def test_app_sync_sdk_facade_offloads_to_thread() -> None:
             assert subject_table.row_count == 1
 
             job_monitor = app.screen.query_one(JobMonitor)
-            assert "enumeration is not supported" in str(job_monitor.render())
+            assert "No jobs tracked yet" in str(job_monitor.render())
 
             job_monitor.track_job("SYNC-JOB-1")
             await _settle(pilot)
@@ -565,7 +565,7 @@ async def test_job_monitor_with_real_facade_job_contract() -> None:
     monitor.current_study_key = "STUDY-REAL"
 
     await monitor.refresh_jobs()
-    assert "enumeration is not supported" in str(monitor.render())
+    assert "No jobs tracked yet" in str(monitor.render())
 
     monitor.track_job("BATCH-999")
     await monitor.refresh_jobs()
@@ -776,11 +776,11 @@ async def test_job_monitor_missing_invalid_and_backward_transition_states(
     monitor.track_job("JOB-MISSING")
     monitor.track_job("JOB-TRANSITION")
 
-    # Poll 1: JOB-MISSING -> ACTIVE (yellow), JOB-TRANSITION -> RUNNING
+    # Poll 1: JOB-MISSING -> ACTIVE (warning palette), JOB-TRANSITION -> RUNNING
     with patch.object(monitor, "update", wraps=monitor.update) as spy_update:
         await monitor.refresh_jobs()
         markup_1 = str(spy_update.call_args.args[0])
-    assert "[yellow]ACTIVE[/yellow] - Job (JOB-MISSING)" in markup_1
+    assert "[#FEA62B]ACTIVE[/#FEA62B] - Job (JOB-MISSING)" in markup_1
     rendered_1 = str(monitor.render())
     assert "ACTIVE - Job (JOB-MISSING)" in rendered_1
     assert "RUNNING - Job (JOB-TRANSITION)" in rendered_1
@@ -841,8 +841,8 @@ async def test_job_monitor_wire_payload_missing_and_invalid_state_via_async_sdk(
                 await monitor.refresh_jobs()
                 wire_markup = str(spy_update.call_args.args[0])
 
-            assert "[yellow]ACTIVE[/yellow] - Job (BATCH-OMIT)" in wire_markup
-            assert "[yellow]WARNING[/yellow] - Job (BATCH-BAD)" in wire_markup
+            assert "[#FEA62B]ACTIVE[/#FEA62B] - Job (BATCH-OMIT)" in wire_markup
+            assert "[#FEA62B]WARNING[/#FEA62B] - Job (BATCH-BAD)" in wire_markup
 
             rendered = str(monitor.render())
             assert "ACTIVE - Job (BATCH-OMIT)" in rendered
@@ -2101,8 +2101,9 @@ async def test_jobs_tab_positive_content_height_across_viewports(viewport: tuple
         await _settle(pilot)
 
         notice_rendered = str(notice.render())
-        assert "upstream APIs require batch IDs" in notice_rendered
-        assert "Enter one or more batch IDs above" in notice_rendered
+        assert "No jobs tracked yet." in notice_rendered
+        assert "Enter batch ID(s) above" in notice_rendered
+        assert len(notice_rendered) < 74
         assert job_monitor.content_size.height > 0
         assert job_table.content_size.height > 0
 
@@ -3406,7 +3407,7 @@ async def test_not_found_placeholder_pauses_timer_retries_on_r_and_untracks_via_
         assert calls == {"BATCH-MISTYPED": 1, "BATCH-DONE": 1}
         assert job_monitor.is_polling_active is False
         assert str(job_table.get_row_at(0)[1]) == "NOT_FOUND"
-        assert job_table.get_row_at(0)[1].style == "red"
+        assert job_table.get_row_at(0)[1].style == "#FF6B81"
 
         # Background timer refresh does NOT re-poll terminal NOT_FOUND placeholder
         await job_monitor.refresh_jobs()
@@ -3459,7 +3460,7 @@ async def test_not_found_placeholder_pauses_timer_retries_on_r_and_untracks_via_
         assert job_table.row_count == 0
         assert job_monitor.tracked_job_ids == []
         notice = app.screen.query_one("#job_monitor_notice", Static)
-        assert "Enter one or more batch IDs above" in str(notice.render())
+        assert "Enter batch ID(s) above" in str(notice.render())
 
 
 @pytest.mark.asyncio
@@ -3557,7 +3558,7 @@ async def test_terminal_job_skips_result_url_fetches_and_renders_dash_for_unknow
                     assert spy_to_thread.call_count == 0
                     assert unbacked_res_route.call_count == 0
 
-                    # Row 0: Six-field upstream COMPLETED payload -> Total='-', Failed='-', styled green
+                    # Row 0: Six-field upstream COMPLETED payload -> Total='-', Failed='-', styled success
                     row_six = job_table.get_row_at(0)
                     assert [str(c) for c in row_six[:5]] == [
                         "B_SIX_FIELD",
@@ -3566,9 +3567,9 @@ async def test_terminal_job_skips_result_url_fetches_and_renders_dash_for_unknow
                         "-",
                         "-",
                     ]
-                    assert row_six[1].style == "green"
+                    assert row_six[1].style == "#4EBF71"
 
-                    # Row 1: Payload with resultUrl is NOT fetched -> Total='-', Failed='-', styled green
+                    # Row 1: Payload with resultUrl is NOT fetched -> Total='-', Failed='-', styled success
                     row_url = job_table.get_row_at(1)
                     assert [str(c) for c in row_url[:5]] == [
                         "B_WITH_URL",
@@ -3577,9 +3578,9 @@ async def test_terminal_job_skips_result_url_fetches_and_renders_dash_for_unknow
                         "-",
                         "-",
                     ]
-                    assert row_url[1].style == "green"
+                    assert row_url[1].style == "#4EBF71"
 
-                    # Row 2: Explicit failedRecords > 0 still styles red
+                    # Row 2: Explicit failedRecords > 0 still styles error
                     row_partial = job_table.get_row_at(2)
                     assert [str(c) for c in row_partial[:5]] == [
                         "B_PARTIAL",
@@ -3588,7 +3589,7 @@ async def test_terminal_job_skips_result_url_fetches_and_renders_dash_for_unknow
                         "3",
                         "2",
                     ]
-                    assert row_partial[1].style == "red"
+                    assert row_partial[1].style == "#FF6B81"
 
                     summary_renderable = job_monitor.render()
                     summary_plain = summary_renderable.plain
@@ -3619,7 +3620,7 @@ async def test_terminal_job_skips_result_url_fetches_and_renders_dash_for_unknow
                     "-",
                     "-",
                 ]
-                assert sync_row[1].style == "green"
+                assert sync_row[1].style == "#4EBF71"
                 assert unbacked_res_route.call_count == 0
 
 
@@ -4592,13 +4593,13 @@ async def test_job_detail_panel_renders_six_field_metadata_and_explicit_not_foun
         await pilot.pause()
 
         rendered_meta = str(detail_panel.render())
-        assert "jobId: JOB-9001" in rendered_meta
-        assert "batchId: BATCH-META-1" in rendered_meta
-        assert "state: COMPLETED" in rendered_meta
-        assert "dateCreated: 2026-11-24 08:00:00" in rendered_meta
-        assert "dateStarted: 2026-11-24 08:00:02" in rendered_meta
-        assert "dateFinished: 2026-11-24 08:00:19" in rendered_meta
-        assert "resultUrl: https://edc.test.imednetapi.com/api/v1/edc/results/BATCH-META-1" in (
+        assert "Job ID: JOB-9001" in rendered_meta
+        assert "Batch ID: BATCH-META-1" in rendered_meta
+        assert "Status: COMPLETED" in rendered_meta
+        assert "Created: 2026-11-24 08:00:00" in rendered_meta
+        assert "Started: 2026-11-24 08:00:02" in rendered_meta
+        assert "Finished: 2026-11-24 08:00:19" in rendered_meta
+        assert "Result URL: https://edc.test.imednetapi.com/api/v1/edc/results/BATCH-META-1" in (
             rendered_meta
         )
         assert "api_key=***" in rendered_meta
@@ -4618,12 +4619,12 @@ async def test_job_detail_panel_renders_six_field_metadata_and_explicit_not_foun
             await pilot.press("space")
             await pilot.pause()
             not_found_text = str(detail_panel.render())
-            assert f"batchId: {expected_bid}" in not_found_text
-            assert "state: NOT_FOUND" in not_found_text
-            assert "jobId: -" in not_found_text
-            assert "dateCreated: -" in not_found_text
-            assert "dateStarted: -" in not_found_text
-            assert "dateFinished: -" in not_found_text
+            assert f"Batch ID: {expected_bid}" in not_found_text
+            assert "Status: NOT_FOUND" in not_found_text
+            assert "Job ID: -" in not_found_text
+            assert "Created: -" in not_found_text
+            assert "Started: -" in not_found_text
+            assert "Finished: -" in not_found_text
             assert "Diagnostic:" in not_found_text
             assert "No errors reported." not in not_found_text
 
@@ -4896,8 +4897,6 @@ async def test_tui_selective_result_url_resolution_and_unresolved_notice() -> No
     """AC 1 & AC 2: Background polling skips resultUrl; inspecting resolves once, extracts REJECTED/variableErrors, and updates Failed/red styling."""
     import asyncio
 
-    from textual.color import Color
-
     from imednet import AsyncImednetSDK
     from imednet.models.jobs import JobState, JobStatus
     from imednet.models.sites import Site
@@ -5018,11 +5017,7 @@ async def test_tui_selective_result_url_resolution_and_unresolved_notice() -> No
         state_cell = row_cells[1]
         failed_cell = row_cells[4]
         assert str(failed_cell) == "2"
-        assert any(
-            span.style
-            and getattr(job_table.app.get_style(span.style), "color", None) == Color.parse("red")
-            for span in getattr(state_cell, "spans", [])
-        ) or "red" in repr(getattr(state_cell, "style", ""))
+        assert state_cell.style == "#FF6B81"
 
         # 4. Re-toggling detail panel does NOT re-fetch resultUrl
         await pilot.press("enter")
@@ -5513,3 +5508,267 @@ async def test_tui_job_monitor_created_lifecycle_and_study_scoped_phi_resolution
     assert "RAW-TUI-TAG-SECRET" not in mon._detail_text
     assert "RAW-TUI-INDIRECT-TAG" not in mon._detail_text
     assert "SUBJ-901" in mon._detail_text
+
+
+def _wcag_contrast_ratio(fg_rgb: tuple[int, int, int], bg_rgb: tuple[int, int, int]) -> float:
+    """Compute WCAG 2.2 relative luminance contrast ratio between two sRGB triplets."""
+
+    def _rel_luminance(rgb: tuple[int, int, int]) -> float:
+        channels: list[float] = []
+        for component in rgb:
+            norm = component / 255.0
+            channels.append(norm / 12.92 if norm <= 0.03928 else ((norm + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    lum_fg = _rel_luminance(fg_rgb)
+    lum_bg = _rel_luminance(bg_rgb)
+    lighter, darker = max(lum_fg, lum_bg), min(lum_fg, lum_bg)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+@pytest.mark.asyncio
+async def test_high_contrast_focus_cues_chrome_and_theme_aware_job_palettes() -> None:
+    """Verify >=7:1 high-contrast focus/chrome, >=3:1 primary border, and >=4.5:1 Job palettes."""
+    from rich.style import Style
+    from textual.color import Color
+    from textual.widgets import Footer, Header, ListItem, TabbedContent
+    from textual.widgets._footer import FooterKey
+    from textual.widgets._header import HeaderTitle
+    from textual.widgets._tabbed_content import ContentTab
+    from textual.widgets._tabs import Underline
+
+    from imednet_tui.app import JobTable
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(
+        return_value=[MagicMock(study_key="STUDY-HC-01", study_name="Oncology Phase III")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[MagicMock(site_id="SITE-101", site_name="Boston Medical")]
+    )
+    sdk.get_subjects = AsyncMock(return_value=[])
+
+    jobs_by_id = {
+        "B-OK": JobStatus(batch_id="B-OK", state=JobState.COMPLETED, progress=100),
+        "B-RUN": JobStatus(batch_id="B-RUN", state=JobState.RUNNING, progress=40),
+        "B-FAIL": JobStatus(batch_id="B-FAIL", state=JobState.FAILED, progress=0),
+    }
+    sdk.get_job = AsyncMock(side_effect=lambda _sk, bid: jobs_by_id[bid])
+
+    app = ImednetTuiApp(
+        sdk,
+        high_contrast=True,
+        study_key="STUDY-HC-01",
+        batch_ids=["B-OK", "B-RUN", "B-FAIL"],
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+        study_list = dashboard.query_one(StudyList)
+        study_list.focus()
+        await pilot.pause()
+
+        # 1. High-contrast focus highlight on ListView > ListItem.-highlight >= 7:1
+        highlighted_item = study_list.query_one("ListItem.-highlight", ListItem)
+        assert highlighted_item.styles.background == Color(255, 255, 255)
+        assert highlighted_item.styles.color == Color(0, 0, 0)
+        assert (
+            _wcag_contrast_ratio(
+                highlighted_item.styles.color.rgb, highlighted_item.styles.background.rgb
+            )
+            >= 7.0
+        )
+
+        # 2. High-contrast active ContentTab, Underline bar, Header, and Footer >= 7:1
+        active_tab = dashboard.query_one("ContentTab.-active", ContentTab)
+        assert (
+            _wcag_contrast_ratio(active_tab.styles.color.rgb, active_tab.styles.background.rgb)
+            >= 7.0
+        )
+        underline = dashboard.query_one(Underline)
+        underline_bar = underline.get_component_styles("underline--bar")
+        assert _wcag_contrast_ratio(underline_bar.color.rgb, underline_bar.background.rgb) >= 7.0
+
+        header = dashboard.query_one(Header)
+        header_title = dashboard.query_one(HeaderTitle)
+        assert _wcag_contrast_ratio(header.styles.color.rgb, header.styles.background.rgb) >= 7.0
+        assert (
+            _wcag_contrast_ratio(header_title.styles.color.rgb, header_title.styles.background.rgb)
+            >= 7.0
+        )
+
+        footer = dashboard.query_one(Footer)
+        assert _wcag_contrast_ratio(footer.styles.color.rgb, footer.styles.background.rgb) >= 7.0
+        footer_keys = list(dashboard.query(FooterKey))
+        assert footer_keys
+        for fk in footer_keys:
+            key_style = fk.get_component_styles("footer-key--key")
+            desc_style = fk.get_component_styles("footer-key--description")
+            assert _wcag_contrast_ratio(key_style.color.rgb, key_style.background.rgb) >= 7.0
+            assert _wcag_contrast_ratio(desc_style.color.rgb, desc_style.background.rgb) >= 7.0
+
+        # 3. High-contrast Job status colors >= 7.0:1 on #000000 panel background
+        job_table = dashboard.query_one("#job_table", JobTable)
+        for row_idx in range(3):
+            parsed = Style.parse(str(job_table.get_row_at(row_idx)[1].style))
+            assert parsed.color is not None and parsed.color.triplet is not None
+            fg_rgb = tuple(parsed.color.triplet)
+            assert _wcag_contrast_ratio(fg_rgb, (0, 0, 0)) >= 7.0
+
+        # 4. Disable high-contrast ('h') -> dark mode >= 4.5:1 & #bottom-pane border >= 3.0:1
+        await pilot.press("h")
+        await _settle(pilot)
+        assert "high-contrast" not in dashboard.classes
+
+        bottom_pane = dashboard.query_one("#bottom-pane", TabbedContent)
+        dark_surface = Color.parse(app.current_theme.to_color_system().generate()["surface"])
+        dark_border = bottom_pane.styles.border.top[1]
+        assert _wcag_contrast_ratio(dark_border.rgb, dark_surface.rgb) >= 3.0
+
+        dark_styles = [str(job_table.get_row_at(i)[1].style) for i in range(3)]
+        for style_str in dark_styles:
+            fg = Color.parse(style_str)
+            assert _wcag_contrast_ratio(fg.rgb, dark_surface.rgb) >= 4.5
+
+        # 5. Toggle to light mode ('d') -> Job status cells re-render with >= 4.5:1 contrast
+        await pilot.press("d")
+        await _settle(pilot)
+        assert app.current_theme.dark is False
+
+        light_surface = Color.parse(app.current_theme.to_color_system().generate()["surface"])
+        light_border = bottom_pane.styles.border.top[1]
+        assert _wcag_contrast_ratio(light_border.rgb, light_surface.rgb) >= 3.0
+
+        light_styles = [str(job_table.get_row_at(i)[1].style) for i in range(3)]
+        assert light_styles != dark_styles
+        for style_str in light_styles:
+            fg = Color.parse(style_str)
+            assert _wcag_contrast_ratio(fg.rgb, light_surface.rgb) >= 4.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("viewport", [(80, 24), (100, 30), (120, 40)])
+async def test_study_key_legibility_site_filter_markers_and_footer_gating_across_viewports(
+    viewport: tuple[int, int],
+) -> None:
+    """Assert unclipped Study keys, marked Site filters preserving truncation subtitle, and 80-col Footer gating."""
+    from textual.widgets import Footer, Input, Label, TabbedContent
+    from textual.widgets._footer import FooterKey
+
+    from imednet_tui.app import DEFAULT_FETCH_LIMIT, JobTable
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    study_label = "Cardiology Trial (CARDIO-2026-01)"
+    sdk.get_studies = AsyncMock(
+        return_value=[MagicMock(study_key="CARDIO-2026-01", study_name="Cardiology Trial")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[MagicMock(site_id="SITE-404", site_name="North Clinic")]
+    )
+
+    # Return > DEFAULT_FETCH_LIMIT subjects so truncation subtitle is active
+    many_subjects = [
+        MagicMock(
+            subject_id=f"SUBJ-{i:03d}",
+            site_id="SITE-404",
+            subject_status="Enrolled",
+            date_created="2026-04-01T08:00:00Z",
+        )
+        for i in range(DEFAULT_FETCH_LIMIT + 3)
+    ]
+
+    async def _get_subjects(_study_key: str, **filters: Any) -> list[Any]:
+        limit = filters.get("limit")
+        return many_subjects[:limit] if limit is not None else list(many_subjects)
+
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+    sdk.get_job = AsyncMock(
+        return_value=JobStatus(batch_id="BATCH-FT-1", state=JobState.COMPLETED, progress=100)
+    )
+
+    app = ImednetTuiApp(sdk)
+    async with app.run_test(size=viewport) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+
+        # 1. Study key is unclipped in #studies-box across 80x24, 100x30, and 120x40
+        studies_box = dashboard.query_one("#studies-box", Container)
+        study_list = dashboard.query_one(StudyList)
+        first_label = study_list.children[0].query_one(Label)
+        assert str(first_label.render()) == study_label
+        assert studies_box.content_region.width >= len(study_label)
+
+        # 2. Inactive load_all and handle_escape are gated out before truncation/filter/detail
+        assert app.check_action("load_all", ()) is False
+        assert app.check_action("handle_escape", ()) is False
+
+        footer = dashboard.query_one(Footer)
+        visible_footer_keys = [fk for fk in footer.query(FooterKey) if fk.display]
+        total_footer_width = sum(fk.region.width for fk in visible_footer_keys)
+        assert total_footer_width <= viewport[0]
+
+        # 3. Focusing #batch_id_input enables handle_escape
+        batch_input = dashboard.query_one("#batch_id_input", Input)
+        batch_input.focus()
+        await pilot.pause()
+        assert app.check_action("handle_escape", ()) is True
+        assert app.check_action("quit", ()) is False
+
+        # Escape exits batch input back to job_table
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.check_action("handle_escape", ()) is False
+
+        # 4. Select Study -> subjects are truncated -> load_all becomes active
+        study_list.post_message(StudyList.StudySelected("CARDIO-2026-01", "Cardiology Trial"))
+        await _settle(pilot)
+        assert app.check_action("load_all", ()) is True
+
+        sites_box = dashboard.query_one("#sites-box", Container)
+        subjects_box = dashboard.query_one("#subjects-box", Container)
+        assert "First 100 shown" in str(subjects_box.border_subtitle)
+
+        # 5. Select Site -> #sites-box & #subjects-box mark active filter, preserving border_subtitle
+        site_list = dashboard.query_one(SiteList)
+        site_list.post_message(SiteList.SiteSelected("SITE-404", "North Clinic"))
+        await _settle(pilot)
+
+        assert "SITE-404" in str(sites_box.border_title)
+        assert "filter-active" in sites_box.classes
+        assert "SITE-404" in str(subjects_box.border_title)
+        assert "North Clinic" in str(subjects_box.border_title)
+        assert "filter-active" in subjects_box.classes
+        assert "First 100 shown" in str(subjects_box.border_subtitle)
+        assert app.check_action("handle_escape", ()) is True
+
+        # Even with all 6 bindings active, Footer keys stay within viewport width
+        active_footer_keys = [fk for fk in footer.query(FooterKey) if fk.display]
+        assert sum(fk.region.width for fk in active_footer_keys) <= viewport[0]
+
+        # 6. Clear Site filter via Escape -> markers reset and handle_escape deactivates
+        await pilot.press("escape")
+        await _settle(pilot)
+        assert sites_box.border_title == "Sites"
+        assert subjects_box.border_title == "Subjects"
+        assert "filter-active" not in sites_box.classes
+        assert "filter-active" not in subjects_box.classes
+        assert app.check_action("handle_escape", ()) is False
+
+        # 7. Opening JobDetailPanel on Jobs tab enables handle_escape; switching to Logs disables it
+        job_monitor = dashboard.query_one(JobMonitor)
+        job_monitor.track_job("BATCH-FT-1")
+        await _settle(pilot)
+        job_table = dashboard.query_one("#job_table", JobTable)
+        job_table.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.check_action("handle_escape", ()) is True
+
+        bottom_pane = dashboard.query_one("#bottom-pane", TabbedContent)
+        bottom_pane.active = "logs-tab"
+        await pilot.pause()
+        assert app.check_action("handle_escape", ()) is False

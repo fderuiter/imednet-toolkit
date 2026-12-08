@@ -953,11 +953,41 @@ def _extract_entry_row(entry: _TrackedJobEntry) -> tuple[str, str, str, str, str
     return (batch_id, state_str, progress_str, total_str, failed_str, created_str)
 
 
-def _resolve_entry_state_color(entry: _TrackedJobEntry, state_str: str) -> str:
-    """Resolve Rich color name for a tracked job entry's state."""
+_JOB_STATUS_PALETTES: dict[str, dict[str, str]] = {
+    "dark": {
+        "success": "#4EBF71",
+        "warning": "#FEA62B",
+        "error": "#FF6B81",
+    },
+    "light": {
+        "success": "#0B5E28",
+        "warning": "#7A4100",
+        "error": "#9E1624",
+    },
+    "high_contrast": {
+        "success": "bold #5CFF8A",
+        "warning": "bold #FFE066",
+        "error": "bold #FF8080",
+    },
+}
+
+
+def _resolve_job_status_style(tone: str, theme_mode: str = "dark") -> str:
+    """Resolve a WCAG-compliant Rich style for ``tone`` under ``theme_mode``."""
+    palette = _JOB_STATUS_PALETTES.get(theme_mode, _JOB_STATUS_PALETTES["dark"])
+    return palette.get(tone, palette["error"])
+
+
+def _resolve_entry_state_color(
+    entry: _TrackedJobEntry,
+    state_str: str,
+    *,
+    theme_mode: str = "dark",
+) -> str:
+    """Resolve theme-aware Rich style for a tracked job entry's state."""
     job = entry.last_job
     if job is None:
-        return "yellow"
+        return _resolve_job_status_style("warning", theme_mode)
     upper_status = state_str.upper()
     raw_failed = getattr(job, "failed_records", getattr(job, "record_failure_count", 0))
     has_failed_records = (
@@ -972,12 +1002,12 @@ def _resolve_entry_state_color(entry: _TrackedJobEntry, state_str: str) -> str:
         or bool(entry.record_errors)
         or bool(getattr(job, "result_error", None))
     ):
-        return "red"
+        return _resolve_job_status_style("error", theme_mode)
     if upper_status in _SUCCESS_STATE_NAMES:
-        return "green"
+        return _resolve_job_status_style("success", theme_mode)
     if upper_status in _ACTIVE_STATE_NAMES:
-        return "yellow"
-    return "red"
+        return _resolve_job_status_style("warning", theme_mode)
+    return _resolve_job_status_style("error", theme_mode)
 
 
 def _extract_job_record_error_lines(
@@ -1026,8 +1056,8 @@ class JobTable(DataTable[Text]):
     """Keyboard-scrollable table displaying tracked background study jobs."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        ("enter,space", "toggle_job_detail", "Inspect Job"),
-        ("delete,backspace", "untrack_selected_job", "Untrack Job"),
+        ("enter,space", "toggle_job_detail", "Inspect"),
+        ("delete,backspace", "untrack_selected_job", "Untrack"),
     ]
 
     JOB_COLUMNS: ClassVar[tuple[str, ...]] = (
@@ -1047,6 +1077,13 @@ class JobTable(DataTable[Text]):
     def allow_focus(self) -> bool:
         """Allow focus only while all ancestor containers and tab panes are displayed."""
         return self.can_focus and all(ancestor.display for ancestor in self.ancestors_with_self)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Hide row-level JobTable shortcuts when no job rows are present."""
+        del parameters
+        if action in {"toggle_job_detail", "untrack_selected_job"}:
+            return self.row_count > 0
+        return True
 
     def on_mount(self) -> None:
         """Initialize job table columns on mount."""
@@ -1076,6 +1113,8 @@ class JobTable(DataTable[Text]):
             )
             if preserve_cursor and prev_row > 0:
                 self.move_cursor(row=min(prev_row, len(rows) - 1))
+        with contextlib.suppress(Exception):
+            self.app.refresh_bindings()
 
     def _selected_batch_id(self) -> tuple[int, str] | None:
         """Return ``(row_idx, batch_id)`` for the currently highlighted job row, if any."""
@@ -1375,13 +1414,13 @@ class JobMonitor(Container):
             return "\n".join(
                 [
                     f"Job Details: {safe_id} [QUEUED]",
-                    "jobId: -",
-                    f"batchId: {safe_id}",
-                    "state: QUEUED",
-                    "dateCreated: -",
-                    "dateStarted: -",
-                    "dateFinished: -",
-                    "Status: Queued — select a study to bind and poll this batch.",
+                    "Job ID: -",
+                    f"Batch ID: {safe_id}",
+                    "Status: QUEUED",
+                    "Created: -",
+                    "Started: -",
+                    "Finished: -",
+                    "Note: Queued — select a study to bind and poll this batch.",
                 ]
             )
 
@@ -1432,15 +1471,15 @@ class JobMonitor(Container):
         lines = [
             f"Job Details: {safe_batch_id} [{safe_state}] "
             f"(progress={progress_str}, total={total_str}, failed={failed_str})",
-            f"jobId: {resolved_job_id}",
-            f"batchId: {resolved_batch_id}",
-            f"state: {safe_state}",
-            f"dateCreated: {resolved_created}",
-            f"dateStarted: {resolved_started}",
-            f"dateFinished: {resolved_finished}",
+            f"Job ID: {resolved_job_id}",
+            f"Batch ID: {resolved_batch_id}",
+            f"Status: {safe_state}",
+            f"Created: {resolved_created}",
+            f"Started: {resolved_started}",
+            f"Finished: {resolved_finished}",
         ]
         if resolved_result_url:
-            lines.append(f"resultUrl: {resolved_result_url}")
+            lines.append(f"Result URL: {resolved_result_url}")
 
         has_diagnostic = False
         raw_res_err = getattr(job, "result_error", None) if job is not None else None
@@ -1521,6 +1560,8 @@ class JobMonitor(Container):
             panel.set_class(bool(self._inspected_job_id), "visible")
             if reset_scroll:
                 panel.scroll_home(animate=False)
+        with contextlib.suppress(Exception):
+            self.app.refresh_bindings()
 
     def _resolve_on_demand_strategy(self) -> tuple[str, Callable[..., Any]] | None:
         """Return ``('poll_job', fn)`` or ``('fetch_result', fn)`` from public facade members."""
@@ -1718,6 +1759,11 @@ class JobMonitor(Container):
             self._schedule_result_resolution_if_needed(cleaned)
         return self._inspected_job_id is not None
 
+    @property
+    def is_detail_open(self) -> bool:
+        """Return True when ``#job_detail_panel`` is currently open for a tracked job."""
+        return self._inspected_job_id is not None
+
     def close_job_detail(self) -> bool:
         """Close ``#job_detail_panel`` if open; return True when a panel was closed."""
         if self._inspected_job_id is None:
@@ -1762,6 +1808,29 @@ class JobMonitor(Container):
             table.set_job_rows(rows, preserve_cursor=preserve_cursor)
         self._sync_job_detail_panel()
 
+    def _active_theme_mode(self) -> str:
+        """Resolve active palette mode: ``'high_contrast'``, ``'light'``, or ``'dark'``."""
+        with contextlib.suppress(Exception):
+            app = self.app
+            if getattr(app, "high_contrast_enabled", False) or "high-contrast" in app.classes:
+                return "high_contrast"
+            with contextlib.suppress(Exception):
+                if "high-contrast" in self.screen.classes:
+                    return "high_contrast"
+            current_theme = getattr(app, "current_theme", None)
+            if current_theme is not None and not getattr(current_theme, "dark", True):
+                return "light"
+        return "dark"
+
+    def rerender_for_theme(self) -> None:
+        """Re-render tracked job status cells and summary for the active theme."""
+        if self.current_study_key:
+            entries = self._study_jobs.get(self.current_study_key, {})
+            if entries:
+                self._render_study_entries(self.current_study_key, entries)
+        elif self._unassigned_job_ids:
+            self._render_unassigned_jobs()
+
     def _render_unassigned_jobs(self) -> None:
         """Render queued CLI batch IDs prior to study selection without starting polling."""
         self._pause_timer()
@@ -1769,15 +1838,14 @@ class JobMonitor(Container):
         if not self._unassigned_job_ids:
             self._update_ui(
                 summary=Text("Job Monitor: Select a study to view background jobs."),
-                notice_text=(
-                    "Select a study to monitor jobs. Upstream iMednet APIs require batch IDs; "
-                    "enter batch ID(s) above once a study is active."
-                ),
+                notice_text="Select a study, then enter batch ID(s) above to track jobs.",
                 rows=(),
                 preserve_cursor=False,
             )
             return
 
+        theme_mode = self._active_theme_mode()
+        queued_style = _resolve_job_status_style("warning", theme_mode)
         rows: list[tuple[Text, Text, Text, Text, Text, Text]] = []
         summary_parts: list[str | Text | tuple[str, str]] = [
             (f"Queued Jobs ({len(self._unassigned_job_ids)})", "bold")
@@ -1789,18 +1857,21 @@ class JobMonitor(Container):
             rows.append(
                 (
                     Text(safe_id),
-                    Text("QUEUED", style="yellow"),
+                    Text("QUEUED", style=queued_style),
                     Text("-"),
                     Text("-"),
                     Text("-"),
                     Text("-"),
                 )
             )
-            summary_parts.extend(["\n", ("QUEUED", "yellow"), f" - Job ({safe_id})"])
-        notice_text = (
-            f"Queued Jobs ({len(rows)}) — select a study to start polling: "
-            f"{', '.join(sanitized_ids)}"
-        )
+            summary_parts.extend(["\n", ("QUEUED", queued_style), f" - Job ({safe_id})"])
+        prefix = f"Queued Jobs ({len(rows)}): "
+        suffix = " — select a study"
+        joined_ids = ", ".join(sanitized_ids)
+        max_ids_len = max(12, 73 - len(prefix) - len(suffix))
+        if len(joined_ids) > max_ids_len:
+            joined_ids = f"{joined_ids[: max_ids_len - 1]}…"
+        notice_text = f"{prefix}{joined_ids}{suffix}"
         self._update_ui(
             summary=Text.assemble(*summary_parts),
             notice_text=notice_text,
@@ -1812,11 +1883,7 @@ class JobMonitor(Container):
         """Pause background polling and display the empty-study batch prompt."""
         self._pause_timer()
         self._rendered_study_key = study_key
-        empty_msg = (
-            f"Job Monitor: Background job enumeration is not supported by the iMednet Jobs API "
-            f"for study '{study_key}' (upstream APIs require batch IDs). "
-            "Enter one or more batch IDs above and press Enter to track jobs."
-        )
+        empty_msg = "No jobs tracked yet. Enter batch ID(s) above and press Enter."
         self._update_ui(
             summary=Text(empty_msg),
             notice_text=empty_msg,
@@ -1961,7 +2028,8 @@ class JobMonitor(Container):
         sanitized = _sanitize_text(warning_message, registry=reg)
         logging.getLogger("imednet_tui").warning("Invalid batch ID input: %s", sanitized)
         notice_msg = f"Validation Warning: {sanitized}"
-        self.update(Text.assemble((notice_msg, "yellow")))
+        warn_style = _resolve_job_status_style("warning", self._active_theme_mode())
+        self.update(Text.assemble((notice_msg, warn_style)))
         if self.is_mounted:
             with contextlib.suppress(Exception):
                 self.query_one("#job_monitor_notice", Static).update(notice_msg)
@@ -2003,7 +2071,7 @@ class JobMonitor(Container):
         ):
             self._render_study_entries(study_key, entries)
         else:
-            loading_msg = f"Job Monitor: Loading jobs for study '{study_key}'..."
+            loading_msg = "Loading tracked jobs..."
             self._update_ui(
                 summary=Text(loading_msg),
                 notice_text=loading_msg,
@@ -2201,23 +2269,25 @@ class JobMonitor(Container):
         entry: _TrackedJobEntry,
         *,
         registry: SensitivityRegistry | None = None,
+        theme_mode: str = "dark",
     ) -> Text:
         """Format a single tracked job entry into a styled Rich ``Text`` line."""
+        warn_style = _resolve_job_status_style("warning", theme_mode)
         job = entry.last_job
         if job is None:
             if entry.warning:
                 return Text.assemble(
-                    ("WARNING", "yellow"),
+                    ("WARNING", warn_style),
                     f" - Job ({entry.job_id}) (Warning: {_sanitize_text(entry.warning, registry=registry)})",
                 )
-            return Text.assemble(("ACTIVE", "yellow"), f" - Job ({entry.job_id})")
+            return Text.assemble(("ACTIVE", warn_style), f" - Job ({entry.job_id})")
 
         batch_id, state_str, progress_str, total_str, failed_str, created_str = _extract_entry_row(
             entry
         )
         raw_type = getattr(job, "job_type", None)
         type_label = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "Job"
-        color = _resolve_entry_state_color(entry, state_str)
+        color = _resolve_entry_state_color(entry, state_str, theme_mode=theme_mode)
 
         label = f"{type_label} ({batch_id})" if batch_id != "-" else type_label
         metrics_suffix = (
@@ -2232,7 +2302,10 @@ class JobMonitor(Container):
         ]
         if entry.warning:
             parts.extend(
-                [" ", (f"(Warning: {_sanitize_text(entry.warning, registry=registry)})", "yellow")]
+                [
+                    " ",
+                    (f"(Warning: {_sanitize_text(entry.warning, registry=registry)})", warn_style),
+                ]
             )
         return Text.assemble(*parts)
 
@@ -2243,6 +2316,7 @@ class JobMonitor(Container):
     ) -> None:
         """Render styled summary, notice banner, and table rows for ``entries``."""
         reg = self._active_registry(study_key)
+        theme_mode = self._active_theme_mode()
         entry_list = list(entries.values())
         rows: list[tuple[Text, Text, Text, Text, Text, Text]] = []
         summary_parts: list[str | Text | tuple[str, str]] = [
@@ -2254,7 +2328,7 @@ class JobMonitor(Container):
             batch_id, state_str, progress_str, total_str, failed_str, created_str = (
                 _extract_entry_row(entry)
             )
-            state_color = _resolve_entry_state_color(entry, state_str)
+            state_color = _resolve_entry_state_color(entry, state_str, theme_mode=theme_mode)
             rows.append(
                 (
                     Text(batch_id),
@@ -2265,7 +2339,9 @@ class JobMonitor(Container):
                     Text(created_str),
                 )
             )
-            summary_parts.extend(["\n", self._format_entry_line(entry, registry=reg)])
+            summary_parts.extend(
+                ["\n", self._format_entry_line(entry, registry=reg, theme_mode=theme_mode)]
+            )
             if not entry.is_terminal:
                 active_count += 1
             if entry.warning:
@@ -2338,8 +2414,9 @@ class JobMonitor(Container):
         except Exception as e:
             if self.current_study_key == study_key or not self.is_mounted:
                 err_msg = f"Error fetching jobs: {_sanitize_text(e, registry=self._active_registry(study_key))}"
+                err_style = _resolve_job_status_style("error", self._active_theme_mode())
                 self._update_ui(
-                    summary=Text.assemble((err_msg, "red")),
+                    summary=Text.assemble((err_msg, err_style)),
                     notice_text=err_msg,
                     rows=(),
                     preserve_cursor=False,
@@ -2409,7 +2486,7 @@ class DashboardScreen(Screen[None]):
     #dashboard-grid {
         layout: grid;
         grid-size: 3 2;
-        grid-columns: 1fr 1fr 2fr;
+        grid-columns: 40 3fr 7fr;
         grid-rows: 1fr 1fr;
         height: 1fr;
     }
@@ -2430,10 +2507,15 @@ class DashboardScreen(Screen[None]):
         border: solid magenta;
     }
 
+    #sites-box.filter-active,
+    #subjects-box.filter-active {
+        border-title-style: bold;
+    }
+
     #bottom-pane {
         column-span: 3;
         height: 100%;
-        border-top: solid white;
+        border-top: solid $primary;
     }
 
     #bottom-pane > ContentSwitcher {
@@ -2518,30 +2600,54 @@ class DashboardScreen(Screen[None]):
         color: white;
     }
 
-    DashboardScreen.high-contrast ListItem {
-        color: white;
-        background: black;
+    DashboardScreen.high-contrast #sites-box.filter-active,
+    DashboardScreen.high-contrast #subjects-box.filter-active {
+        border-title-background: #FFFFFF;
+        border-title-color: #000000;
+        border-title-style: bold;
     }
 
-    DashboardScreen.high-contrast ListItem:focus {
-        background: white;
-        color: black;
+    DashboardScreen.high-contrast ListView {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    DashboardScreen.high-contrast ListView:focus {
+        background-tint: #000000 0%;
+    }
+
+    DashboardScreen.high-contrast ListItem {
+        color: #FFFFFF;
+        background: #000000;
+    }
+
+    DashboardScreen.high-contrast ListView > ListItem.-highlight,
+    DashboardScreen.high-contrast ListView:focus > ListItem.-highlight,
+    DashboardScreen.high-contrast ListItem.--highlight {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+
+    DashboardScreen.high-contrast ListView:focus > ListItem.-highlight {
+        text-style: bold underline;
     }
 
     DashboardScreen.high-contrast DataTable {
-        color: white;
-        background: black;
+        color: #FFFFFF;
+        background: #000000;
+        background-tint: #000000 0%;
     }
 
     DashboardScreen.high-contrast DataTable > .datatable--header {
-        background: black;
-        color: white;
+        background: #000000;
+        color: #FFFFFF;
         text-style: bold;
     }
 
     DashboardScreen.high-contrast DataTable > .datatable--cursor {
-        background: white;
-        color: black;
+        background: #FFFFFF;
+        color: #000000;
     }
 
     DashboardScreen.high-contrast JobMonitor {
@@ -2560,29 +2666,29 @@ class DashboardScreen(Screen[None]):
     }
 
     DashboardScreen.high-contrast JobMonitor #batch_id_input {
-        background: black;
-        color: white;
+        background: #000000;
+        color: #FFFFFF;
     }
 
     DashboardScreen.high-contrast JobMonitor #batch_id_input:focus {
-        background: black;
-        color: white;
+        background: #000000;
+        color: #FFFFFF;
         text-style: bold underline;
     }
 
     DashboardScreen.high-contrast Input > .input--placeholder {
-        color: white;
-        background: black;
+        color: #FFFFFF;
+        background: #000000;
     }
 
     DashboardScreen.high-contrast Input > .input--cursor {
-        background: white;
-        color: black;
+        background: #FFFFFF;
+        color: #000000;
     }
 
     DashboardScreen.high-contrast JobMonitor #job_monitor_notice {
-        background: black;
-        color: white;
+        background: #000000;
+        color: #FFFFFF;
     }
 
     DashboardScreen.high-contrast JobMonitor #job_detail_panel,
@@ -2600,19 +2706,64 @@ class DashboardScreen(Screen[None]):
         border-left: double white;
     }
 
-    DashboardScreen.high-contrast Tabs {
-        background: black;
-        color: white;
+    DashboardScreen.high-contrast Tabs,
+    DashboardScreen.high-contrast ContentTabs {
+        background: #000000;
+        color: #FFFFFF;
     }
 
-    DashboardScreen.high-contrast Tab {
-        background: black;
-        color: white;
+    DashboardScreen.high-contrast Tab,
+    DashboardScreen.high-contrast ContentTab {
+        background: #000000;
+        color: #FFFFFF;
     }
 
-    DashboardScreen.high-contrast Tab:focus {
-        background: white;
-        color: black;
+    DashboardScreen.high-contrast ContentTabs ContentTab.-active,
+    DashboardScreen.high-contrast ContentTabs:focus ContentTab.-active,
+    DashboardScreen.high-contrast Tabs Tab.-active,
+    DashboardScreen.high-contrast Tabs:focus Tab.-active {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+
+    DashboardScreen.high-contrast Underline,
+    DashboardScreen.high-contrast Underline > .underline--bar,
+    DashboardScreen.high-contrast Tabs:focus .underline--bar,
+    DashboardScreen.high-contrast ContentTabs:focus Underline > .underline--bar,
+    DashboardScreen.high-contrast TabUnderline {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    DashboardScreen.high-contrast Header,
+    DashboardScreen.high-contrast HeaderTitle,
+    DashboardScreen.high-contrast HeaderIcon {
+        background: #000000;
+        color: #FFFFFF;
+        text-style: bold;
+    }
+
+    DashboardScreen.high-contrast Footer,
+    DashboardScreen.high-contrast FooterKey,
+    DashboardScreen.high-contrast FooterLabel {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    DashboardScreen.high-contrast FooterKey .footer-key--key {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+
+    DashboardScreen.high-contrast FooterKey .footer-key--description {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    DashboardScreen.high-contrast FooterKey.-command-palette {
+        border-left: vkey #FFFFFF;
     }
     """
 
@@ -2643,6 +2794,7 @@ class DashboardScreen(Screen[None]):
         self._pending_batch_ids = [] if self.initial_study_key else list(self.initial_batch_ids)
         self.selected_study_key: str | None = None
         self.selected_site_id: str | None = None
+        self.selected_site_name: str | None = None
         self._log_handler: TextualLogHandler | None = None
         self._previous_logger_settings: dict[str, tuple[int, bool]] = {}
 
@@ -2688,7 +2840,39 @@ class DashboardScreen(Screen[None]):
                     yield JobMonitor(self.sdk, phi_cache=self._phi_cache, id="job_monitor")
                 with TabPane("Logs", id="logs-tab"):
                     yield self.log_viewer
-        yield Footer()
+        yield Footer(compact=True)
+
+    def _sync_site_filter_markers(self) -> None:
+        """Mark active Site filter on ``#sites-box`` and ``#subjects-box`` border titles."""
+        reg = self.active_phi_registry()
+        site_id = self.selected_site_id
+        site_name = self.selected_site_name
+        with contextlib.suppress(Exception):
+            sites_box = self.query_one("#sites-box", Container)
+            subjects_box = self.query_one("#subjects-box", Container)
+            if site_id is not None:
+                safe_site_id = _sanitize_text(site_id, registry=reg)
+                safe_site_name = (
+                    _sanitize_text(site_name, registry=reg)
+                    if site_name and site_name.strip()
+                    else safe_site_id
+                )
+                sites_box.border_title = f"Sites [*{safe_site_id}]"
+                if safe_site_name != safe_site_id:
+                    subjects_box.border_title = (
+                        f"Subjects [Site: {safe_site_name} ({safe_site_id})]"
+                    )
+                else:
+                    subjects_box.border_title = f"Subjects [Site: {safe_site_id}]"
+                sites_box.add_class("filter-active")
+                subjects_box.add_class("filter-active")
+            else:
+                sites_box.border_title = "Sites"
+                subjects_box.border_title = "Subjects"
+                sites_box.remove_class("filter-active")
+                subjects_box.remove_class("filter-active")
+        with contextlib.suppress(Exception):
+            self.app.refresh_bindings()
 
     def _activate_study(self, study_key: str, study_name: str) -> None:
         """Activate ``study_key`` across sites, subjects, and job monitor panes."""
@@ -2696,6 +2880,8 @@ class DashboardScreen(Screen[None]):
             self.workers.cancel_group(self, "load-all")
         self.selected_study_key = study_key
         self.selected_site_id = None
+        self.selected_site_name = None
+        self._sync_site_filter_markers()
         self.log_viewer.write_line(f"Selected Study: {study_name} ({study_key})")
         with contextlib.suppress(Exception):
             self.query_one(StudyList).sync_selected_study(study_key)
@@ -2815,6 +3001,24 @@ class DashboardScreen(Screen[None]):
             else:
                 banner.update("")
                 banner.remove_class("visible")
+        with contextlib.suppress(Exception):
+            self.app.refresh_bindings()
+
+    def has_truncated_views(self) -> bool:
+        """Return True when any dashboard list or table is currently truncated."""
+        for widget_cls in (StudyList, SiteList, SubjectTable):
+            with contextlib.suppress(Exception):
+                if getattr(self.query_one(widget_cls), "truncated", False):
+                    return True
+        return False
+
+    def on_tabbed_content_tab_activated(
+        self,
+        _event: TabbedContent.TabActivated,
+    ) -> None:
+        """Refresh footer bindings when switching between Jobs and Logs tabs."""
+        with contextlib.suppress(Exception):
+            self.app.refresh_bindings()
 
     async def load_all_data(self) -> None:
         """Fetch remaining pages for truncated or active Study, Site, and Subject views."""
@@ -2848,6 +3052,8 @@ class DashboardScreen(Screen[None]):
             return False
         cleared_site = self.selected_site_id
         self.selected_site_id = None
+        self.selected_site_name = None
+        self._sync_site_filter_markers()
         self.log_viewer.write_line(f"Cleared Site Filter (ID: {cleared_site})")
         with contextlib.suppress(Exception):
             self.workers.cancel_group(self, "load-all")
@@ -2882,6 +3088,8 @@ class DashboardScreen(Screen[None]):
         with contextlib.suppress(Exception):
             self.workers.cancel_group(self, "load-all")
         self.selected_site_id = message.site_id
+        self.selected_site_name = message.site_name
+        self._sync_site_filter_markers()
         self.log_viewer.write_line(f"Selected Site: {message.site_name} (ID: {message.site_id})")
         site_list = self.query_one(SiteList)
         study_key = self.selected_study_key or site_list.current_study_key
@@ -2937,15 +3145,54 @@ class ImednetTuiApp(App[None]):
     .high-contrast #job_detail_panel:focus {
         border-left: double white;
     }
+
+    .high-contrast Underline,
+    .high-contrast Underline > .underline--bar,
+    .high-contrast Tabs:focus .underline--bar,
+    .high-contrast ContentTabs:focus Underline > .underline--bar,
+    .high-contrast TabUnderline {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    .high-contrast Header,
+    .high-contrast HeaderTitle,
+    .high-contrast HeaderIcon {
+        background: #000000;
+        color: #FFFFFF;
+        text-style: bold;
+    }
+
+    .high-contrast Footer,
+    .high-contrast FooterKey,
+    .high-contrast FooterLabel {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    .high-contrast FooterKey .footer-key--key {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+
+    .high-contrast FooterKey .footer-key--description {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    .high-contrast FooterKey.-command-palette {
+        border-left: vkey #FFFFFF;
+    }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         ("q", "quit", "Quit"),
-        ("d", "toggle_dark", "Dark Mode"),
-        ("h", "toggle_high_contrast", "High Contrast"),
+        ("d", "toggle_dark", "Dark"),
+        ("h", "toggle_high_contrast", "Contrast"),
         ("r", "refresh_data", "Refresh"),
-        ("a", "load_all", "Load All"),
-        ("escape", "handle_escape", "Clear Filter"),
+        ("a", "load_all", "All"),
+        ("escape", "handle_escape", "Clear"),
     ]
 
     _SINGLE_KEY_ACTIONS: ClassVar[frozenset[str]] = frozenset(
@@ -2982,9 +3229,40 @@ class ImednetTuiApp(App[None]):
         )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Suppress single-key global actions while typing inside an Input widget."""
+        """Gate single-key shortcuts while typing and hide inactive Load All / Escape bindings."""
         del parameters
-        return not (action in self._SINGLE_KEY_ACTIONS and isinstance(self.focused, Input))
+        if action in self._SINGLE_KEY_ACTIONS and isinstance(self.focused, Input):
+            return False
+        if action == "load_all":
+            screen = self._get_dashboard()
+            return screen is not None and screen.has_truncated_views()
+        if action == "handle_escape":
+            if isinstance(self.focused, Input) and self.focused.id == "batch_id_input":
+                return True
+            screen = self._get_dashboard()
+            if screen is None:
+                return False
+            if screen.selected_site_id is not None:
+                return True
+            with contextlib.suppress(Exception):
+                if (
+                    screen.query_one("#bottom-pane", TabbedContent).active == "jobs-tab"
+                    and screen.query_one(JobMonitor).is_detail_open
+                ):
+                    return True
+            return False
+        return True
+
+    def _rerender_job_monitors(self) -> None:
+        """Re-render mounted JobMonitor widgets after a theme or contrast change."""
+        for screen in self.screen_stack:
+            if isinstance(screen, DashboardScreen):
+                with contextlib.suppress(Exception):
+                    screen.query_one(JobMonitor).rerender_for_theme()
+
+    def watch_theme(self, _theme: str) -> None:
+        """Re-render JobMonitor status styles when the active Textual theme changes."""
+        self._rerender_job_monitors()
 
     def _sync_high_contrast_classes(self) -> None:
         """Synchronize the ``high-contrast`` class across the app and dashboard screens."""
@@ -2992,6 +3270,7 @@ class ImednetTuiApp(App[None]):
         for screen in self.screen_stack:
             if isinstance(screen, DashboardScreen):
                 screen.set_class(self.high_contrast_enabled, "high-contrast")
+        self._rerender_job_monitors()
 
     def on_mount(self) -> None:
         """Configure application title, contrast mode, and dashboard screen on mount."""
