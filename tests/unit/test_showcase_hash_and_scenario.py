@@ -22,11 +22,14 @@ from scripts.validate_showcases import (
     validate_showcase_mock_data_schemas,
 )
 
+from imednet.datadict import DataDictionary
 from imednet.endpoints.records import RecordsEndpoint
 from imednet.models.forms import Form
 from imednet.models.queries import Query, QueryStatus
+from imednet.models.record_revisions import RecordRevision
 from imednet.models.records import Record
 from imednet.models.studies import Study
+from imednet.models.variables import Variable
 from imednet.simulation.state import get_default_simulation_state
 
 
@@ -59,9 +62,9 @@ def test_readme_persona_anchor_links() -> None:
     assert "ci.yml" not in content, "README.md must not reference obsolete ci.yml workflow"
 
     # Match persona links
-    ie_match = re.search(r"\[Integration Engineer Live Console\]\(([^)]+)\)", content)
-    cdm_match = re.search(r"\[Clinical Data Manager Form Validator\]\(([^)]+)\)", content)
-    aud_match = re.search(r"\[Regulatory Compliance Auditor Verification\]\(([^)]+)\)", content)
+    ie_match = re.search(r"\[Integration Engineer Scenario Explorer\]\(([^)]+)\)", content)
+    cdm_match = re.search(r"\[Clinical Data Manager Schema Explorer\]\(([^)]+)\)", content)
+    aud_match = re.search(r"\[Regulatory Compliance Auditor Explorer\]\(([^)]+)\)", content)
 
     assert ie_match, "Integration Engineer link not found in README.md"
     assert cdm_match, "Clinical Data Manager link not found in README.md"
@@ -202,7 +205,7 @@ def test_showcase_sdk_snippets_syntax_and_api_contracts() -> None:
     assert sdk_match, "sdk snippet dictionary not found in showcase.js"
 
     snippets = dict(re.findall(r"(\w+):\s*`([^`]+)`", sdk_match.group(1)))
-    expected_snippets = {"records", "studies", "forms", "queries"}
+    expected_snippets = {"records", "studies", "forms", "variables", "queries", "datadict", "audit"}
     assert set(snippets.keys()) == expected_snippets, (
         f"Expected snippets {expected_snippets}, found {set(snippets.keys())}"
     )
@@ -245,13 +248,19 @@ def test_showcase_sdk_snippets_syntax_and_api_contracts() -> None:
     )
     records_list_calls = [(fn, kw) for fn, kw in records_insp.calls if fn == "sdk.records.list"]
     assert records_list_calls and records_list_calls[0][1].get("study_key") == "'STUDY'", (
-        "records snippet must materialize sdk.records.list(study_key='STUDY')"
+        "records snippet must materialize sdk.records.list(study_key='STUDY', form_key='F_VS')"
+    )
+    assert records_list_calls[0][1].get("form_key") == "'F_VS'", (
+        "records snippet must filter sdk.records.list by form_key='F_VS'"
     )
     records_calls = [(fn, kw) for fn, kw in records_insp.calls if fn == "sdk.records.to_dataframe"]
     assert records_calls, "records snippet must call sdk.records.to_dataframe"
     _, records_kw = records_calls[0]
     assert records_kw.get("study_key") == "'STUDY'", (
         f"Expected study_key='STUDY', got {records_kw.get('study_key')}"
+    )
+    assert records_kw.get("form_key") == "'F_VS'", (
+        f"Expected form_key='F_VS', got {records_kw.get('form_key')}"
     )
     assert records_kw.get("flatten") == "True", (
         f"Expected flatten=True, got {records_kw.get('flatten')}"
@@ -308,12 +317,29 @@ def test_showcase_sdk_snippets_syntax_and_api_contracts() -> None:
     )
     assert QueryStatus.OPEN.value == "OPEN", "OPEN must be a valid QueryStatus lifecycle state"
 
-    # 5. Execute all four snippets offline against seeded STUDY simulation fixtures
+    # 5. Variables, DataDictionary, and Audit snippets
+    variables_insp = inspectors["variables"]
+    variables_calls = [(fn, kw) for fn, kw in variables_insp.calls if fn == "sdk.variables.list"]
+    assert variables_calls and variables_calls[0][1].get("study_key") == "'STUDY'"
+
+    datadict_insp = inspectors["datadict"]
+    assert any(fn == "load_from_api" for fn, _ in datadict_insp.calls)
+    assert any(fn == "validate" for fn, _ in datadict_insp.calls)
+
+    audit_insp = inspectors["audit"]
+    audit_calls = [(fn, kw) for fn, kw in audit_insp.calls if fn == "sdk.record_revisions.list"]
+    assert audit_calls and audit_calls[0][1].get("study_key") == "'STUDY'"
+    assert audit_calls[0][1].get("record_id") == "601"
+    assert any(fn == "RecordRevision.validate_chain" for fn, _ in audit_insp.calls)
+
+    # 6. Execute all seven snippets offline against seeded STUDY simulation fixtures
     expected_models: dict[str, type[object]] = {
         "records": Record,
         "studies": Study,
         "forms": Form,
+        "variables": Variable,
         "queries": Query,
+        "audit": RecordRevision,
     }
     for name, tree in trees.items():
         get_default_simulation_state().reset()
@@ -325,6 +351,12 @@ def test_showcase_sdk_snippets_syntax_and_api_contracts() -> None:
             assert not isinstance(var_val, (types.GeneratorType, Iterator)), (
                 f"Snippet '{name}' left unmaterialized lazy iterator in '{var_name}'"
             )
+
+        if name == "datadict":
+            dd_obj = namespace.get("datadict")
+            assert isinstance(dd_obj, DataDictionary) and len(dd_obj.forms) > 0
+            assert namespace.get("issues") == []
+            continue
 
         items = namespace.get(name)
         expected_cls = expected_models[name]
@@ -384,7 +416,7 @@ def test_showcase_rest_snippets_syntax_and_api_contracts() -> None:
     assert rest_match, "rest snippet dictionary not found in showcase.js"
 
     snippets = dict(re.findall(r"(\w+):\s*`([^`]+)`", rest_match.group(1)))
-    expected_snippets = {"records", "studies", "forms", "queries"}
+    expected_snippets = {"records", "studies", "forms", "variables", "queries"}
     assert set(snippets.keys()) == expected_snippets, (
         f"Expected snippets {expected_snippets}, found {set(snippets.keys())}"
     )
@@ -400,6 +432,7 @@ def test_showcase_rest_snippets_syntax_and_api_contracts() -> None:
         "records": {"page", "size", "sort", "filter", "recordDataFilter"},
         "studies": {"page", "size", "sort", "filter"},
         "forms": {"page", "size", "sort", "filter"},
+        "variables": {"page", "size", "sort", "filter"},
         "queries": {"page", "size", "sort", "filter"},
     }
 
@@ -434,7 +467,7 @@ def test_showcase_rest_snippets_syntax_and_api_contracts() -> None:
     method, path, query_params = parsed_requests["records"]
     assert method == "GET"
     assert path == "/api/v1/edc/studies/STUDY/records"
-    assert query_params == {"size": ["10"]}
+    assert query_params == {"filter": ["formKey==F_VS"], "size": ["10"]}
     assert "limit" not in query_params, "records snippet must use size instead of limit"
     assert "form" not in query_params, "records snippet must not filter by invalid form param"
     assert "status" not in query_params
@@ -454,7 +487,13 @@ def test_showcase_rest_snippets_syntax_and_api_contracts() -> None:
     assert path == "/api/v1/edc/studies/STUDY/forms"
     assert not query_params, f"forms snippet expected no query parameters, got {query_params}"
 
-    # 4. Queries endpoint assertions
+    # 4. Variables endpoint assertions
+    method, path, query_params = parsed_requests["variables"]
+    assert method == "GET"
+    assert path == "/api/v1/edc/studies/STUDY/variables"
+    assert not query_params, f"variables snippet expected no query parameters, got {query_params}"
+
+    # 5. Queries endpoint assertions
     method, path, query_params = parsed_requests["queries"]
     assert method == "GET"
     assert path == "/api/v1/edc/studies/STUDY/queries"
@@ -495,44 +534,43 @@ def test_showcase_rest_snippets_rejects_unsupported_query_parameters(
 
 
 def test_showcase_accessible_code_blocks_module_scope_and_bindings() -> None:
-    """Verify that checkCodeBlocks is in module scope, called on tab reveal, and observes attribute mutations."""
+    """Verify code_blocks.js owns shared overflow logic and showcase.js delegates safely without duplication."""
     repo_root = get_repo_root()
-    script_path = repo_root / "docs" / "_static" / "showcase.js"
-    assert script_path.exists(), "showcase.js must exist"
+    showcase_path = repo_root / "docs" / "_static" / "showcase.js"
+    code_blocks_path = repo_root / "docs" / "_static" / "code_blocks.js"
+    assert showcase_path.exists(), "showcase.js must exist"
+    assert code_blocks_path.exists(), "code_blocks.js must exist"
 
-    content = script_path.read_text(encoding="utf-8")
+    showcase_content = showcase_path.read_text(encoding="utf-8")
+    code_blocks_content = code_blocks_path.read_text(encoding="utf-8")
 
-    # 1. checkCodeBlocks and scheduleCheckCodeBlocks lifted to shared module scope (defined before initExplorer)
-    check_pos = content.find("function checkCodeBlocks()")
-    schedule_pos = content.find("function scheduleCheckCodeBlocks()")
-    init_explorer_pos = content.find("function initExplorer()")
-    init_accessible_pos = content.find("function initAccessibleCodeBlocks()")
+    # 1. showcase.js delegates scheduleCheckCodeBlocks to code_blocks.js and does not duplicate DOM helpers
+    assert "function scheduleCheckCodeBlocks()" in showcase_content
+    assert "__imednetScheduleCheckCodeBlocks" in showcase_content
+    assert "function checkCodeBlocks()" not in showcase_content
+    assert "function initAccessibleCodeBlocks()" not in showcase_content
+    assert "function initMainContentFocus()" not in showcase_content
 
-    assert check_pos != -1, "checkCodeBlocks function must be defined"
-    assert schedule_pos != -1, "scheduleCheckCodeBlocks function must be defined"
-    assert init_explorer_pos != -1, "initExplorer function must be defined"
-    assert init_accessible_pos != -1, "initAccessibleCodeBlocks function must be defined"
-
-    # Must be at module scope, preceding initExplorer and outside initAccessibleCodeBlocks
-    assert check_pos < init_explorer_pos, (
-        "checkCodeBlocks must be lifted to module scope before initExplorer"
+    # 2. code_blocks.js owns checkCodeBlocks, scheduleCheckCodeBlocks, rAF debouncing, and MutationObserver
+    assert (
+        "globalThis.__imednetScheduleCheckCodeBlocks = scheduleCheckCodeBlocks"
+        in code_blocks_content
     )
-    assert schedule_pos < init_explorer_pos, (
-        "scheduleCheckCodeBlocks must be lifted to module scope before initExplorer"
-    )
-
-    # 2. Scheduling debouncing via requestAnimationFrame and cancelAnimationFrame
-    assert "requestAnimationFrame" in content, (
-        "showcase.js must use requestAnimationFrame for check scheduling"
-    )
-    assert "cancelAnimationFrame" in content, (
-        "showcase.js must use cancelAnimationFrame to debounce frame requests"
-    )
+    assert "requestAnimationFrame" in code_blocks_content
+    assert "cancelAnimationFrame" in code_blocks_content
+    assert "MutationObserver" in code_blocks_content
+    assert '["hidden", "class"]' in code_blocks_content
+    assert "subtree: true" in code_blocks_content
+    assert 'tabindex", "0"' in code_blocks_content
+    assert 'role", "region"' in code_blocks_content
+    assert 'aria-label", "Code snippet"' in code_blocks_content
+    assert "block.clientWidth > 0" in code_blocks_content
+    assert "removeAttribute" in code_blocks_content and "tabindex" in code_blocks_content
 
     # 3. Tab switching functions call scheduleCheckCodeBlocks
     for view_func in ["switchPersona", "switchIeView", "switchCdmView", "switchAudView"]:
         pattern = rf"function\s+{view_func}\b.*?scheduleCheckCodeBlocks"
-        assert re.search(pattern, content, re.DOTALL), (
+        assert re.search(pattern, showcase_content, re.DOTALL), (
             f"{view_func} must invoke scheduleCheckCodeBlocks on visibility change"
         )
 
@@ -543,49 +581,25 @@ def test_showcase_accessible_code_blocks_module_scope_and_bindings() -> None:
         "executeAuditorVerification",
     ]:
         pattern = rf"function\s+{exec_func}\b.*?scheduleCheckCodeBlocks"
-        assert re.search(pattern, content, re.DOTALL), (
+        assert re.search(pattern, showcase_content, re.DOTALL), (
             f"{exec_func} must invoke scheduleCheckCodeBlocks after rendering dynamic JSON content"
         )
 
-    # 5. MutationObserver fallback observing hidden and class attributes
-    assert "MutationObserver" in content, (
-        "initAccessibleCodeBlocks must instantiate MutationObserver"
-    )
-    assert 'attributeFilter: ["hidden", "class"]' in content or '["hidden", "class"]' in content, (
-        "MutationObserver must observe hidden and class attributes"
-    )
-    assert "subtree: true" in content, "MutationObserver must observe subtree mutations"
-
-    # 6. WCAG 2.1 AA attributes and zero-dimension safety check
-    assert 'tabindex", "0"' in content or "tabindex', '0'" in content, (
-        "checkCodeBlocks must set tabindex=0 on overflowing blocks"
-    )
-    assert 'role", "region"' in content or "role', 'region'" in content, (
-        "checkCodeBlocks must set role=region on overflowing blocks"
-    )
-    assert 'aria-label", "Code snippet"' in content or "aria-label', 'Code snippet'" in content, (
-        "checkCodeBlocks must set aria-label='Code snippet' on overflowing blocks"
-    )
-    assert "block.clientWidth > 0" in content, (
-        "checkCodeBlocks must ensure clientWidth > 0 to avoid setting tabindex on hidden containers"
-    )
-    assert "removeAttribute" in content and "tabindex" in content, (
-        "checkCodeBlocks must remove stale tabindex when block is not overflowing or hidden"
-    )
-
 
 def test_showcase_code_block_overflow_evaluation_lifecycle() -> None:
-    """Verify code block accessibility lifecycle (hidden container, reveal, hide, and debounce) via Node.js."""
+    """Verify code_blocks.js overflow lifecycle and safe showcase.js delegation via Node.js."""
     node_bin = shutil.which("node")
     if not node_bin:
         pytest.skip("node runtime not available for DOM mock evaluation")
 
     repo_root = get_repo_root()
-    script_path = repo_root / "docs" / "_static" / "showcase.js"
+    code_blocks_path = repo_root / "docs" / "_static" / "code_blocks.js"
+    showcase_path = repo_root / "docs" / "_static" / "showcase.js"
 
     js_test = f"""
     const fs = require('fs');
-    const code = fs.readFileSync('{script_path.as_posix()}', 'utf8');
+    const codeBlocksJs = fs.readFileSync('{code_blocks_path.as_posix()}', 'utf8');
+    const showcaseJs = fs.readFileSync('{showcase_path.as_posix()}', 'utf8');
 
     let rafCallbacks = [];
     let rafCancelCount = 0;
@@ -611,6 +625,7 @@ def test_showcase_code_block_overflow_evaluation_lifecycle() -> None:
         history: {{ replaceState: () => {{}} }},
         location: {{ hash: '' }}
     }};
+    global.addEventListener = global.window.addEventListener;
 
     function makeElement(id, tagName = 'div') {{
         const attrs = {{}};
@@ -663,7 +678,9 @@ def test_showcase_code_block_overflow_evaluation_lifecycle() -> None:
         disconnect() {{}}
     }};
 
-    eval(code);
+    // Load showcase.js first (without code_blocks.js) to confirm safe no-op delegation, then load code_blocks.js
+    eval(showcaseJs);
+    eval(codeBlocksJs);
 
     function flushRaf() {{
         const cbs = rafCallbacks.slice();
@@ -850,7 +867,11 @@ def test_readonly_explorer_immediate_scenario_and_mode_updates_via_node() -> Non
         '#ie-json-pre code': makeElement('ie-json-code', 'code'),
         '#ie-copy-btn': makeElement('ie-copy-btn', 'button'),
         '#cdm-form-select': makeElement('cdm-form-select', 'select'),
-        '#cdm-validate-btn': makeElement('cdm-validate-btn', 'button'),
+        '#cdm-mode-sdk': makeElement('cdm-mode-sdk', 'button'),
+        '#cdm-mode-cli': makeElement('cdm-mode-cli', 'button'),
+        '#cdm-snippet-title': makeElement('cdm-snippet-title', 'span'),
+        '#cdm-code-display': makeElement('cdm-code-display', 'code'),
+        '#cdm-snippet-copy-btn': makeElement('cdm-snippet-copy-btn', 'button'),
         '#cdm-metric-badge': makeElement('cdm-metric-badge', 'div'),
         '#cdm-tab-crf': makeElement('cdm-tab-crf', 'button'),
         '#cdm-tab-json': makeElement('cdm-tab-json', 'button'),
@@ -859,7 +880,11 @@ def test_readonly_explorer_immediate_scenario_and_mode_updates_via_node() -> Non
         '#cdm-json-pre code': makeElement('cdm-json-code', 'code'),
         '#cdm-copy-btn': makeElement('cdm-copy-btn', 'button'),
         '#aud-scenario-select': makeElement('aud-scenario-select', 'select'),
-        '#aud-verify-btn': makeElement('aud-verify-btn', 'button'),
+        '#aud-mode-sdk': makeElement('aud-mode-sdk', 'button'),
+        '#aud-mode-cli': makeElement('aud-mode-cli', 'button'),
+        '#aud-snippet-title': makeElement('aud-snippet-title', 'span'),
+        '#aud-code-display': makeElement('aud-code-display', 'code'),
+        '#aud-snippet-copy-btn': makeElement('aud-snippet-copy-btn', 'button'),
         '#aud-metric-badge': makeElement('aud-metric-badge', 'div'),
         '#aud-tab-table': makeElement('aud-tab-table', 'button'),
         '#aud-tab-json': makeElement('aud-tab-json', 'button'),
@@ -913,6 +938,22 @@ def test_readonly_explorer_immediate_scenario_and_mode_updates_via_node() -> Non
     elements['#ie-snippet-copy-btn'].trigger('click');
     out.copiedText = copiedClipboard;
 
+    // Panel 2 (CDM) read-only SDK/CLI toggle and snippet copy
+    out.cdmInitialSnippet = elements['#cdm-code-display'].textContent;
+    elements['#cdm-mode-cli'].trigger('click');
+    out.cdmCliSnippet = elements['#cdm-code-display'].textContent;
+    out.cdmCliLang = elements['#cdm-code-display'].className;
+    elements['#cdm-snippet-copy-btn'].trigger('click');
+    out.cdmCopiedSnippet = copiedClipboard;
+
+    // Panel 3 (Auditor) read-only SDK/CLI toggle and VPAT switch
+    out.audInitialSnippet = elements['#aud-code-display'].textContent;
+    elements['#aud-mode-cli'].trigger('click');
+    out.audCliSnippet = elements['#aud-code-display'].textContent;
+    elements['#aud-scenario-select'].value = 'vpat';
+    elements['#aud-scenario-select'].trigger('change');
+    out.audVpatSnippet = elements['#aud-code-display'].textContent;
+
     console.log(JSON.stringify(out));
     """
 
@@ -939,6 +980,15 @@ def test_readonly_explorer_immediate_scenario_and_mode_updates_via_node() -> Non
     assert out["queriesRestSnippet"].startswith("GET /api/v1/edc/studies/STUDY/queries HTTP/1.1")
     assert out["queriesRestLang"] == "language-http"
     assert out["copiedText"] == out["queriesRestSnippet"]
+
+    assert "load_from_api" in out["cdmInitialSnippet"]
+    assert "imednet datadict from-api STUDY --simulation" in out["cdmCliSnippet"]
+    assert out["cdmCliLang"] == "language-bash"
+    assert out["cdmCopiedSnippet"] == out["cdmCliSnippet"]
+
+    assert "RecordRevision.validate_chain" in out["audInitialSnippet"]
+    assert "imednet record-revisions list STUDY --simulation" in out["audCliSnippet"]
+    assert "test_docs_accessibility.py" in out["audVpatSnippet"]
 
 
 def _extract_showcase_mock_data() -> dict[str, object]:
@@ -1516,6 +1566,9 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
     for rest_form in mock_data["formsCatalog"]:  # type: ignore[attr-defined]
         assert set(rest_form.keys()) == schemas["forms"]
         Form.model_validate(rest_form)
+    for variable in mock_data["variables"]:  # type: ignore[attr-defined]
+        assert set(variable.keys()) == schemas["variables"]
+        Variable.model_validate(variable)
     records_by_domain = mock_data["records"]  # type: ignore[index]
     assert isinstance(records_by_domain, dict)
     dm_record_ids: set[int] = set()
@@ -1534,7 +1587,7 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
     first_query = mock_data["queries"][0]  # type: ignore[index]
     assert first_query["annotationId"] == 701
     assert first_query["variable"] == "V_AGE"
-    assert first_query["recordId"] == 611
+    assert first_query["recordId"] == 601
     assert first_query["recordId"] in dm_record_ids
 
     node_bin = shutil.which("node")
@@ -1578,12 +1631,16 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
         '#ie-view-table': makeEl('ie-view-table'),
         '#ie-json-pre code': makeEl('ie-json-code'),
         '#cdm-form-select': makeEl('cdm-form-select', 'VS'),
-        '#cdm-validate-btn': makeEl('cdm-validate-btn'),
+        '#cdm-mode-sdk': makeEl('cdm-mode-sdk'),
+        '#cdm-mode-cli': makeEl('cdm-mode-cli'),
+        '#cdm-code-display': makeEl('cdm-code-display'),
         '#cdm-metric-badge': makeEl('cdm-metric-badge'),
         '#cdm-view-crf': makeEl('cdm-view-crf'),
         '#cdm-json-pre code': makeEl('cdm-json-code'),
         '#aud-scenario-select': makeEl('aud-scenario-select', 'part11'),
-        '#aud-verify-btn': makeEl('aud-verify-btn'),
+        '#aud-mode-sdk': makeEl('aud-mode-sdk'),
+        '#aud-mode-cli': makeEl('aud-mode-cli'),
+        '#aud-code-display': makeEl('aud-code-display'),
         '#aud-metric-badge': makeEl('aud-metric-badge'),
         '#aud-tab-table': makeEl('aud-tab-table'),
         '#aud-tab-json': makeEl('aud-tab-json'),
@@ -1617,18 +1674,18 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
     els['#ie-dataset-select'].trigger('change');
     const restRecordsEnvelope = JSON.parse(els['#ie-json-pre code'].textContent);
 
-    // Verify CDM & Auditor interactive buttons mutate aria-live badges & VPAT renames Auditor sub-tabs
+    // Verify CDM & Auditor read-only selector + mode toggles update immediately & VPAT renames Auditor sub-tabs
     const cdmInitialBadge = els['#cdm-metric-badge'].textContent;
-    els['#cdm-validate-btn'].trigger('click');
-    const cdmFirstClickBadge = els['#cdm-metric-badge'].textContent;
-    els['#cdm-validate-btn'].trigger('click');
-    const cdmSecondClickBadge = els['#cdm-metric-badge'].textContent;
+    els['#cdm-form-select'].value = 'DM';
+    els['#cdm-form-select'].trigger('change');
+    const cdmDmBadge = els['#cdm-metric-badge'].textContent;
+    els['#cdm-form-select'].value = 'VS';
+    els['#cdm-form-select'].trigger('change');
 
     const audInitialBadge = els['#aud-metric-badge'].textContent;
-    els['#aud-verify-btn'].trigger('click');
-    const audFirstClickBadge = els['#aud-metric-badge'].textContent;
     els['#aud-scenario-select'].value = 'vpat';
     els['#aud-scenario-select'].trigger('change');
+    const audVpatBadge = els['#aud-metric-badge'].textContent;
     const vpatTabTable = els['#aud-tab-table'].textContent;
     const vpatTabJson = els['#aud-tab-json'].textContent;
     els['#aud-scenario-select'].value = 'part11';
@@ -1641,8 +1698,8 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
     console.log(JSON.stringify({{
         formsJson, queriesTableHtml, sdkQueriesJson,
         restQueriesEnvelope, restQueriesHtml, restRecordsEnvelope,
-        cdmInitialBadge, cdmFirstClickBadge, cdmSecondClickBadge,
-        audInitialBadge, audFirstClickBadge,
+        cdmInitialBadge, cdmDmBadge,
+        audInitialBadge, audVpatBadge,
         vpatTabTable, vpatTabJson, part11TabTable, part11TabJson,
         cdmJson, cdmHtml
     }}));
@@ -1669,18 +1726,20 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
     assert "Monitor Closed" in probe["restQueriesHtml"]
 
     assert set(probe["restRecordsEnvelope"].keys()) == {"metadata", "pagination", "data"}
-    assert probe["restRecordsEnvelope"]["metadata"]["path"] == "/api/v1/edc/studies/STUDY/records"
+    assert (
+        probe["restRecordsEnvelope"]["metadata"]["path"]
+        == "/api/v1/edc/studies/STUDY/records?filter=formKey==F_VS"
+    )
     assert probe["restRecordsEnvelope"]["pagination"]["size"] == 10
-    assert probe["restRecordsEnvelope"]["pagination"]["totalElements"] == 15
-    assert probe["restRecordsEnvelope"]["pagination"]["totalPages"] == 2
-    assert len(probe["restRecordsEnvelope"]["data"]) == 10
+    assert probe["restRecordsEnvelope"]["pagination"]["totalElements"] == 4
+    assert probe["restRecordsEnvelope"]["pagination"]["totalPages"] == 1
+    assert len(probe["restRecordsEnvelope"]["data"]) == 4
     assert set(probe["restRecordsEnvelope"]["data"][0].keys()) == schemas["records"]
     assert isinstance(probe["restRecordsEnvelope"]["data"][0]["recordData"], dict)
 
-    # Interactive badge updates & VPAT tab labels
-    assert probe["cdmFirstClickBadge"] != probe["cdmInitialBadge"]
-    assert probe["cdmSecondClickBadge"] != probe["cdmFirstClickBadge"]
-    assert probe["audFirstClickBadge"] != probe["audInitialBadge"]
+    # Read-only scenario badge updates & VPAT tab labels
+    assert probe["cdmDmBadge"] != probe["cdmInitialBadge"]
+    assert probe["audVpatBadge"] != probe["audInitialBadge"]
     assert probe["vpatTabTable"] == "VPAT Conformance Criteria"
     assert probe["vpatTabJson"] == "VPAT Conformance JSON"
     assert probe["part11TabTable"] == "Audit Trail Records"
