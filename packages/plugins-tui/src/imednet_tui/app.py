@@ -9,6 +9,7 @@ import inspect
 import logging
 import os
 import re
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -99,6 +100,7 @@ class _StudyPhiRegistryCache:
     def __init__(self, sdk: object | None = None) -> None:
         """Initialize the per-study sensitivity registry cache."""
         self.sdk = sdk
+        self._lock = threading.RLock()
         self._phi_fields_by_study: dict[str, tuple[str, ...]] = {}
         self._registry_by_study: dict[str, SensitivityRegistry] = {}
         self._registry_cache: dict[
@@ -108,13 +110,15 @@ class _StudyPhiRegistryCache:
 
     def clear(self) -> None:
         """Invalidate cached per-study ``phi_fields`` and isolated registries."""
-        self._phi_fields_by_study.clear()
-        self._registry_by_study.clear()
-        self._registry_cache.clear()
+        with self._lock:
+            self._phi_fields_by_study.clear()
+            self._registry_by_study.clear()
+            self._registry_cache.clear()
 
     def _resolve_phi_fields(self, study_key: str) -> tuple[str, ...]:
         """Resolve committed ``StudyConfiguration.phi_fields`` once per study key."""
-        cached = self._phi_fields_by_study.get(study_key)
+        with self._lock:
+            cached = self._phi_fields_by_study.get(study_key)
         if cached is not None:
             return cached
         fields: tuple[str, ...] = ()
@@ -129,7 +133,8 @@ class _StudyPhiRegistryCache:
                 fields = tuple(str(field_name) for field_name in raw_fields if field_name)
         except Exception:
             fields = ()
-        self._phi_fields_by_study[study_key] = fields
+        with self._lock:
+            self._phi_fields_by_study[study_key] = fields
         return fields
 
     def registry_for(self, study_key: str | None) -> SensitivityRegistry:
@@ -140,21 +145,23 @@ class _StudyPhiRegistryCache:
         if cleaned_study is None:
             return global_sensitivity_registry
         if resolve_study_configuration is _ORIG_RESOLVE_STUDY_CONFIG:
-            cached_reg = self._registry_by_study.get(cleaned_study)
+            with self._lock:
+                cached_reg = self._registry_by_study.get(cleaned_study)
             if cached_reg is not None:
                 return cached_reg
             resolved_reg = cast(
                 SensitivityRegistry,
                 resolve_active_study_sensitivity_registry(cleaned_study, sdk=self.sdk),
             )
-            self._registry_by_study[cleaned_study] = resolved_reg
-            return resolved_reg
+            with self._lock:
+                return self._registry_by_study.setdefault(cleaned_study, resolved_reg)
         phi_fields = self._resolve_phi_fields(cleaned_study)
         if not phi_fields:
             return global_sensitivity_registry
         sens_snap, exempt_snap = global_sensitivity_registry.snapshot()
         cache_key = (cleaned_study, sens_snap, exempt_snap)
-        existing = self._registry_cache.get(cache_key)
+        with self._lock:
+            existing = self._registry_cache.get(cache_key)
         if existing is not None:
             return existing
         reg = SensitivityRegistry()
@@ -165,8 +172,8 @@ class _StudyPhiRegistryCache:
         for custom_key in phi_fields:
             if not reg.is_exempt(custom_key):
                 reg.add_sensitive_key(custom_key)
-        self._registry_cache[cache_key] = reg
-        return reg
+        with self._lock:
+            return self._registry_cache.setdefault(cache_key, reg)
 
 
 def _sanitize_structured_payload(
@@ -412,25 +419,68 @@ class TextualLogHandler(logging.Handler):
         log_widget: Log,
         *,
         registry_resolver: Callable[[], SensitivityRegistry | None] | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
+        app_thread_id: int | None = None,
     ) -> None:
         """Initialize handler with target Log widget.
 
         Args:
             log_widget: The Textual Log widget to write to.
             registry_resolver: Optional callable returning the active study registry.
+            loop: Optional asyncio event loop owning the Textual application.
+            app_thread_id: Optional OS thread identifier running the Textual event loop.
         """
         super().__init__()
         self.log_widget = log_widget
         self._registry_resolver = registry_resolver
+        if loop is None or app_thread_id is None:
+            with contextlib.suppress(Exception):
+                widget_app = getattr(log_widget, "app", None)
+                if loop is None:
+                    candidate_loop = getattr(widget_app, "_loop", None)
+                    if isinstance(candidate_loop, asyncio.AbstractEventLoop):
+                        loop = candidate_loop
+                if app_thread_id is None:
+                    candidate_tid = getattr(widget_app, "_thread_id", None)
+                    if isinstance(candidate_tid, int):
+                        app_thread_id = candidate_tid
+        self._loop = loop
+        self._app_thread_id = app_thread_id
+
+    def _is_worker_thread(self) -> bool:
+        """Return True when executing off the Textual app event-loop thread."""
+        return (
+            self._loop is not None
+            and self._app_thread_id is not None
+            and threading.get_ident() != self._app_thread_id
+        )
 
     def _active_registry(self) -> SensitivityRegistry | None:
         """Resolve the active SensitivityRegistry for the target log widget."""
         if self._registry_resolver is not None:
             return self._registry_resolver()
+        if (
+            self._is_worker_thread()
+            and getattr(self.log_widget, "_registry_resolver", None) is None
+        ):
+            return None
         resolver = getattr(self.log_widget, "active_registry", None)
         if callable(resolver):
             return cast("SensitivityRegistry | None", resolver())
         return None
+
+    def _write_sanitized_message(self, msg: str) -> None:
+        """Write an already-sanitized log message directly to the target widget."""
+        if isinstance(self.log_widget, LogViewer):
+            Log.write_lines(self.log_widget, [msg])
+        else:
+            self.log_widget.write_line(msg)
+
+    def _deliver_on_app_thread(self, msg: str) -> None:
+        """Write a pre-sanitized log message on the app event loop if still attached."""
+        if not getattr(self.log_widget, "is_attached", False):
+            return
+        self._write_sanitized_message(msg)
 
     def emit(self, record: logging.LogRecord) -> None:
         """Format, redact, mask clinical PHI, and write log record to widget.
@@ -453,10 +503,14 @@ class TextualLogHandler(logging.Handler):
                     for arg in record.args
                 )
             msg = _sanitize_text(self.format(sanitized_record), registry=reg)
-            if isinstance(self.log_widget, LogViewer):
-                Log.write_lines(self.log_widget, [msg])
-            else:
-                self.log_widget.write_line(msg)
+            if self._is_worker_thread():
+                loop = self._loop
+                if loop is None or loop.is_closed():
+                    return
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._deliver_on_app_thread, msg)
+                return
+            self._write_sanitized_message(msg)
         except Exception:
             self.handleError(record)
 
@@ -2645,11 +2699,24 @@ class DashboardScreen(Screen[None]):
         self.selected_site_id: str | None = None
         self._log_handler: TextualLogHandler | None = None
         self._previous_logger_settings: dict[str, tuple[int, bool]] = {}
+        self._app_thread_id: int | None = None
+
+    def _is_app_thread(self) -> bool:
+        """Return True when executing on the Textual application thread."""
+        app_thread_id = self._app_thread_id
+        if app_thread_id is None:
+            with contextlib.suppress(Exception):
+                candidate_tid = getattr(self.app, "_thread_id", None)
+                if isinstance(candidate_tid, int):
+                    app_thread_id = candidate_tid
+        if app_thread_id is None:
+            return True
+        return threading.get_ident() == app_thread_id
 
     def active_phi_registry(self) -> SensitivityRegistry:
         """Resolve the isolated ``SensitivityRegistry`` for the active study."""
         study_key = self.selected_study_key
-        if not study_key:
+        if not study_key and self._is_app_thread():
             with contextlib.suppress(Exception):
                 study_key = self.query_one(JobMonitor).current_study_key
         if not study_key:
@@ -2738,9 +2805,20 @@ class DashboardScreen(Screen[None]):
         if getattr(self.app, "high_contrast_enabled", False) or "high-contrast" in self.app.classes:
             self.add_class("high-contrast")
 
+        app_loop = getattr(self.app, "_loop", None)
+        if not isinstance(app_loop, asyncio.AbstractEventLoop):
+            with contextlib.suppress(RuntimeError):
+                app_loop = asyncio.get_running_loop()
+        app_thread_id = getattr(self.app, "_thread_id", None)
+        if not isinstance(app_thread_id, int):
+            app_thread_id = threading.get_ident()
+        self._app_thread_id = app_thread_id
+
         handler = TextualLogHandler(
             self.log_viewer,
             registry_resolver=self.active_phi_registry,
+            loop=app_loop if isinstance(app_loop, asyncio.AbstractEventLoop) else None,
+            app_thread_id=app_thread_id,
         )
         formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
         handler.setFormatter(formatter)
