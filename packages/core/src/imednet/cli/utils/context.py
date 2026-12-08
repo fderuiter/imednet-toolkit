@@ -9,8 +9,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
-import httpx
-
 from imednet.config import load_config
 from imednet.utils.validators import parse_bool
 
@@ -18,6 +16,8 @@ from .output import Status, console, print_error
 from .terminal import SIMULATION_MODE_ENV
 
 if TYPE_CHECKING:
+    import httpx
+
     from imednet.sdk import ImednetSDK
 
 _OFFLINE_DRY_RUN_CTX: ContextVar[bool] = ContextVar("imednet_offline_dry_run", default=False)
@@ -108,6 +108,8 @@ def get_sdk() -> ImednetSDK:
         os.getenv(SIMULATION_MODE_ENV, "false"), strict=False
     ):
         try:
+            import httpx
+
             sdk_cls = globals()["ImednetSDK"] if "ImednetSDK" in globals() else _load_sdk_cls()
             return sdk_cls(
                 api_key="offline-dry-run",  # pragma: allowlist secret

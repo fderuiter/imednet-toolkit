@@ -325,25 +325,42 @@ def test_sdk_instantiation_lazy_endpoint_resolution() -> None:
 
 
 def test_cli_help_startup_module_budget() -> None:
-    """Verify `imednet --help` lists all 18 commands without loading TUI, export, or workflows."""
-    probe = (
-        "import contextlib, io, json, sys\n"
-        "from imednet.cli import app\n"
-        "buf = io.StringIO()\n"
-        "exit_code = None\n"
-        "with contextlib.redirect_stdout(buf):\n"
-        "    try:\n"
-        "        app(['--help'])\n"
-        "    except SystemExit as exc:\n"
-        "        exit_code = exc.code\n"
-        "print(json.dumps({'exit_code': exit_code, 'help': buf.getvalue(), 'modules': sorted(sys.modules)}))\n"
+    """Verify `imednet --help` and `imednet studies --help` avoid heavy runtime imports."""
+    forbidden_prefixes = (
+        "textual",
+        "imednet.integrations.export",
+        "imednet_workflows",
+        "pandas",
+        "numpy",
+        "pyarrow",
+        "pydantic",
+        "httpx",
+        "unittest.mock",
+        "imednet.sdk",
+        "imednet.datadict",
     )
-    proc = _run_python_probe(probe)
-    assert proc.returncode == 0, proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["exit_code"] == 0
 
-    help_text: str = payload["help"]
+    def _probe_cli_help(argv: list[str]) -> tuple[int | None, str, set[str]]:
+        probe = (
+            "import contextlib, io, json, sys\n"
+            "from imednet.cli import app\n"
+            "buf = io.StringIO()\n"
+            "exit_code = None\n"
+            "with contextlib.redirect_stdout(buf):\n"
+            "    try:\n"
+            f"        app({argv!r})\n"
+            "    except SystemExit as exc:\n"
+            "        exit_code = exc.code\n"
+            "print(json.dumps({'exit_code': exit_code, 'help': buf.getvalue(), 'modules': sorted(sys.modules)}))\n"
+        )
+        proc = _run_python_probe(probe)
+        assert proc.returncode == 0, proc.stderr
+        payload = json.loads(proc.stdout)
+        return payload["exit_code"], payload["help"], set(payload["modules"])
+
+    root_exit, help_text, root_loaded = _probe_cli_help(["--help"])
+    assert root_exit == 0
+
     expected_commands = (
         "datadict",
         "studies",
@@ -367,18 +384,55 @@ def test_cli_help_startup_module_budget() -> None:
     for cmd in expected_commands:
         assert cmd in help_text, f"Missing CLI command '{cmd}' in --help output"
 
-    loaded = set(payload["modules"])
-    forbidden_prefixes = (
-        "textual",
-        "imednet.integrations.export",
-        "imednet_workflows",
-    )
-    leaked = sorted(
+    root_leaked = sorted(
         mod
-        for mod in loaded
+        for mod in root_loaded
         if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
     )
-    assert leaked == [], f"Unexpected modules loaded during `imednet --help`: {leaked}"
+    assert root_leaked == [], f"Unexpected modules loaded during `imednet --help`: {root_leaked}"
+
+    studies_exit, studies_help, studies_loaded = _probe_cli_help(["studies", "--help"])
+    assert studies_exit == 0
+    assert "list" in studies_help
+
+    studies_leaked = sorted(
+        mod
+        for mod in studies_loaded
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
+    )
+    assert studies_leaked == [], (
+        f"Unexpected modules loaded during `imednet studies --help`: {studies_leaked}"
+    )
+
+
+def test_cli_lazy_attribute_resolution() -> None:
+    """Verify PEP 562 lazy attributes on `imednet.cli` and `imednet.cli.utils` resolve callables."""
+    probe = (
+        "import json\n"
+        "import imednet.cli as cli_mod\n"
+        "import imednet.cli.utils as cli_utils_mod\n"
+        "cli_attrs = ['get_sdk', 'with_sdk', 'parse_filter_args', 'parse_record_data_filter']\n"
+        "utils_attrs = [\n"
+        "    'fetching_status',\n"
+        "    'get_model_value',\n"
+        "    'get_sdk',\n"
+        "    'load_offline_schema',\n"
+        "    'parse_email_notify',\n"
+        "    'register_list_command',\n"
+        "    'resolve_cli_schema',\n"
+        "    'simulation_mode_context',\n"
+        "]\n"
+        "resolved = {\n"
+        "    'cli': {name: callable(getattr(cli_mod, name)) for name in cli_attrs},\n"
+        "    'utils': {name: callable(getattr(cli_utils_mod, name)) for name in utils_attrs},\n"
+        "}\n"
+        "print(json.dumps(resolved))\n"
+    )
+    proc = _run_python_probe(probe)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert all(payload["cli"].values()), f"Non-callable cli lazy attrs: {payload['cli']}"
+    assert all(payload["utils"].values()), f"Non-callable cli.utils lazy attrs: {payload['utils']}"
 
 
 def test_sinks_plugin_namespace_defers_backend_modules() -> None:
