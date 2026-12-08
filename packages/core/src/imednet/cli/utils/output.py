@@ -397,6 +397,7 @@ class Status:
         self._lock = threading.Lock()
         self._interactive = False
         self._entered = False
+        self._cleared = False
         self._frames: Sequence[str] = _SPINNER_FRAMES
         self._lines_rendered: int = 1
         self._announce_non_interactive = announce_non_interactive
@@ -448,43 +449,45 @@ class Status:
         stream = self.console.stream
         try:
             with self._lock:
+                if self._stop_event.is_set() or self._cleared:
+                    return
                 current_msg = self._msg
-            if not supports_ansi_color(stream):
-                current_msg = _SGR_REGEX.sub("", current_msg)
-            elapsed = time.monotonic() - self._start_time
-            has_timer = bool(re.search(r"\(\d+\.?\d*s\)", current_msg))
-            timer_suffix = "" if has_timer else f" ({elapsed:.1f}s)"
+                if not supports_ansi_color(stream):
+                    current_msg = _SGR_REGEX.sub("", current_msg)
+                elapsed = time.monotonic() - self._start_time
+                has_timer = bool(re.search(r"\(\d+\.?\d*s\)", current_msg))
+                timer_suffix = "" if has_timer else f" ({elapsed:.1f}s)"
 
-            frame = self._frames[frame_idx % len(self._frames)]
-            content = f"{frame} {current_msg}{timer_suffix}"
-
-            cols = self.console.width
-            if cols > 0:
-                max_width = max(1, cols - 1)
-                content = _truncate_visible(content, max_width)
-
-            clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
-            line = f"{clear_seq}{content}"
-
-            vis_len = _display_width(_ANSI_REGEX.sub("", content))
-            lines_by_width = max(1, (vis_len + cols - 1) // cols) if cols > 0 else 1
-            lines_by_newlines = content.count("\n") + 1
-            self._lines_rendered = max(lines_by_width, lines_by_newlines)
-
-            try:
-                stream.write(line)
-                stream.flush()
-            except UnicodeEncodeError:
-                self._frames = _ASCII_SPINNER_FRAMES
                 frame = self._frames[frame_idx % len(self._frames)]
                 content = f"{frame} {current_msg}{timer_suffix}"
+
+                cols = self.console.width
                 if cols > 0:
                     max_width = max(1, cols - 1)
                     content = _truncate_visible(content, max_width)
+
                 clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
                 line = f"{clear_seq}{content}"
-                stream.write(line)
-                stream.flush()
+
+                vis_len = _display_width(_ANSI_REGEX.sub("", content))
+                lines_by_width = max(1, (vis_len + cols - 1) // cols) if cols > 0 else 1
+                lines_by_newlines = content.count("\n") + 1
+                self._lines_rendered = max(lines_by_width, lines_by_newlines)
+
+                try:
+                    stream.write(line)
+                    stream.flush()
+                except UnicodeEncodeError:
+                    self._frames = _ASCII_SPINNER_FRAMES
+                    frame = self._frames[frame_idx % len(self._frames)]
+                    content = f"{frame} {current_msg}{timer_suffix}"
+                    if cols > 0:
+                        max_width = max(1, cols - 1)
+                        content = _truncate_visible(content, max_width)
+                    clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
+                    line = f"{clear_seq}{content}"
+                    stream.write(line)
+                    stream.flush()
         except (BrokenPipeError, OSError, ValueError):
             pass
 
@@ -499,11 +502,14 @@ class Status:
     def __enter__(self) -> Status:
         """Enter the status context and begin live rendering or static output."""
         self._entered = True
+        self._cleared = False
+        self._lines_rendered = 1
         self._start_time = time.monotonic()
         self._interactive = self.console.is_interactive()
         stream = self.console.stream
 
         if self._interactive:
+            self.console._register_status(self)
             try:
                 stream.write(_CURSOR_HIDE)
                 stream.flush()
@@ -529,13 +535,20 @@ class Status:
 
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit the status context, stop spinner rendering, and restore cursor."""
+    def stop_and_clear(self) -> None:
+        """Stop spinner rendering, clear rendered lines, and restore cursor (idempotent)."""
         self._entered = False
-        if self._interactive:
-            self._stop_event.set()
-            if self._thread and self._thread.is_alive():
-                self._thread.join(timeout=1.0)
+        self.console._unregister_status(self)
+        if not self._interactive:
+            return
+        self._stop_event.set()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        with self._lock:
+            if self._cleared:
+                return
+            self._cleared = True
             stream = self.console.stream
             try:
                 clear_seq = "\r\033[K" + ("\033[A\r\033[K" * max(0, self._lines_rendered - 1))
@@ -543,6 +556,10 @@ class Status:
                 stream.flush()
             except (BrokenPipeError, OSError, ValueError):
                 pass
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit the status context, stop spinner rendering, and restore cursor."""
+        self.stop_and_clear()
 
 
 class Console:
@@ -557,6 +574,36 @@ class Console:
         """
         self._stream = stream
         self._width = width
+        self._status_lock = threading.Lock()
+        self._active_statuses: list[Status] = []
+
+    def _register_status(self, status: Status) -> None:
+        with self._status_lock:
+            if status not in self._active_statuses:
+                self._active_statuses.append(status)
+
+    def _unregister_status(self, status: Status) -> None:
+        with self._status_lock:
+            if status in self._active_statuses:
+                self._active_statuses.remove(status)
+
+    @property
+    def active_status(self) -> Status | None:
+        """Return the most recently entered active interactive Status, if any."""
+        with self._status_lock:
+            return self._active_statuses[-1] if self._active_statuses else None
+
+    def clear_active_status(self, stream: Any = None) -> None:
+        """Stop and clear any active interactive status spinners writing to ``stream``."""
+        with self._status_lock:
+            if stream is None:
+                targets = list(reversed(self._active_statuses))
+            else:
+                targets = [
+                    st for st in reversed(self._active_statuses) if st.console.stream is stream
+                ]
+        for st in targets:
+            st.stop_and_clear()
 
     @property
     def stream(self) -> Any:
@@ -966,6 +1013,7 @@ def print_error(
     - Strips ANSI escape sequences when writing to non-interactive (non-tty) streams.
     """
     target = sys.stderr if file is None else file
+    console.clear_active_status(target)
     try:
         formatted = sep.join(str(obj) for obj in objects)
         if not supports_ansi_color(target):

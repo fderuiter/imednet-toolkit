@@ -2434,3 +2434,167 @@ def test_uat_run_real_workflow_json_failures_and_spec_subject_count_override(
     assert ov_env["status"] == "complete"
     assert ov_env["items"][0]["recordsGenerated"] == 3
     assert ov_env["items"][0]["recordsSubmitted"] == 3
+
+
+def test_wizard_non_readline_strips_csi_without_canceling_confirm() -> None:
+    """Non-readline streams strip stray ANSI CSI sequences without canceling 'y' confirmations."""
+    with patch("sys.stdin", _TTYStringIO("\x1b[Dy\n")):
+        assert prompt_confirm("Proceed?", default=False) is True
+
+    with patch("sys.stdin", _TTYStringIO("\x1b[A\x1b[BSTUDY_1\x1b[D\n")):
+        assert prompt_input("Enter study key") == "STUDY_1"
+
+
+def test_wizard_interactive_path_segment_reprompts_while_cli_flags_exit_1(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Interactive loops re-prompt on invalid path segments across all 5 wizards while CLI flags still exit 1."""
+    # 1. Direct prompt_study_key & prompt_stream_name reprompt on invalid segments
+    err = io.StringIO()
+    with patch("sys.stdin", _TTYStringIO("../bad\nGOOD_STUDY\n")), patch("sys.stderr", err):
+        assert prompt_study_key(None) == "GOOD_STUDY"
+    assert "Validation Error:" in err.getvalue()
+
+    err2 = io.StringIO()
+    with patch("sys.stdin", _TTYStringIO("../bad\nrecords\n")), patch("sys.stderr", err2):
+        assert prompt_stream_name(None) == "records"
+    assert "Validation Error:" in err2.getvalue()
+
+    # Pre-supplied CLI flags still exit with code 1
+    with pytest.raises(SystemExit) as bad_flag_exc:
+        prompt_study_key("../bad")
+    assert bad_flag_exc.value.code == 1
+
+    # 2. state show --interactive reprompts on invalid study key
+    ledger_file = tmp_path / "ledger.json"
+    res_show = run_cli_command(
+        state_app,
+        ["show", "--interactive", "--ledger-path", str(ledger_file)],
+        stdin_input="../bad\nGOOD_STUDY\n",
+        capsys=capsys,
+    )
+    assert res_show.exit_code == 0, res_show.stderr
+    assert "Validation Error:" in res_show.stderr
+
+    # 3. state set --interactive reprompts on invalid study key and stream
+    res_set = run_cli_command(
+        state_app,
+        ["set", "--interactive", "--ledger-path", str(ledger_file)],
+        stdin_input="../bad\nGOOD_STUDY\n../bad_stream\nrecords\n2026-05-22T12:00:00Z\n0\ny\n",
+        capsys=capsys,
+    )
+    assert res_set.exit_code == 0, res_set.stderr
+    assert res_set.stderr.count("Validation Error:") >= 2
+
+    # 4. state reset --interactive reprompts on invalid study key and survives CSI confirm
+    res_reset = run_cli_command(
+        state_app,
+        ["reset", "--interactive", "--ledger-path", str(ledger_file)],
+        stdin_input="../bad\nGOOD_STUDY\n\x1b[Dy\n",
+        capsys=capsys,
+    )
+    assert res_reset.exit_code == 0, res_reset.stderr
+    assert "Validation Error:" in res_reset.stderr
+
+    # 5. extract-records --interactive reprompts on invalid study key
+    mock_sdk = MagicMock()
+    mock_sdk.workflows.extract_records_by_criteria.return_value = []
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: mock_sdk)
+    res_extract = run_cli_command(
+        cli_app,
+        ["workflows", "extract-records", "--interactive"],
+        stdin_input="../bad\nGOOD_STUDY\n\n\n\n\n",
+        capsys=capsys,
+    )
+    assert res_extract.exit_code == 0, res_extract.stderr
+    assert "Validation Error:" in res_extract.stderr
+
+    # 6. uat run --interactive reprompts on invalid study key (offline dry-run)
+    spec_file = tmp_path / "uat_spec.json"
+    spec_file.write_text('{"studyKey": "GOOD_STUDY", "forms": []}', encoding="utf-8")
+    res_uat = run_cli_command(
+        cli_app,
+        [
+            "workflows",
+            "uat",
+            "run",
+            "--interactive",
+            "--dry-run",
+            "--spec",
+            str(spec_file),
+            "--schema",
+            str(spec_file),
+        ],
+        stdin_input="../bad\nGOOD_STUDY\n\n\n\n\n\n\n\n",
+        capsys=capsys,
+    )
+    assert "Validation Error:" in res_uat.stderr
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("os"), "openpty"),
+    reason="PTY test requires POSIX os.openpty",
+)
+def test_wizard_pty_readline_arrow_key_editing_routes_prompts_to_stderr() -> None:
+    """On a real OS PTY, wizard prompts use readline arrow-key editing on stderr with clean stdout."""
+    import os
+    import select
+    import subprocess
+    import sys
+    import time
+
+    script = (
+        "import json\n"
+        "from imednet_workflows.wizard import prompt_study_key\n"
+        "val = prompt_study_key(None)\n"
+        "print(json.dumps({'study': val}), flush=True)\n"
+    )
+    master_fd, slave_fd = os.openpty()
+    try:
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env.pop("IMEDNET_NON_INTERACTIVE", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=slave_fd,
+            stdout=subprocess.PIPE,
+            stderr=slave_fd,
+            env=env,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+
+        stderr_chunks: list[bytes] = []
+        deadline = time.monotonic() + 10.0
+        prompt_seen = False
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                stderr_chunks.append(data)
+                if not prompt_seen and b"Enter study key:" in b"".join(stderr_chunks):
+                    prompt_seen = True
+                    # Type 'STUD1', move left 1 char with arrow key, insert 'Y_', press Enter -> 'STUD_Y1' or 'STUDY_1'
+                    os.write(master_fd, b"STUD1\x1b[DY_\n")
+            elif proc.poll() is not None:
+                break
+
+        stdout_bytes, _ = proc.communicate(timeout=5)
+        raw_stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    finally:
+        if slave_fd != -1:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+    assert proc.returncode == 0, raw_stderr
+    assert "Enter study key:" in raw_stderr
+    assert "Enter study key:" not in stdout_bytes.decode("utf-8", errors="replace")
+    parsed = __import__("json").loads(stdout_bytes.decode("utf-8"))
+    assert parsed["study"] == "STUDY_1"

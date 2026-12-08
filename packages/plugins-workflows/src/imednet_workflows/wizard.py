@@ -6,7 +6,11 @@ and stderr progress reporting to preserve clean stdout stream outputs.
 
 from __future__ import annotations
 
+import io
+import os
+import re
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,8 +22,62 @@ from imednet.spi.cli import (
     supports_interactive_stdin,
     validate_cli_path_segment,
 )
+from imednet.spi.utils import PathTraversalValidationError, validate_path_segment
 
 from .state_ledger import DEFAULT_LEDGER_PATH, BaseStateProvider, LedgerState, get_state_provider
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _has_real_tty(stream: Any) -> bool:
+    """Return True only when ``stream`` is backed by a real OS TTY file descriptor."""
+    try:
+        if not stream.isatty():
+            return False
+        fd = stream.fileno()
+        return isinstance(fd, int) and os.isatty(fd)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+
+
+def _can_use_readline_on_stderr() -> bool:
+    """Return True when CPython ``input()`` can use ``readline`` with fd 1 routed to stderr."""
+    if not (_has_real_tty(sys.stdin) and _has_real_tty(sys.stderr)):
+        return False
+    try:
+        return sys.stdin.fileno() == 0 and sys.stdout.fileno() == 1
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+
+
+def _read_prompt_line(prompt: str) -> str:
+    """Read an interactive line using readline on real OS TTYs or CSI-stripped readline fallback."""
+    if _can_use_readline_on_stderr():
+        with suppress(ImportError):
+            import readline  # noqa: F401
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved_stdout_fd = os.dup(1)
+        try:
+            os.dup2(sys.stderr.fileno(), 1)
+            return input(prompt)
+        except EOFError:
+            print_error("Error: Input stream closed (EOF). Operation cancelled.")
+            sys.exit(1)
+        finally:
+            try:
+                sys.stdout.flush()
+            finally:
+                os.dup2(saved_stdout_fd, 1)
+                os.close(saved_stdout_fd)
+
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if line == "":
+        print_error("Error: Input stream closed (EOF). Operation cancelled.")
+        sys.exit(1)
+    return _ANSI_CSI_RE.sub("", line)
 
 
 def ensure_interactive_stdin(*, force_non_interactive: bool = False) -> None:
@@ -64,16 +122,8 @@ def prompt_input(
         SystemExit: If stdin is non-interactive or end-of-file (EOF) is encountered.
     """
     ensure_interactive_stdin()
-    if default is not None:
-        sys.stderr.write(f"{prompt_text} [{default}]: ")
-    else:
-        sys.stderr.write(f"{prompt_text}: ")
-    sys.stderr.flush()
-
-    line = sys.stdin.readline()
-    if line == "":
-        print_error("Error: Input stream closed (EOF). Operation cancelled.")
-        sys.exit(1)
+    prompt = f"{prompt_text} [{default}]: " if default is not None else f"{prompt_text}: "
+    line = _read_prompt_line(prompt)
     stripped = line.strip()
     if allow_clear and stripped == "-":
         return ""
@@ -97,13 +147,7 @@ def prompt_confirm(prompt_text: str, default: bool = False) -> bool:
     """
     ensure_interactive_stdin()
     suffix = " [Y/n]: " if default else " [y/N]: "
-    sys.stderr.write(f"{prompt_text}{suffix}")
-    sys.stderr.flush()
-
-    line = sys.stdin.readline()
-    if line == "":
-        print_error("Error: Input stream closed (EOF). Operation cancelled.")
-        sys.exit(1)
+    line = _read_prompt_line(f"{prompt_text}{suffix}")
     choice = line.strip().lower()
     if not choice:
         return default
@@ -313,12 +357,16 @@ def prompt_study_key(study_key: str | None = None) -> str:
 
     while True:
         val = prompt_input("Enter study key", allow_clear=False)
-        if val:
-            validate_cli_path_segment(val, name="study_key")
+        if not val:
+            print_progress(
+                "Validation Error: Study key cannot be empty. Please enter a valid study key."
+            )
+            continue
+        try:
+            validate_path_segment(val, name="study_key")
             return val
-        print_progress(
-            "Validation Error: Study key cannot be empty. Please enter a valid study key."
-        )
+        except PathTraversalValidationError as exc:
+            print_progress(f"Validation Error: {exc}")
 
 
 def prompt_stream_name(stream: str | None = None) -> str:
@@ -337,12 +385,16 @@ def prompt_stream_name(stream: str | None = None) -> str:
 
     while True:
         val = prompt_input("Enter stream name (e.g., 'records')", allow_clear=False)
-        if val:
-            validate_cli_path_segment(val, name="stream")
+        if not val:
+            print_progress(
+                "Validation Error: Stream name cannot be empty. Please enter a valid stream name."
+            )
+            continue
+        try:
+            validate_path_segment(val, name="stream")
             return val
-        print_progress(
-            "Validation Error: Stream name cannot be empty. Please enter a valid stream name."
-        )
+        except PathTraversalValidationError as exc:
+            print_progress(f"Validation Error: {exc}")
 
 
 def prompt_positive_int(prompt_text: str, default: int = 1) -> int:

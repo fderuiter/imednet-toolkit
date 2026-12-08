@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from pydantic import (
     Field,
@@ -200,6 +200,7 @@ class BaseRecordRequest(ImednetBaseModel):
     serializes to camelCase keys omitting ``None`` and blank identifiers by default.
     """
 
+    _drift_detection_enabled: ClassVar[bool] = False
     form_key: str | None = Field(default=None, alias="formKey")
     form_id: int | None = Field(default=None, alias="formId")
     site_name: str | None = Field(default=None, alias="siteName")
