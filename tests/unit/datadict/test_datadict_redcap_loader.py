@@ -340,3 +340,32 @@ def test_load_from_redcap_decimals_date_dmy_slider_and_descriptive() -> None:
     odm_xml = to_odm_xml(dd)
     assert 'OID="IT.vitals.symptoms"' in odm_xml or 'Name="symptoms"' in odm_xml
     assert 'SignificantDigits="2"' in odm_xml
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_load_from_redcap_missing_required_headers_raises_regardless_of_strict(
+    strict: bool,
+) -> None:
+    """Missing required REDCap CSV headers always raise ValueError naming canonical CSV columns."""
+    missing_both = "Column A,Column B\nfoo,bar\n"
+    with pytest.raises(ValueError) as exc_both:
+        load_from_redcap(missing_both, strict=strict)
+    msg_both = str(exc_both.value)
+    assert "Variable / Field Name" in msg_both
+    assert "Field Type" in msg_both
+    assert "variableName" not in msg_both
+    assert "fieldType" not in msg_both
+
+    missing_type = '"Variable / Field Name","Form Name","Field Label"\n"age","dm","Age"\n'
+    with pytest.raises(ValueError) as exc_type:
+        load_from_redcap(missing_type, strict=strict)
+    msg_type = str(exc_type.value)
+    assert "Field Type" in msg_type
+    assert "Variable / Field Name" not in msg_type
+
+    missing_var = '"Form Name","Field Type","Field Label"\n"dm","text","Age"\n'
+    with pytest.raises(ValueError) as exc_var:
+        load_from_redcap(missing_var, strict=strict)
+    msg_var = str(exc_var.value)
+    assert "Variable / Field Name" in msg_var
+    assert "Field Type" not in msg_var

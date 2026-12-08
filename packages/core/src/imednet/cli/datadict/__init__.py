@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from defusedxml import ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
 
 from ...datadict import (
+    MissingCsvFilesError,
     OdmArchive,
     diff,
     get_schema,
@@ -215,9 +217,10 @@ def _handle_from_odm(args: argparse.Namespace) -> None:
 
 def _handle_from_redcap(args: argparse.Namespace) -> None:
     """Handle `imednet datadict from-redcap` command."""
+    source_path = Path(args.path)
     try:
         dd = load_from_redcap(
-            Path(args.path),
+            source_path,
             study_key=getattr(args, "study_key", None),
             strict=args.strict,
             no_raw_xml=args.no_raw_xml,
@@ -225,6 +228,30 @@ def _handle_from_redcap(args: argparse.Namespace) -> None:
     except Exception as exc:
         print_error(redact_cli_secrets(f"Error loading from REDCap: {exc}"))
         sys.exit(1)
+
+    warnings = [str(w).strip() for w in dd.metadata.validationWarnings if str(w).strip()]
+    if warnings:
+        print(
+            f"Warning: loaded REDCap CSV with {len(warnings)} validation warning(s):",
+            file=sys.stderr,
+        )
+        for warning in warnings:
+            print(redact_cli_secrets(f"  - {warning}"), file=sys.stderr)
+
+    if not dd.forms:
+        has_non_empty_input = False
+        try:
+            has_non_empty_input = bool(
+                source_path.is_file()
+                and source_path.read_text(encoding="utf-8-sig", errors="ignore").strip()
+            )
+        except OSError:
+            has_non_empty_input = False
+        if has_non_empty_input:
+            print_error(
+                redact_cli_secrets(f"Error loading from REDCap: '{args.path}' produced zero forms.")
+            )
+            sys.exit(1)
 
     if args.output:
         try:
@@ -289,6 +316,7 @@ def _emit_validate_json(file_path: str, errors: list[str]) -> None:
         flush_stdout()
 
 
+_VALIDATION_WARNING_PREFIX_RE = re.compile(r"^\[metadata\.validationWarnings\.\d+\]\s*")
 _CLI_ODM_ISO_DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
 )
@@ -298,6 +326,23 @@ _CLI_ODM_YES_NO = frozenset({"Yes", "No"})
 _CLI_ODM_COMPARATORS = frozenset({"LT", "LE", "GT", "GE", "EQ", "NE", "IN", "NOTIN"})
 _CLI_ODM_SOFT_HARD = frozenset({"Soft", "Hard"})
 _CLI_ARCHIVE_CONTAINERS = frozenset({"admindata", "referencedata", "clinicaldata", "association"})
+
+
+def _deduplicate_errors(errors: Sequence[str]) -> list[str]:
+    """Deduplicate validation error strings in order, collapsing duplicate validationWarnings."""
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for err in errors:
+        cleaned = str(err).strip()
+        if not cleaned:
+            continue
+        canonical = _VALIDATION_WARNING_PREFIX_RE.sub("", cleaned)
+        if cleaned in seen or canonical in seen:
+            continue
+        seen.add(cleaned)
+        seen.add(canonical)
+        deduped.append(cleaned)
+    return deduped
 
 
 def _is_valid_odm_iso_datetime(val: str) -> bool:
@@ -339,10 +384,11 @@ def _validate_odm_xml_cli_file(
     if odm_ver == "1.3.2" or has_archive_containers:
         errors.extend(validate_odm_xml(xml_bytes))
         try:
-            archive = load_odm_archive(file_path, strict=True)
+            archive = load_odm_archive(file_path, strict=False)
         except Exception as exc:
             errors.append(str(exc))
         else:
+            errors.extend(getattr(archive, "validation_warnings", ()))
             errors.extend(validate(archive.data_dictionary, schema=schema_dict))
             for mdv_entry in getattr(archive, "metadata_versions", ()):
                 errors.extend(validate(mdv_entry.data_dictionary, schema=schema_dict))
@@ -373,19 +419,14 @@ def _validate_odm_xml_cli_file(
                 if (sh := elem.attrib.get("SoftHard")) is not None and sh not in _CLI_ODM_SOFT_HARD:
                     errors.append(f"Invalid <RangeCheck>/@SoftHard '{sh}'")
         try:
-            dd = load_from_cdisc_odm(file_path, strict=True)
+            dd = load_from_cdisc_odm(file_path, strict=False)
         except Exception as exc:
             errors.append(str(exc))
         else:
+            errors.extend(dd.metadata.validationWarnings)
             errors.extend(validate(dd, schema=schema_dict))
 
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for err in errors:
-        if err not in seen:
-            seen.add(err)
-            deduped.append(err)
-    return deduped
+    return _deduplicate_errors(errors)
 
 
 def _is_odm_archive_json_cli_file(file_path: Path) -> bool:
@@ -460,11 +501,18 @@ def _handle_validate(args: argparse.Namespace) -> None:
         errors = _validate_odm_xml_cli_file(file_path, args.file, schema_dict)
     else:
         try:
-            dd = load_offline_schema(args.file, strict=True)
+            dd = load_offline_schema(args.file, strict=False)
+        except MissingCsvFilesError as exc:
+            errors = [
+                f"Required file '{fname}' not found in {exc.location}"
+                for fname in exc.missing_files
+            ]
         except Exception as exc:
             errors = [str(exc)]
         else:
-            errors = validate(dd, schema=schema_dict)
+            combined_errors = list(dd.metadata.validationWarnings)
+            combined_errors.extend(validate(dd, schema=schema_dict))
+            errors = _deduplicate_errors(combined_errors)
     if output_format == "json":
         _emit_validate_json(args.file, errors)
         if errors:
