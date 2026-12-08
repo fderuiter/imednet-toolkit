@@ -44,11 +44,13 @@ from imednet.spi.utils import (
     validate_partition_key,
 )
 
+from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT, is_simulation_mode_active
+
 DEFAULT_TRIAGE_DB_PATH = Path("~/.imednet/triage.sqlite3")
 _ORIG_PATH_HOME_FUNC = getattr(Path.home, "__func__", Path.home)
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _SAFE_SEGMENT_SUB_RE = re.compile(r"[^a-zA-Z0-9_.-]")
-_LATEST_SCHEMA_VERSION = 2
+_LATEST_SCHEMA_VERSION = 3
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _RETRY_BASE_DELAY_SECONDS = 0.05
 
@@ -140,6 +142,8 @@ def _resolve_store_origin(
         return base_url if base_url.strip() else "http://localhost"
     if explicit_db_path:
         return None
+    if is_simulation_mode_active(sdk):
+        return SIMULATION_ORIGIN_SEGMENT
     if sdk is not None:
         return resolve_sdk_base_url(sdk)
     ctx_url = get_base_url_context()
@@ -160,7 +164,11 @@ def _compute_scoped_db_path(base_db_path: Path, origin_url: str | None) -> tuple
     if origin_url is None:
         return (base_db_path, False)
 
-    segment = _sanitize_origin_segment(origin_url)
+    segment = (
+        SIMULATION_ORIGIN_SEGMENT
+        if origin_url == SIMULATION_ORIGIN_SEGMENT
+        else _sanitize_origin_segment(origin_url)
+    )
     base_dir = base_db_path.parent
     host_dir = base_dir / segment
     resolved_base = base_dir.resolve()
@@ -236,7 +244,7 @@ class TriageStore:
             sdk=sdk,
         )
         resolved_db_path, is_origin_scoped = _compute_scoped_db_path(raw_base_path, origin_url)
-        ambient_origin = origin_url
+        ambient_origin = None if origin_url == SIMULATION_ORIGIN_SEGMENT else origin_url
         if ambient_origin is None:
             if sdk is not None:
                 ambient_origin = resolve_sdk_base_url(sdk)
@@ -337,6 +345,11 @@ class TriageStore:
                     status TEXT NOT NULL,
                     assignee TEXT,
                     severity TEXT NOT NULL,
+                    subject_key TEXT,
+                    record_id INTEGER,
+                    variable TEXT,
+                    query_type TEXT,
+                    description TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -441,17 +454,30 @@ class TriageStore:
                     ).fetchall()
                 }
 
+            scrubbed_description = (
+                self._scrub_comment(item.description, registry=registry)
+                if item.description is not None
+                else None
+            )
+
             conn.execute(
                 """
                 INSERT INTO triage_items (
-                    item_id, study_key, status, assignee, severity, created_at, updated_at
+                    item_id, study_key, status, assignee, severity,
+                    subject_key, record_id, variable, query_type, description,
+                    created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET
                     study_key=excluded.study_key,
                     status=excluded.status,
                     assignee=excluded.assignee,
                     severity=excluded.severity,
+                    subject_key=COALESCE(excluded.subject_key, triage_items.subject_key),
+                    record_id=COALESCE(excluded.record_id, triage_items.record_id),
+                    variable=COALESCE(excluded.variable, triage_items.variable),
+                    query_type=COALESCE(excluded.query_type, triage_items.query_type),
+                    description=COALESCE(excluded.description, triage_items.description),
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -460,6 +486,11 @@ class TriageStore:
                     target_status.value,
                     item.assignee,
                     item.severity,
+                    item.subject_key,
+                    item.record_id,
+                    item.variable,
+                    item.query_type,
+                    scrubbed_description,
                     now,
                     now,
                 ),
@@ -563,7 +594,8 @@ class TriageStore:
         with self._connection() as conn:
             row = conn.execute(
                 """
-                SELECT item_id, study_key, status, assignee, severity
+                SELECT item_id, study_key, status, assignee, severity,
+                       subject_key, record_id, variable, query_type, description
                 FROM triage_items
                 WHERE item_id = ?
                 """,
@@ -580,6 +612,11 @@ class TriageStore:
                 status=TriageStatus(str(row["status"])),
                 assignee=str(row["assignee"]).strip() if row["assignee"] else None,
                 severity=str(row["severity"]),
+                subject_key=str(row["subject_key"]).strip() if row["subject_key"] else None,
+                record_id=int(row["record_id"]) if row["record_id"] is not None else None,
+                variable=str(row["variable"]).strip() if row["variable"] else None,
+                query_type=str(row["query_type"]).strip() if row["query_type"] else None,
+                description=str(row["description"]).strip() if row["description"] else None,
                 annotations=annotations,
                 history=history,
             )
@@ -590,7 +627,8 @@ class TriageStore:
             if status is None:
                 rows = conn.execute(
                     """
-                    SELECT item_id, study_key, status, assignee, severity
+                    SELECT item_id, study_key, status, assignee, severity,
+                           subject_key, record_id, variable, query_type, description
                     FROM triage_items
                     WHERE study_key = ?
                     ORDER BY updated_at ASC
@@ -600,7 +638,8 @@ class TriageStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT item_id, study_key, status, assignee, severity
+                    SELECT item_id, study_key, status, assignee, severity,
+                           subject_key, record_id, variable, query_type, description
                     FROM triage_items
                     WHERE study_key = ? AND status = ?
                     ORDER BY updated_at ASC
@@ -675,6 +714,11 @@ class TriageStore:
                     status=TriageStatus(str(row["status"])),
                     assignee=str(row["assignee"]).strip() if row["assignee"] else None,
                     severity=str(row["severity"]),
+                    subject_key=str(row["subject_key"]).strip() if row["subject_key"] else None,
+                    record_id=int(row["record_id"]) if row["record_id"] is not None else None,
+                    variable=str(row["variable"]).strip() if row["variable"] else None,
+                    query_type=str(row["query_type"]).strip() if row["query_type"] else None,
+                    description=str(row["description"]).strip() if row["description"] else None,
                     annotations=annotations_by_item.get(str(row["item_id"]), []),
                     history=history_by_item.get(str(row["item_id"]), []),
                 )
@@ -920,6 +964,15 @@ class TriageStore:
                 """,
                 (now,),
             )
+        for col_name, col_type in (
+            ("subject_key", "TEXT"),
+            ("record_id", "INTEGER"),
+            ("variable", "TEXT"),
+            ("query_type", "TEXT"),
+            ("description", "TEXT"),
+        ):
+            if col_name not in columns:
+                conn.execute(f"ALTER TABLE triage_items ADD COLUMN {col_name} {col_type}")
 
         annotation_pk_cols = sum(
             1

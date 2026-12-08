@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 import sqlite3
 import threading
 import weakref
@@ -45,6 +46,7 @@ from imednet.spi.utils import (
 from imednet.spi.utils import get_sqlite_connection as _spi_get_sqlite_connection
 
 from ._filter_bounds import build_delta_watermark_filter, plan_missing_record_id_bound
+from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT, is_simulation_mode_active
 from .chunked_pipeline import DEFAULT_CHUNK_SIZE
 
 if TYPE_CHECKING:
@@ -230,9 +232,21 @@ class CachedRecordsLoader:
             lock: Optional FileLock instance for synchronizing write transactions.
         """
         self._sdk = sdk
-        self._base_url = resolve_sdk_base_url(sdk)
+        is_simulation = is_simulation_mode_active(sdk)
+        self._base_url = SIMULATION_ORIGIN_SEGMENT if is_simulation else resolve_sdk_base_url(sdk)
         self._tx_state = threading.local()
-        base_dir = DEFAULT_CACHE_DIR if cache_dir is None else Path(cache_dir).expanduser()
+        if cache_dir is None:
+            if is_simulation:
+                base_dir = Path.home() / ".imednet" / SIMULATION_ORIGIN_SEGMENT
+                base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if os.name == "posix":
+                    with suppress(OSError):
+                        os.chmod(base_dir.parent, 0o700)
+                        os.chmod(base_dir, 0o700)
+            else:
+                base_dir = DEFAULT_CACHE_DIR
+        else:
+            base_dir = Path(cache_dir).expanduser()
         self.db_path = base_dir / database_name
         self._retry_attempts = retry_attempts
         lock_path = Path(f"{self.db_path}.lock")

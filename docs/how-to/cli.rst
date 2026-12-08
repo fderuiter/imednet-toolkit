@@ -18,12 +18,15 @@ list of environment variables and details on using an ``.env`` file.
 Interactive terminal interface and data grid
 --------------------------------------------
 
-Install ``imednet[tui]`` (or ``imednet-tui``) to launch the interactive Mission Control
-dashboard for browsing studies, sites, subjects, and background jobs:
+``imednet-tui`` and the ``imednet[tui]`` extra are not yet tagged on PyPI. Install them
+from a repository source checkout to launch the interactive Mission Control dashboard for
+browsing studies, sites, subjects, and background jobs:
 
 .. code-block:: bash
 
-   pip install "imednet[tui]"
+   git clone https://github.com/fderuiter/imednet-toolkit.git
+   cd imednet-toolkit
+   pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
    imednet tui
    imednet tui --study DEMO-STUDY --batch BATCH --batch JOB-1002
    imednet tui DEMO-STUDY --simulation
