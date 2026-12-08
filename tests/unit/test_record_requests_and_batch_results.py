@@ -1173,3 +1173,351 @@ async def test_enrollment_defaults_job_status_summary_and_tabular_edge_cases(
         poll_interval=0,
     )
     async_reg_sdk.poll_job.assert_awaited_once_with("S", "AB-REG", timeout=300, interval=0)
+
+
+def test_created_job_state_six_field_payload_and_monotonic_transitions() -> None:
+    """AC 1: Job, JobStatus, RecordJobResponse, and sdk.records.create accept six-field 'created' payloads under strict mode."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    from imednet.core.context import strict_mode_context
+    from imednet.models.jobs import (
+        ACTIVE_JOB_STATES,
+        InvalidJobTransitionError,
+        Job,
+        JobState,
+        JobStatus,
+    )
+    from imednet.models.records import RecordJobResponse
+
+    wire_payload = {
+        "jobId": "JOB-CREATED-1",
+        "batchId": "BATCH-CREATED-1",
+        "state": "created",
+        "dateCreated": "2026-06-01 10:00:00",
+        "dateStarted": "",
+        "dateFinished": "",
+    }
+    assert JobState.CREATED in ACTIVE_JOB_STATES
+
+    with strict_mode_context(True):
+        job = Job.from_json(wire_payload)
+        assert job.state is JobState.CREATED
+        assert job.is_terminal is False
+        assert job.is_successful is False
+        assert job.is_failed is False
+
+        status = JobStatus.from_json({**wire_payload, "total": 4})
+        assert status.state is JobState.CREATED
+        assert status.total == 4
+        assert status.total_records == 4
+
+        rec_resp = RecordJobResponse.from_json(wire_payload)
+        assert rec_resp.state is JobState.CREATED
+        assert rec_resp.job_id == "JOB-CREATED-1"
+        assert rec_resp.batch_id == "BATCH-CREATED-1"
+        assert rec_resp.date_created == "2026-06-01 10:00:00"
+        assert rec_resp.date_started is None
+        assert rec_resp.date_finished is None
+
+        rec_resp_ts = RecordJobResponse.from_json(
+            {
+                **wire_payload,
+                "state": "COMPLETED",
+                "dateStarted": "2026-06-01 10:00:01",
+                "dateFinished": "2026-06-01 10:00:03",
+            }
+        )
+        assert rec_resp_ts.state is JobState.COMPLETED
+        assert rec_resp_ts.date_started == "2026-06-01 10:00:01"
+        assert rec_resp_ts.date_finished == "2026-06-01 10:00:03"
+
+        with pytest.raises(PydanticValidationError):
+            RecordJobResponse.from_json({**wire_payload, "state": "NOT_A_REAL_STATE"})
+
+        def _created_handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            return httpx.Response(201, json=wire_payload)
+
+        sdk = ImednetSDK(
+            api_key="key",  # pragma: allowlist secret
+            security_key="sec",  # pragma: allowlist secret
+            base_url="https://edc.example.test",
+            strict_mode=True,
+            transport=httpx.MockTransport(_created_handler),
+        )
+        created_job = sdk.records.create(
+            "STUDY_STRICT",
+            [{"formKey": "DM", "siteName": "Site 1", "data": {"AGE": 42}}],
+        )
+        assert created_job.state is JobState.CREATED
+        assert created_job.batch_id == "BATCH-CREATED-1"
+
+    # Monotonic progression CREATED -> OPEN -> PROCESSING -> COMPLETED
+    created_job.transition_to("OPEN")
+    assert created_job.state is JobState.OPEN
+    created_job.transition_to("PROCESSING")
+    assert created_job.state is JobState.PROCESSING
+    created_job.transition_to("COMPLETED")
+    assert created_job.state is JobState.COMPLETED
+    with pytest.raises(InvalidJobTransitionError):
+        created_job.transition_to(JobState.CREATED)
+
+
+def test_normalized_batch_result_collections_metadata_errors_and_counter_guards() -> None:
+    """AC 2 & AC 6: NormalizedBatchResult unwraps all collection shapes, metadata.error, and guards counters without mutating inputs."""
+    import copy
+
+    from imednet.spi.utils import NormalizedBatchResult
+    from imednet.utils.batch_coordinator import BatchSubmissionSummary
+    from imednet.utils.job_poller import JobFailedError, JobPoller, evaluate_job_state
+
+    # 1. Collection wrappers preserve caller input immutably
+    for wrapper_key in (
+        "records",
+        "data",
+        "items",
+        "results",
+        "subjects",
+        "subjectKeys",
+        "subject_keys",
+    ):
+        raw_payload: dict[str, Any] = {
+            wrapper_key: [
+                {"recordId": 11, "subjectKey": "SUBJ-11", "status": "COMPLETED"},
+                {"recordId": 12, "subjectKey": "SUBJ-12", "status": "REJECTED", "error": "Bad"},
+            ]
+        }
+        snapshot = copy.deepcopy(raw_payload)
+        st = JobStatus(batchId=f"B-{wrapper_key}", state="COMPLETED", results=raw_payload)
+        assert st.total_records == 2
+        assert st.successful_records == 1
+        assert st.failed_records == 1
+        assert st.is_successful is False
+        assert st.is_failed is True
+        assert raw_payload == snapshot
+
+    # 2. succeeded/failed lists and bool/non-numeric counter guards
+    split_lists_payload = {
+        "succeeded": [{"recordId": 21, "subjectKey": "SUBJ-21"}],
+        "failed": [{"recordId": 22, "subjectKey": "SUBJ-22", "error": "Out of range"}],
+    }
+    split_snapshot = copy.deepcopy(split_lists_payload)
+    split_status = JobStatus(batchId="B-SPLIT", state="COMPLETED", results=split_lists_payload)
+    assert split_status.total_records == 2
+    assert split_status.successful_records == 1
+    assert split_status.failed_records == 1
+    assert split_status.is_successful is False
+    with pytest.raises(JobFailedError, match="Out of range"):
+        evaluate_job_state(split_status)
+    assert split_lists_payload == split_snapshot
+
+    summary_split = BatchSubmissionSummary(
+        study_key="ST",
+        jobs=[split_status],
+        chunk_sizes=[2],
+        total_records=2,
+        wait_for_completion=True,
+    )
+    assert summary_split.created_record_ids == [21]
+    assert len(summary_split.record_errors) == 1
+
+    # "success": "false" and "success": True do not raise TypeError/ValueError or cause false-green
+    str_false_status = JobStatus(
+        batchId="B-STR-FALSE",
+        state="COMPLETED",
+        results={"success": "false", "total": "not-an-int"},
+    )
+    assert str_false_status.failed_records == 1
+    assert str_false_status.successful_records == 0
+    assert str_false_status.is_successful is False
+    with pytest.raises(JobFailedError):
+        evaluate_job_state(str_false_status)
+
+    bool_true_status = JobStatus(
+        batchId="B-BOOL-TRUE",
+        state="COMPLETED",
+        total=2,
+        results={
+            "success": True,
+            "items": [
+                {"recordId": 31, "status": "COMPLETED"},
+                {"recordId": 32, "status": "COMPLETED"},
+            ],
+        },
+    )
+    assert bool_true_status.total_records == 2
+    assert bool_true_status.successful_records == 2
+    assert bool_true_status.failed_records == 0
+    assert bool_true_status.is_successful is True
+    assert type(bool_true_status.successful_records) is int
+
+    bool_true_with_failures_payload = {
+        "success": True,
+        "items": [
+            {"recordId": 41, "status": "COMPLETED"},
+            {"recordId": 42, "status": "REJECTED", "error": "Range check failed"},
+        ],
+    }
+    bool_true_failed_status = JobStatus(
+        batchId="B-BOOL-TRUE-FAILED",
+        state="COMPLETED",
+        results=bool_true_with_failures_payload,
+    )
+    assert bool_true_failed_status.total_records == 2
+    assert bool_true_failed_status.successful_records == 1
+    assert bool_true_failed_status.failed_records == 1
+    assert bool_true_failed_status.is_successful is False
+    assert bool_true_failed_status.is_failed is True
+    with pytest.raises(JobFailedError, match="Range check failed"):
+        JobPoller(
+            lambda _s, bid: JobStatus(
+                batchId=bid,
+                state="COMPLETED",
+                resultUrl=f"https://edc.example.test/{bid}",
+            ),
+            fetch_result=lambda _u: bool_true_with_failures_payload,
+        ).run("ST", "B-BOOL-TRUE-FAILED", interval=0)
+
+    # 3. metadata.error envelope triggers JobFailedError while empty metadata.error={} stays clean
+    meta_err_payload = {
+        "metadata": {
+            "status": "ERROR",
+            "error": {"code": "400", "message": "Duplicate enrollment record"},
+        },
+        "data": [],
+    }
+    with pytest.raises(JobFailedError, match="Duplicate enrollment record"):
+        JobPoller(
+            lambda _s, bid: JobStatus(
+                batchId=bid,
+                state="COMPLETED",
+                resultUrl=f"https://edc.example.test/{bid}",
+            ),
+            fetch_result=lambda _u: meta_err_payload,
+        ).run("ST", "B-META-ERR", interval=0)
+
+    clean_meta = NormalizedBatchResult.from_payload(
+        {"metadata": {"error": {}}, "items": [{"recordId": 99, "status": "COMPLETED"}]}
+    )
+    assert clean_meta.compute_counts() == (1, 1, 0)
+
+
+def test_study_scoped_phi_masking_and_json_structured_failure_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC 5: Study SensitivityRegistry masks custom PHI fields and indirect variableErrors JSON while preserving exempt keys."""
+    import json
+
+    from imednet.core.context import study_context
+    from imednet.models.study_config import StudyConfiguration
+    from imednet.utils.batch_coordinator import BatchSubmissionSummary
+    from imednet.utils.job_poller import JobFailedError, _format_job_failure_details
+    from imednet.utils.security import build_study_sensitivity_registry, sanitize_diagnostic_text
+
+    study_cfg = StudyConfiguration(
+        study_key="STUDY_PHI",
+        phi_fields=["CUSTOM_GENETIC_MARKER"],
+    )
+    monkeypatch.setattr(
+        "imednet.integrations.enrichment.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "STUDY_PHI" else None,
+    )
+
+    raw_results = {
+        "items": [
+            {
+                "record_id": 501,
+                "study_key": "STUDY_PHI",
+                "subject_key": "SUBJ-501",
+                "usubjid": "USUBJ-501",
+                "subjid": "SUBJID-501",
+                "studyid": "STUDYID-501",
+                "status": "COMPLETED",
+                "CUSTOM_GENETIC_MARKER": "RAW-MARKER-SECRET-1",
+            },
+            {
+                "record_id": 502,
+                "study_key": "STUDY_PHI",
+                "subject_key": "SUBJ-502",
+                "usubjid": "USUBJ-502",
+                "subjid": "SUBJID-502",
+                "studyid": "STUDYID-502",
+                "status": "REJECTED",
+                "CUSTOM_GENETIC_MARKER": "RAW-MARKER-SECRET-2",
+                "variableErrors": [
+                    {
+                        "variable": "CUSTOM_GENETIC_MARKER",
+                        "value": "RAW-MARKER-INDIRECT-3",
+                        "error": "Pattern mismatch",
+                    }
+                ],
+            },
+        ]
+    }
+    status = JobStatus(
+        studyKey="STUDY_PHI",
+        batchId="B-PHI-1",
+        state="COMPLETED",
+        results=raw_results,
+    )
+
+    with study_context("STUDY_PHI"):
+        err = JobFailedError("Job B-PHI-1 failed validation", status)
+
+    err_text = str(err)
+    for secret in ("RAW-MARKER-SECRET-1", "RAW-MARKER-SECRET-2", "RAW-MARKER-INDIRECT-3"):
+        assert secret not in err_text
+        assert secret not in json.dumps(err.record_errors)
+    assert "***MASKED***" in err_text
+
+    # Verify record_errors= in _format_job_failure_details is valid double-quoted JSON
+    # so sanitize_diagnostic_text masks unmasked indirect PHI containers downstream too.
+    unmasked_formatted = _format_job_failure_details(
+        "Job B-PHI-1 ended in state FAILED",
+        status,
+        [
+            {
+                "variableErrors": [
+                    {
+                        "variable": "CUSTOM_GENETIC_MARKER",
+                        "value": "RAW-LATE-INDIRECT-PHI",
+                        "message": "Bad value",
+                    }
+                ]
+            }
+        ],
+        None,
+    )
+    marker = "record_errors="
+    json_segment = unmasked_formatted.split(marker, 1)[1][:-1]
+    parsed_segment = json.loads(json_segment)
+    assert isinstance(parsed_segment, list)
+
+    study_reg = build_study_sensitivity_registry(["CUSTOM_GENETIC_MARKER"])
+    sanitized_later = sanitize_diagnostic_text(unmasked_formatted, registry=study_reg)
+    assert "RAW-LATE-INDIRECT-PHI" not in sanitized_later
+    assert "***MASKED***" in sanitized_later
+
+    # BatchSubmissionSummary masks custom PHI while preserving all 6 exempt identifier keys
+    summary = BatchSubmissionSummary(
+        study_key="STUDY_PHI",
+        jobs=[status],
+        chunk_sizes=[2],
+        total_records=2,
+        wait_for_completion=True,
+    )
+    succ = summary.successful_records
+    assert len(succ) == 1
+    assert succ[0]["CUSTOM_GENETIC_MARKER"] == "***MASKED***"
+    assert succ[0]["study_key"] == "STUDY_PHI"
+    assert succ[0]["subject_key"] == "SUBJ-501"
+    assert succ[0]["record_id"] == 501
+    assert succ[0]["usubjid"] == "USUBJ-501"
+    assert succ[0]["subjid"] == "SUBJID-501"
+    assert succ[0]["studyid"] == "STUDYID-501"
+
+    errs = summary.record_errors
+    assert len(errs) == 1
+    assert errs[0]["CUSTOM_GENETIC_MARKER"] == "***MASKED***"
+    assert errs[0]["variableErrors"][0]["value"] == "***MASKED***"
+    assert errs[0]["subject_key"] == "SUBJ-502"

@@ -3,109 +3,19 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import Any
 
 from imednet.core.endpoint.dispatch import execute_list
 from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEndpoint
 from imednet.core.endpoint.operations.list import ListOperation
-from imednet.core.paginator import AsyncPaginator, Paginator, _parse_int_param
-from imednet.core.protocols import AsyncRequesterProtocol, RequesterProtocol
 from imednet.models.queries import Query
 from imednet.utils.filters import (
     QUERY_STATUS_ATTRIBUTES,
     matches_query_status_bounds,
     split_query_status_filters,
 )
+from imednet.utils.post_filter import PostFilterListOperation, extract_post_filter_slice
 from imednet.utils.typing import FilterValue
-
-
-class _BoundedQueryIterator(Iterator[Query]):
-    """Synchronous iterator applying client-side QueryStatus predicates before limit."""
-
-    def __init__(
-        self,
-        source: Iterator[Query],
-        local_predicates: Sequence[tuple[str, Any]],
-        limit: int | None = None,
-    ) -> None:
-        self._source = iter(source)
-        self._local_predicates = local_predicates
-        self._remaining = limit
-
-    def __iter__(self) -> _BoundedQueryIterator:
-        return self
-
-    def __next__(self) -> Query:
-        if self._remaining is not None and self._remaining <= 0:
-            raise StopIteration
-        while True:
-            item = next(self._source)
-            if matches_query_status_bounds(item, self._local_predicates):
-                if self._remaining is not None:
-                    self._remaining -= 1
-                return item
-
-
-class _AsyncBoundedQueryIterator(AsyncIterator[Query]):
-    """Asynchronous iterator applying client-side QueryStatus predicates before limit."""
-
-    def __init__(
-        self,
-        source: AsyncIterator[Query],
-        local_predicates: Sequence[tuple[str, Any]],
-        limit: int | None = None,
-    ) -> None:
-        self._source = source.__aiter__()
-        self._local_predicates = local_predicates
-        self._remaining = limit
-
-    def __aiter__(self) -> _AsyncBoundedQueryIterator:
-        return self
-
-    async def __anext__(self) -> Query:
-        if self._remaining is not None and self._remaining <= 0:
-            raise StopAsyncIteration
-        while True:
-            item = await self._source.__anext__()
-            if matches_query_status_bounds(item, self._local_predicates):
-                if self._remaining is not None:
-                    self._remaining -= 1
-                return item
-
-
-class _BoundedQueryListOperation(ListOperation[Query]):
-    """List operation pushing upstream filters and evaluating QueryStatus locally."""
-
-    def __init__(
-        self,
-        path: str,
-        params: dict[str, Any],
-        page_size: int,
-        parse_func: Callable[[Any], Query],
-        *,
-        local_predicates: Sequence[tuple[str, Any]],
-        local_limit: int | None = None,
-    ) -> None:
-        super().__init__(path=path, params=params, page_size=page_size, parse_func=parse_func)
-        self._local_predicates = tuple(local_predicates)
-        self._local_limit = local_limit
-
-    def execute_sync(
-        self,
-        client: RequesterProtocol,
-        paginator_cls: type[Paginator],
-    ) -> Iterator[Query]:
-        base_iter = super().execute_sync(client, paginator_cls)
-        return _BoundedQueryIterator(base_iter, self._local_predicates, self._local_limit)
-
-    def execute_async(
-        self,
-        client: AsyncRequesterProtocol,
-        paginator_cls: type[AsyncPaginator],
-    ) -> AsyncIterator[Query]:
-        base_aiter = super().execute_async(client, paginator_cls)
-        return _AsyncBoundedQueryIterator(base_aiter, self._local_predicates, self._local_limit)
 
 
 class QueriesOperationDef:
@@ -148,22 +58,24 @@ class QueriesOperationDef:
                 parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
             )
 
-        local_limit: int | None = None
-        raw_limit = upstream_filters.pop("limit", None)
-        if raw_limit is not None:
-            parsed_limit = _parse_int_param("limit", raw_limit)
-            if parsed_limit < 1:
-                raise ValueError(f"Pagination 'limit' must be >= 1, got {parsed_limit}.")
-            local_limit = parsed_limit
-
+        slice_plan = extract_post_filter_slice(
+            upstream_filters,
+            default_page_size=self.PAGE_SIZE,
+        )
         state = self._prepare_list_request(study_key, None, upstream_filters)  # type: ignore[attr-defined]
-        return _BoundedQueryListOperation(
+        effective_page_size = (
+            slice_plan.upstream_page_size
+            if slice_plan.upstream_page_size is not None
+            else self.PAGE_SIZE
+        )
+        predicates = tuple(local_predicates)
+        return PostFilterListOperation[Query](
             path=state.path,
             params=state.params,
-            page_size=self.PAGE_SIZE,
+            page_size=effective_page_size,
             parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
-            local_predicates=local_predicates,
-            local_limit=local_limit,
+            predicate=lambda item: matches_query_status_bounds(item, predicates),
+            slice_plan=slice_plan,
         )
 
     @execute_list  # type: ignore[arg-type]

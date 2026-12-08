@@ -14,6 +14,7 @@ from imednet.models.base import ImednetBaseModel
 class JobState(str, Enum):
     """Enumeration of valid job states."""
 
+    CREATED = "CREATED"
     PENDING = "PENDING"
     QUEUED = "QUEUED"
     OPEN = "OPEN"
@@ -90,6 +91,7 @@ class JobStatus(Job):
     """Extended job information returned when polling."""
 
     progress: int | None = Field(default=None, alias="progress")
+    total: int | None = Field(default=None, alias="total")
     result_url: str | None = Field(default=None, alias="resultUrl")
     results: Any = Field(default=None)
     record_total_count: int | None = Field(default=None, alias="totalRecords")
@@ -118,6 +120,7 @@ class JobStatus(Job):
         date_started: str | None = None,
         dateStarted: str | None = None,
         progress: int | None = None,
+        total: int | None = None,
         result_url: str | None = None,
         resultUrl: str | None = None,
         results: Any = None,
@@ -144,6 +147,7 @@ class JobStatus(Job):
     def _item_is_successful(cls, item: dict[str, Any], *, job_failed: bool = False) -> bool: ...
     @classmethod
     def _count_dict_record_failures(cls, results: dict[str, Any]) -> int: ...
+    def _normalized_results(self) -> tuple[int | None, int | None, int | None]: ...
     @property
     def total_records(self) -> int | None: ...
     @property

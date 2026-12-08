@@ -270,3 +270,162 @@ async def test_async_to_dataframe_missing_dependency(
 
     mock_list.assert_not_called()
     assert captured["count"] == 0
+
+
+def test_queries_post_filter_page_size_and_chunk_size_semantics() -> None:
+    """Acceptance Criteria 1, 2, 3 & Req 4: post-filter page/size slicing, explicit size chunking, and .cursor/.has_more."""
+    import httpx
+    import respx
+
+    from imednet.core import Client
+
+    # Items 1..10 are CLOSED, items 11..15 are OPEN
+    raw_items = [
+        {"annotationId": idx, "status": "CLOSED" if idx <= 10 else "OPEN"} for idx in range(1, 16)
+    ]
+
+    with respx.mock:
+        client = Client(api_key="k", security_key="s", base_url="https://api.test")
+        ep = queries.QueriesEndpoint(client)
+
+        route = respx.get("https://api.test/api/v1/edc/studies/STUDY/queries").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": raw_items,
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": 500,
+                        "totalPages": 1,
+                        "totalElements": 15,
+                    },
+                },
+            )
+        )
+
+        # Criterion 1: page=0, size=10 with status="OPEN" skips closed 1..10 and returns [11..15]
+        page0_iter = ep.list("STUDY", status="OPEN", page=0, size=10)
+        assert page0_iter.cursor is None
+        assert page0_iter.has_more is True
+        page0_items = list(page0_iter)
+        assert [q.annotation_id for q in page0_items] == [11, 12, 13, 14, 15]
+        assert page0_iter.has_more is False
+        assert page0_iter.cursor is None
+        sent_params = dict(route.calls[-1].request.url.params)
+        assert sent_params["page"] == "0"
+        assert sent_params["size"] == "500"
+        assert "filter" not in sent_params
+
+        # Criterion 2: page=1, size=10 returns [] when fewer than 11 items match
+        page1_items = list(ep.list("STUDY", status="OPEN", page=1, size=10))
+        assert page1_items == []
+
+        # Req 4: explicit size without page and limit stays as HTTP chunk size and scans until exhaustion
+        chunk_pages = [
+            raw_items[0:5],
+            raw_items[5:10],
+            raw_items[10:14],
+            raw_items[14:15],
+        ]
+        chunk_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/queries").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "data": chunk,
+                        "pagination": {
+                            "currentPage": page_idx,
+                            "size": 5,
+                            "totalPages": 4,
+                            "totalElements": 15,
+                        },
+                    },
+                )
+                for page_idx, chunk in enumerate(chunk_pages)
+            ]
+        )
+        chunk_route.calls.clear()
+
+        stream = ep.list("STUDY", status="OPEN", size=5)
+        first_open = next(stream)
+        assert first_open.annotation_id == 11
+        assert stream.cursor == 3
+        assert stream.has_more is True
+        remaining_open = list(stream)
+        assert [q.annotation_id for q in remaining_open] == [12, 13, 14, 15]
+        assert stream.has_more is False
+        assert stream.cursor is None
+        assert chunk_route.call_count == 4
+        for idx, call in enumerate(chunk_route.calls):
+            assert call.request.url.params["size"] == "5"
+            assert call.request.url.params["page"] == str(idx)
+
+
+@pytest.mark.asyncio
+async def test_async_queries_post_filter_page_size_and_iterator_parity() -> None:
+    """Acceptance Criteria 1, 2, 3: AsyncQueriesEndpoint.list post-filter page/size and .cursor/.has_more."""
+    import httpx
+    import respx
+
+    from imednet.core import AsyncClient
+
+    raw_items = [
+        {"annotationId": idx, "status": "CLOSED" if idx <= 10 else "OPEN"} for idx in range(1, 16)
+    ]
+
+    with respx.mock:
+        client = AsyncClient(api_key="k", security_key="s", base_url="https://api.test")
+        ep = queries.AsyncQueriesEndpoint(client)
+
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/queries").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "data": raw_items[:8],
+                        "pagination": {
+                            "currentPage": 0,
+                            "size": 500,
+                            "totalPages": 2,
+                            "totalElements": 15,
+                        },
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "data": raw_items[8:],
+                        "pagination": {
+                            "currentPage": 1,
+                            "size": 500,
+                            "totalPages": 2,
+                            "totalElements": 15,
+                        },
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "data": raw_items,
+                        "pagination": {
+                            "currentPage": 0,
+                            "size": 500,
+                            "totalPages": 1,
+                            "totalElements": 15,
+                        },
+                    },
+                ),
+            ]
+        )
+
+        aiter = ep.list("STUDY", status="OPEN", page=0, size=10)
+        assert aiter.cursor is None
+        assert aiter.has_more is True
+        matched = [q async for q in aiter]
+        assert [q.annotation_id for q in matched] == [11, 12, 13, 14, 15]
+        assert aiter.has_more is False
+        assert aiter.cursor is None
+
+        empty_page1 = [q async for q in ep.list("STUDY", status="OPEN", page=1, size=10)]
+        assert empty_page1 == []
+        await client.aclose()

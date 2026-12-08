@@ -8,8 +8,14 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, TypedDict, Unpack, cast
 
+from imednet.core.context import (
+    resolve_active_study_sensitivity_registry,
+    sdk_governance_context,
+    study_context,
+)
 from imednet.errors import ValidationError
 from imednet.models.jobs import FAILED_JOB_STATES, Job, JobStatus
+from imednet.utils.batch_results import NormalizedBatchResult
 from imednet.utils.job_poller import (
     BaseJobPoller,
     JobFailedError,
@@ -182,38 +188,24 @@ class BatchSubmissionSummary:
     @staticmethod
     def _extract_result_items(results: Any) -> list[dict[str, Any]]:
         """Extract record result entries from a list or dict ``JobStatus.results`` payload."""
-        if isinstance(results, list):
-            return [item for item in results if isinstance(item, dict)]
-        if isinstance(results, dict):
-            for list_key in ("records", "data", "items"):
-                nested = results.get(list_key)
-                if isinstance(nested, list):
-                    return [item for item in nested if isinstance(item, dict)]
-            if any(
-                id_key in results
-                for id_key in (
-                    "recordId",
-                    "record_id",
-                    "recordOid",
-                    "record_oid",
-                    "subjectKey",
-                    "subject_key",
-                    "subjectId",
-                    "subject_id",
-                )
-            ):
-                return [results]
-        return []
+        return [
+            dict(item)
+            for item in NormalizedBatchResult.from_payload(results).items
+            if isinstance(item, dict)
+        ]
 
     @property
     def successful_records(self) -> list[dict[str, Any]]:
         """Return sanitized successful record result dicts across polled jobs."""
+        reg = resolve_active_study_sensitivity_registry(self.study_key)
         collected: list[dict[str, Any]] = []
         for status in self._iter_settled_statuses():
             job_failed = bool(status.state in FAILED_JOB_STATES) if status.state else False
-            for item in self._extract_result_items(getattr(status, "results", None)):
-                if JobStatus._item_is_successful(item, job_failed=job_failed):
-                    collected.append(cast(dict[str, Any], sanitize_diagnostic_payload(item)))
+            normalized = NormalizedBatchResult.from_payload(getattr(status, "results", None))
+            for item in normalized.successful_dict_items(job_failed=job_failed):
+                collected.append(
+                    cast(dict[str, Any], sanitize_diagnostic_payload(item, registry=reg))
+                )
         return collected
 
     @property
@@ -221,11 +213,12 @@ class BatchSubmissionSummary:
         """Return sanitized per-record and variable-level error dicts across polled jobs."""
         from imednet.utils.job_poller import _extract_record_errors
 
+        reg = resolve_active_study_sensitivity_registry(self.study_key)
         collected: list[dict[str, Any]] = []
         seen_statuses: set[int] = set()
         for status in self._iter_settled_statuses():
             seen_statuses.add(id(status))
-            collected.extend(_extract_record_errors(status))
+            collected.extend(_extract_record_errors(status, registry=reg))
         if self.poll_summary is not None:
             for err in self.poll_summary.failures.values():
                 err_status = getattr(err, "status", None)
@@ -240,7 +233,10 @@ class BatchSubmissionSummary:
                     for entry in explicit_errors:
                         if isinstance(entry, dict):
                             collected.append(
-                                cast(dict[str, Any], sanitize_diagnostic_payload(entry))
+                                cast(
+                                    dict[str, Any],
+                                    sanitize_diagnostic_payload(entry, registry=reg),
+                                )
                             )
         return collected
 
@@ -263,11 +259,12 @@ class BatchSubmissionSummary:
     @property
     def enrolled_subject_keys(self) -> list[str]:
         """Return sanitized ``subjectKey`` values across successful records."""
+        reg = resolve_active_study_sensitivity_registry(self.study_key)
         seen: dict[str, None] = {}
         for item in self.successful_records:
             raw_key = item.get("subjectKey") or item.get("subject_key")
             if isinstance(raw_key, str) and raw_key.strip():
-                sanitized = sanitize_diagnostic_text(raw_key.strip())
+                sanitized = sanitize_diagnostic_text(raw_key.strip(), registry=reg)
                 if sanitized:
                     seen[sanitized] = None
         return list(seen.keys())
@@ -469,31 +466,66 @@ async def _invoke_poll_many_async(
     )
 
 
-def sanitize_job_diagnostics(job: Job) -> Job:
+def sanitize_job_diagnostics(
+    job: Job,
+    *,
+    study_key: str | None = None,
+    registry: Any = None,
+) -> Job:
     """Return a copy of ``job`` with diagnostic results redacted for secrets and PHI."""
     if isinstance(job, JobStatus):
+        resolved_registry = (
+            resolve_active_study_sensitivity_registry(study_key, status=job)
+            if registry is None
+            else registry
+        )
         updates: dict[str, Any] = {}
         if job.results is not None:
-            updates["results"] = sanitize_diagnostic_payload(job.results)
+            updates["results"] = sanitize_diagnostic_payload(
+                job.results, registry=resolved_registry
+            )
         if isinstance(job.result_error, str) and job.result_error:
-            updates["result_error"] = sanitize_diagnostic_text(job.result_error)
+            updates["result_error"] = sanitize_diagnostic_text(
+                job.result_error, registry=resolved_registry
+            )
         if updates:
             return job.model_copy(update=updates)
     return job
 
 
-def _sanitize_poll_summary(poll_summary: JobPollSummary | None) -> JobPollSummary | None:
+def _sanitize_poll_summary(
+    poll_summary: JobPollSummary | None,
+    *,
+    study_key: str | None = None,
+    registry: Any = None,
+) -> JobPollSummary | None:
     """Return a sanitized copy of ``poll_summary`` suitable for error attachment."""
     if poll_summary is None:
         return None
+    effective_study_key = study_key or poll_summary.study_key
+    resolved_registry = (
+        resolve_active_study_sensitivity_registry(effective_study_key)
+        if registry is None
+        else registry
+    )
     sanitized_results = {
-        bid: cast(JobStatus, sanitize_job_diagnostics(status))
+        bid: cast(
+            JobStatus,
+            sanitize_job_diagnostics(
+                status, study_key=effective_study_key, registry=resolved_registry
+            ),
+        )
         for bid, status in poll_summary.results.items()
     }
     sanitized_failures: dict[str, Exception] = {}
     for bid, err in poll_summary.failures.items():
         if isinstance(err, JobFailedError) and isinstance(err.status, JobStatus):
-            err.status = cast(JobStatus, sanitize_job_diagnostics(err.status))
+            err.status = cast(
+                JobStatus,
+                sanitize_job_diagnostics(
+                    err.status, study_key=effective_study_key, registry=resolved_registry
+                ),
+            )
         sanitized_failures[bid] = err
     return JobPollSummary(
         study_key=poll_summary.study_key,
@@ -575,11 +607,12 @@ def _attach_mid_batch_error(
     wait_for_completion: bool,
 ) -> None:
     """Attach sanitized partial summary and unsubmitted slices onto ``exc``."""
-    sanitized_poll = _sanitize_poll_summary(poll_summary)
-    sanitized_jobs = [sanitize_job_diagnostics(j) for j in jobs]
+    reg = resolve_active_study_sensitivity_registry(study_key)
+    sanitized_poll = _sanitize_poll_summary(poll_summary, study_key=study_key, registry=reg)
+    sanitized_jobs = [sanitize_job_diagnostics(j, study_key=study_key, registry=reg) for j in jobs]
     sanitized_chunks = cast(
         list[list[dict[str, Any]]],
-        sanitize_diagnostic_payload(remaining_chunks),
+        sanitize_diagnostic_payload(remaining_chunks, registry=reg),
     )
     partial_summary = BatchSubmissionSummary(
         study_key=study_key,
@@ -615,9 +648,15 @@ def _raise_from_poll_summary(
     partial_summary: BatchSubmissionSummary,
 ) -> None:
     """Attach settled batch summaries and raise the recorded polling failure."""
-    sanitized_poll = _sanitize_poll_summary(poll_summary)
+    reg = resolve_active_study_sensitivity_registry(partial_summary.study_key)
+    sanitized_poll = _sanitize_poll_summary(
+        poll_summary, study_key=partial_summary.study_key, registry=reg
+    )
     assert sanitized_poll is not None
-    sanitized_jobs = [sanitize_job_diagnostics(j) for j in partial_summary.jobs]
+    sanitized_jobs = [
+        sanitize_job_diagnostics(j, study_key=partial_summary.study_key, registry=reg)
+        for j in partial_summary.jobs
+    ]
     attached_summary = BatchSubmissionSummary(
         study_key=partial_summary.study_key,
         jobs=sanitized_jobs,
@@ -647,6 +686,7 @@ def _raise_from_poll_summary(
                     status,
                     poll_summary=sanitized_poll,
                     partial_summary=attached_summary,
+                    registry=reg,
                 )
                 break
 
@@ -1061,6 +1101,51 @@ class BatchCoordinator:
     ) -> BatchSubmissionSummary:
         """Validate once, submit in bounded chunks, and optionally poll to completion."""
         effective_sdk = sdk if sdk is not None else self._sdk
+        gov_ctx = (
+            sdk_governance_context(effective_sdk) if effective_sdk is not None else nullcontext()
+        )
+        with study_context(study_key), gov_ctx:
+            return self._submit_in_context(
+                study_key,
+                records_data,
+                submit_chunk,
+                effective_sdk=effective_sdk,
+                schema=schema,
+                validate_batch_fn=validate_batch_fn,
+                skip_validation=skip_validation,
+                skipped_count=skipped_count,
+                wait_for_completion=wait_for_completion,
+                poll_single=poll_single,
+                poll_many=poll_many,
+                on_progress=on_progress,
+                require_batch_id=require_batch_id,
+                raise_on_poll_failure=raise_on_poll_failure,
+                dry_run=dry_run,
+                collect_errors=collect_errors,
+                prefer_poll_many=prefer_poll_many,
+            )
+
+    def _submit_in_context(
+        self,
+        study_key: str,
+        records_data: list[dict[str, Any]],
+        submit_chunk: Callable[[list[dict[str, Any]]], Job],
+        *,
+        effective_sdk: Any,
+        schema: ValidationSchemaProtocol | None,
+        validate_batch_fn: Callable[..., Any] | None,
+        skip_validation: bool,
+        skipped_count: int,
+        wait_for_completion: bool,
+        poll_single: Callable[..., JobStatus] | None,
+        poll_many: Callable[..., JobPollSummary] | None,
+        on_progress: JobProgressHandler | None,
+        require_batch_id: bool,
+        raise_on_poll_failure: bool,
+        dry_run: bool,
+        collect_errors: bool,
+        prefer_poll_many: bool,
+    ) -> BatchSubmissionSummary:
         report: BatchValidationReport | None = None
         try:
             report, call_kwargs, needs_api_schema = _plan_validation(
@@ -1228,6 +1313,51 @@ class AsyncBatchCoordinator:
     ) -> BatchSubmissionSummary:
         """Validate once, asynchronously submit bounded chunks, and optionally poll."""
         effective_sdk = sdk if sdk is not None else self._sdk
+        gov_ctx = (
+            sdk_governance_context(effective_sdk) if effective_sdk is not None else nullcontext()
+        )
+        with study_context(study_key), gov_ctx:
+            return await self._submit_in_context(
+                study_key,
+                records_data,
+                submit_chunk,
+                effective_sdk=effective_sdk,
+                schema=schema,
+                validate_batch_fn=validate_batch_fn,
+                skip_validation=skip_validation,
+                skipped_count=skipped_count,
+                wait_for_completion=wait_for_completion,
+                poll_single=poll_single,
+                poll_many=poll_many,
+                on_progress=on_progress,
+                require_batch_id=require_batch_id,
+                raise_on_poll_failure=raise_on_poll_failure,
+                dry_run=dry_run,
+                collect_errors=collect_errors,
+                prefer_poll_many=prefer_poll_many,
+            )
+
+    async def _submit_in_context(
+        self,
+        study_key: str,
+        records_data: list[dict[str, Any]],
+        submit_chunk: Callable[[list[dict[str, Any]]], Awaitable[Job]],
+        *,
+        effective_sdk: Any,
+        schema: ValidationSchemaProtocol | None,
+        validate_batch_fn: Callable[..., Awaitable[Any]] | None,
+        skip_validation: bool,
+        skipped_count: int,
+        wait_for_completion: bool,
+        poll_single: Callable[..., Awaitable[JobStatus]] | None,
+        poll_many: Callable[..., Awaitable[JobPollSummary]] | None,
+        on_progress: JobProgressHandler | None,
+        require_batch_id: bool,
+        raise_on_poll_failure: bool,
+        dry_run: bool,
+        collect_errors: bool,
+        prefer_poll_many: bool,
+    ) -> BatchSubmissionSummary:
         report: BatchValidationReport | None = None
         try:
             report, call_kwargs, needs_api_schema = _plan_validation(

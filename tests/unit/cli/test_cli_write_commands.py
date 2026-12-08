@@ -2755,3 +2755,99 @@ def test_records_create_wait_table_mode_renders_bounded_sanitized_record_errors(
     assert "... and 2 more record error(s) omitted." in rendered_err
     assert "CHART-RAW-1" not in rendered_err
     assert "123-45-6789" not in rendered_err
+
+
+def test_cli_jobs_wait_resolve_results_json_emits_resolved_counters_and_masks_study_phi(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    sim_sdk_and_requests: tuple[ImednetSDK, SimulationState, list[httpx.Request]],
+) -> None:
+    """AC 4 & AC 5: jobs wait --resolve-results --format json emits resolved counters and masks study PHI, as does exit_cli_validation_error."""
+    from imednet.cli.utils.write_helpers import exit_cli_validation_error
+    from imednet.errors import ValidationError
+    from imednet.models.jobs import JobStatus
+    from imednet.models.study_config import StudyConfiguration
+
+    sdk, _state, _requests = sim_sdk_and_requests
+    monkeypatch.setattr(sdk, "close", lambda: None)
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kwargs: sdk)
+
+    study_cfg = StudyConfiguration(
+        study_key="STUDY_CLI_PHI",
+        phi_fields=["CUSTOM_CHART_CODE"],
+    )
+    monkeypatch.setattr(
+        "imednet.integrations.enrichment.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "STUDY_CLI_PHI" else None,
+    )
+
+    resolved_job = JobStatus(
+        jobId="JOB-WAIT-1",
+        batchId="BATCH-WAIT-1",
+        studyKey="STUDY_CLI_PHI",
+        state="COMPLETED",
+        progress=100,
+        total=2,
+        results={
+            "items": [
+                {
+                    "recordId": 701,
+                    "subjectKey": "SUBJ-701",
+                    "status": "COMPLETED",
+                    "CUSTOM_CHART_CODE": "RAW-CHART-ALPHA",
+                },
+                {
+                    "recordId": 702,
+                    "subjectKey": "SUBJ-702",
+                    "status": "COMPLETED",
+                    "CUSTOM_CHART_CODE": "RAW-CHART-BETA",
+                },
+            ]
+        },
+    )
+    monkeypatch.setattr(sdk.jobs, "poll", lambda *_a, **_kw: resolved_job)
+
+    wait_res = _invoke_cli(
+        capsys,
+        [
+            "jobs",
+            "wait",
+            "STUDY_CLI_PHI",
+            "BATCH-WAIT-1",
+            "--resolve-results",
+            "--format",
+            "json",
+        ],
+    )
+    assert wait_res.exit_code == 0
+    payload = json.loads(wait_res.stdout)
+    assert payload["status"] == "complete"
+    assert len(payload["items"]) == 1
+    item = payload["items"][0]
+    assert item["totalRecords"] == 2
+    assert item["successfulRecords"] == 2
+    assert item["failedRecords"] == 0
+    assert "RAW-CHART-ALPHA" not in wait_res.stdout
+    assert "RAW-CHART-BETA" not in wait_res.stdout
+    assert item["results"]["items"][0]["CUSTOM_CHART_CODE"] == "***MASKED***"
+    assert item["results"]["items"][0]["subjectKey"] == "SUBJ-701"
+
+    # Verify exit_cli_validation_error resolves the study SensitivityRegistry for indirect & direct PHI
+    capsys.readouterr()
+    val_exc = ValidationError(
+        'Validation failed on {"variable": "CUSTOM_CHART_CODE", "value": "RAW-CLI-VAL-999"}'
+    )
+    with pytest.raises(SystemExit) as val_exit:
+        exit_cli_validation_error(
+            val_exc,
+            resource="records_create",
+            output_format="json",
+            study_key="STUDY_CLI_PHI",
+        )
+    assert val_exit.value.code == 1
+    captured_val = capsys.readouterr()
+    assert "RAW-CLI-VAL-999" not in captured_val.out
+    assert "RAW-CLI-VAL-999" not in captured_val.err
+    parsed_val = json.loads(captured_val.out)
+    assert parsed_val["status"] == "failed"
+    assert "***MASKED***" in parsed_val["items"][0]["error"]

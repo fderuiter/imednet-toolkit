@@ -3,105 +3,15 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import Any
 
 from imednet.core.endpoint.dispatch import execute_list
 from imednet.core.endpoint.edc_mixin import EdcAsyncListGetEndpoint, EdcSyncListGetEndpoint
 from imednet.core.endpoint.operations.list import ListOperation
-from imednet.core.paginator import AsyncPaginator, Paginator, _parse_int_param
-from imednet.core.protocols import AsyncRequesterProtocol, RequesterProtocol
 from imednet.models.record_revisions import RecordRevision
 from imednet.utils.filters import matches_revision_date_bounds, split_revision_date_bounds
+from imednet.utils.post_filter import PostFilterListOperation, extract_post_filter_slice
 from imednet.utils.typing import FilterValue
-
-
-class _BoundedRevisionIterator(Iterator[RecordRevision]):
-    """Synchronous iterator applying secondary revision date bounds locally."""
-
-    def __init__(
-        self,
-        source: Iterator[RecordRevision],
-        local_bounds: Sequence[tuple[str, str, Any]],
-        limit: int | None = None,
-    ) -> None:
-        self._source = iter(source)
-        self._local_bounds = local_bounds
-        self._remaining = limit
-
-    def __iter__(self) -> _BoundedRevisionIterator:
-        return self
-
-    def __next__(self) -> RecordRevision:
-        if self._remaining is not None and self._remaining <= 0:
-            raise StopIteration
-        while True:
-            item = next(self._source)
-            if matches_revision_date_bounds(item, self._local_bounds):
-                if self._remaining is not None:
-                    self._remaining -= 1
-                return item
-
-
-class _AsyncBoundedRevisionIterator(AsyncIterator[RecordRevision]):
-    """Asynchronous iterator applying secondary revision date bounds locally."""
-
-    def __init__(
-        self,
-        source: AsyncIterator[RecordRevision],
-        local_bounds: Sequence[tuple[str, str, Any]],
-        limit: int | None = None,
-    ) -> None:
-        self._source = source.__aiter__()
-        self._local_bounds = local_bounds
-        self._remaining = limit
-
-    def __aiter__(self) -> _AsyncBoundedRevisionIterator:
-        return self
-
-    async def __anext__(self) -> RecordRevision:
-        if self._remaining is not None and self._remaining <= 0:
-            raise StopAsyncIteration
-        while True:
-            item = await self._source.__anext__()
-            if matches_revision_date_bounds(item, self._local_bounds):
-                if self._remaining is not None:
-                    self._remaining -= 1
-                return item
-
-
-class _BoundedRevisionListOperation(ListOperation[RecordRevision]):
-    """List operation that sends one date bound upstream and evaluates remaining bounds locally."""
-
-    def __init__(
-        self,
-        path: str,
-        params: dict[str, Any],
-        page_size: int,
-        parse_func: Callable[[Any], RecordRevision],
-        *,
-        local_bounds: Sequence[tuple[str, str, Any]],
-        local_limit: int | None = None,
-    ) -> None:
-        super().__init__(path=path, params=params, page_size=page_size, parse_func=parse_func)
-        self._local_bounds = tuple(local_bounds)
-        self._local_limit = local_limit
-
-    def execute_sync(
-        self,
-        client: RequesterProtocol,
-        paginator_cls: type[Paginator],
-    ) -> Iterator[RecordRevision]:
-        base_iter = super().execute_sync(client, paginator_cls)
-        return _BoundedRevisionIterator(base_iter, self._local_bounds, self._local_limit)
-
-    def execute_async(
-        self,
-        client: AsyncRequesterProtocol,
-        paginator_cls: type[AsyncPaginator],
-    ) -> AsyncIterator[RecordRevision]:
-        base_aiter = super().execute_async(client, paginator_cls)
-        return _AsyncBoundedRevisionIterator(base_aiter, self._local_bounds, self._local_limit)
 
 
 class RecordRevisionsOperationDef:
@@ -141,31 +51,34 @@ class RecordRevisionsOperationDef:
     ) -> ListOperation[RecordRevision]:
         """Build a standard or locally bounded revision list operation."""
         upstream_filters, local_bounds = split_revision_date_bounds(raw_filters)
+        default_page_size: int = self.PAGE_SIZE  # type: ignore[attr-defined]
         if not local_bounds:
             state = self._prepare_list_request(study_key, None, upstream_filters)  # type: ignore[attr-defined]
             return ListOperation[RecordRevision](
                 path=state.path,
                 params=state.params,
-                page_size=self.PAGE_SIZE,  # type: ignore[attr-defined]
+                page_size=default_page_size,
                 parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
             )
 
-        local_limit: int | None = None
-        raw_limit = upstream_filters.pop("limit", None)
-        if raw_limit is not None:
-            parsed_limit = _parse_int_param("limit", raw_limit)
-            if parsed_limit < 1:
-                raise ValueError(f"Pagination 'limit' must be >= 1, got {parsed_limit}.")
-            local_limit = parsed_limit
-
+        slice_plan = extract_post_filter_slice(
+            upstream_filters,
+            default_page_size=default_page_size,
+        )
         state = self._prepare_list_request(study_key, None, upstream_filters)  # type: ignore[attr-defined]
-        return _BoundedRevisionListOperation(
+        effective_page_size = (
+            slice_plan.upstream_page_size
+            if slice_plan.upstream_page_size is not None
+            else default_page_size
+        )
+        bounds = tuple(local_bounds)
+        return PostFilterListOperation[RecordRevision](
             path=state.path,
             params=state.params,
-            page_size=self.PAGE_SIZE,  # type: ignore[attr-defined]
+            page_size=effective_page_size,
             parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
-            local_bounds=local_bounds,
-            local_limit=local_limit,
+            predicate=lambda item: matches_revision_date_bounds(item, bounds),
+            slice_plan=slice_plan,
         )
 
     @execute_list  # type: ignore[arg-type]
