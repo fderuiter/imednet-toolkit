@@ -225,3 +225,27 @@ def test_normalize_measurement_units_and_bounds() -> None:
             "errorMessage": "Must be positive",
         }
     ]
+
+    merged_rc = normalize_variable_bounds(
+        {
+            "hardMax": "200",
+            "rangeChecks": [
+                {"comparator": "GE", "softHard": "Soft", "checkValue": "10"},
+                {
+                    "comparator": "LE",
+                    "softHard": "Hard",
+                    "checkValue": "200",
+                    "errorMessage": "Upper cap",
+                },
+            ],
+        }
+    )
+    assert merged_rc == [
+        {"comparator": "GE", "softHard": "Soft", "checkValue": "10"},
+        {
+            "comparator": "LE",
+            "softHard": "Hard",
+            "checkValue": "200",
+            "errorMessage": "Upper cap",
+        },
+    ]

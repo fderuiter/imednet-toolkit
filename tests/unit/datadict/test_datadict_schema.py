@@ -354,6 +354,72 @@ def test_validate_reports_validation_warnings_inverted_temporal_bounds_and_itemg
     assert "VSDAT" in temp_errors
     assert "VSDAT_DMY" in temp_errors
 
+    # Coexisting hard and soft bounds validate each severity independently (softMin > hardMin is valid)
+    dual_valid_dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="VS",
+                variables=[
+                    Variable(
+                        variableName="HR",
+                        variableType="Integer",
+                        extraAttributes={
+                            "hardMin": "20",
+                            "softMin": "40",
+                            "softMax": "180",
+                            "hardMax": "260",
+                        },
+                    ),
+                    Variable(
+                        variableName="VISIT_DMY",
+                        variableType="Date DMY",
+                        extraAttributes={
+                            "hardMin": "01-01-2026",
+                            "softMin": "01-03-2026",
+                            "softMax": "01-06-2026",
+                            "hardMax": "31-12-2026",
+                        },
+                    ),
+                ],
+            )
+        ]
+    )
+    assert validate(dual_valid_dd) == []
+
+    # Inverted soft bounds are caught even when outer hard bounds are ordered
+    dual_inv_soft_dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="VS",
+                variables=[
+                    Variable(
+                        variableName="HR_BAD_SOFT",
+                        variableType="Integer",
+                        extraAttributes={
+                            "hardMin": "20",
+                            "softMin": "190",
+                            "softMax": "180",
+                            "hardMax": "260",
+                        },
+                    ),
+                    Variable(
+                        variableName="VISIT_BAD_SOFT",
+                        variableType="Date DMY",
+                        extraAttributes={
+                            "hardMin": "01-01-2026",
+                            "softMin": "01-06-2026",
+                            "softMax": "01-03-2026",
+                            "hardMax": "31-12-2026",
+                        },
+                    ),
+                ],
+            )
+        ]
+    )
+    dual_inv_errors = "\n".join(validate(dual_inv_soft_dd))
+    assert "HR_BAD_SOFT" in dual_inv_errors
+    assert "VISIT_BAD_SOFT" in dual_inv_errors
+
     # Form automatically unions itemGroups variables into Form.variables, while duplicate ItemGroup/CodeList OIDs are flagged
     auto_union_form = Form(
         formKey="AE",
@@ -396,3 +462,143 @@ def test_validate_reports_validation_warnings_inverted_temporal_bounds_and_itemg
     assert "IG.AE.1" in struct_errors
     assert "IG.REF" in struct_errors
     assert "CL.YN" in struct_errors
+
+
+def test_validate_odm_archive_valid_and_invalid(tmp_path: Path) -> None:
+    """validate_odm_archive validates model structure, nested dictionaries, MDVs, and signature references."""
+    import json
+
+    from imednet.datadict import (
+        OdmAdminData,
+        OdmArchive,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmMetaDataVersion,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmStudyEventData,
+        OdmSubjectData,
+        validate_odm_archive,
+    )
+
+    valid_dd = DataDictionary(forms=[Form(formKey="DM", variables=[Variable(variableName="SEX")])])
+    sig_def = OdmSignatureDef(
+        oid="SIGDEF.PI",
+        meaning="Approval",
+        legalReason="21 CFR Part 11",
+    )
+    valid_sig = OdmSignature(
+        id="SIG.1",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-01T12:00:00Z",
+    )
+    archive = OdmArchive(
+        fileOID="ODM.TEST",
+        metaDataVersionOID="MDV.1",
+        dataDictionary=valid_dd,
+        metaDataVersions=(OdmMetaDataVersion(oid="MDV.1", name="v1", dataDictionary=valid_dd),),
+        adminData=(OdmAdminData(studyOID="S1", signatureDefs=(sig_def,)),),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S1",
+                metaDataVersionOID="MDV.1",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="DM",
+                                        signature=valid_sig,
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_DM",
+                                                items=(OdmItemData(itemOID="SEX", value="M"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                signatures=(valid_sig,),
+            ),
+        ),
+    )
+
+    # 1. Valid OdmArchive instance, dict, JSON string, and JSON file
+    assert validate_odm_archive(archive) == []
+    payload = archive.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert validate_odm_archive(payload) == []
+    assert validate_odm_archive(json.dumps(payload)) == []
+    archive_file = tmp_path / "valid_archive.json"
+    archive_file.write_text(json.dumps(payload), encoding="utf-8")
+    assert validate_odm_archive(archive_file) == []
+    assert validate_odm_archive(archive_file, schema=get_schema()) == []
+
+    # 2. Missing file & unsupported target type
+    missing_errs = validate_odm_archive(tmp_path / "does_not_exist.json")
+    assert len(missing_errs) == 1
+    assert "FileNotFoundError" in missing_errs[0]
+    type_errs = validate_odm_archive(12345)  # type: ignore[arg-type]
+    assert "Unsupported target type" in type_errs[0]
+
+    # 3. Structural error (missing required dataDictionary)
+    missing_dd_errs = validate_odm_archive({"fileOID": "ODM.BAD", "metaDataVersions": []})
+    assert any("dataDictionary" in err for err in missing_dd_errs)
+
+    # 4. Invalid nested dataDictionary and invalid metadata_versions entry
+    dup_dd = DataDictionary(
+        forms=[
+            Form(formKey="DM", variables=[]),
+            Form(formKey="DM", variables=[]),
+        ]
+    )
+    bad_dd_archive = archive.model_copy(
+        update={
+            "data_dictionary": dup_dd,
+            "metadata_versions": (
+                OdmMetaDataVersion(oid="MDV.1", name="v1", dataDictionary=dup_dd),
+            ),
+        }
+    )
+    bad_dd_errs = validate_odm_archive(bad_dd_archive)
+    assert any("[dataDictionary]" in err and "Duplicate formKey 'DM'" in err for err in bad_dd_errs)
+    assert any(
+        "[metaDataVersions.0.dataDictionary]" in err and "Duplicate formKey 'DM'" in err
+        for err in bad_dd_errs
+    )
+
+    # 5. Broken signatureOID references (both inline form signature and clinical pool signature)
+    broken_sig = valid_sig.model_copy(update={"signature_oid": "SIGDEF.MISSING"})
+    broken_form = (
+        archive.clinical_data[0]
+        .subjects[0]
+        .study_events[0]
+        .forms[0]
+        .model_copy(update={"signature": broken_sig})
+    )
+    broken_se = (
+        archive.clinical_data[0]
+        .subjects[0]
+        .study_events[0]
+        .model_copy(update={"forms": (broken_form,)})
+    )
+    broken_subj = (
+        archive.clinical_data[0].subjects[0].model_copy(update={"study_events": (broken_se,)})
+    )
+    broken_clin = archive.clinical_data[0].model_copy(
+        update={"subjects": (broken_subj,), "signatures": (broken_sig,)}
+    )
+    broken_sig_archive = archive.model_copy(update={"clinical_data": (broken_clin,)})
+    sig_errs = validate_odm_archive(broken_sig_archive)
+    assert len(sig_errs) == 2
+    assert any("clinicalData.0.signatures.0.signatureOID" in err for err in sig_errs)
+    assert any("forms.0.signature.signatureOID" in err for err in sig_errs)

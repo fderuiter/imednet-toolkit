@@ -79,15 +79,22 @@ def test_fake_form_parses() -> None:
 
 
 def test_fake_variable_parses() -> None:
-    """Test that fake variable parses."""
+    """Test that fake variable parses with all 17 contract wire keys."""
     data = fake_data.fake_variable()
+    assert "variableKey" not in data
+    assert "lastUpdated" in data
+    assert len(data) == 17
     obj = Variable.from_json(data)
     assert isinstance(obj, Variable)
 
 
 def test_fake_visit_parses() -> None:
-    """Test that fake visit parses."""
+    """Test that fake visit parses and emits YYYY-MM-DD dates for visit windows."""
+    import re
+
     data = fake_data.fake_visit()
+    for date_key in ("startDate", "endDate", "dueDate", "visitDate"):
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", data[date_key]), f"{date_key}={data[date_key]!r}"
     obj = Visit.from_json(data)
     assert isinstance(obj, Visit)
 

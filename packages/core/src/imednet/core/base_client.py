@@ -128,13 +128,26 @@ class BaseClient:
         )
         self.retry_config = retry_config or RetryConfig()
 
+        is_simulation_transport = False
+        if self._transport is not None and not self.simulation_mode:
+            from imednet.simulation.transport import SimulationTransport
+
+            is_simulation_transport = isinstance(self._transport, SimulationTransport)
+
         if auth is not None:
             self.auth = auth
-        elif self.simulation_mode:
-            self.auth = ApiKeyAuth(
-                resolved_config.api_key or "SIMULATED_KEY",
-                resolved_config.security_key or "SIMULATED_KEY",
-            )
+        elif self.simulation_mode or is_simulation_transport:
+            if resolved_config.oidc_token:
+                self.auth = build_oidc_auth(
+                    resolved_config.oidc_token,
+                    api_key=resolved_config.api_key,
+                    security_key=resolved_config.security_key,
+                )
+            else:
+                self.auth = ApiKeyAuth(
+                    resolved_config.api_key or "SIMULATED_KEY",
+                    resolved_config.security_key or "SIMULATED_KEY",
+                )
         elif resolved_config.oidc_token:
             self.auth = build_oidc_auth(
                 resolved_config.oidc_token,

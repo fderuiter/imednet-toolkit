@@ -4,10 +4,19 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any
 
-from pydantic import Field, ValidationInfo, model_validator
+from pydantic import (
+    Field,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from imednet.models.base import ImednetBaseModel
 
@@ -50,7 +59,8 @@ _CANCEL_TOKEN_RE = re.compile("^(?:re)?cancel(?:s|ed|led|ing|ling|lation)?$")
 _CLOSE_TOKEN_RE = re.compile("^(?:re)?(?:close|closes|closed|closing|closure)$")
 
 def _has_non_negated_token(text: str, pattern: re.Pattern[str]) -> bool: ...
-def calculate_legacy_status(query_comments: list[Any] | None) -> QueryStatus: ...
+def calculate_legacy_status(query_comments: Sequence[Any] | None) -> QueryStatus: ...
+def derive_query_status(query: Any) -> QueryStatus: ...
 
 class QueryComment(ImednetBaseModel):
     """A comment or response within a data query thread."""
@@ -81,7 +91,7 @@ class Query(ImednetBaseModel):
         default_factory=list[QueryComment], alias="queryComments"
     )
     status: QueryStatus = Field(
-        default=QueryStatus.OPEN, alias="status", json_schema_extra={"sdk_only": True}
+        default=QueryStatus.OPEN, json_schema_extra={"wire": False, "sdk_only": True}
     )
     study_key: str | None = Field(default=None, alias="studyKey")
     subject_id: int | None = Field(default=None, alias="subjectId")
@@ -127,9 +137,15 @@ class Query(ImednetBaseModel):
         last_updated: str | None = None,
         lastUpdated: str | None = None,
     ) -> None: ...
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _resolve_legacy_status(cls, data: Any, info: ValidationInfo) -> Any: ...
+    def _resolve_legacy_status(
+        cls, data: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Query: ...
+    @model_serializer(mode="wrap")
+    def _serialize_query(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, Any]: ...
     def transition_to(self, target_status: QueryStatus | str) -> QueryStatus: ...
     def update_status(self, target_status: QueryStatus | str) -> QueryStatus: ...
     def can_transition_to(self, target_status: QueryStatus | str) -> bool: ...
@@ -142,6 +158,7 @@ __all__ = [
     "QueryComment",
     "QueryStatus",
     "calculate_legacy_status",
+    "derive_query_status",
     "is_valid_query_transition",
     "is_valid_transition",
     "validate_query_transition",

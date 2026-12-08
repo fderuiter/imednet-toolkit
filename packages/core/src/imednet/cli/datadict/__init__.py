@@ -28,6 +28,7 @@ from ...datadict import (
     to_odm_xml,
     validate,
     validate_dataset_json,
+    validate_odm_archive,
     validate_odm_xml,
 )
 from ...datadict.emit import ODM_NS
@@ -380,6 +381,17 @@ def _validate_odm_xml_cli_file(
     return deduped
 
 
+def _is_odm_archive_json_cli_file(file_path: Path) -> bool:
+    """Return True when a ``.json`` path represents an ``OdmArchive`` JSON payload."""
+    if not file_path.is_file():
+        return False
+    try:
+        parsed = json.loads(file_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(parsed, dict) and ("dataDictionary" in parsed or "metaDataVersions" in parsed)
+
+
 def _is_dataset_json_cli_file(file_path: Path) -> bool:
     """Return True when a ``.json`` path represents a CDISC Dataset-JSON document."""
     is_dsj_suffix = file_path.name.lower().endswith(".dataset.json")
@@ -391,7 +403,7 @@ def _is_dataset_json_cli_file(file_path: Path) -> bool:
         return is_dsj_suffix
     if not isinstance(parsed, dict):
         return is_dsj_suffix
-    if "forms" in parsed or "dataDictionary" in parsed:
+    if "forms" in parsed or "dataDictionary" in parsed or "metaDataVersions" in parsed:
         return False
     if any(
         key in parsed
@@ -427,8 +439,12 @@ def _handle_validate(args: argparse.Namespace) -> None:
 
     file_path = Path(args.file)
     is_dataset_json = False
+    is_odm_archive = False
     if not file_path.is_dir() and file_path.suffix.lower() == ".json":
-        if schema_dict is None and _is_dataset_json_cli_file(file_path):
+        if _is_odm_archive_json_cli_file(file_path):
+            is_odm_archive = True
+            errors = validate_odm_archive(file_path, schema=schema_dict)
+        elif schema_dict is None and _is_dataset_json_cli_file(file_path):
             is_dataset_json = True
             errors = validate_dataset_json(file_path)
         else:
@@ -453,11 +469,12 @@ def _handle_validate(args: argparse.Namespace) -> None:
         for err in errors:
             print_error(redact_cli_secrets(f"  - {err}"))
         sys.exit(1)
-    spec_label = (
-        "CDISC Dataset-JSON v1.1 specification"
-        if is_dataset_json
-        else "data dictionary specification"
-    )
+    if is_odm_archive:
+        spec_label = "CDISC ODM 1.3.2 archive specification"
+    elif is_dataset_json:
+        spec_label = "CDISC Dataset-JSON v1.1 specification"
+    else:
+        spec_label = "data dictionary specification"
     if write_stdout(f"Validation passed: '{args.file}' conforms to the {spec_label}."):
         flush_stdout()
 

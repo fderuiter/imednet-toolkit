@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
+from .exchange import OdmArchive, OdmFormData, OdmItemGroupData, OdmSignature
 from .logic import (
     LogicTreeEvaluator,
     _is_dmy_variable,
     _parse_comparable_temporal,
+    _to_finite_float,
     extract_variable_constraints,
     parse_logic_xml,
 )
@@ -34,6 +37,7 @@ __all__ = [
     "_safe_is_file",
     "get_schema",
     "validate",
+    "validate_odm_archive",
 ]
 
 
@@ -234,15 +238,46 @@ def _validate_variable_semantics(
             seen_choices.add(cv)
 
     constraints = extract_variable_constraints(var)
-    if (
-        constraints.min_value is not None
-        and constraints.max_value is not None
-        and constraints.min_value > constraints.max_value
-    ):
-        errors.append(
-            f"[{v_loc}] Inverted numeric bounds on variable '{vn}': "
-            f"minValue ({constraints.min_value}) > maxValue ({constraints.max_value})"
-        )
+    allow_dmy = _is_dmy_variable(var)
+    for severity in ("Hard", "Soft"):
+        sev_min_num: float | None = None
+        sev_max_num: float | None = None
+        sev_min_dt: datetime | None = None
+        sev_max_dt: datetime | None = None
+        sev_min_temporal: str | None = None
+        sev_max_temporal: str | None = None
+        for rc in constraints.range_checks:
+            if rc.soft_hard != severity or len(rc.check_values) != 1:
+                continue
+            raw_val = rc.check_values[0]
+            num_bound = _to_finite_float(raw_val)
+            if num_bound is not None:
+                if rc.comparator in {"GE", "GT"}:
+                    sev_min_num = num_bound if sev_min_num is None else max(sev_min_num, num_bound)
+                elif rc.comparator in {"LE", "LT"}:
+                    sev_max_num = num_bound if sev_max_num is None else min(sev_max_num, num_bound)
+            else:
+                dt_bound = _parse_comparable_temporal(raw_val, allow_dmy=allow_dmy)
+                if dt_bound is not None:
+                    if rc.comparator in {"GE", "GT"}:
+                        if sev_min_dt is None or dt_bound > sev_min_dt:
+                            sev_min_dt = dt_bound
+                            sev_min_temporal = raw_val
+                    elif rc.comparator in {"LE", "LT"} and (
+                        sev_max_dt is None or dt_bound < sev_max_dt
+                    ):
+                        sev_max_dt = dt_bound
+                        sev_max_temporal = raw_val
+        if sev_min_num is not None and sev_max_num is not None and sev_min_num > sev_max_num:
+            errors.append(
+                f"[{v_loc}] Inverted numeric bounds on variable '{vn}': "
+                f"minValue ({sev_min_num}) > maxValue ({sev_max_num})"
+            )
+        if sev_min_dt is not None and sev_max_dt is not None and sev_min_dt > sev_max_dt:
+            errors.append(
+                f"[{v_loc}] Inverted temporal bounds on variable '{vn}': "
+                f"min ({sev_min_temporal}) > max ({sev_max_temporal})"
+            )
     if (
         constraints.min_length is not None
         and constraints.max_length is not None
@@ -252,15 +287,6 @@ def _validate_variable_semantics(
             f"[{v_loc}] Inverted length bounds on variable '{vn}': "
             f"minLength ({constraints.min_length}) > maxLength ({constraints.max_length})"
         )
-    if constraints.min_temporal is not None and constraints.max_temporal is not None:
-        allow_dmy = _is_dmy_variable(var)
-        min_dt = _parse_comparable_temporal(constraints.min_temporal, allow_dmy=allow_dmy)
-        max_dt = _parse_comparable_temporal(constraints.max_temporal, allow_dmy=allow_dmy)
-        if min_dt is not None and max_dt is not None and min_dt > max_dt:
-            errors.append(
-                f"[{v_loc}] Inverted temporal bounds on variable '{vn}': "
-                f"min ({constraints.min_temporal}) > max ({constraints.max_temporal})"
-            )
 
 
 def _validate_semantics(dd: DataDictionary) -> list[str]:
@@ -598,4 +624,137 @@ def validate(
     # 4. Regex safety and semantic validation (duplicate keys, broken references, inverted bounds)
     errors.extend(_validate_business_logic_regexes(dd))
     errors.extend(_validate_semantics(dd))
+    return errors
+
+
+def _check_odm_signature_ref(
+    sig: OdmSignature | None,
+    loc: str,
+    defined_sig_oids: set[str],
+    errors: list[str],
+) -> None:
+    if sig is None:
+        return
+    if sig.signature_oid not in defined_sig_oids:
+        errors.append(
+            f"[{loc}.signatureOID] Broken reference: signatureOID '{sig.signature_oid}' "
+            "does not exist in adminData.signatureDefs"
+        )
+
+
+def _check_odm_item_group_signatures(
+    item_groups: tuple[OdmItemGroupData, ...],
+    loc_prefix: str,
+    defined_sig_oids: set[str],
+    errors: list[str],
+) -> None:
+    for ig_idx, ig in enumerate(item_groups):
+        ig_loc = f"{loc_prefix}.{ig_idx}"
+        _check_odm_signature_ref(ig.signature, f"{ig_loc}.signature", defined_sig_oids, errors)
+        for item_idx, item in enumerate(ig.items):
+            _check_odm_signature_ref(
+                item.signature,
+                f"{ig_loc}.items.{item_idx}.signature",
+                defined_sig_oids,
+                errors,
+            )
+
+
+def _check_odm_form_signatures(
+    forms: tuple[OdmFormData, ...],
+    loc_prefix: str,
+    defined_sig_oids: set[str],
+    errors: list[str],
+) -> None:
+    for f_idx, fd in enumerate(forms):
+        f_loc = f"{loc_prefix}.{f_idx}"
+        _check_odm_signature_ref(fd.signature, f"{f_loc}.signature", defined_sig_oids, errors)
+        _check_odm_item_group_signatures(
+            fd.item_groups, f"{f_loc}.itemGroups", defined_sig_oids, errors
+        )
+
+
+def _validate_odm_archive_signature_refs(archive: OdmArchive) -> list[str]:
+    """Verify every referenced ``OdmSignature.signature_oid`` exists in ``admin_data``."""
+    defined_sig_oids = {
+        sdef.oid for admin in archive.admin_data for sdef in admin.signature_defs if sdef.oid
+    }
+    errors: list[str] = []
+    for c_idx, cd in enumerate(archive.clinical_data):
+        c_loc = f"clinicalData.{c_idx}"
+        for s_idx, sig in enumerate(cd.signatures):
+            _check_odm_signature_ref(sig, f"{c_loc}.signatures.{s_idx}", defined_sig_oids, errors)
+        for subj_idx, subj in enumerate(cd.subjects):
+            subj_loc = f"{c_loc}.subjects.{subj_idx}"
+            _check_odm_signature_ref(
+                subj.signature, f"{subj_loc}.signature", defined_sig_oids, errors
+            )
+            for se_idx, se in enumerate(subj.study_events):
+                se_loc = f"{subj_loc}.studyEvents.{se_idx}"
+                _check_odm_signature_ref(
+                    se.signature, f"{se_loc}.signature", defined_sig_oids, errors
+                )
+                _check_odm_form_signatures(se.forms, f"{se_loc}.forms", defined_sig_oids, errors)
+            _check_odm_form_signatures(subj.forms, f"{subj_loc}.forms", defined_sig_oids, errors)
+    for r_idx, ref in enumerate(archive.reference_data):
+        r_loc = f"referenceData.{r_idx}"
+        for s_idx, sig in enumerate(ref.signatures):
+            _check_odm_signature_ref(sig, f"{r_loc}.signatures.{s_idx}", defined_sig_oids, errors)
+        _check_odm_item_group_signatures(
+            ref.item_groups, f"{r_loc}.itemGroups", defined_sig_oids, errors
+        )
+    return errors
+
+
+def validate_odm_archive(
+    target: dict[str, Any] | str | Path | OdmArchive,
+    schema: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate an :class:`OdmArchive` instance, dict, JSON string, or JSON file.
+
+    Validates the canonical ``OdmArchive`` model structure, validates
+    ``archive.data_dictionary`` and every entry in ``archive.metadata_versions``
+    via :func:`validate`, and verifies that all referenced ``signatureOID`` values
+    exist in ``adminData.signatureDefs``.
+
+    Args:
+        target: ``OdmArchive`` instance, dict, JSON string, or path to JSON file.
+        schema: Optional JSON Schema applied to nested ``DataDictionary`` payloads.
+
+    Returns:
+        List of error strings (empty if valid).
+    """
+    archive: OdmArchive
+    if isinstance(target, OdmArchive):
+        archive = target
+    else:
+        data: Any
+        if isinstance(target, str | Path):
+            data, load_err = _parse_json_validation_source(target)
+            if load_err is not None:
+                return [load_err]
+        elif isinstance(target, dict):
+            data = target
+        else:
+            return [f"Unsupported target type for ODM archive validation: {type(target)}"]
+
+        try:
+            archive = OdmArchive.model_validate(data)
+        except ValidationError as val_err:
+            errors: list[str] = []
+            for err in val_err.errors():
+                loc = ".".join(str(p) for p in err.get("loc", ()))
+                msg = err.get("msg", "Validation error")
+                errors.append(f"[{loc}] {msg}" if loc else msg)
+            return errors
+
+    errors = []
+    for dd_err in validate(archive.data_dictionary, schema=schema):
+        errors.append(f"[dataDictionary] {dd_err}")
+
+    for mdv_idx, mdv in enumerate(archive.metadata_versions):
+        for mdv_err in validate(mdv.data_dictionary, schema=schema):
+            errors.append(f"[metaDataVersions.{mdv_idx}.dataDictionary] {mdv_err}")
+
+    errors.extend(_validate_odm_archive_signature_refs(archive))
     return errors

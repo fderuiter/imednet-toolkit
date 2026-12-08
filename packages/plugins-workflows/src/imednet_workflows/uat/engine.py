@@ -24,7 +24,11 @@ from imednet.spi.errors import (
     ServerError,
 )
 from imednet.spi.facade import ImednetFacade
-from imednet.spi.models import QueryStatus, calculate_legacy_status, is_site_enrollment_eligible
+from imednet.spi.models import (
+    QueryStatus,
+    derive_query_status,
+    is_site_enrollment_eligible,
+)
 from imednet.spi.utils import (
     JobFailedError,
     JobPoller,
@@ -199,29 +203,7 @@ def _extract_query_annotation_id(query: Any) -> int | None:
 
 def _is_query_open(query: Any) -> bool:
     """Return True when ``query`` is in ``QueryStatus.OPEN`` state."""
-    status_val = (
-        query.get("status") if isinstance(query, Mapping) else getattr(query, "status", None)
-    )
-    if status_val == QueryStatus.OPEN:
-        return True
-    if isinstance(status_val, str) and status_val.strip().upper() == "OPEN":
-        return True
-    if status_val is not None and not _is_mock_object(status_val):
-        return False
-
-    if isinstance(query, Mapping):
-        comments = (
-            query.get("query_comments")
-            if query.get("query_comments") is not None
-            else query.get("queryComments")
-        )
-    else:
-        raw_qc = getattr(query, "query_comments", None)
-        comments = raw_qc if raw_qc is not None else getattr(query, "queryComments", None)
-
-    if isinstance(comments, list):
-        return calculate_legacy_status(comments) == QueryStatus.OPEN
-    return False
+    return derive_query_status(query) == QueryStatus.OPEN
 
 
 @dataclass

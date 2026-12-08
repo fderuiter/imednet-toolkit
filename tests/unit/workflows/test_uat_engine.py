@@ -1900,7 +1900,42 @@ def test_uat_engine_legacy_query_status_delegation_and_annotation_id_edges():
         assert expected_open is expected_bool
         assert UATExecutionEngine._is_query_open(dict_query) is expected_bool  # noqa: SLF001
         assert UATExecutionEngine._is_query_open(model_query) is expected_bool  # noqa: SLF001
-    assert UATExecutionEngine._is_query_open({"studyKey": "STUDY"}) is False  # noqa: SLF001
+    assert UATExecutionEngine._is_query_open({"studyKey": "STUDY"}) is True  # noqa: SLF001
+
+    from types import MappingProxyType
+
+    from imednet.models.queries import derive_query_status
+    from imednet.utils.filters import resolve_query_status
+    from imednet_workflows.query_management import _QueryManagementBase
+
+    parity_payloads: list[tuple[dict[str, object], QueryStatus]] = [
+        ({"studyKey": "STUDY"}, QueryStatus.OPEN),
+        ({"studyKey": "STUDY", "status": ""}, QueryStatus.OPEN),
+        (
+            {
+                "studyKey": "STUDY",
+                "status": "",
+                "queryComments": [{"sequence": 1, "closed": "1"}],
+            },
+            QueryStatus.CLOSED,
+        ),
+        (
+            {
+                "studyKey": "STUDY",
+                "queryComments": [{"sequence": 1, "closed": "0"}],
+            },
+            QueryStatus.OPEN,
+        ),
+    ]
+    for raw_q, expected_q_status in parity_payloads:
+        ro_q = MappingProxyType(raw_q)
+        assert derive_query_status(ro_q) == expected_q_status
+        assert resolve_query_status(ro_q) == expected_q_status
+        assert _QueryManagementBase._resolve_query_status(ro_q) == expected_q_status  # noqa: SLF001
+        assert Query.from_json(dict(raw_q)).status == expected_q_status
+        assert UATExecutionEngine._is_query_open(ro_q) is (  # noqa: SLF001
+            expected_q_status == QueryStatus.OPEN
+        )
 
     assert _extract_query_annotation_id({"annotationId": 701}) == 701
     assert _extract_query_annotation_id({"annotation_id": "42"}) == 42

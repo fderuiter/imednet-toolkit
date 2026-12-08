@@ -71,7 +71,10 @@ def test_record_update_submit_and_wait(monkeypatch: pytest.MonkeyPatch):
 
     wf = RecordUpdateWorkflow(sdk)
     job = wf.create_or_update_records(
-        "ST", [{"formKey": "F1", "data": {"x": 1}}], wait_for_completion=True, poll_interval=0
+        "ST",
+        [{"formKey": "F1", "subjectKey": "SUB1", "data": {"x": 1}}],
+        wait_for_completion=True,
+        poll_interval=0,
     )
 
     assert job.state == "COMPLETED"
@@ -185,7 +188,7 @@ def test_record_update_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(TimeoutError):
         wf.create_or_update_records(
             "ST",
-            [{"formKey": "F1", "data": {"x": 1}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"x": 1}}],
             wait_for_completion=True,
             timeout=1,
             poll_interval=0,

@@ -353,7 +353,12 @@ def test_convenience_methods_delegate_to_endpoints(monkeypatch) -> None:
     assert sdk.get_sites("S1", country="US") == ["SITE"]
     assert sdk.get_subjects("S1", status="new") == ["SUB"]
     assert (
-        sdk.create_record("S1", [{"formKey": "F1", "data": {"a": 1}}], email_notify=True) == "JOB"
+        sdk.create_record(
+            "S1",
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"a": 1}}],
+            email_notify=True,
+        )
+        == "JOB"
     )
     assert sdk.get_forms("S1", page=2) == ["FORM"]
     assert sdk.get_intervals("S1") == ["INT"]
@@ -369,7 +374,11 @@ def test_convenience_methods_delegate_to_endpoints(monkeypatch) -> None:
     assert calls["records"] == ("S1", "x", {})
     assert calls["sites"] == ("S1", {"country": "US"})
     assert calls["subjects"] == ("S1", {"status": "new"})
-    assert calls["create"] == ("S1", [{"formKey": "F1", "data": {"a": 1}}], True)
+    assert calls["create"] == (
+        "S1",
+        [{"formKey": "F1", "subjectKey": "SUB1", "data": {"a": 1}}],
+        True,
+    )
     assert calls["forms"] == ("S1", {"page": 2})
     assert calls["intervals"] == ("S1", {})
     assert calls["variables"] == ("S1", {})

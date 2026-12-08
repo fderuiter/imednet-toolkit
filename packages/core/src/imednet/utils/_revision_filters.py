@@ -6,7 +6,11 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
-from .dates import format_iso_datetime, normalize_utc_timestamp_bound
+from .dates import (
+    format_iso_datetime,
+    normalize_utc_timestamp_bound,
+    parse_revision_timestamp_utc,
+)
 from .filters import (
     ALLOWED_OPERATORS,
     _build_filter_part,
@@ -25,26 +29,6 @@ _REVISION_DATE_SPECS: tuple[tuple[str, str], ...] = (
     ("dateCreated", "date_created"),
     ("lastUpdated", "last_updated"),
 )
-
-
-def parse_revision_timestamp_utc(raw: Any) -> datetime | None:
-    """Parse a revision timestamp or date into a UTC-aware datetime."""
-    if raw is None:
-        return None
-    if isinstance(raw, datetime):
-        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
-    if isinstance(raw, date):
-        return datetime(raw.year, raw.month, raw.day, tzinfo=UTC)
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return None
-        try:
-            parsed = datetime.fromisoformat(text)
-        except ValueError:
-            return None
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-    return None
 
 
 def matches_revision_date_bound(

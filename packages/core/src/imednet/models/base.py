@@ -217,6 +217,9 @@ def _get_wire_metadata(
     required_fields: list[tuple[str, str | None]] = []
 
     for name, field in cls.model_fields.items():
+        extra = field.json_schema_extra
+        if isinstance(extra, dict) and extra.get("wire") is False:
+            continue
         wire_key = field.alias or name
         defined_fields.add(wire_key)
         if field.is_required():
@@ -347,11 +350,7 @@ class ImednetBaseModel(BaseModel):
                     _drift_reported.add(msg)
                     _drift_logger.warning(msg)
 
-        if (
-            is_wire
-            and not _HAS_VALIDATE_BY_ALIAS
-            and data.keys() & (cls.model_fields.keys() - defined_fields)
-        ):
+        if is_wire and data.keys() & (cls.model_fields.keys() - defined_fields):
             return {
                 k: v for k, v in data.items() if k not in cls.model_fields or k in defined_fields
             }

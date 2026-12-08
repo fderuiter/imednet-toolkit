@@ -231,7 +231,7 @@ def test_record_create_operation_sync():
 
     operation = RecordCreateOperation(
         path="/create",
-        records_data=[{"formKey": "F1", "data": {"field1": "val1"}}],
+        records_data=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"field1": "val1"}}],
         email_notify=True,
     )
 
@@ -240,7 +240,7 @@ def test_record_create_operation_sync():
     assert result == {"status": "created"}
     client.post.assert_called_once_with(
         "/create",
-        json=[{"formKey": "F1", "data": {"field1": "val1"}}],
+        json=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"field1": "val1"}}],
         headers={HEADER_EMAIL_NOTIFY: "true"},
     )
 
@@ -250,7 +250,7 @@ def test_record_create_operation_header_validation_failure():
     with pytest.raises(ClientError, match="Header value must not contain newlines"):
         RecordCreateOperation(
             path="/create",
-            records_data=[{"formKey": "F1", "data": {"field1": "val1"}}],
+            records_data=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"field1": "val1"}}],
             email_notify="test@example.com\n",
         )
 
@@ -268,13 +268,20 @@ def test_record_create_operation_schema_validation_failure():
         with pytest.raises(ClientError, match="Invalid record data"):
             RecordCreateOperation(
                 path="/create",
-                records_data=[{"formKey": "F1", "data": {"invalid": "data"}}],
+                records_data=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"invalid": "data"}}],
                 schema=schema_mock,
             )
 
 
 def test_record_create_operation_base_request_validation_without_schema():
-    """Test RecordCreateOperation rejects undeclared keys and non-dict data when schema is None."""
+    """Test RecordCreateOperation rejects empty batches, undeclared keys, and non-dict data when schema is None."""
+    with pytest.raises(ValidationError, match="at least one record"):
+        RecordCreateOperation(
+            path="/create",
+            records_data=[],
+            schema=None,
+        )
+
     with pytest.raises(ValidationError):
         RecordCreateOperation(
             path="/create",
@@ -285,7 +292,7 @@ def test_record_create_operation_base_request_validation_without_schema():
     with pytest.raises(ValidationError):
         RecordCreateOperation(
             path="/create",
-            records_data=[{"formKey": "F1", "data": "not-a-dict"}],
+            records_data=[{"formKey": "F1", "subjectKey": "SUB1", "data": "not-a-dict"}],
             schema=None,
         )
 
@@ -308,7 +315,7 @@ async def test_record_create_operation_async():
 
     operation = RecordCreateOperation(
         path="/create",
-        records_data=[{"formKey": "F1", "data": {"field1": "val1"}}],
+        records_data=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"field1": "val1"}}],
         email_notify="user@example.com",
     )
 
@@ -317,6 +324,6 @@ async def test_record_create_operation_async():
     assert result == {"status": "created"}
     client.post.assert_called_once_with(
         "/create",
-        json=[{"formKey": "F1", "data": {"field1": "val1"}}],
+        json=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"field1": "val1"}}],
         headers={HEADER_EMAIL_NOTIFY: "user@example.com"},
     )
