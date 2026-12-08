@@ -738,16 +738,25 @@ def _execute_show_state(
         validate_cli_path_segment(study_key, name="study_key")
 
     if interactive:
-        from .wizard import ensure_interactive_stdin, prompt_input
+        from imednet.spi.utils import PathTraversalValidationError, validate_path_segment
+
+        from .wizard import ensure_interactive_stdin, print_progress, prompt_input
 
         ensure_interactive_stdin(force_non_interactive=no_interactive)
-        study_input = prompt_input(
-            "Enter study key to filter (leave blank for all studies)",
-            default=study_key or "",
-        )
-        study_key = study_input if study_input else None
-        if study_key is not None:
-            validate_cli_path_segment(study_key, name="study_key")
+        while True:
+            study_input = prompt_input(
+                "Enter study key to filter (leave blank for all studies)",
+                default=study_key or "",
+            )
+            if not study_input:
+                study_key = None
+                break
+            try:
+                validate_path_segment(study_input, name="study_key")
+                study_key = study_input
+                break
+            except PathTraversalValidationError as exc:
+                print_progress(f"Validation Error: {exc}")
 
     ledger = _resolve_attr("get_state_provider")(ledger_path)
     try:

@@ -29,9 +29,10 @@ def test_api_error_str_representation():
     err2 = ApiError("Not Found", status_code=404)
     assert str(err2) == "Not Found (Status Code: 404)"
 
-    # Test with dictionary response
+    # Test with dictionary response (omits redundant Response: dump for structured error)
     err3 = ApiError({"error": "Bad Request"}, status_code=400)
-    assert str(err3) == "Bad Request (Status Code: 400, Response: {'error': 'Bad Request'})"
+    assert str(err3) == "Bad Request (Status Code: 400)"
+    assert err3.response == {"error": "Bad Request"}
 
 
 def test_top_level_error_exports_and_not_found_str():
@@ -118,7 +119,9 @@ def test_api_error_nested_validation_envelope():
     assert err.description == "Field raised validation errors"
     assert err.message == "Field raised validation errors"
     assert err.field == {"attribute": "page", "value": "XX"}
-    assert str(err).startswith("Field raised validation errors (Status Code: 400, Response:")
+    assert err.response == payload
+    assert str(err) == "Field raised validation errors (Status Code: 400, Field: page='XX')"
+    assert "Response:" not in str(err)
 
 
 @pytest.mark.parametrize(
@@ -179,7 +182,9 @@ def test_get_error_class_and_attributes_for_upstream_codes(
     assert err.description == description
     assert err.message == description
     assert err.field is None
-    assert str(err).startswith(f"{description} (Status Code: {status_code}, Response:")
+    assert err.response == payload
+    assert str(err) == f"{description} (Status Code: {status_code})"
+    assert "Response:" not in str(err)
 
 
 def test_get_error_class_metadata_status_and_fallbacks():

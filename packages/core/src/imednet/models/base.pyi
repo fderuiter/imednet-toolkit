@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Generic, Self, TypeVar
+from typing import Any, ClassVar, Generic, Self, TypeVar
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
@@ -41,6 +41,8 @@ class ImednetBaseModel(BaseModel):
     snake_case names or original API camelCase names via Field aliases.
     str_strip_whitespace trims leading and trailing whitespace from string values.
     """
+
+    _drift_detection_enabled: ClassVar[bool] = True
 
     @classmethod
     def __pydantic_init_subclass__(cls, **kwargs: Any) -> None: ...
