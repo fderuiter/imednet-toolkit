@@ -226,8 +226,16 @@ def _assert_guardrail_contract(
     )
     assert semgrep_match is not None
     semgrep_version = semgrep_match.group(1)
-    assert lint_scripts["mypy-check"] == "mypy {args:packages}"
-    assert "mypy_path" not in project["tool"]["mypy"]
+    assert (
+        lint_scripts["mypy-check"]
+        == "mypy {args:packages examples tests/typing/endpoint_contracts.py}"
+    )
+    mypy_cfg = project["tool"]["mypy"]
+    assert "mypy_path" not in mypy_cfg
+    assert mypy_cfg.get("python_version") == "3.11"
+    assert mypy_cfg.get("strict") is True
+    assert mypy_cfg.get("warn_unused_ignores") is not False
+    assert mypy_cfg.get("warn_redundant_casts") is not False
     for pkg_scoped_task in ("semgrep-check", "vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
@@ -809,6 +817,36 @@ def _mutate_widened_mypy_scope(project: dict, hooks: dict, typos_cfg: dict, pipe
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"] = "mypy {args:.}"
 
 
+def _mutate_narrowed_mypy_scope(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"] = "mypy {args:packages}"
+
+
+def _mutate_mypy_python_version_drift(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["python_version"] = "3.12"
+
+
+def _mutate_mypy_strict_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["strict"] = False
+
+
+def _mutate_mypy_warn_unused_ignores_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["warn_unused_ignores"] = False
+
+
+def _mutate_mypy_warn_redundant_casts_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["warn_redundant_casts"] = False
+
+
 def _mutate_global_mypy_path(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
     project["tool"]["mypy"]["mypy_path"] = ["packages/core/src"]
 
@@ -1207,6 +1245,11 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_package_scoped_fmt,
         _mutate_quality_all_packages_arg,
         _mutate_widened_mypy_scope,
+        _mutate_narrowed_mypy_scope,
+        _mutate_mypy_python_version_drift,
+        _mutate_mypy_strict_disabled,
+        _mutate_mypy_warn_unused_ignores_disabled,
+        _mutate_mypy_warn_redundant_casts_disabled,
         _mutate_global_mypy_path,
         _mutate_lint_shared_mypy_cache,
         _mutate_reintroduced_global_lint,
@@ -1534,3 +1577,47 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             text=True,
         )
         assert res.returncode == expected_rc
+
+
+def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert "version" not in compose
+
+    services = compose["services"]
+    for service_name, expected_cmd in (
+        ("mongodb", "mongosh"),
+        ("neo4j", "cypher-shell"),
+    ):
+        assert service_name in services, f"Missing {service_name} service in docker-compose.yml"
+        healthcheck = services[service_name].get("healthcheck")
+        assert isinstance(healthcheck, dict), (
+            f"{service_name} service must define a healthcheck block"
+        )
+        test_cmd = healthcheck.get("test")
+        assert isinstance(test_cmd, list) and test_cmd, (
+            f"{service_name} healthcheck must define a non-empty test command"
+        )
+        assert expected_cmd in " ".join(str(part) for part in test_cmd)
+        for key in ("interval", "timeout", "retries", "start_period"):
+            assert key in healthcheck, f"{service_name} healthcheck missing {key}"
+
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    sandbox_steps = pipeline["jobs"]["integration-sandbox"]["steps"]
+    sandbox_step = next(
+        s for s in sandbox_steps if s.get("name") == "Run Hermetic Integration Sandbox"
+    )
+    run_script = sandbox_step["run"]
+
+    assert "docker compose up -d --wait" in run_script
+    assert "--wait-timeout" in run_script
+    assert "sleep 15" not in run_script
+    assert "trap 'docker compose down -v' EXIT" in run_script
+    assert run_script.index("trap 'docker compose down -v' EXIT") < run_script.index(
+        "docker compose up -d --wait"
+    )
+    assert "docker compose ps" in run_script
+    assert "docker compose logs" in run_script
+    assert (
+        "IMEDNET_TEST_CONTAINERS=1 pytest "
+        "packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v"
+    ) in run_script
