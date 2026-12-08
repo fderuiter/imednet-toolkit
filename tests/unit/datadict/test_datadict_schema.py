@@ -354,6 +354,72 @@ def test_validate_reports_validation_warnings_inverted_temporal_bounds_and_itemg
     assert "VSDAT" in temp_errors
     assert "VSDAT_DMY" in temp_errors
 
+    # Coexisting hard and soft bounds validate each severity independently (softMin > hardMin is valid)
+    dual_valid_dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="VS",
+                variables=[
+                    Variable(
+                        variableName="HR",
+                        variableType="Integer",
+                        extraAttributes={
+                            "hardMin": "20",
+                            "softMin": "40",
+                            "softMax": "180",
+                            "hardMax": "260",
+                        },
+                    ),
+                    Variable(
+                        variableName="VISIT_DMY",
+                        variableType="Date DMY",
+                        extraAttributes={
+                            "hardMin": "01-01-2026",
+                            "softMin": "01-03-2026",
+                            "softMax": "01-06-2026",
+                            "hardMax": "31-12-2026",
+                        },
+                    ),
+                ],
+            )
+        ]
+    )
+    assert validate(dual_valid_dd) == []
+
+    # Inverted soft bounds are caught even when outer hard bounds are ordered
+    dual_inv_soft_dd = DataDictionary(
+        forms=[
+            Form(
+                formKey="VS",
+                variables=[
+                    Variable(
+                        variableName="HR_BAD_SOFT",
+                        variableType="Integer",
+                        extraAttributes={
+                            "hardMin": "20",
+                            "softMin": "190",
+                            "softMax": "180",
+                            "hardMax": "260",
+                        },
+                    ),
+                    Variable(
+                        variableName="VISIT_BAD_SOFT",
+                        variableType="Date DMY",
+                        extraAttributes={
+                            "hardMin": "01-01-2026",
+                            "softMin": "01-06-2026",
+                            "softMax": "01-03-2026",
+                            "hardMax": "31-12-2026",
+                        },
+                    ),
+                ],
+            )
+        ]
+    )
+    dual_inv_errors = "\n".join(validate(dual_inv_soft_dd))
+    assert "HR_BAD_SOFT" in dual_inv_errors
+    assert "VISIT_BAD_SOFT" in dual_inv_errors
+
     # Form automatically unions itemGroups variables into Form.variables, while duplicate ItemGroup/CodeList OIDs are flagged
     auto_union_form = Form(
         formKey="AE",

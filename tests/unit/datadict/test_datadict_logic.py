@@ -217,3 +217,117 @@ def test_extract_variable_constraints_and_normalize_bounds_temporal_and_severity
     assert dtm_c.max_temporal == "15-04-2026 18:45"
     assert dtm_c.min_severity == "Soft"
     assert dtm_c.max_severity == "Soft"
+
+
+def test_extract_variable_constraints_unified_range_checks_overrides_and_dual_bounds() -> None:
+    """extract_variable_constraints unifies explicit bounds, per-bound overrides, dual bounds, and ODM rangeChecks."""
+    from types import SimpleNamespace
+
+    from imednet.datadict.logic import RangeCheckConstraint, extract_variable_constraints
+    from imednet.datadict.models import Variable
+
+    # 1. Per-bound severity overrides take precedence over boundSeverity, softHard, and @HARD
+    override_var = Variable(
+        variableName="TEMP_C",
+        variableType="Float",
+        extraAttributes={
+            "minValue": "35.0",
+            "maxValue": "42.0",
+            "minBoundSeverity": "Soft",
+            "maxBoundSeverity": "Hard",
+            "boundSeverity": "Hard",
+            "softHard": "Hard",
+            "fieldAnnotation": "@HARD",
+        },
+    )
+    override_c = extract_variable_constraints(override_var)
+    assert override_c.min_value == 35.0
+    assert override_c.max_value == 42.0
+    assert override_c.min_severity == "Soft"
+    assert override_c.max_severity == "Hard"
+    assert override_c.range_checks == (
+        RangeCheckConstraint(comparator="GE", check_values=("35.0",), soft_hard="Soft"),
+        RangeCheckConstraint(comparator="LE", check_values=("42.0",), soft_hard="Hard"),
+    )
+
+    # 2. Dual hard and soft bounds on one variable are both retained in range_checks
+    dual_var = Variable(
+        variableName="SBP",
+        variableType="Integer",
+        extraAttributes={
+            "hardMin": "20",
+            "softMin": "40",
+            "softMax": "180",
+            "hardMax": "260",
+        },
+    )
+    dual_c = extract_variable_constraints(dual_var)
+    assert dual_c.min_value == 20.0
+    assert dual_c.max_value == 260.0
+    assert dual_c.min_severity == "Hard"
+    assert dual_c.max_severity == "Hard"
+    assert dual_c.range_checks == (
+        RangeCheckConstraint(comparator="GE", check_values=("20",), soft_hard="Hard"),
+        RangeCheckConstraint(comparator="GE", check_values=("40",), soft_hard="Soft"),
+        RangeCheckConstraint(comparator="LE", check_values=("260",), soft_hard="Hard"),
+        RangeCheckConstraint(comparator="LE", check_values=("180",), soft_hard="Soft"),
+    )
+
+    # 3. Merging explicit hardMax with ODM rangeChecks preserves both and deduplicates identical entries
+    merged_var = Variable(
+        variableName="LAB_VAL",
+        variableType="Float",
+        extraAttributes={
+            "hardMax": "100",
+            "rangeChecks": [
+                {
+                    "comparator": "GE",
+                    "softHard": "Soft",
+                    "checkValue": "10",
+                    "errorMessage": "Low lab value",
+                },
+                {
+                    "comparator": "LE",
+                    "softHard": "Hard",
+                    "checkValue": "100",
+                    "errorMessage": "Must be <= 100",
+                },
+            ],
+        },
+    )
+    merged_c = extract_variable_constraints(merged_var)
+    assert merged_c.range_checks == (
+        RangeCheckConstraint(
+            comparator="GE",
+            check_values=("10",),
+            soft_hard="Soft",
+            error_message="Low lab value",
+        ),
+        RangeCheckConstraint(
+            comparator="LE",
+            check_values=("100",),
+            soft_hard="Hard",
+            error_message="Must be <= 100",
+        ),
+    )
+
+    # 4. Direct attributes on a non-Variable object are read alongside extraAttributes
+    direct_var = SimpleNamespace(
+        variableName="DIRECT_DMY",
+        variableType="Date DMY",
+        hardMin="01-01-2026",
+        softMin="15-01-2026",
+        maxValue="31-12-2026",
+        maxBoundSeverity="Soft",
+        extraAttributes={},
+    )
+    direct_c = extract_variable_constraints(direct_var)
+    assert direct_c.min_temporal == "01-01-2026"
+    assert direct_c.max_temporal == "31-12-2026"
+    assert direct_c.min_severity == "Hard"
+    assert direct_c.max_severity == "Soft"
+    assert direct_c.range_checks == (
+        RangeCheckConstraint(comparator="GE", check_values=("01-01-2026",), soft_hard="Hard"),
+        RangeCheckConstraint(comparator="GE", check_values=("15-01-2026",), soft_hard="Soft"),
+        RangeCheckConstraint(comparator="LE", check_values=("31-12-2026",), soft_hard="Soft"),
+    )
