@@ -194,6 +194,83 @@ def test_workflows_extract_audit_trail_cli_bounds_chain_and_export(
     assert res_bad.exit_code == 1
     assert "Chain validation failed" in res_bad.stderr
 
+    # 4. Descending --sort queries pass --validate-chain while preserving descending caller output order
+    rev1_full = RecordRevision(
+        studyKey="STUDY_WF",
+        recordRevisionId=700,
+        recordId=44,
+        recordOid=None,
+        formKey="VS",
+        subjectKey="SUBJ-44",
+        recordRevision=1,
+        dataRevision=1,
+        recordStatus="Record Complete",
+        user="crc_user",
+        reasonForChange="Initial entry",
+        deleted=False,
+        dateCreated="01-14-2026 09:00:00",
+    )
+    descending_valid = [rev3_deleted, rev2, rev1_full]
+    for sort_expr in ("recordRevision,desc", "dateCreated,desc"):
+        extraction_wf.extract_audit_trail.return_value = list(descending_valid)
+        res_desc = runner.invoke(
+            cli.app,
+            [
+                "workflows",
+                "extract-audit-trail",
+                "STUDY_WF",
+                "--sort",
+                sort_expr,
+                "--validate-chain",
+                "--format",
+                "json",
+            ],
+        )
+        assert res_desc.exit_code == 0, res_desc.stderr
+        desc_items = json.loads(res_desc.stdout)["items"]
+        assert [item["recordRevision"] for item in desc_items] == [3, 2, 1]
+
+    desc_export = tmp_path / "audit_desc.json"
+    extraction_wf.extract_audit_trail.return_value = list(descending_valid)
+    res_desc_file = runner.invoke(
+        cli.app,
+        [
+            "workflows",
+            "extract-audit-trail",
+            "STUDY_WF",
+            "--sort",
+            "recordRevision,desc",
+            "--validate-chain",
+            "-o",
+            str(desc_export),
+        ],
+    )
+    assert res_desc_file.exit_code == 0, res_desc_file.stderr
+    assert [
+        item["recordRevision"] for item in json.loads(desc_export.read_text(encoding="utf-8"))
+    ] == [3, 2, 1]
+
+    # Tampered descending history still fails --validate-chain with exit code 1
+    extraction_wf.extract_audit_trail.return_value = [
+        rev4_resurrected,
+        rev3_deleted,
+        rev2,
+        rev1_full,
+    ]
+    res_desc_tampered = runner.invoke(
+        cli.app,
+        [
+            "workflows",
+            "extract-audit-trail",
+            "STUDY_WF",
+            "--sort",
+            "dateCreated,desc",
+            "--validate-chain",
+        ],
+    )
+    assert res_desc_tampered.exit_code == 1
+    assert "Chain validation failed" in res_desc_tampered.stderr
+
 
 def test_workflows_ingest_revisions_cli_duckdb_and_chain_guard(
     runner: _CliRunner,
