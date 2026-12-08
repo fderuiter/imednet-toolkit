@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union
+from unittest.mock import NonCallableMock
 
 from imednet.spi.models import Job
 from imednet.spi.utils import (
@@ -14,6 +16,7 @@ from imednet.spi.utils import (
     BatchSubmissionSummary,
     JobProgressHandler,
     extract_single_submitted_job,
+    parse_bool,
     poll_facade_many_async,
     poll_facade_many_sync,
     poll_facade_single_async,
@@ -32,6 +35,34 @@ _ResultT = TypeVar("_ResultT")
 _SUBJECT_ID_FIELDS = {"key": "subjectKey", "id": "subjectId", "oid": "subjectOid"}
 _SITE_ID_FIELDS = {"name": "siteName", "id": "siteId"}
 _INTERVAL_ID_FIELDS = {"name": "intervalName", "id": "intervalId"}
+SIMULATION_ORIGIN_SEGMENT = "simulation"
+
+
+def _safe_optional_attr(obj: Any, attr: str) -> Any:
+    """Read an attribute without spawning child mocks on ``NonCallableMock`` instances."""
+    if obj is None:
+        return None
+    if isinstance(obj, NonCallableMock):
+        obj_vars = vars(obj)
+        mock_children = getattr(obj, "_mock_children", {})
+        if attr not in obj_vars and attr not in mock_children:
+            return None
+    return getattr(obj, attr, None)
+
+
+def is_simulation_mode_active(sdk: Any = None) -> bool:
+    """Return True when offline simulation mode is enabled via *sdk* or environment."""
+    if sdk is not None:
+        if _safe_optional_attr(sdk, "simulation_mode") is True:
+            return True
+        for child_name in ("config", "_client", "_async_client", "sync_sdk", "_sync_sdk"):
+            child = _safe_optional_attr(sdk, child_name)
+            if child is not None and child is not sdk and is_simulation_mode_active(child):
+                return True
+    env_sim = os.environ.get("IMEDNET_SIMULATION_MODE")
+    if env_sim is not None and env_sim.strip():
+        return parse_bool(env_sim, strict=False)
+    return False
 
 
 @dataclass(frozen=True, slots=True)

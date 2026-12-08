@@ -1466,3 +1466,28 @@ def test_cached_records_loader_wal_anchor_close_and_gc_emit_no_resource_warnings
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert resource_warnings == []
+
+
+def test_cached_records_loader_isolates_simulation_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify simulation SDKs route CachedRecordsLoader to ~/.imednet/simulation/."""
+    import os
+    import stat
+
+    from imednet.sdk import ImednetSDK
+
+    sim_home = tmp_path / "sim_cache_home"
+    monkeypatch.setenv("HOME", str(sim_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: sim_home))
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    sim_sdk = ImednetSDK(simulation_mode=True)
+    with CachedRecordsLoader(sim_sdk) as loader:
+        expected_dir = sim_home / ".imednet" / "simulation"
+        assert loader.db_path == expected_dir / "records_cache.sqlite3"
+        assert loader._base_url == "simulation"
+        assert loader.db_path.exists()
+        assert not (sim_home / ".imednet" / "cache").exists()
+        if os.name == "posix":
+            assert stat.S_IMODE(expected_dir.stat().st_mode) == 0o700

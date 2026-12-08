@@ -988,3 +988,111 @@ def test_emit_json_and_display_list_masked_non_string_model_fields_emit_no_warni
     assert parsed["items"][0]["recordData"]["aeTerm"] == "***MASKED***"
     assert parsed["items"][1]["siteId"] == "***MASKED***"
     assert "***MASKED***" in table_out
+
+
+def test_imednet_package_logger_has_null_handler_and_propagates() -> None:
+    """Importing imednet attaches logging.NullHandler() while keeping propagate=True."""
+    import logging
+
+    import imednet  # noqa: F401
+
+    pkg_logger = logging.getLogger("imednet")
+    assert any(isinstance(h, logging.NullHandler) for h in pkg_logger.handlers)
+    assert pkg_logger.propagate is True
+
+
+def test_console_tracks_active_status_and_print_error_clears_before_printing() -> None:
+    """print_error stops and clears an active interactive Status spinner on console before writing."""
+    from imednet.cli.utils.output import console as shared_console
+
+    class _FakeTTYStream(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    fake_stderr = _FakeTTYStream()
+    with patch.object(shared_console, "_stream", fake_stderr):
+        with shared_console.status("Fetching jobs...", refresh_per_second=50.0) as status:
+            assert shared_console.active_status is status
+            time.sleep(0.05)
+            print_error("API Error: Not found (Status Code: 404)", file=fake_stderr)
+            assert shared_console.active_status is None
+            after_print = fake_stderr.getvalue()
+        after_exit = fake_stderr.getvalue()
+
+    # print_error cleared the spinner and restored cursor BEFORE printing the error,
+    # and __exit__ did not emit a redundant clear sequence after the error line.
+    err_pos = after_print.rfind("API Error: Not found (Status Code: 404)")
+    assert err_pos > 0
+    assert "\r\033[K\033[?25h" in after_print[:err_pos]
+    assert after_exit == after_print
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("os"), "openpty"),
+    reason="PTY test requires POSIX os.openpty",
+)
+def test_pty_failing_cli_command_clears_spinner_and_suppresses_unconfigured_http_logs() -> None:
+    """Failing CLI command on a real PTY clears spinner and emits zero bare http_request logs."""
+    import os
+    import select
+    import subprocess
+    import sys
+
+    script = (
+        "import httpx\n"
+        "from unittest.mock import patch\n"
+        "from imednet.cli import app\n"
+        "from imednet.sdk import ImednetSDK\n"
+        "def handler(req: httpx.Request) -> httpx.Response:\n"
+        "    return httpx.Response(\n"
+        "        404,\n"
+        "        json={'metadata': {'status': 'NOT_FOUND', 'error': {'code': '404', 'description': 'Job not found'}}},\n"
+        "        request=req,\n"
+        "    )\n"
+        "sdk = ImednetSDK(api_key='k', security_key='s', transport=httpx.MockTransport(handler))\n"
+        "with patch('imednet.cli.utils.context.get_sdk', return_value=sdk):\n"
+        "    app(['jobs', 'status', 'STUDY', 'BATCH-404'])\n"
+    )
+    master_fd, slave_fd = os.openpty()
+    try:
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env.pop("IMEDNET_NON_INTERACTIVE", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=slave_fd,
+            stdout=subprocess.PIPE,
+            stderr=slave_fd,
+            env=env,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+
+        chunks: list[bytes] = []
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master_fd], [], [], 0.2)
+            if ready:
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            elif proc.poll() is not None:
+                break
+        stdout_bytes, _ = proc.communicate(timeout=5)
+        raw_stderr = b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        if slave_fd != -1:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+    assert proc.returncode == 1
+    assert stdout_bytes == b""
+    assert "http_request" not in raw_stderr
+    assert "Request failed after retries" not in raw_stderr
+    assert "Response:" not in raw_stderr
+    assert "Job not found" in raw_stderr
+    assert "\033[?25h" in raw_stderr

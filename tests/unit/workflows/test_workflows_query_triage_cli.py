@@ -69,6 +69,7 @@ def test_workflows_queries_counts_and_list_match_workflow_simulation(
     payload = json.loads(out)
     assert payload["resource"] == "query_counts"
     counts_item = payload["items"][0]
+    assert counts_item["studyKey"] == "DEMO-STUDY"
     for status_name in ("OPEN", "ANSWERED", "CLOSED", "CANCELLED"):
         assert counts_item[status_name] == expected_counts[status_name]
     assert counts_item["OPEN"] == 2
@@ -206,10 +207,19 @@ def test_workflows_triage_end_to_end_lifecycle_and_invalid_transitions(
     assert code_sync == 0, err_sync
     sync_payload = json.loads(out_sync)
     assert sync_payload["count"] == 2
-    assert {item["item_id"] for item in sync_payload["items"]} == {
+    assert {item["itemId"] for item in sync_payload["items"]} == {
         "DEMO-STUDY:701",
         "DEMO-STUDY:702",
     }
+    by_id = {item["itemId"]: item for item in sync_payload["items"]}
+    assert by_id["DEMO-STUDY:701"]["studyKey"] == "DEMO-STUDY"
+    assert by_id["DEMO-STUDY:701"]["subjectKey"] == "SUBJ-001"
+    assert by_id["DEMO-STUDY:701"]["recordId"] == 601
+    assert by_id["DEMO-STUDY:701"]["variable"] == "V_AGE"
+    assert by_id["DEMO-STUDY:701"]["queryType"] == "record"
+    assert "demographic" in by_id["DEMO-STUDY:701"]["description"].lower()
+    assert by_id["DEMO-STUDY:701"]["annotations"][0]["annotationId"] == "comment-1"
+    assert by_id["DEMO-STUDY:701"]["annotations"][0]["userId"] == "verifier"
 
     if os.name == "posix":
         assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
@@ -231,6 +241,7 @@ def test_workflows_triage_end_to_end_lifecycle_and_invalid_transitions(
     )
     assert code_counts == 0, err_counts
     counts_item = json.loads(out_counts)["items"][0]
+    assert counts_item["studyKey"] == "DEMO-STUDY"
     assert counts_item["NEW"] == 2
     assert counts_item["UNDER_REVIEW"] == 0
     assert counts_item["RESOLVED"] == 0
@@ -315,7 +326,7 @@ def test_workflows_triage_end_to_end_lifecycle_and_invalid_transitions(
         ],
     )
     assert code_list == 0, err_list
-    assert [it["item_id"] for it in json.loads(out_list)["items"]] == ["DEMO-STUDY:701"]
+    assert [it["itemId"] for it in json.loads(out_list)["items"]] == ["DEMO-STUDY:701"]
 
     code_list_tbl, out_list_tbl, err_list_tbl = _run_wf_cli(
         capsys,
@@ -332,6 +343,10 @@ def test_workflows_triage_end_to_end_lifecycle_and_invalid_transitions(
     )
     assert code_list_tbl == 0, err_list_tbl
     assert "DEMO-STUDY:701" in out_list_tbl
+    assert "SUBJ-001" in out_list_tbl
+    assert "601" in out_list_tbl
+    assert "V_AGE" in out_list_tbl
+    assert "Please verify demographic details." in out_list_tbl
 
     # 5. Transition NEW -> UNDER_REVIEW -> RESOLVED (including default actor fallback via --item-id)
     code_ur, _, err_ur = _run_wf_cli(
@@ -428,7 +443,7 @@ def test_workflows_triage_end_to_end_lifecycle_and_invalid_transitions(
     assert code_hist == 0, err_hist
     hist_items = json.loads(out_hist)["items"]
     assert len(hist_items) == 2
-    assert [(h["from_status"], h["to_status"]) for h in hist_items] == [
+    assert [(h["fromStatus"], h["toStatus"]) for h in hist_items] == [
         ("NEW", "UNDER_REVIEW"),
         ("UNDER_REVIEW", "RESOLVED"),
     ]
@@ -464,15 +479,24 @@ def test_workflows_triage_default_origin_partitioned_store_and_path_validation(
     assert "DEMO-STUDY:701" in out_sync
 
     home_imednet = tmp_path / "home" / ".imednet"
-    sqlite_files = list(home_imednet.rglob("triage.sqlite3"))
-    assert len(sqlite_files) == 1
+    sim_db = home_imednet / "simulation" / "triage.sqlite3"
+    assert sim_db.is_file()
+    assert not (home_imednet / "edc.prod.imednetapi.com").exists()
     if os.name == "posix":
-        assert stat.S_IMODE(sqlite_files[0].parent.stat().st_mode) == 0o700
-        assert stat.S_IMODE(sqlite_files[0].stat().st_mode) == 0o600
+        assert stat.S_IMODE(sim_db.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(sim_db.stat().st_mode) == 0o600
+
+    # Live triage list does not see simulation items; --simulation sees them
+    code_live_list, out_live_list, err_live_list = _run_wf_cli(
+        capsys,
+        ["workflows", "triage", "list", "DEMO-STUDY", "--format", "json"],
+    )
+    assert code_live_list == 0, err_live_list
+    assert json.loads(out_live_list)["count"] == 0
 
     code_list, out_list, err_list = _run_wf_cli(
         capsys,
-        ["workflows", "triage", "list", "DEMO-STUDY", "--format", "json"],
+        ["workflows", "triage", "list", "DEMO-STUDY", "--simulation", "--format", "json"],
     )
     assert code_list == 0, err_list
     assert json.loads(out_list)["count"] == 2
@@ -590,7 +614,7 @@ def test_workflows_cli_explicit_db_path_contextual_scalars_and_mixed_or_prefligh
         ],
     )
     assert code_list == 0, err_list
-    assert {it["item_id"] for it in json.loads(out_list)["items"]} == {
+    assert {it["itemId"] for it in json.loads(out_list)["items"]} == {
         "DEMO-STUDY:701",
         "DEMO-STUDY:702",
     }
@@ -696,3 +720,195 @@ def test_workflows_cli_explicit_db_path_contextual_scalars_and_mixed_or_prefligh
         assert out_or == ""
         assert "Cannot combine client-side 'status' filter" in err_or
         assert not sdk_called
+
+
+def test_workflows_triage_simulation_parity_annotate_assign_status_and_grid_details(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --simulation parity across all triage subcommands, triage annotate, assign --status, and grid details."""
+    from imednet.cli.utils.grid import extract_item_details
+
+    home_imednet = tmp_path / "home" / ".imednet"
+    code_sync, _, err_sync = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "sync",
+            "DEMO-STUDY",
+            "--unresolved",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_sync == 0, err_sync
+    assert (home_imednet / "simulation" / "triage.sqlite3").is_file()
+    assert not (home_imednet / "edc.prod.imednetapi.com").exists()
+
+    # assign --status UNDER_REVIEW logs transition history
+    code_assign, out_assign, err_assign = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "assign",
+            "DEMO-STUDY:701",
+            "cdm_reviewer_1",
+            "--status",
+            "UNDER_REVIEW",
+            "--comment",
+            "Reviewing V_AGE demographic details",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_assign == 0, err_assign
+    assigned = json.loads(out_assign)["items"][0]
+    assert assigned["assignee"] == "cdm_reviewer_1"
+    assert assigned["status"] == "UNDER_REVIEW"
+    assert len(assigned["history"]) == 1
+    assert assigned["history"][0]["fromStatus"] == "NEW"
+    assert assigned["history"][0]["toStatus"] == "UNDER_REVIEW"
+    assert assigned["history"][0]["userId"] == "cdm_reviewer_1"
+
+    # triage annotate appends a PHI-scrubbed note without reassigning ownership
+    code_ann, out_ann, err_ann = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "annotate",
+            "DEMO-STUDY:701",
+            "--comment",
+            "Verified source for patient_name=Jane_Doe ssn=123-45-6789",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_ann == 0, err_ann
+    annotated = json.loads(out_ann)["items"][0]
+    assert annotated["assignee"] == "cdm_reviewer_1"
+    assert annotated["status"] == "UNDER_REVIEW"
+    assert "Jane_Doe" not in json.dumps(annotated)
+    assert "123-45-6789" not in json.dumps(annotated)
+    assert any("Verified source" in a["comment"] for a in annotated["annotations"])
+
+    # counts, resolve, history all work with --simulation without creating live store
+    code_counts, out_counts, err_counts = _run_wf_cli(
+        capsys,
+        ["workflows", "triage", "counts", "DEMO-STUDY", "--simulation", "--format", "json"],
+    )
+    assert code_counts == 0, err_counts
+    counts_row = json.loads(out_counts)["items"][0]
+    assert counts_row["studyKey"] == "DEMO-STUDY"
+    assert counts_row["UNDER_REVIEW"] == 1
+    assert counts_row["NEW"] == 1
+
+    code_res, _, err_res = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "triage",
+            "resolve",
+            "DEMO-STUDY:701",
+            "--user",
+            "cdm_reviewer_1",
+            "--comment",
+            "Confirmed V_AGE",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_res == 0, err_res
+
+    code_hist, out_hist, err_hist = _run_wf_cli(
+        capsys,
+        ["workflows", "triage", "history", "DEMO-STUDY:701", "--simulation", "--format", "json"],
+    )
+    assert code_hist == 0, err_hist
+    assert len(json.loads(out_hist)["items"]) == 2
+    assert not (home_imednet / "edc.prod.imednetapi.com").exists()
+
+    # InteractiveDataGrid side panel detail extraction exposes all clinical Query context fields
+    sim_store = TriageStore(home_imednet / "simulation" / "triage.sqlite3")
+    item_701 = sim_store.get_triage_item("DEMO-STUDY:701")
+    assert item_701 is not None
+    meta, _ = extract_item_details(item_701)
+    assert meta["subject_key"] == "SUBJ-001"
+    assert meta["record_id"] == 601
+    assert meta["variable"] == "V_AGE"
+    assert meta["query_type"] == "record"
+    assert meta["description"] == "Please verify demographic details."
+
+
+def test_workflows_queries_list_pagination_sort_and_bare_groups_exit_zero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify workflows queries list --limit/--all/--sort and exit code 0 on bare queries/triage/uat groups."""
+    code_lim, out_lim, err_lim = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "queries",
+            "list",
+            "DEMO-STUDY",
+            "--limit",
+            "1",
+            "--sort",
+            "annotationId,asc",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_lim == 0, err_lim
+    lim_payload = json.loads(out_lim)
+    assert lim_payload["count"] == 1
+
+    code_all, out_all, err_all = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "queries",
+            "list",
+            "DEMO-STUDY",
+            "--all",
+            "--sort",
+            "annotationId,desc",
+            "--simulation",
+            "--format",
+            "json",
+        ],
+    )
+    assert code_all == 0, err_all
+    assert json.loads(out_all)["count"] == 2
+
+    code_conflict, _, err_conflict = _run_wf_cli(
+        capsys,
+        [
+            "workflows",
+            "queries",
+            "list",
+            "DEMO-STUDY",
+            "--limit",
+            "1",
+            "--all",
+            "--simulation",
+        ],
+    )
+    assert code_conflict == 1
+    assert "Cannot combine --limit and --all" in err_conflict
+
+    for bare_group in (
+        ["workflows", "queries"],
+        ["workflows", "triage"],
+        ["workflows", "uat"],
+    ):
+        code_bare, out_bare, err_bare = _run_wf_cli(capsys, bare_group)
+        assert code_bare == 0, f"Expected exit 0 for {bare_group}, got {code_bare}: {err_bare}"
+        assert "usage:" in out_bare.lower()

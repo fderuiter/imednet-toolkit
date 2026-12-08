@@ -1274,9 +1274,262 @@ def _extract_pip_install_specs(cmd_text: str) -> list[tuple[str, list[str]]]:
     return specs
 
 
+def _join_shell_continuations(block_lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Join backslash-continued shell lines while preserving the starting line number."""
+    logical_cmds: list[tuple[int, str]] = []
+    acc_line = ""
+    acc_start = block_lines[0][0] if block_lines else 1
+    for cmd_lineno, raw_cmd in block_lines:
+        stripped = raw_cmd.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not acc_line:
+            acc_start = cmd_lineno
+        if stripped.endswith("\\"):
+            acc_line += stripped[:-1] + " "
+        else:
+            acc_line += stripped
+            logical_cmds.append((acc_start, acc_line))
+            acc_line = ""
+    if acc_line:
+        logical_cmds.append((acc_start, acc_line))
+    return logical_cmds
+
+
+def _validate_pypi_install_specs(
+    specs: list[tuple[str, list[str]]],
+    *,
+    file_path: Path,
+    lineno: int,
+    context_label: str,
+    workspace_pkgs: set[str],
+    published_extras: dict[str, set[str]],
+    latest_tag_names: dict[str, str],
+) -> tuple[int, bool]:
+    """Validate extracted pip install specs against published workspace tags."""
+    checked = 0
+    has_errors = False
+    for pkg_norm, extras in specs:
+        if pkg_norm not in workspace_pkgs:
+            continue
+        checked += 1
+        if pkg_norm not in published_extras:
+            print(
+                f"Error: Unpublished workspace package '{pkg_norm}' in {context_label} "
+                f"at {file_path}:{lineno} (no '{pkg_norm}-v*' git tag exists)."
+            )
+            has_errors = True
+            continue
+        allowed_extras = published_extras[pkg_norm]
+        for extra in extras:
+            if extra not in allowed_extras:
+                print(
+                    f"Error: Unreleased extra '{pkg_norm}[{extra}]' in {context_label} "
+                    f"at {file_path}:{lineno} (latest tag {latest_tag_names[pkg_norm]} "
+                    f"declares extras: {sorted(allowed_extras)})."
+                )
+                has_errors = True
+    return checked, has_errors
+
+
+def _check_markdown_pypi_installs(
+    md_path: Path,
+    *,
+    workspace_pkgs: set[str],
+    published_extras: dict[str, set[str]],
+    latest_tag_names: dict[str, str],
+) -> tuple[int, bool]:
+    """Scan a Markdown file for PyPI install commands outside source-checkout sections."""
+    lines = md_path.read_text(encoding="utf-8").splitlines()
+    heading_stack: dict[int, str] = {}
+    checked_specs = 0
+    has_errors = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        heading_match = _MD_HEADING_RE.match(line)
+        if heading_match:
+            level = len(heading_match.group(1))
+            for existing_lvl in [lvl for lvl in heading_stack if lvl >= level]:
+                del heading_stack[existing_lvl]
+            heading_stack[level] = heading_match.group(2).strip().lower()
+            i += 1
+            continue
+
+        in_source_section = any(
+            any(keyword in heading_text for keyword in _SOURCE_SECTION_KEYWORDS)
+            for heading_text in heading_stack.values()
+        )
+
+        if re.match(r"^\s*```(?:bash|sh|shell|console|zsh)?\s*$", line):
+            fence_start = i + 2
+            i += 1
+            block_lines: list[tuple[int, str]] = []
+            while i < n and not re.match(r"^\s*```\s*$", lines[i]):
+                block_lines.append((fence_start + len(block_lines), lines[i]))
+                i += 1
+            i += 1
+            if in_source_section:
+                continue
+
+            for cmd_lineno, cmd_str in _join_shell_continuations(block_lines):
+                checked, err = _validate_pypi_install_specs(
+                    _extract_pip_install_specs(cmd_str),
+                    file_path=md_path,
+                    lineno=cmd_lineno,
+                    context_label="PyPI install block",
+                    workspace_pkgs=workspace_pkgs,
+                    published_extras=published_extras,
+                    latest_tag_names=latest_tag_names,
+                )
+                checked_specs += checked
+                has_errors = has_errors or err
+            continue
+
+        if not in_source_section:
+            for inline_match in _INLINE_CODE_SPAN_RE.finditer(line):
+                inline_code = inline_match.group(1)
+                if "pip install" not in inline_code:
+                    continue
+                checked, err = _validate_pypi_install_specs(
+                    _extract_pip_install_specs(inline_code),
+                    file_path=md_path,
+                    lineno=i + 1,
+                    context_label="inline PyPI install",
+                    workspace_pkgs=workspace_pkgs,
+                    published_extras=published_extras,
+                    latest_tag_names=latest_tag_names,
+                )
+                checked_specs += checked
+                has_errors = has_errors or err
+        i += 1
+    return checked_specs, has_errors
+
+
+_RST_SHELL_CODE_BLOCK_RE = re.compile(
+    r"^(\s*)\.\.\s+(?:code-block|code)::\s*(?:bash|sh|shell|console|zsh)?\s*$"
+)
+_RST_INLINE_CODE_SPAN_RE = re.compile(r"``([^`]+)``")
+
+
+def _check_rst_pypi_installs(
+    rst_path: Path,
+    *,
+    workspace_pkgs: set[str],
+    published_extras: dict[str, set[str]],
+    latest_tag_names: dict[str, str],
+) -> tuple[int, bool]:
+    """Scan an RST file for PyPI install commands in shell code blocks and inline code."""
+    lines = rst_path.read_text(encoding="utf-8").splitlines()
+    checked_specs = 0
+    has_errors = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        block_match = _RST_SHELL_CODE_BLOCK_RE.match(line)
+        if block_match:
+            directive_indent = len(block_match.group(1))
+            i += 1
+            # Skip directive options (e.g. :caption:) and blank lines before body
+            while i < n and (
+                not lines[i].strip()
+                or (
+                    len(lines[i]) - len(lines[i].lstrip()) > directive_indent
+                    and lines[i].lstrip().startswith(":")
+                )
+            ):
+                i += 1
+            block_lines: list[tuple[int, str]] = []
+            while i < n:
+                if not lines[i].strip():
+                    block_lines.append((i + 1, ""))
+                    i += 1
+                    continue
+                line_indent = len(lines[i]) - len(lines[i].lstrip())
+                if line_indent <= directive_indent:
+                    break
+                block_lines.append((i + 1, lines[i]))
+                i += 1
+            for cmd_lineno, cmd_str in _join_shell_continuations(block_lines):
+                checked, err = _validate_pypi_install_specs(
+                    _extract_pip_install_specs(cmd_str),
+                    file_path=rst_path,
+                    lineno=cmd_lineno,
+                    context_label="Sphinx PyPI install block",
+                    workspace_pkgs=workspace_pkgs,
+                    published_extras=published_extras,
+                    latest_tag_names=latest_tag_names,
+                )
+                checked_specs += checked
+                has_errors = has_errors or err
+            continue
+
+        for inline_match in _RST_INLINE_CODE_SPAN_RE.finditer(line):
+            inline_code = inline_match.group(1)
+            if "pip install" not in inline_code:
+                continue
+            checked, err = _validate_pypi_install_specs(
+                _extract_pip_install_specs(inline_code),
+                file_path=rst_path,
+                lineno=i + 1,
+                context_label="inline Sphinx PyPI install",
+                workspace_pkgs=workspace_pkgs,
+                published_extras=published_extras,
+                latest_tag_names=latest_tag_names,
+            )
+            checked_specs += checked
+            has_errors = has_errors or err
+        i += 1
+    return checked_specs, has_errors
+
+
+def _check_tui_stub_pypi_installs(
+    cli_init_path: Path,
+    *,
+    workspace_pkgs: set[str],
+    published_extras: dict[str, set[str]],
+    latest_tag_names: dict[str, str],
+) -> tuple[int, bool]:
+    """Scan ``tui_stub`` string literals in ``imednet/cli/__init__.py`` for untagged PyPI installs."""
+    try:
+        source = cli_init_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(cli_init_path))
+    except Exception as exc:
+        print(f"Error: Failed to parse {cli_init_path}: {exc}")
+        return 0, True
+
+    checked_specs = 0
+    has_errors = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "tui_stub":
+            for child in ast.walk(node):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    if "pip install" not in child.value:
+                        continue
+                    for cmd_line in child.value.splitlines():
+                        if "pip install" not in cmd_line:
+                            continue
+                        checked, err = _validate_pypi_install_specs(
+                            _extract_pip_install_specs(cmd_line),
+                            file_path=cli_init_path,
+                            lineno=child.lineno,
+                            context_label="tui_stub fallback guidance",
+                            workspace_pkgs=workspace_pkgs,
+                            published_extras=published_extras,
+                            latest_tag_names=latest_tag_names,
+                        )
+                        checked_specs += checked
+                        has_errors = has_errors or err
+    return checked_specs, has_errors
+
+
 def check_pypi_install_tags(repo_root: Path | None = None) -> bool:
-    """Verify PyPI install blocks in READMEs advertise only packages and extras in latest <package>-v* tags."""
-    print("Checking README PyPI install commands against published <package>-v* git tags...")
+    """Verify PyPI install commands in READMEs, docs/, and tui_stub advertise only published <package>-v* tags."""
+    print(
+        "Checking README, docs, and tui_stub PyPI install commands against published <package>-v* git tags..."
+    )
     root = repo_root or REPO_ROOT
     if not (root / "packages").is_dir():
         print(f"Error: Path {root / 'packages'} not found.")
@@ -1289,122 +1542,68 @@ def check_pypi_install_tags(repo_root: Path | None = None) -> bool:
         print(f"Error: No workspace packages found under {root / 'packages'}.")
         return True
 
-    readme_files: list[Path] = []
+    md_files: list[Path] = []
     root_readme = root / "README.md"
     if root_readme.is_file():
-        readme_files.append(root_readme)
+        md_files.append(root_readme)
     packages_dir = root / "packages"
     if packages_dir.is_dir():
-        readme_files.extend(sorted(packages_dir.glob("*/README.md")))
+        md_files.extend(sorted(packages_dir.glob("*/README.md")))
+
+    rst_files: list[Path] = []
+    docs_dir = root / "docs"
+    if docs_dir.is_dir():
+        for doc_md in sorted(docs_dir.rglob("*.md")):
+            if "superpowers" not in doc_md.relative_to(docs_dir).parts:
+                md_files.append(doc_md)
+        for doc_rst in sorted(docs_dir.rglob("*.rst")):
+            if "superpowers" not in doc_rst.relative_to(docs_dir).parts:
+                rst_files.append(doc_rst)
 
     has_errors = False
     checked_specs = 0
 
-    for readme_path in readme_files:
-        lines = readme_path.read_text(encoding="utf-8").splitlines()
-        heading_stack: dict[int, str] = {}
-        i = 0
-        n = len(lines)
-        while i < n:
-            line = lines[i]
-            heading_match = _MD_HEADING_RE.match(line)
-            if heading_match:
-                level = len(heading_match.group(1))
-                for existing_lvl in [lvl for lvl in heading_stack if lvl >= level]:
-                    del heading_stack[existing_lvl]
-                heading_stack[level] = heading_match.group(2).strip().lower()
-                i += 1
-                continue
+    docs_workspace_pkgs = workspace_pkgs & {"imednet", "imednet-tui"}
 
-            in_source_section = any(
-                any(keyword in heading_text for keyword in _SOURCE_SECTION_KEYWORDS)
-                for heading_text in heading_stack.values()
-            )
+    for md_path in md_files:
+        target_pkgs = (
+            docs_workspace_pkgs
+            if docs_dir.is_dir() and md_path.is_relative_to(docs_dir)
+            else workspace_pkgs
+        )
+        checked, err = _check_markdown_pypi_installs(
+            md_path,
+            workspace_pkgs=target_pkgs,
+            published_extras=published_extras,
+            latest_tag_names=latest_tag_names,
+        )
+        checked_specs += checked
+        has_errors = has_errors or err
 
-            if re.match(r"^\s*```(?:bash|sh|shell|console|zsh)?\s*$", line):
-                fence_start = i + 2
-                i += 1
-                block_lines: list[tuple[int, str]] = []
-                while i < n and not re.match(r"^\s*```\s*$", lines[i]):
-                    block_lines.append((fence_start + len(block_lines), lines[i]))
-                    i += 1
-                i += 1
-                if in_source_section:
-                    continue
+    for rst_path in rst_files:
+        checked, err = _check_rst_pypi_installs(
+            rst_path,
+            workspace_pkgs=docs_workspace_pkgs,
+            published_extras=published_extras,
+            latest_tag_names=latest_tag_names,
+        )
+        checked_specs += checked
+        has_errors = has_errors or err
 
-                # Join line continuations inside shell block
-                logical_cmds: list[tuple[int, str]] = []
-                acc_line = ""
-                acc_start = fence_start
-                for cmd_lineno, raw_cmd in block_lines:
-                    stripped = raw_cmd.strip()
-                    if not stripped or stripped.startswith("#"):
-                        continue
-                    if not acc_line:
-                        acc_start = cmd_lineno
-                    if stripped.endswith("\\"):
-                        acc_line += stripped[:-1] + " "
-                    else:
-                        acc_line += stripped
-                        logical_cmds.append((acc_start, acc_line))
-                        acc_line = ""
-                if acc_line:
-                    logical_cmds.append((acc_start, acc_line))
-
-                for cmd_lineno, cmd_str in logical_cmds:
-                    for pkg_norm, extras in _extract_pip_install_specs(cmd_str):
-                        if pkg_norm not in workspace_pkgs:
-                            continue
-                        checked_specs += 1
-                        if pkg_norm not in published_extras:
-                            print(
-                                f"Error: Unpublished workspace package '{pkg_norm}' in PyPI install block "
-                                f"at {readme_path}:{cmd_lineno} (no '{pkg_norm}-v*' git tag exists; "
-                                "move to a Source Checkout section)."
-                            )
-                            has_errors = True
-                            continue
-                        allowed_extras = published_extras[pkg_norm]
-                        for extra in extras:
-                            if extra not in allowed_extras:
-                                print(
-                                    f"Error: Unreleased extra '{pkg_norm}[{extra}]' in PyPI install block "
-                                    f"at {readme_path}:{cmd_lineno} (latest tag {latest_tag_names[pkg_norm]} "
-                                    f"declares extras: {sorted(allowed_extras)})."
-                                )
-                                has_errors = True
-                continue
-
-            if not in_source_section:
-                for inline_match in _INLINE_CODE_SPAN_RE.finditer(line):
-                    inline_code = inline_match.group(1)
-                    if "pip install" not in inline_code:
-                        continue
-                    for pkg_norm, extras in _extract_pip_install_specs(inline_code):
-                        if pkg_norm not in workspace_pkgs:
-                            continue
-                        checked_specs += 1
-                        if pkg_norm not in published_extras:
-                            print(
-                                f"Error: Unpublished workspace package '{pkg_norm}' in inline PyPI install "
-                                f"at {readme_path}:{i + 1} (no '{pkg_norm}-v*' git tag exists)."
-                            )
-                            has_errors = True
-                            continue
-                        allowed_extras = published_extras[pkg_norm]
-                        for extra in extras:
-                            if extra not in allowed_extras:
-                                print(
-                                    f"Error: Unreleased extra '{pkg_norm}[{extra}]' in inline PyPI install "
-                                    f"at {readme_path}:{i + 1} (latest tag {latest_tag_names[pkg_norm]} "
-                                    f"declares extras: {sorted(allowed_extras)})."
-                                )
-                                has_errors = True
-            i += 1
+    cli_init_path = root / "packages" / "core" / "src" / "imednet" / "cli" / "__init__.py"
+    if cli_init_path.is_file():
+        checked, err = _check_tui_stub_pypi_installs(
+            cli_init_path,
+            workspace_pkgs=docs_workspace_pkgs,
+            published_extras=published_extras,
+            latest_tag_names=latest_tag_names,
+        )
+        checked_specs += checked
+        has_errors = has_errors or err
 
     if not has_errors:
         print(
-            f"README PyPI install tag check passed ({checked_specs} published package/extra spec(s) verified)."
+            f"PyPI install tag check passed ({checked_specs} published package/extra spec(s) verified)."
         )
     return has_errors
 
