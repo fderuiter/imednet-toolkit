@@ -499,6 +499,15 @@ def test_navigation_keyboard_css_and_controller_contracts() -> None:
     assert '"Tab"' in nav_js and "shiftKey" in nav_js
     assert "window." not in nav_js
 
+    # 5. Search page (search.html) heading injection & p.search-summary polite status live region
+    assert "initSearchPageAccessibility" in nav_js
+    assert "search-results" in nav_js
+    assert "p.search-summary" in nav_js
+    assert 'setAttribute("role", "status")' in nav_js
+    assert 'setAttribute("aria-live", "polite")' in nav_js
+    assert 'setAttribute("aria-atomic", "true")' in nav_js
+    assert "data-search-a11y-upgraded" in nav_js
+
 
 @pytest.mark.unit
 def test_headerlink_and_viewcode_css_contracts() -> None:
@@ -2850,6 +2859,276 @@ def test_scroll_padding_reduced_motion_and_back_to_top_focus_transfer() -> None:
             "focusCalls": [{"preventScroll": True}],
         }
         assert payload["presetRes"]["startupTabindex"] == "0"
+
+
+@pytest.mark.unit
+def test_search_page_heading_and_live_status_navigation_js() -> None:
+    """Verify navigation.js injects <h1>Search</h1> and upgrades p.search-summary on search.html."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available for navigation.js vm verification")
+
+    js_probe = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/navigation.js"))}, "utf8");
+
+    function createNode(tagName, classes = []) {{
+        const attrs = {{}};
+        const children = [];
+        const node = {{
+            tagName: tagName.toUpperCase(),
+            classList: new Set(classes),
+            attrs,
+            children,
+            parentNode: null,
+            textContent: "",
+            hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+            getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+            appendChild: (child) => {{
+                child.parentNode = node;
+                children.push(child);
+                return child;
+            }},
+            insertBefore: (newNode, refNode) => {{
+                newNode.parentNode = node;
+                const idx = children.indexOf(refNode);
+                if (idx >= 0) {{
+                    children.splice(idx, 0, newNode);
+                }} else {{
+                    children.push(newNode);
+                }}
+                return newNode;
+            }},
+            querySelector: (sel) => {{
+                if (sel === "h1") {{
+                    return children.find((c) => c.tagName === "H1") || null;
+                }}
+                return null;
+            }},
+            querySelectorAll: (sel) => {{
+                if (sel === "p.search-summary") {{
+                    const out = [];
+                    const walk = (n) => {{
+                        for (const c of n.children) {{
+                            if (c.tagName === "P" && c.classList.has("search-summary")) {{
+                                out.push(c);
+                            }}
+                            walk(c);
+                        }}
+                    }};
+                    walk(node);
+                    return out;
+                }}
+                return [];
+            }}
+        }};
+        return node;
+    }}
+
+    function runSearchScenario({{
+        isSearchPage = true,
+        presetH1Text = null,
+        preExistingSummaryText = null,
+        runTwice = false
+    }}) {{
+        const mainEl = createNode("article");
+        mainEl.id = "furo-main-content";
+
+        if (presetH1Text !== null) {{
+            const existingH1 = createNode("h1");
+            existingH1.textContent = presetH1Text;
+            mainEl.appendChild(existingH1);
+        }}
+
+        let searchResults = null;
+        let preSummary = null;
+        if (isSearchPage) {{
+            searchResults = createNode("div");
+            searchResults.id = "search-results";
+            mainEl.appendChild(searchResults);
+            if (preExistingSummaryText !== null) {{
+                preSummary = createNode("p", ["search-summary"]);
+                preSummary.textContent = preExistingSummaryText;
+                searchResults.appendChild(preSummary);
+            }}
+        }}
+
+        const observers = [];
+        const scheduledTimers = [];
+
+        class FakeMutationObserver {{
+            constructor(cb) {{
+                this.cb = cb;
+                this.observed = [];
+                observers.push(this);
+            }}
+            observe(target, opts) {{
+                this.observed.push({{ targetId: target.id, opts }});
+            }}
+            trigger() {{
+                this.cb([]);
+            }}
+        }}
+
+        const doc = {{
+            readyState: "complete",
+            getElementById: (id) => {{
+                if (id === "furo-main-content") return mainEl;
+                if (id === "search-results") return searchResults;
+                return null;
+            }},
+            querySelector: (sel) => {{
+                if (sel === "#furo-main-content h1") return mainEl.querySelector("h1");
+                if (sel === "#search-results") return searchResults;
+                if (sel === "#furo-main-content") return mainEl;
+                return null;
+            }},
+            querySelectorAll: () => [],
+            createElement: (tag) => createNode(tag),
+            addEventListener: () => {{}},
+            body: createNode("body")
+        }};
+
+        const sandbox = {{
+            document: doc,
+            MutationObserver: FakeMutationObserver,
+            setTimeout: (fn, delay) => {{
+                scheduledTimers.push({{ fn, delay }});
+                return scheduledTimers.length;
+            }},
+            console
+        }};
+        sandbox.globalThis = sandbox;
+
+        vm.runInNewContext(source, sandbox);
+        if (runTwice) {{
+            vm.runInNewContext(source, sandbox);
+        }}
+
+        const immediatePreSummaryText = preSummary ? preSummary.textContent : null;
+        const timerCountAfterInit = scheduledTimers.length;
+        while (scheduledTimers.length > 0) {{
+            const next = scheduledTimers.shift();
+            next.fn();
+        }}
+        const restoredPreSummaryText = preSummary ? preSummary.textContent : null;
+
+        // Simulate Sphinx searchtools.js dynamically inserting h2, p.search-summary, and ul.search
+        let dynamicH2Attrs = null;
+        let dynamicSummaryAttrs = null;
+        let dynamicListAttrs = null;
+        let timerCountAfterMutation = 0;
+        if (searchResults && preExistingSummaryText === null) {{
+            const h2 = createNode("h2");
+            h2.textContent = "Searching";
+            const summary = createNode("p", ["search-summary"]);
+            summary.textContent = "";
+            const list = createNode("ul", ["search"]);
+            searchResults.appendChild(h2);
+            searchResults.appendChild(summary);
+            searchResults.appendChild(list);
+
+            observers.forEach((obs) => obs.trigger());
+            // Trigger a second mutation after text is populated to confirm idempotency
+            summary.textContent = "Search finished, found 4 page(s) matching the search query.";
+            observers.forEach((obs) => obs.trigger());
+            timerCountAfterMutation = scheduledTimers.length;
+
+            dynamicH2Attrs = h2.attrs;
+            dynamicSummaryAttrs = summary.attrs;
+            dynamicListAttrs = list.attrs;
+        }}
+
+        return {{
+            childTags: mainEl.children.map((c) => c.tagName),
+            h1Texts: mainEl.children.filter((c) => c.tagName === "H1").map((c) => c.textContent),
+            searchResultsAttrs: searchResults ? searchResults.attrs : null,
+            observerCount: observers.length,
+            observedConfigs: observers.map((o) => o.observed),
+            preSummaryAttrs: preSummary ? preSummary.attrs : null,
+            immediatePreSummaryText,
+            restoredPreSummaryText,
+            timerCountAfterInit,
+            timerCountAfterMutation,
+            dynamicH2Attrs,
+            dynamicSummaryAttrs,
+            dynamicListAttrs
+        }};
+    }}
+
+    const standardSearch = runSearchScenario({{ isSearchPage: true }});
+    const cachedSearch = runSearchScenario({{
+        isSearchPage: true,
+        preExistingSummaryText: "Search finished, found 2 page(s) matching the search query."
+    }});
+    const idempotentSearch = runSearchScenario({{ isSearchPage: true, runTwice: true }});
+    const presetH1Search = runSearchScenario({{ isSearchPage: true, presetH1Text: "Custom Search" }});
+    const nonSearchPage = runSearchScenario({{ isSearchPage: false }});
+
+    console.log(JSON.stringify({{
+        standardSearch,
+        cachedSearch,
+        idempotentSearch,
+        presetH1Search,
+        nonSearchPage
+    }}));
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+
+    # 1. Standard search page: injects <h1>Search</h1> before #search-results and upgrades p.search-summary
+    std = payload["standardSearch"]
+    assert std["childTags"] == ["H1", "DIV"]
+    assert std["h1Texts"] == ["Search"]
+    assert std["searchResultsAttrs"] == {"data-search-a11y-upgraded": "true"}
+    assert std["observerCount"] == 1
+    assert std["observedConfigs"] == [
+        [{"targetId": "search-results", "opts": {"childList": True, "subtree": True}}]
+    ]
+    assert std["dynamicSummaryAttrs"] == {
+        "role": "status",
+        "aria-live": "polite",
+        "aria-atomic": "true",
+    }
+    assert std["dynamicH2Attrs"] == {}
+    assert std["dynamicListAttrs"] == {}
+    assert std["timerCountAfterMutation"] == 0
+
+    # 2. Pre-existing / cached search completion: clears & restores text on next tick
+    cached = payload["cachedSearch"]
+    assert cached["h1Texts"] == ["Search"]
+    assert cached["preSummaryAttrs"] == {
+        "role": "status",
+        "aria-live": "polite",
+        "aria-atomic": "true",
+    }
+    assert cached["immediatePreSummaryText"] == ""
+    assert cached["timerCountAfterInit"] == 1
+    assert (
+        cached["restoredPreSummaryText"]
+        == "Search finished, found 2 page(s) matching the search query."
+    )
+
+    # 3. Repeated initialization: idempotent heading and single MutationObserver
+    idem = payload["idempotentSearch"]
+    assert idem["childTags"] == ["H1", "DIV"]
+    assert idem["h1Texts"] == ["Search"]
+    assert idem["observerCount"] == 1
+
+    # 4. Existing <h1> in #furo-main-content is preserved without duplication
+    preset = payload["presetH1Search"]
+    assert preset["childTags"] == ["H1", "DIV"]
+    assert preset["h1Texts"] == ["Custom Search"]
+    assert preset["observerCount"] == 1
+
+    # 5. Non-search pages return early without injecting heading or observers
+    non_search = payload["nonSearchPage"]
+    assert non_search["childTags"] == []
+    assert non_search["h1Texts"] == []
+    assert non_search["observerCount"] == 0
 
 
 def _ensure_open_file_headroom(target_soft: int = 65536) -> None:
