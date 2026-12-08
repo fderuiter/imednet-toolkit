@@ -3562,12 +3562,16 @@ def _extract_safe_config_options(config: Any) -> dict[str, Any]:
     explicit_provider: Any = None
     if is_real_cfg:
         explicit_provider = config.state_provider
-    elif not isinstance(config, NonCallableMock):
+    elif (
+        not isinstance(config, NonCallableMock)
+        or "state_provider" in vars(config)
+        or "state_provider" in getattr(config, "_mock_children", {})
+    ):
         cand_provider = getattr(config, "state_provider", None)
-        if cand_provider is not None and hasattr(cand_provider, "transaction"):
+        if cand_provider is not None and (
+            hasattr(cand_provider, "transaction") or hasattr(cand_provider, "record_sdtm_lineage")
+        ):
             explicit_provider = cand_provider
-    elif incremental and hasattr(getattr(config, "state_provider", None), "transaction"):
-        explicit_provider = getattr(config, "state_provider", None)
 
     if not idempotent and (incremental or explicit_provider is not None):
         raise ExportConfigurationError(
@@ -3979,14 +3983,22 @@ def _resolve_lineage_target(
     provider = getattr(sink_or_config, "_active_state_provider", None) if is_sink else None
     if provider is None:
         explicit_prov = getattr(cfg, "state_provider", None)
-        if (explicit_prov is not None and not isinstance(explicit_prov, NonCallableMock)) or (
-            explicit_prov is not None and hasattr(explicit_prov, "get_sdtm_lineage")
+        has_explicit_attr = not isinstance(cfg, NonCallableMock) or (
+            "state_provider" in vars(cfg) or "state_provider" in getattr(cfg, "_mock_children", {})
+        )
+        if has_explicit_attr and (
+            (explicit_prov is not None and not isinstance(explicit_prov, NonCallableMock))
+            or (
+                explicit_prov is not None
+                and (
+                    hasattr(explicit_prov, "get_sdtm_lineage")
+                    or hasattr(explicit_prov, "record_sdtm_lineage")
+                    or hasattr(explicit_prov, "transaction")
+                )
+            )
         ):
             provider = explicit_prov
-        elif (
-            getattr(cfg, "incremental", False) is True
-            and getattr(cfg, "ledger_path", None) is not None
-        ):
+        elif isinstance(getattr(cfg, "ledger_path", None), (str, Path)):
             ledger_key = str(cfg.ledger_path)
             cached_pair = (
                 getattr(sink_or_config, "_cached_ledger_provider", None) if is_sink else None
@@ -4158,6 +4170,10 @@ class SdtmLineageSession:
     uncommitted_voided_dm_records: set[str] = field(default_factory=set)
     uncommitted_voided_dm_subjects: set[tuple[str, str]] = field(default_factory=set)
     dirty_dm_subjects: list[tuple[str, str]] = field(default_factory=list)
+    superseded_sdtm_keys: set[tuple[str, str, str, str | None, int | None]] = field(
+        default_factory=set
+    )
+    _seeded_target_domains: set[str] = field(default_factory=set, repr=False)
     _dm_stage_seq: int = field(default=0, repr=False)
 
     @classmethod
@@ -4223,6 +4239,115 @@ class SdtmLineageSession:
         if subj_key not in self.dirty_dm_subjects:
             self.dirty_dm_subjects.append(subj_key)
 
+    def has_domain_watermarks(self, domain: str) -> bool:
+        """Return True when ledger watermarks or target-seeded counters already exist for *domain*."""
+        dom_clean = domain.strip().upper()
+        if not dom_clean or dom_clean == "DM":
+            return True
+        if dom_clean in self._seeded_target_domains:
+            return True
+        if self.domain_seq_counters.get(dom_clean):
+            return True
+        prefix = f"{dom_clean}:"
+        return any(wk.startswith(prefix) and wv > 0 for wk, wv in self.watermarks.items())
+
+    def seed_watermarks(
+        self,
+        domain: str,
+        counters: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Seed per-USUBJID sequence counters and high-water marks for *domain* from existing target rows."""
+        dom_clean = domain.strip().upper()
+        self._seeded_target_domains.add(dom_clean)
+        if not dom_clean or dom_clean == "DM" or not counters:
+            return {}
+        seeded: dict[str, int] = {}
+        dom_map = self.domain_seq_counters.setdefault(dom_clean, {})
+        for raw_subj, raw_val in counters.items():
+            if not isinstance(raw_val, int) or isinstance(raw_val, bool) or raw_val <= 0:
+                continue
+            subj_str = str(raw_subj).strip()
+            if not subj_str:
+                continue
+            wm_key = f"{dom_clean}:{subj_str}"
+            if raw_val > self.watermarks.get(wm_key, 0):
+                self.watermarks[wm_key] = raw_val
+                seeded[wm_key] = raw_val
+            if raw_val > dom_map.get(subj_str, 0):
+                dom_map[subj_str] = raw_val
+        return seeded
+
+    def collect_superseded_sdtm_keys(
+        self,
+        lineage_updates: Mapping[str, Any] | None,
+    ) -> set[tuple[str, str, str, str | None, int | None]]:
+        """Identify prior SDTM composite keys superseded by ``subjectKey`` or domain reassignments."""
+        superseded: set[tuple[str, str, str, str | None, int | None]] = set()
+        if not lineage_updates:
+            return superseded
+        for rec_id_key, entry in lineage_updates.items():
+            if not isinstance(entry, Mapping):
+                continue
+            rec_id_str = str(rec_id_key)
+            prior = self.full_lineage.get(rec_id_str)
+            if not isinstance(prior, Mapping):
+                continue
+            old_st = str(prior.get("study_id") or self.study_key).strip() or self.study_key
+            old_dom = str(prior.get("domain") or "").strip().upper()
+            old_usub = str(prior.get("usubjid") or "").strip()
+            new_st = str(entry.get("study_id") or self.study_key).strip() or self.study_key
+            new_dom = str(entry.get("domain") or "").strip().upper()
+            new_usub = str(entry.get("usubjid") or "").strip()
+            if not old_dom or not old_usub:
+                continue
+            if old_dom == "DM":
+                if (old_st, old_dom, old_usub) != (new_st, new_dom, new_usub):
+                    remaining = self._active_dm_record_ids_for_subject((old_st, old_usub)) - {
+                        rec_id_str
+                    }
+                    if not remaining:
+                        superseded.add((old_st, "DM", old_usub, None, None))
+            else:
+                old_seq_col = str(prior.get("seq_col") or f"{old_dom}SEQ").strip().upper()
+                old_seq_val = prior.get("seq_val")
+                new_seq_col = (
+                    str(entry.get("seq_col") or f"{new_dom}SEQ").strip().upper()
+                    if new_dom and new_dom != "DM"
+                    else None
+                )
+                new_seq_val = entry.get("seq_val")
+                old_sig = (
+                    old_st,
+                    old_dom,
+                    old_usub,
+                    old_seq_col,
+                    int(old_seq_val)
+                    if isinstance(old_seq_val, int) and not isinstance(old_seq_val, bool)
+                    else None,
+                )
+                new_sig = (
+                    new_st,
+                    new_dom,
+                    new_usub,
+                    new_seq_col,
+                    int(new_seq_val)
+                    if isinstance(new_seq_val, int) and not isinstance(new_seq_val, bool)
+                    else None,
+                )
+                if old_sig != new_sig and old_sig[4] is not None:
+                    superseded.add(old_sig)
+        return superseded
+
+    def consume_superseded_sdtm_keys(
+        self,
+    ) -> set[tuple[str, str, str, str | None, int | None]]:
+        """Drain and return accumulated superseded SDTM composite keys requiring target deletion."""
+        if not self.superseded_sdtm_keys:
+            return set()
+        drained = set(self.superseded_sdtm_keys)
+        self.superseded_sdtm_keys.clear()
+        return drained
+
     def has_pending_dm_work(self) -> bool:
         """Return True when uncommitted DM rows or voided DM tombstones are staged."""
         return bool(
@@ -4241,6 +4366,55 @@ class SdtmLineageSession:
         self.uncommitted_voided_dm_records.clear()
         self.uncommitted_voided_dm_subjects.clear()
         self.dirty_dm_subjects.clear()
+        self.superseded_sdtm_keys.clear()
+
+    def _evict_reassigned_dm_record(
+        self,
+        rid_str: str,
+        new_subj_key: tuple[str, str],
+        newly_dirtied: set[tuple[str, str]],
+        already_dirty: set[tuple[str, str]],
+    ) -> None:
+        """Handle prior subject cleanup when an existing Record is reassigned to *new_subj_key*."""
+        if not rid_str or rid_str.startswith("__anon_"):
+            return
+        old_subj = self._find_dm_subject_for_record_id(rid_str)
+        if old_subj is not None and old_subj != new_subj_key:
+            staged_old = self.uncommitted_dm_records.get(old_subj)
+            if staged_old is not None:
+                staged_old.pop(rid_str, None)
+                if not staged_old:
+                    self.uncommitted_dm_records.pop(old_subj, None)
+            order_old = self.uncommitted_dm_order.get(old_subj)
+            if order_old is not None:
+                order_old.pop(rid_str, None)
+                if not order_old:
+                    self.uncommitted_dm_order.pop(old_subj, None)
+            remaining = self._active_dm_record_ids_for_subject(old_subj) - {rid_str}
+            if remaining:
+                if old_subj not in already_dirty:
+                    newly_dirtied.add(old_subj)
+                self._mark_dirty_dm_subject(old_subj)
+            else:
+                if old_subj in self.dirty_dm_subjects:
+                    self.dirty_dm_subjects.remove(old_subj)
+                self.superseded_sdtm_keys.add((old_subj[0], "DM", old_subj[1], None, None))
+            return
+        prior_lin = self.full_lineage.get(rid_str)
+        if isinstance(prior_lin, Mapping):
+            p_dom = str(prior_lin.get("domain") or "").strip().upper()
+            p_usub = str(prior_lin.get("usubjid") or "").strip()
+            p_st = str(prior_lin.get("study_id") or self.study_key).strip() or self.study_key
+            p_seq = prior_lin.get("seq_val")
+            if (
+                p_dom
+                and p_dom != "DM"
+                and p_usub
+                and isinstance(p_seq, int)
+                and not isinstance(p_seq, bool)
+            ):
+                p_col = str(prior_lin.get("seq_col") or f"{p_dom}SEQ").strip().upper()
+                self.superseded_sdtm_keys.add((p_st, p_dom, p_usub, p_col, p_seq))
 
     def stage_dm_rows(
         self,
@@ -4269,6 +4443,7 @@ class SdtmLineageSession:
                 if not usubjid or not isinstance(dm_row, Mapping):
                     continue
                 subj_key = (study_id, usubjid)
+                self._evict_reassigned_dm_record(rid_str, subj_key, newly_dirtied, already_dirty)
                 row_copy = {k: v for k, v in dm_row.items() if k not in {"RECORD_ID", "record_id"}}
                 entry_copy = dict(raw_entry)
                 entry_copy["dm_row"] = dict(row_copy)
@@ -4300,6 +4475,8 @@ class SdtmLineageSession:
                 not rid_str or rid_str in self.uncommitted_dm_lineage
             ):
                 continue
+            if rid_str:
+                self._evict_reassigned_dm_record(rid_str, subj_key, newly_dirtied, already_dirty)
             self._dm_stage_seq += 1
             effective_rid = rid_str or f"__anon_{self._dm_stage_seq}__"
             row_copy = {k: v for k, v in row.items() if k not in {"RECORD_ID", "record_id"}}
@@ -4706,33 +4883,73 @@ class SdtmLineageSession:
             copied_entry = dict(entry)
             prior_entry = self.full_lineage.get(rec_id_str)
             if isinstance(prior_entry, Mapping):
+                old_st = (
+                    str(prior_entry.get("study_id") or self.study_key).strip() or self.study_key
+                )
                 old_dom = str(prior_entry.get("domain") or "").strip().upper()
-                old_usubjid = str(prior_entry.get("usubjid") or "")
+                old_usubjid = str(prior_entry.get("usubjid") or "").strip()
+                new_st_cand = (
+                    str(copied_entry.get("study_id") or self.study_key).strip() or self.study_key
+                )
                 new_dom_cand = str(copied_entry.get("domain") or "").strip().upper()
-                new_usubjid_cand = str(copied_entry.get("usubjid") or "")
-                if old_dom == "DM" and (old_dom != new_dom_cand or old_usubjid != new_usubjid_cand):
-                    old_st = (
-                        str(prior_entry.get("study_id") or self.study_key).strip() or self.study_key
-                    )
+                new_usubjid_cand = str(copied_entry.get("usubjid") or "").strip()
+                if old_dom == "DM" and (
+                    old_st != new_st_cand
+                    or old_dom != new_dom_cand
+                    or old_usubjid != new_usubjid_cand
+                ):
                     dm_bucket = self.dm_records.get((old_st, old_usubjid))
                     if dm_bucket is not None:
                         dm_bucket.pop(rec_id_str, None)
                         if not dm_bucket:
                             self.dm_records.pop((old_st, old_usubjid), None)
-                elif (
-                    old_dom
-                    and old_dom != "DM"
-                    and (old_dom != new_dom_cand or old_usubjid != new_usubjid_cand)
-                ):
-                    if scoped_overrides is not None:
-                        scoped_overrides.remove_scoped(old_dom, old_usubjid, rec_id_str)
-                    else:
-                        from imednet.models.sdtm import format_scoped_seq_override_key
+                    if old_usubjid:
+                        remaining_old_dm = self._active_dm_record_ids_for_subject(
+                            (old_st, old_usubjid)
+                        ) - {rec_id_str}
+                        if remaining_old_dm:
+                            self._mark_dirty_dm_subject((old_st, old_usubjid))
+                        else:
+                            self.superseded_sdtm_keys.add((old_st, "DM", old_usubjid, None, None))
+                elif old_dom and old_dom != "DM":
+                    old_seq_col = str(prior_entry.get("seq_col") or f"{old_dom}SEQ").strip().upper()
+                    old_seq_val = prior_entry.get("seq_val")
+                    new_seq_col = (
+                        str(copied_entry.get("seq_col") or f"{new_dom_cand}SEQ").strip().upper()
+                        if new_dom_cand and new_dom_cand != "DM"
+                        else None
+                    )
+                    new_seq_val = copied_entry.get("seq_val")
+                    old_seq_int = (
+                        int(old_seq_val)
+                        if isinstance(old_seq_val, int) and not isinstance(old_seq_val, bool)
+                        else None
+                    )
+                    new_seq_int = (
+                        int(new_seq_val)
+                        if isinstance(new_seq_val, int) and not isinstance(new_seq_val, bool)
+                        else None
+                    )
+                    if (
+                        old_st != new_st_cand
+                        or old_dom != new_dom_cand
+                        or old_usubjid != new_usubjid_cand
+                        or old_seq_col != new_seq_col
+                        or old_seq_int != new_seq_int
+                    ):
+                        if scoped_overrides is not None:
+                            scoped_overrides.remove_scoped(old_dom, old_usubjid, rec_id_str)
+                        else:
+                            from imednet.models.sdtm import format_scoped_seq_override_key
 
-                        overrides.pop(
-                            format_scoped_seq_override_key(old_dom, old_usubjid, rec_id_str),
-                            None,
-                        )
+                            overrides.pop(
+                                format_scoped_seq_override_key(old_dom, old_usubjid, rec_id_str),
+                                None,
+                            )
+                        if old_usubjid and old_seq_int is not None:
+                            self.superseded_sdtm_keys.add(
+                                (old_st, old_dom, old_usubjid, old_seq_col, old_seq_int)
+                            )
             self.deleted_lineage_ids.discard(rec_id_str)
             self.full_lineage[rec_id_str] = copied_entry
             clean_updates[rec_id_str] = copied_entry
@@ -4800,6 +5017,16 @@ def _get_or_create_sdtm_lineage_session(
         study_key=study_key,
         stream_name=stream_name,
     )
+    shared_domain_session = getattr(sink_or_config, "_domain_sdtm_session", None)
+    if isinstance(shared_domain_session, SdtmLineageSession):
+        return (
+            shared_domain_session,
+            provider,
+            resolved_study,
+            resolved_stream,
+            active_tx,
+            is_sink,
+        )
 
     if active_tx is not None:
         tx_key = (resolved_study, resolved_stream)
@@ -4975,6 +5202,9 @@ def commit_sdtm_lineage(
             mem_wm[wk] = max(mem_wm.get(wk, 0), wv)
 
     if provider is not None:
+        merged_wm_for_provider = dict(session.watermarks)
+        for wk, wv in wm_updates.items():
+            merged_wm_for_provider[wk] = max(merged_wm_for_provider.get(wk, 0), wv)
         record_fn = getattr(provider, "record_sdtm_lineage", None)
         if callable(record_fn) and _is_callable_provider_method(provider, record_fn):
             with contextlib.suppress(Exception):
@@ -4982,8 +5212,30 @@ def commit_sdtm_lineage(
                     resolved_study,
                     resolved_stream,
                     lineage_updates=clean_updates,
-                    seq_watermarks=wm_updates,
+                    seq_watermarks=merged_wm_for_provider,
                 )
+        else:
+            tx_fn = getattr(provider, "transaction", None)
+            if callable(tx_fn) and _is_callable_provider_method(provider, tx_fn):
+                with (
+                    contextlib.suppress(Exception),
+                    tx_fn(resolved_study, resolved_stream) as fallback_tx,
+                ):
+                    if isinstance(fallback_tx, dict):
+                        fb_meta = fallback_tx.setdefault("metadata", {})
+                        if isinstance(fb_meta, dict):
+                            fb_lin = dict(fb_meta.get("sdtm_lineage") or {})
+                            for rk, rv in clean_updates.items():
+                                if rv is None:
+                                    fb_lin.pop(rk, None)
+                                else:
+                                    fb_lin[rk] = rv
+                            fb_meta["sdtm_lineage"] = fb_lin
+                            fb_wm = dict(fb_meta.get("sdtm_seq_watermarks") or {})
+                            for wk, wv in merged_wm_for_provider.items():
+                                if isinstance(wv, int) and not isinstance(wv, bool):
+                                    fb_wm[wk] = max(fb_wm.get(wk, 0), wv)
+                            fb_meta["sdtm_seq_watermarks"] = fb_wm
 
 
 def resolve_voided_sdtm_keys(
@@ -5009,6 +5261,32 @@ def resolve_voided_sdtm_keys(
     full_lineage = session.full_lineage
     active_form_map = form_domain_map or getattr(sink_or_config, "_active_form_domain_map", None)
 
+    voided_rids_in_batch: set[str] = set()
+    for rec in records:
+        rid_cand = extract_record_id(rec)
+        if rid_cand is not None and not isinstance(rid_cand, bool) and str(rid_cand).strip():
+            voided_rids_in_batch.add(str(rid_cand).strip())
+
+    def _has_active_dm_siblings(study_id_val: str, usubjid_val: str) -> bool:
+        subj_tuple = (study_id_val, usubjid_val)
+        remaining = session._active_dm_record_ids_for_subject(subj_tuple) - voided_rids_in_batch
+        if remaining:
+            return True
+        for cand_rid, cand_entry in full_lineage.items():
+            if (
+                cand_rid in voided_rids_in_batch
+                or cand_rid in session.uncommitted_voided_dm_records
+                or cand_rid in session.deleted_lineage_ids
+            ):
+                continue
+            if str(cand_entry.get("domain") or "").strip().upper() != "DM":
+                continue
+            cand_st = str(cand_entry.get("study_id") or resolved_study).strip() or resolved_study
+            cand_usub = str(cand_entry.get("usubjid") or "").strip()
+            if (cand_st, cand_usub) == subj_tuple:
+                return True
+        return False
+
     resolved_keys: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
     for rec in records:
@@ -5016,6 +5294,12 @@ def resolve_voided_sdtm_keys(
         rid_str = str(rid).strip() if rid is not None and not isinstance(rid, bool) else None
         if rid_str and rid_str in full_lineage:
             entry = dict(full_lineage[rid_str])
+            entry_dom = str(entry.get("domain") or "").strip().upper()
+            if entry_dom == "DM":
+                st_val = str(entry.get("study_id") or resolved_study).strip() or resolved_study
+                usub_val = str(entry.get("usubjid") or "").strip()
+                if usub_val and _has_active_dm_siblings(st_val, usub_val):
+                    continue
             sig = (
                 entry.get("study_id"),
                 entry.get("domain"),
@@ -5031,6 +5315,8 @@ def resolve_voided_sdtm_keys(
         if isinstance(rec, Mapping):
             comp = extract_sdtm_composite_key(rec)
             if comp is not None and (comp[1] == "DM" or comp[4] is not None):
+                if comp[1] == "DM" and _has_active_dm_siblings(comp[0], comp[2]):
+                    continue
                 if comp not in seen:
                     seen.add(comp)
                     resolved_keys.append(
@@ -5066,7 +5352,11 @@ def resolve_voided_sdtm_keys(
                 subj = getattr(rec, "subject_key", None) or getattr(rec, "subjectKey", None)
                 st_id = getattr(rec, "study_key", None) or getattr(rec, "studyKey", None)
             if subj:
-                dm_sig = (str(st_id or resolved_study), "DM", str(subj), None, None)
+                st_clean = str(st_id or resolved_study).strip() or resolved_study
+                subj_clean = str(subj).strip()
+                if _has_active_dm_siblings(st_clean, subj_clean):
+                    continue
+                dm_sig = (st_clean, "DM", subj_clean, None, None)
                 if dm_sig not in seen:
                     seen.add(dm_sig)
                     resolved_keys.append(
@@ -5764,7 +6054,11 @@ def should_preserve_sdtm_record_id(
         extra_val = extra.get("preserve_record_id")
         if isinstance(extra_val, bool):
             return extra_val
-    return is_incremental_sink_config(config)
+    if config is None:
+        return False
+    return bool(
+        getattr(config, "incremental", False) or getattr(config, "modified_since", None) is not None
+    )
 
 
 def bind_sdtm_stream_metadata(

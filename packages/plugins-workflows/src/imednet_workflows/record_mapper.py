@@ -1846,13 +1846,14 @@ class RecordMapper:
             )
         combined = pd.concat(frames, ignore_index=True)
         dom_clean = resolve_sdtm_domain(domain)
-        if not combined.empty and dom_clean == "DM" and (canonical_conv in (None, "sdtm")):
+        combined = self._apply_sdtm_df_naming_convention(
+            combined, domain=domain, naming_convention=canonical_conv
+        )
+        if not combined.empty and dom_clean == "DM":
             deduped_rows = deduplicate_sdtm_rows(combined.to_dict(orient="records"))
             combined = pd.DataFrame(deduped_rows, columns=combined.columns)
         combined.attrs["imednet_sdtm_redacted"] = bool(should_mask)
-        return self._apply_sdtm_df_naming_convention(
-            combined, domain=domain, naming_convention=canonical_conv
-        )
+        return combined
 
     @staticmethod
     def _apply_sdtm_df_naming_convention(
@@ -1861,35 +1862,13 @@ class RecordMapper:
         domain: str,
         naming_convention: str | None,
     ) -> pd.DataFrame:
-        canonical_conv = normalize_naming_convention(naming_convention)
-        if canonical_conv is None or canonical_conv == "sdtm" or len(df.columns) == 0:
-            return df
-        dom_clean = resolve_sdtm_domain(domain)
-        sdtm_meta = {"STUDYID", "DOMAIN", "USUBJID", f"{dom_clean}SEQ", "RECORD_ID"}
-        used_lower: set[str] = set()
-        new_cols: list[str] = []
-        for col in df.columns:
-            col_s = str(col)
-            is_meta = col_s in sdtm_meta
-            base = format_variable_name(
-                col_s, canonical_conv, domain=dom_clean, is_metadata=is_meta
-            )
-            if is_meta and base.lower() not in used_lower:
-                used_lower.add(base.lower())
-                new_cols.append(base)
-            else:
-                new_cols.append(
-                    prefix_colliding_variable_name(
-                        base,
-                        convention=canonical_conv,
-                        used_lower=used_lower,
-                    )
-                )
-        out = df.copy()
-        out.columns = pd.Index(new_cols)
-        if df.attrs.get("imednet_sdtm_redacted"):
-            out.attrs["imednet_sdtm_redacted"] = True
-        return out
+        from imednet.spi.cdisc import normalize_sdtm_dataframe_columns
+
+        return normalize_sdtm_dataframe_columns(
+            df,
+            domain=domain,
+            naming_convention=naming_convention,
+        )
 
     def sdtm_dataframe(
         self,

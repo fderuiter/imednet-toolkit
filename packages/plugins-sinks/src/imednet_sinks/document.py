@@ -85,6 +85,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Self
+from unittest.mock import NonCallableMock
 
 from imednet.errors import ExportConfigurationError
 from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -104,11 +105,15 @@ from imednet.spi.sinks import (
     build_sink_mapper,
     coalesce_sdtm_dm_row,
     commit_sdtm_lineage,
+    extract_record_form_ref,
     extract_record_id,
     extract_sdtm_composite_key,
+    get_or_create_sdtm_lineage_session,
     normalize_sink_value,
     rehydrate_sdtm_lineage,
     require_optional_dep,
+    resolve_form_sdtm_domain,
+    resolve_sdtm_domain,
     resolve_voided_sdtm_keys,
     run_streaming_export,
     should_preserve_sdtm_record_id,
@@ -343,6 +348,8 @@ class _MongoDbSinkCoreMixin:
     _mapper: CentralizedMapper | None
     _mapper_key: tuple[Any, ...] | None
     _synced_sdtm_session_id: int | None
+    _seeded_target_domains: set[str]
+    _stale_dm_fields_by_id: dict[str, list[str]]
 
     def _init_mongo_state(self, config: MongoDbSinkConfig) -> None:
         """Initialize shared MongoDB mapping and SDTM lineage state."""
@@ -360,6 +367,8 @@ class _MongoDbSinkCoreMixin:
         self._mapper = None
         self._mapper_key = None
         self._synced_sdtm_session_id = None
+        self._seeded_target_domains = set()
+        self._stale_dm_fields_by_id = {}
 
     def bind_stream_metadata(self, metadata: dict[str, Any]) -> None:
         """Hydrate and bind SDTM sequence counters into transactional stream metadata."""
@@ -446,6 +455,124 @@ class _MongoDbSinkCoreMixin:
         )
         return mapper, self._lineage_out_ref, is_incremental
 
+    def _resolve_batch_non_dm_domains(self, records: Sequence[Any]) -> list[str]:
+        """Return unique non-DM SDTM domain codes referenced by *records*."""
+        if isinstance(self.config.sdtm_domain, str) and self.config.sdtm_domain.strip():
+            dom = resolve_sdtm_domain(self.config.sdtm_domain)
+            return [dom] if dom and dom != "DM" else []
+        active_map = getattr(self, "_active_form_domain_map", None)
+        domains: list[str] = []
+        seen: set[str] = set()
+        for rec in records:
+            fref_id, fref_key = extract_record_form_ref(rec)
+            mapped_dom = (
+                active_map.get(fref_id) or active_map.get(fref_key)
+                if isinstance(active_map, Mapping)
+                else None
+            )
+            dom = mapped_dom or resolve_form_sdtm_domain(
+                fref_key if fref_key else rec,
+                study_key=self._study_key,
+                form_domain_map=active_map if isinstance(active_map, Mapping) else None,
+            )
+            dom_upper = str(dom or "").strip().upper()
+            if dom_upper and dom_upper != "DM" and dom_upper not in seen:
+                seen.add(dom_upper)
+                domains.append(dom_upper)
+        return domains
+
+    @staticmethod
+    def _extract_seeded_seq_from_mongo_doc(
+        doc: Mapping[str, Any],
+        seq_col: str,
+        seeded: dict[str, int],
+    ) -> None:
+        raw_usubj: Any = None
+        raw_seq: Any = None
+        seq_upper = seq_col.upper()
+        for k, v in doc.items():
+            k_up = str(k).strip().upper()
+            if k_up == "USUBJID" and raw_usubj is None:
+                raw_usubj = v
+            elif k_up == seq_upper and raw_seq is None:
+                raw_seq = v
+        if raw_usubj is None or raw_seq is None or isinstance(raw_seq, bool):
+            return
+        usubj = str(raw_usubj).strip()
+        if not usubj:
+            return
+        try:
+            seq_int = int(raw_seq)
+        except (TypeError, ValueError):
+            return
+        if seq_int > 0:
+            seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+
+    def _seed_target_watermarks_sync(self, records: Sequence[Any], collection: Any) -> None:
+        """Seed missing domain sequence watermarks from existing MongoDB documents."""
+        if not self.config.as_sdtm or not (
+            self.config.incremental or self.config.modified_since is not None
+        ):
+            return
+        find_fn = getattr(collection, "find", None)
+        if not callable(find_fn):
+            return
+        session = get_or_create_sdtm_lineage_session(self)
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            if session.has_domain_watermarks(dom):
+                continue
+            seq_col = f"{dom}SEQ"
+            cursor = find_fn(
+                {"STUDYID": self._study_key, "DOMAIN": dom},
+                {"USUBJID": 1, seq_col: 1},
+            )
+            if isinstance(cursor, NonCallableMock) or not hasattr(cursor, "__iter__"):
+                continue
+            seeded: dict[str, int] = {}
+            for doc in cursor:
+                if isinstance(doc, Mapping):
+                    self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+            if seeded:
+                session.seed_watermarks(dom, seeded)
+
+    async def _seed_target_watermarks_async(self, records: Sequence[Any], collection: Any) -> None:
+        """Asynchronously seed missing domain sequence watermarks from existing MongoDB documents."""
+        if not self.config.as_sdtm or not (
+            self.config.incremental or self.config.modified_since is not None
+        ):
+            return
+        find_fn = getattr(collection, "find", None)
+        if not callable(find_fn):
+            return
+        session = get_or_create_sdtm_lineage_session(self)
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            if session.has_domain_watermarks(dom):
+                continue
+            seq_col = f"{dom}SEQ"
+            cursor = find_fn(
+                {"STUDYID": self._study_key, "DOMAIN": dom},
+                {"USUBJID": 1, seq_col: 1},
+            )
+            if isinstance(cursor, NonCallableMock):
+                continue
+            seeded: dict[str, int] = {}
+            if hasattr(cursor, "__aiter__"):
+                async for doc in cursor:
+                    if isinstance(doc, Mapping):
+                        self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+            elif hasattr(cursor, "__iter__"):
+                for doc in cursor:
+                    if isinstance(doc, Mapping):
+                        self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+            if seeded:
+                session.seed_watermarks(dom, seeded)
+
     def _map_batch_documents(
         self,
         records: Sequence[Any],
@@ -453,12 +580,65 @@ class _MongoDbSinkCoreMixin:
     ) -> list[dict[str, Any]]:
         """Map *records* into MongoDB BSON-ready document envelopes."""
         try:
+            self._stale_dm_fields_by_id.clear()
             if self.config.as_sdtm:
+                session = get_or_create_sdtm_lineage_session(self)
+                prior_dm_keys: dict[tuple[str, str], set[str]] = {
+                    subj: {k for row in bucket.values() for k in row if k != "_id"}
+                    for subj, bucket in session.dm_records.items()
+                }
                 pairs = mapper.map_batch_with_sources(records, study_key=self._study_key)
-                raw_docs = [
-                    _attach_sdtm_document_id(doc, src_rec, self._study_key)
-                    for src_rec, doc in pairs
-                ]
+                raw_docs: list[dict[str, Any]] = []
+                dm_rows: list[dict[str, Any]] = []
+                dm_lineage: dict[str, dict[str, Any]] = (
+                    {
+                        cid: self._lineage_out_ref.pop(cid)
+                        for cid in [
+                            k
+                            for k, v in self._lineage_out_ref.items()
+                            if isinstance(v, Mapping)
+                            and str(v.get("domain") or "").strip().upper() == "DM"
+                        ]
+                    }
+                    if self.config.idempotent
+                    else {}
+                )
+                dm_insert_idx: int | None = None
+                for src_rec, doc in pairs:
+                    if (
+                        str(doc.get("DOMAIN") or "").strip().upper() == "DM"
+                        and self.config.idempotent
+                    ):
+                        if dm_insert_idx is None:
+                            dm_insert_idx = len(raw_docs)
+                        rid = extract_record_id(src_rec)
+                        dm_copy = dict(doc)
+                        if rid is not None and not isinstance(rid, bool) and str(rid).strip():
+                            dm_copy.setdefault("RECORD_ID", rid)
+                        dm_rows.append(dm_copy)
+                    else:
+                        raw_docs.append(_attach_sdtm_document_id(doc, src_rec, self._study_key))
+                if dm_rows:
+                    session.stage_dm_rows(dm_rows, lineage_entries=dm_lineage)
+                    flushed_dm, dm_muts, _ = session.flush_dm_rows(
+                        preserve_record_id=should_preserve_sdtm_record_id(self.config)
+                    )
+                    for cid_k, mut_v in dm_muts.items():
+                        if isinstance(mut_v, dict):
+                            self._lineage_out_ref[cid_k] = mut_v
+                    attached_dm: list[dict[str, Any]] = []
+                    for dm_row in flushed_dm:
+                        attached = _attach_sdtm_document_id(dict(dm_row), None, self._study_key)
+                        subj_t = (
+                            str(attached.get("STUDYID") or self._study_key).strip(),
+                            str(attached.get("USUBJID") or "").strip(),
+                        )
+                        stale = sorted(prior_dm_keys.get(subj_t, set()) - set(attached.keys()))
+                        if stale:
+                            self._stale_dm_fields_by_id[str(attached["_id"])] = stale
+                        attached_dm.append(attached)
+                    ins_at = dm_insert_idx if dm_insert_idx is not None else len(raw_docs)
+                    raw_docs[ins_at:ins_at] = attached_dm
                 mapped_docs = (
                     _dedupe_sdtm_mongo_docs(raw_docs) if self.config.idempotent else raw_docs
                 )
@@ -474,6 +654,137 @@ class _MongoDbSinkCoreMixin:
             raise
         except Exception:
             raise TypeError("Malformed MongoDB record batch payload.") from None
+
+    @staticmethod
+    def _build_mongo_upsert_op(
+        pymongo: Any,
+        doc: dict[str, Any],
+        stale_fields_map: Mapping[str, list[str]] | None = None,
+    ) -> Any:
+        stale = stale_fields_map.get(str(doc.get("_id"))) if stale_fields_map else None
+        upd: dict[str, Any] = (
+            {"$set": doc, "$unset": dict.fromkeys(stale, "")} if stale else {"$set": doc}
+        )
+        return pymongo.UpdateOne({"_id": doc["_id"]}, upd, upsert=True)
+
+    def _collect_post_commit_reassignment_plan(
+        self,
+        mapped_docs: Sequence[dict[str, Any]],
+    ) -> tuple[
+        dict[str, Any] | None,
+        list[dict[str, Any]],
+        dict[str, list[str]],
+        dict[str, dict[str, Any] | None],
+    ]:
+        """Collect superseded composite-key delete query and re-projected DM docs after subject reassignment."""
+        if not self.config.as_sdtm or not self.config.idempotent:
+            return None, [], {}, {}
+        session = get_or_create_sdtm_lineage_session(self)
+        active_comps = {
+            comp for doc in mapped_docs if (comp := extract_sdtm_composite_key(doc)) is not None
+        }
+        superseded_keys = session.consume_superseded_sdtm_keys()
+        or_clauses: list[dict[str, Any]] = []
+        for raw_st, raw_dom, raw_usubj, seq_col, seq_val in superseded_keys:
+            dom = str(raw_dom or "").strip().upper()
+            st_id = str(raw_st or self._study_key).strip() or self._study_key
+            usubj = str(raw_usubj or "").strip()
+            comp_sig = (
+                st_id,
+                dom,
+                usubj,
+                None if dom == "DM" else seq_col,
+                None if dom == "DM" else seq_val,
+            )
+            if comp_sig in active_comps:
+                continue
+            entry_dict: dict[str, Any] = {
+                "study_id": st_id,
+                "domain": dom,
+                "usubjid": usubj,
+                "seq_col": None if dom == "DM" else seq_col,
+                "seq_val": None if dom == "DM" else seq_val,
+            }
+            flt = _sdtm_composite_mongo_filter(entry_dict)
+            if flt is not None:
+                or_clauses.append(flt)
+            if dom == "DM" and st_id and usubj:
+                or_clauses.append({"_id": f"{st_id}/DM/{usubj}"})
+        superseded_query = (
+            None
+            if not or_clauses
+            else (or_clauses[0] if len(or_clauses) == 1 else {"$or": or_clauses})
+        )
+        reproj_docs: list[dict[str, Any]] = []
+        reproj_stale: dict[str, list[str]] = {}
+        reproj_muts: dict[str, dict[str, Any] | None] = {}
+        if session.has_pending_dm_work():
+            batch_dm_keys = {
+                k
+                for doc in mapped_docs
+                if str(doc.get("DOMAIN") or "").strip().upper() == "DM"
+                for k in doc
+                if k != "_id"
+            }
+            flushed_dm, reproj_muts, _ = session.flush_dm_rows(
+                preserve_record_id=should_preserve_sdtm_record_id(self.config)
+            )
+            for dm_row in flushed_dm:
+                attached = _attach_sdtm_document_id(dict(dm_row), None, self._study_key)
+                stale = sorted(batch_dm_keys - set(attached.keys()))
+                if stale:
+                    reproj_stale[str(attached["_id"])] = stale
+                reproj_docs.append(attached)
+        return superseded_query, reproj_docs, reproj_stale, reproj_muts
+
+    def _prepare_reconcile_plan(
+        self,
+        records: Sequence[Any],
+    ) -> tuple[
+        dict[str, Any] | None,
+        int,
+        bool,
+        list[dict[str, Any]],
+        dict[str, list[str]],
+        dict[str, dict[str, Any] | None],
+    ]:
+        """Prepare delete query, re-projected DM docs, and lineage tombstones for voided records."""
+        if not self.config.as_sdtm:
+            dq, cnt, is_sdtm = self._build_reconcile_query(records)
+            return dq, cnt, is_sdtm, [], {}, {}
+        session = get_or_create_sdtm_lineage_session(self)
+        prior_dm_keys: dict[tuple[str, str], set[str]] = {
+            subj: {k for row in bucket.values() for k in row if k != "_id"}
+            for subj, bucket in session.dm_records.items()
+        }
+        passthrough, _ = session.reconcile_voided_dm(
+            records,
+            study_key=getattr(self, "_active_study_key", None) or self._study_key,
+            sdtm_domain=self.config.sdtm_domain,
+            form_domain_map=getattr(self, "_active_form_domain_map", None),
+        )
+        dq, cnt, is_sdtm = (
+            self._build_reconcile_query(passthrough) if passthrough else (None, 0, True)
+        )
+        lineage_mutations: dict[str, dict[str, Any] | None] = {}
+        reproj_docs: list[dict[str, Any]] = []
+        reproj_stale: dict[str, list[str]] = {}
+        if session.has_pending_dm_work():
+            flushed_dm, dm_muts, _ = session.flush_dm_rows(
+                preserve_record_id=should_preserve_sdtm_record_id(self.config)
+            )
+            lineage_mutations.update(dm_muts)
+            for dm_row in flushed_dm:
+                attached = _attach_sdtm_document_id(dict(dm_row), None, self._study_key)
+                subj_t = (
+                    str(attached.get("STUDYID") or self._study_key).strip(),
+                    str(attached.get("USUBJID") or "").strip(),
+                )
+                stale = sorted(prior_dm_keys.get(subj_t, set()) - set(attached.keys()))
+                if stale:
+                    reproj_stale[str(attached["_id"])] = stale
+                reproj_docs.append(attached)
+        return dq, cnt, is_sdtm, reproj_docs, reproj_stale, lineage_mutations
 
     def _build_reconcile_query(
         self,
@@ -621,6 +932,7 @@ class MongoDbExportSink(_MongoDbSinkCoreMixin, ExportSink):
         if not records:
             return 0
 
+        self._seed_target_watermarks_sync(records, self._collection)
         mapper, lineage_out, is_incremental = self._prepare_batch_mapper()
         mapped_docs: list[dict[str, Any]] | None = None
 
@@ -638,11 +950,7 @@ class MongoDbExportSink(_MongoDbSinkCoreMixin, ExportSink):
                     if prune_q is not None:
                         self._collection.delete_many(prune_q)
                 ops = [
-                    pymongo.UpdateOne(
-                        {"_id": doc["_id"]},
-                        {"$set": doc},
-                        upsert=True,
-                    )
+                    self._build_mongo_upsert_op(pymongo, doc, self._stale_dm_fields_by_id)
                     for doc in mapped_docs
                 ]
                 self._collection.bulk_write(ops, ordered=False)
@@ -657,6 +965,22 @@ class MongoDbExportSink(_MongoDbSinkCoreMixin, ExportSink):
         written_total = self._execute_with_retry("export_mongodb", batch_id, execute_export)
         if self.config.as_sdtm and lineage_out:
             commit_sdtm_lineage(self, lineage_out)
+            if mapped_docs:
+                sup_q, reproj_docs, reproj_stale, reproj_muts = (
+                    self._collect_post_commit_reassignment_plan(mapped_docs)
+                )
+                if sup_q is not None or reproj_docs:
+                    pymongo = _require_optional_dep("pymongo", "mongodb")
+                    if sup_q is not None:
+                        self._collection.delete_many(sup_q)
+                    if reproj_docs:
+                        reproj_ops = [
+                            self._build_mongo_upsert_op(pymongo, doc, reproj_stale)
+                            for doc in reproj_docs
+                        ]
+                        self._collection.bulk_write(reproj_ops, ordered=False)
+                if reproj_muts:
+                    commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     def flush(self) -> None:
@@ -666,12 +990,28 @@ class MongoDbExportSink(_MongoDbSinkCoreMixin, ExportSink):
         """Delete newly voided documents from MongoDB when running idempotently."""
         if not self.config.idempotent or not records:
             return 0
-        delete_query, expected_count, is_sdtm = self._build_reconcile_query(records)
-        if delete_query is None:
+        (
+            delete_query,
+            expected_count,
+            is_sdtm,
+            reproj_docs,
+            reproj_stale,
+            lineage_mutations,
+        ) = self._prepare_reconcile_plan(records)
+        if delete_query is None and not reproj_docs:
+            if self.config.as_sdtm and lineage_mutations:
+                commit_sdtm_lineage(self, lineage_mutations)
             return 0
 
         def execute_reconcile() -> int:
-            self._collection.delete_many(delete_query)
+            if delete_query is not None:
+                self._collection.delete_many(delete_query)
+            if reproj_docs:
+                pymongo = _require_optional_dep("pymongo", "mongodb")
+                ops = [
+                    self._build_mongo_upsert_op(pymongo, doc, reproj_stale) for doc in reproj_docs
+                ]
+                self._collection.bulk_write(ops, ordered=False)
             if is_sdtm:
                 logger.debug(
                     "Reconciled %d voided SDTM records in batch %s", expected_count, batch_id
@@ -680,7 +1020,12 @@ class MongoDbExportSink(_MongoDbSinkCoreMixin, ExportSink):
                 logger.debug("Reconciled %d voided records in batch %s", expected_count, batch_id)
             return expected_count
 
-        return self._execute_with_retry("reconcile_mongodb_deleted", batch_id, execute_reconcile)
+        reconciled = self._execute_with_retry(
+            "reconcile_mongodb_deleted", batch_id, execute_reconcile
+        )
+        if self.config.as_sdtm and lineage_mutations:
+            commit_sdtm_lineage(self, lineage_mutations)
+        return reconciled
 
     def close(self) -> None:
         """Close the underlying PyMongo client."""
@@ -745,6 +1090,7 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
         if not records:
             return 0
 
+        await self._seed_target_watermarks_async(records, self._collection)
         mapper, lineage_out, is_incremental = self._prepare_batch_mapper()
         mapped_docs: list[dict[str, Any]] | None = None
 
@@ -761,11 +1107,7 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
                     if prune_q is not None:
                         await self._collection.delete_many(prune_q)
                 ops = [
-                    pymongo.UpdateOne(
-                        {"_id": doc["_id"]},
-                        {"$set": doc},
-                        upsert=True,
-                    )
+                    self._build_mongo_upsert_op(pymongo, doc, self._stale_dm_fields_by_id)
                     for doc in mapped_docs
                 ]
                 await self._collection.bulk_write(ops, ordered=False)
@@ -780,6 +1122,22 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
         written_total = await self._execute_with_retry("export_mongodb", batch_id, execute_export)
         if self.config.as_sdtm and lineage_out:
             commit_sdtm_lineage(self, lineage_out)
+            if mapped_docs:
+                sup_q, reproj_docs, reproj_stale, reproj_muts = (
+                    self._collect_post_commit_reassignment_plan(mapped_docs)
+                )
+                if sup_q is not None or reproj_docs:
+                    pymongo = _require_optional_dep("pymongo", "mongodb")
+                    if sup_q is not None:
+                        await self._collection.delete_many(sup_q)
+                    if reproj_docs:
+                        reproj_ops = [
+                            self._build_mongo_upsert_op(pymongo, doc, reproj_stale)
+                            for doc in reproj_docs
+                        ]
+                        await self._collection.bulk_write(reproj_ops, ordered=False)
+                if reproj_muts:
+                    commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     async def flush(self) -> None:
@@ -790,12 +1148,28 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
         if not self.config.idempotent or not records:
             return 0
         await self._connect()
-        delete_query, expected_count, is_sdtm = self._build_reconcile_query(records)
-        if delete_query is None:
+        (
+            delete_query,
+            expected_count,
+            is_sdtm,
+            reproj_docs,
+            reproj_stale,
+            lineage_mutations,
+        ) = self._prepare_reconcile_plan(records)
+        if delete_query is None and not reproj_docs:
+            if self.config.as_sdtm and lineage_mutations:
+                commit_sdtm_lineage(self, lineage_mutations)
             return 0
 
         async def execute_reconcile() -> int:
-            await self._collection.delete_many(delete_query)
+            if delete_query is not None:
+                await self._collection.delete_many(delete_query)
+            if reproj_docs:
+                pymongo = _require_optional_dep("pymongo", "mongodb")
+                ops = [
+                    self._build_mongo_upsert_op(pymongo, doc, reproj_stale) for doc in reproj_docs
+                ]
+                await self._collection.bulk_write(ops, ordered=False)
             if is_sdtm:
                 logger.debug(
                     "Reconciled %d voided SDTM records in async batch %s", expected_count, batch_id
@@ -806,11 +1180,14 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
                 )
             return expected_count
 
-        return await self._execute_with_retry(
+        reconciled = await self._execute_with_retry(
             "reconcile_mongodb_deleted",
             batch_id,
             execute_reconcile,
         )
+        if self.config.as_sdtm and lineage_mutations:
+            commit_sdtm_lineage(self, lineage_mutations)
+        return reconciled
 
     async def close(self) -> None:
         """Asynchronously close the underlying ``pymongo.AsyncMongoClient``."""

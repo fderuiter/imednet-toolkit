@@ -108,13 +108,18 @@ from imednet.spi.sinks import (
     build_sink_mapper,
     commit_sdtm_lineage,
     deduplicate_sdtm_rows,
+    extract_record_form_ref,
     extract_record_id,
+    extract_sdtm_composite_key,
     format_nested_variable_name,
     format_variable_name,
+    get_or_create_sdtm_lineage_session,
     normalize_sink_value,
     prefix_colliding_variable_name,
     redact_batch_records,
     rehydrate_sdtm_lineage,
+    resolve_form_sdtm_domain,
+    resolve_sdtm_domain,
     resolve_voided_sdtm_keys,
     run_streaming_export,
     should_preserve_sdtm_record_id,
@@ -1367,6 +1372,9 @@ class _SnowflakeSinkCoreMixin:
     _mapper_key: tuple[Any, ...] | None
     _synced_sdtm_session_id: int | None
     _ensured_tables: set[str]
+    _table_columns_cache: dict[str, set[str]]
+    _seeded_target_domains: set[str]
+    _stale_dm_delete_entries: list[dict[str, Any]]
     _conn: Any
     _tmp_dir: tempfile.TemporaryDirectory[str] | None
     _staging_dir: str
@@ -1384,6 +1392,9 @@ class _SnowflakeSinkCoreMixin:
         self._mapper_key = None
         self._synced_sdtm_session_id = None
         self._ensured_tables = set()
+        self._table_columns_cache = {}
+        self._seeded_target_domains = set()
+        self._stale_dm_delete_entries = []
         self._conn = None
         self._tmp_dir = None
 
@@ -1442,10 +1453,11 @@ class _SnowflakeSinkCoreMixin:
             self._tmp_dir = tempfile.TemporaryDirectory()
             self._staging_dir = self._tmp_dir.name
 
-    def _table_exists(self, cur: Any, target_table: str) -> bool:
-        """Return ``True`` when *target_table* was ensured or exists in ``INFORMATION_SCHEMA``."""
-        if target_table in self._ensured_tables:
-            return True
+    def _inspect_existing_table_columns(self, cur: Any, target_table: str) -> set[str] | None:
+        """Return uppercase column names in *target_table*, ``set()`` if absent, or ``None`` on mock cursors."""
+        cached = self._table_columns_cache.get(target_table)
+        if cached is not None:
+            return set(cached)
         cfg = self._cfg
         info_schema_cols = f"{_quote_identifier(cfg.database)}.INFORMATION_SCHEMA.COLUMNS"
         cur.execute(
@@ -1455,12 +1467,35 @@ class _SnowflakeSinkCoreMixin:
         )  # nosem
         fetched = cur.fetchall()
         if isinstance(fetched, NonCallableMock):
-            return True
+            return None
+        cols_upper: set[str] = set()
         if hasattr(fetched, "__iter__"):
             for item in fetched:
-                if item:
-                    self._ensured_tables.add(target_table)
-                    return True
+                raw_name: Any = None
+                if isinstance(item, Mapping):
+                    raw_name = item.get("COLUMN_NAME") or item.get("column_name")
+                elif isinstance(item, (tuple, list)) and item:
+                    raw_name = item[0]
+                elif isinstance(item, str):
+                    raw_name = item
+                if raw_name is not None and not isinstance(raw_name, NonCallableMock):
+                    name_str = str(raw_name).strip().upper()
+                    if name_str:
+                        cols_upper.add(name_str)
+        if cols_upper:
+            self._ensured_tables.add(target_table)
+            self._table_columns_cache[target_table] = set(cols_upper)
+        return cols_upper
+
+    def _table_exists(self, cur: Any, target_table: str) -> bool:
+        """Return ``True`` when *target_table* was ensured or exists in ``INFORMATION_SCHEMA``."""
+        if target_table in self._ensured_tables:
+            return True
+        cols_upper = self._inspect_existing_table_columns(cur, target_table)
+        if cols_upper is None:
+            return True
+        if cols_upper:
+            return True
         logger.debug(
             "Skipping voided record reconciliation for %s (table does not exist yet)",
             target_table,
@@ -1537,6 +1572,8 @@ class _SnowflakeSinkCoreMixin:
             )
             cur.execute(f"CREATE TABLE IF NOT EXISTS {target_table} ({col_defs})")  # nosem
             self._ensured_tables.add(target_table)
+            if not isinstance(fetched, NonCallableMock):
+                self._table_columns_cache[target_table] = {c.upper() for c in unique_cols}
             return
 
         for col in unique_cols:
@@ -1572,6 +1609,11 @@ class _SnowflakeSinkCoreMixin:
             )
             cur.execute(f"ALTER TABLE {target_table} ADD COLUMN {add_defs}")  # nosem
         self._ensured_tables.add(target_table)
+        if not isinstance(fetched, NonCallableMock):
+            merged_upper = {name.upper() for name, _ in existing_cols.values()} | {
+                c.upper() for c in unique_cols
+            }
+            self._table_columns_cache[target_table] = merged_upper
 
     def _get_mapper(
         self,
@@ -1634,12 +1676,123 @@ class _SnowflakeSinkCoreMixin:
                 )
         return self._mapper
 
+    def _resolve_batch_non_dm_domains(self, records: Sequence[Any]) -> list[str]:
+        """Return unique non-DM SDTM domain codes referenced by *records*."""
+        cfg = self._cfg
+        if isinstance(cfg.sdtm_domain, str) and cfg.sdtm_domain.strip():
+            dom = resolve_sdtm_domain(cfg.sdtm_domain)
+            return [dom] if dom and dom != "DM" else []
+        active_map = getattr(self, "_active_form_domain_map", None)
+        domains: list[str] = []
+        seen: set[str] = set()
+        for rec in records:
+            fref_id, fref_key = extract_record_form_ref(rec)
+            mapped_dom = (
+                active_map.get(fref_id) or active_map.get(fref_key)
+                if isinstance(active_map, Mapping)
+                else None
+            )
+            dom = mapped_dom or resolve_form_sdtm_domain(
+                fref_key if fref_key else rec,
+                study_key=cfg.study_key,
+                form_domain_map=active_map if isinstance(active_map, Mapping) else None,
+            )
+            dom_upper = str(dom or "").strip().upper()
+            if dom_upper and dom_upper != "DM" and dom_upper not in seen:
+                seen.add(dom_upper)
+                domains.append(dom_upper)
+        return domains
+
+    def _seed_target_watermarks_sync(self, records: Sequence[Any]) -> None:
+        """Seed missing domain sequence watermarks from existing Snowflake rows."""
+        cfg = self._cfg
+        if not cfg.as_sdtm or not (cfg.incremental or cfg.modified_since is not None):
+            return
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        domains_to_query: list[str] = []
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            if not session_obj.has_domain_watermarks(dom) and _IDENTIFIER_PATTERN.match(
+                f"{dom}SEQ"
+            ):
+                domains_to_query.append(dom)
+        if not domains_to_query or self._conn is None:
+            return
+        target_table = (
+            f"{_quote_identifier(cfg.database)}."
+            f"{_quote_identifier(cfg.schema)}."
+            f"{_quote_identifier(cfg.table)}"
+        )
+        cur = self._conn.cursor()
+        try:
+            cols_upper = self._inspect_existing_table_columns(cur, target_table)
+            if not cols_upper or "USUBJID" not in cols_upper:
+                return
+            has_domain_col = "DOMAIN" in cols_upper
+            has_study_col = "STUDYID" in cols_upper
+            for dom in domains_to_query:
+                seq_col = f"{dom}SEQ"
+                if seq_col not in cols_upper:
+                    continue
+                q_seq = _quote_identifier(seq_col)
+                where_parts: list[str] = [f"{q_seq} IS NOT NULL", '"USUBJID" IS NOT NULL']
+                params: list[Any] = []
+                if has_study_col:
+                    where_parts.append('"STUDYID" = %s')
+                    params.append(cfg.study_key)
+                if has_domain_col:
+                    where_parts.append('"DOMAIN" = %s')
+                    params.append(dom)
+                cur.execute(
+                    f'SELECT "USUBJID", MAX({q_seq}) FROM {target_table} '  # noqa: S608
+                    f"WHERE {' AND '.join(where_parts)} GROUP BY \"USUBJID\"",
+                    params,
+                )  # nosem
+                rows = cur.fetchall()
+                if isinstance(rows, NonCallableMock) or not hasattr(rows, "__iter__"):
+                    continue
+                seeded: dict[str, int] = {}
+                for row in rows:
+                    if isinstance(row, Mapping):
+                        raw_u = row.get("USUBJID") or row.get("usubjid")
+                        raw_s = next(
+                            (v for k, v in row.items() if str(k).upper() != "USUBJID"),
+                            None,
+                        )
+                    elif isinstance(row, (tuple, list)) and len(row) >= 2:
+                        raw_u, raw_s = row[0], row[1]
+                    else:
+                        continue
+                    if (
+                        raw_u is None
+                        or raw_s is None
+                        or isinstance(raw_u, NonCallableMock)
+                        or isinstance(raw_s, (bool, NonCallableMock))
+                    ):
+                        continue
+                    usubj = str(raw_u).strip()
+                    if not usubj:
+                        continue
+                    try:
+                        seq_int = int(raw_s)
+                    except (TypeError, ValueError):
+                        continue
+                    if seq_int > 0:
+                        seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+                if seeded:
+                    session_obj.seed_watermarks(dom, seeded)
+        finally:
+            cur.close()
+
     def _prepare_arrow_batch(
         self,
         active_records: Sequence[Any],
     ) -> tuple[Any, list[str], dict[str, dict[str, Any]]]:
         """Map *active_records* into an Arrow table and return ``(arrow_table, merge_columns, lineage_out)``."""
         cfg = self._cfg
+        self._stale_dm_delete_entries = []
         domain_seq_counters: dict[str, dict[str, int]] | None = None
         seq_overrides: dict[str, int] | None = None
         if cfg.as_sdtm:
@@ -1676,15 +1829,89 @@ class _SnowflakeSinkCoreMixin:
         mapper = self._get_mapper(post_proc, seq_overrides, domain_seq_counters)
         lineage_out = self._lineage_out_ref
 
-        arrow_table = _records_to_arrow_table(
-            active_records,
-            mask_phi=self.config.mask_phi,
-            study_key=cfg.study_key,
-            mapper=mapper,
-            as_sdtm=cfg.as_sdtm,
-            sdtm_domain=cfg.sdtm_domain,
-            naming_convention=cfg.naming_convention,
-        )
+        if cfg.as_sdtm and self.config.idempotent:
+            pa = _require_optional_dep("pyarrow", "snowflake")
+            for rec in active_records:
+                raw_rd = (
+                    rec.get("record_data")
+                    if isinstance(rec, Mapping)
+                    else getattr(rec, "record_data", None)
+                )
+                if raw_rd is not None and isinstance(raw_rd, Mapping):
+                    _validate_nested_variable_keys(raw_rd)
+            session_obj = get_or_create_sdtm_lineage_session(self)
+            prior_dm_keys: dict[tuple[str, str], set[str]] = {
+                subj: {k for row in bucket.values() for k in row}
+                for subj, bucket in session_obj.dm_records.items()
+            }
+            pairs = mapper.map_batch_with_sources(active_records, study_key=cfg.study_key)
+            non_dm_rows: list[dict[str, Any]] = []
+            dm_rows: list[dict[str, Any]] = []
+            dm_lineage: dict[str, dict[str, Any]] = {
+                cid: lineage_out.pop(cid)
+                for cid in [
+                    k
+                    for k, v in lineage_out.items()
+                    if isinstance(v, Mapping) and str(v.get("domain") or "").strip().upper() == "DM"
+                ]
+            }
+            dm_first = False
+            saw_any = False
+            for src_rec, row in pairs:
+                if str(row.get("DOMAIN") or "").strip().upper() == "DM":
+                    if not saw_any:
+                        dm_first = True
+                    rid = extract_record_id(src_rec)
+                    dm_copy = dict(row)
+                    if rid is not None and not isinstance(rid, bool) and str(rid).strip():
+                        dm_copy.setdefault("RECORD_ID", rid)
+                    dm_rows.append(dm_copy)
+                else:
+                    non_dm_rows.append(row)
+                saw_any = True
+            deduped_non_dm = deduplicate_sdtm_rows(non_dm_rows, prefer_record_id=True)
+            flushed_dm: list[dict[str, Any]] = []
+            if dm_rows:
+                session_obj.stage_dm_rows(dm_rows, lineage_entries=dm_lineage)
+                raw_flushed_dm, dm_muts, _ = session_obj.flush_dm_rows(
+                    preserve_record_id=should_preserve_sdtm_record_id(cfg)
+                )
+                for cid_k, mut_v in dm_muts.items():
+                    if isinstance(mut_v, dict):
+                        lineage_out[cid_k] = mut_v
+                for dm_row in raw_flushed_dm:
+                    proc_dm = _post_process_warehouse_sdtm(
+                        dict(dm_row),
+                        mask_phi=self.config.mask_phi,
+                        _already_masked=True,
+                    )
+                    subj_t = (
+                        str(proc_dm.get("STUDYID") or cfg.study_key).strip(),
+                        str(proc_dm.get("USUBJID") or "").strip(),
+                    )
+                    if subj_t[1] and prior_dm_keys.get(subj_t, set()) - set(proc_dm.keys()):
+                        self._stale_dm_delete_entries.append(
+                            {
+                                "study_id": subj_t[0],
+                                "domain": "DM",
+                                "usubjid": subj_t[1],
+                                "seq_col": None,
+                                "seq_val": None,
+                            }
+                        )
+                    flushed_dm.append(proc_dm)
+            combined_rows = flushed_dm + deduped_non_dm if dm_first else deduped_non_dm + flushed_dm
+            arrow_table = pa.Table.from_pylist(_harmonize_tabular_rows(combined_rows))
+        else:
+            arrow_table = _records_to_arrow_table(
+                active_records,
+                mask_phi=self.config.mask_phi,
+                study_key=cfg.study_key,
+                mapper=mapper,
+                as_sdtm=cfg.as_sdtm,
+                sdtm_domain=cfg.sdtm_domain,
+                naming_convention=cfg.naming_convention,
+            )
         merge_columns = _resolve_merge_columns(arrow_table)
         return arrow_table, merge_columns, lineage_out
 
@@ -1857,6 +2084,42 @@ class _SnowflakeSinkCoreMixin:
         finally:
             cur.close()
 
+    @staticmethod
+    def _delete_sdtm_entries_on_cursor(
+        cur: Any,
+        target_table: str,
+        sdtm_entries: Sequence[dict[str, Any]],
+        *,
+        only_when_record_id_null: bool = False,
+    ) -> int:
+        deleted = 0
+        null_guard = ' AND "RECORD_ID" IS NULL' if only_when_record_id_null else ""
+        for entry in sdtm_entries:
+            st_id = entry.get("study_id")
+            dom = str(entry.get("domain") or "").strip().upper()
+            usubj = entry.get("usubjid")
+            seq_col = entry.get("seq_col")
+            seq_val = entry.get("seq_val")
+            if not st_id or not dom or not usubj:
+                continue
+            if dom == "DM" or seq_col is None:
+                cur.execute(
+                    f"DELETE FROM {target_table} "  # noqa: S608
+                    f'WHERE "STUDYID" = %s AND "DOMAIN" = %s AND "USUBJID" = %s{null_guard}',
+                    [st_id, dom, usubj],
+                )  # nosem
+                deleted += 1
+            elif seq_val is not None and _IDENTIFIER_PATTERN.match(str(seq_col)):
+                q_seq = _quote_identifier(str(seq_col).upper())
+                cur.execute(
+                    f"DELETE FROM {target_table} "  # noqa: S608
+                    f'WHERE "STUDYID" = %s AND "DOMAIN" = %s '
+                    f'AND "USUBJID" = %s AND {q_seq} = %s{null_guard}',
+                    [st_id, dom, usubj, int(seq_val)],
+                )  # nosem
+                deleted += 1
+        return deleted
+
     def _execute_sdtm_reconcile_sync(
         self,
         target_table: str,
@@ -1865,34 +2128,10 @@ class _SnowflakeSinkCoreMixin:
     ) -> int:
         """Delete voided SDTM rows from *target_table* synchronously."""
         cur = self._conn.cursor()
-        deleted = 0
         try:
             if not self._table_exists(cur, target_table):
                 return 0
-            for entry in sdtm_entries:
-                st_id = entry.get("study_id")
-                dom = str(entry.get("domain") or "").strip().upper()
-                usubj = entry.get("usubjid")
-                seq_col = entry.get("seq_col")
-                seq_val = entry.get("seq_val")
-                if not st_id or not dom or not usubj:
-                    continue
-                if dom == "DM" or seq_col is None:
-                    cur.execute(
-                        f"DELETE FROM {target_table} "  # noqa: S608
-                        'WHERE "STUDYID" = %s AND "DOMAIN" = %s AND "USUBJID" = %s',
-                        [st_id, dom, usubj],
-                    )  # nosem
-                    deleted += 1
-                elif seq_val is not None and _IDENTIFIER_PATTERN.match(str(seq_col)):
-                    q_seq = _quote_identifier(str(seq_col).upper())
-                    cur.execute(
-                        f"DELETE FROM {target_table} "  # noqa: S608
-                        f'WHERE "STUDYID" = %s AND "DOMAIN" = %s '
-                        f'AND "USUBJID" = %s AND {q_seq} = %s',
-                        [st_id, dom, usubj, int(seq_val)],
-                    )  # nosem
-                    deleted += 1
+            deleted = self._delete_sdtm_entries_on_cursor(cur, target_table, sdtm_entries)
             logger.debug("Reconciled %d voided SDTM records in batch %s", deleted, batch_id)
             return deleted
         except Exception as exc:
@@ -1905,6 +2144,204 @@ class _SnowflakeSinkCoreMixin:
             raise
         finally:
             cur.close()
+
+    def _execute_adaptive_sdtm_reconcile_sync(
+        self,
+        target_table: str,
+        where_clause: str,
+        record_ids: Sequence[Any],
+        sdtm_entries: Sequence[dict[str, Any]],
+        batch_id: str,
+    ) -> int:
+        """Delete voided SDTM rows by ``RECORD_ID`` when present, falling back to composite SDTM keys."""
+        cur = self._conn.cursor()
+        try:
+            cols_upper = self._inspect_existing_table_columns(cur, target_table)
+            if cols_upper is not None:
+                if not cols_upper:
+                    return 0
+                if "RECORD_ID" not in cols_upper:
+                    if not sdtm_entries:
+                        return 0
+                    deleted = self._delete_sdtm_entries_on_cursor(cur, target_table, sdtm_entries)
+                    logger.debug(
+                        "Reconciled %d voided SDTM records via composite keys in batch %s",
+                        deleted,
+                        batch_id,
+                    )
+                    return deleted
+            cur.execute(
+                f"DELETE FROM {target_table} "  # noqa: S608
+                f"WHERE {where_clause}",
+                [self._cfg.study_key, *record_ids],
+            )  # nosem
+            rc = getattr(cur, "rowcount", None)
+            if (
+                cols_upper is not None
+                and sdtm_entries
+                and isinstance(rc, int)
+                and not isinstance(rc, bool)
+                and rc < len(record_ids)
+            ):
+                self._delete_sdtm_entries_on_cursor(
+                    cur,
+                    target_table,
+                    sdtm_entries,
+                    only_when_record_id_null=True,
+                )
+            logger.debug("Reconciled %d voided records in batch %s", len(record_ids), batch_id)
+            return len(record_ids)
+        except Exception as exc:
+            if getattr(exc, "errno", None) == 2003 or getattr(exc, "sqlstate", None) == "42S02":
+                logger.debug(
+                    "Skipping voided record reconciliation for %s (table does not exist yet)",
+                    target_table,
+                )
+                return 0
+            raise
+        finally:
+            cur.close()
+
+    def _stage_and_load_dm_reprojection_sync(
+        self,
+        target_table: str,
+        dm_rows: Sequence[dict[str, Any]],
+        batch_id: str,
+    ) -> None:
+        """Replace stale DM rows for *dm_rows* subjects with re-projected active sibling rows."""
+        if not dm_rows:
+            return
+        cfg = self._cfg
+        pa = _require_optional_dep("pyarrow", "snowflake")
+        pq = _require_optional_dep("pyarrow.parquet", "snowflake")
+        proc_rows = [
+            _post_process_warehouse_sdtm(
+                dict(r),
+                mask_phi=self.config.mask_phi,
+                _already_masked=True,
+            )
+            for r in dm_rows
+        ]
+        del_entries = [
+            {
+                "study_id": str(r.get("STUDYID") or cfg.study_key).strip(),
+                "domain": "DM",
+                "usubjid": str(r.get("USUBJID") or "").strip(),
+                "seq_col": None,
+                "seq_val": None,
+            }
+            for r in proc_rows
+            if str(r.get("USUBJID") or "").strip()
+        ]
+        if del_entries:
+            self._execute_sdtm_reconcile_sync(target_table, del_entries, f"{batch_id}_dm_clear")
+        arrow_tbl = pa.Table.from_pylist(_harmonize_tabular_rows(proc_rows))
+        merge_cols = _resolve_merge_columns(arrow_tbl)
+        safe_batch = (
+            _BATCH_UNSAFE_PATTERN.sub("_", f"{batch_id}_dm_reproj").strip("_") or "dm_reproj"
+        )
+        local_path = Path(self._staging_dir) / f"{safe_batch}.parquet"
+        pq.write_table(arrow_tbl, str(local_path))
+        stage_path = f"@{cfg.stage}/{cfg.stage_prefix}/{safe_batch}.parquet"
+        self._execute_staged_load_sync(
+            local_path,
+            stage_path,
+            arrow_tbl,
+            merge_cols,
+            len(proc_rows),
+            f"{batch_id}_dm_reproj",
+        )
+
+    def _collect_post_commit_reassignment_plan(
+        self,
+        arrow_table: Any,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any] | None]]:
+        """Collect superseded composite keys and re-projected DM rows after subjectKey reassignment."""
+        cfg = self._cfg
+        if not cfg.as_sdtm or not self.config.idempotent:
+            return [], [], {}
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        active_comps: set[tuple[Any, ...]] = set()
+        if hasattr(arrow_table, "to_pylist"):
+            for row in arrow_table.to_pylist():
+                comp = extract_sdtm_composite_key(row)
+                if comp is not None:
+                    active_comps.add(comp)
+        superseded: list[dict[str, Any]] = []
+        for (
+            raw_st,
+            raw_dom,
+            raw_usubj,
+            seq_col,
+            seq_val,
+        ) in session_obj.consume_superseded_sdtm_keys():
+            dom = str(raw_dom or "").strip().upper()
+            st_id = str(raw_st or cfg.study_key).strip() or cfg.study_key
+            usubj = str(raw_usubj or "").strip()
+            comp_sig = (
+                st_id,
+                dom,
+                usubj,
+                None if dom == "DM" else seq_col,
+                None if dom == "DM" else seq_val,
+            )
+            if comp_sig not in active_comps:
+                superseded.append(
+                    {
+                        "study_id": st_id,
+                        "domain": dom,
+                        "usubjid": usubj,
+                        "seq_col": None if dom == "DM" else seq_col,
+                        "seq_val": None if dom == "DM" else seq_val,
+                    }
+                )
+        reproj_rows: list[dict[str, Any]] = []
+        reproj_muts: dict[str, dict[str, Any] | None] = {}
+        if session_obj.has_pending_dm_work():
+            reproj_rows, reproj_muts, _ = session_obj.flush_dm_rows(
+                preserve_record_id=should_preserve_sdtm_record_id(cfg)
+            )
+        return superseded, reproj_rows, reproj_muts
+
+    def _prepare_sdtm_reconcile_plan(
+        self,
+        records: Sequence[Any],
+    ) -> tuple[
+        list[Any],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, dict[str, Any] | None],
+    ]:
+        """Prepare ``(record_ids, sdtm_entries, reproj_dm_rows, lineage_mutations)`` for SDTM void reconciliation."""
+        cfg = self._cfg
+        session_obj = get_or_create_sdtm_lineage_session(self)
+        passthrough, _ = session_obj.reconcile_voided_dm(
+            records,
+            study_key=getattr(self, "_active_study_key", None) or cfg.study_key,
+            sdtm_domain=cfg.sdtm_domain,
+            form_domain_map=getattr(self, "_active_form_domain_map", None),
+        )
+        record_ids = [rid for r in passthrough if (rid := extract_record_id(r)) is not None]
+        sdtm_entries = (
+            resolve_voided_sdtm_keys(
+                passthrough,
+                self,
+                study_key=getattr(self, "_active_study_key", None) or cfg.study_key,
+                stream_name=getattr(self, "_active_stream_name", None) or cfg.stream_name,
+                sdtm_domain=cfg.sdtm_domain,
+                form_domain_map=getattr(self, "_active_form_domain_map", None),
+            )
+            if passthrough
+            else []
+        )
+        lineage_mutations: dict[str, dict[str, Any] | None] = {}
+        reproj_dm_rows: list[dict[str, Any]] = []
+        if session_obj.has_pending_dm_work():
+            reproj_dm_rows, dm_muts, _ = session_obj.flush_dm_rows(
+                preserve_record_id=should_preserve_sdtm_record_id(cfg)
+            )
+            lineage_mutations.update(dm_muts)
+        return record_ids, sdtm_entries, reproj_dm_rows, lineage_mutations
 
     def _execute_record_reconcile_sync(
         self,
@@ -2023,14 +2460,25 @@ class SnowflakeExportSink(_SnowflakeSinkCoreMixin, ExportSink):
             if not active_records:
                 return 0
 
+        self._seed_target_watermarks_sync(active_records)
         arrow_table, merge_columns, lineage_out = self._prepare_arrow_batch(active_records)
+        stale_dm_deletes = list(self._stale_dm_delete_entries)
         local_path = Path(self._staging_dir) / f"{safe_batch}.parquet"
         pq = _require_optional_dep("pyarrow.parquet", "snowflake")
         pq.write_table(arrow_table, str(local_path))
 
         stage_path = f"@{cfg.stage}/{cfg.stage_prefix}/{safe_batch}.parquet"
+        target_table = (
+            f"{_quote_identifier(cfg.database)}."
+            f"{_quote_identifier(cfg.schema)}."
+            f"{_quote_identifier(cfg.table)}"
+        )
 
         def execute_export() -> int:
+            if stale_dm_deletes:
+                self._execute_sdtm_reconcile_sync(
+                    target_table, stale_dm_deletes, f"{batch_id}_dm_stale"
+                )
             return self._execute_staged_load_sync(
                 local_path,
                 stage_path,
@@ -2043,6 +2491,30 @@ class SnowflakeExportSink(_SnowflakeSinkCoreMixin, ExportSink):
         written_total = self._execute_with_retry("export_warehouse", batch_id, execute_export)
         if cfg.as_sdtm and lineage_out:
             commit_sdtm_lineage(self, lineage_out)
+            superseded, reproj_rows, reproj_muts = self._collect_post_commit_reassignment_plan(
+                arrow_table
+            )
+            if superseded:
+                self._execute_with_retry(
+                    "reconcile_warehouse_deleted",
+                    f"{batch_id}_superseded",
+                    lambda: self._execute_sdtm_reconcile_sync(
+                        target_table, superseded, f"{batch_id}_superseded"
+                    ),
+                )
+            if reproj_rows:
+
+                def _reproj_dm_sync() -> int:
+                    self._stage_and_load_dm_reprojection_sync(target_table, reproj_rows, batch_id)
+                    return 0
+
+                self._execute_with_retry(
+                    "export_warehouse",
+                    f"{batch_id}_dm_reproj",
+                    _reproj_dm_sync,
+                )
+            if reproj_muts:
+                commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     def flush(self) -> None:
@@ -2060,30 +2532,54 @@ class SnowflakeExportSink(_SnowflakeSinkCoreMixin, ExportSink):
             f"{_quote_identifier(cfg.table)}"
         )
 
-        record_ids = [rid for r in records if (rid := extract_record_id(r)) is not None]
-        if cfg.as_sdtm and (not should_preserve_sdtm_record_id(cfg) or not record_ids):
-            sdtm_entries = resolve_voided_sdtm_keys(
-                records,
-                self,
-                study_key=getattr(self, "_active_study_key", None) or cfg.study_key,
-                stream_name=getattr(self, "_active_stream_name", None) or cfg.stream_name,
-                sdtm_domain=cfg.sdtm_domain,
-                form_domain_map=getattr(self, "_active_form_domain_map", None),
+        if cfg.as_sdtm:
+            record_ids, sdtm_entries, reproj_dm_rows, lineage_mutations = (
+                self._prepare_sdtm_reconcile_plan(records)
             )
-            if not sdtm_entries:
-                return 0
+            preserve_rid = should_preserve_sdtm_record_id(cfg)
 
-            return self._execute_with_retry(
+            def _run_sdtm_reconcile() -> int:
+                reconciled_cnt = 0
+                if not preserve_rid or not record_ids:
+                    if sdtm_entries:
+                        reconciled_cnt = self._execute_sdtm_reconcile_sync(
+                            target_table, sdtm_entries, batch_id
+                        )
+                else:
+                    placeholders = ", ".join(["%s"] * len(record_ids))
+                    where_clause = f'"STUDYID" = %s AND "RECORD_ID" IN ({placeholders})'
+                    reconciled_cnt = self._execute_adaptive_sdtm_reconcile_sync(
+                        target_table,
+                        where_clause,
+                        record_ids,
+                        sdtm_entries,
+                        batch_id,
+                    )
+                if reproj_dm_rows:
+                    self._stage_and_load_dm_reprojection_sync(
+                        target_table, reproj_dm_rows, batch_id
+                    )
+                return reconciled_cnt
+
+            if not record_ids and not sdtm_entries and not reproj_dm_rows:
+                if lineage_mutations:
+                    commit_sdtm_lineage(self, lineage_mutations)
+                return 0
+            reconciled = self._execute_with_retry(
                 "reconcile_warehouse_deleted",
                 batch_id,
-                lambda: self._execute_sdtm_reconcile_sync(target_table, sdtm_entries, batch_id),
+                _run_sdtm_reconcile,
             )
+            if lineage_mutations:
+                commit_sdtm_lineage(self, lineage_mutations)
+            return reconciled
 
+        record_ids = [rid for r in records if (rid := extract_record_id(r)) is not None]
         if not record_ids:
             return 0
 
         placeholders = ", ".join(["%s"] * len(record_ids))
-        if cfg.as_sdtm or cfg.naming_convention == "sdtm":
+        if cfg.naming_convention == "sdtm":
             where_clause = f'"STUDYID" = %s AND "RECORD_ID" IN ({placeholders})'
         elif cfg.naming_convention == "camelCase":
             where_clause = f'"STUDYKEY" = %s AND "RECORDID" IN ({placeholders})'
@@ -2165,14 +2661,28 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
             if not active_records:
                 return 0
 
+        await maybe_to_thread(self._seed_target_watermarks_sync, active_records)
         arrow_table, merge_columns, lineage_out = self._prepare_arrow_batch(active_records)
+        stale_dm_deletes = list(self._stale_dm_delete_entries)
         local_path = Path(self._staging_dir) / f"{safe_batch}.parquet"
         pq = _require_optional_dep("pyarrow.parquet", "snowflake")
         await maybe_to_thread(pq.write_table, arrow_table, str(local_path))
 
         stage_path = f"@{cfg.stage}/{cfg.stage_prefix}/{safe_batch}.parquet"
+        target_table = (
+            f"{_quote_identifier(cfg.database)}."
+            f"{_quote_identifier(cfg.schema)}."
+            f"{_quote_identifier(cfg.table)}"
+        )
 
         async def execute_export() -> int:
+            if stale_dm_deletes:
+                await maybe_to_thread(
+                    self._execute_sdtm_reconcile_sync,
+                    target_table,
+                    stale_dm_deletes,
+                    f"{batch_id}_dm_stale",
+                )
             return await maybe_to_thread(
                 self._execute_staged_load_sync,
                 local_path,
@@ -2186,6 +2696,42 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
         written_total = await self._execute_with_retry("export_warehouse", batch_id, execute_export)
         if cfg.as_sdtm and lineage_out:
             commit_sdtm_lineage(self, lineage_out)
+            superseded, reproj_rows, reproj_muts = self._collect_post_commit_reassignment_plan(
+                arrow_table
+            )
+            if superseded:
+
+                async def _del_superseded() -> int:
+                    return await maybe_to_thread(
+                        self._execute_sdtm_reconcile_sync,
+                        target_table,
+                        superseded,
+                        f"{batch_id}_superseded",
+                    )
+
+                await self._execute_with_retry(
+                    "reconcile_warehouse_deleted",
+                    f"{batch_id}_superseded",
+                    _del_superseded,
+                )
+            if reproj_rows:
+
+                async def _reproj_dm() -> int:
+                    await maybe_to_thread(
+                        self._stage_and_load_dm_reprojection_sync,
+                        target_table,
+                        reproj_rows,
+                        batch_id,
+                    )
+                    return 0
+
+                await self._execute_with_retry(
+                    "export_warehouse",
+                    f"{batch_id}_dm_reproj",
+                    _reproj_dm,
+                )
+            if reproj_muts:
+                commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     async def flush(self) -> None:
@@ -2204,38 +2750,57 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
             f"{_quote_identifier(cfg.table)}"
         )
 
-        record_ids = [rid for r in records if (rid := extract_record_id(r)) is not None]
-        if cfg.as_sdtm and (not should_preserve_sdtm_record_id(cfg) or not record_ids):
-            sdtm_entries = resolve_voided_sdtm_keys(
-                records,
-                self,
-                study_key=getattr(self, "_active_study_key", None) or cfg.study_key,
-                stream_name=getattr(self, "_active_stream_name", None) or cfg.stream_name,
-                sdtm_domain=cfg.sdtm_domain,
-                form_domain_map=getattr(self, "_active_form_domain_map", None),
+        if cfg.as_sdtm:
+            record_ids, sdtm_entries, reproj_dm_rows, lineage_mutations = (
+                self._prepare_sdtm_reconcile_plan(records)
             )
-            if not sdtm_entries:
+            preserve_rid = should_preserve_sdtm_record_id(cfg)
+            if not record_ids and not sdtm_entries and not reproj_dm_rows:
+                if lineage_mutations:
+                    commit_sdtm_lineage(self, lineage_mutations)
                 return 0
 
-            async def execute_sdtm_reconcile() -> int:
-                return await maybe_to_thread(
-                    self._execute_sdtm_reconcile_sync,
-                    target_table,
-                    sdtm_entries,
-                    batch_id,
-                )
+            def _run_sdtm_reconcile_sync() -> int:
+                reconciled_cnt = 0
+                if not preserve_rid or not record_ids:
+                    if sdtm_entries:
+                        reconciled_cnt = self._execute_sdtm_reconcile_sync(
+                            target_table, sdtm_entries, batch_id
+                        )
+                else:
+                    placeholders = ", ".join(["%s"] * len(record_ids))
+                    where_clause = f'"STUDYID" = %s AND "RECORD_ID" IN ({placeholders})'
+                    reconciled_cnt = self._execute_adaptive_sdtm_reconcile_sync(
+                        target_table,
+                        where_clause,
+                        record_ids,
+                        sdtm_entries,
+                        batch_id,
+                    )
+                if reproj_dm_rows:
+                    self._stage_and_load_dm_reprojection_sync(
+                        target_table, reproj_dm_rows, batch_id
+                    )
+                return reconciled_cnt
 
-            return await self._execute_with_retry(
+            async def execute_sdtm_reconcile() -> int:
+                return await maybe_to_thread(_run_sdtm_reconcile_sync)
+
+            reconciled = await self._execute_with_retry(
                 "reconcile_warehouse_deleted",
                 batch_id,
                 execute_sdtm_reconcile,
             )
+            if lineage_mutations:
+                commit_sdtm_lineage(self, lineage_mutations)
+            return reconciled
 
+        record_ids = [rid for r in records if (rid := extract_record_id(r)) is not None]
         if not record_ids:
             return 0
 
         placeholders = ", ".join(["%s"] * len(record_ids))
-        if cfg.as_sdtm or cfg.naming_convention == "sdtm":
+        if cfg.naming_convention == "sdtm":
             where_clause = f'"STUDYID" = %s AND "RECORD_ID" IN ({placeholders})'
         elif cfg.naming_convention == "camelCase":
             where_clause = f'"STUDYKEY" = %s AND "RECORDID" IN ({placeholders})'

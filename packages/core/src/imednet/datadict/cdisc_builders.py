@@ -2188,24 +2188,77 @@ def build_dataset_json_bundle(
                 enrichment_pipeline=effective_pipeline,
                 preserve_record_id=preserve_record_id,
             )
-            columns: list[str] = list(get_sdtm_domain_variables(dom))
-            if preserve_record_id and "RECORD_ID" not in columns:
-                columns.append("RECORD_ID")
-            seen_cols = set(columns)
+            std_dom_vars = list(get_sdtm_domain_variables(dom))
+            std_upper_set = {v.upper() for v in std_dom_vars} | {
+                "STUDYID",
+                "DOMAIN",
+                "USUBJID",
+                f"{dom}SEQ",
+                "RECORD_ID",
+                "VISITNUM",
+                "VISIT",
+                "SITEID",
+            }
+            raw_columns: list[str] = list(std_dom_vars)
+            if preserve_record_id and "RECORD_ID" not in raw_columns:
+                raw_columns.append("RECORD_ID")
+            seen_cols = set(raw_columns)
             for r_dict in sdtm_rows:
                 for k in r_dict:
-                    if k not in seen_cols and k != "ITEMGROUPDATASEQ":
+                    if k not in seen_cols and str(k).upper() != "ITEMGROUPDATASEQ":
                         seen_cols.add(k)
-                        columns.append(k)
+                        raw_columns.append(k)
             if allowed_vars is not None:
-                columns = [c for c in columns if c in allowed_vars]
+                allowed_upper = {v.upper() for v in allowed_vars}
+                raw_columns = [
+                    c for c in raw_columns if c in allowed_vars or c.upper() in allowed_upper
+                ]
+
+            columns: list[str] = []
+            source_cols_by_out: dict[str, list[str]] = {}
+            out_by_upper: dict[str, str] = {}
+            for raw_col in raw_columns:
+                raw_upper = raw_col.upper()
+                if raw_upper == "ITEMGROUPDATASEQ":
+                    continue
+                if raw_upper in std_upper_set:
+                    target_col = raw_upper
+                elif canonical_naming_conv is not None:
+                    formatted = format_variable_name(
+                        raw_col,
+                        "sdtm",
+                        domain=dom,
+                        is_metadata=False,
+                    )
+                    target_col = formatted.upper() if formatted else raw_upper
+                else:
+                    target_col = raw_col
+                target_upper = target_col.upper()
+                existing_out = out_by_upper.get(target_upper)
+                if existing_out is None:
+                    out_by_upper[target_upper] = target_col
+                    columns.append(target_col)
+                    source_cols_by_out[target_col] = [raw_col]
+                else:
+                    if target_col == target_upper and existing_out != target_upper:
+                        idx_existing = columns.index(existing_out)
+                        columns[idx_existing] = target_upper
+                        source_cols_by_out[target_upper] = source_cols_by_out.pop(existing_out)
+                        out_by_upper[target_upper] = target_upper
+                        existing_out = target_upper
+                    source_cols_by_out[existing_out].append(raw_col)
 
             processed_rows: list[dict[str, Any]] = []
             for r_dict in sdtm_rows:
                 clean_row: dict[str, Any] = {}
                 for col in columns:
+                    val: Any = None
+                    for src_c in source_cols_by_out[col]:
+                        cand = r_dict.get(src_c)
+                        if cand is not None:
+                            val = cand
                     clean_row[col] = _mask_scalar_if_sensitive(
-                        r_dict.get(col),
+                        val,
                         var_name=col,
                         item_oid=f"IT.{dom}.{col}",
                         mask_phi=mask_phi,
@@ -2232,8 +2285,6 @@ def build_dataset_json_bundle(
                 if dom == "DM"
                 else {"STUDYID", "USUBJID", seq_col, "RECORD_ID"}
             )
-            sdtm_meta_candidates = {"STUDYID", "DOMAIN", "USUBJID", seq_col, "RECORD_ID"}
-            used_sdtm_col_lower: set[str] = {"itemgroupdataseq"}
             used_sdtm_oids: set[str] = {"ITEMGROUPDATASEQ"}
             sdtm_col_lookup: list[tuple[str, DatasetJsonColumn]] = []
             for col in columns:
@@ -2255,25 +2306,7 @@ def build_dataset_json_bundle(
                 if col in key_candidates:
                     key_seq += 1
                     k_seq = key_seq
-                is_sdtm_meta = col in sdtm_meta_candidates
-                if canonical_naming_conv is not None and canonical_naming_conv != "sdtm":
-                    raw_out_name = format_variable_name(
-                        col,
-                        canonical_naming_conv,
-                        domain=dom,
-                        is_metadata=is_sdtm_meta,
-                    )
-                else:
-                    raw_out_name = col
-                if is_sdtm_meta and raw_out_name.lower() not in used_sdtm_col_lower:
-                    used_sdtm_col_lower.add(raw_out_name.lower())
-                    out_col_name = raw_out_name
-                else:
-                    out_col_name = prefix_colliding_variable_name(
-                        raw_out_name,
-                        convention=canonical_naming_conv or "sdtm",
-                        used_lower=used_sdtm_col_lower,
-                    )
+                out_col_name = col
                 base_item_oid = f"IT.{dom}.{make_oid_slug(out_col_name, col)}"
                 item_oid = base_item_oid
                 oid_idx = 2

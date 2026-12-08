@@ -32,14 +32,88 @@ from imednet.spi.utils import (
 
 from . import _airflow_cas
 
+_STRUCTURED_SDTM_WATERMARK_KEYS: frozenset[str] = frozenset(
+    {"sdtm_seq_watermarks", "sdtm_seq_counters", "sdtm_record_seqs"}
+)
+_STRUCTURED_SDTM_LINEAGE_FIELDS: frozenset[str] = frozenset(
+    {"study_id", "domain", "usubjid", "seq_col", "seq_val"}
+)
+
+
+def _sanitize_structured_sdtm_watermarks(raw_map: Mapping[Any, Any]) -> dict[str, Any]:
+    """Preserve map keys (even with TOKEN/SECRET substrings) while redacting string values."""
+    clean: dict[str, Any] = {}
+    for k, v in raw_map.items():
+        key_str = str(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            clean[key_str] = v
+        elif isinstance(v, str):
+            clean[key_str] = redact_sensitive_text(v)
+        else:
+            clean[key_str] = redact_sensitive_payload(v)
+    return clean
+
+
+def _sanitize_structured_sdtm_lineage(raw_lineage: Mapping[Any, Any]) -> dict[str, Any]:
+    """Preserve record_id keys and structural SDTM fields while masking PHI and redacting values."""
+    clean: dict[str, Any] = {}
+    for rec_key, entry in raw_lineage.items():
+        rec_key_str = str(rec_key)
+        if entry is None:
+            continue
+        if not isinstance(entry, Mapping):
+            clean[rec_key_str] = redact_sensitive_payload(mask_clinical_phi(entry))
+            continue
+        clean_entry: dict[str, Any] = {}
+        extra_fields: dict[str, Any] = {}
+        for field_k, field_v in entry.items():
+            field_k_str = str(field_k)
+            if field_k_str in _STRUCTURED_SDTM_LINEAGE_FIELDS:
+                if isinstance(field_v, str):
+                    clean_entry[field_k_str] = redact_sensitive_text(field_v)
+                elif field_v is None or (
+                    isinstance(field_v, int) and not isinstance(field_v, bool)
+                ):
+                    clean_entry[field_k_str] = field_v
+                else:
+                    clean_entry[field_k_str] = redact_sensitive_payload(field_v)
+            elif field_k_str == "dm_row" and isinstance(field_v, Mapping):
+                masked_dm = mask_clinical_phi(dict(field_v))
+                redacted_dm = redact_sensitive_payload(masked_dm)
+                clean_entry["dm_row"] = (
+                    redacted_dm if isinstance(redacted_dm, dict) else dict(field_v)
+                )
+            else:
+                extra_fields[field_k_str] = field_v
+        if extra_fields:
+            sanitized_extra = redact_sensitive_payload(mask_clinical_phi(extra_fields))
+            if isinstance(sanitized_extra, dict):
+                clean_entry.update(sanitized_extra)
+        clean[rec_key_str] = clean_entry
+    return clean
+
 
 def _sanitize_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     """Redact credentials and mask clinical PHI keys in stream checkpoint metadata."""
     if not isinstance(metadata, dict) or not metadata:
         return {}
-    masked = mask_clinical_phi(metadata)
-    redacted = redact_sensitive_payload(masked)
-    return redacted if isinstance(redacted, dict) else {}
+    unstructured: dict[str, Any] = {}
+    preserved_structured: dict[str, Any] = {}
+    for k, v in metadata.items():
+        if k == "sdtm_lineage" and isinstance(v, Mapping):
+            preserved_structured[k] = _sanitize_structured_sdtm_lineage(v)
+        elif k in _STRUCTURED_SDTM_WATERMARK_KEYS and isinstance(v, Mapping):
+            preserved_structured[k] = _sanitize_structured_sdtm_watermarks(v)
+        else:
+            unstructured[k] = v
+    sanitized: dict[str, Any] = {}
+    if unstructured:
+        masked = mask_clinical_phi(unstructured)
+        redacted = redact_sensitive_payload(masked)
+        if isinstance(redacted, dict):
+            sanitized.update(redacted)
+    sanitized.update(preserved_structured)
+    return sanitized
 
 
 def _validate_study_key(study_key: Any) -> str:
@@ -311,7 +385,11 @@ class BaseStateProvider(abc.ABC):
         raw_lin = stream.metadata.get("sdtm_lineage")
         raw_wm = stream.metadata.get("sdtm_seq_watermarks")
         return {
-            "sdtm_lineage": copy.deepcopy(raw_lin) if isinstance(raw_lin, dict) else {},
+            "sdtm_lineage": (
+                {k: copy.deepcopy(v) for k, v in raw_lin.items() if v is not None}
+                if isinstance(raw_lin, dict)
+                else {}
+            ),
             "sdtm_seq_watermarks": copy.deepcopy(raw_wm) if isinstance(raw_wm, dict) else {},
         }
 
@@ -334,10 +412,7 @@ def _merge_preserved_lineage_metadata(
 ) -> dict[str, Any]:
     """Merge incoming checkpoint metadata while preserving SDTM sidecar lineage and watermarks."""
     merged: dict[str, Any] = dict(incoming_meta) if isinstance(incoming_meta, Mapping) else {}
-    if not isinstance(existing_meta, Mapping):
-        return merged
-
-    prior_lin = existing_meta.get("sdtm_lineage")
+    prior_lin = existing_meta.get("sdtm_lineage") if isinstance(existing_meta, Mapping) else None
     inc_lin = merged.get("sdtm_lineage")
     if isinstance(prior_lin, Mapping) or isinstance(inc_lin, Mapping):
         combined_lin: dict[str, Any] = (
@@ -353,8 +428,12 @@ def _merge_preserved_lineage_metadata(
                     combined_lin[str(rk)] = copy.deepcopy(dict(rv))
         if combined_lin:
             merged["sdtm_lineage"] = combined_lin
+        else:
+            merged.pop("sdtm_lineage", None)
 
-    prior_wm = existing_meta.get("sdtm_seq_watermarks")
+    prior_wm = (
+        existing_meta.get("sdtm_seq_watermarks") if isinstance(existing_meta, Mapping) else None
+    )
     inc_wm = merged.get("sdtm_seq_watermarks")
     if isinstance(prior_wm, Mapping) or isinstance(inc_wm, Mapping):
         combined_wm: dict[str, int] = {}
@@ -1588,7 +1667,11 @@ class AirflowStateProvider(BaseStateProvider):
         raw_lin = meta.get("sdtm_lineage")
         raw_wm = meta.get("sdtm_seq_watermarks")
         return {
-            "sdtm_lineage": copy.deepcopy(raw_lin) if isinstance(raw_lin, dict) else {},
+            "sdtm_lineage": (
+                {k: copy.deepcopy(v) for k, v in raw_lin.items() if v is not None}
+                if isinstance(raw_lin, dict)
+                else {}
+            ),
             "sdtm_seq_watermarks": copy.deepcopy(raw_wm) if isinstance(raw_wm, dict) else {},
         }
 
