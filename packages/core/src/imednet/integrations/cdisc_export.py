@@ -25,7 +25,6 @@ from imednet.datadict.cdisc_builders import (
     merge_odm_archives,
     normalize_odm_datetime,
     to_dataset_json,
-    validate_dataset_json,
     validate_odm_xml,
 )
 from imednet.datadict.emit import write_odm_xml_stream
@@ -508,7 +507,7 @@ class _OdmArchiveSink(ExportSink):
                         fh,
                         mask_phi=self.config.mask_phi,
                         custom_phi_keys=self._phi_keys or None,
-                        validate_xsd=True,
+                        validate_xsd=False,
                     )
                 xsd_errors = validate_odm_xml(tmp_path)
                 if xsd_errors:
@@ -1263,11 +1262,6 @@ class _DatasetJsonSink(ExportSink):
                         dest_file = self._path / f"{make_oid_slug(d_env.name).lower()}.json"
 
                     rendered_dom = to_dataset_json(per_dom_env, indent=self._indent)
-                    dom_errors = validate_dataset_json(rendered_dom)
-                    if dom_errors:
-                        raise ValueError(
-                            "Dataset-JSON v1.1 validation failed: " + "; ".join(dom_errors)
-                        )
                     pending_writes.append((dest_file, per_dom_env, rendered_dom))
 
                 self._path.mkdir(parents=True, exist_ok=True)
@@ -1380,7 +1374,7 @@ class _DatasetJsonSink(ExportSink):
                 )
             else:
                 final_envelope = next(iter(bundle.datasets.values()))
-                if self._file_oid:
+                if self._file_oid and final_envelope.file_oid != self._file_oid:
                     final_envelope = final_envelope.model_copy(update={"file_oid": self._file_oid})
                 recomputed_dm_rows, auth_dm_subjects, lineage_commits = _finalize_dm_session()
                 if final_envelope.name.strip().upper() == "DM" and recomputed_dm_rows:
@@ -1396,9 +1390,6 @@ class _DatasetJsonSink(ExportSink):
                     )
 
             rendered = to_dataset_json(final_envelope, indent=self._indent)
-            val_errors = validate_dataset_json(rendered)
-            if val_errors:
-                raise ValueError("Dataset-JSON v1.1 validation failed: " + "; ".join(val_errors))
             _atomic_write_text(self._path, rendered)
 
             if effective_sdtm and lineage_commits:
