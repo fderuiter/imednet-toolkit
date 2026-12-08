@@ -72,6 +72,7 @@ from .exchange import (
     OdmMetaDataVersionRef,
     OdmReferenceData,
     OdmSignature,
+    OdmSignatureDef,
     OdmStudyEventData,
     OdmSubjectData,
     OdmUser,
@@ -1894,11 +1895,69 @@ def _merge_metadata_versions(
     return active_dd, tuple(prior_mdvs), delta_oid, active_name
 
 
+def _merge_odm_user(prior: OdmUser, delta: OdmUser) -> OdmUser:
+    """Merge non-null delta fields from *delta* over *prior* for a matching ``OdmUser``."""
+    return prior.model_copy(
+        update={
+            "user_type": delta.user_type if delta.user_type is not None else prior.user_type,
+            "login_name": delta.login_name if delta.login_name is not None else prior.login_name,
+            "display_name": (
+                delta.display_name if delta.display_name is not None else prior.display_name
+            ),
+            "full_name": delta.full_name if delta.full_name is not None else prior.full_name,
+            "first_name": delta.first_name if delta.first_name is not None else prior.first_name,
+            "last_name": delta.last_name if delta.last_name is not None else prior.last_name,
+            "organization": (
+                delta.organization if delta.organization is not None else prior.organization
+            ),
+            "email": delta.email if delta.email is not None else prior.email,
+            "phone": delta.phone if delta.phone is not None else prior.phone,
+            "location_refs": tuple(dict.fromkeys((*prior.location_refs, *delta.location_refs))),
+            "extra_attributes": {**prior.extra_attributes, **delta.extra_attributes},
+        }
+    )
+
+
+def _merge_odm_location(prior: OdmLocation, delta: OdmLocation) -> OdmLocation:
+    """Merge delta updates into *prior* while preserving the union of ``metadata_version_refs``."""
+    existing_refs = list(prior.metadata_version_refs)
+    ref_idx_by_key = {(r.study_oid, r.metadata_version_oid): i for i, r in enumerate(existing_refs)}
+    for d_ref in delta.metadata_version_refs:
+        rk = (d_ref.study_oid, d_ref.metadata_version_oid)
+        if rk in ref_idx_by_key:
+            existing_refs[ref_idx_by_key[rk]] = d_ref
+        else:
+            ref_idx_by_key[rk] = len(existing_refs)
+            existing_refs.append(d_ref)
+    return prior.model_copy(
+        update={
+            "name": delta.name or prior.name,
+            "location_type": delta.location_type or prior.location_type,
+            "metadata_version_refs": tuple(existing_refs),
+            "extra_attributes": {**prior.extra_attributes, **delta.extra_attributes},
+        }
+    )
+
+
+def _merge_odm_signature_def(prior: OdmSignatureDef, delta: OdmSignatureDef) -> OdmSignatureDef:
+    """Merge non-null delta fields from *delta* over *prior* for a matching ``OdmSignatureDef``."""
+    return prior.model_copy(
+        update={
+            "meaning": delta.meaning or prior.meaning,
+            "legal_reason": delta.legal_reason or prior.legal_reason,
+            "methodology": (
+                delta.methodology if delta.methodology is not None else prior.methodology
+            ),
+            "extra_attributes": {**prior.extra_attributes, **delta.extra_attributes},
+        }
+    )
+
+
 def _merge_admin_data(
     prior_admins: Sequence[OdmAdminData],
     delta_admins: Sequence[OdmAdminData],
 ) -> tuple[OdmAdminData, ...]:
-    """Union ``OdmAdminData`` containers by ``study_oid`` and child OIDs."""
+    """Union ``OdmAdminData`` containers by ``study_oid`` and upsert child OIDs."""
     merged: list[OdmAdminData] = list(prior_admins)
     idx_by_study: dict[str | None, int] = {ad.study_oid: i for i, ad in enumerate(merged)}
 
@@ -1912,41 +1971,34 @@ def _merge_admin_data(
         p_ad = merged[idx]
 
         users_out = list(p_ad.users)
-        user_oids = {u.oid for u in users_out}
+        user_idx_by_oid = {u.oid: i for i, u in enumerate(users_out)}
         for d_user in d_ad.users:
-            if d_user.oid not in user_oids:
+            if d_user.oid in user_idx_by_oid:
+                u_idx = user_idx_by_oid[d_user.oid]
+                users_out[u_idx] = _merge_odm_user(users_out[u_idx], d_user)
+            else:
+                user_idx_by_oid[d_user.oid] = len(users_out)
                 users_out.append(d_user)
-                user_oids.add(d_user.oid)
 
         locs_out = list(p_ad.locations)
         loc_idx_by_oid = {loc.oid: i for i, loc in enumerate(locs_out)}
         for d_loc in d_ad.locations:
-            if d_loc.oid not in loc_idx_by_oid:
+            if d_loc.oid in loc_idx_by_oid:
+                l_idx = loc_idx_by_oid[d_loc.oid]
+                locs_out[l_idx] = _merge_odm_location(locs_out[l_idx], d_loc)
+            else:
                 loc_idx_by_oid[d_loc.oid] = len(locs_out)
                 locs_out.append(d_loc)
-            else:
-                l_idx = loc_idx_by_oid[d_loc.oid]
-                p_loc = locs_out[l_idx]
-                existing_refs = list(p_loc.metadata_version_refs)
-                seen_ref_keys = {(r.study_oid, r.metadata_version_oid) for r in existing_refs}
-                refs_changed = False
-                for d_ref in d_loc.metadata_version_refs:
-                    rk = (d_ref.study_oid, d_ref.metadata_version_oid)
-                    if rk not in seen_ref_keys:
-                        existing_refs.append(d_ref)
-                        seen_ref_keys.add(rk)
-                        refs_changed = True
-                if refs_changed:
-                    locs_out[l_idx] = p_loc.model_copy(
-                        update={"metadata_version_refs": tuple(existing_refs)}
-                    )
 
         sigs_out = list(p_ad.signature_defs)
-        sig_oids = {s.oid for s in sigs_out}
+        sig_idx_by_oid = {s.oid: i for i, s in enumerate(sigs_out)}
         for d_sig in d_ad.signature_defs:
-            if d_sig.oid not in sig_oids:
+            if d_sig.oid in sig_idx_by_oid:
+                s_idx = sig_idx_by_oid[d_sig.oid]
+                sigs_out[s_idx] = _merge_odm_signature_def(sigs_out[s_idx], d_sig)
+            else:
+                sig_idx_by_oid[d_sig.oid] = len(sigs_out)
                 sigs_out.append(d_sig)
-                sig_oids.add(d_sig.oid)
 
         merged[idx] = p_ad.model_copy(
             update={
@@ -1967,15 +2019,18 @@ def _merge_pool_entries(
     prior_entries: Sequence[_PoolEntryT],
     delta_entries: Sequence[_PoolEntryT],
 ) -> tuple[_PoolEntryT, ...]:
-    """Union ODM pool entries preserving prior items and avoiding duplicate IDs or values."""
+    """Union ODM pool entries, replacing colliding IDs with newer delta entries."""
     merged: list[_PoolEntryT] = list(prior_entries)
-    seen_ids: set[str] = {entry.id for entry in merged if entry.id is not None}
+    idx_by_id: dict[str, int] = {
+        entry.id: i for i, entry in enumerate(merged) if entry.id is not None
+    }
     for d_entry in delta_entries:
         if d_entry.id is not None:
-            if d_entry.id in seen_ids:
-                continue
-            seen_ids.add(d_entry.id)
-            merged.append(d_entry)
+            if d_entry.id in idx_by_id:
+                merged[idx_by_id[d_entry.id]] = d_entry
+            else:
+                idx_by_id[d_entry.id] = len(merged)
+                merged.append(d_entry)
         elif d_entry not in merged:
             merged.append(d_entry)
     return tuple(merged)
@@ -2078,10 +2133,24 @@ def _merge_form_lists(
             merged.append(
                 p_fd.model_copy(
                     update={
-                        "transaction_type": p_fd.transaction_type or d_fd.transaction_type,
-                        "signature_id": p_fd.signature_id or d_fd.signature_id,
-                        "audit_record": p_fd.audit_record or d_fd.audit_record,
-                        "signature": p_fd.signature or d_fd.signature,
+                        "transaction_type": (
+                            d_fd.transaction_type
+                            if d_fd.transaction_type is not None
+                            else p_fd.transaction_type
+                        ),
+                        "signature_id": (
+                            d_fd.signature_id
+                            if d_fd.signature_id is not None
+                            else p_fd.signature_id
+                        ),
+                        "audit_record": (
+                            d_fd.audit_record
+                            if d_fd.audit_record is not None
+                            else p_fd.audit_record
+                        ),
+                        "signature": (
+                            d_fd.signature if d_fd.signature is not None else p_fd.signature
+                        ),
                         "annotations": _merge_pool_entries(p_fd.annotations, d_fd.annotations),
                         "item_groups": new_igs,
                     }
@@ -2131,10 +2200,24 @@ def _merge_study_event_lists(
             merged.append(
                 p_se.model_copy(
                     update={
-                        "transaction_type": p_se.transaction_type or d_se.transaction_type,
-                        "signature_id": p_se.signature_id or d_se.signature_id,
-                        "audit_record": p_se.audit_record or d_se.audit_record,
-                        "signature": p_se.signature or d_se.signature,
+                        "transaction_type": (
+                            d_se.transaction_type
+                            if d_se.transaction_type is not None
+                            else p_se.transaction_type
+                        ),
+                        "signature_id": (
+                            d_se.signature_id
+                            if d_se.signature_id is not None
+                            else p_se.signature_id
+                        ),
+                        "audit_record": (
+                            d_se.audit_record
+                            if d_se.audit_record is not None
+                            else p_se.audit_record
+                        ),
+                        "signature": (
+                            d_se.signature if d_se.signature is not None else p_se.signature
+                        ),
                         "annotations": _merge_pool_entries(p_se.annotations, d_se.annotations),
                         "forms": new_forms,
                     }
@@ -2187,14 +2270,34 @@ def _merge_subject_lists(
             merged.append(
                 p_subj.model_copy(
                     update={
-                        "transaction_type": p_subj.transaction_type or d_subj.transaction_type,
-                        "investigator_user_oid": (
-                            p_subj.investigator_user_oid or d_subj.investigator_user_oid
+                        "transaction_type": (
+                            d_subj.transaction_type
+                            if d_subj.transaction_type is not None
+                            else p_subj.transaction_type
                         ),
-                        "site_location_oid": p_subj.site_location_oid or d_subj.site_location_oid,
-                        "signature_id": p_subj.signature_id or d_subj.signature_id,
-                        "audit_record": p_subj.audit_record or d_subj.audit_record,
-                        "signature": p_subj.signature or d_subj.signature,
+                        "investigator_user_oid": (
+                            d_subj.investigator_user_oid
+                            if d_subj.investigator_user_oid is not None
+                            else p_subj.investigator_user_oid
+                        ),
+                        "site_location_oid": (
+                            d_subj.site_location_oid
+                            if d_subj.site_location_oid is not None
+                            else p_subj.site_location_oid
+                        ),
+                        "signature_id": (
+                            d_subj.signature_id
+                            if d_subj.signature_id is not None
+                            else p_subj.signature_id
+                        ),
+                        "audit_record": (
+                            d_subj.audit_record
+                            if d_subj.audit_record is not None
+                            else p_subj.audit_record
+                        ),
+                        "signature": (
+                            d_subj.signature if d_subj.signature is not None else p_subj.signature
+                        ),
                         "annotations": _merge_pool_entries(p_subj.annotations, d_subj.annotations),
                         "study_events": new_events,
                         "forms": new_forms,
