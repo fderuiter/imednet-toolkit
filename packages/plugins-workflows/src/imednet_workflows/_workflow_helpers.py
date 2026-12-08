@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union
 from unittest.mock import NonCallableMock
@@ -346,3 +347,16 @@ async def submit_workflow_batch_async(
     return await AsyncBatchCoordinator(chunk_size=spec.chunk_size, sdk=sdk).submit(
         spec.study_key, spec.records_data, submit_chunk, **kwargs
     )
+
+
+def filter_deprecated_dir(obj: object, names: Iterable[str]) -> list[str]:
+    """Return sorted attribute names excluding those carrying PEP 702 ``__deprecated__``."""
+    result: list[str] = []
+    for name in sorted(set(names)):
+        attr = inspect.getattr_static(obj, name, None)
+        if attr is not None and isinstance(
+            inspect.getattr_static(attr, "__deprecated__", None), str
+        ):
+            continue
+        result.append(name)
+    return result

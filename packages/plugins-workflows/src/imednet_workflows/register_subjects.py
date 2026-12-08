@@ -31,6 +31,7 @@ from ._workflow_helpers import (
     build_keyword_record_chunk_submitter,
     enforce_single_job_records,
     ensure_sync_workflow_mode,
+    filter_deprecated_dir,
     prepare_batch_preflight,
     submit_workflow_batch_async,
     unwrap_single_submitted_job,
@@ -68,6 +69,10 @@ class _RegisterSubjectsBase:
 
     _batch_size: int
     _filter_enrolled: bool
+
+    def __dir__(self) -> list[str]:
+        """Exclude deprecated ``async_*`` compatibility shims from interactive autocomplete."""
+        return filter_deprecated_dir(self, super().__dir__())
 
     def _prepare_registration_batch(
         self,

@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import functools
 import importlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -177,6 +179,218 @@ def _reset_orphaned_airflow_modules() -> None:
                 sys.modules.pop(name, None)
 
 
+def _get_deprecated_message(obj: object) -> str | None:
+    """Return the PEP 702 ``__deprecated__`` message on *obj*, or None."""
+    msg = inspect.getattr_static(obj, "__deprecated__", None)
+    if isinstance(msg, str) and msg:
+        return msg
+    return None
+
+
+_WORKSPACE_WORKFLOW_ATTR_SPECS: dict[str, tuple[str, str]] = {
+    "record_update": ("imednet_workflows.record_update", "AsyncRecordUpdateWorkflow"),
+    "register_subjects": ("imednet_workflows.register_subjects", "AsyncRegisterSubjectsWorkflow"),
+    "uat_inspector": ("imednet_workflows.uat.inspector", "AsyncStudySchemaInspector"),
+}
+
+_WORKSPACE_INSPECT_CLASSES: tuple[tuple[str, str], ...] = (
+    ("imednet.sdk", "ImednetSDK"),
+    ("imednet.sdk", "AsyncImednetSDK"),
+    ("imednet_workflows.record_update", "RecordUpdateWorkflow"),
+    ("imednet_workflows.record_update", "AsyncRecordUpdateWorkflow"),
+    ("imednet_workflows.register_subjects", "RegisterSubjectsWorkflow"),
+    ("imednet_workflows.register_subjects", "AsyncRegisterSubjectsWorkflow"),
+    ("imednet_workflows.uat.inspector", "StudySchemaInspector"),
+    ("imednet_workflows.uat.inspector", "AsyncStudySchemaInspector"),
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _get_workspace_deprecated_attributes() -> dict[str, tuple[str, str]]:
+    """Introspect workspace SDK and workflow classes for PEP 702 ``__deprecated__`` attributes."""
+    deprecated_attrs: dict[str, tuple[str, str]] = {}
+    for mod_name, cls_name in _WORKSPACE_INSPECT_CLASSES:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        cls = inspect.getattr_static(mod, cls_name, None)
+        if not isinstance(cls, type):
+            continue
+        for base in cls.__mro__:
+            for attr_name, raw_val in base.__dict__.items():
+                if attr_name.startswith("_") or attr_name in deprecated_attrs:
+                    continue
+                dep_msg = _get_deprecated_message(raw_val)
+                if dep_msg is not None:
+                    deprecated_attrs[attr_name] = (f"{cls_name}.{attr_name}", dep_msg)
+    return deprecated_attrs
+
+
+def _resolve_dotted_chain(node: ast.AST) -> list[str] | None:
+    """Return dotted attribute parts for ``a.b.c`` expressions, or None."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def _resolve_bound_expr(
+    expr: ast.AST,
+    bindings: dict[str, object],
+) -> object | None:
+    """Resolve simple constructor calls or workflow namespace attributes to a workspace object."""
+    if isinstance(expr, ast.Call):
+        func_chain = _resolve_dotted_chain(expr.func)
+        if func_chain is None:
+            return None
+        target = bindings.get(func_chain[0])
+        if target is None:
+            return None
+        for part in func_chain[1:]:
+            target = inspect.getattr_static(target, part, None)
+            if target is None:
+                return None
+        return target
+    chain = _resolve_dotted_chain(expr)
+    if chain is not None and len(chain) >= 3 and chain[-2] == "workflows":
+        spec = _WORKSPACE_WORKFLOW_ATTR_SPECS.get(chain[-1])
+        if spec is not None:
+            with contextlib.suppress(Exception):
+                mod = importlib.import_module(spec[0])
+                return inspect.getattr_static(mod, spec[1], None)
+    return None
+
+
+def _validate_deprecated_workspace_attributes(tree: ast.AST) -> list[tuple[int, str]]:
+    """Reject attribute references to workspace symbols carrying PEP 702 ``__deprecated__``."""
+    diagnostics: list[tuple[int, str]] = []
+    bindings: dict[str, object] = {}
+    local_defs: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local_defs.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top_level = alias.name.split(".", maxsplit=1)[0]
+                if top_level not in WORKSPACE_PACKAGES:
+                    continue
+                bind_name = alias.asname or top_level
+                target_mod = alias.name if alias.asname else top_level
+                with contextlib.suppress(Exception):
+                    bindings[bind_name] = importlib.import_module(target_mod)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            top_level = node.module.split(".", maxsplit=1)[0]
+            if top_level not in WORKSPACE_PACKAGES:
+                continue
+            with contextlib.suppress(Exception):
+                mod_obj = importlib.import_module(node.module)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bind_name = alias.asname or alias.name
+                    sym = inspect.getattr_static(mod_obj, alias.name, None)
+                    if sym is None:
+                        with contextlib.suppress(Exception):
+                            sym = getattr(mod_obj, alias.name, None)
+                    if sym is not None:
+                        bindings[bind_name] = sym
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            resolved = _resolve_bound_expr(node.value, bindings)
+            if resolved is not None:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        bindings[target.id] = resolved
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            resolved = _resolve_bound_expr(node.value, bindings)
+            if resolved is not None and isinstance(node.target, ast.Name):
+                bindings[node.target.id] = resolved
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    resolved = _resolve_bound_expr(item.context_expr, bindings)
+                    if resolved is not None:
+                        bindings[item.optional_vars.id] = resolved
+
+    known_deprecated = _get_workspace_deprecated_attributes()
+    seen: set[tuple[int, str]] = set()
+    attr_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute)]
+    attr_nodes.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+
+    for node in attr_nodes:
+        lineno = getattr(node, "lineno", 0)
+        key = (lineno, node.attr)
+        if key in seen:
+            continue
+
+        chain = _resolve_dotted_chain(node)
+        if chain is not None and len(chain) >= 2:
+            if len(chain) >= 3 and chain[-3] == "workflows":
+                wf_spec = _WORKSPACE_WORKFLOW_ATTR_SPECS.get(chain[-2])
+                if wf_spec is not None:
+                    with contextlib.suppress(Exception):
+                        wf_mod = importlib.import_module(wf_spec[0])
+                        wf_cls = inspect.getattr_static(wf_mod, wf_spec[1], None)
+                        if wf_cls is not None:
+                            wf_attr = inspect.getattr_static(wf_cls, node.attr, None)
+                            dep_msg = (
+                                _get_deprecated_message(wf_attr) if wf_attr is not None else None
+                            )
+                            if dep_msg is not None:
+                                seen.add(key)
+                                diagnostics.append(
+                                    (
+                                        lineno,
+                                        f"Deprecated workspace attribute '{wf_spec[1]}.{node.attr}': {dep_msg}",
+                                    )
+                                )
+                                continue
+
+            root_obj = bindings.get(chain[0])
+            if root_obj is not None:
+                cur_obj: object | None = root_obj
+                for part in chain[1:-1]:
+                    next_obj = inspect.getattr_static(cur_obj, part, None)
+                    if next_obj is None and isinstance(cur_obj, types.ModuleType):
+                        with contextlib.suppress(Exception):
+                            next_obj = getattr(cur_obj, part, None)
+                    cur_obj = next_obj
+                    if cur_obj is None:
+                        break
+                if cur_obj is not None:
+                    leaf_attr = inspect.getattr_static(cur_obj, node.attr, None)
+                    if leaf_attr is None and isinstance(cur_obj, types.ModuleType):
+                        with contextlib.suppress(Exception):
+                            leaf_attr = getattr(cur_obj, node.attr, None)
+                    dep_msg = _get_deprecated_message(leaf_attr) if leaf_attr is not None else None
+                    if dep_msg is not None:
+                        owner = getattr(cur_obj, "__name__", chain[-2])
+                        seen.add(key)
+                        diagnostics.append(
+                            (
+                                lineno,
+                                f"Deprecated workspace attribute '{owner}.{node.attr}': {dep_msg}",
+                            )
+                        )
+                        continue
+
+        if node.attr in known_deprecated and node.attr not in local_defs:
+            qualname, dep_msg = known_deprecated[node.attr]
+            seen.add(key)
+            diagnostics.append((lineno, f"Deprecated workspace attribute '{qualname}': {dep_msg}"))
+
+    return diagnostics
+
+
 def is_symbol_available(mod: str, symbol: str) -> tuple[bool, str]:
     """Check whether an imported symbol exists on a resolved module or as a submodule.
 
@@ -222,6 +436,15 @@ def is_symbol_available(mod: str, symbol: str) -> tuple[bool, str]:
         return False, f"Failed to import module '{mod}' while checking symbol '{symbol}': {exc}"
 
     if hasattr(module_obj, symbol):
+        if top_level in WORKSPACE_PACKAGES:
+            attr = inspect.getattr_static(module_obj, symbol, None)
+            if attr is None:
+                with contextlib.suppress(Exception):
+                    attr = getattr(module_obj, symbol, None)
+            if attr is not None:
+                dep_msg = _get_deprecated_message(attr)
+                if dep_msg is not None:
+                    return False, f"Deprecated workspace symbol '{mod}.{symbol}': {dep_msg}"
         return True, "resolved"
 
     return False, f"Missing symbol '{symbol}' in module '{mod}'"
@@ -264,6 +487,8 @@ def validate_ast_imports(
                 if not sym_ok:
                     diagnostics.append((lineno, sym_reason))
 
+    diagnostics.extend(_validate_deprecated_workspace_attributes(tree))
+    diagnostics.sort(key=lambda item: item[0])
     return diagnostics
 
 
