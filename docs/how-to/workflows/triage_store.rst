@@ -77,20 +77,28 @@ transition history directly from the CLI via ``imednet workflows triage``:
 
 .. code-block:: bash
 
-   # Pull unresolved study queries into the origin-partitioned SQLite TriageStore
+   # Pull unresolved study queries into the isolated simulation SQLite TriageStore
+   # (~/.imednet/simulation/triage.sqlite3; leaves live EDC queues untouched)
    imednet workflows triage sync DEMO-STUDY --unresolved --simulation
 
-   # Inspect queued items and status counts (NEW, UNDER_REVIEW, RESOLVED)
-   imednet workflows triage list DEMO-STUDY --status NEW
-   imednet workflows triage counts DEMO-STUDY --format json
+   # Inspect queued items (with subject_key, record_id, variable, description) and counts
+   imednet workflows triage list DEMO-STUDY --status NEW --simulation
+   imednet workflows triage counts DEMO-STUDY --simulation --format json
 
-   # Assign ownership and append a PHI-scrubbed reviewer annotation
+   # Claim DEMO-STUDY:701 (V_AGE demographic query) and start review in one step
    imednet workflows triage assign DEMO-STUDY:701 cdm_reviewer_1 \
-       --comment "Reviewing Vital Signs Query"
+       --status UNDER_REVIEW \
+       --comment "Reviewing V_AGE demographic details" \
+       --simulation
 
-   # Transition status through UNDER_REVIEW to RESOLVED and inspect audit history
+   # Append a standalone PHI-scrubbed reviewer note without changing ownership
+   imednet workflows triage annotate DEMO-STUDY:701 \
+       --user cdm_reviewer_1 \
+       --comment "Confirmed V_AGE source document with site" \
+       --simulation
+
+   # Resolve the item and inspect its ordered audit transition history
    imednet workflows triage resolve DEMO-STUDY:701 --user cdm_reviewer_1 \
-       --status UNDER_REVIEW --comment "Opened investigation with Site"
-   imednet workflows triage resolve DEMO-STUDY:701 --user cdm_reviewer_1 \
-       --comment "Verified updated Record value"
-   imednet workflows triage history DEMO-STUDY:701 --format json
+       --comment "Verified updated V_AGE demographic record value" \
+       --simulation
+   imednet workflows triage history DEMO-STUDY:701 --simulation --format json
