@@ -8,6 +8,7 @@ This module provides the ImednetSDK class which:
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.metadata import EntryPoint, entry_points
@@ -696,8 +697,12 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             return endpoint
 
         def __dir__(self) -> list[str]:
-            """Include lazy asynchronous endpoint attributes in dir()."""
-            return sorted(set(super().__dir__()) | set(ASYNC_ENDPOINT_REGISTRY))
+            """Include lazy asynchronous endpoint attributes and omit deprecated shims in dir()."""
+            return sorted(
+                name
+                for name in (set(super().__dir__()) | set(ASYNC_ENDPOINT_REGISTRY))
+                if not _is_deprecated_attr(self, name)
+            )
 
     def close(self) -> None:
         """Raise TypeError as sync close is not supported."""
@@ -735,6 +740,14 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
     async def aclose(self) -> None:
         """Close the underlying asynchronous client and free resources."""
         await self._async_client.aclose()
+
+
+def _is_deprecated_attr(obj: object, name: str) -> bool:
+    """Return True if *name* resolves statically to an attribute carrying PEP 702 ``__deprecated__``."""
+    attr = inspect.getattr_static(obj, name, None)
+    if attr is None:
+        return False
+    return isinstance(inspect.getattr_static(attr, "__deprecated__", None), str)
 
 
 __all__ = ["AsyncImednetSDK", "ImednetSDK"]

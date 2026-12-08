@@ -1786,8 +1786,21 @@ from unittest.mock import MagicMock, patch
 for _mod in [m for m in list(sys.modules) if m.startswith("apache_airflow_providers_imednet")]:
     del sys.modules[_mod]
 
-warnings.filterwarnings("ignore")
-warnings.simplefilter("ignore")
+warnings.resetwarnings()
+warnings.filterwarnings("error", category=DeprecationWarning)
+warnings.filterwarnings(
+    "ignore",
+    module=(
+        r"^(?:airflow|snowflake|botocore|boto3|urllib3|pkg_resources|pyarrow|pandas"
+        r"|sqlalchemy|marshmallow|pydantic|pymongo|neo4j|duckdb|openpyxl"
+        r"|opentelemetry|google|grpc)(?:\\.|$)"
+    ),
+)
+warnings.filterwarnings(
+    "error",
+    category=DeprecationWarning,
+    module=r"^(?:imednet(?:_workflows|_sinks|_tui)?|apache_airflow_providers_imednet)(?:\\.|$)",
+)
 logging.getLogger("py.warnings").setLevel(logging.ERROR)
 logging.getLogger("snowflake").setLevel(logging.WARNING)
 logging.captureWarnings(True)

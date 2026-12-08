@@ -25,6 +25,7 @@ from imednet.spi.utils import (
     run_sync_over_async,
 )
 
+from .._workflow_helpers import filter_deprecated_dir
 from ._contracts import (
     coerce_optional_bool as _coerce_optional_bool,
 )
@@ -306,6 +307,10 @@ class _StudySchemaInspectorBase:
 
     def __init__(self) -> None:
         self._cache: dict[str, StudySnapshot] = {}
+
+    def __dir__(self) -> list[str]:
+        """Exclude deprecated ``async_*`` compatibility shims from interactive autocomplete."""
+        return filter_deprecated_dir(self, super().__dir__())
 
     async def _inspect_async(
         self,

@@ -39,6 +39,7 @@ from ._workflow_helpers import (
     build_single_record_call_kwargs,
     enforce_single_job_records,
     ensure_sync_workflow_mode,
+    filter_deprecated_dir,
     prepare_batch_preflight,
     submit_workflow_batch_async,
     unwrap_single_submitted_job,
@@ -87,6 +88,10 @@ class _RecordUpdateBase:
     _validator: SchemaValidator | AsyncSchemaValidator
     _custom_schema: ValidationSchemaProtocol | None
     _schema: ValidationSchemaProtocol
+
+    def __dir__(self) -> list[str]:
+        """Exclude deprecated ``async_*`` compatibility shims from interactive autocomplete."""
+        return filter_deprecated_dir(self, super().__dir__())
 
     @staticmethod
     def _is_tabular_input(records_data: RecordsInput) -> bool:

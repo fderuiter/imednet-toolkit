@@ -229,6 +229,108 @@ Adding New Workflows
 Export Sink Architecture
 ------------------------
 
+The SDK organizes Python ``Record`` export and ingestion into two explicit tiers
+so interactive exploration never competes with production streaming pipelines,
+and groups all eight ``Record`` write methods by validation and chunking guarantees.
+
+Two-Tier Record Export Guide
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 28 24 30
+
+   * - Tier
+     - Recommended Python API
+     - Best fit
+     - Built-in safeguards
+   * - **Tier 1: Interactive reads**
+     - :meth:`~imednet.endpoints.records.RecordsEndpoint.to_dataframe` /
+       :meth:`~imednet.endpoints.records.AsyncRecordsEndpoint.to_dataframe`
+       (``sdk.records.to_dataframe(...)``)
+     - Notebooks, ad-hoc QC, and small-to-medium in-memory ``pandas.DataFrame``
+       inspection for a single ``Study``
+     - Applies ``mask_phi=True`` by default, resolves active ``Study``
+       governance rules, and optionally flattens ``record_data`` into columns
+   * - **Tier 2: Production pipelines (unified)**
+     - :func:`~imednet.integrations.dispatcher.export` /
+       :func:`~imednet.integrations.dispatcher.async_export`
+     - Scheduled jobs, Airflow operators, and config-driven streaming exports
+       targeting CSV, Excel, JSON, Parquet, DuckDB, SQL, MongoDB, Neo4j, or
+       Snowflake
+     - Streams bounded batches with ``mask_phi=True`` by default, incremental
+       watermark checkpointing, 21 CFR Part 11 voided-record reconciliation, and
+       optional CDISC SDTM projection (``as_sdtm=True``)
+   * - **Tier 2: Production pipelines (typed sinks)**
+     - ``sdk.sinks`` (:class:`~imednet_sinks.plugin.SinksNamespace` /
+       :class:`~imednet_sinks.plugin.AsyncSinksNamespace` via
+       ``export_to_mongodb``, ``export_to_neo4j``, ``export_to_snowflake``)
+     - Direct typed sink configuration (``MongoDbSinkConfig``,
+       ``Neo4jSinkConfig``, ``SnowflakeSinkConfig``) with explicit batch size,
+       idempotent merge keys, and pre-write schema quality gates
+     - Enforces ``mask_phi=True`` by default, ``quality_gate_enabled`` readiness
+       checks, incremental checkpoints, and idempotent upserts
+
+Record Batch-Write Guide (8 Write Methods)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+All ``Record`` write APIs validate payloads against the ``Study``
+``DataDictionary`` schema unless ``skip_validation=True`` is explicitly passed,
+and chunked batch methods poll submitted ``Job`` executions with
+``resolve_results=True`` by default so per-record errors are surfaced in
+:class:`~imednet.utils.batch_coordinator.BatchSubmissionSummary`.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 18 24 30
+
+   * - Method (sync & async)
+     - Layer
+     - Scope
+     - When to choose
+   * - ``sdk.records.create``
+     - Low-level endpoint
+     - Single request payload
+     - Direct ``POST /records`` call returning one :class:`~imednet.models.jobs.Job`
+       when you manage chunking and polling yourself
+   * - ``sdk.records.create_batch``
+     - Low-level endpoint
+     - Chunked multi-``Job`` batch
+     - Endpoint-level chunking via :class:`~imednet.utils.batch_coordinator.BatchCoordinator`
+       with ``dry_run``, ``collect_errors``, and ``resolve_results=True``
+   * - ``sdk.create_record``
+     - SDK convenience
+     - Single request payload
+     - Short-hand wrapper around ``sdk.records.create`` with OpenTelemetry tracing
+       and Data Dictionary validation
+   * - ``sdk.create_records_batch``
+     - SDK convenience
+     - Chunked multi-``Job`` batch
+     - Short-hand wrapper around chunked batch submission and concurrent
+       ``Job`` polling with ``resolve_results=True``
+   * - ``sdk.workflows.record_update.create_or_update_records``
+     - Workflow (upsert)
+     - Single-``Job`` validated upsert
+     - Strict single-``Job`` upsert for typed :class:`~imednet.models.records.BaseRecordRequest`
+       models, dictionaries, DataFrames, or CSV paths (raises on multi-chunk or ``dry_run``)
+   * - ``sdk.workflows.record_update.create_or_update_records_batch``
+     - Workflow (upsert)
+     - Chunked multi-``Job`` upsert
+     - **Recommended default for bulk writes**: validates once against the
+       ``DataDictionary`` cache, chunks payloads, supports ``dry_run`` /
+       ``collect_errors``, and polls ``Job`` results with ``resolve_results=True``
+   * - ``sdk.workflows.register_subjects.register_subjects``
+     - Workflow (enrollment)
+     - Single-``Job`` enrollment
+     - Enrolling a single chunk of ``Subject`` records with automatic open-``Site``
+       validation and enrolled-subject deduplication
+   * - ``sdk.workflows.register_subjects.register_subjects_batch``
+     - Workflow (enrollment)
+     - Chunked multi-``Job`` enrollment
+     - **Recommended default for bulk enrollment**: pre-filters already-enrolled
+       subjects, validates sites and ``DataDictionary`` rules once, chunks submissions,
+       and polls ``Job`` completions with ``resolve_results=True``
+
 The SDK supports four distinct export paths. Choose the right path based on
 the shape of data you want to land at the destination.
 
