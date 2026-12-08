@@ -929,7 +929,7 @@ def test_enrichment_pipeline_phi_caches_invalidate_on_dynamic_registry_updates_a
             {
                 "formKey": "F_AE",
                 dyn_sens_key: "plain_value",
-                "custom_secret": "top_secret",
+                "custom_secret": "top_secret",  # pragma: allowlist secret
                 dyn_exempt_key: "secret_until_exempt",
                 "SAFE_SRC": "alice@example.com",
             },
