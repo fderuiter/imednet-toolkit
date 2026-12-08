@@ -1050,3 +1050,235 @@ def test_query_to_triage_item_preserves_clinical_context_with_comments() -> None
     assert "Jane_Doe" not in item.description
     assert len(item.annotations) == 1
     assert item.annotations[0].annotation_id == "comment-1"
+
+
+def test_persist_triage_queries_sync_batches_connections_and_transactions(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Verify sync_queries_to_triage uses 3 SQLite connections and 1 write transaction."""
+    from contextlib import contextmanager
+
+    from imednet_workflows.triage_store import TriageStore
+
+    queries = [
+        Query(
+            annotation_id=idx,
+            subject_key=f"SUBJ-{idx:03d}",
+            record_id=100 + idx,
+            variable="V_BP",
+            status=QueryStatus.OPEN,
+            description=f"Check BP for query {idx}",
+        )
+        for idx in range(1, 21)
+    ]
+    sdk = MagicMock()
+    sdk.get_queries.return_value = queries
+    store = TriageStore(tmp_path / "batched_sync.sqlite3")
+
+    conn_calls = 0
+    write_calls = 0
+    registry_calls = 0
+    orig_connection = store._connection
+    orig_execute_write = store._execute_write
+    orig_resolve = store._resolve_sensitivity_registry
+
+    @contextmanager
+    def _counting_connection() -> Any:
+        nonlocal conn_calls
+        conn_calls += 1
+        with orig_connection() as conn:
+            yield conn
+
+    def _counting_write(callback: Any) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        orig_execute_write(callback)
+
+    def _counting_resolve(study_key: str | None) -> Any:
+        nonlocal registry_calls
+        registry_calls += 1
+        return orig_resolve(study_key)
+
+    monkeypatch.setattr(store, "_connection", _counting_connection)
+    monkeypatch.setattr(store, "_execute_write", _counting_write)
+    monkeypatch.setattr(store, "_resolve_sensitivity_registry", _counting_resolve)
+
+    wf = QueryManagementWorkflow(sdk)
+    queue = wf.sync_queries_to_triage("STUDY-BATCH", store=store)
+
+    assert len(queue) == 20
+    assert conn_calls == 3
+    assert write_calls == 1
+    assert registry_calls == 1
+
+
+def test_persist_triage_queries_sync_empty_skips_batch_read_and_write(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Verify empty query iterables return get_queue without calling batch read or write."""
+    from imednet_workflows.triage_store import TriageStore
+
+    sdk = MagicMock()
+    sdk.get_queries.return_value = []
+    store = TriageStore(tmp_path / "empty_sync.sqlite3")
+
+    get_items_mock = MagicMock(side_effect=AssertionError("get_triage_items should not be called"))
+    upsert_items_mock = MagicMock(side_effect=AssertionError("upsert_items should not be called"))
+    monkeypatch.setattr(store, "get_triage_items", get_items_mock)
+    monkeypatch.setattr(store, "upsert_items", upsert_items_mock)
+
+    wf = QueryManagementWorkflow(sdk)
+    queue = wf.sync_queries_to_triage("STUDY-EMPTY", store=store)
+
+    assert queue == []
+    get_items_mock.assert_not_called()
+    upsert_items_mock.assert_not_called()
+
+
+def test_persist_triage_queries_sync_duplicate_item_ids_preserve_transitions_and_annotations(
+    tmp_path: Any,
+) -> None:
+    """Verify duplicate item_ids in a single sync batch apply sequentially with state preservation."""
+    from imednet.models.triage import TriageStatus
+    from imednet_workflows.triage_store import TriageStore
+
+    queries = [
+        Query(
+            annotation_id=501,
+            subject_key="SUBJ-1",
+            record_id=42,
+            variable="V_TEMP",
+            status=QueryStatus.CLOSED,
+            query_comments=[
+                QueryComment(
+                    sequence=1,
+                    closed=True,
+                    user="dm_user",
+                    comment="Initial closure",
+                    date="2026-01-10T10:00:00Z",
+                )
+            ],
+        ),
+        Query(
+            annotation_id=501,
+            subject_key="SUBJ-1",
+            record_id=42,
+            variable="V_TEMP",
+            status=QueryStatus.OPEN,
+            query_comments=[
+                QueryComment(
+                    sequence=2,
+                    closed=False,
+                    user="cra_user",
+                    comment="Reopened for verification",
+                    date="2026-01-11T10:00:00Z",
+                )
+            ],
+        ),
+    ]
+    sdk = MagicMock()
+    sdk.get_queries.return_value = queries
+    store = TriageStore(tmp_path / "dup_sync.sqlite3")
+
+    wf = QueryManagementWorkflow(sdk)
+    queue = wf.sync_queries_to_triage("STUDY-DUP", store=store)
+
+    assert len(queue) == 1
+    item = queue[0]
+    assert item.item_id == "STUDY-DUP:501"
+    assert item.status == TriageStatus.UNDER_REVIEW
+    assert [a.annotation_id for a in item.annotations] == ["comment-1", "comment-2"]
+    assert len(item.history) == 1
+    assert item.history[0].from_status == TriageStatus.RESOLVED
+    assert item.history[0].to_status == TriageStatus.UNDER_REVIEW
+
+
+def test_persist_triage_queries_sync_fallback_for_custom_triage_store_protocol() -> None:
+    """Verify custom TriageStoreProtocol stores without batch methods fall back cleanly."""
+    from imednet.models.triage import TriageItem, TriageStatus
+
+    class _CustomProtocolStore:
+        def __init__(self) -> None:
+            self.items: dict[str, TriageItem] = {}
+            self.get_calls: list[str] = []
+            self.upsert_calls: list[str] = []
+
+        def get_triage_item(self, item_id: str) -> TriageItem | None:
+            self.get_calls.append(item_id)
+            return self.items.get(item_id)
+
+        def upsert_item(self, item: TriageItem) -> None:
+            self.upsert_calls.append(item.item_id)
+            self.items[item.item_id] = item
+
+        def get_queue(self, study_key: str, status: TriageStatus | None = None) -> list[TriageItem]:
+            return [
+                it
+                for it in self.items.values()
+                if it.study_key == study_key and (status is None or it.status == status)
+            ]
+
+    sdk = MagicMock()
+    sdk.get_queries.return_value = [
+        Query(annotation_id=10, status=QueryStatus.OPEN),
+        Query(annotation_id=11, status=QueryStatus.ANSWERED),
+    ]
+    custom_store = _CustomProtocolStore()
+    wf = QueryManagementWorkflow(sdk)
+    queue = wf.sync_queries_to_triage("STUDY-CUSTOM", store=custom_store)
+
+    assert custom_store.get_calls == ["STUDY-CUSTOM:10", "STUDY-CUSTOM:11"]
+    assert custom_store.upsert_calls == ["STUDY-CUSTOM:10", "STUDY-CUSTOM:11"]
+    assert {item.item_id: item.status for item in queue} == {
+        "STUDY-CUSTOM:10": TriageStatus.NEW,
+        "STUDY-CUSTOM:11": TriageStatus.UNDER_REVIEW,
+    }
+
+
+async def test_async_sync_queries_to_triage_uses_batched_store_methods(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Verify AsyncQueryManagementWorkflow.sync_queries_to_triage uses batched store persistence."""
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+
+    from imednet_workflows.query_management import AsyncQueryManagementWorkflow
+    from imednet_workflows.triage_store import TriageStore
+
+    sdk = MagicMock()
+    sdk.queries = None
+    sdk.get_queries = AsyncMock(
+        return_value=[
+            Query(annotation_id=1, status=QueryStatus.OPEN),
+            Query(annotation_id=2, status=QueryStatus.ANSWERED),
+            Query(annotation_id=3, status=QueryStatus.CLOSED),
+        ]
+    )
+    store = TriageStore(tmp_path / "async_batch.sqlite3")
+
+    conn_calls = 0
+    write_calls = 0
+    orig_connection = store._connection
+    orig_execute_write = store._execute_write
+
+    @contextmanager
+    def _counting_connection() -> Any:
+        nonlocal conn_calls
+        conn_calls += 1
+        with orig_connection() as conn:
+            yield conn
+
+    def _counting_write(callback: Any) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        orig_execute_write(callback)
+
+    monkeypatch.setattr(store, "_connection", _counting_connection)
+    monkeypatch.setattr(store, "_execute_write", _counting_write)
+
+    wf = AsyncQueryManagementWorkflow(sdk)
+    queue = await wf.sync_queries_to_triage("STUDY-ASYNC", store=store)
+
+    assert len(queue) == 3
+    assert conn_calls == 3
+    assert write_calls == 1

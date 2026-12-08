@@ -412,8 +412,39 @@ class _QueryManagementBase:
         """Persist fetched queries into the resolved TriageStore synchronously."""
         with self._governance_context():
             target_store = self._resolve_triage_store(store)
+            query_list = list(queries)
+            if not query_list:
+                return target_store.get_queue(study_key)
+
             registry = self._resolve_study_sensitivity_registry(study_key)
-            for idx, query in enumerate(queries, start=1):
+            get_triage_items = getattr(target_store, "get_triage_items", None)
+            upsert_items = getattr(target_store, "upsert_items", None)
+
+            if callable(get_triage_items) and callable(upsert_items):
+                indexed_queries = [
+                    (idx, query, self._build_triage_item_id(query, study_key, idx))
+                    for idx, query in enumerate(query_list, start=1)
+                ]
+                existing_by_id: dict[str, TriageItem] = dict(
+                    get_triage_items([item_id for _, _, item_id in indexed_queries])
+                )
+                items_to_upsert: list[TriageItem] = []
+                for idx, query, item_id in indexed_queries:
+                    existing = existing_by_id.get(item_id)
+                    triage_item = self._query_to_triage_item(
+                        query,
+                        study_key=study_key,
+                        index=idx,
+                        existing=existing,
+                        default_severity=default_severity,
+                        registry=registry,
+                    )
+                    items_to_upsert.append(triage_item)
+                    existing_by_id[item_id] = triage_item
+                upsert_items(items_to_upsert)
+                return target_store.get_queue(study_key)
+
+            for idx, query in enumerate(query_list, start=1):
                 item_id = self._build_triage_item_id(query, study_key, idx)
                 existing = target_store.get_triage_item(item_id)
                 triage_item = self._query_to_triage_item(
