@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
@@ -414,6 +414,21 @@ def _find_case_insensitive_file(names: list[str], target: str) -> str | None:
     return None
 
 
+class MissingCsvFilesError(FileNotFoundError):
+    """Raised when one or more required iMednet CSV files are missing from a source."""
+
+    def __init__(self, missing_files: Sequence[str], *, location: str) -> None:
+        """Initialize with all missing required CSV filenames and source description."""
+        self.missing_files: tuple[str, ...] = tuple(missing_files)
+        self.location: str = location
+        if len(self.missing_files) == 1:
+            message = f"Required file '{self.missing_files[0]}' not found in {location}"
+        else:
+            joined = ", ".join(f"'{fname}'" for fname in self.missing_files)
+            message = f"Required files {joined} not found in {location}"
+        super().__init__(message)
+
+
 def load_from_csv(
     source: Path | str | BinaryIO,
     *,
@@ -455,17 +470,24 @@ def load_from_csv(
             choices_name = _find_case_insensitive_file(namelist, "CHOICES.csv")
             logic_name = _find_case_insensitive_file(namelist, "BUSINESS_LOGIC.csv")
 
-            for required, found in [
-                ("FORMS.csv", forms_name),
-                ("QUESTIONS.csv", questions_name),
-                ("CHOICES.csv", choices_name),
-                ("BUSINESS_LOGIC.csv", logic_name),
-            ]:
-                if not found:
-                    raise FileNotFoundError(f"Required file '{required}' not found in ZIP archive")
+            missing_files = [
+                required
+                for required, found in [
+                    ("FORMS.csv", forms_name),
+                    ("QUESTIONS.csv", questions_name),
+                    ("CHOICES.csv", choices_name),
+                    ("BUSINESS_LOGIC.csv", logic_name),
+                ]
+                if not found
+            ]
+            if missing_files:
+                raise MissingCsvFilesError(missing_files, location="ZIP archive")
 
             if not (forms_name and questions_name and choices_name and logic_name):
-                raise FileNotFoundError("Missing required files in ZIP archive")
+                raise MissingCsvFilesError(
+                    ("FORMS.csv", "QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv"),
+                    location="ZIP archive",
+                )
 
             with (
                 zf.open(forms_name) as f_fh,
@@ -497,19 +519,24 @@ def load_from_csv(
         choices_name = _find_case_insensitive_file(dir_files, "CHOICES.csv")
         logic_name = _find_case_insensitive_file(dir_files, "BUSINESS_LOGIC.csv")
 
-        for required, found in [
-            ("FORMS.csv", forms_name),
-            ("QUESTIONS.csv", questions_name),
-            ("CHOICES.csv", choices_name),
-            ("BUSINESS_LOGIC.csv", logic_name),
-        ]:
-            if not found:
-                raise FileNotFoundError(
-                    f"Required file '{required}' not found in directory '{source}'"
-                )
+        missing_files = [
+            required
+            for required, found in [
+                ("FORMS.csv", forms_name),
+                ("QUESTIONS.csv", questions_name),
+                ("CHOICES.csv", choices_name),
+                ("BUSINESS_LOGIC.csv", logic_name),
+            ]
+            if not found
+        ]
+        if missing_files:
+            raise MissingCsvFilesError(missing_files, location=f"directory '{source}'")
 
         if not (forms_name and questions_name and choices_name and logic_name):
-            raise FileNotFoundError(f"Missing required CSV files in directory '{source}'")
+            raise MissingCsvFilesError(
+                ("FORMS.csv", "QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv"),
+                location=f"directory '{source}'",
+            )
 
         return load_from_csv_files(
             forms_file=dir_path / forms_name,

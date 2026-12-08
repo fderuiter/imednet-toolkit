@@ -284,3 +284,46 @@ def test_csv_loader_recognizes_question_bound_columns_without_warnings() -> None
     assert dd.forms[0].variables[1].extraAttributes["minLength"] == "2"
     assert dd.forms[0].variables[1].extraAttributes["maxLength"] == "3"
     assert validate(to_json(dd), schema=get_schema()) == []
+
+
+def test_load_from_csv_reports_all_missing_files_in_dir_and_zip(tmp_path: Path) -> None:
+    """load_from_csv inspects all four required CSV filenames before raising MissingCsvFilesError."""
+    from imednet.datadict import MissingCsvFilesError
+
+    partial_dir = tmp_path / "partial_dir"
+    partial_dir.mkdir()
+    (partial_dir / "FORMS.csv").write_text(
+        "Form Key,Form Name\nDM,Demographics\n", encoding="utf-8"
+    )
+
+    with pytest.raises(MissingCsvFilesError) as exc_dir:
+        load_from_csv(partial_dir)
+    assert isinstance(exc_dir.value, FileNotFoundError)
+    assert exc_dir.value.missing_files == ("QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv")
+    assert "QUESTIONS.csv" in str(exc_dir.value)
+    assert "CHOICES.csv" in str(exc_dir.value)
+    assert "BUSINESS_LOGIC.csv" in str(exc_dir.value)
+
+    single_missing_dir = tmp_path / "single_missing_dir"
+    single_missing_dir.mkdir()
+    for fname in ("FORMS.csv", "QUESTIONS.csv", "CHOICES.csv"):
+        (single_missing_dir / fname).write_text("Form Key\nDM\n", encoding="utf-8")
+
+    with pytest.raises(MissingCsvFilesError) as exc_single:
+        load_from_csv(single_missing_dir)
+    assert exc_single.value.missing_files == ("BUSINESS_LOGIC.csv",)
+    assert (
+        f"Required file 'BUSINESS_LOGIC.csv' not found in directory '{single_missing_dir}'"
+        in str(exc_single.value)
+    )
+
+    partial_zip = io.BytesIO()
+    with zipfile.ZipFile(partial_zip, "w") as zf:
+        zf.writestr("FORMS.csv", "Form Key,Form Name\nDM,Demographics\n")
+    partial_zip.seek(0)
+
+    with pytest.raises(MissingCsvFilesError) as exc_zip:
+        load_from_csv(partial_zip)
+    assert isinstance(exc_zip.value, FileNotFoundError)
+    assert exc_zip.value.missing_files == ("QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv")
+    assert "ZIP archive" in str(exc_zip.value)

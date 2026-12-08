@@ -98,6 +98,11 @@ COLUMN_ALIASES: dict[str, str] = {
     "action tags / field annotation": "fieldAnnotation",
 }
 
+REQUIRED_COLUMN_DISPLAY_NAMES: dict[str, str] = {
+    "variableName": "Variable / Field Name",
+    "fieldType": "Field Type",
+}
+
 KNOWN_CANONICAL_FIELDS = {
     "variableName",
     "formName",
@@ -385,10 +390,12 @@ def load_from_redcap(
 
     mapped_canonical_cols = set(header_map.values())
     missing_required_cols = [
-        req_col for req_col in ("variableName", "fieldType") if req_col not in mapped_canonical_cols
+        display_name
+        for req_col, display_name in REQUIRED_COLUMN_DISPLAY_NAMES.items()
+        if req_col not in mapped_canonical_cols
     ]
     if missing_required_cols:
-        record_warning(
+        raise ValueError(
             "Malformed REDCap CSV header: missing required column(s) "
             f"{', '.join(missing_required_cols)}."
         )

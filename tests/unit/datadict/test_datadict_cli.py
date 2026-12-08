@@ -1381,3 +1381,245 @@ def test_cli_from_odm_archive_masks_phi_by_default_and_honors_no_mask_phi(
     app(["datadict", "from-odm", str(odm_file), "--no-mask-phi", "-o", str(meta_nomask)])
     capsys.readouterr()
     assert meta_default.read_text(encoding="utf-8") == meta_nomask.read_text(encoding="utf-8")
+
+
+def test_cli_validate_collects_all_redcap_errors_in_one_pass(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict validate reports all five distinct REDCap errors in text and JSON output."""
+    redcap_csv = tmp_path / "five_errors.csv"
+    redcap_csv.write_text(
+        '"Variable / Field Name","Form Name","Field Type","Field Label",'
+        '"Text Validation Type OR Show Slider Number","Text Validation Min","Text Validation Max"\n'
+        '"v1","dm","bad_type_1","Bad Type 1",,,\n'
+        '"v2","dm","bad_type_2","Bad Type 2",,,\n'
+        '"v3","","text","Missing Form",,,\n'
+        '"","dm","text","Missing Var",,,\n'
+        '"v4","dm","text","Inverted Bounds","integer","100","10"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as exc_txt:
+        app(["datadict", "validate", str(redcap_csv)])
+    assert exc_txt.value.code == 1
+    cap_txt = capsys.readouterr()
+    assert "Validation failed with 5 error(s):" in cap_txt.err
+    assert "bad_type_1" in cap_txt.err
+    assert "bad_type_2" in cap_txt.err
+    assert "default_form" in cap_txt.err
+    assert "missing variable/field name" in cap_txt.err
+    assert "Inverted" in cap_txt.err or "minimum" in cap_txt.err.lower()
+
+    with pytest.raises(SystemExit) as exc_json:
+        app(["datadict", "validate", str(redcap_csv), "--format", "json"])
+    assert exc_json.value.code == 1
+    cap_json = capsys.readouterr()
+    payload = json.loads(cap_json.out)
+    assert payload["schemaVersion"] == "1.0"
+    assert payload["valid"] is False
+    assert payload["error_count"] == 5
+    assert len(payload["errors"]) == 5
+
+
+def test_cli_validate_reports_all_missing_csv_files_in_one_pass(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict validate reports all missing CSV files for incomplete directory and ZIP inputs."""
+    import zipfile
+
+    partial_dir = tmp_path / "only_forms_dir"
+    partial_dir.mkdir()
+    (partial_dir / "FORMS.csv").write_text(
+        "Form Key,Form Name\nDM,Demographics\n", encoding="utf-8"
+    )
+
+    with pytest.raises(SystemExit) as exc_dir_txt:
+        app(["datadict", "validate", str(partial_dir)])
+    assert exc_dir_txt.value.code == 1
+    cap_dir_txt = capsys.readouterr()
+    assert "Validation failed with 3 error(s):" in cap_dir_txt.err
+    for fname in ("QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv"):
+        assert fname in cap_dir_txt.err
+
+    with pytest.raises(SystemExit) as exc_dir_json:
+        app(["datadict", "validate", str(partial_dir), "--format", "json"])
+    assert exc_dir_json.value.code == 1
+    dir_payload = json.loads(capsys.readouterr().out)
+    assert dir_payload["schemaVersion"] == "1.0"
+    assert dir_payload["valid"] is False
+    assert dir_payload["error_count"] == 3
+    for fname in ("QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv"):
+        assert any(fname in err for err in dir_payload["errors"])
+
+    partial_zip = tmp_path / "only_forms.zip"
+    with zipfile.ZipFile(partial_zip, "w") as zf:
+        zf.writestr("FORMS.csv", "Form Key,Form Name\nDM,Demographics\n")
+
+    with pytest.raises(SystemExit) as exc_zip_json:
+        app(["datadict", "validate", str(partial_zip), "--format", "json"])
+    assert exc_zip_json.value.code == 1
+    zip_payload = json.loads(capsys.readouterr().out)
+    assert zip_payload["valid"] is False
+    assert zip_payload["error_count"] == 3
+    for fname in ("QUESTIONS.csv", "CHOICES.csv", "BUSINESS_LOGIC.csv"):
+        assert any(fname in err for err in zip_payload["errors"])
+
+
+def test_cli_validate_odm_xml_collects_all_warnings_and_schema_errors_in_one_pass(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict validate collects all ODM loader warnings and schema errors in one pass."""
+    bad_odm13 = tmp_path / "multi_issue_odm13.xml"
+    bad_odm13.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" '
+        'FileType="Snapshot" FileOID="F.MULTI" CreationDateTime="2026-03-15T10:00:00Z" ODMVersion="1.3">\n'
+        '  <Study OID="S.MULTI">\n'
+        '    <MetaDataVersion OID="MDV.1" Name="V1">\n'
+        '      <FormDef OID="F.DM" Name="Demographics" Repeating="No">\n'
+        '        <ItemGroupRef ItemGroupOID="IG.DM" Mandatory="Yes"/>\n'
+        '        <ItemGroupRef ItemGroupOID="IG.MISSING_1" Mandatory="No"/>\n'
+        '        <ItemGroupRef ItemGroupOID="IG.MISSING_2" Mandatory="No"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG.DM" Name="DM Group" Repeating="No">\n'
+        '        <ItemRef ItemOID="IT.BADTYPE" Mandatory="No"/>\n'
+        '        <ItemRef ItemOID="IT.BOUNDS" Mandatory="No"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.BADTYPE" Name="BADTYPE" DataType="geometric_polygon"/>\n'
+        '      <ItemDef OID="IT.BOUNDS" Name="BOUNDS" DataType="integer">\n'
+        '        <RangeCheck Comparator="GE" SoftHard="Hard"><CheckValue>100</CheckValue></RangeCheck>\n'
+        '        <RangeCheck Comparator="LE" SoftHard="Hard"><CheckValue>10</CheckValue></RangeCheck>\n'
+        "      </ItemDef>\n"
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as exc_13:
+        app(["datadict", "validate", str(bad_odm13), "--format", "json"])
+    assert exc_13.value.code == 1
+    payload_13 = json.loads(capsys.readouterr().out)
+    assert payload_13["valid"] is False
+    errs_13 = payload_13["errors"]
+    assert any("IG.MISSING_1" in e for e in errs_13)
+    assert any("IG.MISSING_2" in e for e in errs_13)
+    assert any("geometric_polygon" in e for e in errs_13)
+    assert any("Inverted" in e or "minimum" in e.lower() for e in errs_13)
+    # Ensure loader warnings are not duplicated with [metadata.validationWarnings.*]
+    assert not any(e.startswith("[metadata.validationWarnings.") for e in errs_13)
+
+    bad_odm132 = tmp_path / "multi_issue_odm132.xml"
+    bad_odm132.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" '
+        'FileType="Snapshot" FileOID="F.ARCH" CreationDateTime="2026-03-15T10:00:00Z" ODMVersion="1.3.2">\n'
+        '  <Study OID="S.ARCH">\n'
+        "    <GlobalVariables>\n"
+        "      <StudyName>Archive Study</StudyName>\n"
+        "      <StudyDescription>Desc</StudyDescription>\n"
+        "      <ProtocolName>PROTO</ProtocolName>\n"
+        "    </GlobalVariables>\n"
+        '    <MetaDataVersion OID="MDV.1" Name="V1">\n'
+        '      <FormDef OID="F.DM" Name="Demographics" Repeating="No">\n'
+        '        <ItemGroupRef ItemGroupOID="IG.DM" Mandatory="Yes"/>\n'
+        '        <ItemGroupRef ItemGroupOID="IG.MISSING_ARCH" Mandatory="No"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG.DM" Name="DM Group" Repeating="No">\n'
+        '        <ItemRef ItemOID="IT.SUBJID" Mandatory="Yes"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.SUBJID" Name="SUBJID" DataType="text"/>\n'
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        '  <ClinicalData StudyOID="S.ARCH" MetaDataVersionOID="MDV.1">\n'
+        '    <SubjectData SubjectKey="SUBJ-1">\n'
+        '      <FormData FormOID="F.DM">\n'
+        '        <ItemGroupData ItemGroupOID="IG.DM">\n'
+        '          <ItemData ItemOID="IT.DANGLING_1" Value="001"/>\n'
+        '          <ItemData ItemOID="IT.DANGLING_2" Value="002"/>\n'
+        "        </ItemGroupData>\n"
+        "      </FormData>\n"
+        "    </SubjectData>\n"
+        "  </ClinicalData>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as exc_132:
+        app(["datadict", "validate", str(bad_odm132), "--format", "json"])
+    assert exc_132.value.code == 1
+    payload_132 = json.loads(capsys.readouterr().out)
+    assert payload_132["valid"] is False
+    errs_132 = payload_132["errors"]
+    assert any("IG.MISSING_ARCH" in e for e in errs_132)
+    assert any("IT.DANGLING_1" in e for e in errs_132)
+    assert any("IT.DANGLING_2" in e for e in errs_132)
+
+
+def test_cli_from_redcap_fails_loudly_on_missing_headers_and_zero_forms(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict from-redcap exits 1 with clear stderr and no output on missing headers or zero forms."""
+    bad_headers_csv = tmp_path / "missing_headers.csv"
+    bad_headers_csv.write_text("ColA,ColB\nval1,val2\n", encoding="utf-8")
+    out_file = tmp_path / "should_not_exist.json"
+
+    with pytest.raises(SystemExit) as exc_hdr:
+        app(["datadict", "from-redcap", str(bad_headers_csv), "-o", str(out_file)])
+    assert exc_hdr.value.code == 1
+    cap_hdr = capsys.readouterr()
+    assert cap_hdr.out == ""
+    assert not out_file.exists()
+    assert "Variable / Field Name" in cap_hdr.err
+    assert "Field Type" in cap_hdr.err
+
+    zero_forms_csv = tmp_path / "zero_forms.csv"
+    zero_forms_csv.write_text(
+        '"Variable / Field Name","Form Name","Field Type","Field Label"\n'
+        '"","dm","text","Missing var name"\n',
+        encoding="utf-8",
+    )
+    out_zero = tmp_path / "zero_forms_out.json"
+    with pytest.raises(SystemExit) as exc_zero:
+        app(["datadict", "from-redcap", str(zero_forms_csv), "-o", str(out_zero)])
+    assert exc_zero.value.code == 1
+    cap_zero = capsys.readouterr()
+    assert cap_zero.out == ""
+    assert not out_zero.exists()
+    assert "zero forms" in cap_zero.err
+
+
+def test_cli_from_redcap_prints_non_fatal_warnings_to_stderr_with_clean_stdout_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """imednet datadict from-redcap prints non-fatal warnings to stderr while emitting valid JSON."""
+    warn_csv = tmp_path / "warnings.csv"
+    warn_csv.write_text(
+        '"Variable / Field Name","Form Name","Field Type","Field Label","ExtraCustomCol"\n'
+        '"subj_id","","text","Subject ID","custom_val"\n',
+        encoding="utf-8",
+    )
+
+    # 1. stdout mode: stdout must remain strictly valid JSON while warnings go to stderr
+    app(["datadict", "from-redcap", str(warn_csv)])
+    cap_stdout = capsys.readouterr()
+    parsed = json.loads(cap_stdout.out)
+    assert parsed["forms"][0]["formKey"] == "default_form"
+    assert "validation warning(s)" in cap_stdout.err
+    assert "ExtraCustomCol" in cap_stdout.err
+    assert "default_form" in cap_stdout.err
+
+    # 2. -o file mode: file is written and warnings go to stderr
+    out_json = tmp_path / "warn_out.json"
+    app(["datadict", "from-redcap", str(warn_csv), "-o", str(out_json)])
+    cap_file = capsys.readouterr()
+    assert cap_file.out == ""
+    assert out_json.exists()
+    assert json.loads(out_json.read_text(encoding="utf-8"))["forms"][0]["formKey"] == "default_form"
+    assert "ExtraCustomCol" in cap_file.err
+    assert "Successfully wrote data dictionary" in cap_file.err
