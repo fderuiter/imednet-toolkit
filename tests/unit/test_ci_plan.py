@@ -398,3 +398,55 @@ dependencies = ["imednet>=1.0.0,<2.0.0"]
         "test": ["core", "plugins-sinks", "providers-airflow"],
         "quality": True,
     }
+
+
+def test_packaged_markdown_files_are_not_ignored_and_trigger_package_gates():
+    for packaged_md in (
+        "packages/core/README.md",
+        "packages/plugins-tui/README.md",
+        r"packages\core\README.md",
+        "./packages/core/README.md",
+        "packages/core/src/imednet/guide.md",
+        "packages/plugins-sinks/src/imednet_sinks/templates/note.md",
+    ):
+        assert is_ignored_path(packaged_md) is False, packaged_md
+        assert is_quality_ignored_path(packaged_md) is False, packaged_md
+
+    for non_packaged_md in (
+        "packages/core/CHANGELOG.md",
+        "packages/plugins-tui/CHANGELOG.md",
+        "packages/core/tests/README.md",
+        "packages/README.md",
+        "README.md",
+        "AGENTS.md",
+        "docs/agents/issue-tracker.md",
+        ".agents/skills/triage/SKILL.md",
+    ):
+        assert is_ignored_path(non_packaged_md) is True, non_packaged_md
+        assert is_quality_ignored_path(non_packaged_md) is True, non_packaged_md
+
+    packages = {
+        "core": {"name": "imednet", "deps": []},
+        "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
+        "plugins-tui": {"name": "imednet-tui", "deps": ["imednet"]},
+    }
+    assert plan_ci_impact(["packages/core/README.md"], packages) == {
+        "build": ["core"],
+        "test": ["core", "plugins-workflows", "plugins-tui"],
+        "quality": True,
+    }
+    assert plan_ci_impact(["packages/core/src/imednet/guide.md"], packages) == {
+        "build": ["core"],
+        "test": ["core", "plugins-workflows", "plugins-tui"],
+        "quality": True,
+    }
+    assert plan_ci_impact(["packages/plugins-tui/README.md"], packages) == {
+        "build": ["plugins-tui"],
+        "test": ["plugins-tui"],
+        "quality": True,
+    }
+    assert plan_ci_impact(["packages/core/CHANGELOG.md"], packages) == {
+        "build": [],
+        "test": [],
+        "quality": False,
+    }

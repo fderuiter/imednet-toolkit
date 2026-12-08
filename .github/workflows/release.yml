@@ -156,9 +156,8 @@ jobs:
               exit 1
               ;;
           esac
-          printf 'hatchling==1.33.0\n' > "$RUNNER_TEMP/build-constraints.txt"
           cd "packages/$PACKAGE"
-          uv build --no-create-gitignore --build-constraints "$RUNNER_TEMP/build-constraints.txt" --out-dir dist
+          uv build --no-create-gitignore --build-constraints ../../build-constraints.txt --out-dir dist
           rm -f dist/.gitignore
           shopt -s nullglob
           wheels=(dist/*.whl)

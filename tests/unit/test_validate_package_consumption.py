@@ -1002,3 +1002,150 @@ def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plug
         manifest_path=manifest_path,
         uv_lock_path=tmp_path / "none.lock",
     )
+
+
+def test_build_helpers_and_clean_room_rebuild_pass_build_constraints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert vpc.BUILD_CONSTRAINTS_PATH == vpc.ROOT / "build-constraints.txt"
+    assert vpc.BUILD_CONSTRAINTS_PATH.is_file()
+
+    custom_constraints = tmp_path / "custom-build-constraints.txt"
+    custom_constraints.write_text("hatchling==1.33.0\n", encoding="utf-8")
+    pkg_dir = tmp_path / "packages" / "sample"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "pyproject.toml").write_text(
+        '[project]\nname = "imednet-sample"\nversion = "1.0.0"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/imednet_sample"]\n',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir()
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(vpc, "run", fake_run)
+
+    vpc._build_single_wheel("uv", pkg_dir, out_dir, build_constraints_path=custom_constraints)
+    vpc._build_single_sdist("uv", pkg_dir, out_dir, build_constraints_path=custom_constraints)
+
+    expected_flag = ["--build-constraints", str(custom_constraints.resolve())]
+    assert len(recorded_cmds) == 2
+    for cmd in recorded_cmds:
+        assert cmd[:2] == ["uv", "build"]
+        idx = cmd.index("--build-constraints")
+        assert cmd[idx : idx + 2] == expected_flag
+
+    # Clean-room rebuild also forwards --build-constraints
+    sdist_dir = tmp_path / "sdists"
+    sdist_dir.mkdir()
+    sdist_path = sdist_dir / "imednet_sample-1.0.0.tar.gz"
+    _write_typed_sdist(sdist_path, dist_name="imednet-sample", import_pkg="imednet_sample")
+
+    rebuild_cmds: list[list[str]] = []
+
+    def fake_rebuild_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        rebuild_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(vpc, "run", fake_rebuild_run)
+    monkeypatch.setattr(vpc, "verify_wheel_metadata", lambda *_a, **_kw: None)
+    monkeypatch.setattr(vpc, "verify_wheel_py_typed", lambda *_a, **_kw: None)
+    monkeypatch.setattr(vpc, "verify_wheel_mypy_strict", lambda *_a, **_kw: None)
+
+    vpc.verify_sdist_clean_room_rebuilds(
+        sdist_dir,
+        packages_dir=tmp_path / "packages",
+        uv_lock_path=tmp_path / "nonexistent.lock",
+        build_constraints_path=custom_constraints,
+    )
+    assert len(rebuild_cmds) == 1
+    rebuild_idx = rebuild_cmds[0].index("--build-constraints")
+    assert rebuild_cmds[0][rebuild_idx : rebuild_idx + 2] == expected_flag
+
+
+def test_install_into_venv_fails_closed_when_locked_installs_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    python_bin = tmp_path / "venv" / "bin" / "python"
+    dist_dir = tmp_path / "dist"
+    constraints_file = tmp_path / "constraints.txt"
+    locked_file = tmp_path / "locked-constraints.txt"
+    specs = ["imednet"]
+
+    # 1. Locked constraints present + both offline and online locked installs fail -> fail closed
+    failed_cmds: list[list[str]] = []
+
+    def always_fail(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        failed_cmds.append(list(cmd))
+        raise subprocess.CalledProcessError(1, cmd, output="", stderr="resolution conflict")
+
+    monkeypatch.setattr(vpc, "run", always_fail)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        vpc._install_into_venv(
+            "uv",
+            python_bin,
+            dist_dir,
+            constraints_file,
+            locked_file,
+            specs,
+            str(tmp_path),
+        )
+
+    assert len(failed_cmds) == 2
+    assert all(str(locked_file) in cmd for cmd in failed_cmds)
+    assert "--offline" in failed_cmds[0]
+    assert "--offline" not in failed_cmds[1]
+
+    # 2. Explicit opt-in allows unlocked fallback after locked installs fail
+    fallback_cmds: list[list[str]] = []
+
+    def fail_locked_only(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        fallback_cmds.append(list(cmd))
+        if str(locked_file) in cmd:
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr="locked conflict")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(vpc, "run", fail_locked_only)
+
+    vpc._install_into_venv(
+        "uv",
+        python_bin,
+        dist_dir,
+        constraints_file,
+        locked_file,
+        specs,
+        str(tmp_path),
+        allow_unlocked_fallback=True,
+    )
+    assert len(fallback_cmds) == 3
+    assert str(locked_file) in fallback_cmds[0]
+    assert str(locked_file) in fallback_cmds[1]
+    assert str(locked_file) not in fallback_cmds[2]
+
+    # 3. When locked_constraints_file is None, unlocked_cmd runs directly
+    unlocked_cmds: list[list[str]] = []
+
+    def succeed_unlocked(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        unlocked_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(vpc, "run", succeed_unlocked)
+
+    vpc._install_into_venv(
+        "uv",
+        python_bin,
+        dist_dir,
+        constraints_file,
+        None,
+        specs,
+        str(tmp_path),
+    )
+    assert len(unlocked_cmds) == 1
+    assert "--offline" in unlocked_cmds[0]
+    assert str(locked_file) not in unlocked_cmds[0]
