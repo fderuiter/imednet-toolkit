@@ -19,7 +19,7 @@ from unittest.mock import NonCallableMock
 
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.binding import BindingType
+from textual.binding import Binding, BindingType
 from textual.containers import Container, VerticalScroll
 from textual.events import Resize
 from textual.message import Message
@@ -593,6 +593,10 @@ class TextualLogHandler(logging.Handler):
 class StudyList(ListView):
     """List of available clinical studies."""
 
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("space", "select_cursor", "Select", show=False),
+    ]
+
     class StudySelected(Message):
         """Event emitted when a study is selected."""
 
@@ -631,6 +635,7 @@ class StudyList(ListView):
         self._phi_cache = phi_cache if phi_cache is not None else _StudyPhiRegistryCache(sdk)
         self.mask_phi = bool(mask_phi)
         self.loaded = False
+        self.load_all_active = False
         self.truncated = False
         self.status_notice = ""
         self.pane_state: str = "unselected"
@@ -667,6 +672,7 @@ class StudyList(ListView):
         """
         self._request_id += 1
         request_id = self._request_id
+        self.load_all_active = bool(load_all)
         was_loaded = self.loaded
         prev_index = self.index if was_loaded else None
         self.loading = True
@@ -800,6 +806,10 @@ class StudyList(ListView):
 class SiteList(ListView):
     """List of sites for a selected study."""
 
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("space", "select_cursor", "Select", show=False),
+    ]
+
     class SiteSelected(Message):
         """Event emitted when a site is selected."""
 
@@ -836,6 +846,7 @@ class SiteList(ListView):
         self.mask_phi = bool(mask_phi)
         self.current_study_key: str | None = None
         self.active_site_id: str | None = None
+        self.load_all_active = False
         self.truncated = False
         self.status_notice = ""
         self.pane_state: str = "unselected"
@@ -892,6 +903,7 @@ class SiteList(ListView):
         same_study = self.current_study_key == study_key
         prev_index = self.index if same_study else None
         self.current_study_key = study_key
+        self.load_all_active = bool(load_all)
         self.loading = True
         self.pane_state = "loading"
         self.error_message = ""
@@ -1076,6 +1088,7 @@ class SubjectTable(DataTable[Text]):
         self.cursor_type = "row"
         self.current_study_key: str | None = None
         self.current_site_id: str | None = None
+        self.load_all_active = False
         self.truncated = False
         self.status_notice = ""
         self.pane_state: str = "unselected"
@@ -1108,6 +1121,7 @@ class SubjectTable(DataTable[Text]):
         same_scope = self.current_study_key == study_key and self.current_site_id == site_id
         self.current_study_key = study_key
         self.current_site_id = site_id
+        self.load_all_active = bool(load_all)
         if not same_scope and self.is_mounted:
             self.clear()
         self.loading = True
@@ -2473,6 +2487,8 @@ class JobMonitor(Container):
         batch_ids = _normalize_batch_ids(event.value)
         if not batch_ids:
             event.input.value = ""
+            with contextlib.suppress(Exception):
+                self.query_one("#job_table", JobTable).focus()
             return
         reg = self._active_registry()
         invalid_messages: list[str] = []
@@ -2486,6 +2502,8 @@ class JobMonitor(Container):
             return
         event.input.value = ""
         self.track_jobs(batch_ids, study_key=self.current_study_key, refresh=True)
+        with contextlib.suppress(Exception):
+            self.query_one("#job_table", JobTable).focus()
 
     def set_study(self, study_key: str) -> None:
         """Set the active study key, display cached study jobs, and trigger refresh.
@@ -3339,7 +3357,7 @@ class DashboardScreen(Screen[None]):
         studies_box.border_title = "Studies"
         sites_box = Container(
             Static(
-                "Press Enter on a Study to load Sites and Subjects",
+                "Press Enter or Space on a Study to load Sites and Subjects",
                 id="sites-placeholder",
                 classes="pane-placeholder visible",
                 markup=False,
@@ -3355,7 +3373,7 @@ class DashboardScreen(Screen[None]):
         sites_box.border_title = "Sites"
         subjects_box = Container(
             Static(
-                "Press Enter on a Study to load Sites and Subjects",
+                "Press Enter or Space on a Study to load Sites and Subjects",
                 id="subjects-placeholder",
                 classes="pane-placeholder visible",
                 markup=False,
@@ -3397,12 +3415,12 @@ class DashboardScreen(Screen[None]):
         elif isinstance(widget, SiteList):
             placeholder_id = "#sites-placeholder"
             entity_label = "Sites"
-            unselected_text = "Press Enter on a Study to load Sites and Subjects"
+            unselected_text = "Press Enter or Space on a Study to load Sites and Subjects"
             empty_text = "No Sites found for this Study."
         elif isinstance(widget, SubjectTable):
             placeholder_id = "#subjects-placeholder"
             entity_label = "Subjects"
-            unselected_text = "Press Enter on a Study to load Sites and Subjects"
+            unselected_text = "Press Enter or Space on a Study to load Sites and Subjects"
             empty_text = (
                 "No Subjects found matching the Site filter."
                 if widget.current_site_id is not None
@@ -3536,11 +3554,13 @@ class DashboardScreen(Screen[None]):
         with contextlib.suppress(Exception):
             self.query_one(StudyList).sync_selected_study(study_key)
         site_list = self.query_one(SiteList)
+        site_list.load_all_active = False
         site_list.set_active_site(None)
         self.sync_container_chrome()
         self.run_worker(site_list.load_sites(study_key), exclusive=True, group="load-sites")
 
         subject_table = self.query_one(SubjectTable)
+        subject_table.load_all_active = False
         self.run_worker(
             subject_table.load_subjects(study_key),
             exclusive=True,
@@ -3744,6 +3764,7 @@ class DashboardScreen(Screen[None]):
         study_key = self.selected_study_key or site_list.current_study_key
         if study_key:
             subject_table = self.query_one(SubjectTable)
+            subject_table.load_all_active = False
             self.run_worker(
                 subject_table.load_subjects(study_key, None),
                 exclusive=True,
@@ -3779,6 +3800,7 @@ class DashboardScreen(Screen[None]):
         study_key = self.selected_study_key or site_list.current_study_key
         if study_key:
             subject_table = self.query_one(SubjectTable)
+            subject_table.load_all_active = False
             self.run_worker(
                 subject_table.load_subjects(study_key, message.site_id),
                 exclusive=True,
@@ -3844,6 +3866,22 @@ class ImednetTuiApp(App[None]):
     .high-contrast HeaderIcon {
         background: #000000;
         color: #FFFFFF;
+        text-style: bold;
+    }
+
+    .phi-unmasked Header,
+    .phi-unmasked HeaderTitle,
+    .phi-unmasked HeaderIcon {
+        background: $warning;
+        color: #000000;
+        text-style: bold;
+    }
+
+    .high-contrast.phi-unmasked Header,
+    .high-contrast.phi-unmasked HeaderTitle,
+    .high-contrast.phi-unmasked HeaderIcon {
+        background: #FFFFFF;
+        color: #000000;
         text-style: bold;
     }
 
@@ -3970,6 +4008,10 @@ class ImednetTuiApp(App[None]):
             initial_batch_ids=self.initial_batch_ids,
             mask_phi=self.mask_phi,
         )
+        if not self.mask_phi:
+            self.sub_title = f"{self.sub_title} | PHI UNMASKED"
+            self.add_class("phi-unmasked")
+            dashboard.add_class("phi-unmasked")
         if self.high_contrast_enabled:
             self.add_class("high-contrast")
             dashboard.add_class("high-contrast")
@@ -4000,6 +4042,7 @@ class ImednetTuiApp(App[None]):
             jobs_tab_active = screen.query_one("#bottom-pane", TabbedContent).active == "jobs-tab"
         if jobs_tab_active:
             if isinstance(self.focused, Input) and self.focused.id == "batch_id_input":
+                self.focused.value = ""
                 with contextlib.suppress(Exception):
                     screen.query_one("#job_table", JobTable).focus()
                 return
@@ -4025,7 +4068,13 @@ class ImednetTuiApp(App[None]):
             screen.workers.cancel_group(screen, "load-all")
 
         study_list = screen.query_one(StudyList)
-        screen.run_worker(study_list.load_studies(), exclusive=True, group="load-studies")
+        screen.run_worker(
+            study_list.load_studies(load_all=True)
+            if study_list.load_all_active
+            else study_list.load_studies(),
+            exclusive=True,
+            group="load-studies",
+        )
 
         site_list = screen.query_one(SiteList)
         job_monitor = screen.query_one(JobMonitor)
@@ -4036,13 +4085,17 @@ class ImednetTuiApp(App[None]):
         )
         if study_key:
             screen.run_worker(
-                site_list.load_sites(study_key),
+                site_list.load_sites(study_key, load_all=True)
+                if site_list.load_all_active
+                else site_list.load_sites(study_key),
                 exclusive=True,
                 group="load-sites",
             )
             subject_table = screen.query_one(SubjectTable)
             screen.run_worker(
-                subject_table.load_subjects(study_key, screen.selected_site_id),
+                subject_table.load_subjects(study_key, screen.selected_site_id, load_all=True)
+                if subject_table.load_all_active
+                else subject_table.load_subjects(study_key, screen.selected_site_id),
                 exclusive=True,
                 group="load-subjects",
             )
