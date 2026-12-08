@@ -102,7 +102,9 @@ def test_record_update_550_records_sends_six_chunks_and_validates_once() -> None
     )
     try:
         wf = RecordUpdateWorkflow(sdk)
-        records = [{"formKey": "F1", "data": {"age": i % 90}} for i in range(550)]
+        records = [
+            {"formKey": "F1", "subjectKey": f"SUB-{i}", "data": {"age": i % 90}} for i in range(550)
+        ]
 
         # Single-Job helper rejects multi-chunk payloads without sending POSTs
         with pytest.raises(ValidationError, match="create_or_update_records_batch"):
@@ -177,14 +179,21 @@ async def test_async_record_update_550_records_and_distinct_form_refresh() -> No
         wf = sdk.workflows.record_update
 
         # Prime cache with F1 only
-        await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 20}}])
+        await wf.create_or_update_records(
+            "STUDY", [{"formKey": "F1", "subjectKey": "SUB-0", "data": {"age": 20}}]
+        )
         assert posted_chunks == [1]
         posted_chunks.clear()
 
         # Add F2 on server and submit mixed F1 + F2 batch of 550 records
         available_forms.append("F2")
         records = [
-            {"formKey": "F1" if i % 2 == 0 else "F2", "data": {"age": i % 80}} for i in range(550)
+            {
+                "formKey": "F1" if i % 2 == 0 else "F2",
+                "subjectKey": f"SUB-{i}",
+                "data": {"age": i % 80},
+            }
+            for i in range(550)
         ]
         with patch.object(
             validation_cache_mod,
@@ -210,8 +219,8 @@ async def test_async_record_update_550_records_and_distinct_form_refresh() -> No
             await wf.create_or_update_records(
                 "STUDY",
                 [
-                    {"formKey": "F1", "data": {"age": 20}},
-                    {"formKey": "F_MISSING", "data": {"age": 25}},
+                    {"formKey": "F1", "subjectKey": "SUB-1", "data": {"age": 20}},
+                    {"formKey": "F_MISSING", "subjectKey": "SUB-2", "data": {"age": 25}},
                 ],
             )
 
@@ -720,7 +729,9 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
     ) as sdk:
         wf = AsyncRecordUpdateWorkflow(sdk, batch_size=2)
         # Prime shared workflow schema cache
-        await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 18}}])
+        await wf.create_or_update_records(
+            "STUDY", [{"formKey": "F1", "subjectKey": "SUB-0", "data": {"age": 18}}]
+        )
         posted_batches.clear()
         pause_on_post = True
 
@@ -728,9 +739,9 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
             wf.create_or_update_records_batch(
                 "STUDY",
                 [
-                    {"formKey": "F1", "data": {"age": 30}},
-                    {"formKey": "F1", "data": {"age": 31}},
-                    {"formKey": "F1", "data": {"age": 32}},
+                    {"formKey": "F1", "subjectKey": "SUB-1", "data": {"age": 30}},
+                    {"formKey": "F1", "subjectKey": "SUB-2", "data": {"age": 31}},
+                    {"formKey": "F1", "subjectKey": "SUB-3", "data": {"age": 32}},
                 ],
             )
         )
@@ -740,7 +751,7 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
         with pytest.raises(ValidationError, match="Value must be an integer"):
             await sdk.create_record(
                 "STUDY",
-                [{"formKey": "F1", "data": {"age": "not-an-int"}}],
+                [{"formKey": "F1", "subjectKey": "SUB-4", "data": {"age": "not-an-int"}}],
                 schema=wf._schema,
             )
 
@@ -748,7 +759,7 @@ async def test_record_update_workflow_concurrent_submissions_sharing_cache_valid
         with pytest.raises(ValidationError, match="Value must be an integer"):
             await wf.create_or_update_records(
                 "STUDY",
-                [{"formKey": "F1", "data": {"age": "still-invalid"}}],
+                [{"formKey": "F1", "subjectKey": "SUB-5", "data": {"age": "still-invalid"}}],
             )
 
         allow_first_post.set()

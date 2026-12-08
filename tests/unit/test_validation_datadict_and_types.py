@@ -434,14 +434,26 @@ async def test_records_endpoint_accepts_datadictionary_sync_and_async() -> None:
         with pytest.raises(ValidationError, match="Invalid choice"):
             sdk.records.create(
                 "STUDY",
-                [{"formKey": "F_DM", "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "BAD"}}],
+                [
+                    {
+                        "formKey": "F_DM",
+                        "subjectKey": "SUB01",
+                        "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "BAD"},
+                    }
+                ],
                 schema=dd,
             )
 
         with pytest.raises(ValidationError, match="Required variable 'AGE'"):
             sdk.records.create(
                 "STUDY",
-                [{"formKey": "F_DM", "data": {"SUBJID": "SUB01", "SEX": "F"}}],
+                [
+                    {
+                        "formKey": "F_DM",
+                        "subjectKey": "SUB01",
+                        "data": {"SUBJID": "SUB01", "SEX": "F"},
+                    }
+                ],
                 schema=dd,
             )
 
@@ -451,6 +463,7 @@ async def test_records_endpoint_accepts_datadictionary_sync_and_async() -> None:
                 [
                     {
                         "formId": 301,
+                        "subjectKey": "SUB01",
                         "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "M", "PREG": "Yes"},
                     }
                 ],
@@ -459,7 +472,13 @@ async def test_records_endpoint_accepts_datadictionary_sync_and_async() -> None:
 
         valid_job = sdk.records.create(
             "STUDY",
-            [{"formId": 301, "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "F", "PREG": "No"}}],
+            [
+                {
+                    "formId": 301,
+                    "subjectKey": "SUB01",
+                    "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "F", "PREG": "No"},
+                }
+            ],
             schema=dd,
         )
         assert valid_job.batch_id
@@ -475,7 +494,13 @@ async def test_records_endpoint_accepts_datadictionary_sync_and_async() -> None:
         with pytest.raises(ValidationError, match="Invalid choice"):
             await async_sdk.records.create(
                 "STUDY",
-                [{"formKey": "F_DM", "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "INVALID"}}],
+                [
+                    {
+                        "formKey": "F_DM",
+                        "subjectKey": "SUB01",
+                        "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "INVALID"},
+                    }
+                ],
                 schema=dd,
             )
 
@@ -485,6 +510,7 @@ async def test_records_endpoint_accepts_datadictionary_sync_and_async() -> None:
                 [
                     {
                         "formKey": "F_DM",
+                        "subjectKey": "SUB01",
                         "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "M", "PREG": "Yes"},
                     }
                 ],
@@ -493,7 +519,13 @@ async def test_records_endpoint_accepts_datadictionary_sync_and_async() -> None:
 
         async_job = await async_sdk.records.create(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "F"}}],
+            [
+                {
+                    "formKey": "F_DM",
+                    "subjectKey": "SUB01",
+                    "data": {"SUBJID": "SUB01", "AGE": 30, "SEX": "F"},
+                }
+            ],
             schema=dd,
         )
         assert async_job.batch_id

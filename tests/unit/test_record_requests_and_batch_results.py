@@ -143,6 +143,7 @@ def test_strict_mode_context_accepts_all_subclasses_and_engine_registration() ->
     with strict_mode_context(True):
         b = BaseRecordRequest(
             formId=10,
+            siteId=1,
             recordStatus="Record Complete",
             reasonForChange="Strict base",
             data={"A": 1},
@@ -1042,19 +1043,24 @@ async def test_enrollment_defaults_job_status_summary_and_tabular_edge_cases(
     assert blank_req.reason_for_change is None
     assert blank_req.record_oid is None
     assert blank_req.subject_oid is None
-    assert UpdateScheduledRecordRequest(subjectOid="  ").subject_oid is None
-    assert CreateNewRecordRequest(subjectOid="  ").subject_oid is None
+    assert (
+        UpdateScheduledRecordRequest(
+            formKey="VS", subjectId=1, intervalId=2, subjectOid="  "
+        ).subject_oid
+        is None
+    )
+    assert CreateNewRecordRequest(formKey="AE", subjectId=1, subjectOid="  ").subject_oid is None
 
     # 2. normalize_records_input handles mixed Mapping, dict, BaseRecordRequest, and rejects non-mappings
     mixed = normalize_records_input(
         [
-            {"formKey": "DM", "data": {"AGE": 30}},
-            MappingProxyType({"formId": 10, "data": {"AGE": 31}}),
+            {"formKey": "DM", "siteName": "SITE", "data": {"AGE": 30}},
+            MappingProxyType({"formId": 10, "subjectId": 1, "data": {"AGE": 31}}),
             UpdateRecordRequest(recordId=7, data={"AGE": 32}),
         ]
     )
     assert len(mixed) == 3
-    assert mixed[1] == {"formId": 10, "data": {"AGE": 31}}
+    assert mixed[1] == {"formId": 10, "subjectId": 1, "data": {"AGE": 31}}
     with pytest.raises(TypeError, match="BaseRecordRequest or Mapping"):
         normalize_records_input([123])  # type: ignore[list-item]
 
@@ -1089,7 +1095,7 @@ async def test_enrollment_defaults_job_status_summary_and_tabular_edge_cases(
 
     model_pairs = normalize_subject_registration_inputs(
         [
-            RegisterSubjectRequest(subjectKey="SUBJ-M1"),
+            RegisterSubjectRequest(formId=10, siteId=2, subjectKey="SUBJ-M1"),
             {"subjectKey": "SUBJ-D1"},
         ],
         default_form_id=10,

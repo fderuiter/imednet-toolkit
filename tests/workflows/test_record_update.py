@@ -91,7 +91,9 @@ def test_create_or_update_records_validation(async_mode: bool) -> None:
 
     # Bolt: Changed to type error test since required field check was removed
     with pytest.raises(ValidationError):
-        bad_payload = [{"formKey": var.form_key, "data": {var.variable_name: "bad_type"}}]
+        bad_payload = [
+            {"formKey": var.form_key, "subjectKey": "SUB1", "data": {var.variable_name: "bad_type"}}
+        ]
         if async_mode:
             asyncio.run(wf.create_or_update_records("S", bad_payload))
         else:
@@ -101,24 +103,21 @@ def test_create_or_update_records_validation(async_mode: bool) -> None:
     else:
         sdk.create_record.assert_not_called()
 
+    valid_payload = [
+        {"formKey": var.form_key, "subjectKey": "SUB1", "data": {var.variable_name: 5}}
+    ]
     if async_mode:
-        asyncio.run(
-            wf.create_or_update_records(
-                "S", [{"formKey": var.form_key, "data": {var.variable_name: 5}}]
-            )
-        )
+        asyncio.run(wf.create_or_update_records("S", valid_payload))
         sdk.create_record.assert_awaited_once_with(
             "S",
-            [{"formKey": var.form_key, "data": {var.variable_name: 5}}],
+            valid_payload,
             schema=schema,
         )
     else:
-        wf.create_or_update_records(
-            "S", [{"formKey": var.form_key, "data": {var.variable_name: 5}}]
-        )
+        wf.create_or_update_records("S", valid_payload)
         sdk.create_record.assert_called_once_with(
             "S",
-            [{"formKey": var.form_key, "data": {var.variable_name: 5}}],
+            valid_payload,
             schema=schema,
         )
 
@@ -145,7 +144,11 @@ def test_create_or_update_records_unknown_form_key(async_mode: bool) -> None:
         wf._validator.refresh = AsyncMock()  # type: ignore[method-assign]
         wf._validator.validate_batch = AsyncMock()  # type: ignore[method-assign]
         with pytest.raises(ValueError, match="Form key 'F1' not found"):
-            asyncio.run(wf.create_or_update_records("S", [{"formKey": "F1", "data": {}}]))
+            asyncio.run(
+                wf.create_or_update_records(
+                    "S", [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}]
+                )
+            )
         wf._validator.refresh.assert_awaited_once_with("S")
         wf._validator.validate_batch.assert_not_called()
         sdk.create_record.assert_not_awaited()
@@ -156,7 +159,7 @@ def test_create_or_update_records_unknown_form_key(async_mode: bool) -> None:
         wf._validator.refresh = MagicMock()  # type: ignore[method-assign]
         wf._validator.validate_batch = MagicMock()  # type: ignore[method-assign]
         with pytest.raises(ValueError, match="Form key 'F1' not found"):
-            wf.create_or_update_records("S", [{"formKey": "F1", "data": {}}])
+            wf.create_or_update_records("S", [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}])
         wf._validator.refresh.assert_called_once_with("S")
         wf._validator.validate_batch.assert_not_called()
         sdk.create_record.assert_not_called()
@@ -197,28 +200,34 @@ def test_create_or_update_records_refresh_and_validate(async_mode: bool) -> None
 
     if async_mode:
         wf._validator.validate_batch = AsyncMock()  # type: ignore[method-assign]
-        asyncio.run(wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 5}}]))
+        asyncio.run(
+            wf.create_or_update_records(
+                "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}]
+            )
+        )
         sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
         wf._validator.validate_batch.assert_awaited_once_with(
             "STUDY",
-            [{"formKey": "F1", "data": {"age": 5}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}],
         )
         sdk.create_record.assert_awaited_once_with(
             "STUDY",
-            [{"formKey": "F1", "data": {"age": 5}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}],
             schema=wf._schema,
         )
     else:
         wf._validator.validate_batch = MagicMock()  # type: ignore[method-assign]
-        wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 5}}])
+        wf.create_or_update_records(
+            "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}]
+        )
         sdk.get_variables.assert_called_once_with(study_key="STUDY")
         wf._validator.validate_batch.assert_called_once_with(
             "STUDY",
-            [{"formKey": "F1", "data": {"age": 5}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}],
         )
         sdk.create_record.assert_called_once_with(
             "STUDY",
-            [{"formKey": "F1", "data": {"age": 5}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}],
             schema=wf._schema,
         )
 
@@ -253,7 +262,7 @@ def test_create_or_update_records_wait_for_completion(
         result = asyncio.run(
             wf.create_or_update_records(
                 "STUDY",
-                [{"formKey": "F1", "data": {}}],
+                [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}],
                 wait_for_completion=True,
                 poll_interval=0,
                 timeout=5,
@@ -261,7 +270,7 @@ def test_create_or_update_records_wait_for_completion(
         )
         sdk.create_record.assert_awaited_once_with(
             "STUDY",
-            [{"formKey": "F1", "data": {}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}],
             schema=wf._schema,
         )
         sdk.poll_job.assert_awaited_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
@@ -283,14 +292,14 @@ def test_create_or_update_records_wait_for_completion(
         monkeypatch.setattr("time.sleep", lambda *_: None)
         result = wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F1", "data": {}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}],
             wait_for_completion=True,
             poll_interval=0,
             timeout=5,
         )
         sdk.create_record.assert_called_once_with(
             "STUDY",
-            [{"formKey": "F1", "data": {}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}],
             schema=wf._schema,
         )
         sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)

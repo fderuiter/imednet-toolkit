@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Self
 
 from pydantic import (
     ConfigDict,
@@ -13,6 +13,7 @@ from pydantic import (
     RootModel,
     ValidatorFunctionWrapHandler,
     field_validator,
+    model_validator,
 )
 
 from imednet.models._lifecycle import (
@@ -220,6 +221,16 @@ class RecordData(RootModel[dict[str, Any]]):
     """Arbitrary record data as a dictionary."""
 
 
+_IDENTIFIER_STRING_FIELDS: tuple[str, ...] = (
+    "form_key",
+    "site_name",
+    "subject_key",
+    "subject_oid",
+    "interval_name",
+    "record_oid",
+)
+
+
 class BaseRecordRequest(ImednetBaseModel):
     """Base class for record creation and update requests.
 
@@ -265,6 +276,37 @@ class BaseRecordRequest(ImednetBaseModel):
             return None
         return coerce_field_status(RecordStatus, value, handler)
 
+    @model_validator(mode="after")
+    def _normalize_blank_identifiers(self) -> Self:  # noqa: N804
+        """Normalize blank or whitespace-only string identifiers to None."""
+        for field_name in _IDENTIFIER_STRING_FIELDS:
+            val = getattr(self, field_name)
+            if isinstance(val, str) and not val.strip():
+                setattr(self, field_name, None)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self:  # noqa: N804
+        """Require at least one valid REST targeting identifier combination."""
+        has_record_target = (
+            self.record_id is not None or self.record_oid is not None or self.visit_id is not None
+        )
+        has_form = self.form_key is not None or self.form_id is not None
+        has_site = self.site_name is not None or self.site_id is not None
+        has_subject = (
+            self.subject_key is not None
+            or self.subject_id is not None
+            or self.subject_oid is not None
+        )
+        if not (has_record_target or (has_form and (has_site or has_subject))):
+            raise ValueError(
+                "Record request requires either an existing record target "
+                "(recordId, recordOid, or visitId) or a form target (formKey or formId) "
+                "paired with a site identifier (siteName or siteId) or subject identifier "
+                "(subjectKey, subjectId, or subjectOid)."
+            )
+        return self
+
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         """Serialize record request payload to camelCase keys, omitting None fields by default."""
         kwargs.setdefault("by_alias", True)
@@ -309,6 +351,18 @@ class RegisterSubjectRequest(BaseRecordRequest):
     supplied, they are preserved for enrollment and deduplication.
     """
 
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self:  # noqa: N804
+        """Require a form identifier (formKey/formId) and site identifier (siteName/siteId)."""
+        missing: list[str] = []
+        if self.form_key is None and self.form_id is None:
+            missing.append("form identifier (formKey or formId)")
+        if self.site_name is None and self.site_id is None:
+            missing.append("site identifier (siteName or siteId)")
+        if missing:
+            raise ValueError(f"RegisterSubjectRequest requires {' and '.join(missing)}.")
+        return self
+
 
 class UpdateScheduledRecordRequest(BaseRecordRequest):
     """Payload for updating an existing scheduled record.
@@ -317,6 +371,20 @@ class UpdateScheduledRecordRequest(BaseRecordRequest):
     ``subjectKey``/``subjectId``/``subjectOid``, and ``intervalName``/``intervalId``
     (or ``visitId``), with optional ``recordStatus`` and ``reasonForChange``.
     """
+
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self:  # noqa: N804
+        """Require form, subject, and interval/visit identifiers."""
+        missing: list[str] = []
+        if self.form_key is None and self.form_id is None:
+            missing.append("form identifier (formKey or formId)")
+        if self.subject_key is None and self.subject_id is None and self.subject_oid is None:
+            missing.append("subject identifier (subjectKey, subjectId, or subjectOid)")
+        if self.interval_name is None and self.interval_id is None and self.visit_id is None:
+            missing.append("interval or visit identifier (intervalName, intervalId, or visitId)")
+        if missing:
+            raise ValueError(f"UpdateScheduledRecordRequest requires {', '.join(missing)}.")
+        return self
 
 
 class CreateNewRecordRequest(BaseRecordRequest):
@@ -327,6 +395,18 @@ class CreateNewRecordRequest(BaseRecordRequest):
     status, and audit reason attributes.
     """
 
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self:  # noqa: N804
+        """Require a form identifier and subject identifier."""
+        missing: list[str] = []
+        if self.form_key is None and self.form_id is None:
+            missing.append("form identifier (formKey or formId)")
+        if self.subject_key is None and self.subject_id is None and self.subject_oid is None:
+            missing.append("subject identifier (subjectKey, subjectId, or subjectOid)")
+        if missing:
+            raise ValueError(f"CreateNewRecordRequest requires {' and '.join(missing)}.")
+        return self
+
 
 class UpdateRecordRequest(BaseRecordRequest):
     """Payload for directly updating an existing record by identifier.
@@ -335,6 +415,16 @@ class UpdateRecordRequest(BaseRecordRequest):
     with optional ``formKey``/``formId``, ``recordStatus``, ``reasonForChange``,
     and clinical ``data`` updates.
     """
+
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self:  # noqa: N804
+        """Require an existing record target (recordId, recordOid, or visitId)."""
+        if self.record_id is None and self.record_oid is None and self.visit_id is None:
+            raise ValueError(
+                "UpdateRecordRequest requires a record target identifier "
+                "(recordId, recordOid, or visitId)."
+            )
+        return self
 
 
 __all__ = [

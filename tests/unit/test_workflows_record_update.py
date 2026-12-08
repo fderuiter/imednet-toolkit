@@ -119,14 +119,18 @@ def test_create_or_update_records_validation() -> None:
     wf = RecordUpdateWorkflow(sdk)
 
     with pytest.raises(ValidationError):
-        wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"bad": 1}}])
+        wf.create_or_update_records(
+            "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"bad": 1}}]
+        )
     sdk.records.create.assert_not_called()
 
     sdk.create_record.return_value = Job(jobId="1", batchId="1", state="PROCESSING")
-    wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 5}}])
+    wf.create_or_update_records(
+        "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}]
+    )
     sdk.get_variables.assert_called_once_with(study_key="STUDY")
     sdk.create_record.assert_called_once_with(
-        "STUDY", [{"formKey": "F1", "data": {"age": 5}}], schema=wf._schema
+        "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}], schema=wf._schema
     )
 
 
@@ -322,7 +326,7 @@ def test_create_or_update_records_wait_for_completion_no_batch_id() -> None:
     with pytest.raises(ValueError, match="Submission successful but no batch_id received."):
         wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F1", "data": {"a": 1}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"a": 1}}],
             wait_for_completion=True,
         )
 
@@ -340,7 +344,7 @@ def test_create_or_update_records_form_key_not_found() -> None:
     with pytest.raises(ValueError, match="Form key 'UNKNOWN_FORM' not found"):
         wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "UNKNOWN_FORM", "data": {"a": 1}}],
+            [{"formKey": "UNKNOWN_FORM", "subjectKey": "SUB1", "data": {"a": 1}}],
         )
 
 
@@ -417,14 +421,18 @@ async def test_async_create_or_update_records_validation() -> None:
     wf = AsyncRecordUpdateWorkflow(sdk)
 
     with pytest.raises(ValidationError):
-        await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"bad": 1}}])
+        await wf.create_or_update_records(
+            "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"bad": 1}}]
+        )
     sdk.create_record.assert_not_called()
 
     sdk.create_record = AsyncMock(return_value=Job(jobId="1", batchId="1", state="PROCESSING"))
-    await wf.create_or_update_records("STUDY", [{"formKey": "F1", "data": {"age": 5}}])
+    await wf.create_or_update_records(
+        "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}]
+    )
     sdk.get_variables.assert_called_once_with(study_key="STUDY")
     sdk.create_record.assert_called_once_with(
-        "STUDY", [{"formKey": "F1", "data": {"age": 5}}], schema=wf._schema
+        "STUDY", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}], schema=wf._schema
     )
 
 
@@ -458,7 +466,7 @@ async def test_async_create_or_update_records_wait_for_completion_no_batch_id() 
     with pytest.raises(ValueError, match="Submission successful but no batch_id received."):
         await wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F1", "data": {"a": 1}}],
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {"a": 1}}],
             wait_for_completion=True,
         )
 
@@ -475,7 +483,7 @@ async def test_async_create_or_update_records_form_key_not_found() -> None:
     with pytest.raises(ValueError, match="Form key 'UNKNOWN_FORM' not found"):
         await wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "UNKNOWN_FORM", "data": {"a": 1}}],
+            [{"formKey": "UNKNOWN_FORM", "subjectKey": "SUB1", "data": {"a": 1}}],
         )
 
 
@@ -529,7 +537,13 @@ async def test_record_update_workflow_with_datadictionary_sync_and_async() -> No
     with pytest.raises(ValidationError, match="Subject must be at least 18"):
         wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"SUBJID": "S1", "AGE": 15, "SEX": "F"}}],
+            [
+                {
+                    "formKey": "F_DM",
+                    "subjectKey": "SUBJ1",
+                    "data": {"SUBJID": "S1", "AGE": 15, "SEX": "F"},
+                }
+            ],
         )
     sdk.get_variables.assert_not_called()
     sdk.create_record.assert_not_called()
@@ -537,7 +551,13 @@ async def test_record_update_workflow_with_datadictionary_sync_and_async() -> No
     with pytest.raises(ValidationError, match="Unknown form ID 999"):
         wf.create_or_update_records(
             "STUDY",
-            [{"formId": 999, "data": {"SUBJID": "S1", "AGE": 30, "SEX": "F"}}],
+            [
+                {
+                    "formId": 999,
+                    "subjectKey": "SUBJ1",
+                    "data": {"SUBJID": "S1", "AGE": 30, "SEX": "F"},
+                }
+            ],
         )
 
     res = wf.create_new_record(
@@ -562,7 +582,13 @@ async def test_record_update_workflow_with_datadictionary_sync_and_async() -> No
     with pytest.raises(ValidationError, match="Invalid choice"):
         await async_wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"SUBJID": "S1", "AGE": 25, "SEX": "BAD"}}],
+            [
+                {
+                    "formKey": "F_DM",
+                    "subjectKey": "SUBJ1",
+                    "data": {"SUBJID": "S1", "AGE": 25, "SEX": "BAD"},
+                }
+            ],
             schema=dd,
         )
     async_sdk.get_variables.assert_not_called()
@@ -604,12 +630,16 @@ async def test_record_update_workflow_cold_cache_form_id_refresh_and_unknown_for
 
     # Cold cache refreshes on formId=101 and validates data
     with pytest.raises(ValidationError, match="Value must be an integer"):
-        wf.create_or_update_records("STUDY", [{"formId": 101, "data": {"age": True}}])
+        wf.create_or_update_records(
+            "STUDY", [{"formId": 101, "subjectKey": "SUB1", "data": {"age": True}}]
+        )
     sdk.get_variables.assert_called_once_with(study_key="STUDY")
 
     # Unknown formId raises ValidationError
     with pytest.raises(ValidationError, match="Unknown form ID 999"):
-        wf.create_or_update_records("STUDY", [{"form_id": 999, "data": {"age": 30}}])
+        wf.create_or_update_records(
+            "STUDY", [{"form_id": 999, "subject_key": "SUB1", "data": {"age": 30}}]
+        )
 
     # Async cold cache formId refresh and unknown formId
     async_sdk = MagicMock()
@@ -621,7 +651,9 @@ async def test_record_update_workflow_cold_cache_form_id_refresh_and_unknown_for
     async_wf = AsyncRecordUpdateWorkflow(async_sdk)
 
     with pytest.raises(ValidationError, match="Unknown form ID 999"):
-        await async_wf.create_or_update_records("STUDY", [{"formId": 999, "data": {"age": 30}}])
+        await async_wf.create_or_update_records(
+            "STUDY", [{"formId": 999, "subjectKey": "SUB1", "data": {"age": 30}}]
+        )
     async_sdk.get_variables.assert_called_once_with(study_key="STUDY")
 
 
@@ -693,15 +725,27 @@ async def test_record_update_workflow_multi_study_colliding_forms_isolated() -> 
     sdk.create_record.return_value = Job(jobId="1", batchId="B1", state="PROCESSING")
 
     wf = RecordUpdateWorkflow(sdk)
-    wf.create_or_update_records("STUDY_A", [{"formKey": "DM", "data": {"age": 29}}])
-    wf.create_or_update_records("STUDY_B", [{"formKey": "DM", "data": {"country": "DE"}}])
-    wf.create_or_update_records("STUDY_A", [{"formId": 101, "data": {"age": 31}}])
-    wf.create_or_update_records("STUDY_B", [{"formId": 101, "data": {"country": "FR"}}])
+    wf.create_or_update_records(
+        "STUDY_A", [{"formKey": "DM", "subjectKey": "SUB1", "data": {"age": 29}}]
+    )
+    wf.create_or_update_records(
+        "STUDY_B", [{"formKey": "DM", "subjectKey": "SUB1", "data": {"country": "DE"}}]
+    )
+    wf.create_or_update_records(
+        "STUDY_A", [{"formId": 101, "subjectKey": "SUB1", "data": {"age": 31}}]
+    )
+    wf.create_or_update_records(
+        "STUDY_B", [{"formId": 101, "subjectKey": "SUB1", "data": {"country": "FR"}}]
+    )
 
     with pytest.raises(ValidationError, match="Unknown variables for form DM: country"):
-        wf.create_or_update_records("STUDY_A", [{"formKey": "DM", "data": {"country": "DE"}}])
+        wf.create_or_update_records(
+            "STUDY_A", [{"formKey": "DM", "subjectKey": "SUB1", "data": {"country": "DE"}}]
+        )
     with pytest.raises(ValidationError, match="Unknown variables for form DM: age"):
-        wf.create_or_update_records("STUDY_B", [{"formKey": "DM", "data": {"age": 29}}])
+        wf.create_or_update_records(
+            "STUDY_B", [{"formKey": "DM", "subjectKey": "SUB1", "data": {"age": 29}}]
+        )
 
     # Async workflow multi-study check
     async_sdk = MagicMock()
@@ -715,12 +759,16 @@ async def test_record_update_workflow_multi_study_colliding_forms_isolated() -> 
         return_value=Job(jobId="2", batchId="B2", state="PROCESSING")
     )
     async_wf = AsyncRecordUpdateWorkflow(async_sdk)
-    await async_wf.create_or_update_records("STUDY_A", [{"formKey": "DM", "data": {"age": 29}}])
     await async_wf.create_or_update_records(
-        "STUDY_B", [{"formKey": "DM", "data": {"country": "CA"}}]
+        "STUDY_A", [{"formKey": "DM", "subjectKey": "SUB1", "data": {"age": 29}}]
+    )
+    await async_wf.create_or_update_records(
+        "STUDY_B", [{"formKey": "DM", "subjectKey": "SUB1", "data": {"country": "CA"}}]
     )
     with pytest.raises(ValidationError, match="Unknown variables for form DM: age"):
-        await async_wf.create_or_update_records("STUDY_B", [{"formId": 101, "data": {"age": 29}}])
+        await async_wf.create_or_update_records(
+            "STUDY_B", [{"formId": 101, "subjectKey": "SUB1", "data": {"age": 29}}]
+        )
 
 
 @pytest.mark.asyncio
@@ -771,12 +819,12 @@ async def test_all_record_update_workflow_methods_accept_clinical_variable_types
 
     wf = RecordUpdateWorkflow(sync_sdk)
     batch_summary = wf.create_or_update_records_batch(
-        "STUDY", [{"formKey": "F_CLIN", "data": clinical_data}]
+        "STUDY", [{"formKey": "F_CLIN", "subjectKey": "SUBJ-01", "data": clinical_data}]
     )
     assert batch_summary.batch_ids == ["B-CLIN"]
 
     job_direct = wf.create_or_update_records(
-        "STUDY", [{"formKey": "F_CLIN", "data": clinical_data}]
+        "STUDY", [{"formKey": "F_CLIN", "subjectKey": "SUBJ-01", "data": clinical_data}]
     )
     assert job_direct.batch_id == "B-CLIN"
 
@@ -814,12 +862,12 @@ async def test_all_record_update_workflow_methods_accept_clinical_variable_types
     async_wf = AsyncRecordUpdateWorkflow(async_sdk)
 
     async_summary = await async_wf.create_or_update_records_batch(
-        "STUDY", [{"formKey": "F_CLIN", "data": clinical_data}]
+        "STUDY", [{"formKey": "F_CLIN", "subjectKey": "SUBJ-01", "data": clinical_data}]
     )
     assert async_summary.batch_ids == ["B-ASYNC-CLIN"]
 
     async_job = await async_wf.create_or_update_records(
-        "STUDY", [{"formKey": "F_CLIN", "data": clinical_data}]
+        "STUDY", [{"formKey": "F_CLIN", "subjectKey": "SUBJ-01", "data": clinical_data}]
     )
     assert async_job.batch_id == "B-ASYNC-CLIN"
 
@@ -850,16 +898,16 @@ async def test_single_job_record_update_rejects_multi_chunk_dry_run_empty_and_in
         wf.create_or_update_records(
             "STUDY",
             [
-                {"formKey": "F_DM", "data": {"AGE": 20}},
-                {"formKey": "F_DM", "data": {"AGE": 21}},
-                {"formKey": "F_DM", "data": {"AGE": 22}},
+                {"formKey": "F_DM", "subjectKey": "SUB1", "data": {"AGE": 20}},
+                {"formKey": "F_DM", "subjectKey": "SUB2", "data": {"AGE": 21}},
+                {"formKey": "F_DM", "subjectKey": "SUB3", "data": {"AGE": 22}},
             ],
         )
     # dry_run=True rejected without fabricating COMPLETED Job
     with pytest.raises(ValidationError, match="dry_run=True"):
         wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"AGE": 20}}],
+            [{"formKey": "F_DM", "subjectKey": "SUB1", "data": {"AGE": 20}}],
             dry_run=True,
         )
     # Empty input rejected without fabricating COMPLETED Job
@@ -869,7 +917,7 @@ async def test_single_job_record_update_rejects_multi_chunk_dry_run_empty_and_in
     with pytest.raises(ValidationError):
         wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"AGE": "not-an-int"}}],
+            [{"formKey": "F_DM", "subjectKey": "SUB1", "data": {"AGE": "not-an-int"}}],
             collect_errors=True,
         )
     sync_sdk.create_record.assert_not_called()
@@ -883,15 +931,15 @@ async def test_single_job_record_update_rejects_multi_chunk_dry_run_empty_and_in
         await async_wf.create_or_update_records(
             "STUDY",
             [
-                {"formKey": "F_DM", "data": {"AGE": 20}},
-                {"formKey": "F_DM", "data": {"AGE": 21}},
-                {"formKey": "F_DM", "data": {"AGE": 22}},
+                {"formKey": "F_DM", "subjectKey": "SUB1", "data": {"AGE": 20}},
+                {"formKey": "F_DM", "subjectKey": "SUB2", "data": {"AGE": 21}},
+                {"formKey": "F_DM", "subjectKey": "SUB3", "data": {"AGE": 22}},
             ],
         )
     with pytest.raises(ValidationError, match="dry_run=True"):
         await async_wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"AGE": 20}}],
+            [{"formKey": "F_DM", "subjectKey": "SUB1", "data": {"AGE": 20}}],
             dry_run=True,
         )
     with pytest.raises(ValidationError, match="at least one record"):
@@ -899,7 +947,7 @@ async def test_single_job_record_update_rejects_multi_chunk_dry_run_empty_and_in
     with pytest.raises(ValidationError):
         await async_wf.create_or_update_records(
             "STUDY",
-            [{"formKey": "F_DM", "data": {"AGE": "not-an-int"}}],
+            [{"formKey": "F_DM", "subjectKey": "SUB1", "data": {"AGE": "not-an-int"}}],
             collect_errors=True,
         )
     async_sdk.create_record.assert_not_called()
