@@ -1,14 +1,18 @@
 /**
  * Shared keyboard and screen-reader navigation controller for Sphinx + Furo documentation.
  *
- * Restores WCAG 2.1/2.2 SC 2.1.1 (Keyboard), SC 2.4.3 (Focus Order), SC 2.4.7 (Focus Visible),
- * and SC 4.1.2 (Name, Role, Value) across:
+ * Restores WCAG 2.1/2.2 SC 1.3.1 (Info and Relationships), SC 2.1.1 (Keyboard),
+ * SC 2.4.3 (Focus Order), SC 2.4.7 (Focus Visible), SC 4.1.2 (Name, Role, Value),
+ * and SC 4.1.3 (Status Messages) across:
  *   1. Sidebar submenu switches (input.toctree-checkbox) — Space + Enter toggling.
  *   2. Responsive drawers (.sidebar-drawer <= 63em, .toc-drawer <= 82em) — native
  *      <button type="button"> triggers, modal dialog semantics, sibling inert isolation,
  *      inline close buttons, Escape/backdrop restoration, and TOC heading focus transfer.
  *   3. Module index toggles (img.toggler on py-modindex.html) — role="button", tabindex="0",
  *      package aria-label, keyboard Enter/Space activation, and aria-expanded + alt syncing.
+ *   4. Search page (search.html) — top-level <h1>Search</h1> heading before #search-results
+ *      and polite status live region (role="status", aria-live="polite", aria-atomic="true")
+ *      on p.search-summary without flooding AT from h2 or ul.search.
  */
 (function () {
     "use strict";
@@ -821,8 +825,105 @@
         });
     }
 
+    // -------------------------------------------------------------------------
+    // 5. Search page heading & status live region (search.html — WCAG 1.3.1, 4.1.3)
+    // -------------------------------------------------------------------------
+    function upgradeSearchSummary(summary) {
+        if (!summary || typeof summary.setAttribute !== "function") {
+            return;
+        }
+        const alreadyUpgraded =
+            typeof summary.getAttribute === "function" &&
+            summary.getAttribute("role") === "status" &&
+            summary.getAttribute("aria-live") === "polite" &&
+            summary.getAttribute("aria-atomic") === "true";
+
+        summary.setAttribute("role", "status");
+        summary.setAttribute("aria-live", "polite");
+        summary.setAttribute("aria-atomic", "true");
+
+        if (!alreadyUpgraded) {
+            const rawText = typeof summary.textContent === "string" ? summary.textContent : "";
+            if (rawText.trim().length > 0 && typeof globalThis.setTimeout === "function") {
+                summary.textContent = "";
+                globalThis.setTimeout(function () {
+                    if (summary.textContent === "") {
+                        summary.textContent = rawText;
+                    }
+                }, 0);
+            }
+        }
+    }
+
+    function upgradeSearchSummaries(container) {
+        if (!container || typeof container.querySelectorAll !== "function") {
+            return;
+        }
+        const summaries = container.querySelectorAll("p.search-summary");
+        Array.from(summaries || []).forEach(upgradeSearchSummary);
+    }
+
+    function initSearchPageAccessibility() {
+        const searchResults =
+            typeof document.getElementById === "function"
+                ? document.getElementById("search-results")
+                : typeof document.querySelector === "function"
+                  ? document.querySelector("#search-results")
+                  : null;
+        if (!searchResults) {
+            return;
+        }
+
+        const mainContent =
+            typeof document.getElementById === "function"
+                ? document.getElementById("furo-main-content")
+                : typeof document.querySelector === "function"
+                  ? document.querySelector("#furo-main-content")
+                  : null;
+        const hasMainH1 =
+            mainContent && typeof mainContent.querySelector === "function"
+                ? Boolean(mainContent.querySelector("h1"))
+                : typeof document.querySelector === "function"
+                  ? Boolean(document.querySelector("#furo-main-content h1"))
+                  : false;
+
+        if (
+            !hasMainH1 &&
+            searchResults.parentNode &&
+            typeof searchResults.parentNode.insertBefore === "function" &&
+            typeof document.createElement === "function"
+        ) {
+            const heading = document.createElement("h1");
+            heading.textContent = "Search";
+            searchResults.parentNode.insertBefore(heading, searchResults);
+        }
+
+        upgradeSearchSummaries(searchResults);
+
+        if (
+            typeof searchResults.getAttribute === "function" &&
+            searchResults.getAttribute("data-search-a11y-upgraded") === "true"
+        ) {
+            return;
+        }
+        if (typeof searchResults.setAttribute === "function") {
+            searchResults.setAttribute("data-search-a11y-upgraded", "true");
+        }
+
+        if (typeof MutationObserver !== "undefined") {
+            const observer = new MutationObserver(function () {
+                upgradeSearchSummaries(searchResults);
+            });
+            observer.observe(searchResults, {
+                childList: true,
+                subtree: true
+            });
+        }
+    }
+
     function initNavigation() {
         initMainContentFocus();
+        initSearchPageAccessibility();
         initToctreeSwitches();
         initResponsiveDrawers();
         initModIndexTogglers();
