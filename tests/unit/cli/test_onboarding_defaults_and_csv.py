@@ -256,7 +256,7 @@ def test_check_examples_index_parity_rejects_missing_extra_and_bare_export(tmp_p
     (wrappers_dir / "needs_workflows.rst").write_text(
         "Needs Workflows\n===============\n\nPrerequisites\n-------------\n\n"
         "* ``imednet-workflows``\n\n.. code-block:: bash\n\n"
-        '   export IMEDNET_API_KEY="your_api_key"\n\n'
+        '   export IMEDNET_API_KEY="your_api_key"\n\n'  # pragma: allowlist secret
         ".. literalinclude:: /../examples/needs_workflows.py\n   :language: python\n",
         encoding="utf-8",
     )

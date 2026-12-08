@@ -137,7 +137,9 @@ class MappingParamProcessor(ParamProcessor):
             if api_key in special_params or default_val is None:
                 continue
             if isinstance(default_val, bool) and api_key not in _RAW_PASSTHROUGH_API_KEYS:
-                special_params[api_key] = "true" if default_val else "false"
+                special_params[api_key] = (
+                    "true" if default_val else "false"
+                )  # pragma: allowlist secret
             else:
                 special_params[api_key] = default_val
 
