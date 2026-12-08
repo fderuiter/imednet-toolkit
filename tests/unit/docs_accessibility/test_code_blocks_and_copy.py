@@ -288,3 +288,272 @@ def test_code_block_unique_region_labels() -> None:
         "role": "region",
         "aria-label": "Custom author snippet",
     }
+
+
+@pytest.mark.unit
+def test_copy_button_execcommand_fallback_and_cleanup() -> None:
+    """Verify code_blocks.js and standalone showcase.js fall back to document.execCommand('copy') and remove temp textareas in finally."""
+    code_blocks_js = (REPO_ROOT / "docs/_static/code_blocks.js").read_text(encoding="utf-8")
+    showcase_js = (REPO_ROOT / "docs/_static/showcase.js").read_text(encoding="utf-8")
+
+    assert "window." not in code_blocks_js
+    assert 'document.execCommand("copy")' in code_blocks_js
+    assert 'document.execCommand("copy")' in showcase_js
+    assert "finally {" in code_blocks_js
+    assert "finally {" in showcase_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to execute clipboard fallback unit tests"
+
+    js_probe = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const codeBlocksSrc = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/code_blocks.js"))}, "utf8");
+    const showcaseSrc = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/showcase.js"))}, "utf8");
+
+    function runCodeBlocksCase(execMode) {{
+        const bodyChildren = [];
+        let selectedText = null;
+        let execCalls = 0;
+        let lastCreated = null;
+        let clickHandler = null;
+        let successCalls = 0;
+        let failureCalls = 0;
+
+        const btnAttrs = {{ "aria-label": "Copy pip install commands" }};
+        const btn = {{
+            textContent: "Copy",
+            hasAttribute: (k) => Object.prototype.hasOwnProperty.call(btnAttrs, k),
+            getAttribute: (k) => (Object.prototype.hasOwnProperty.call(btnAttrs, k) ? btnAttrs[k] : null),
+            setAttribute: (k, v) => {{ btnAttrs[k] = String(v); }},
+            addEventListener: (ev, cb) => {{ if (ev === "click") clickHandler = cb; }}
+        }};
+
+        const doc = {{
+            readyState: "complete",
+            querySelectorAll: () => [],
+            addEventListener: () => {{}},
+            createElement: (tag) => {{
+                const elAttrs = {{}};
+                const el = {{
+                    tagName: tag.toUpperCase(),
+                    value: "",
+                    style: {{}},
+                    parentNode: null,
+                    setAttribute: (k, v) => {{ elAttrs[k] = String(v); }},
+                    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(elAttrs, k) ? elAttrs[k] : null),
+                    select: () => {{ selectedText = el.value; }},
+                    remove: () => {{
+                        const idx = bodyChildren.indexOf(el);
+                        if (idx !== -1) bodyChildren.splice(idx, 1);
+                        el.parentNode = null;
+                    }}
+                }};
+                lastCreated = el;
+                return el;
+            }},
+            execCommand: (cmd) => {{
+                execCalls += 1;
+                if (execMode === "throw") throw new Error("execCommand blocked");
+                return execMode === "ok" && cmd === "copy";
+            }},
+            body: {{
+                appendChild: (el) => {{
+                    bodyChildren.push(el);
+                    el.parentNode = doc.body;
+                }},
+                removeChild: (el) => {{
+                    const idx = bodyChildren.indexOf(el);
+                    if (idx !== -1) bodyChildren.splice(idx, 1);
+                    el.parentNode = null;
+                }}
+            }}
+        }};
+
+        const sandbox = {{
+            document: doc,
+            navigator: {{}},
+            console,
+            Set,
+            Object,
+            Promise,
+            setTimeout: () => 1,
+            clearTimeout: () => {{}}
+        }};
+        sandbox.globalThis = sandbox;
+        sandbox.addEventListener = () => {{}};
+
+        vm.runInNewContext(codeBlocksSrc, sandbox);
+        sandbox.__imednetBindCopyButton(btn, {{
+            getText: () => "pip install imednet",
+            defaultLabel: "Copy",
+            onSuccess: () => {{ successCalls += 1; }},
+            onFailure: () => {{ failureCalls += 1; }}
+        }});
+        clickHandler();
+
+        return {{
+            text: btn.textContent,
+            ariaLabel: btn.getAttribute("aria-label"),
+            selectedText,
+            execCalls,
+            remainingNodes: bodyChildren.length,
+            readonlyAttr: lastCreated ? lastCreated.getAttribute("readonly") : null,
+            successCalls,
+            failureCalls
+        }};
+    }}
+
+    function runStandaloneShowcaseCase(execMode) {{
+        const bodyChildren = [];
+        let selectedText = null;
+        let execCalls = 0;
+
+        function makeEl(id, initialText) {{
+            const handlers = {{}};
+            const attrs = {{ "aria-label": "Copy Code — Copy compliance audit scenario snippet" }};
+            return {{
+                id,
+                textContent: initialText || "",
+                value: id === "aud-scenario-select" ? "vpat" : "",
+                className: "",
+                hidden: false,
+                classList: {{
+                    add: () => {{}},
+                    remove: () => {{}},
+                    contains: () => false
+                }},
+                hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+                getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+                setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+                addEventListener: (ev, cb) => {{ handlers[ev] = cb; }},
+                trigger: (ev) => {{ if (handlers[ev]) handlers[ev]({{ preventDefault: () => {{}} }}); }}
+            }};
+        }}
+
+        const els = {{
+            "#aud-scenario-select": makeEl("aud-scenario-select"),
+            "#aud-mode-sdk": makeEl("aud-mode-sdk", "Python SDK"),
+            "#aud-mode-cli": makeEl("aud-mode-cli", "CLI Command"),
+            "#aud-snippet-title": makeEl("aud-snippet-title"),
+            "#aud-code-display": makeEl("aud-code-display"),
+            "#aud-snippet-copy-btn": makeEl("aud-snippet-copy-btn", "Copy Code"),
+            "#aud-metric-badge": makeEl("aud-metric-badge"),
+            "#aud-tab-table": makeEl("aud-tab-table"),
+            "#aud-tab-json": makeEl("aud-tab-json"),
+            "#aud-view-table": makeEl("aud-view-table"),
+            "#aud-view-json": makeEl("aud-view-json"),
+            "#aud-json-pre code": makeEl("aud-json-pre-code"),
+            "#aud-copy-btn": makeEl("aud-copy-btn", "Copy JSON")
+        }};
+
+        const root = {{
+            querySelector: (sel) => els[sel] || null,
+            querySelectorAll: () => []
+        }};
+
+        const doc = {{
+            readyState: "complete",
+            getElementById: (id) => (id === "interactive-showcase-root" ? root : null),
+            querySelector: (sel) => (sel === ".interactive-showcase-container" ? root : null),
+            querySelectorAll: () => [],
+            addEventListener: () => {{}},
+            createElement: (tag) => {{
+                const elAttrs = {{}};
+                const el = {{
+                    tagName: tag.toUpperCase(),
+                    value: "",
+                    style: {{}},
+                    parentNode: null,
+                    setAttribute: (k, v) => {{ elAttrs[k] = String(v); }},
+                    select: () => {{ selectedText = el.value; }},
+                    remove: () => {{
+                        const idx = bodyChildren.indexOf(el);
+                        if (idx !== -1) bodyChildren.splice(idx, 1);
+                        el.parentNode = null;
+                    }}
+                }};
+                return el;
+            }},
+            execCommand: (cmd) => {{
+                execCalls += 1;
+                if (execMode === "throw") throw new Error("execCommand blocked");
+                return execMode === "ok" && cmd === "copy";
+            }},
+            body: {{
+                appendChild: (el) => {{
+                    bodyChildren.push(el);
+                    el.parentNode = doc.body;
+                }},
+                removeChild: (el) => {{
+                    const idx = bodyChildren.indexOf(el);
+                    if (idx !== -1) bodyChildren.splice(idx, 1);
+                    el.parentNode = null;
+                }}
+            }}
+        }};
+
+        const sandbox = {{
+            document: doc,
+            navigator: {{}},
+            window: {{ location: {{ hash: "" }}, addEventListener: () => {{}} }},
+            console,
+            Set,
+            Object,
+            Promise,
+            setTimeout: () => 1,
+            clearTimeout: () => {{}}
+        }};
+        sandbox.globalThis = sandbox;
+        sandbox.addEventListener = () => {{}};
+
+        vm.runInNewContext(showcaseSrc, sandbox);
+        els["#aud-snippet-copy-btn"].trigger("click");
+
+        return {{
+            text: els["#aud-snippet-copy-btn"].textContent,
+            ariaLabel: els["#aud-snippet-copy-btn"].getAttribute("aria-label"),
+            selectedText,
+            execCalls,
+            remainingNodes: bodyChildren.length
+        }};
+    }}
+
+    console.log(JSON.stringify({{
+        cbOk: runCodeBlocksCase("ok"),
+        cbFalse: runCodeBlocksCase("false"),
+        cbThrow: runCodeBlocksCase("throw"),
+        scOk: runStandaloneShowcaseCase("ok"),
+        scFalse: runStandaloneShowcaseCase("false"),
+        scThrow: runStandaloneShowcaseCase("throw")
+    }}));
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+
+    assert payload["cbOk"] == {
+        "text": "Copied!",
+        "ariaLabel": "Copied! - Copy pip install commands",
+        "selectedText": "pip install imednet",
+        "execCalls": 1,
+        "remainingNodes": 0,
+        "readonlyAttr": "",
+        "successCalls": 1,
+        "failureCalls": 0,
+    }
+    for key in ("cbFalse", "cbThrow"):
+        assert payload[key]["text"] == "Copy failed"
+        assert payload[key]["ariaLabel"] == "Copy failed - Copy pip install commands"
+        assert payload[key]["remainingNodes"] == 0
+        assert payload[key]["successCalls"] == 0
+        assert payload[key]["failureCalls"] == 1
+
+    assert payload["scOk"]["text"] == "Copied!"
+    assert "VPAT.rst" in payload["scOk"]["selectedText"]
+    assert payload["scOk"]["execCalls"] == 1
+    assert payload["scOk"]["remainingNodes"] == 0
+
+    for key in ("scFalse", "scThrow"):
+        assert payload[key]["text"] == "Copy failed"
+        assert payload[key]["remainingNodes"] == 0

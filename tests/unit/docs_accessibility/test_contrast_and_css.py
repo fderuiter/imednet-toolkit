@@ -736,3 +736,44 @@ def test_sidebar_search_placeholder_contrast_and_css_contracts() -> None:
     assert "color: CanvasText;" in fc_body
     assert "opacity: 1;" in fc_body
     assert "GrayText" not in fc_body
+
+
+@pytest.mark.unit
+def test_explorer_responsive_bounds_and_mobile_hero_copy_target() -> None:
+    """Verify explorer select width bounds, editor header flex-wrap, and 44px mobile hero copy target."""
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+
+    # 1. .explorer-control-group and .explorer-select enforce min-width: 0 and max-width: 100%
+    control_group_match = re.search(r"\.explorer-control-group\s*\{([^}]*)\}", css_content)
+    assert control_group_match is not None
+    assert "min-width: 0;" in control_group_match.group(1)
+    assert "max-width: 100%;" in control_group_match.group(1)
+
+    select_match = re.search(r"\.explorer-select\s*\{([^}]*)\}", css_content)
+    assert select_match is not None
+    assert "min-width: 0;" in select_match.group(1)
+    assert "max-width: 100%;" in select_match.group(1)
+
+    # 2. .explorer-editor-header allows wrapping next to .explorer-snippet-copy-btn
+    editor_header_match = re.search(r"\.explorer-editor-header\s*\{([^}]*)\}", css_content)
+    assert editor_header_match is not None
+    assert "flex-wrap: wrap;" in editor_header_match.group(1)
+
+    # 3. Desktop .hero-copy-btn keeps 28px min-height while mobile (<= 768px) raises it to 44px
+    hero_base_match = re.search(r"^\.hero-copy-btn\s*\{([^}]*)\}", css_content, re.MULTILINE)
+    assert hero_base_match is not None
+    assert "min-height: 28px;" in hero_base_match.group(1)
+
+    hero_mobile_blocks = re.findall(
+        r"@media\s*\(max-width:\s*768px\)\s*\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert hero_mobile_blocks, "Expected @media (max-width: 768px) blocks in custom.css"
+    hero_mobile_match = any(
+        re.search(r"\.hero-copy-btn\s*\{[^}]*min-height:\s*44px;", block, re.DOTALL) is not None
+        for block in hero_mobile_blocks
+    )
+    assert hero_mobile_match, (
+        "Expected .hero-copy-btn { min-height: 44px; } inside @media (max-width: 768px)"
+    )

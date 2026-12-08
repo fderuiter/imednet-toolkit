@@ -205,7 +205,16 @@ def test_showcase_sdk_snippets_syntax_and_api_contracts() -> None:
     assert sdk_match, "sdk snippet dictionary not found in showcase.js"
 
     snippets = dict(re.findall(r"(\w+):\s*`([^`]+)`", sdk_match.group(1)))
-    expected_snippets = {"records", "studies", "forms", "variables", "queries", "datadict", "audit"}
+    expected_snippets = {
+        "records",
+        "studies",
+        "forms",
+        "variables",
+        "queries",
+        "datadict",
+        "audit",
+        "vpat",
+    }
     assert set(snippets.keys()) == expected_snippets, (
         f"Expected snippets {expected_snippets}, found {set(snippets.keys())}"
     )
@@ -356,6 +365,11 @@ def test_showcase_sdk_snippets_syntax_and_api_contracts() -> None:
             dd_obj = namespace.get("datadict")
             assert isinstance(dd_obj, DataDictionary) and len(dd_obj.forms) > 0
             assert namespace.get("issues") == []
+            continue
+
+        if name == "vpat":
+            principles = namespace.get("principles")
+            assert isinstance(principles, list) and len(principles) == 4
             continue
 
         items = namespace.get(name)
