@@ -65,6 +65,13 @@ jobs:
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: |
             pre-commit-${{ runner.os }}-
+      - name: Restore Workspace Dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-cache-${{ runner.os }}-py3.11-
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -193,26 +200,16 @@ jobs:
         id: cache-uv
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.11-
+            uv-cache-${{ runner.os }}-py3.11-
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: "false"
       - name: Install Dependencies
         run: uv sync --locked --all-packages --all-extras
-      - name: Save Workspace Dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
 
       - name: Audit locked workspace dependencies
         run: uv run python scripts/audit_dependencies.py --pip-audit-spec "pip-audit==2.10.1"
@@ -223,6 +220,15 @@ jobs:
           uvx --from "vulture==2.16" vulture packages vulture_whitelist.py --min-confidence 80 --exclude "**/tests/**,**/docs/**,**/scripts/**"
           uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code packages
 
+      - name: Restore Mypy Cache
+        id: cache-mypy
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            mypy-${{ runner.os }}-py3.11-
+
       - name: Run Canonical Workspace Verification
         run: |
           uv run mypy packages examples tests/typing/endpoint_contracts.py
@@ -231,6 +237,24 @@ jobs:
         run: |
           uv run python -m imednet.models.engine --check
           uv run python -m imednet.models.engine --typecheck
+
+      - name: Save Mypy Cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-mypy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+
+      - name: Prune uv Cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
+        run: uv cache prune --ci
+
+      - name: Save Workspace Dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
 
   # ------------------------------------------------------------------
   # JOB 2: BUILD ARTIFACT (Builds the library)
@@ -254,12 +278,10 @@ jobs:
       - name: Restore Workspace Dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.11-
+            uv-cache-${{ runner.os }}-py3.11-
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -368,12 +390,10 @@ jobs:
         id: cache-uv
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py${{ matrix.python-version }}-
+            uv-cache-${{ runner.os }}-py${{ matrix.python-version }}-
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -393,19 +413,26 @@ jobs:
           uv sync --locked --all-packages --all-extras
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
-      - name: Save Python 3.13 Workspace Dependencies
+      - name: Prune uv Cache
         if: >-
           github.event_name == 'push' &&
           github.ref == 'refs/heads/main' &&
-          matrix.package == 'core' &&
-          matrix.python-version == '3.13' &&
+          matrix.package == fromJSON(needs.plan.outputs.matrix)[0] &&
+          (matrix.python-version == '3.12' || matrix.python-version == '3.13') &&
+          steps.cache-uv.outputs.cache-hit != 'true'
+        run: uv cache prune --ci
+
+      - name: Save Python 3.12 and 3.13 Workspace Dependencies
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          matrix.package == fromJSON(needs.plan.outputs.matrix)[0] &&
+          (matrix.python-version == '3.12' || matrix.python-version == '3.13') &&
           steps.cache-uv.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
 
       - name: Install Built Wheels
         if: needs.plan.outputs.build_matrix != '[]'
@@ -467,12 +494,10 @@ jobs:
       - name: Restore Workspace Dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.11-
+            uv-cache-${{ runner.os }}-py3.11-
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -520,15 +545,12 @@ jobs:
           python-version: "3.12"
 
       - name: Restore Workspace Dependencies
-        id: cache-uv
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.12-
+            uv-cache-${{ runner.os }}-py3.12-
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -539,15 +561,6 @@ jobs:
         run: |
           uv sync --locked --all-packages --all-extras
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Save Workspace Dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
 
       - name: Restore Fuzzing Corpus Cache
         id: restore-fuzz-corpus
@@ -623,12 +636,10 @@ jobs:
       - name: Restore Workspace Dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.11-
+            uv-cache-${{ runner.os }}-py3.11-
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -673,12 +684,10 @@ jobs:
       - name: Restore Workspace Dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.11-
+            uv-cache-${{ runner.os }}-py3.11-
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
