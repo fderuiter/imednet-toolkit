@@ -32,10 +32,10 @@ reimplementing HTTP logic.
 Our documentation is organized according to the **Diátaxis framework**, which categorizes information based on user intent, and offers two distinct browser-based interactive experiences:
 
 ### ⚡ [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase) *(Read-Only Offline Fixture Explorer)*
-*Browse verified Python SDK and REST snippets, inspect instant precomputed simulation fixture previews for Study, Form, Record, and Query resources, validate Form Variable schemas, and review audit trails directly in your browser without credentials or backend servers.*
-- [Integration Engineer Live Console](https://fderuiter.github.io/imednet-toolkit/#panel-integration)
-- [Clinical Data Manager Form Validator](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager)
-- [Regulatory Compliance Auditor Verification](https://fderuiter.github.io/imednet-toolkit/#panel-auditor)
+*Browse verified Python SDK, CLI, and REST snippets, inspect instant precomputed simulation fixture previews for Study, Form, Variable, Record, and Query resources, review Form Variable schemas, and inspect audit trails directly in your browser without credentials or backend servers.*
+- [Integration Engineer Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-integration)
+- [Clinical Data Manager Schema Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager)
+- [Regulatory Compliance Auditor Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-auditor)
 
 ### 🧪 Live Executable Pyodide Tutorials
 *Unlike the read-only fixture explorer on the landing page, these tutorial pages embed live WebAssembly Python cells (**Activate Interactive Runtime**) where you can edit and run `ImednetSDK` and `AsyncImednetSDK` code directly in your browser.*

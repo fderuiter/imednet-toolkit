@@ -142,6 +142,7 @@
         globalThis.__imednetCodeBlocksInitialized = true;
         globalThis.imednetCheckCodeBlocks = checkCodeBlocks;
         globalThis.imednetScheduleCheckCodeBlocks = scheduleCheckCodeBlocks;
+        globalThis.__imednetScheduleCheckCodeBlocks = scheduleCheckCodeBlocks;
 
         checkCodeBlocks();
         if (typeof globalThis.addEventListener === "function") {

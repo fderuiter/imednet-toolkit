@@ -2002,7 +2002,10 @@ SHOWCASE_EXPECTED_SDK_SCENARIOS: tuple[str, ...] = (
     "records",
     "studies",
     "forms",
+    "variables",
     "queries",
+    "datadict",
+    "audit",
 )
 
 CONTEXT_REQUIRED_CANONICAL_TERMS: tuple[str, ...] = (
@@ -2153,6 +2156,7 @@ def load_postman_contract_schemas(postman_path: Path) -> tuple[dict[str, set[str
         "List records": "records",
         "List studies": "studies",
         "List forms": "forms",
+        "List variables": "variables",
         "List queries": "queries",
         "List record revisions": "audits",
     }
@@ -2160,6 +2164,7 @@ def load_postman_contract_schemas(postman_path: Path) -> tuple[dict[str, set[str
         "records": set(),
         "studies": set(),
         "forms": set(),
+        "variables": set(),
         "queries": set(),
         "audits": set(),
     }
@@ -2232,6 +2237,7 @@ def validate_showcase_mock_data_schemas(
     section_specs: list[tuple[str, set[str], bool]] = [
         ("studies", schemas["studies"], True),
         ("formsCatalog", schemas["forms"], True),
+        ("variables", schemas["variables"], True),
         ("queries", schemas["queries"], True),
         ("audits", schemas["audits"], False),
     ]
@@ -2341,6 +2347,185 @@ def validate_showcase_mock_data_schemas(
     return errors
 
 
+def validate_showcase_mock_data_simulation_parity(showcase_js_path: Path) -> list[str]:
+    """Verify MOCK_DATA STUDY fixtures align with SimulationState seeded fixtures and RecordStatus."""
+    if not showcase_js_path.exists():
+        return [f"Showcase script not found: {showcase_js_path}"]
+
+    try:
+        js_content = showcase_js_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"{showcase_js_path}: Failed to read file: {exc}"]
+
+    mock_data, parse_err = _parse_js_mock_data(js_content)
+    if parse_err is not None or mock_data is None:
+        return [f"{showcase_js_path}: {parse_err}"]
+
+    try:
+        from imednet.models.record_revisions import RecordRevision
+        from imednet.models.records import RecordStatus
+        from imednet.simulation._fixtures import build_initial_fixtures
+    except Exception as exc:
+        return [f"{showcase_js_path}: Failed to import simulation fixture dependencies: {exc}"]
+
+    seeded = build_initial_fixtures()
+    seeded_forms = {
+        f["formKey"]: f
+        for f in seeded.get("forms", [])
+        if isinstance(f, dict)
+        and f.get("studyKey") == "STUDY"
+        and isinstance(f.get("formKey"), str)
+    }
+    seeded_records = {
+        r["recordId"]: r
+        for r in seeded.get("records", [])
+        if isinstance(r, dict)
+        and r.get("studyKey") == "STUDY"
+        and isinstance(r.get("recordId"), int)
+    }
+    valid_statuses = {status.value for status in RecordStatus}
+    errors: list[str] = []
+
+    forms_catalog = mock_data.get("formsCatalog")
+    if isinstance(forms_catalog, list):
+        catalog_by_key = {
+            item.get("formKey"): item
+            for item in forms_catalog
+            if isinstance(item, dict) and isinstance(item.get("formKey"), str)
+        }
+        for form_key, seeded_form in seeded_forms.items():
+            entry = catalog_by_key.get(form_key)
+            if entry is None:
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.formsCatalog missing seeded form '{form_key}'"
+                )
+                continue
+            if entry.get("formId") != seeded_form.get("formId"):
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.formsCatalog['{form_key}'].formId="
+                    f"{entry.get('formId')!r} does not match seeded {seeded_form.get('formId')!r}"
+                )
+            if entry.get("formType") != seeded_form.get("formType"):
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.formsCatalog['{form_key}'].formType="
+                    f"{entry.get('formType')!r} does not match seeded {seeded_form.get('formType')!r}"
+                )
+
+    dd_forms = mock_data.get("forms")
+    if isinstance(dd_forms, dict):
+        for form_domain, form_val in dd_forms.items():
+            if not isinstance(form_val, dict):
+                continue
+            form_key = form_val.get("formKey")
+            if isinstance(form_key, str) and form_key in seeded_forms:
+                seeded_form = seeded_forms[form_key]
+                if form_val.get("formId") != seeded_form.get("formId"):
+                    errors.append(
+                        f"{showcase_js_path}: MOCK_DATA.forms.{form_domain}.formId="
+                        f"{form_val.get('formId')!r} does not match seeded {seeded_form.get('formId')!r}"
+                    )
+                if form_val.get("formType") != seeded_form.get("formType"):
+                    errors.append(
+                        f"{showcase_js_path}: MOCK_DATA.forms.{form_domain}.formType="
+                        f"{form_val.get('formType')!r} does not match seeded "
+                        f"{seeded_form.get('formType')!r}"
+                    )
+
+    records_by_domain = mock_data.get("records")
+    if isinstance(records_by_domain, dict):
+        dm_records = records_by_domain.get("DM")
+        rec_601_seeded = seeded_records.get(601)
+        if isinstance(dm_records, list) and rec_601_seeded is not None:
+            rec_601 = next(
+                (r for r in dm_records if isinstance(r, dict) and r.get("recordId") == 601),
+                None,
+            )
+            if rec_601 is None:
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.records.DM missing seeded REC-601 (recordId=601)"
+                )
+            else:
+                for js_key in (
+                    "formId",
+                    "formKey",
+                    "subjectId",
+                    "siteId",
+                    "intervalId",
+                    "recordType",
+                ):
+                    expected_val = rec_601_seeded.get(js_key)
+                    if rec_601.get(js_key) != expected_val:
+                        errors.append(
+                            f"{showcase_js_path}: MOCK_DATA.records.DM[REC-601].{js_key}="
+                            f"{rec_601.get(js_key)!r} does not match seeded {expected_val!r}"
+                        )
+
+        vs_records = records_by_domain.get("VS")
+        rec_602_seeded = seeded_records.get(602)
+        if isinstance(vs_records, list) and rec_602_seeded is not None:
+            rec_602 = next(
+                (r for r in vs_records if isinstance(r, dict) and r.get("recordId") == 602),
+                None,
+            )
+            if rec_602 is None:
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.records.VS missing seeded REC-602 (recordId=602)"
+                )
+            else:
+                for js_key in ("formId", "formKey", "recordType"):
+                    expected_val = rec_602_seeded.get(js_key)
+                    if rec_602.get(js_key) != expected_val:
+                        errors.append(
+                            f"{showcase_js_path}: MOCK_DATA.records.VS[REC-602].{js_key}="
+                            f"{rec_602.get(js_key)!r} does not match seeded {expected_val!r}"
+                        )
+
+    audits = mock_data.get("audits")
+    rec_601_seeded = seeded_records.get(601)
+    if isinstance(audits, list) and audits and rec_601_seeded is not None:
+        audit_statuses: set[str] = set()
+        revisions: list[RecordRevision] = []
+        for idx, entry in enumerate(audits):
+            if not isinstance(entry, dict):
+                continue
+            for js_key in ("recordId", "formKey", "subjectId", "siteId", "intervalId"):
+                expected_val = rec_601_seeded.get(js_key)
+                if entry.get(js_key) != expected_val:
+                    errors.append(
+                        f"{showcase_js_path}: MOCK_DATA.audits[{idx}].{js_key}="
+                        f"{entry.get(js_key)!r} does not match seeded REC-601 {expected_val!r}"
+                    )
+            status_val = entry.get("recordStatus")
+            if not isinstance(status_val, str) or status_val not in valid_statuses:
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.audits[{idx}].recordStatus={status_val!r} "
+                    f"is not a canonical RecordStatus value"
+                )
+            else:
+                audit_statuses.add(status_val)
+            try:
+                revisions.append(RecordRevision.model_validate(entry))
+            except Exception as exc:
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.audits[{idx}] failed RecordRevision validation: {exc}"
+                )
+
+        if RecordStatus.SIGNED.value not in audit_statuses:
+            errors.append(
+                f"{showcase_js_path}: MOCK_DATA.audits must include canonical "
+                f"RecordStatus.SIGNED ({RecordStatus.SIGNED.value!r}) status"
+            )
+        if revisions and len(revisions) == len(audits):
+            try:
+                RecordRevision.validate_chain(revisions)
+            except Exception as exc:
+                errors.append(
+                    f"{showcase_js_path}: MOCK_DATA.audits failed RecordRevision.validate_chain(): {exc}"
+                )
+
+    return errors
+
+
 def extract_showcase_sdk_snippets(showcase_js_path: Path) -> tuple[dict[str, str], list[str]]:
     """Extract SNIPPETS.sdk Python snippets from docs/_static/showcase.js."""
     if not showcase_js_path.exists():
@@ -2423,13 +2608,20 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
         errors.append(
             f"{showcase_js}: Forbidden Math.random() latency simulation found in showcase.js"
         )
-    for legacy_selector in ("#ie-code-input", "#ie-run-btn"):
+    for legacy_selector in (
+        "#ie-code-input",
+        "#ie-run-btn",
+        "#cdm-validate-btn",
+        "#aud-verify-btn",
+        "explorer-run-btn",
+    ):
         if legacy_selector in js_content:
             errors.append(
                 f"{showcase_js}: Legacy editable sandbox selector '{legacy_selector}' must be removed"
             )
 
     errors.extend(validate_canonical_showcase_terminology(showcase_js))
+    errors.extend(validate_showcase_mock_data_simulation_parity(showcase_js))
 
     default_root = Path(__file__).resolve().parent.parent
     for candidate_root in [r for r in (repo_root, default_root) if r is not None]:
@@ -2447,7 +2639,14 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
             index_content = ""
 
         if "interactive-showcase-root" in index_content:
-            for forbidden_markup in ("<textarea", "ie-code-input", "ie-run-btn"):
+            for forbidden_markup in (
+                "<textarea",
+                "ie-code-input",
+                "ie-run-btn",
+                "cdm-validate-btn",
+                "aud-verify-btn",
+                "explorer-run-btn",
+            ):
                 if forbidden_markup in index_content:
                     errors.append(
                         f"{index_rst}: Legacy editable sandbox markup '{forbidden_markup}' "
@@ -2456,6 +2655,14 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
             for required_markup in (
                 'id="ie-code-display"',
                 'id="ie-snippet-copy-btn"',
+                'id="cdm-code-display"',
+                'id="cdm-snippet-copy-btn"',
+                'id="cdm-mode-sdk"',
+                'id="cdm-mode-cli"',
+                'id="aud-code-display"',
+                'id="aud-snippet-copy-btn"',
+                'id="aud-mode-sdk"',
+                'id="aud-mode-cli"',
                 "tutorials/quick_start.html",
             ):
                 if required_markup not in index_content:
@@ -2470,10 +2677,13 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
         return errors
 
     try:
+        from imednet.datadict import DataDictionary
         from imednet.models.forms import Form
         from imednet.models.queries import Query
+        from imednet.models.record_revisions import RecordRevision
         from imednet.models.records import Record
         from imednet.models.studies import Study
+        from imednet.models.variables import Variable
         from imednet.simulation.state import get_default_simulation_state
     except Exception as exc:
         errors.append(f"{showcase_js}: Failed to import imednet simulation dependencies: {exc}")
@@ -2483,7 +2693,9 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
         "records": Record,
         "studies": Study,
         "forms": Form,
+        "variables": Variable,
         "queries": Query,
+        "audit": RecordRevision,
     }
 
     for scenario in SHOWCASE_EXPECTED_SDK_SCENARIOS:
@@ -2526,6 +2738,19 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
                     f"({type(var_val).__name__}); materialize lazy iterators with list(...)"
                 )
 
+        if scenario == "datadict":
+            dd_obj = namespace.get("datadict")
+            if not isinstance(dd_obj, DataDictionary) or not dd_obj.forms:
+                errors.append(
+                    f"{snippet_label}: Expected non-empty DataDictionary variable 'datadict'"
+                )
+            issues_obj = namespace.get("issues")
+            if not isinstance(issues_obj, list) or issues_obj:
+                errors.append(
+                    f"{snippet_label}: Expected empty validation list 'issues', got {issues_obj!r}"
+                )
+            continue
+
         expected_cls = expected_models[scenario]
         result_items = namespace.get(scenario)
         if not isinstance(result_items, (list, tuple)):
@@ -2549,6 +2774,12 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
             df_obj = namespace.get("df")
             if df_obj is None or len(df_obj) == 0:  # type: ignore[arg-type]
                 errors.append(f"{snippet_label}: Expected non-empty DataFrame variable 'df'")
+        elif scenario == "audit":
+            validated_chain = namespace.get("validated_chain")
+            if not isinstance(validated_chain, (list, tuple)) or not validated_chain:
+                errors.append(
+                    f"{snippet_label}: Expected non-empty list variable 'validated_chain'"
+                )
 
     get_default_simulation_state().reset()
     return errors

@@ -1132,18 +1132,23 @@ def test_validate_showcase_mock_data_schemas_rejects_non_contract_keys(tmp_path:
             1,
         )
         .replace(
-            'formKey: "F_VS",\n                formName: "Vital Signs",\n                formType: "CRF",',
-            'formKey: "F_VS",\n                variableCount: 7,\n                formName: "Vital Signs",\n                formType: "CRF",',
+            'formKey: "F_VS",\n                formName: "Vital Signs",\n                formType: "Standard",',
+            'formKey: "F_VS",\n                variableCount: 7,\n                formName: "Vital Signs",\n                formType: "Standard",',
             1,
         )
         .replace(
-            'formKey: "F_VS",\n                formName: "Vital Signs",\n                formType: "Subject",',
-            'formKey: "F_VS",\n                domain: "VS",\n                formName: "Vital Signs",\n                formType: "Subject",',
+            'variableId: 801,\n                variableType: "Number",',
+            'variableId: 801,\n                fieldCode: "AGE",\n                variableType: "Number",',
             1,
         )
         .replace(
-            'recordId: 601,\n                    recordOid: "REC-601",',
-            'recordId: 601,\n                    V_SYSBP: 122,\n                    recordOid: "REC-601",',
+            'formId: 302,\n                formKey: "F_VS",\n                formName: "Vital Signs",\n                formType: "Standard",',
+            'formId: 302,\n                formKey: "F_VS",\n                domain: "VS",\n                formName: "Vital Signs",\n                formType: "Standard",',
+            1,
+        )
+        .replace(
+            'recordId: 602,\n                    recordOid: "REC-602",',
+            'recordId: 602,\n                    V_SYSBP: 122,\n                    recordOid: "REC-602",',
             1,
         )
         .replace(
@@ -1152,8 +1157,8 @@ def test_validate_showcase_mock_data_schemas_rejects_non_contract_keys(tmp_path:
             1,
         )
         .replace(
-            "recordRevisionId: 9001,",
-            'recordRevisionId: 9001,\n                auditId: "AUD-8801",',
+            "recordRevisionId: 1201,",
+            'recordRevisionId: 1201,\n                auditId: "AUD-8801",',
             1,
         )
     )
@@ -1163,8 +1168,12 @@ def test_validate_showcase_mock_data_schemas_rejects_non_contract_keys(tmp_path:
     errors = validate_showcase_mock_data_schemas(bad_showcase, postman_path)
     assert any("MOCK_DATA.studies[0] contains non-contract keys ['protocol']" in e for e in errors)
     assert any(
-        "MOCK_DATA.formsCatalog[0] contains non-contract keys ['variableCount']" in e
+        "MOCK_DATA.formsCatalog[1] contains non-contract keys ['variableCount']" in e
+        or "MOCK_DATA.formsCatalog[0] contains non-contract keys ['variableCount']" in e
         for e in errors
+    )
+    assert any(
+        "MOCK_DATA.variables[0] contains non-contract keys ['fieldCode']" in e for e in errors
     )
     assert any("MOCK_DATA.forms.VS contains non-contract keys ['domain']" in e for e in errors)
     assert any(
@@ -1172,6 +1181,42 @@ def test_validate_showcase_mock_data_schemas_rejects_non_contract_keys(tmp_path:
     )
     assert any("MOCK_DATA.queries[0] contains non-contract keys ['status']" in e for e in errors)
     assert any("MOCK_DATA.audits[0] contains non-contract keys ['auditId']" in e for e in errors)
+
+
+def test_validate_landing_showcase_rejects_legacy_run_buttons_and_fixture_drift(
+    tmp_path: Path,
+) -> None:
+    """Verify validate_landing_showcase rejects .explorer-run-btn and MOCK_DATA simulation parity drift."""
+    repo_root = Path(__file__).resolve().parents[2]
+    docs_dir = tmp_path / "docs"
+    static_dir = docs_dir / "_static"
+    static_dir.mkdir(parents=True)
+
+    valid_js = (repo_root / "docs" / "_static" / "showcase.js").read_text(encoding="utf-8")
+    drifted_js = (
+        valid_js.replace('formType: "Enrollment"', 'formType: "CRF"', 1).replace(
+            'recordStatus: "Signed"', 'recordStatus: "Verified"', 1
+        )
+        + "\n// #cdm-validate-btn #aud-verify-btn explorer-run-btn\n"
+    )
+    (static_dir / "showcase.js").write_text(drifted_js, encoding="utf-8")
+
+    index_rst = (repo_root / "docs" / "index.rst").read_text(encoding="utf-8")
+    bad_index = index_rst.replace(
+        'id="cdm-mode-sdk"',
+        'id="cdm-validate-btn" class="explorer-run-btn"',
+        1,
+    )
+    (docs_dir / "index.rst").write_text(bad_index, encoding="utf-8")
+
+    errors = validate_landing_showcase(docs_dir, repo_root)
+    assert any("explorer-run-btn" in e for e in errors)
+    assert any("cdm-validate-btn" in e for e in errors)
+    assert any(
+        "Missing required read-only showcase element 'id=\"cdm-mode-sdk\"'" in e for e in errors
+    )
+    assert any("does not match seeded 'Enrollment'" in e for e in errors)
+    assert any("RecordStatus.SIGNED" in e for e in errors)
 
 
 def test_execute_showcases_in_simulation_rejects_empty_output(tmp_path: Path) -> None:

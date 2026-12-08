@@ -53,7 +53,7 @@
                 formId: 302,
                 formKey: "F_VS",
                 formName: "Vital Signs",
-                formType: "CRF",
+                formType: "Standard",
                 revision: 1,
                 dateCreated: "2026-01-01T00:00:00Z",
                 dateModified: "2026-01-15T12:00:00Z",
@@ -73,7 +73,7 @@
                 formId: 301,
                 formKey: "F_DM",
                 formName: "Demographics",
-                formType: "CRF",
+                formType: "Enrollment",
                 revision: 1,
                 dateCreated: "2026-01-01T00:00:00Z",
                 dateModified: "2026-01-15T12:00:00Z",
@@ -93,7 +93,7 @@
                 formId: 303,
                 formKey: "F_AE",
                 formName: "Safety Observations",
-                formType: "CRF",
+                formType: "Standard",
                 revision: 1,
                 dateCreated: "2026-01-01T00:00:00Z",
                 dateModified: "2026-01-15T12:00:00Z",
@@ -113,7 +113,7 @@
                 formId: 304,
                 formKey: "F_LB",
                 formName: "Laboratory Findings",
-                formType: "CRF",
+                formType: "Standard",
                 revision: 1,
                 dateCreated: "2026-01-01T00:00:00Z",
                 dateModified: "2026-01-15T12:00:00Z",
@@ -129,12 +129,128 @@
                 unscheduledVisit: false
             }
         ],
+        variables: [
+            {
+                studyKey: "STUDY",
+                variableId: 801,
+                variableType: "Number",
+                variableName: "V_AGE",
+                sequence: 1,
+                revision: 1,
+                dateCreated: "2026-01-01T00:00:00Z",
+                dateModified: "2026-01-01T00:00:00Z",
+                formId: 301,
+                formKey: "F_DM",
+                formName: "Demographics",
+                blinded: false,
+                deleted: false,
+                disabled: false,
+                lastUpdated: "2026-01-01T00:00:00Z",
+                label: "Age",
+                variableOid: "VAR-801"
+            },
+            {
+                studyKey: "STUDY",
+                variableId: 802,
+                variableType: "Coded",
+                variableName: "V_GENDER",
+                sequence: 2,
+                revision: 1,
+                dateCreated: "2026-01-01T00:00:00Z",
+                dateModified: "2026-01-01T00:00:00Z",
+                formId: 301,
+                formKey: "F_DM",
+                formName: "Demographics",
+                blinded: false,
+                deleted: false,
+                disabled: false,
+                lastUpdated: "2026-01-01T00:00:00Z",
+                label: "Gender",
+                variableOid: "VAR-802"
+            },
+            {
+                studyKey: "STUDY",
+                variableId: 803,
+                variableType: "Float",
+                variableName: "V_WEIGHT",
+                sequence: 3,
+                revision: 1,
+                dateCreated: "2026-01-01T00:00:00Z",
+                dateModified: "2026-01-01T00:00:00Z",
+                formId: 302,
+                formKey: "F_VS",
+                formName: "Vital Signs",
+                blinded: false,
+                deleted: false,
+                disabled: false,
+                lastUpdated: "2026-01-01T00:00:00Z",
+                label: "Weight",
+                variableOid: "VAR-803"
+            },
+            {
+                studyKey: "STUDY",
+                variableId: 809,
+                variableType: "Text",
+                variableName: "vsTest",
+                sequence: 9,
+                revision: 1,
+                dateCreated: "2026-01-01T00:00:00Z",
+                dateModified: "2026-01-01T00:00:00Z",
+                formId: 302,
+                formKey: "F_VS",
+                formName: "Vital Signs",
+                blinded: false,
+                deleted: false,
+                disabled: false,
+                lastUpdated: "2026-01-01T00:00:00Z",
+                label: "Vital Signs Test Name",
+                variableOid: "VAR-809"
+            },
+            {
+                studyKey: "STUDY",
+                variableId: 811,
+                variableType: "Float",
+                variableName: "vsResult",
+                sequence: 11,
+                revision: 1,
+                dateCreated: "2026-01-01T00:00:00Z",
+                dateModified: "2026-01-01T00:00:00Z",
+                formId: 302,
+                formKey: "F_VS",
+                formName: "Vital Signs",
+                blinded: false,
+                deleted: false,
+                disabled: false,
+                lastUpdated: "2026-01-01T00:00:00Z",
+                label: "Vital Signs Result",
+                variableOid: "VAR-811"
+            },
+            {
+                studyKey: "STUDY",
+                variableId: 812,
+                variableType: "Text",
+                variableName: "vsUnit",
+                sequence: 12,
+                revision: 1,
+                dateCreated: "2026-01-01T00:00:00Z",
+                dateModified: "2026-01-01T00:00:00Z",
+                formId: 302,
+                formKey: "F_VS",
+                formName: "Vital Signs",
+                blinded: false,
+                deleted: false,
+                disabled: false,
+                lastUpdated: "2026-01-01T00:00:00Z",
+                label: "Vital Signs Units",
+                variableOid: "VAR-812"
+            }
+        ],
         forms: {
             VS: {
                 formId: 302,
                 formKey: "F_VS",
                 formName: "Vital Signs",
-                formType: "Subject",
+                formType: "Standard",
                 variables: [
                     { variableName: "SUBJID", label: "Subject Identifier", variableType: "Text", sequence: 1, required: "Yes", format: "SUBX" },
                     {
@@ -189,7 +305,7 @@
                 formId: 301,
                 formKey: "F_DM",
                 formName: "Demographics",
-                formType: "Subject",
+                formType: "Enrollment",
                 variables: [
                     { variableName: "SUBJID", label: "Subject Identifier", variableType: "Text", sequence: 1, required: "Yes", format: "SUBX" },
                     { variableName: "V_AGE", label: "Age at Screening", variableType: "Integer", sequence: 2, required: "Yes", precision: "0" },
@@ -250,7 +366,7 @@
                 formId: 303,
                 formKey: "F_AE",
                 formName: "Safety Observations",
-                formType: "Subject",
+                formType: "Standard",
                 variables: [
                     { variableName: "SUBJID", label: "Subject Identifier", variableType: "Text", sequence: 1, required: "Yes", format: "SUBX" },
                     { variableName: "V_AETERM", label: "Reported Observation Term", variableType: "Text", sequence: 2, required: "Yes" },
@@ -301,7 +417,7 @@
                 formId: 304,
                 formKey: "F_LB",
                 formName: "Laboratory Findings",
-                formType: "Subject",
+                formType: "Standard",
                 variables: [
                     { variableName: "SUBJID", label: "Subject Identifier", variableType: "Text", sequence: 1, required: "Yes", format: "SUBX" },
                     { variableName: "V_LBTEST", label: "Analyte Test Name", variableType: "Text", sequence: 2, required: "Yes" },
@@ -340,11 +456,11 @@
         records: {
             VS: [
                 {
-                    recordId: 601,
-                    recordOid: "REC-601",
+                    recordId: 602,
+                    recordOid: "REC-602",
                     studyKey: "STUDY",
                     subjectId: 201,
-                    subjectOid: "SE_SUB1",
+                    subjectOid: "SUBJ-201",
                     subjectKey: "SUB1",
                     siteId: 101,
                     formId: 302,
@@ -352,7 +468,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Complete",
                     deleted: false,
                     dateCreated: "2026-01-10T09:35:00Z",
@@ -362,11 +478,11 @@
                     recordData: { V_SYSBP: 122, V_DIABP: 78, V_PULSE: 68, V_WEIGHT: 68.5 }
                 },
                 {
-                    recordId: 602,
-                    recordOid: "REC-602",
+                    recordId: 603,
+                    recordOid: "REC-603",
                     studyKey: "STUDY",
                     subjectId: 202,
-                    subjectOid: "SE_SUB2",
+                    subjectOid: "SUBJ-202",
                     subjectKey: "SUB2",
                     siteId: 101,
                     formId: 302,
@@ -374,7 +490,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Complete",
                     deleted: false,
                     dateCreated: "2026-01-11T10:15:00Z",
@@ -384,11 +500,11 @@
                     recordData: { V_SYSBP: 138, V_DIABP: 86, V_PULSE: 74, V_WEIGHT: 74.2 }
                 },
                 {
-                    recordId: 603,
-                    recordOid: "REC-603",
+                    recordId: 604,
+                    recordOid: "REC-604",
                     studyKey: "STUDY",
                     subjectId: 203,
-                    subjectOid: "SE_SUB3",
+                    subjectOid: "SUBJ-203",
                     subjectKey: "SUB3",
                     siteId: 102,
                     formId: 302,
@@ -396,7 +512,7 @@
                     intervalId: 502,
                     visitId: 402,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-12T14:20:00Z",
@@ -406,11 +522,11 @@
                     recordData: { V_SYSBP: 118, V_DIABP: 74, V_PULSE: 62, V_WEIGHT: 64.0 }
                 },
                 {
-                    recordId: 604,
-                    recordOid: "REC-604",
+                    recordId: 605,
+                    recordOid: "REC-605",
                     studyKey: "STUDY",
                     subjectId: 204,
-                    subjectOid: "SE_SUB4",
+                    subjectOid: "SUBJ-204",
                     subjectKey: "SUB4",
                     siteId: 102,
                     formId: 302,
@@ -418,7 +534,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Complete",
                     deleted: false,
                     dateCreated: "2026-01-13T08:40:00Z",
@@ -430,11 +546,11 @@
             ],
             DM: [
                 {
-                    recordId: 611,
-                    recordOid: "REC-611",
+                    recordId: 601,
+                    recordOid: "REC-601",
                     studyKey: "STUDY",
                     subjectId: 201,
-                    subjectOid: "SE_SUB1",
+                    subjectOid: "SUBJ-201",
                     subjectKey: "SUB1",
                     siteId: 101,
                     formId: 301,
@@ -442,8 +558,8 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
-                    recordStatus: "Locked",
+                    recordType: "Standard",
+                    recordStatus: "Complete",
                     deleted: false,
                     dateCreated: "2026-01-10T09:30:00Z",
                     dateModified: "2026-01-10T09:30:00Z",
@@ -456,7 +572,7 @@
                     recordOid: "REC-612",
                     studyKey: "STUDY",
                     subjectId: 202,
-                    subjectOid: "SE_SUB2",
+                    subjectOid: "SUBJ-202",
                     subjectKey: "SUB2",
                     siteId: 101,
                     formId: 301,
@@ -464,7 +580,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Locked",
                     deleted: false,
                     dateCreated: "2026-01-11T10:00:00Z",
@@ -478,7 +594,7 @@
                     recordOid: "REC-613",
                     studyKey: "STUDY",
                     subjectId: 203,
-                    subjectOid: "SE_SUB3",
+                    subjectOid: "SUBJ-203",
                     subjectKey: "SUB3",
                     siteId: 102,
                     formId: 301,
@@ -486,7 +602,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Locked",
                     deleted: false,
                     dateCreated: "2026-01-12T14:00:00Z",
@@ -500,7 +616,7 @@
                     recordOid: "REC-614",
                     studyKey: "STUDY",
                     subjectId: 204,
-                    subjectOid: "SE_SUB4",
+                    subjectOid: "SUBJ-204",
                     subjectKey: "SUB4",
                     siteId: 102,
                     formId: 301,
@@ -508,7 +624,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Locked",
                     deleted: false,
                     dateCreated: "2026-01-13T08:15:00Z",
@@ -524,7 +640,7 @@
                     recordOid: "REC-621",
                     studyKey: "STUDY",
                     subjectId: 202,
-                    subjectOid: "SE_SUB2",
+                    subjectOid: "SUBJ-202",
                     subjectKey: "SUB2",
                     siteId: 101,
                     formId: 303,
@@ -532,7 +648,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-14T09:10:00Z",
@@ -546,7 +662,7 @@
                     recordOid: "REC-622",
                     studyKey: "STUDY",
                     subjectId: 204,
-                    subjectOid: "SE_SUB4",
+                    subjectOid: "SUBJ-204",
                     subjectKey: "SUB4",
                     siteId: 102,
                     formId: 303,
@@ -554,7 +670,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-14T13:05:00Z",
@@ -568,7 +684,7 @@
                     recordOid: "REC-623",
                     studyKey: "STUDY",
                     subjectId: 201,
-                    subjectOid: "SE_SUB1",
+                    subjectOid: "SUBJ-201",
                     subjectKey: "SUB1",
                     siteId: 101,
                     formId: 303,
@@ -576,7 +692,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-15T11:00:00Z",
@@ -592,7 +708,7 @@
                     recordOid: "REC-631",
                     studyKey: "STUDY",
                     subjectId: 201,
-                    subjectOid: "SE_SUB1",
+                    subjectOid: "SUBJ-201",
                     subjectKey: "SUB1",
                     siteId: 101,
                     formId: 304,
@@ -600,7 +716,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-10T10:00:00Z",
@@ -614,7 +730,7 @@
                     recordOid: "REC-632",
                     studyKey: "STUDY",
                     subjectId: 202,
-                    subjectOid: "SE_SUB2",
+                    subjectOid: "SUBJ-202",
                     subjectKey: "SUB2",
                     siteId: 101,
                     formId: 304,
@@ -622,7 +738,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-11T10:45:00Z",
@@ -636,7 +752,7 @@
                     recordOid: "REC-633",
                     studyKey: "STUDY",
                     subjectId: 203,
-                    subjectOid: "SE_SUB3",
+                    subjectOid: "SUBJ-203",
                     subjectKey: "SUB3",
                     siteId: 102,
                     formId: 304,
@@ -644,7 +760,7 @@
                     intervalId: 502,
                     visitId: 402,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-12T15:00:00Z",
@@ -658,7 +774,7 @@
                     recordOid: "REC-634",
                     studyKey: "STUDY",
                     subjectId: 204,
-                    subjectOid: "SE_SUB4",
+                    subjectOid: "SUBJ-204",
                     subjectKey: "SUB4",
                     siteId: 102,
                     formId: 304,
@@ -666,7 +782,7 @@
                     intervalId: 501,
                     visitId: 401,
                     parentRecordId: null,
-                    recordType: "Subject",
+                    recordType: "Standard",
                     recordStatus: "Verified",
                     deleted: false,
                     dateCreated: "2026-01-13T09:10:00Z",
@@ -683,13 +799,13 @@
                 subjectId: 201,
                 annotationId: 701,
                 description: "Please verify demographic details.",
-                recordId: 611,
+                recordId: 601,
                 variable: "V_AGE",
                 subjectKey: "SUB1",
                 dateCreated: "2026-01-12T10:00:00Z",
                 dateModified: "2026-01-12T10:00:00Z",
                 annotationType: "subject",
-                subjectOid: "SE_SUB1",
+                subjectOid: "SUBJ-201",
                 type: "Query",
                 lastUpdated: "2026-01-12T10:00:00Z",
                 queryComments: [
@@ -708,13 +824,13 @@
                 subjectId: 201,
                 annotationId: 702,
                 description: "Check vital sign measurement.",
-                recordId: 601,
+                recordId: 602,
                 variable: "V_WEIGHT",
                 subjectKey: "SUB1",
                 dateCreated: "2026-01-12T10:00:00Z",
                 dateModified: "2026-01-12T10:00:00Z",
                 annotationType: "record",
-                subjectOid: "SE_SUB1",
+                subjectOid: "SUBJ-201",
                 type: "Query",
                 lastUpdated: "2026-01-12T10:00:00Z",
                 queryComments: [
@@ -733,13 +849,13 @@
                 subjectId: 202,
                 annotationId: 703,
                 description: "Repeat systolic reading confirmed after 10-minute rest.",
-                recordId: 602,
+                recordId: 603,
                 variable: "V_SYSBP",
                 subjectKey: "SUB2",
                 dateCreated: "2026-01-14T11:00:00Z",
                 dateModified: "2026-01-14T11:30:00Z",
                 annotationType: "record",
-                subjectOid: "SE_SUB2",
+                subjectOid: "SUBJ-202",
                 type: "Query",
                 lastUpdated: "2026-01-14T11:30:00Z",
                 queryComments: [
@@ -758,13 +874,13 @@
                 subjectId: 203,
                 annotationId: 704,
                 description: "Confirmed unit notation matches study data dictionary.",
-                recordId: 603,
+                recordId: 604,
                 variable: "V_PULSE",
                 subjectKey: "SUB3",
                 dateCreated: "2026-01-15T16:20:00Z",
                 dateModified: "2026-01-15T16:45:00Z",
                 annotationType: "record",
-                subjectOid: "SE_SUB3",
+                subjectOid: "SUBJ-203",
                 type: "Query",
                 lastUpdated: "2026-01-15T16:45:00Z",
                 queryComments: [
@@ -781,67 +897,88 @@
         ],
         audits: [
             {
-                recordRevisionId: 9001,
+                recordRevisionId: 1201,
                 studyKey: "STUDY",
                 recordId: 601,
                 recordOid: "REC-601",
                 recordRevision: 1,
                 dataRevision: 1,
                 recordStatus: "Complete",
-                subjectId: 501,
-                subjectOid: "SUBJ-501",
+                subjectId: 201,
+                subjectOid: "SUBJ-201",
                 subjectKey: "SUB1",
-                siteId: 201,
-                formKey: "F_VS",
-                intervalId: 401,
-                role: "Clinical Research Coordinator",
-                user: "sim_crc",
-                reasonForChange: "Initial Vital Signs Record capture",
+                siteId: 101,
+                formKey: "F_DM",
+                intervalId: 501,
+                role: "Investigator",
+                user: "sim_user",
+                reasonForChange: "Initial Demographics Record capture",
                 deleted: false,
-                dateCreated: "2026-11-15 18:10:00",
-                lastUpdated: "2026-11-15 18:10:00"
+                dateCreated: "2026-01-10T09:30:00Z",
+                lastUpdated: "2026-01-10T09:30:00Z"
             },
             {
-                recordRevisionId: 9002,
+                recordRevisionId: 1202,
                 studyKey: "STUDY",
                 recordId: 601,
                 recordOid: "REC-601",
                 recordRevision: 2,
                 dataRevision: 2,
                 recordStatus: "Complete",
-                subjectId: 501,
-                subjectOid: "SUBJ-501",
+                subjectId: 201,
+                subjectOid: "SUBJ-201",
                 subjectKey: "SUB1",
-                siteId: 201,
-                formKey: "F_VS",
-                intervalId: 401,
+                siteId: 101,
+                formKey: "F_DM",
+                intervalId: 501,
                 role: "Clinical Data Manager",
                 user: "sim_cdm",
-                reasonForChange: "Updated systolic Variable measurement after Query review",
+                reasonForChange: "Updated age Variable after Query review",
                 deleted: false,
-                dateCreated: "2026-11-15 18:22:10",
-                lastUpdated: "2026-11-15 18:22:10"
+                dateCreated: "2026-01-12T10:15:00Z",
+                lastUpdated: "2026-01-12T10:15:00Z"
             },
             {
-                recordRevisionId: 9003,
+                recordRevisionId: 1203,
                 studyKey: "STUDY",
                 recordId: 601,
                 recordOid: "REC-601",
                 recordRevision: 3,
                 dataRevision: 2,
                 recordStatus: "Verified",
-                subjectId: 501,
-                subjectOid: "SUBJ-501",
+                subjectId: 201,
+                subjectOid: "SUBJ-201",
                 subjectKey: "SUB1",
-                siteId: 201,
-                formKey: "F_VS",
-                intervalId: 401,
+                siteId: 101,
+                formKey: "F_DM",
+                intervalId: 501,
+                role: "Clinical Monitor",
+                user: "sim_monitor",
+                reasonForChange: "Source data verification completed",
+                deleted: false,
+                dateCreated: "2026-01-13T14:20:00Z",
+                lastUpdated: "2026-01-13T14:20:00Z"
+            },
+            {
+                recordRevisionId: 1204,
+                studyKey: "STUDY",
+                recordId: 601,
+                recordOid: "REC-601",
+                recordRevision: 4,
+                dataRevision: 2,
+                recordStatus: "Signed",
+                subjectId: 201,
+                subjectOid: "SUBJ-201",
+                subjectKey: "SUB1",
+                siteId: 101,
+                formKey: "F_DM",
+                intervalId: 501,
                 role: "Principal Investigator",
                 user: "sim_pi",
-                reasonForChange: "21 CFR Part 11 investigator verification sign-off",
+                reasonForChange: "21 CFR Part 11 electronic signature sign-off",
                 deleted: false,
-                dateCreated: "2026-11-15 18:35:45",
-                lastUpdated: "2026-11-15 18:35:45"
+                dateCreated: "2026-01-15T18:35:45Z",
+                lastUpdated: "2026-01-15T18:35:45Z"
             }
         ],
         vpat: [
@@ -881,16 +1018,25 @@
     // -------------------------------------------------------------------------
     const SNIPPETS = {
         sdk: {
-            records: `# Query study records and export to pandas DataFrame\nfrom imednet import ImednetSDK\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    records = list(sdk.records.list(study_key="STUDY"))\n    df = sdk.records.to_dataframe(\n        study_key="STUDY",\n        flatten=True,\n    )\n    print(df.head())`,
+            records: `# Query Vital Signs records and export to pandas DataFrame\nfrom imednet import ImednetSDK\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    records = list(sdk.records.list(study_key="STUDY", form_key="F_VS"))\n    df = sdk.records.to_dataframe(\n        study_key="STUDY",\n        form_key="F_VS",\n        flatten=True,\n    )\n    print(df.head())`,
             studies: `# List available clinical studies\nfrom imednet import ImednetSDK\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    studies = list(sdk.studies.list())\n    for s in studies:\n        print(f"{s.study_key}: {s.study_name} ({s.study_type})")`,
             forms: `# List study forms and metadata\nfrom imednet import ImednetSDK\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    forms = list(sdk.forms.list(study_key="STUDY"))\n    for f in forms:\n        print(f"{f.form_name} ({f.form_key})")`,
-            queries: `# Inspect open study queries by variable\nfrom imednet import ImednetSDK\nfrom imednet.models.queries import QueryStatus\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    queries = [\n        q for q in sdk.queries.list(study_key="STUDY")\n        if q.status == QueryStatus.OPEN\n    ]\n    print(f"Open queries: {len(queries)}")`
+            variables: `# List study variables and inspect metadata\nfrom imednet import ImednetSDK\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    variables = list(sdk.variables.list(study_key="STUDY"))\n    for v in variables[:5]:\n        print(f"{v.variable_name} ({v.variable_type}) on {v.form_key}")`,
+            queries: `# Inspect open study queries by variable\nfrom imednet import ImednetSDK\nfrom imednet.models.queries import QueryStatus\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    queries = [\n        q for q in sdk.queries.list(study_key="STUDY")\n        if q.status == QueryStatus.OPEN\n    ]\n    print(f"Open queries: {len(queries)}")`,
+            datadict: `# Extract and validate the canonical Study Data Dictionary\nfrom imednet import ImednetSDK\nfrom imednet.datadict import load_from_api, validate\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    datadict = load_from_api(sdk, "STUDY")\n    issues = validate(datadict)\n    form = next((f for f in datadict.forms if f.formKey == "F_VS"), None)\n    if form is not None:\n        print(f"{form.formKey}: {len(form.variables)} variables, {len(issues)} issues")`,
+            audit: `# Verify 21 CFR Part 11 RecordRevision chain integrity\nfrom imednet import ImednetSDK\nfrom imednet.models.record_revisions import RecordRevision\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    audit = list(sdk.record_revisions.list(study_key="STUDY", record_id=601))\n    validated_chain = RecordRevision.validate_chain(audit)\n    print(f"Verified {len(validated_chain)} revisions for REC-601")`
         },
         rest: {
-            records: `GET /api/v1/edc/studies/STUDY/records?size=10 HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`,
+            records: `GET /api/v1/edc/studies/STUDY/records?filter=formKey==F_VS&size=10 HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`,
             studies: `GET /api/v1/edc/studies HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`,
             forms: `GET /api/v1/edc/studies/STUDY/forms HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`,
+            variables: `GET /api/v1/edc/studies/STUDY/variables HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`,
             queries: `GET /api/v1/edc/studies/STUDY/queries HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`
+        },
+        cli: {
+            datadict: `# Extract canonical Study Data Dictionary and validate schema rules\nimednet datadict from-api STUDY --simulation --output study_datadict.json\nimednet datadict validate study_datadict.json --format json`,
+            part11: `# Inspect 21 CFR Part 11 RecordRevision audit trail for REC-601\nimednet record-revisions list STUDY --simulation --filter "recordId==601" --format json`,
+            vpat: `# Run automated WCAG 2.1 Level AA portal conformance verification\npytest tests/unit/test_docs_accessibility.py -q`
         }
     };
 
@@ -1123,7 +1269,7 @@
                     cellHtml = `<span class="status-badge ${commentBadge}">${escapeHtml(statusLabel)}</span> <code>(${val.length})</code>`;
                 } else if (k === "STATUS" || k === "status" || k === "recordStatus" || k === "wcagCompliance") {
                     const lowerVal = String(val).toLowerCase();
-                    const badgeClass = lowerVal.includes("verified") || lowerVal.includes("pass") || lowerVal.includes("complete") || lowerVal.includes("locked")
+                    const badgeClass = lowerVal.includes("verified") || lowerVal.includes("signed") || lowerVal.includes("pass") || lowerVal.includes("complete") || lowerVal.includes("locked")
                         ? "badge-success"
                         : lowerVal.includes("open") || lowerVal.includes("answered")
                         ? "badge-warning"
@@ -1151,7 +1297,7 @@
         const rules = Array.isArray(formDef.businessLogic) ? formDef.businessLogic : [];
         let html = `<div class="crf-view-container">`;
         html += `<div class="crf-header">`;
-        html += `<h4><span class="crf-tag">${escapeHtml(formDef.formType || "Subject")}</span> ${escapeHtml(formDef.formName)} <span class="crf-oid">(${escapeHtml(formDef.formKey || formDef.formId)} &middot; ID ${escapeHtml(formDef.formId)})</span></h4>`;
+        html += `<h4><span class="crf-tag">${escapeHtml(formDef.formType || "Standard")}</span> ${escapeHtml(formDef.formName)} <span class="crf-oid">(${escapeHtml(formDef.formKey || formDef.formId)} &middot; ID ${escapeHtml(formDef.formId)})</span></h4>`;
         html += `<p class="crf-desc">Canonical Data Dictionary Form schema (${formDef.variables.length} Variables, ${rules.length} BusinessLogicRules)</p>`;
         html += `</div>`;
 
@@ -1215,134 +1361,13 @@
     }
 
     // -------------------------------------------------------------------------
-    // Keyboard focus management for overflowing preformatted code blocks
+    // Delegate overflowing code-block focus checks to shared code_blocks.js helper
     // -------------------------------------------------------------------------
-    let codeBlocksRaf = null;
-
-    function resolveTableRegionLabel(wrapper) {
-        if (!wrapper) return "Scrollable data table";
-        if (typeof wrapper.querySelector === "function") {
-            const captionEl = wrapper.querySelector("caption");
-            if (captionEl && captionEl.textContent && captionEl.textContent.trim()) {
-                return captionEl.textContent.trim();
-            }
-        }
-        let cur = wrapper.previousElementSibling;
-        while (cur) {
-            if (/^H[1-6]$/i.test(cur.tagName || "") && cur.textContent && cur.textContent.trim()) {
-                return cur.textContent.trim() + " table";
-            }
-            cur = cur.previousElementSibling;
-        }
-        const section =
-            typeof wrapper.closest === "function" ? wrapper.closest("section") : null;
-        if (section && typeof section.querySelector === "function") {
-            const heading = section.querySelector("h1, h2, h3, h4, h5, h6");
-            if (heading && heading.textContent) {
-                const cleaned = heading.textContent.replace(/¶|#$/g, "").trim();
-                if (cleaned) {
-                    return cleaned + " table";
-                }
-            }
-        }
-        return "Scrollable data table";
-    }
-
-    function checkCodeBlocks() {
-        const blocks = document.querySelectorAll("pre");
-        blocks.forEach(function (block) {
-            const isOverflowing = block.clientWidth > 0 && block.scrollWidth > block.clientWidth;
-            if (isOverflowing) {
-                block.setAttribute("tabindex", "0");
-                block.setAttribute("role", "region");
-                if (!block.getAttribute("aria-label")) {
-                    block.setAttribute("aria-label", "Code snippet");
-                }
-            } else {
-                if (block.hasAttribute("tabindex")) {
-                    block.removeAttribute("tabindex");
-                }
-                if (block.getAttribute("role") === "region" && block.getAttribute("aria-label") === "Code snippet") {
-                    block.removeAttribute("role");
-                    block.removeAttribute("aria-label");
-                }
-            }
-        });
-
-        const mermaidBlocks = document.querySelectorAll(".mermaid");
-        mermaidBlocks.forEach(function (diagram) {
-            const svg = typeof diagram.querySelector === "function" ? diagram.querySelector("svg") : null;
-            let titleText = "";
-            if (svg && typeof svg.querySelector === "function") {
-                const titleEl = svg.querySelector("title");
-                if (titleEl && titleEl.textContent) {
-                    titleText = titleEl.textContent.trim();
-                }
-                if (titleText && !svg.getAttribute("aria-label")) {
-                    svg.setAttribute("aria-label", titleText);
-                }
-            }
-            if (titleText) {
-                diagram.setAttribute("data-mermaid-label", titleText);
-            }
-            const regionLabel = titleText || diagram.getAttribute("data-mermaid-label") || "Mermaid diagram";
-            const isOverflowing = diagram.clientWidth > 0 && diagram.scrollWidth > diagram.clientWidth;
-            if (isOverflowing) {
-                diagram.setAttribute("tabindex", "0");
-                diagram.setAttribute("role", "region");
-                if (!diagram.getAttribute("aria-label") || diagram.hasAttribute("data-mermaid-region")) {
-                    diagram.setAttribute("aria-label", regionLabel);
-                    diagram.setAttribute("data-mermaid-region", "true");
-                }
-            } else {
-                if (diagram.hasAttribute("tabindex")) {
-                    diagram.removeAttribute("tabindex");
-                }
-                if (diagram.hasAttribute("data-mermaid-region")) {
-                    diagram.removeAttribute("role");
-                    diagram.removeAttribute("aria-label");
-                    diagram.removeAttribute("data-mermaid-region");
-                }
-            }
-        });
-
-        const tableWrappers = document.querySelectorAll(".table-wrapper");
-        tableWrappers.forEach(function (wrapper) {
-            const isOverflowing =
-                wrapper.clientWidth > 0 && wrapper.scrollWidth > wrapper.clientWidth;
-            if (isOverflowing) {
-                const tableLabel = resolveTableRegionLabel(wrapper);
-                wrapper.setAttribute("tabindex", "0");
-                wrapper.setAttribute("role", "region");
-                if (!wrapper.getAttribute("aria-label") || wrapper.hasAttribute("data-table-region")) {
-                    wrapper.setAttribute("aria-label", tableLabel);
-                    wrapper.setAttribute("data-table-region", "true");
-                }
-            } else {
-                if (wrapper.hasAttribute("tabindex")) {
-                    wrapper.removeAttribute("tabindex");
-                }
-                if (wrapper.hasAttribute("data-table-region")) {
-                    wrapper.removeAttribute("role");
-                    wrapper.removeAttribute("aria-label");
-                    wrapper.removeAttribute("data-table-region");
-                }
-            }
-        });
-    }
-
     function scheduleCheckCodeBlocks() {
-        if (typeof cancelAnimationFrame === "function" && codeBlocksRaf) {
-            cancelAnimationFrame(codeBlocksRaf);
-            codeBlocksRaf = null;
-        }
-        if (typeof requestAnimationFrame === "function") {
-            codeBlocksRaf = requestAnimationFrame(function () {
-                codeBlocksRaf = null;
-                checkCodeBlocks();
-            });
-        } else {
-            checkCodeBlocks();
+        if (typeof globalThis.__imednetScheduleCheckCodeBlocks === "function") {
+            globalThis.__imednetScheduleCheckCodeBlocks();
+        } else if (typeof globalThis.imednetScheduleCheckCodeBlocks === "function") {
+            globalThis.imednetScheduleCheckCodeBlocks();
         }
     }
 
@@ -1586,17 +1611,12 @@
 
             if (datasetKey === "records") {
                 if (isRest) {
-                    const allRecords = [].concat(
-                        MOCK_DATA.records.VS,
-                        MOCK_DATA.records.DM,
-                        MOCK_DATA.records.AE,
-                        MOCK_DATA.records.LB
-                    );
-                    tableData = allRecords.slice(0, 10);
-                    caption = "REST Response: /api/v1/edc/studies/STUDY/records";
+                    const vsRecords = MOCK_DATA.records.VS;
+                    tableData = vsRecords.slice(0, 10);
+                    caption = "REST Response: /api/v1/edc/studies/STUDY/records?filter=formKey==F_VS";
                     jsonPayload = buildRestEnvelope(
-                        "/api/v1/edc/studies/STUDY/records",
-                        allRecords,
+                        "/api/v1/edc/studies/STUDY/records?filter=formKey==F_VS",
+                        vsRecords,
                         10
                     );
                 } else {
@@ -1615,6 +1635,12 @@
                 caption = "Study Forms Catalog (STUDY)";
                 jsonPayload = isRest
                     ? buildRestEnvelope("/api/v1/edc/studies/STUDY/forms", tableData, 25)
+                    : tableData;
+            } else if (datasetKey === "variables") {
+                tableData = MOCK_DATA.variables;
+                caption = "Study Variables Catalog (STUDY)";
+                jsonPayload = isRest
+                    ? buildRestEnvelope("/api/v1/edc/studies/STUDY/variables", tableData, 25)
                     : tableData;
             } else if (datasetKey === "queries") {
                 if (isRest) {
@@ -1716,10 +1742,14 @@
         }, "Copy JSON", ieMetricBadge);
 
         // ---------------------------------------------------------------------
-        // 2. Clinical Data Manager Panel
+        // 2. Clinical Data Manager Panel (Read-Only Scenario Explorer)
         // ---------------------------------------------------------------------
         const cdmSelectForm = root.querySelector("#cdm-form-select");
-        const cdmValidateBtn = root.querySelector("#cdm-validate-btn");
+        const cdmModeSdk = root.querySelector("#cdm-mode-sdk");
+        const cdmModeCli = root.querySelector("#cdm-mode-cli");
+        const cdmSnippetTitle = root.querySelector("#cdm-snippet-title");
+        const cdmCodeDisplay = root.querySelector("#cdm-code-display");
+        const cdmSnippetCopyBtn = root.querySelector("#cdm-snippet-copy-btn");
         const cdmMetricBadge = root.querySelector("#cdm-metric-badge");
         const cdmOutputTabCrf = root.querySelector("#cdm-tab-crf");
         const cdmOutputTabJson = root.querySelector("#cdm-tab-json");
@@ -1728,23 +1758,31 @@
         const cdmJsonPre = root.querySelector("#cdm-json-pre code");
         const cdmCopyBtn = root.querySelector("#cdm-copy-btn");
 
-        let cdmValidationCount = 0;
+        let currentCdmMode = "sdk";
 
-        function executeCdmValidation(isInteractive) {
+        function updateCdmSnippet() {
+            const formCode = cdmSelectForm ? cdmSelectForm.value : "VS";
+            const formDef = MOCK_DATA.forms[formCode] || MOCK_DATA.forms.VS;
+            const formKey = formDef.formKey || "F_VS";
+            if (cdmSnippetTitle) {
+                cdmSnippetTitle.textContent = `Read-Only Scenario Snippet (STUDY / ${formKey})`;
+            }
+            if (!cdmCodeDisplay) return;
+            if (currentCdmMode === "sdk") {
+                cdmCodeDisplay.textContent = SNIPPETS.sdk.datadict.replace('"F_VS"', `"${formKey}"`);
+                cdmCodeDisplay.className = "language-python";
+            } else {
+                cdmCodeDisplay.textContent = SNIPPETS.cli.datadict;
+                cdmCodeDisplay.className = "language-bash";
+            }
+            scheduleCheckCodeBlocks();
+        }
+
+        function executeCdmValidation() {
             const formKey = cdmSelectForm ? cdmSelectForm.value : "VS";
             const formDef = MOCK_DATA.forms[formKey] || MOCK_DATA.forms.VS;
             const ruleCount = Array.isArray(formDef.businessLogic) ? formDef.businessLogic.length : 0;
-            let cdmBadgeMsg = "";
-
-            if (isInteractive === true) {
-                cdmValidationCount += 1;
-                const runSuffix =
-                    cdmValidationCount > 1 ? ` (Check #${cdmValidationCount})` : "";
-                cdmBadgeMsg = `Form Validation Complete${runSuffix} — ${formDef.formName} (${formDef.variables.length} Variables, ${ruleCount} BusinessLogicRules) | CDISC ODM Compliant`;
-            } else {
-                cdmValidationCount = 0;
-                cdmBadgeMsg = `Simulation Preview (Deterministic Fixture) — ${formDef.formName} (${formDef.variables.length} Variables, ${ruleCount} BusinessLogicRules) | CDISC ODM Compliant`;
-            }
+            const cdmBadgeMsg = `Simulation Preview (Deterministic Fixture) — ${formDef.formName} (${formDef.variables.length} Variables, ${ruleCount} BusinessLogicRules) | Reconciled with SimulationState`;
 
             if (cdmMetricBadge) {
                 rememberBaselineBadge(cdmMetricBadge, cdmBadgeMsg);
@@ -1762,16 +1800,35 @@
             scheduleCheckCodeBlocks();
         }
 
-        if (cdmValidateBtn) {
-            cdmValidateBtn.addEventListener("click", function () {
-                executeCdmValidation(true);
-            });
-        }
         if (cdmSelectForm) {
             cdmSelectForm.addEventListener("change", function () {
-                executeCdmValidation(false);
+                updateCdmSnippet();
+                executeCdmValidation();
             });
         }
+
+        if (cdmModeSdk && cdmModeCli) {
+            cdmModeSdk.addEventListener("click", function () {
+                currentCdmMode = "sdk";
+                cdmModeSdk.classList.add("active");
+                cdmModeSdk.setAttribute("aria-pressed", "true");
+                cdmModeCli.classList.remove("active");
+                cdmModeCli.setAttribute("aria-pressed", "false");
+                updateCdmSnippet();
+            });
+            cdmModeCli.addEventListener("click", function () {
+                currentCdmMode = "cli";
+                cdmModeCli.classList.add("active");
+                cdmModeCli.setAttribute("aria-pressed", "true");
+                cdmModeSdk.classList.remove("active");
+                cdmModeSdk.setAttribute("aria-pressed", "false");
+                updateCdmSnippet();
+            });
+        }
+
+        bindCopyButton(cdmSnippetCopyBtn, function () {
+            return cdmCodeDisplay ? cdmCodeDisplay.textContent : "";
+        }, "Copy Code", cdmMetricBadge);
 
         function switchCdmView(view) {
             if (view === "crf") {
@@ -1807,10 +1864,14 @@
         }, "Copy JSON", cdmMetricBadge);
 
         // ---------------------------------------------------------------------
-        // 3. Regulatory Compliance Auditor Panel
+        // 3. Regulatory Compliance Auditor Panel (Read-Only Scenario Explorer)
         // ---------------------------------------------------------------------
         const audScenarioSelect = root.querySelector("#aud-scenario-select");
-        const audVerifyBtn = root.querySelector("#aud-verify-btn");
+        const audModeSdk = root.querySelector("#aud-mode-sdk");
+        const audModeCli = root.querySelector("#aud-mode-cli");
+        const audSnippetTitle = root.querySelector("#aud-snippet-title");
+        const audCodeDisplay = root.querySelector("#aud-code-display");
+        const audSnippetCopyBtn = root.querySelector("#aud-snippet-copy-btn");
         const audMetricBadge = root.querySelector("#aud-metric-badge");
         const audOutputTabTable = root.querySelector("#aud-tab-table");
         const audOutputTabJson = root.querySelector("#aud-tab-json");
@@ -1819,9 +1880,31 @@
         const audJsonPre = root.querySelector("#aud-json-pre code");
         const audCopyBtn = root.querySelector("#aud-copy-btn");
 
-        let audVerificationCount = 0;
+        let currentAudMode = "sdk";
 
-        function executeAuditorVerification(isInteractive) {
+        function updateAudSnippet() {
+            const scenario = audScenarioSelect ? audScenarioSelect.value : "part11";
+            if (scenario !== "part11" && scenario !== "vpat") {
+                return;
+            }
+            if (audSnippetTitle) {
+                audSnippetTitle.textContent =
+                    scenario === "part11"
+                        ? "Read-Only Scenario Snippet (STUDY / REC-601)"
+                        : "Read-Only Scenario Snippet (WCAG 2.1 AA / VPAT)";
+            }
+            if (!audCodeDisplay) return;
+            if (currentAudMode === "sdk") {
+                audCodeDisplay.textContent = SNIPPETS.sdk.audit;
+                audCodeDisplay.className = "language-python";
+            } else {
+                audCodeDisplay.textContent = SNIPPETS.cli[scenario] || SNIPPETS.cli.part11;
+                audCodeDisplay.className = "language-bash";
+            }
+            scheduleCheckCodeBlocks();
+        }
+
+        function executeAuditorVerification() {
             const scenario = audScenarioSelect ? audScenarioSelect.value : "part11";
             if (scenario !== "part11" && scenario !== "vpat") {
                 // Selecting an unmapped scenario must preserve existing table contents and avoid throwing script exceptions.
@@ -1834,22 +1917,14 @@
 
             if (scenario === "part11") {
                 data = MOCK_DATA.audits;
-                caption = "21 CFR Part 11 Audit Trail & Accessibility Log";
+                caption = "21 CFR Part 11 Audit Trail & Electronic Signature Chain (REC-601)";
                 if (audOutputTabTable) {
                     audOutputTabTable.textContent = "Audit Trail Records";
                 }
                 if (audOutputTabJson) {
                     audOutputTabJson.textContent = "Signed Audit JSON";
                 }
-                if (isInteractive === true) {
-                    audVerificationCount += 1;
-                    const runSuffix =
-                        audVerificationCount > 1 ? ` (Check #${audVerificationCount})` : "";
-                    metricText = `Audit Verification Complete${runSuffix} — ${data.length} Record Revisions & Electronic Signatures Verified (21 CFR Part 11)`;
-                } else {
-                    audVerificationCount = 0;
-                    metricText = "Simulation Preview (Deterministic Fixture) — 21 CFR Part 11 Electronic Signature & VPAT Verified";
-                }
+                metricText = `Simulation Preview (Deterministic Fixture) — ${data.length} Record Revisions & Electronic Signature Verified (21 CFR Part 11)`;
             } else if (scenario === "vpat") {
                 data = MOCK_DATA.vpat;
                 caption = "WCAG 2.1 AA Accessibility Conformance Verification";
@@ -1859,15 +1934,7 @@
                 if (audOutputTabJson) {
                     audOutputTabJson.textContent = "VPAT Conformance JSON";
                 }
-                if (isInteractive === true) {
-                    audVerificationCount += 1;
-                    const runSuffix =
-                        audVerificationCount > 1 ? ` (Check #${audVerificationCount})` : "";
-                    metricText = `Accessibility Verification Complete${runSuffix} — ${data.length} WCAG 2.1 Level AA Criteria Verified (VPAT)`;
-                } else {
-                    audVerificationCount = 0;
-                    metricText = "Simulation Preview (Deterministic Fixture) — WCAG 2.1 AA Accessibility Conformance (VPAT) Verified";
-                }
+                metricText = "Simulation Preview (Deterministic Fixture) — WCAG 2.1 AA Accessibility Conformance (VPAT) Verified";
             }
 
             if (audMetricBadge) {
@@ -1886,16 +1953,35 @@
             scheduleCheckCodeBlocks();
         }
 
-        if (audVerifyBtn) {
-            audVerifyBtn.addEventListener("click", function () {
-                executeAuditorVerification(true);
-            });
-        }
         if (audScenarioSelect) {
             audScenarioSelect.addEventListener("change", function () {
-                executeAuditorVerification(false);
+                updateAudSnippet();
+                executeAuditorVerification();
             });
         }
+
+        if (audModeSdk && audModeCli) {
+            audModeSdk.addEventListener("click", function () {
+                currentAudMode = "sdk";
+                audModeSdk.classList.add("active");
+                audModeSdk.setAttribute("aria-pressed", "true");
+                audModeCli.classList.remove("active");
+                audModeCli.setAttribute("aria-pressed", "false");
+                updateAudSnippet();
+            });
+            audModeCli.addEventListener("click", function () {
+                currentAudMode = "cli";
+                audModeCli.classList.add("active");
+                audModeCli.setAttribute("aria-pressed", "true");
+                audModeSdk.classList.remove("active");
+                audModeSdk.setAttribute("aria-pressed", "false");
+                updateAudSnippet();
+            });
+        }
+
+        bindCopyButton(audSnippetCopyBtn, function () {
+            return audCodeDisplay ? audCodeDisplay.textContent : "";
+        }, "Copy Code", audMetricBadge);
 
         function switchAudView(view) {
             if (view === "table") {
@@ -1933,119 +2019,14 @@
         // Render default deterministic simulation previews immediately on load
         updateIeSnippet();
         executeIntegrationQuery();
+        updateCdmSnippet();
         executeCdmValidation();
+        updateAudSnippet();
         executeAuditorVerification();
     }
 
-    // -------------------------------------------------------------------------
-    // Keyboard focus management for overflowing preformatted code blocks
-    // -------------------------------------------------------------------------
-    function initAccessibleCodeBlocks() {
-        if (globalThis.__imednetCodeBlocksInitialized) {
-            checkCodeBlocks();
-            return;
-        }
-        globalThis.__imednetCodeBlocksInitialized = true;
-        checkCodeBlocks();
-        window.addEventListener("resize", scheduleCheckCodeBlocks);
-        window.addEventListener("load", scheduleCheckCodeBlocks);
-
-        if (typeof MutationObserver !== "undefined") {
-            const observer = new MutationObserver(function () {
-                scheduleCheckCodeBlocks();
-            });
-            const target = document.body || document.documentElement;
-            if (target) {
-                observer.observe(target, {
-                    attributes: true,
-                    attributeFilter: ["hidden", "class"],
-                    subtree: true
-                });
-            }
-
-            const mermaidObserver = new MutationObserver(function () {
-                scheduleCheckCodeBlocks();
-            });
-            document.querySelectorAll(".mermaid").forEach(function (diagram) {
-                mermaidObserver.observe(diagram, {
-                    childList: true,
-                    subtree: true
-                });
-            });
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Main landmark tabindex & Back-to-Top keyboard focus transfer (WCAG 2.4.7)
-    // -------------------------------------------------------------------------
-    function initMainContentFocus() {
-        const mainContent =
-            typeof document.getElementById === "function"
-                ? document.getElementById("furo-main-content")
-                : null;
-        if (
-            mainContent &&
-            typeof mainContent.hasAttribute === "function" &&
-            !mainContent.hasAttribute("tabindex") &&
-            typeof mainContent.setAttribute === "function"
-        ) {
-            mainContent.setAttribute("tabindex", "-1");
-        }
-
-        if (typeof document.querySelectorAll !== "function") {
-            return;
-        }
-        const backToTopLinks = document.querySelectorAll("a.back-to-top");
-        Array.from(backToTopLinks || []).forEach(function (link) {
-            if (
-                !link ||
-                typeof link.addEventListener !== "function" ||
-                (typeof link.hasAttribute === "function" && link.hasAttribute("data-btt-bound"))
-            ) {
-                return;
-            }
-            if (typeof link.setAttribute === "function") {
-                link.setAttribute("data-btt-bound", "true");
-            }
-            link.addEventListener("click", function (e) {
-                if (e && typeof e.preventDefault === "function") {
-                    e.preventDefault();
-                }
-                const mql =
-                    typeof globalThis.matchMedia === "function"
-                        ? globalThis.matchMedia("(prefers-reduced-motion: reduce)")
-                        : null;
-                const prefersReducedMotion = Boolean(mql && mql.matches);
-                if (typeof globalThis.scrollTo === "function") {
-                    globalThis.scrollTo({
-                        top: 0,
-                        behavior: prefersReducedMotion ? "auto" : "smooth"
-                    });
-                }
-                const target =
-                    typeof document.getElementById === "function"
-                        ? document.getElementById("furo-main-content")
-                        : mainContent;
-                if (target) {
-                    if (
-                        typeof target.hasAttribute === "function" &&
-                        !target.hasAttribute("tabindex") &&
-                        typeof target.setAttribute === "function"
-                    ) {
-                        target.setAttribute("tabindex", "-1");
-                    }
-                    if (typeof target.focus === "function") {
-                        target.focus({ preventScroll: true });
-                    }
-                }
-            });
-        });
-    }
-
     function init() {
-        initMainContentFocus();
         initExplorer();
-        initAccessibleCodeBlocks();
     }
 
     if (document.readyState === "loading") {
