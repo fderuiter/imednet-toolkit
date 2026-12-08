@@ -36,23 +36,103 @@
         return "Scrollable data table";
     }
 
+    function cleanLabelText(text) {
+        if (!text) return "";
+        return text
+            .replace(/\s+/g, " ")
+            .trim()
+            .replace(/\s*[¶#]+$/g, "")
+            .trim();
+    }
+
+    function resolveCodeRegionLabel(block) {
+        if (!block) return "Code snippet";
+        if (typeof block.closest === "function") {
+            const wrapper = block.closest(".literal-block-wrapper");
+            if (wrapper && typeof wrapper.querySelector === "function") {
+                const captionEl = wrapper.querySelector(".code-block-caption");
+                const cleanedCaption = cleanLabelText(captionEl && captionEl.textContent);
+                if (cleanedCaption) {
+                    return cleanedCaption;
+                }
+            }
+        }
+        const section =
+            typeof block.closest === "function" ? block.closest("section") : null;
+        let currentEl = block;
+        while (
+            currentEl &&
+            currentEl !== section &&
+            !/^(SECTION|BODY|HTML)$/i.test(currentEl.tagName || "")
+        ) {
+            let cur = currentEl.previousElementSibling;
+            while (cur) {
+                if (/^H[1-6]$/i.test(cur.tagName || "")) {
+                    const cleanedHeading = cleanLabelText(cur.textContent);
+                    if (cleanedHeading) {
+                        return cleanedHeading + " code snippet";
+                    }
+                }
+                cur = cur.previousElementSibling;
+            }
+            currentEl = currentEl.parentElement;
+        }
+        if (section && typeof section.querySelector === "function") {
+            const heading = section.querySelector("h1, h2, h3, h4, h5, h6");
+            const cleanedSectionHeading = cleanLabelText(heading && heading.textContent);
+            if (cleanedSectionHeading) {
+                return cleanedSectionHeading + " code snippet";
+            }
+        }
+        return "Code snippet";
+    }
+
     function checkCodeBlocks() {
         const blocks = document.querySelectorAll("pre");
+        const usedCodeLabels = new Set();
+        const codeLabelCounts = Object.create(null);
+
+        blocks.forEach(function (block) {
+            const isOverflowing = block.clientWidth > 0 && block.scrollWidth > block.clientWidth;
+            if (isOverflowing && !block.hasAttribute("data-code-region")) {
+                const authorLabel = (block.getAttribute("aria-label") || "").trim();
+                if (authorLabel) {
+                    const authorKey = authorLabel.toLowerCase();
+                    usedCodeLabels.add(authorKey);
+                    codeLabelCounts[authorKey] = (codeLabelCounts[authorKey] || 0) + 1;
+                }
+            }
+        });
+
         blocks.forEach(function (block) {
             const isOverflowing = block.clientWidth > 0 && block.scrollWidth > block.clientWidth;
             if (isOverflowing) {
                 block.setAttribute("tabindex", "0");
                 block.setAttribute("role", "region");
-                if (!block.getAttribute("aria-label")) {
-                    block.setAttribute("aria-label", "Code snippet");
+                const existingLabel = (block.getAttribute("aria-label") || "").trim();
+                if (!existingLabel || block.hasAttribute("data-code-region")) {
+                    const baseLabel = resolveCodeRegionLabel(block);
+                    const baseKey = baseLabel.toLowerCase();
+                    let nextCount = (codeLabelCounts[baseKey] || 0) + 1;
+                    let uniqueLabel =
+                        nextCount === 1 ? baseLabel : baseLabel + " (" + nextCount + ")";
+                    while (usedCodeLabels.has(uniqueLabel.toLowerCase())) {
+                        nextCount += 1;
+                        uniqueLabel = baseLabel + " (" + nextCount + ")";
+                    }
+                    codeLabelCounts[baseKey] = nextCount;
+                    usedCodeLabels.add(uniqueLabel.toLowerCase());
+                    block.setAttribute("aria-label", uniqueLabel);
+                    block.setAttribute("data-code-region", "true");
                 }
             } else {
                 if (block.hasAttribute("tabindex")) {
                     block.removeAttribute("tabindex");
                 }
-                if (block.getAttribute("role") === "region" && block.getAttribute("aria-label") === "Code snippet") {
+                if (block.hasAttribute("data-code-region")) {
                     block.removeAttribute("role");
                     block.removeAttribute("aria-label");
+                    block.removeAttribute("data-code-region");
                 }
             }
         });

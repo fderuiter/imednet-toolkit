@@ -721,7 +721,7 @@ jobs:
           IMEDNET_REQUIRE_PLAYWRIGHT: "1"
           IMEDNET_BUILT_HTML_DIR: docs/_build/html
         run: |
-          uv run --with "playwright==1.65.2" pytest -o addopts="" tests/unit/test_docs_accessibility.py
+          uv run --with "playwright==1.65.2" pytest -o addopts="" tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
           rm -rf reports coverage.xml .coverage* .pytest_cache test-results playwright-report
 
       - name: Assert Clean Working Tree
