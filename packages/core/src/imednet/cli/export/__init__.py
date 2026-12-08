@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,12 +18,13 @@ from ...integrations._record_timestamp_bounds import (
 from ...models.records import Record
 from ...sdk import ImednetSDK
 from ...spi.models import PROFILE_REGISTRY
-from ..decorators import validate_cli_path_segment, with_sdk
+from ..decorators import cli_secret_context, validate_cli_path_segment, with_sdk
 from ..utils import (
     add_no_interactive,
     add_simulation_arg,
     add_study_key_args,
     fetching_status,
+    is_non_interactive,
     load_offline_schema,
     parse_filter_args,
     parse_record_data_filter,
@@ -29,6 +32,59 @@ from ..utils import (
     resolve_study_key,
     simulation_mode_context,
 )
+
+_NEO4J_ENV_VAR = "IMEDNET_NEO4J_PASSWORD"  # pragma: allowlist secret
+_SNOWFLAKE_ENV_VAR = "IMEDNET_SNOWFLAKE_PASSWORD"  # pragma: allowlist secret
+
+
+def _resolve_export_password(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    *,
+    positional_password: str | None,
+    env_var: str,
+    target_label: str,
+) -> str:
+    """Resolve sink password via deprecated positional arg, stdin, env var, or getpass."""
+    use_stdin = bool(getattr(args, "password_stdin", False))
+    if use_stdin and positional_password is not None:
+        parser.error("Cannot combine --password-stdin with a positional password argument.")
+
+    if positional_password is not None:
+        print_error(
+            f"Warning: Passing {target_label} password as a positional CLI argument is deprecated "
+            f"and exposes secrets in process listings; use --password-stdin or {env_var} instead."
+        )
+        return positional_password
+
+    if use_stdin:
+        stdin_pw = sys.stdin.read().rstrip("\r\n")
+        if not stdin_pw:
+            parser.error(
+                f"No password provided on stdin for --password-stdin. "
+                f"Pipe the {target_label} password or set {env_var}."
+            )
+        return stdin_pw
+
+    env_pw = os.environ.get(env_var)
+    if env_pw:
+        return env_pw
+
+    if bool(getattr(args, "no_interactive", False)) or is_non_interactive():
+        parser.error(
+            f"{target_label} password is required in non-interactive mode. "
+            f"Set {env_var} or pass --password-stdin."
+        )
+
+    try:
+        prompted = getpass.getpass(f"{target_label} password: ")
+    except EOFError:
+        prompted = ""
+    if not prompted:
+        parser.error(
+            f"{target_label} password is required. Set {env_var} or pass --password-stdin."
+        )
+    return prompted
 
 
 def _add_export_study_args(parser: argparse.ArgumentParser) -> None:
@@ -951,7 +1007,20 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     _add_export_study_args(n_parser)
     n_parser.add_argument("uri", help="Neo4j URI.")
     n_parser.add_argument("username", help="Neo4j username.")
-    n_parser.add_argument("password", help="Neo4j password.")
+    n_parser.add_argument(
+        "password",
+        nargs="?",
+        default=None,
+        help=(
+            f"Deprecated positional Neo4j password. Prefer --password-stdin or {_NEO4J_ENV_VAR}."
+        ),
+    )
+    n_parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        default=False,
+        help="Read the Neo4j password from stdin.",
+    )
     n_parser.add_argument("--database", default="neo4j", help="Neo4j database name.")
     n_parser.add_argument("--batch-size", type=int, default=500, help="Records per batch.")
     n_parser.add_argument(
@@ -994,14 +1063,33 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             sdk.sinks.export_to_neo4j(study_key, config=cfg)
 
     def _dispatch_neo4j(args: argparse.Namespace) -> None:
+        uri = args.uri
+        username = args.username
+        positional_password: str | None = args.password
+        flag_study = getattr(args, "study_key_flag", None)
+        pos_study = getattr(args, "study_key", None)
+        if flag_study and pos_study and positional_password is None and pos_study != flag_study:
+            uri, username, positional_password = pos_study, args.uri, args.username
+            args.study_key = None
+
         study_key = _resolve_export_study(n_parser, args)
+        password = _resolve_export_password(
+            n_parser,
+            args,
+            positional_password=positional_password,
+            env_var=_NEO4J_ENV_VAR,
+            target_label="Neo4j",
+        )
         stream_kwargs = _extract_streaming_kwargs(args)
-        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+        with (
+            cli_secret_context(password),
+            simulation_mode_context(bool(getattr(args, "simulation", False))),
+        ):
             export_neo4j(
                 study_key=study_key,
-                uri=args.uri,
-                username=args.username,
-                password=args.password,
+                uri=uri,
+                username=username,
+                password=password,
                 database=args.database,
                 batch_size=args.batch_size,
                 merge=args.merge,
@@ -1017,12 +1105,24 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     _add_export_study_args(s_parser)
     s_parser.add_argument("account", help="Snowflake account identifier.")
     s_parser.add_argument("user", help="Snowflake username.")
-    s_parser.add_argument("password", help="Snowflake password.")
     s_parser.add_argument("database", help="Target Snowflake database.")
     s_parser.add_argument("schema", help="Target Snowflake schema.")
     s_parser.add_argument("warehouse", help="Snowflake warehouse.")
     s_parser.add_argument("stage", help="Internal stage name.")
     s_parser.add_argument("table", help="Target table name.")
+    s_parser.add_argument(
+        "_legacy_table",
+        nargs="?",
+        default=None,
+        metavar="table",
+        help=argparse.SUPPRESS,
+    )
+    s_parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        default=False,
+        help="Read the Snowflake password from stdin.",
+    )
     s_parser.add_argument("--stage-prefix", default="imednet", help="Path prefix in stage.")
     s_parser.add_argument(
         "--local-staging-dir",
@@ -1092,24 +1192,58 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             sdk.sinks.export_to_snowflake(study_key, config=cfg)
 
     def _dispatch_snowflake(args: argparse.Namespace) -> None:
+        account = args.account
+        user = args.user
+        positional_password: str | None = None
+        database = args.database
+        schema = args.schema
+        warehouse = args.warehouse
+        stage = args.stage
+        table = args.table
+        legacy_table: str | None = getattr(args, "_legacy_table", None)
+        flag_study = getattr(args, "study_key_flag", None)
+        pos_study = getattr(args, "study_key", None)
+        if legacy_table is not None:
+            positional_password = args.database
+            database = args.schema
+            schema = args.warehouse
+            warehouse = args.stage
+            stage = args.table
+            table = legacy_table
+        elif flag_study and pos_study and pos_study != flag_study:
+            account = pos_study
+            user = args.account
+            positional_password = args.user
+            args.study_key = None
+
         study_key = _resolve_export_study(s_parser, args)
+        password = _resolve_export_password(
+            s_parser,
+            args,
+            positional_password=positional_password,
+            env_var=_SNOWFLAKE_ENV_VAR,
+            target_label="Snowflake",
+        )
         stream_kwargs = _extract_streaming_kwargs(args)
         validation_schema = stream_kwargs.pop("schema", None)
         if validation_schema is not None:
             extra_opts = dict(stream_kwargs.pop("extra", None) or {})
             extra_opts["validation_schema"] = validation_schema
             stream_kwargs["extra"] = extra_opts
-        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+        with (
+            cli_secret_context(password),
+            simulation_mode_context(bool(getattr(args, "simulation", False))),
+        ):
             export_snowflake(
                 study_key=study_key,
-                account=args.account,
-                user=args.user,
-                password=args.password,
-                database=args.database,
-                schema=args.schema,
-                warehouse=args.warehouse,
-                stage=args.stage,
-                table=args.table,
+                account=account,
+                user=user,
+                password=password,
+                database=database,
+                schema=schema,
+                warehouse=warehouse,
+                stage=stage,
+                table=table,
                 stage_prefix=args.stage_prefix,
                 local_staging_dir=args.local_staging_dir,
                 manifest_path=args.manifest_path,

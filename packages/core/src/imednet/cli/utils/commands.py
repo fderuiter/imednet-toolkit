@@ -12,6 +12,7 @@ from imednet.cli.decorators import validate_cli_path_segment, with_sdk
 
 from .args import (
     add_list_query_args,
+    add_mask_phi_arg,
     add_no_interactive,
     add_output_format,
     add_simulation_arg,
@@ -213,13 +214,7 @@ def register_list_command(
     add_output_format(list_parser, allow_csv=True)
     add_no_interactive(list_parser)
     add_simulation_arg(list_parser)
-    list_parser.add_argument(
-        "--mask-phi",
-        dest="mask_phi",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Mask sensitive clinical PHI fields with ***MASKED*** (default: enabled).",
-    )
+    add_mask_phi_arg(list_parser)
 
     def _add_export_args(target_parser: argparse.ArgumentParser) -> None:
         if export_filename_prefix is None:

@@ -39,6 +39,7 @@ from textual.widgets import (
     TabPane,
 )
 
+from imednet.spi.cli import mask_cli_models, resolve_cli_sensitivity_registry
 from imednet.spi.constants import DEFAULT_BASE_URL, MAX_PAGE_SIZE
 from imednet.spi.errors import NotFoundError
 from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -349,20 +350,73 @@ def _extract_subject_status(sub: object) -> str:
     return "-"
 
 
-def _format_subject_row(sub: object) -> tuple[Text, Text, Text, Text]:
+def _format_masked_attr(
+    obj: object,
+    attrs: Sequence[str],
+    *,
+    registry: SensitivityRegistry | None,
+    mask_phi: bool,
+    fallback: str,
+) -> str:
+    """Extract a scalar display value from ``obj``, applying PHI masking and secret redaction."""
+    for attr in attrs:
+        raw_val = _clean_scalar(_get_configured_attr(obj, attr))
+        if raw_val is None:
+            continue
+        if (
+            mask_phi
+            and registry is not None
+            and not registry.is_exempt(attr)
+            and registry.is_sensitive(attr)
+        ):
+            return "***MASKED***"
+        if registry is not None:
+            return _sanitize_text(raw_val, registry=registry)
+        return raw_val
+    return fallback
+
+
+def _format_subject_row(
+    sub: object,
+    *,
+    registry: SensitivityRegistry | None = None,
+    mask_phi: bool = False,
+) -> tuple[Text, Text, Text, Text]:
     """Format a subject record into literal Rich ``Text`` cells for ``SubjectTable``."""
-    sub_label = (
-        _clean_scalar(_get_configured_attr(sub, "subject_key"))
-        or _clean_scalar(_get_configured_attr(sub, "subject_id"))
-        or "-"
+    sub_label = _format_masked_attr(
+        sub,
+        ("subject_key", "subject_id"),
+        registry=registry,
+        mask_phi=mask_phi,
+        fallback="-",
     )
-    site_label = (
-        _clean_scalar(_get_configured_attr(sub, "site_name"))
-        or _clean_scalar(_get_configured_attr(sub, "site_id"))
-        or "-"
+    site_label = _format_masked_attr(
+        sub,
+        ("site_name", "site_id"),
+        registry=registry,
+        mask_phi=mask_phi,
+        fallback="-",
     )
     status_str = _extract_subject_status(sub)
-    created_str = _clean_scalar(_get_configured_attr(sub, "date_created")) or "-"
+    if (
+        mask_phi
+        and registry is not None
+        and status_str != "-"
+        and any(
+            not registry.is_exempt(attr) and registry.is_sensitive(attr)
+            for attr in ("subject_status", "status", "effective_status")
+        )
+    ):
+        status_str = "***MASKED***"
+    elif registry is not None and status_str != "-":
+        status_str = _sanitize_text(status_str, registry=registry)
+    created_str = _format_masked_attr(
+        sub,
+        ("date_created",),
+        registry=registry,
+        mask_phi=mask_phi,
+        fallback="-",
+    )
     return (Text(sub_label), Text(site_label), Text(status_str), Text(created_str))
 
 
@@ -558,6 +612,8 @@ class StudyList(ListView):
         sdk: ImednetFacade | AsyncImednetFacade,
         *,
         preferred_study_key: str | None = None,
+        phi_cache: _StudyPhiRegistryCache | None = None,
+        mask_phi: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialize the StudyList widget.
@@ -565,11 +621,15 @@ class StudyList(ListView):
         Args:
             sdk: Active iMednet SDK facade instance.
             preferred_study_key: Optional study key to highlight when initially loaded.
+            phi_cache: Optional shared per-study ``SensitivityRegistry`` cache.
+            mask_phi: When True, mask default and Study-configured PHI values.
             **kwargs: Additional widget arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
         self.preferred_study_key = preferred_study_key
+        self._phi_cache = phi_cache if phi_cache is not None else _StudyPhiRegistryCache(sdk)
+        self.mask_phi = bool(mask_phi)
         self.loaded = False
         self.truncated = False
         self.status_notice = ""
@@ -626,13 +686,29 @@ class StudyList(ListView):
             used_ids: set[str] = set()
             items: list[ListItem] = []
             study_map: dict[str, tuple[str, str]] = {}
+            secrets_only_reg = resolve_cli_sensitivity_registry(mask_phi=False)
             for study in studies:
-                name = (
-                    _clean_scalar(getattr(study, "study_name", None))
-                    or _clean_scalar(getattr(study, "name", None))
-                    or "Unknown Study"
-                )
                 key = _clean_scalar(getattr(study, "study_key", None)) or "no-key"
+                eff_study_key = key if key != "no-key" else None
+                reg = (
+                    self._phi_cache.registry_for(eff_study_key)
+                    if self.mask_phi
+                    else secrets_only_reg
+                )
+                masked_study = mask_cli_models(
+                    [study],
+                    study_key=eff_study_key,
+                    mask_phi=self.mask_phi,
+                    sdk=self.sdk,
+                    custom_phi_fields=reg.snapshot()[0] if self.mask_phi else None,
+                )[0]
+                name = _format_masked_attr(
+                    masked_study,
+                    ("study_name", "name"),
+                    registry=reg,
+                    mask_phi=self.mask_phi,
+                    fallback="Unknown Study",
+                )
                 item_id = _sanitize_dom_id("study", key, used_ids)
                 study_map[item_id] = (key, name)
                 items.append(ListItem(Label(f"{name} ({key})", markup=False), id=item_id))
@@ -679,7 +755,11 @@ class StudyList(ListView):
             _sync_widget_truncation(self, len(items), truncated)
         except Exception as e:
             if request_id == self._request_id:
-                reg = _resolve_widget_phi_registry(self)
+                reg = _resolve_widget_phi_registry(self) or (
+                    self._phi_cache.registry_for(None)
+                    if self.mask_phi
+                    else resolve_cli_sensitivity_registry(mask_phi=False)
+                )
                 sanitized_err = _sanitize_text(e, registry=reg)
                 self.pane_state = "error"
                 self.error_message = f"Error loading Studies — Press 'r' to retry: {sanitized_err}"
@@ -734,15 +814,26 @@ class SiteList(ListView):
             self.site_name = site_name
             super().__init__()
 
-    def __init__(self, sdk: ImednetFacade | AsyncImednetFacade, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        phi_cache: _StudyPhiRegistryCache | None = None,
+        mask_phi: bool = True,
+        **kwargs: Any,
+    ) -> None:
         """Initialize the SiteList widget.
 
         Args:
             sdk: Active iMednet SDK facade instance.
+            phi_cache: Optional shared per-study ``SensitivityRegistry`` cache.
+            mask_phi: When True, mask default and Study-configured PHI values.
             **kwargs: Additional widget arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
+        self._phi_cache = phi_cache if phi_cache is not None else _StudyPhiRegistryCache(sdk)
+        self.mask_phi = bool(mask_phi)
         self.current_study_key: str | None = None
         self.active_site_id: str | None = None
         self.truncated = False
@@ -752,13 +843,21 @@ class SiteList(ListView):
         self.item_count: int = 0
         self.study_not_found: bool = False
         self._site_items: dict[str, tuple[str, str]] = {}
+        self._site_display_ids: dict[str, str] = {}
         self._request_id = 0
 
-    def _format_site_label(self, site_id: str, site_name: str) -> str:
+    def _format_site_label(
+        self,
+        site_id: str,
+        site_name: str,
+        *,
+        display_site_id: str | None = None,
+    ) -> str:
         """Format a Site row label with an explicit marker when filtered."""
+        shown_id = display_site_id if display_site_id is not None else site_id
         if self.active_site_id is not None and site_id == self.active_site_id:
-            return f"[Filter] {site_name} ({site_id})"
-        return f"{site_name} ({site_id})"
+            return f"[Filter] {site_name} ({shown_id})"
+        return f"{site_name} ({shown_id})"
 
     def set_active_site(self, site_id: str | None) -> None:
         """Mark or clear the active Site filter badge across rendered Site items."""
@@ -773,7 +872,13 @@ class SiteList(ListView):
             is_active = site_id is not None and item_site_id == site_id
             child.set_class(is_active, "active-site-filter")
             with contextlib.suppress(Exception):
-                child.query_one(Label).update(self._format_site_label(item_site_id, item_site_name))
+                child.query_one(Label).update(
+                    self._format_site_label(
+                        item_site_id,
+                        item_site_name,
+                        display_site_id=self._site_display_ids.get(child.id),
+                    )
+                )
 
     async def load_sites(self, study_key: str, *, load_all: bool = False) -> None:
         """Fetch and populate site items for a given study key.
@@ -800,6 +905,7 @@ class SiteList(ListView):
                 if request_id != self._request_id or self.current_study_key != study_key:
                     return
                 self._site_items.clear()
+                self._site_display_ids.clear()
 
             sites, truncated = await _fetch_bounded_facade_items(
                 self.sdk,
@@ -810,25 +916,57 @@ class SiteList(ListView):
             if request_id != self._request_id or self.current_study_key != study_key:
                 return
 
+            reg = (
+                self._phi_cache.registry_for(study_key)
+                if self.mask_phi
+                else resolve_cli_sensitivity_registry(mask_phi=False)
+            )
+            masked_sites = mask_cli_models(
+                sites,
+                study_key=study_key,
+                mask_phi=self.mask_phi,
+                sdk=self.sdk,
+                custom_phi_fields=reg.snapshot()[0] if self.mask_phi else None,
+            )
+
             used_ids: set[str] = set()
             items: list[ListItem] = []
             site_map: dict[str, tuple[str, str]] = {}
-            for site in sites:
-                raw_site_id = getattr(site, "site_id", None)
+            site_display_ids: dict[str, str] = {}
+            for raw_site, site in zip(sites, masked_sites, strict=False):
+                raw_site_id = getattr(raw_site, "site_id", None)
                 cleaned_site_id = _clean_scalar(raw_site_id) if raw_site_id is not None else None
                 site_id = cleaned_site_id if cleaned_site_id is not None else "no-id"
-                name = _clean_scalar(getattr(site, "site_name", None)) or "Unknown Site"
+                display_site_id = _format_masked_attr(
+                    site,
+                    ("site_id",),
+                    registry=reg,
+                    mask_phi=self.mask_phi,
+                    fallback="no-id",
+                )
+                name = _format_masked_attr(
+                    site,
+                    ("site_name",),
+                    registry=reg,
+                    mask_phi=self.mask_phi,
+                    fallback="Unknown Site",
+                )
                 item_id = _sanitize_dom_id("site", site_id, used_ids)
                 site_map[item_id] = (site_id, name)
+                site_display_ids[item_id] = display_site_id
                 is_active = self.active_site_id is not None and site_id == self.active_site_id
                 item = ListItem(
-                    Label(self._format_site_label(site_id, name), markup=False),
+                    Label(
+                        self._format_site_label(site_id, name, display_site_id=display_site_id),
+                        markup=False,
+                    ),
                     id=item_id,
                     classes="active-site-filter" if is_active else "",
                 )
                 items.append(item)
 
             self._site_items = site_map
+            self._site_display_ids = site_display_ids
             if self.is_attached:
                 if self.children:
                     await self.clear()
@@ -863,7 +1001,11 @@ class SiteList(ListView):
                     screen_obj.sync_study_missing_state(study_key)
         except Exception as e:
             if request_id == self._request_id and self.current_study_key == study_key:
-                reg = _resolve_widget_phi_registry(self)
+                reg = _resolve_widget_phi_registry(self) or (
+                    self._phi_cache.registry_for(study_key)
+                    if self.mask_phi
+                    else resolve_cli_sensitivity_registry(mask_phi=False)
+                )
                 sanitized_err = _sanitize_text(e, registry=reg)
                 safe_study = _sanitize_text(study_key, registry=reg)
                 self.pane_state = "error"
@@ -911,15 +1053,26 @@ class SiteList(ListView):
 class SubjectTable(DataTable[Text]):
     """Interactive table displaying subjects."""
 
-    def __init__(self, sdk: ImednetFacade | AsyncImednetFacade, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        phi_cache: _StudyPhiRegistryCache | None = None,
+        mask_phi: bool = True,
+        **kwargs: Any,
+    ) -> None:
         """Initialize the SubjectTable widget.
 
         Args:
             sdk: Active iMednet SDK facade instance.
+            phi_cache: Optional shared per-study ``SensitivityRegistry`` cache.
+            mask_phi: When True, mask default and Study-configured PHI values.
             **kwargs: Additional widget arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
+        self._phi_cache = phi_cache if phi_cache is not None else _StudyPhiRegistryCache(sdk)
+        self.mask_phi = bool(mask_phi)
         self.cursor_type = "row"
         self.current_study_key: str | None = None
         self.current_site_id: str | None = None
@@ -981,7 +1134,22 @@ class SubjectTable(DataTable[Text]):
             ):
                 return
 
-            rows = [_format_subject_row(sub) for sub in subjects]
+            reg = (
+                self._phi_cache.registry_for(study_key)
+                if self.mask_phi
+                else resolve_cli_sensitivity_registry(mask_phi=False)
+            )
+            masked_subjects = mask_cli_models(
+                subjects,
+                study_key=study_key,
+                mask_phi=self.mask_phi,
+                sdk=self.sdk,
+                custom_phi_fields=reg.snapshot()[0] if self.mask_phi else None,
+            )
+            rows = [
+                _format_subject_row(sub, registry=reg, mask_phi=self.mask_phi)
+                for sub in masked_subjects
+            ]
             if self.is_mounted:
                 self.clear()
             self.add_rows(rows)
@@ -1007,7 +1175,11 @@ class SubjectTable(DataTable[Text]):
                 and self.current_study_key == study_key
                 and self.current_site_id == site_id
             ):
-                reg = _resolve_widget_phi_registry(self)
+                reg = _resolve_widget_phi_registry(self) or (
+                    self._phi_cache.registry_for(study_key)
+                    if self.mask_phi
+                    else resolve_cli_sensitivity_registry(mask_phi=False)
+                )
                 sanitized_err = _sanitize_text(e, registry=reg)
                 safe_study = _sanitize_text(study_key, registry=reg)
                 self.pane_state = "error"
@@ -1477,6 +1649,7 @@ class JobMonitor(Container):
         *,
         max_concurrency: int = MAX_CONCURRENT_POLLS,
         phi_cache: _StudyPhiRegistryCache | None = None,
+        mask_phi: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialize the JobMonitor widget.
@@ -1485,12 +1658,14 @@ class JobMonitor(Container):
             sdk: Active iMednet SDK facade instance.
             max_concurrency: Maximum number of concurrent status polling requests.
             phi_cache: Optional shared per-study ``SensitivityRegistry`` cache.
+            mask_phi: When True, mask default and Study-configured PHI values.
             **kwargs: Additional widget arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
         self.max_concurrency = max_concurrency
         self._phi_cache = phi_cache if phi_cache is not None else _StudyPhiRegistryCache(sdk)
+        self.mask_phi = bool(mask_phi)
         self._semaphore: asyncio.Semaphore | None = None
         self.timer: Timer | None = None
         self._polling_active = False
@@ -1507,6 +1682,8 @@ class JobMonitor(Container):
 
     def _active_registry(self, study_key: str | None = None) -> SensitivityRegistry:
         """Return the isolated ``SensitivityRegistry`` for ``study_key`` or active study."""
+        if not self.mask_phi:
+            return resolve_cli_sensitivity_registry(mask_phi=False)
         target = study_key if study_key is not None else self.current_study_key
         return self._phi_cache.registry_for(target)
 
@@ -3083,6 +3260,7 @@ class DashboardScreen(Screen[None]):
         *,
         initial_study_key: str | None = None,
         initial_batch_ids: Sequence[str] | None = None,
+        mask_phi: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialize the DashboardScreen.
@@ -3091,10 +3269,12 @@ class DashboardScreen(Screen[None]):
             sdk: Active iMednet SDK facade instance.
             initial_study_key: Optional initial study key to select upon mount.
             initial_batch_ids: Optional initial batch IDs to register upon mount.
+            mask_phi: When True, mask default and Study-configured PHI values across panes.
             **kwargs: Additional screen arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
+        self.mask_phi = bool(mask_phi)
         self._phi_cache = _StudyPhiRegistryCache(sdk)
         self.log_viewer = LogViewer(registry_resolver=self.active_phi_registry)
         self.initial_study_key = (
@@ -3123,6 +3303,8 @@ class DashboardScreen(Screen[None]):
 
     def active_phi_registry(self) -> SensitivityRegistry:
         """Resolve the isolated ``SensitivityRegistry`` for the active study."""
+        if not self.mask_phi:
+            return resolve_cli_sensitivity_registry(mask_phi=False)
         study_key = self.selected_study_key
         if not study_key and self._is_app_thread():
             with contextlib.suppress(Exception):
@@ -3145,7 +3327,13 @@ class DashboardScreen(Screen[None]):
         yield Static("", id="truncation-notice", markup=False)
         studies_box = Container(
             Static("", id="studies-placeholder", classes="pane-placeholder", markup=False),
-            StudyList(self.sdk, preferred_study_key=self.initial_study_key, id="study_list"),
+            StudyList(
+                self.sdk,
+                preferred_study_key=self.initial_study_key,
+                phi_cache=self._phi_cache,
+                mask_phi=self.mask_phi,
+                id="study_list",
+            ),
             id="studies-box",
         )
         studies_box.border_title = "Studies"
@@ -3156,7 +3344,12 @@ class DashboardScreen(Screen[None]):
                 classes="pane-placeholder visible",
                 markup=False,
             ),
-            SiteList(self.sdk, id="site_list"),
+            SiteList(
+                self.sdk,
+                phi_cache=self._phi_cache,
+                mask_phi=self.mask_phi,
+                id="site_list",
+            ),
             id="sites-box",
         )
         sites_box.border_title = "Sites"
@@ -3167,7 +3360,12 @@ class DashboardScreen(Screen[None]):
                 classes="pane-placeholder visible",
                 markup=False,
             ),
-            SubjectTable(self.sdk, id="subject_table"),
+            SubjectTable(
+                self.sdk,
+                phi_cache=self._phi_cache,
+                mask_phi=self.mask_phi,
+                id="subject_table",
+            ),
             id="subjects-box",
         )
         subjects_box.border_title = "Subjects"
@@ -3179,7 +3377,12 @@ class DashboardScreen(Screen[None]):
 
             with TabbedContent(id="bottom-pane"):
                 with TabPane("Jobs", id="jobs-tab"):
-                    yield JobMonitor(self.sdk, phi_cache=self._phi_cache, id="job_monitor")
+                    yield JobMonitor(
+                        self.sdk,
+                        phi_cache=self._phi_cache,
+                        mask_phi=self.mask_phi,
+                        id="job_monitor",
+                    )
                 with TabPane("Logs", id="logs-tab"):
                     yield self.log_viewer
         yield Footer(compact=True)
@@ -3687,6 +3890,7 @@ class ImednetTuiApp(App[None]):
         high_contrast: bool | None = None,
         study_key: str | None = None,
         batch_ids: Sequence[str] | None = None,
+        mask_phi: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialize the iMednet TUI application.
@@ -3697,12 +3901,14 @@ class ImednetTuiApp(App[None]):
                 ``IMEDNET_HIGH_CONTRAST=1`` from ``os.environ`` without modifying it.
             study_key: Optional initial study key to select on launch.
             batch_ids: Optional initial batch IDs to register in the Jobs tab.
+            mask_phi: When True, mask default and Study-configured PHI across dashboard panes.
             **kwargs: Additional application arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
         self.initial_study_key = study_key.strip() if study_key and study_key.strip() else None
         self.initial_batch_ids = _normalize_batch_ids(batch_ids)
+        self.mask_phi = bool(mask_phi)
         self.high_contrast_enabled = (
             bool(high_contrast)
             if high_contrast is not None
@@ -3762,6 +3968,7 @@ class ImednetTuiApp(App[None]):
             self.sdk,
             initial_study_key=self.initial_study_key,
             initial_batch_ids=self.initial_batch_ids,
+            mask_phi=self.mask_phi,
         )
         if self.high_contrast_enabled:
             self.add_class("high-contrast")
@@ -3855,6 +4062,7 @@ def run_tui(
     high_contrast: bool | None = None,
     study_key: str | None = None,
     batch_ids: Sequence[str] | None = None,
+    mask_phi: bool = True,
 ) -> None:
     """Run the TUI application.
 
@@ -3864,6 +4072,7 @@ def run_tui(
         high_contrast: Optional explicit high-contrast mode flag.
         study_key: Optional initial study key to select on launch.
         batch_ids: Optional initial batch IDs to track in the Jobs tab.
+        mask_phi: When True, mask default and Study-configured PHI across dashboard panes.
 
     Raises:
         RuntimeError: If stdin or stdout is not connected to an interactive TTY and force is False.
@@ -3875,5 +4084,6 @@ def run_tui(
         high_contrast=high_contrast,
         study_key=study_key,
         batch_ids=batch_ids,
+        mask_phi=mask_phi,
     )
     app.run()

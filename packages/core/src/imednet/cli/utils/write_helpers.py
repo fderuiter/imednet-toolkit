@@ -817,8 +817,8 @@ def _sanitize_job_for_cli(
     registry: SensitivityRegistry | None = None,
 ) -> Job:
     """Return a copy of ``job`` sanitized for secrets and study-scoped PHI."""
-    sanitized = sanitize_job_diagnostics(job)
     reg = registry if registry is not None else _resolve_cli_study_registry(study_key)
+    sanitized = sanitize_job_diagnostics(job, study_key=study_key, registry=reg)
     if isinstance(sanitized, JobStatus) and reg is not None:
         updates: dict[str, Any] = {}
         if sanitized.results is not None:
@@ -975,11 +975,12 @@ def format_bounded_record_error_lines(
     *,
     study_key: str | None = None,
     max_lines: int = MAX_DISPLAYED_RECORD_ERRORS,
+    registry: SensitivityRegistry | None = None,
 ) -> list[str]:
     """Format PHI-sanitized per-record error items bounded to ``max_lines`` plus overflow count."""
     if not record_errors:
         return []
-    reg = _resolve_cli_study_registry(study_key)
+    reg = registry if registry is not None else _resolve_cli_study_registry(study_key)
     formatted: list[str] = []
     for idx, raw_item in enumerate(record_errors, start=1):
         if raw_item is None:

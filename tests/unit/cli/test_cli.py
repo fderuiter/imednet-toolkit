@@ -2511,3 +2511,102 @@ def test_jobs_wait_resolve_results_json_and_table_modes_on_failure_and_timeout(
     for leaked in ("123-45-6789", "sk-cli-secret", "pat@example.com"):
         assert leaked not in res_table.stderr
         assert leaked not in res_table.stdout
+
+
+def test_jobs_status_and_wait_mask_phi_by_default_and_honor_no_mask_phi(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """jobs status and jobs wait scrub PHI regardless of --resolve-results, honor --no-mask-phi, and always redact secrets."""
+    from imednet.models.study_config import StudyConfiguration
+
+    study_cfg = StudyConfiguration(study_key="STUDY-JOB-PHI", phi_fields=["SITE_MRN"])
+    monkeypatch.setattr(
+        "imednet.cli.utils.export.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "STUDY-JOB-PHI" else None,
+    )
+
+    job = JobStatus(
+        batchId="B-PHI-1",
+        jobId="J-PHI-1",
+        state="COMPLETED",
+        results=[
+            {
+                "subjectKey": "SUBJ-01",
+                "email": "jane.doe@example.com",
+                "SITE_MRN": "MRN-884422",
+                "api_key": "sk-job-secret-token",  # pragma: allowlist secret
+            }
+        ],
+        resultError=(
+            "Warn email=jane.doe@example.com SITE_MRN=MRN-884422 "
+            "token=tok-job-secret-val"  # pragma: allowlist secret
+        ),
+    )
+    sdk.get_job.return_value = job
+    sdk.poll_job.return_value = job
+
+    # 1. jobs status --format json masks PHI + secrets by default
+    res_status_masked = runner.invoke(
+        cli.app, ["jobs", "status", "STUDY-JOB-PHI", "B-PHI-1", "--format", "json"]
+    )
+    assert res_status_masked.exit_code == 0, res_status_masked.output
+    assert "jane.doe@example.com" not in res_status_masked.stdout
+    assert "MRN-884422" not in res_status_masked.stdout
+    assert "sk-job-secret-token" not in res_status_masked.stdout  # pragma: allowlist secret
+    assert "tok-job-secret-val" not in res_status_masked.stdout  # pragma: allowlist secret
+    assert "***MASKED***" in res_status_masked.stdout
+    assert "SUBJ-01" in res_status_masked.stdout
+
+    # 2. jobs status --no-mask-phi --format json restores PHI while keeping secret redaction active
+    res_status_unmasked = runner.invoke(
+        cli.app,
+        ["jobs", "status", "STUDY-JOB-PHI", "B-PHI-1", "--no-mask-phi", "--format", "json"],
+    )
+    assert res_status_unmasked.exit_code == 0, res_status_unmasked.output
+    assert "jane.doe@example.com" in res_status_unmasked.stdout
+    assert "MRN-884422" in res_status_unmasked.stdout
+    assert "sk-job-secret-token" not in res_status_unmasked.stdout  # pragma: allowlist secret
+    assert "tok-job-secret-val" not in res_status_unmasked.stdout  # pragma: allowlist secret
+
+    # 3. jobs wait WITHOUT --resolve-results still sanitizes JobStatus diagnostics by default
+    res_wait_masked = runner.invoke(
+        cli.app, ["jobs", "wait", "STUDY-JOB-PHI", "B-PHI-1", "--format", "json"]
+    )
+    assert res_wait_masked.exit_code == 0, res_wait_masked.output
+    assert "jane.doe@example.com" not in res_wait_masked.stdout
+    assert "MRN-884422" not in res_wait_masked.stdout
+    assert "sk-job-secret-token" not in res_wait_masked.stdout  # pragma: allowlist secret
+    assert "tok-job-secret-val" not in res_wait_masked.stdout  # pragma: allowlist secret
+
+    # 4. jobs wait WITHOUT --resolve-results honors --no-mask-phi while redacting secrets
+    res_wait_unmasked = runner.invoke(
+        cli.app,
+        ["jobs", "wait", "STUDY-JOB-PHI", "B-PHI-1", "--no-mask-phi", "--format", "json"],
+    )
+    assert res_wait_unmasked.exit_code == 0, res_wait_unmasked.output
+    assert "jane.doe@example.com" in res_wait_unmasked.stdout
+    assert "MRN-884422" in res_wait_unmasked.stdout
+    assert "sk-job-secret-token" not in res_wait_unmasked.stdout  # pragma: allowlist secret
+    assert "tok-job-secret-val" not in res_wait_unmasked.stdout  # pragma: allowlist secret
+
+    # 5. jobs wait WITH --resolve-results also accepts --mask-phi and --no-mask-phi
+    res_wait_res_unmasked = runner.invoke(
+        cli.app,
+        [
+            "jobs",
+            "wait",
+            "STUDY-JOB-PHI",
+            "B-PHI-1",
+            "--resolve-results",
+            "--no-mask-phi",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_wait_res_unmasked.exit_code == 0, res_wait_res_unmasked.output
+    assert "jane.doe@example.com" in res_wait_res_unmasked.stdout
+    assert "MRN-884422" in res_wait_res_unmasked.stdout
+    assert "sk-job-secret-token" not in res_wait_res_unmasked.stdout  # pragma: allowlist secret
+    assert "tok-job-secret-val" not in res_wait_res_unmasked.stdout  # pragma: allowlist secret

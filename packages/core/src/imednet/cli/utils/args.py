@@ -121,7 +121,13 @@ def _contains_study_key_filter(parsed: dict[str, Any]) -> bool:
 def _sanitize_cli_arg_error(msg: str) -> str:
     """Mask inline clinical PHI and redact standalone credential tokens in CLI arg errors."""
     redacted = msg
-    for env_var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+    for env_var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_NEO4J_PASSWORD",
+        "IMEDNET_SNOWFLAKE_PASSWORD",
+    ):
         val = os.environ.get(env_var)
         if val:
             for candidate in (val, val.strip()):
@@ -430,6 +436,23 @@ def add_no_interactive(parser: argparse.ArgumentParser, *, suppress_default: boo
     if suppress_default:
         kwargs["default"] = argparse.SUPPRESS
     parser.add_argument("--no-interactive", **kwargs)
+
+
+def add_mask_phi_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    help: str | None = None,
+) -> None:
+    """Add ``--mask-phi`` / ``--no-mask-phi`` option defaulting to enabled PHI masking."""
+    if "--mask-phi" in parser._option_string_actions:
+        return
+    parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=help or "Mask sensitive clinical PHI fields with ***MASKED*** (default: enabled).",
+    )
 
 
 def add_output_format(
