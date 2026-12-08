@@ -194,3 +194,74 @@ def test_validate_transition_enforces_rules_and_raises() -> None:
 
     with pytest.raises(ValueError, match="Invalid to_status: INVALID"):
         validate_transition(TriageStatus.RESOLVED, "INVALID")
+
+
+def test_triage_models_support_clinical_context_and_camel_case_aliases() -> None:
+    """Verify camelCase aliases, populate_by_name, and optional clinical Query context fields."""
+    item = TriageItem.model_validate(
+        {
+            "itemId": "DEMO-STUDY:701",
+            "studyKey": "DEMO-STUDY",
+            "status": "NEW",
+            "severity": "medium",
+            "subjectKey": "SUBJ-001",
+            "recordId": 601,
+            "variable": "V_AGE",
+            "queryType": "record",
+            "description": "Please verify demographic details.",
+            "annotations": [
+                {
+                    "annotationId": "comment-1",
+                    "userId": "verifier",
+                    "comment": "Initial check required",
+                    "timestamp": "2026-01-12T10:00:00Z",
+                }
+            ],
+            "history": [
+                {
+                    "transitionId": "tr-1",
+                    "fromStatus": "NEW",
+                    "toStatus": "UNDER_REVIEW",
+                    "userId": "cdm_reviewer_1",
+                    "comment": "Opened review",
+                    "timestamp": "2026-01-12T11:00:00Z",
+                }
+            ],
+        }
+    )
+
+    assert item.item_id == "DEMO-STUDY:701"
+    assert item.study_key == "DEMO-STUDY"
+    assert item.subject_key == "SUBJ-001"
+    assert item.record_id == 601
+    assert item.variable == "V_AGE"
+    assert item.query_type == "record"
+    assert item.description == "Please verify demographic details."
+
+    dumped = item.model_dump(mode="json", by_alias=True)
+    assert dumped["itemId"] == "DEMO-STUDY:701"
+    assert dumped["studyKey"] == "DEMO-STUDY"
+    assert dumped["subjectKey"] == "SUBJ-001"
+    assert dumped["recordId"] == 601
+    assert dumped["variable"] == "V_AGE"
+    assert dumped["queryType"] == "record"
+    assert dumped["description"] == "Please verify demographic details."
+    assert dumped["annotations"][0]["annotationId"] == "comment-1"
+    assert dumped["annotations"][0]["userId"] == "verifier"
+    assert dumped["history"][0]["transitionId"] == "tr-1"
+    assert dumped["history"][0]["fromStatus"] == "NEW"
+    assert dumped["history"][0]["toStatus"] == "UNDER_REVIEW"
+    assert dumped["history"][0]["userId"] == "cdm_reviewer_1"
+
+    # Backward compatibility: Record triage items omitting clinical Query attributes still validate
+    record_item = TriageItem(
+        item_id="REC-101",
+        study_key="STUDY",
+        status=TriageStatus.NEW,
+        severity="high",
+    )
+    assert record_item.subject_key is None
+    assert record_item.record_id is None
+    assert record_item.variable is None
+    assert record_item.query_type is None
+    assert record_item.description is None

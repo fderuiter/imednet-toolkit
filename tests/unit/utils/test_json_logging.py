@@ -75,7 +75,7 @@ def test_configure_json_logging_uses_jsonlogger_import(monkeypatch, caplog):
 
 
 def test_configure_json_logging_falls_back_when_dependency_missing(monkeypatch, capsys):
-    """Test fallback StreamHandler configuration when python-json-logger is absent."""
+    """Test stdlib JSON formatter fallback when python-json-logger is absent."""
     for name in (
         "pythonjsonlogger",
         "pythonjsonlogger.json",
@@ -90,10 +90,41 @@ def test_configure_json_logging_falls_back_when_dependency_missing(monkeypatch, 
     try:
         json_logging.configure_json_logging(level=logging.WARNING)
         captured = capsys.readouterr()
-        assert "python-json-logger not installed" in captured.err
+        assert captured.err == ""
         assert root.level == logging.WARNING
         assert len(root.handlers) == 1
-        assert isinstance(root.handlers[0], logging.StreamHandler)
+        handler = root.handlers[0]
+        assert isinstance(handler, logging.StreamHandler)
+        record = logging.LogRecord(
+            name="imednet.test",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="hello %s",
+            args=("world",),
+            exc_info=None,
+        )
+        payload = json.loads(handler.format(record))
+        assert payload == {
+            "levelname": "WARNING",
+            "name": "imednet.test",
+            "message": "hello world",
+        }
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            err_record = logging.LogRecord(
+                name="imednet.test",
+                level=logging.ERROR,
+                pathname=__file__,
+                lineno=2,
+                msg="failed",
+                args=(),
+                exc_info=sys.exc_info(),
+            )
+        err_payload = json.loads(handler.format(err_record))
+        assert err_payload["message"] == "failed"
+        assert "RuntimeError: boom" in err_payload["exc_info"]
     finally:
         root.handlers = old_handlers
         root.setLevel(old_level)

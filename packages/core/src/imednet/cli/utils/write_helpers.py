@@ -1113,6 +1113,23 @@ def _format_cli_write_exception(
     return f"{prefix}: {formatted_body}", formatted_body
 
 
+def _render_validation_warnings(summary: BatchSubmissionSummary) -> None:
+    """Print deduplicated, PHI-sanitized validation warnings in text output mode."""
+    report = summary.validation_report
+    if report is None or not report.warnings:
+        return
+    reg = _resolve_cli_study_registry(summary.study_key)
+    seen: set[tuple[str | None, str]] = set()
+    for warn in report.warnings:
+        safe_msg = _redact_secrets(sanitize_diagnostic_text(warn.message, registry=reg))
+        key = (warn.rule_id, safe_msg)
+        if key in seen:
+            continue
+        seen.add(key)
+        prefix = f"Warning [{warn.rule_id}]: " if warn.rule_id else "Warning: "
+        print(f"{prefix}{safe_msg}")
+
+
 def render_write_summary(
     summary: BatchSubmissionSummary,
     *,
@@ -1130,6 +1147,8 @@ def render_write_summary(
                 sanitize_diagnostic_text(summary.validation_report.format_summary(), registry=reg)
             )
         )
+        if resolved_format != "json":
+            _render_validation_warnings(summary)
         sys.exit(1)
 
     if not summary.all_successful:
@@ -1164,6 +1183,7 @@ def render_write_summary(
         if summary.skipped_count:
             msg += f" ({summary.skipped_count} skipped)"
         print(f"{msg}. No HTTP write requests were sent.")
+        _render_validation_warnings(summary)
         return
 
     if not summary.jobs:
@@ -1171,9 +1191,11 @@ def render_write_summary(
         if summary.skipped_count:
             msg += f" ({summary.skipped_count} already-enrolled skipped)"
         print(f"{msg}.")
+        _render_validation_warnings(summary)
         return
 
     _render_committed_jobs_table(summary, resource=resource)
+    _render_validation_warnings(summary)
 
 
 def _extract_failure_summary(

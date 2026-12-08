@@ -1513,7 +1513,7 @@ def test_dataset_json_default_bundle_dir_single_file_guards_and_typed_incrementa
         )
     assert cli_exc.value.code == 1
     cli_err = capsys.readouterr().err
-    assert "ExportConfigurationError" in cli_err
+    assert "Export Configuration Error:" in cli_err
     assert not cli_ambig_file.exists()
     cli_ambig_state = json.loads(cli_ambig_ledger.read_text(encoding="utf-8"))
     for st in cli_ambig_state.get("studies", {}).get("S_DSJ", {}).get("streams", {}).values():

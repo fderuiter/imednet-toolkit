@@ -202,6 +202,7 @@ class ApiError(ImednetError):
             diagnostic_context=diagnostic_context,
         )
         self.response = sanitized_response
+        self._has_structured_message = parsed_message is not None
         self.message = effective_message
         self.description = description
         self.field = field
@@ -234,8 +235,14 @@ class ApiError(ImednetError):
         details: list[str] = []
         if self.status_code is not None:
             details.append(f"Status Code: {self.status_code}")
-        if self.response and not (
-            isinstance(self.response, str) and (not self.response.strip() or self.response == base)
+        if (
+            self.response
+            and not self._has_structured_message
+            and not (
+                isinstance(self.response, str)
+                and (not self.response.strip() or self.response == base)
+            )
+            and str(self.response) != base
         ):
             details.append(f"Response: {self.response}")
 

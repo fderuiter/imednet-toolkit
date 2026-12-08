@@ -33,6 +33,7 @@ from imednet.validation.cache import (
     ValidationSchemaProtocol,
     _has_existing_record_target,
     is_schema_record_prevalidated,
+    merge_schema_warnings,
     prevalidated_records,
     validate_record_entry,
     validate_records_batch,
@@ -970,6 +971,7 @@ def _plan_validation(
             report = validate_records_batch(
                 schema, records_data, study_key=study_key, collect_errors=True
             )
+        merge_schema_warnings(schema, report, study_key=study_key)
     elif report.is_valid and dry_run and sdk is not None:
         from imednet.datadict.loaders.api import can_load_from_api
 
@@ -992,6 +994,7 @@ def _validate_loaded_api_schema(
         study_key=study_key,
         collect_errors=True,
     )
+    merge_schema_warnings(loaded_schema, report, study_key=study_key)
     _handle_validation_report(report, dry_run=dry_run)
     return report
 
@@ -1170,11 +1173,13 @@ class BatchCoordinator:
                     dry_run=dry_run,
                     collect_errors=collect_errors,
                 )
+                merge_schema_warnings(schema, report, study_key=study_key)
             elif needs_api_schema:
                 from imednet.datadict.loaders.api import load_from_api
 
+                loaded_schema = load_from_api(effective_sdk, study_key)
                 report = _validate_loaded_api_schema(
-                    load_from_api(effective_sdk, study_key),
+                    loaded_schema,
                     records_data,
                     study_key=study_key,
                     dry_run=dry_run,
@@ -1379,11 +1384,13 @@ class AsyncBatchCoordinator:
                     dry_run=dry_run,
                     collect_errors=collect_errors,
                 )
+                merge_schema_warnings(schema, report, study_key=study_key)
             elif needs_api_schema:
                 from imednet.datadict.loaders.api import async_load_from_api
 
+                loaded_schema = await async_load_from_api(effective_sdk, study_key)
                 report = _validate_loaded_api_schema(
-                    await async_load_from_api(effective_sdk, study_key),
+                    loaded_schema,
                     records_data,
                     study_key=study_key,
                     dry_run=dry_run,

@@ -5,6 +5,7 @@ including caching of variable metadata and data dictionary management.
 """
 
 from .cache import (
+    UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID,
     AsyncSchemaCache,
     AsyncSchemaValidator,
     BaseSchemaCache,
@@ -12,15 +13,20 @@ from .cache import (
     BatchValidationReport,
     RecordValidationIssue,
     SchemaCache,
+    SchemaCapabilities,
     SchemaValidator,
     ValidationSchemaProtocol,
     calculate_readiness_score,
+    get_schema_capabilities,
+    merge_schema_warnings,
+    schema_enforces_required,
     validate_record_data,
     validate_record_entry,
     validate_records_batch,
 )
 
 __all__ = [
+    "UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID",
     "AsyncSchemaCache",
     "AsyncSchemaValidator",
     "BaseSchemaCache",
@@ -28,9 +34,13 @@ __all__ = [
     "BatchValidationReport",
     "RecordValidationIssue",
     "SchemaCache",
+    "SchemaCapabilities",
     "SchemaValidator",
     "ValidationSchemaProtocol",
     "calculate_readiness_score",
+    "get_schema_capabilities",
+    "merge_schema_warnings",
+    "schema_enforces_required",
     "validate_record_data",
     "validate_record_entry",
     "validate_records_batch",

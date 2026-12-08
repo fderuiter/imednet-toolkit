@@ -1013,3 +1013,40 @@ async def test_query_management_workflow_post_filter_limit_page_size_and_lazy_st
     assert [
         q.annotation_id for q in kw_wf.get_open_queries("STUDY", additional_filter={"limit": 1})
     ] == [2]
+
+
+def test_query_to_triage_item_preserves_clinical_context_with_comments() -> None:
+    """Verify _query_to_triage_item maps all five Query attributes even when query_comments exist."""
+    query = Query(
+        annotation_id=701,
+        study_key="DEMO-STUDY",
+        subject_key="SUBJ-001",
+        record_id=601,
+        variable="V_AGE",
+        type="record",
+        description="Please verify demographic details for patient_name=Jane_Doe.",
+        query_comments=[
+            QueryComment(
+                sequence=1,
+                closed=False,
+                user="verifier",
+                comment="Initial check required",
+                date="2026-01-12T10:00:00Z",
+            )
+        ],
+    )
+    item = QueryManagementWorkflow._query_to_triage_item(
+        query,
+        study_key="DEMO-STUDY",
+        index=1,
+    )
+    assert item.item_id == "DEMO-STUDY:701"
+    assert item.subject_key == "SUBJ-001"
+    assert item.record_id == 601
+    assert item.variable == "V_AGE"
+    assert item.query_type == "record"
+    assert item.description is not None
+    assert "Please verify demographic details" in item.description
+    assert "Jane_Doe" not in item.description
+    assert len(item.annotations) == 1
+    assert item.annotations[0].annotation_id == "comment-1"

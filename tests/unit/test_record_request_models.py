@@ -637,3 +637,58 @@ async def test_records_endpoint_create_rejects_empty_and_invalid_without_http_wh
     finally:
         sync_sdk.close()
         await async_sdk.aclose()
+
+
+@pytest.mark.asyncio
+async def test_flat_clinical_variable_reports_plain_data_guidance_without_drift_or_pydantic_url(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flat clinical variables in sdk.records.create and CLI records create --json report plain 'data' guidance."""
+    import logging
+    from unittest.mock import patch
+
+    from imednet.cli import app as cli_app
+
+    sync_sdk, async_sdk, captured = _make_capturing_sdks()
+    try:
+        with caplog.at_level(logging.WARNING, logger="imednet.drift"):
+            with pytest.raises(ValidationError) as sdk_exc:
+                sync_sdk.records.create("STUDY", [{"formKey": "F_DM", "V_AGE": 40}], schema=None)
+            with pytest.raises(ValidationError) as async_exc:
+                await async_sdk.records.create(
+                    "STUDY", [{"formKey": "F_DM", "V_AGE": 40}], schema=None
+                )
+
+        for err_msg in (str(sdk_exc.value), str(async_exc.value)):
+            assert "V_AGE" in err_msg
+            assert '"data": {...}' in err_msg
+            assert "-d KEY=VALUE" in err_msg
+            assert "Drift detected" not in err_msg
+            assert "pydantic.dev" not in err_msg
+        assert "Drift detected" not in caplog.text
+        assert captured == []
+
+        # CLI imednet records create --json
+        with (
+            patch("imednet.cli.utils.context.get_sdk", return_value=sync_sdk),
+            pytest.raises(SystemExit) as cli_exc,
+        ):
+            cli_app(
+                [
+                    "records",
+                    "create",
+                    "STUDY",
+                    "--json",
+                    '{"formKey": "F_DM", "V_AGE": 40}',
+                ]
+            )
+        assert cli_exc.value.code == 1
+        cli_err = capsys.readouterr().err
+        assert "V_AGE" in cli_err
+        assert '"data": {...}' in cli_err
+        assert "Drift detected" not in cli_err
+        assert "pydantic.dev" not in cli_err
+    finally:
+        sync_sdk.close()
+        await async_sdk.aclose()

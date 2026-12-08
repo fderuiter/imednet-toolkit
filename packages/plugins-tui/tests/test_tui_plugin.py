@@ -6,6 +6,9 @@ import argparse
 import asyncio
 import logging
 import os
+import select
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -1709,6 +1712,185 @@ async def test_pilot_sync_simulation_sdk_selection_logs_refresh_and_contrast() -
 
 
 @pytest.mark.asyncio
+async def test_pilot_sync_simulation_sdk_batch_launch_warnings_and_refresh() -> None:
+    """Sync ImednetSDK --batch launch, #batch_id_input warnings, and 'r' refresh never deadlock."""
+    imednet_logger = logging.getLogger("imednet")
+    tui_logger = logging.getLogger("imednet_tui")
+    saved_imednet_level = imednet_logger.level
+    saved_tui_level = tui_logger.level
+
+    async def _exercise() -> None:
+        with ImednetSDK(simulation_mode=True) as sdk:
+            app = ImednetTuiApp(
+                sdk,
+                study_key="DEMO-STUDY",
+                batch_ids=["BATCH", "MISSING-BATCH"],
+            )
+            async with app.run_test(size=(100, 30)) as pilot:
+                await _settle(pilot)
+                assert isinstance(app.screen, DashboardScreen)
+                dashboard = app.screen
+                job_monitor = dashboard.query_one(JobMonitor)
+                assert dashboard.selected_study_key == "DEMO-STUDY"
+                assert job_monitor.current_study_key == "DEMO-STUDY"
+
+                # Submit invalid and missing batch IDs through #batch_id_input to trigger
+                # main-loop warnings concurrently with worker-thread HTTP RequestMonitor logs.
+                batch_input = dashboard.query_one("#batch_id_input", Input)
+                batch_input.focus()
+                await pilot.pause()
+                batch_input.value = "../bad-segment"
+                await pilot.press("enter")
+                await _settle(pilot)
+
+                batch_input.value = "MISSING-INPUT-BATCH"
+                await pilot.press("enter")
+                await _settle(pilot)
+
+                # Exit input focus and trigger full study/job refresh via 'r'
+                await pilot.press("escape")
+                await pilot.pause()
+                await pilot.press("r")
+                await _settle(pilot)
+
+                log_text = "\n".join(str(line) for line in dashboard.log_viewer.lines)
+                assert "http_request" in log_text
+                assert "not found" in log_text.lower() or "invalid" in log_text.lower()
+
+    try:
+        await asyncio.wait_for(_exercise(), timeout=15.0)
+    finally:
+        imednet_logger.setLevel(saved_imednet_level)
+        tui_logger.setLevel(saved_tui_level)
+
+
+@pytest.mark.asyncio
+async def test_textual_log_handler_cross_thread_sanitization_detach_and_closed_loop() -> None:
+    """Worker-thread log records sanitize before delivery and safely ignore detached/closed state."""
+    from imednet.spi.utils import SensitivityRegistry
+
+    loop = asyncio.get_running_loop()
+    app_thread_id = threading.get_ident()
+
+    reg_study_a = SensitivityRegistry()
+    reg_study_a.add_sensitive_key("customSecretField")
+    reg_study_b = SensitivityRegistry()
+    active_reg = reg_study_a
+
+    class _FakeAttachedWidget(LogViewer):
+        def __init__(self) -> None:
+            super().__init__()
+            self._attached = True
+            self.written: list[str] = []
+
+        @property
+        def is_attached(self) -> bool:  # type: ignore[override]
+            return self._attached
+
+    widget = _FakeAttachedWidget()
+    recorded: list[str] = []
+
+    def _capture_write_lines(self: Any, lines: Any, scroll_end: Any = None) -> Any:
+        recorded.extend(str(line) for line in lines)
+        return self
+
+    handler = TextualLogHandler(
+        widget,
+        registry_resolver=lambda: active_reg,
+        loop=loop,
+        app_thread_id=app_thread_id,
+    )
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    with patch.object(tui_app_mod.Log, "write_lines", _capture_write_lines):
+        # Emit from a worker thread while Study A (masking customSecretField) is active,
+        # then switch to Study B before the event loop runs the scheduled callback.
+        done = threading.Event()
+
+        def _worker_log() -> None:
+            rec = logging.LogRecord(
+                name="imednet.test",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="payload customSecretField=TOP-SECRET-123",
+                args=(),
+                exc_info=None,
+            )
+            handler.emit(rec)
+            done.set()
+
+        worker = threading.Thread(target=_worker_log)
+        worker.start()
+        assert done.wait(timeout=5.0)
+        worker.join(timeout=5.0)
+
+        # Switch active registry before event loop drains call_soon_threadsafe
+        active_reg = reg_study_b
+        await asyncio.sleep(0)
+
+        assert len(recorded) == 1
+        assert "TOP-SECRET-123" not in recorded[0]
+        assert "***MASKED***" in recorded[0]
+
+        # Detached widget ignores scheduled delivery
+        widget._attached = False
+        done.clear()
+        worker2 = threading.Thread(target=_worker_log)
+        worker2.start()
+        assert done.wait(timeout=5.0)
+        worker2.join(timeout=5.0)
+        await asyncio.sleep(0)
+        assert len(recorded) == 1
+
+    # Closed loop does not raise RuntimeError
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    closed_handler = TextualLogHandler(
+        widget,
+        registry_resolver=lambda: reg_study_a,
+        loop=closed_loop,
+        app_thread_id=app_thread_id,
+    )
+    closed_errors: list[BaseException] = []
+
+    def _worker_closed() -> None:
+        try:
+            rec = logging.LogRecord(
+                name="imednet.test",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="after close",
+                args=(),
+                exc_info=None,
+            )
+            closed_handler.emit(rec)
+        except BaseException as exc:  # pragma: no cover
+            closed_errors.append(exc)
+
+    worker3 = threading.Thread(target=_worker_closed)
+    worker3.start()
+    worker3.join(timeout=5.0)
+    assert closed_errors == []
+
+    # DashboardScreen.active_phi_registry skips query_one on worker threads
+    with ImednetSDK(simulation_mode=True) as sdk:
+        screen = DashboardScreen(sdk, initial_study_key="DEMO-STUDY")
+        screen._app_thread_id = app_thread_id
+        with patch.object(screen, "query_one", side_effect=AssertionError("must not query_one")):
+            worker_reg: list[Any] = []
+
+            def _worker_registry() -> None:
+                worker_reg.append(screen.active_phi_registry())
+
+            t_reg = threading.Thread(target=_worker_registry)
+            t_reg.start()
+            t_reg.join(timeout=5.0)
+            assert len(worker_reg) == 1
+
+
+@pytest.mark.asyncio
 async def test_pilot_async_simulation_sdk_selection_logs_refresh_and_zero_to_thread() -> None:
     """AsyncImednetSDK(simulation_mode=True) executes with zero asyncio.to_thread invocations."""
     imednet_logger = logging.getLogger("imednet")
@@ -1842,7 +2024,8 @@ async def test_pilot_simulation_my_study_site_filter_and_cross_study_job_isolati
             await _settle(pilot)
             assert dashboard.selected_site_id == "103"
             assert subject_table.row_count == 1
-            assert str(subject_table.get_row_at(0)[1]) == "103"
+            assert str(subject_table.get_row_at(0)[0]) == "SUB1"
+            assert str(subject_table.get_row_at(0)[1]) == "Main Site"
 
             # Foreign STUDY BATCH-* job resolves to NOT_FOUND in MY_STUDY, while JOB-1002 stays RUNNING (50%)
             job_monitor.track_job(study_batch.batch_id)
@@ -5513,3 +5696,397 @@ async def test_tui_job_monitor_created_lifecycle_and_study_scoped_phi_resolution
     assert "RAW-TUI-TAG-SECRET" not in mon._detail_text
     assert "RAW-TUI-INDIRECT-TAG" not in mon._detail_text
     assert "SUBJ-901" in mon._detail_text
+
+
+@pytest.mark.asyncio
+async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() -> None:
+    """Default startup without --study shows distinct unselected, loading, and empty states at 80x24."""
+    sites_gate = asyncio.Event()
+    subjects_gate = asyncio.Event()
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(
+        return_value=[MagicMock(study_key="EMPTY-STUDY", study_name="Empty Study")]
+    )
+
+    async def _gated_sites(study_key: str, **filters: Any) -> list[Any]:
+        await sites_gate.wait()
+        return []
+
+    async def _gated_subjects(study_key: str, **filters: Any) -> list[Any]:
+        await subjects_gate.wait()
+        return []
+
+    sdk.get_sites = AsyncMock(side_effect=_gated_sites)
+    sdk.get_subjects = AsyncMock(side_effect=_gated_subjects)
+
+    app = ImednetTuiApp(sdk)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+
+        # Unselected state on launch without --study
+        assert study_list.pane_state == "ready"
+        assert study_list.index == 0
+        assert dashboard.selected_study_key is None
+        assert site_list.pane_state == "unselected"
+        assert subject_table.pane_state == "unselected"
+
+        studies_ph = dashboard.query_one("#studies-placeholder", Static)
+        sites_ph = dashboard.query_one("#sites-placeholder", Static)
+        subjects_ph = dashboard.query_one("#subjects-placeholder", Static)
+        assert "visible" not in studies_ph.classes
+        assert "visible" in sites_ph.classes
+        assert "visible" in subjects_ph.classes
+        assert str(sites_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
+        assert str(subjects_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
+
+        # Activate zero-item Study -> enters loading state before gates release
+        study_list.post_message(StudyList.StudySelected("EMPTY-STUDY", "Empty Study"))
+        await pilot.pause()
+        assert site_list.pane_state == "loading"
+        assert subject_table.pane_state == "loading"
+        assert "Loading Sites..." in str(sites_ph.render())
+        assert "Loading Subjects..." in str(subjects_ph.render())
+
+        # Release gates -> transitions to empty state distinct from unselected guidance
+        sites_gate.set()
+        subjects_gate.set()
+        await _settle(pilot)
+
+        assert site_list.pane_state == "empty"
+        assert subject_table.pane_state == "empty"
+        assert "visible" in sites_ph.classes
+        assert "visible" in subjects_ph.classes
+        assert str(sites_ph.render()) == "No Sites found for this Study."
+        assert str(subjects_ph.render()) == "No Subjects found matching the criteria."
+        assert str(sites_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
+        assert str(subjects_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "error_cls"),
+    [
+        (401, "UnauthorizedError"),
+        (404, "NotFoundError"),
+        (500, "ServerError"),
+    ],
+)
+async def test_api_errors_persist_inline_and_log_after_5_5s_and_clear_on_retry_at_80x24(
+    status_code: int,
+    error_cls: str,
+) -> None:
+    """401/404/500 errors keep inline retry banners and sanitized LogViewer lines after 5.5s, and 'r' clears them."""
+    from imednet.errors.api import NotFoundError as CoreNotFoundError
+    from imednet.errors.api import ServerError, UnauthorizedError
+
+    err_map = {
+        "UnauthorizedError": UnauthorizedError,
+        "NotFoundError": CoreNotFoundError,
+        "ServerError": ServerError,
+    }
+    exc_type = err_map[error_cls]
+    secret_token = "tok_live_SECRET_REDACT_999"  # pragma: allowlist secret
+    err_instance = exc_type(
+        f"HTTP {status_code} failure api_key={secret_token}",
+        status_code=status_code,
+    )
+
+    should_fail = True
+
+    async def _get_studies(**filters: Any) -> list[Any]:
+        if should_fail:
+            raise err_instance
+        return [MagicMock(study_key="ST-RECOVER", study_name="Recovered Study")]
+
+    async def _get_sites(study_key: str, **filters: Any) -> list[Any]:
+        if should_fail:
+            raise err_instance
+        return [MagicMock(site_id="101", site_name="Recovered Site")]
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Any]:
+        if should_fail:
+            raise err_instance
+        return [
+            Subject(
+                subject_id=201,
+                subject_key="SUB-REC-1",
+                site_id=101,
+                site_name="Recovered Site",
+                subject_status="Enrolled",
+            )
+        ]
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(side_effect=_get_studies)
+    sdk.get_sites = AsyncMock(side_effect=_get_sites)
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk, study_key="ST-RECOVER")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+
+        # Wait 5.5s so Textual's 5-second toast expires; inline notices and LogViewer must persist
+        await asyncio.sleep(5.5)
+        await pilot.pause()
+
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+        job_monitor = dashboard.query_one(JobMonitor)
+
+        assert study_list.pane_state == "error"
+        assert site_list.pane_state == "error"
+        assert subject_table.pane_state == "error"
+
+        studies_ph = dashboard.query_one("#studies-placeholder", Static)
+        sites_ph = dashboard.query_one("#sites-placeholder", Static)
+        subjects_ph = dashboard.query_one("#subjects-placeholder", Static)
+        for ph in (studies_ph, sites_ph, subjects_ph):
+            assert "visible" in ph.classes
+            assert "error" in ph.classes
+            rendered = str(ph.render())
+            assert "Press 'r' to retry" in rendered
+            assert secret_token not in rendered
+
+        log_text = "\n".join(str(line) for line in dashboard.log_viewer.lines)
+        assert "Error loading Studies:" in log_text
+        assert "Error loading Sites for Study 'ST-RECOVER':" in log_text
+        assert "Error loading Subjects for Study 'ST-RECOVER':" in log_text
+        assert secret_token not in log_text
+
+        job_notice = str(dashboard.query_one("#job_monitor_notice", Static).render())
+        if status_code == 404:
+            assert "was not found (missing)" in job_notice
+            assert "ST-RECOVER" in job_notice
+
+        # Recover on retry ('r') via action_refresh_data
+        should_fail = False
+        await pilot.press("r")
+        await _settle(pilot)
+
+        assert study_list.pane_state == "ready"
+        assert site_list.pane_state == "ready"
+        assert subject_table.pane_state == "ready"
+        for ph in (studies_ph, sites_ph, subjects_ph):
+            assert "visible" not in ph.classes
+            assert "error" not in ph.classes
+        assert "was not found (missing)" not in str(job_monitor.render())
+
+
+@pytest.mark.asyncio
+async def test_site_filter_badges_persist_on_cursor_move_and_clear_on_escape_at_80x24() -> None:
+    """Selecting Site 101 and moving cursor to Site 102 keeps filter badges visible until Escape clears them."""
+    from textual.widgets import Label
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.config = MagicMock(base_url="https://edc.test.imednetapi.com")
+    sdk.get_studies = AsyncMock(
+        return_value=[MagicMock(study_key="ST-FILTER", study_name="Filter Study")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[
+            MagicMock(site_id="101", site_name="North Site"),
+            MagicMock(site_id="102", site_name="South Site"),
+        ]
+    )
+
+    all_subjects = [
+        Subject(
+            subject_id=1,
+            subject_key="SUB-101",
+            site_id=101,
+            site_name="North Site",
+            subject_status="Enrolled",
+        ),
+        Subject(
+            subject_id=2,
+            subject_key="SUB-102",
+            site_id=102,
+            site_name="South Site",
+            subject_status="Screened",
+        ),
+    ]
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Any]:
+        site_id = filters.get("site_id")
+        if site_id is not None:
+            return [s for s in all_subjects if str(s.site_id) == str(site_id)]
+        return list(all_subjects)
+
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk, study_key="ST-FILTER")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        dashboard = app.screen
+        site_list = dashboard.query_one(SiteList)
+        sites_box = dashboard.query_one("#sites-box", Container)
+        subjects_box = dashboard.query_one("#subjects-box", Container)
+
+        # Select Site 101
+        site_list.focus()
+        await pilot.pause()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert dashboard.selected_site_id == "101"
+        assert "101" in str(sites_box.border_title)
+        assert "Esc" in str(sites_box.border_subtitle)
+        assert "101" in str(subjects_box.border_title)
+        assert "101" in str(subjects_box.border_subtitle)
+        site_101_item = site_list.children[0]
+        assert "active-site-filter" in site_101_item.classes
+        assert str(site_101_item.query_one(Label).render()) == "[Filter] North Site (101)"
+
+        # Move cursor to Site 102 without activating -> badges remain visible
+        await pilot.press("down")
+        await pilot.pause()
+        assert site_list.index == 1
+        assert dashboard.selected_site_id == "101"
+        assert "101" in str(sites_box.border_title)
+        assert "101" in str(subjects_box.border_title)
+        assert "101" in str(subjects_box.border_subtitle)
+        assert "active-site-filter" in site_101_item.classes
+        assert str(site_101_item.query_one(Label).render()) == "[Filter] North Site (101)"
+
+        # Escape clears the filter and restores default borders/labels
+        await pilot.press("escape")
+        await _settle(pilot)
+        assert dashboard.selected_site_id is None
+        assert sites_box.border_title == "Sites"
+        assert sites_box.border_subtitle == ""
+        assert subjects_box.border_title == "Subjects"
+        assert subjects_box.border_subtitle == ""
+        assert "active-site-filter" not in site_101_item.classes
+        assert str(site_101_item.query_one(Label).render()) == "North Site (101)"
+
+
+@pytest.mark.asyncio
+async def test_simulation_study_displays_subject_key_and_site_name_in_high_contrast_at_80x24() -> (
+    None
+):
+    """Loading simulation Study STUDY displays subject_key SUB1 and site_name SITE with high-contrast styling."""
+    from textual.color import Color
+
+    from imednet.simulation import SimulationState, SimulationTransport
+
+    sim_state = SimulationState()
+    transport = SimulationTransport(state=sim_state)
+
+    async with AsyncImednetSDK(simulation_mode=True, transport=transport) as sdk:
+        app = ImednetTuiApp(sdk, study_key="STUDY", high_contrast=True)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _settle(pilot)
+            assert isinstance(app.screen, DashboardScreen)
+            dashboard = app.screen
+            assert "high-contrast" in dashboard.classes
+            assert "compact" in dashboard.classes
+
+            subject_table = dashboard.query_one(SubjectTable)
+            col_labels = [str(col.label) for col in subject_table.columns.values()]
+            assert col_labels == ["Subject Key", "Site", "Status", "Created"]
+            assert subject_table.row_count == 1
+            row = [str(cell) for cell in subject_table.get_row_at(0)]
+            assert row[0] == "SUB1"
+            assert row[1] == "SITE"
+            assert row[2] == "Enrolled"
+
+            # Verify high-contrast monochrome legibility on placeholders (normal + error)
+            subjects_ph = dashboard.query_one("#subjects-placeholder", Static)
+            assert subjects_ph.styles.background == Color(0, 0, 0)
+            assert subjects_ph.styles.color == Color(255, 255, 255)
+            subjects_ph.add_class("visible")
+            subjects_ph.add_class("error")
+            await pilot.pause()
+            assert subjects_ph.styles.background == Color(255, 255, 255)
+            assert subjects_ph.styles.color == Color(0, 0, 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX PTY test requires pty module")
+def test_posix_pty_imednet_tui_batch_exits_cleanly_on_q() -> None:
+    """Launching `imednet tui --simulation --batch` in a real POSIX PTY exits 0 on 'q'."""
+    import pty
+
+    master_fd, slave_fd = pty.openpty()
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLUMNS"] = "100"
+    env["LINES"] = "30"
+    env.pop("CI", None)
+    env.pop("IMEDNET_NO_INTERACTIVE", None)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from imednet.cli import app; app(sys.argv[1:])",
+            "tui",
+            "--simulation",
+            "--study",
+            "DEMO-STUDY",
+            "--batch",
+            "BATCH",
+            "--batch",
+            "MISSING-BATCH",
+        ],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    try:
+        output_chunks: list[bytes] = []
+        deadline = time.monotonic() + 12.0
+        quit_sent_at: float | None = None
+        first_output_at: float | None = None
+
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if chunk:
+                    output_chunks.append(chunk)
+                    if first_output_at is None:
+                        first_output_at = time.monotonic()
+
+            now = time.monotonic()
+            if (
+                first_output_at is not None
+                and quit_sent_at is None
+                and now - first_output_at >= 0.8
+            ):
+                os.write(master_fd, b"q")
+                quit_sent_at = now
+            elif quit_sent_at is not None and now - quit_sent_at >= 1.5:
+                os.write(master_fd, b"q")
+                quit_sent_at = now
+
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            pytest.fail(
+                "imednet tui --simulation --batch deadlocked in POSIX PTY and required SIGKILL"
+            )
+
+        assert proc.returncode == 0
+    finally:
+        os.close(master_fd)

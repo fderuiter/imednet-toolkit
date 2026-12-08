@@ -249,8 +249,19 @@ class UniqueStoreAction(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+STUDY_KEY_ENV = "IMEDNET_STUDY_KEY"
+
+
 def _is_blank_arg(val: str | None) -> bool:
     return val is None or not str(val).strip()
+
+
+def _get_env_study_key() -> str | None:
+    raw = os.environ.get(STUDY_KEY_ENV)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
 
 
 def add_study_key_args(
@@ -304,7 +315,7 @@ def resolve_study_key(
     elif pos_present:
         resolved = pos_val
     else:
-        resolved = None
+        resolved = _get_env_study_key()
 
     if resolved is None and required:
         parser.error(missing_error)
@@ -361,10 +372,24 @@ def resolve_hybrid_study_and_key(
         elif pos_study is not None:
             study_key = pos_study
         else:
-            study_key = None
+            study_key = _get_env_study_key()
+    elif pos_study is not None and pos_secondary is None:
+        env_study = _get_env_study_key()
+        if env_study is not None:
+            study_key = env_study
+            secondary_key = pos_study
+        else:
+            study_key = pos_study
+            secondary_key = None
+    elif pos_study is None and pos_secondary is None:
+        study_key = _get_env_study_key()
+        secondary_key = None
     else:
         study_key = pos_study
         secondary_key = pos_secondary
+
+    if _is_blank_arg(study_key):
+        study_key = _get_env_study_key()
 
     missing_study = _is_blank_arg(study_key)
     missing_secondary = _is_blank_arg(secondary_key)
@@ -407,14 +432,24 @@ def add_no_interactive(parser: argparse.ArgumentParser, *, suppress_default: boo
     parser.add_argument("--no-interactive", **kwargs)
 
 
-def add_output_format(parser: argparse.ArgumentParser) -> None:
+def add_output_format(
+    parser: argparse.ArgumentParser,
+    *,
+    allow_csv: bool = False,
+) -> None:
     """Add common machine response and non-interactive flags to a leaf read command."""
+    choices: tuple[str, ...] = ("table", "json", "csv") if allow_csv else ("table", "json")
+    help_text = (
+        "Response format: human table (default), versioned JSON, or RFC 4180 CSV on stdout."
+        if allow_csv
+        else "Response format: human table (default) or versioned JSON on stdout."
+    )
     parser.add_argument(
         "--format",
         dest="output_format",
-        choices=("table", "json"),
+        choices=choices,
         default=None,
-        help="Response format: human table (default) or versioned JSON on stdout.",
+        help=help_text,
     )
     add_no_interactive(parser)
 
@@ -423,12 +458,16 @@ def resolve_output_format(
     output_format: str | None = None,
     *,
     default: str = "table",
+    allow_csv: bool = False,
 ) -> str:
     """Resolve CLI ``--format`` option against ``IMEDNET_CLI_OUTPUT_FORMAT``."""
     if output_format is not None:
         return output_format
-    if os.environ.get(OUTPUT_FORMAT_ENV, "").strip().lower() == "json":
+    env_format = os.environ.get(OUTPUT_FORMAT_ENV, "").strip().lower()
+    if env_format == "json":
         return "json"
+    if env_format == "csv" and allow_csv:
+        return "csv"
     return default
 
 
@@ -602,7 +641,7 @@ def prepare_list_query(
     if compiled_sort is not None:
         request_kwargs["sort"] = compiled_sort
 
-    resolved_format = resolve_output_format(output_format)
+    resolved_format = resolve_output_format(output_format, allow_csv=True)
     effective_limit: int | None = None
     if limit is not None:
         effective_limit = limit
