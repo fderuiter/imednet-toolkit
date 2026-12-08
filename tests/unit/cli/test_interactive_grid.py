@@ -2189,6 +2189,266 @@ def test_grid_45x18_modal_routes_vertical_and_page_keys_without_changing_selecti
     assert grid.selected_idx == 2
 
 
+@pytest.mark.parametrize("load_key", ["a", "A", ord("a"), ord("A")])
+def test_grid_40x12_modal_load_all_loads_pages_and_keeps_modal_open(
+    load_key: int | str,
+) -> None:
+    """Pressing [a]/[A] inside a 40x12 truncated modal loads remaining pages and keeps modal open."""
+    win = MockWindow(height=12, width=40)
+    initial_items = [{"ID": i, "Subject": f"SUBJ-{i:03d}"} for i in range(1, 3)]
+    initial_details = [
+        Record.model_construct(
+            record_id=i,
+            subject_key=f"SUBJ-{i:03d}",
+            form_key="VS",
+            record_status="Complete",
+            record_data={f"VAR_{j:02d}": f"Observation {j}" for j in range(1, 15)},
+        )
+        for i in range(1, 3)
+    ]
+    more_items = [{"ID": i, "Subject": f"SUBJ-{i:03d}"} for i in range(3, 6)]
+    more_details = [
+        Record.model_construct(
+            record_id=i,
+            subject_key=f"SUBJ-{i:03d}",
+            form_key="VS",
+            record_status="Complete",
+            record_data={f"VAR_{j:02d}": f"Observation {j}" for j in range(1, 15)},
+        )
+        for i in range(3, 6)
+    ]
+    load_calls = 0
+
+    def load_all() -> tuple[list[dict[str, object]], list[Record]]:
+        nonlocal load_calls
+        load_calls += 1
+        return more_items, more_details
+
+    grid = InteractiveDataGrid(
+        win,
+        items=initial_items,
+        fields=["ID", "Subject"],
+        label="records",
+        details=initial_details,
+        truncated=True,
+        on_load_all=load_all,
+    )
+
+    grid._handle_normal_input(10)  # Open detail modal on 40x12
+    assert grid.side_panel_open is True
+    assert grid._is_modal_inspection(40) is True
+    grid.draw()
+    status_before = "".join(text for y, _, text, _ in win.strings if y == 11)
+    assert "[a]/--all" in status_before
+
+    # Scroll inside modal, then trigger load-all with [a]/[A]
+    grid._handle_normal_input(curses.KEY_DOWN)
+    assert grid.side_panel_scroll == 1
+    should_exit = grid._handle_normal_input(load_key)
+    assert should_exit is False
+    assert load_calls == 1
+    assert grid.truncated is False
+    assert len(grid.all_entries) == 5
+    assert len(grid.filtered_entries) == 5
+    assert grid.side_panel_open is True
+    assert grid._side_panel_max_scroll is None
+
+    # Redraw refreshes bounds and clears truncation notice while keeping modal interactive
+    grid.draw()
+    assert grid._side_panel_max_scroll is not None and grid._side_panel_max_scroll > 0
+    status_after = "".join(text for y, _, text, _ in win.strings if y == 11)
+    assert "[a]/--all" not in status_after
+    grid._handle_normal_input(curses.KEY_DOWN)
+    assert grid.side_panel_scroll == 1
+
+
+def test_grid_40x12_help_overlay_scrolls_overflow_without_mutating_grid_and_clamps_on_resize() -> (
+    None
+):
+    """On 40x12, help overlay shows dim Lines X-Y of Z cue, scrolls cleanly, blocks mutations, and clamps on resize."""
+    win = MockWindow(height=12, width=40)
+    items = [{"ID": i, "Subject": f"SUBJ-{i:03d}", "Form": "DM"} for i in range(1, 6)]
+    details = [
+        Record.model_construct(
+            record_id=i,
+            subject_key=f"SUBJ-{i:03d}",
+            form_key="DM",
+            record_status="Complete",
+            record_data={f"VAR_{j:02d}": f"val-{j}" for j in range(1, 20)},
+        )
+        for i in range(1, 6)
+    ]
+    load_called = False
+
+    def on_load_all() -> list[dict[str, object]]:
+        nonlocal load_called
+        load_called = True
+        return []
+
+    grid = InteractiveDataGrid(
+        win,
+        items=items,
+        fields=["ID", "Subject", "Form"],
+        label="records",
+        details=details,
+        truncated=True,
+        on_load_all=on_load_all,
+    )
+
+    # Establish non-default grid state before opening help overlay
+    grid._handle_normal_input(curses.KEY_DOWN)
+    grid._handle_normal_input(curses.KEY_DOWN)
+    grid._handle_normal_input(10)  # Open narrow modal
+    grid.draw()
+    grid._handle_normal_input(curses.KEY_DOWN)
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 1
+
+    # Open help overlay on 40x12 -> shortcuts overflow and render dim cue on row max_y - 2 (y=10)
+    grid._handle_normal_input("?")
+    assert grid.help_overlay_open is True
+    assert grid.help_overlay_scroll == 0
+    grid.draw()
+    assert grid._help_overlay_max_scroll is not None and grid._help_overlay_max_scroll > 0
+    max_scroll = grid._help_overlay_max_scroll
+
+    cue_entries = [(text, attr) for y, _, text, attr in win.strings if y == 10 and text.strip()]
+    assert cue_entries
+    cue_text, cue_attr = cue_entries[-1]
+    assert cue_attr & curses.A_DIM
+    assert "Lines 1-8 of " in cue_text
+    assert "▼" in cue_text
+    assert "▲" not in cue_text
+
+    # Grid mutation keys remain blocked while help overlay is open
+    for blocked_key in (ord(" "), 10, "/", "a", curses.KEY_RIGHT):
+        grid._handle_normal_input(blocked_key)
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 1
+    assert grid.is_searching is False
+    assert load_called is False
+
+    # Line and page scroll keys adjust help_overlay_scroll without mutating grid state
+    grid._handle_normal_input(curses.KEY_DOWN)
+    assert grid.help_overlay_scroll == 1
+    grid._handle_normal_input("j")
+    assert grid.help_overlay_scroll == min(max_scroll, 2)
+    grid._handle_normal_input("]")
+    assert grid.help_overlay_scroll == min(max_scroll, 3)
+    grid.draw()
+    mid_cue = "".join(text for y, _, text, _ in win.strings if y == 10).strip()
+    assert "▲" in mid_cue
+
+    grid._handle_normal_input(curses.KEY_UP)
+    grid._handle_normal_input("k")
+    grid._handle_normal_input("[")
+    assert grid.help_overlay_scroll == 0
+
+    grid._handle_normal_input(curses.KEY_NPAGE)
+    assert grid.help_overlay_scroll == min(max_scroll, 8)
+    grid._handle_normal_input("{")
+    assert grid.help_overlay_scroll == 0
+
+    grid._handle_normal_input("}")
+    assert grid.help_overlay_scroll == min(max_scroll, 8)
+    grid._handle_normal_input(curses.KEY_PPAGE)
+    assert grid.help_overlay_scroll == 0
+
+    grid._handle_normal_input(curses.KEY_END)
+    assert grid.help_overlay_scroll == max_scroll
+    grid.draw()
+    bottom_body = "\n".join(text for y, _, text, _ in win.strings if 2 <= y <= 9)
+    bottom_cue = "".join(text for y, _, text, _ in win.strings if y == 10).strip()
+    assert "Quit" in bottom_body
+    assert "▲" in bottom_cue
+    assert "▼" not in bottom_cue
+
+    # KEY_RESIZE to a tall 80x24 terminal clamps help_overlay_scroll back to 0
+    win.height = 24
+    win.width = 80
+    keys = iter([curses.KEY_RESIZE, ord("q")])
+    win.get_wch = lambda: next(keys)  # type: ignore[attr-defined]
+    grid.run()
+    assert grid.help_overlay_scroll == 0
+    assert grid._help_overlay_max_scroll == 0
+
+    # Shrink back to 40x12, scroll down, and verify Esc and ? reset scroll state
+    win.height = 12
+    win.width = 40
+    grid._help_overlay_max_scroll = None
+    grid._handle_normal_input(curses.KEY_END)
+    assert grid.help_overlay_scroll > 0
+    grid._handle_normal_input(27)
+    assert grid.help_overlay_open is False
+    assert grid.help_overlay_scroll == 0
+    assert grid._help_overlay_max_scroll is None
+
+    grid._handle_normal_input("?")
+    grid._handle_normal_input(curses.KEY_HOME)
+    assert grid.help_overlay_scroll == 0
+    grid._handle_normal_input(curses.KEY_END)
+    assert grid.help_overlay_scroll > 0
+    grid._handle_normal_input("?")
+    assert grid.help_overlay_open is False
+    assert grid.help_overlay_scroll == 0
+    assert grid._help_overlay_max_scroll is None
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 1
+
+
+def test_grid_40x12_and_narrow_search_bar_left_scrolls_tail_and_aligns_cursor() -> None:
+    """Long search queries on 40x12 and very narrow widths left-scroll with visible tail and aligned cursor."""
+    from imednet.cli.utils.output import _display_width
+
+    win = MockWindow(height=12, width=40)
+    items = [{"ID": 1, "Subject": "SUBJ-001"}]
+    grid = InteractiveDataGrid(win, items=items, fields=["ID", "Subject"], label="records")
+
+    grid._handle_normal_input("/")
+    long_ascii = "CLINICAL-STUDY-SUBJECT-IDENTIFIER-987654"
+    for ch in long_ascii:
+        grid._handle_search_input(ch)
+    grid.draw()
+
+    bar_text = "".join(text for y, _, text, _ in win.strings if y == 11)
+    assert _display_width(bar_text) <= 39
+    assert bar_text.startswith("Filter: …")
+    assert "987654_" in bar_text
+    caret_idx = bar_text.index("_")
+    expected_col = _display_width(bar_text[:caret_idx])
+    assert win.cursor_pos == (11, expected_col)
+    assert 0 <= win.cursor_pos[1] < 39
+
+    # Wide Unicode graphemes on 40x12 keep the typed tail visible and cursor aligned
+    grid.search_query = "東京病院データ確認テスト長文クエリ末尾"
+    grid.draw()
+    unicode_bar = "".join(text for y, _, text, _ in win.strings if y == 11)
+    assert _display_width(unicode_bar) <= 39
+    assert unicode_bar.startswith("Filter: …")
+    assert "末尾_" in unicode_bar
+    u_caret_idx = unicode_bar.index("_")
+    assert win.cursor_pos == (11, _display_width(unicode_bar[:u_caret_idx]))
+
+    # Very narrow panes (bar_width < 10) render safely with wide Unicode and combining marks
+    for width in (9, 6, 4, 2):
+        narrow_win = MockWindow(height=6, width=width)
+        narrow_grid = InteractiveDataGrid(narrow_win, items=items, fields=["ID", "Subject"])
+        narrow_grid.is_searching = True
+        for query in ("abcdefghijkl", "東京病院e\u0301テスト"):
+            narrow_grid.search_query = query
+            narrow_win.strings.clear()
+            narrow_grid._draw_status_bar(y=5, max_x=width, total_rows=1)
+            rendered = "".join(text for y, _, text, _ in narrow_win.strings if y == 5)
+            assert _display_width(rendered) <= max(1, width - 1)
+            assert "_" in rendered
+            c_idx = rendered.index("_")
+            assert narrow_win.cursor_pos == (5, _display_width(rendered[:c_idx]))
+            assert 0 <= narrow_win.cursor_pos[1] <= width - 1
+
+
 def test_grid_80x24_split_panel_scroll_hints_and_wide_truncated_action_labels() -> None:
     """AC 4 & Req 5-6: No [[/]], split panel shows {/} hints, and 80x24 truncated bars keep action words."""
     win = MockWindow(height=24, width=80)

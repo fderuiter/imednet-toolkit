@@ -790,3 +790,211 @@ def test_iter_sorted_sdtm_frames_stages_late_subjects_and_verifies_monotonic_ord
                 source_is_ordered=True,
             )
         )
+
+
+def test_enrichment_pipeline_fallback_preindex_bare_domain_precedence_and_cache() -> None:
+    """Pre-indexed fallback rules preserve form/domain scoping, bare-domain rules, (None, None) filtering, and order."""
+    cfg = StudyConfiguration(
+        studyKey="STUDY_FB_CACHE",
+        version="1.0.0",
+        reportingProfile="general",
+        mappings=[
+            MappingRule(
+                sourceFormKey="F_AE_LOG",
+                sourceVariableName="AEOUT_RAW",
+                domain="AE",
+                targetField="AEOUT",
+                fallbackValue="UNKNOWN",
+            ),
+            MappingRule(
+                sourceFormKey="F_AE_A",
+                sourceVariableName="SHARED_SEV",
+                domain="AE",
+                targetField="AESEV",
+                fallbackValue="MILD",
+            ),
+            MappingRule(
+                sourceFormKey="F_AE_B",
+                sourceVariableName="SHARED_SEV",
+                domain="AE",
+                targetField="AESEV",
+                fallbackValue="SEVERE",
+            ),
+            MappingRule(
+                sourceFormKey="",
+                sourceVariableName="UNSCOPED_FLAG",
+                domain=None,
+                targetField="FLAG",
+                fallbackValue="FIRST_WINS",
+            ),
+            MappingRule(
+                sourceFormKey="",
+                sourceVariableName="UNSCOPED_FLAG_2",
+                domain=None,
+                targetField="FLAG",
+                fallbackValue="SECOND_IGNORED",
+            ),
+            MappingRule(
+                sourceFormKey="---",
+                sourceVariableName="PUNCT_FORM_VAR",
+                domain=None,
+                targetField="PUNCT_OUT",
+                fallbackValue="SHOULD_NOT_LEAK",
+            ),
+        ],
+    )
+    pipeline = EnrichmentPipeline(cfg)
+
+    # Bare-domain formKey="AE" matches unambiguous domain rule AEOUT_RAW, not ambiguous SHARED_SEV
+    bare_dom_out = pipeline.process({"formKey": "AE", "DOMAIN": "AE"}, mask_phi=False)
+    assert bare_dom_out["AEOUT"] == "UNKNOWN"
+    assert "AESEV" not in bare_dom_out
+    assert bare_dom_out["FLAG"] == "FIRST_WINS"
+
+    # Explicit form scoping isolates SHARED_SEV between F_AE_A and F_AE_B
+    form_a_out = pipeline.process({"formKey": "F_AE_A", "DOMAIN": "AE"}, mask_phi=False)
+    form_b_out = pipeline.process({"formKey": "F_AE_B", "DOMAIN": "AE"}, mask_phi=False)
+    assert form_a_out["AESEV"] == "MILD"
+    assert form_b_out["AESEV"] == "SEVERE"
+
+    # (None, None) context keeps only unscoped unambiguous rules (not punctuation-only sourceFormKey)
+    unscoped_out = pipeline.process({"OTHER": "x"}, mask_phi=False)
+    assert unscoped_out["FLAG"] == "FIRST_WINS"
+    assert "PUNCT_OUT" not in unscoped_out
+    assert "AEOUT" not in unscoped_out
+
+    # Cached _applicable_fallback_rules returns identical tuple object on repeated calls
+    first_rules = pipeline._applicable_fallback_rules(norm_domain="AE", norm_form_key="faea")
+    second_rules = pipeline._applicable_fallback_rules(norm_domain="AE", norm_form_key="faea")
+    assert first_rules is second_rules
+    assert isinstance(first_rules, tuple)
+
+    # Pipeline with mappings but no fallback_value skips fallback lookup cleanly
+    no_fb_pipeline = EnrichmentPipeline(
+        StudyConfiguration(
+            studyKey="STUDY_NO_FB",
+            version="1.0.0",
+            reportingProfile="general",
+            mappings=[
+                MappingRule(
+                    sourceFormKey="F_AE",
+                    sourceVariableName="AETERM",
+                    domain="AE",
+                    targetField="AETERM",
+                )
+            ],
+        )
+    )
+    assert no_fb_pipeline._fallback_entries == []
+    assert no_fb_pipeline.process({"formKey": "F_AE", "AETERM": "Headache"}, mask_phi=False) == {
+        "formKey": "F_AE",
+        "AETERM": "Headache",
+    }
+
+
+def test_enrichment_pipeline_phi_caches_invalidate_on_dynamic_registry_updates_and_custom_phi() -> (
+    None
+):
+    """Dynamic global_sensitivity_registry updates and custom phi_fields exemptions stay consistent across cached lookups."""
+    from imednet.utils.security import SensitivityRegistry, global_sensitivity_registry
+
+    cfg = StudyConfiguration(
+        studyKey="STUDY_PHI_CACHE",
+        version="1.0.0",
+        reportingProfile="general",
+        phiFields=["custom_secret", "exempted_custom"],
+        mappings=[
+            MappingRule(
+                sourceFormKey="F_AE",
+                sourceVariableName="SAFE_SRC",
+                domain="AE",
+                targetField="email",
+            ),
+            MappingRule(
+                sourceFormKey="F_AE",
+                sourceVariableName="MISSING_SECRET",
+                domain="AE",
+                targetField="custom_secret",
+                fallbackValue="FALLBACK_PHI",
+            ),
+        ],
+    )
+    pipeline = EnrichmentPipeline(cfg)
+
+    dyn_sens_key = "dyn_test_phi_key_xyz"
+    dyn_exempt_key = "exempted_custom"
+    try:
+        # Initial state: dyn_sens_key is unmasked, custom_secret & renamed target email are masked
+        out1 = pipeline.process(
+            {
+                "formKey": "F_AE",
+                dyn_sens_key: "plain_value",
+                "custom_secret": "top_secret",
+                dyn_exempt_key: "secret_until_exempt",
+                "SAFE_SRC": "alice@example.com",
+            },
+            mask_phi=True,
+        )
+        assert out1[dyn_sens_key] == "plain_value"
+        assert out1["custom_secret"] == "***MASKED***"
+        assert out1[dyn_exempt_key] == "***MASKED***"
+        assert out1["email"] == "***MASKED***"
+
+        # Dynamically add sensitive key and exempt key -> caches must invalidate immediately
+        global_sensitivity_registry.add_sensitive_key(dyn_sens_key)
+        global_sensitivity_registry.add_exempt_key(dyn_exempt_key)
+
+        out2 = pipeline.process(
+            {
+                "formKey": "F_AE",
+                dyn_sens_key: "now_masked",
+                dyn_exempt_key: "now_visible",
+            },
+            mask_phi=True,
+        )
+        assert out2[dyn_sens_key] == "***MASKED***"
+        assert out2[dyn_exempt_key] == "now_visible"
+        # Missing fallback targeting custom_secret is masked
+        assert out2["custom_secret"] == "***MASKED***"
+
+        # Dynamically remove both keys -> caches must invalidate again
+        global_sensitivity_registry.remove_sensitive_key(dyn_sens_key)
+        global_sensitivity_registry.remove_exempt_key(dyn_exempt_key)
+
+        out3 = pipeline.process(
+            {
+                "formKey": "F_AE",
+                dyn_sens_key: "visible_again",
+                dyn_exempt_key: "masked_again",
+            },
+            mask_phi=True,
+        )
+        assert out3[dyn_sens_key] == "visible_again"
+        assert out3[dyn_exempt_key] == "***MASKED***"
+    finally:
+        global_sensitivity_registry.remove_sensitive_key(dyn_sens_key)
+        global_sensitivity_registry.remove_exempt_key(dyn_exempt_key)
+
+    # Standalone SensitivityRegistry._exempt_cache invalidates on method calls and direct set mutation
+    reg = SensitivityRegistry()
+    assert reg.is_exempt("custom_id") is False
+    assert "custom_id" in reg._exempt_cache
+    reg.add_exempt_key("custom_id")
+    assert reg.is_exempt("custom_id") is True
+    reg._exempt_keys.discard("custom_id")
+    assert reg.is_exempt("custom_id") is False
+
+
+def test_resolve_sdtm_domain_cached_lookup_consistency() -> None:
+    """Cached resolve_sdtm_domain handles aliases, varying fallbacks, and non-string inputs consistently."""
+    from imednet.models.sdtm import resolve_sdtm_domain
+
+    assert resolve_sdtm_domain("PD") == "DV"
+    assert resolve_sdtm_domain("PD") == "DV"
+    assert resolve_sdtm_domain("   ", fallback="AE") == "AE"
+    assert resolve_sdtm_domain("   ", fallback="") == ""
+    assert resolve_sdtm_domain("---", fallback="DM") == "DM"
+    assert resolve_sdtm_domain("---", fallback="") == ""
+    assert resolve_sdtm_domain(None, fallback="VS") == "VS"
+    non_str: Any = ["AE"]
+    assert resolve_sdtm_domain(non_str, fallback="LB") == "LB"

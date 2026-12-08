@@ -90,7 +90,7 @@ _VALID_ID_START_RE = re.compile(r"^[A-Za-z_]")
 _BATCH_TOKEN_SPLIT_RE = re.compile(r"[\s,]+")
 _SUCCESS_STATE_NAMES: frozenset[str] = frozenset({"COMPLETED", "COMPLETE", "SUCCESS"})
 _ACTIVE_STATE_NAMES: frozenset[str] = frozenset(
-    {"CREATED", "PROCESSING", "PENDING", "RUNNING", "QUEUED", "OPEN", "ACTIVE"}
+    {"CREATED", "PROCESSING", "PENDING", "RUNNING", "QUEUED", "OPEN", "ACTIVE", "POLL_ERROR"}
 )
 _ORIG_RESOLVE_STUDY_CONFIG = resolve_study_configuration
 
@@ -1238,7 +1238,7 @@ class _TrackedJobPlaceholder:
 
         Args:
             job_id: Identifier of the tracked job.
-            status: Status display string, such as FAILED, NOT_FOUND, INVALID, or UNKNOWN.
+            status: Status display string, such as POLL_ERROR, FAILED, NOT_FOUND, INVALID, or UNKNOWN.
             is_terminal: Whether background polling should treat this placeholder as terminal.
             non_retryable: Whether manual refreshes should skip re-polling this placeholder.
         """
@@ -1916,9 +1916,13 @@ class JobMonitor(Container):
                 lines.append(
                     f"Diagnostic: Batch '{resolved_batch_id}' was not found in study '{safe_study}'."
                 )
-            elif upper_state in {"INVALID", "FAILED", "CANCELLED", "TIMEOUT"} or bool(
-                getattr(job, "is_failed", False)
-            ):
+            elif upper_state == "POLL_ERROR":
+                lines.append(
+                    "Diagnostic: Transient poll error occurred; polling will retry automatically."
+                )
+            elif (
+                entry.is_terminal and upper_state in {"INVALID", "FAILED", "CANCELLED", "TIMEOUT"}
+            ) or bool(getattr(job, "is_failed", False)):
                 lines.append(f"Diagnostic: Job entered terminal state {safe_state}.")
             elif has_unresolved_result_url:
                 if entry.resolving_result:
@@ -2703,11 +2707,14 @@ class JobMonitor(Container):
                 entry.is_terminal = False
                 if entry.last_job is None or isinstance(entry.last_job, _TrackedJobPlaceholder):
                     entry.last_job = _TrackedJobPlaceholder(
-                        entry.job_id, "FAILED", is_terminal=False
+                        entry.job_id, "POLL_ERROR", is_terminal=False
                     )
-                    entry.warning = None
-                else:
-                    entry.warning = f"Poll error: {sanitized_err}"
+                poll_detail = (
+                    sanitized_err.strip()
+                    if sanitized_err.strip()
+                    else "Transient poll error; polling will retry."
+                )
+                entry.warning = f"Poll error: {poll_detail}"
                 return
 
             self._apply_job_evaluation(entry, job)

@@ -1048,3 +1048,232 @@ def test_triage_store_isolates_simulation_origin_with_posix_permissions(
     env_sim_store = TriageStore()
     assert env_sim_store.db_path == expected_sim_db
     assert not (sim_home / ".imednet" / "edc.prod.imednetapi.com").exists()
+
+
+def test_get_triage_items_batch_reads_deduplication_and_large_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify get_triage_items handles empty, duplicate, missing, and >1000 IDs in one connection."""
+    store = TriageStore(tmp_path / "batch_reads.sqlite3")
+    seed_items = [_seed_item(f"ITEM-{idx:04d}") for idx in range(5)]
+    store.upsert_items(seed_items)
+
+    conn_calls = 0
+    orig_connection = store._connection
+
+    @contextmanager
+    def _counting_connection() -> Iterator[sqlite3.Connection]:
+        nonlocal conn_calls
+        conn_calls += 1
+        with orig_connection() as conn:
+            yield conn
+
+    monkeypatch.setattr(store, "_connection", _counting_connection)
+
+    assert store.get_triage_items([]) == {}
+    assert conn_calls == 0
+
+    # >1000 IDs (exceeding SQLite's 999 bind parameter limit) plus duplicates and missing IDs
+    large_lookup = (
+        ["ITEM-0000", "ITEM-0000", "ITEM-0002", "MISSING-1"]
+        + [f"MISSING-{idx}" for idx in range(1100)]
+        + ["ITEM-0004"]
+    )
+    loaded = store.get_triage_items(large_lookup)
+
+    assert conn_calls == 1
+    assert set(loaded.keys()) == {"ITEM-0000", "ITEM-0002", "ITEM-0004"}
+    for item_id, item in loaded.items():
+        assert item.item_id == item_id
+        assert len(item.annotations) == 1
+        assert item.annotations[0].annotation_id == f"note-{item_id}"
+        assert len(item.history) == 1
+        assert item.history[0].transition_id == f"hist-{item_id}"
+
+
+def test_upsert_items_batch_writes_registry_caching_phi_scrubbing_and_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify upsert_items batches writes, caches registries per study, scrubs PHI, and hardens files."""
+    import os
+    import stat
+
+    db_path = tmp_path / "secure_dir" / "batch_writes.sqlite3"
+    store = TriageStore(db_path)
+
+    conn_calls = 0
+    registry_calls: list[str | None] = []
+    orig_connection = store._connection
+    orig_resolve = store._resolve_sensitivity_registry
+
+    @contextmanager
+    def _counting_connection() -> Iterator[sqlite3.Connection]:
+        nonlocal conn_calls
+        conn_calls += 1
+        with orig_connection() as conn:
+            yield conn
+
+    def _counting_resolve(study_key: str | None) -> object:
+        registry_calls.append(study_key)
+        return orig_resolve(study_key)
+
+    monkeypatch.setattr(store, "_connection", _counting_connection)
+    monkeypatch.setattr(store, "_resolve_sensitivity_registry", _counting_resolve)
+
+    # Empty batch is a no-op
+    store.upsert_items([])
+    assert conn_calls == 0
+    assert registry_calls == []
+
+    now = datetime.now(timezone.utc)
+    batch = [
+        TriageItem(
+            item_id="DUP-1",
+            study_key="STUDY-A",
+            status=TriageStatus.NEW,
+            assignee="alice",
+            severity="high",
+            description="Check patient_name=Jane_Doe ssn=123-45-6789",
+            annotations=[
+                TriageAnnotation(
+                    annotation_id="ann-1",
+                    user_id="alice",
+                    comment="Note for patient_name=Jane_Doe",
+                    timestamp=now - timedelta(minutes=2),
+                )
+            ],
+        ),
+        TriageItem(
+            item_id="DUP-1",
+            study_key="STUDY-A",
+            status=TriageStatus.UNDER_REVIEW,
+            assignee="alice",
+            severity="high",
+            annotations=[
+                TriageAnnotation(
+                    annotation_id="ann-2",
+                    user_id="alice",
+                    comment="Follow-up review",
+                    timestamp=now - timedelta(minutes=1),
+                )
+            ],
+        ),
+        TriageItem(
+            item_id="OTHER-2",
+            study_key="STUDY-B",
+            status=TriageStatus.NEW,
+            severity="low",
+            description="Routine check",
+        ),
+    ]
+
+    store.upsert_items(batch)
+
+    assert conn_calls == 1
+    assert registry_calls == ["STUDY-A", "STUDY-B"]
+
+    dup_item = store.get_triage_item("DUP-1")
+    assert dup_item is not None
+    assert dup_item.status == TriageStatus.UNDER_REVIEW
+    assert dup_item.description is not None
+    assert "Jane_Doe" not in dup_item.description
+    assert "123-45-6789" not in dup_item.description
+    assert [a.annotation_id for a in dup_item.annotations] == ["ann-1", "ann-2"]
+    assert "Jane_Doe" not in dup_item.annotations[0].comment
+    assert len(dup_item.history) == 1
+    assert dup_item.history[0].from_status == TriageStatus.NEW
+    assert dup_item.history[0].to_status == TriageStatus.UNDER_REVIEW
+    assert dup_item.history[0].user_id == "alice"
+
+    other_item = store.get_triage_item("OTHER-2")
+    assert other_item is not None
+    assert other_item.study_key == "STUDY-B"
+
+    if os.name == "posix":
+        assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_upsert_items_rolls_back_full_transaction_on_illegal_transition(tmp_path: Path) -> None:
+    """Verify an illegal transition in upsert_items rolls back the entire batch atomically."""
+    store = TriageStore(tmp_path / "rollback.sqlite3")
+    resolved_item = TriageItem(
+        item_id="RESOLVED-1",
+        study_key="STUDY-A",
+        status=TriageStatus.RESOLVED,
+        severity="high",
+    )
+    store.upsert_item(resolved_item)
+
+    with pytest.raises(ValueError, match="Cannot transition triage status from RESOLVED to NEW"):
+        store.upsert_items(
+            [
+                _seed_item("VALID-BEFORE-FAIL"),
+                TriageItem(
+                    item_id="RESOLVED-1",
+                    study_key="STUDY-A",
+                    status=TriageStatus.NEW,
+                    severity="high",
+                ),
+            ]
+        )
+
+    assert store.get_triage_item("VALID-BEFORE-FAIL") is None
+    unchanged = store.get_triage_item("RESOLVED-1")
+    assert unchanged is not None
+    assert unchanged.status == TriageStatus.RESOLVED
+
+
+def test_upsert_items_retries_operational_error_without_duplicating_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify transient OperationalError retries the full batch cleanly without duplicates."""
+    store = TriageStore(tmp_path / "retry.sqlite3", retry_attempts=3)
+    store.upsert_item(_seed_item("RETRY-1"))
+
+    attempts = 0
+    orig_upsert_on_conn = store._upsert_item_on_conn
+
+    def _flaky_upsert_on_conn(
+        conn: sqlite3.Connection,
+        item: TriageItem,
+        *,
+        registry: object,
+        now: str,
+    ) -> None:
+        nonlocal attempts
+        orig_upsert_on_conn(conn, item, registry=registry, now=now)  # type: ignore[arg-type]
+        if item.item_id == "RETRY-2" and attempts == 0:
+            attempts += 1
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_upsert_item_on_conn", _flaky_upsert_on_conn)
+    monkeypatch.setattr("imednet_workflows.triage_store.time.sleep", lambda _s: None)
+
+    updated_1 = TriageItem(
+        item_id="RETRY-1",
+        study_key="STUDY-A",
+        status=TriageStatus.UNDER_REVIEW,
+        assignee="triager",
+        severity="critical",
+        annotations=[
+            TriageAnnotation(
+                annotation_id="note-RETRY-1-extra",
+                user_id="triager",
+                comment="retry annotation",
+                timestamp=datetime.now(timezone.utc),
+            )
+        ],
+    )
+    new_2 = _seed_item("RETRY-2")
+    store.upsert_items([updated_1, new_2])
+
+    assert attempts == 1
+    item_1 = store.get_triage_item("RETRY-1")
+    item_2 = store.get_triage_item("RETRY-2")
+    assert item_1 is not None and item_2 is not None
+    assert item_1.status == TriageStatus.UNDER_REVIEW
+    assert len(item_1.annotations) == 2
+    assert len(item_1.history) == 2
+    assert len(item_2.annotations) == 1
+    assert len(item_2.history) == 1

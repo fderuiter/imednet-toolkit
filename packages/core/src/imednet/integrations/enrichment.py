@@ -47,6 +47,7 @@ def _to_snake_case(name: str) -> str:
 _CACHED_SENS_FS: frozenset[str] = frozenset()
 _CACHED_EXEMPT_FS: frozenset[str] = frozenset()
 _KEY_SENS_CACHE: dict[str, bool] = {}
+_KEY_EXEMPT_CACHE: dict[str, bool] = {}
 _CLEAN_STR_KEYS: set[str] = set()
 _CONTAINER_TYPES = (dict, list, tuple)
 _BUILTIN_SCALARS = frozenset({str, int, float, bool, type(None)})
@@ -79,7 +80,7 @@ def _clone_builtin_tree(value: Any) -> Any:
     return value
 
 
-def _get_key_sens_cache() -> dict[str, bool]:
+def _get_key_phi_caches() -> tuple[dict[str, bool], dict[str, bool]]:
     global _CACHED_SENS_FS, _CACHED_EXEMPT_FS
     sens = global_sensitivity_registry._sensitive_keys
     exempt = global_sensitivity_registry._exempt_keys
@@ -87,11 +88,44 @@ def _get_key_sens_cache() -> dict[str, bool]:
         _CACHED_SENS_FS = frozenset(sens)
         _CACHED_EXEMPT_FS = frozenset(exempt)
         _KEY_SENS_CACHE.clear()
+        _KEY_EXEMPT_CACHE.clear()
         _CLEAN_STR_KEYS.clear()
-    elif len(_KEY_SENS_CACHE) > 4096:
+    elif len(_KEY_SENS_CACHE) > 4096 or len(_KEY_EXEMPT_CACHE) > 4096:
         _KEY_SENS_CACHE.clear()
+        _KEY_EXEMPT_CACHE.clear()
         _CLEAN_STR_KEYS.clear()
-    return _KEY_SENS_CACHE
+    return _KEY_SENS_CACHE, _KEY_EXEMPT_CACHE
+
+
+def _get_key_sens_cache() -> dict[str, bool]:
+    sens_cache, _ = _get_key_phi_caches()
+    return sens_cache
+
+
+def _is_cached_exempt(key: str, exempt_cache: dict[str, bool]) -> bool:
+    if key.__class__ is str:
+        cached = exempt_cache.get(key)
+        if cached is not None:
+            return cached
+        res = global_sensitivity_registry.is_exempt(key)
+        if len(exempt_cache) >= 4096:
+            exempt_cache.clear()
+        exempt_cache[key] = res
+        return res
+    return global_sensitivity_registry.is_exempt(key)
+
+
+def _is_cached_sensitive(key: str, sens_cache: dict[str, bool]) -> bool:
+    if key.__class__ is str:
+        cached = sens_cache.get(key)
+        if cached is not None:
+            return cached
+        res = global_sensitivity_registry.is_sensitive(key)
+        if len(sens_cache) >= 4096:
+            sens_cache.clear()
+        sens_cache[key] = res
+        return res
+    return global_sensitivity_registry.is_sensitive(key)
 
 
 def _mask_default_phi_cow(value: Any, key_cache: dict[str, bool]) -> Any:
@@ -1137,6 +1171,8 @@ class EnrichmentPipeline:
         self._domain_snake_counts: dict[tuple[str, str], int] = {}
         self._form_var_mappings: dict[tuple[str, str], Any] = {}
         self._form_snake_mappings: dict[tuple[str, str], Any] = {}
+        self._fallback_entries: list[tuple[Any, str, str]] = []
+        self._fallback_rules_cache: dict[tuple[str | None, str | None], tuple[Any, ...]] = {}
 
         for mapping in config.mappings:
             if mapping.source_variable_name:
@@ -1149,6 +1185,8 @@ class EnrichmentPipeline:
                 norm_fk = _normalize_key(raw_fk).replace("_", "") if raw_fk else ""
 
                 self.all_mappings.append(mapping)
+                if mapping.fallback_value is not None:
+                    self._fallback_entries.append((mapping, norm_dom, norm_fk))
                 self.mappings.setdefault(src_var, mapping)
                 self._var_rule_counts[src_var] = self._var_rule_counts.get(src_var, 0) + 1
                 if snake_src:
@@ -1301,51 +1339,54 @@ class EnrichmentPipeline:
         *,
         norm_domain: str | None,
         norm_form_key: str | None,
-    ) -> list[Any]:
+    ) -> tuple[Any, ...]:
         """Return rules with ``fallback_value`` applicable to ``(norm_domain, norm_form_key)``."""
+        cache_key = (norm_domain, norm_form_key)
+        cached = self._fallback_rules_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         if norm_domain is None and norm_form_key is None:
             # Without form or domain context, only unambiguous single-rule variables can apply
-            return [
+            result = tuple(
                 rule
-                for rule in self.all_mappings
-                if rule.fallback_value is not None
-                and not (rule.source_form_key or "").strip()
+                for rule, _r_dom, _r_fk in self._fallback_entries
+                if not (rule.source_form_key or "").strip()
                 and self._var_rule_counts.get(rule.source_variable_name, 0) <= 1
-            ]
+            )
+        else:
+            candidates: list[Any] = []
+            bare_dom_fk = _normalize_key(norm_domain).replace("_", "") if norm_domain else ""
+            for rule, r_dom, r_fk in self._fallback_entries:
+                if norm_domain and r_dom and r_dom != norm_domain:
+                    continue
+                if (
+                    norm_form_key
+                    and r_fk
+                    and r_fk != norm_form_key
+                    and not (
+                        norm_domain
+                        and norm_form_key == bare_dom_fk
+                        and r_dom == norm_domain
+                        and self._domain_var_counts.get((norm_domain, rule.source_variable_name), 0)
+                        == 1
+                    )
+                ):
+                    continue
+                if (
+                    not norm_form_key
+                    and norm_domain
+                    and r_fk
+                    and self._domain_var_counts.get((norm_domain, rule.source_variable_name), 0) > 1
+                ):
+                    continue
+                candidates.append(rule)
+            result = tuple(candidates)
 
-        candidates: list[Any] = []
-        bare_dom_fk = _normalize_key(norm_domain).replace("_", "") if norm_domain else ""
-        for rule in self.all_mappings:
-            if rule.fallback_value is None:
-                continue
-            r_dom = resolve_sdtm_domain(rule.domain, fallback="") if rule.domain else ""
-            r_fk_raw = rule.source_form_key or ""
-            r_fk = _normalize_key(r_fk_raw).replace("_", "") if r_fk_raw else ""
-
-            if norm_domain and r_dom and r_dom != norm_domain:
-                continue
-            if (
-                norm_form_key
-                and r_fk
-                and r_fk != norm_form_key
-                and not (
-                    norm_domain
-                    and norm_form_key == bare_dom_fk
-                    and r_dom == norm_domain
-                    and self._domain_var_counts.get((norm_domain, rule.source_variable_name), 0)
-                    == 1
-                )
-            ):
-                continue
-            if (
-                not norm_form_key
-                and norm_domain
-                and r_fk
-                and self._domain_var_counts.get((norm_domain, rule.source_variable_name), 0) > 1
-            ):
-                continue
-            candidates.append(rule)
-        return candidates
+        if len(self._fallback_rules_cache) >= 4096:
+            self._fallback_rules_cache.clear()
+        self._fallback_rules_cache[cache_key] = result
+        return result
 
     def process(
         self,
@@ -1411,6 +1452,8 @@ class EnrichmentPipeline:
             else None
         ) or None
 
+        sens_cache, exempt_cache = _get_key_phi_caches() if mask_phi else (None, None)
+
         return self._transform_recursive(
             data,
             depth=0,
@@ -1425,6 +1468,8 @@ class EnrichmentPipeline:
                     or isinstance(data.get("record_data"), dict)
                 )
             ),
+            _sens_cache=sens_cache,
+            _exempt_cache=exempt_cache,
         )
 
     def _evaluate_business_logic(self, expr: str, value: Any) -> Any:
@@ -1459,16 +1504,27 @@ class EnrichmentPipeline:
         norm_domain: str | None = None,
         norm_form_key: str | None = None,
         apply_missing_fallbacks: bool = False,
+        _sens_cache: dict[str, bool] | None = None,
+        _exempt_cache: dict[str, bool] | None = None,
     ) -> Any:
         """Recursively transform data structures."""
+        if mask_phi and (_sens_cache is None or _exempt_cache is None):
+            _sens_cache, _exempt_cache = _get_key_phi_caches()
+
         if isinstance(data, dict):
             new_dict: dict[str, Any] = {}
             for k, v in data.items():
                 new_key = k
                 is_phi_key = False
-                if mask_phi and isinstance(k, str) and not global_sensitivity_registry.is_exempt(k):
+                if (
+                    mask_phi
+                    and isinstance(k, str)
+                    and _exempt_cache is not None
+                    and _sens_cache is not None
+                    and not _is_cached_exempt(k, _exempt_cache)
+                ):
                     is_phi_key = _matches_custom_phi_key(k, self.phi_keys) or (
-                        not _skip_default_phi and global_sensitivity_registry.is_sensitive(k)
+                        not _skip_default_phi and _is_cached_sensitive(k, _sens_cache)
                     )
                 if is_phi_key and isinstance(v, (dict, list, tuple)):
                     new_dict[new_key] = _MASKED_VALUE
@@ -1484,6 +1540,8 @@ class EnrichmentPipeline:
                         norm_domain=norm_domain,
                         norm_form_key=norm_form_key,
                         apply_missing_fallbacks=is_record_payload_child,
+                        _sens_cache=_sens_cache,
+                        _exempt_cache=_exempt_cache,
                     )
                     if isinstance(v, (dict, list, tuple))
                     else v
@@ -1536,12 +1594,15 @@ class EnrichmentPipeline:
                     target_is_phi = False
                     if (
                         mask_phi
+                        and not is_phi_key
+                        and new_key != k
                         and isinstance(new_key, str)
-                        and not global_sensitivity_registry.is_exempt(new_key)
+                        and _exempt_cache is not None
+                        and _sens_cache is not None
+                        and not _is_cached_exempt(new_key, _exempt_cache)
                     ):
                         target_is_phi = _matches_custom_phi_key(new_key, self.phi_keys) or (
-                            not _skip_default_phi
-                            and global_sensitivity_registry.is_sensitive(new_key)
+                            not _skip_default_phi and _is_cached_sensitive(new_key, _sens_cache)
                         )
                     if is_phi_key or target_is_phi:
                         new_val = _MASKED_VALUE
@@ -1554,7 +1615,7 @@ class EnrichmentPipeline:
                         continue
                 new_dict[new_key] = new_val
 
-            if apply_missing_fallbacks and self.all_mappings:
+            if apply_missing_fallbacks and self._fallback_entries:
                 for fb_rule in self._applicable_fallback_rules(
                     norm_domain=norm_domain,
                     norm_form_key=norm_form_key,
@@ -1567,12 +1628,14 @@ class EnrichmentPipeline:
                         if (
                             mask_phi
                             and isinstance(target_k, str)
-                            and not global_sensitivity_registry.is_exempt(target_k)
+                            and _exempt_cache is not None
+                            and _sens_cache is not None
+                            and not _is_cached_exempt(target_k, _exempt_cache)
                             and (
                                 _matches_custom_phi_key(target_k, self.phi_keys)
                                 or (
                                     not _skip_default_phi
-                                    and global_sensitivity_registry.is_sensitive(target_k)
+                                    and _is_cached_sensitive(target_k, _sens_cache)
                                 )
                             )
                         ):
@@ -1589,6 +1652,8 @@ class EnrichmentPipeline:
                     _skip_default_phi=_skip_default_phi,
                     norm_domain=norm_domain,
                     norm_form_key=norm_form_key,
+                    _sens_cache=_sens_cache,
+                    _exempt_cache=_exempt_cache,
                 )
                 for item in data
             ]
@@ -1601,6 +1666,8 @@ class EnrichmentPipeline:
                     _skip_default_phi=_skip_default_phi,
                     norm_domain=norm_domain,
                     norm_form_key=norm_form_key,
+                    _sens_cache=_sens_cache,
+                    _exempt_cache=_exempt_cache,
                 )
                 for item in data
             )

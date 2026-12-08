@@ -668,6 +668,103 @@ def test_validate_odm_xml_detects_schema_violations() -> None:
     assert len(errors) >= 1
 
 
+def test_validate_odm_xml_caches_compiled_xsd_schema_and_isolates_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_odm_xml compiles the XSD once, isolates error_log across threads, and preserves XXE checks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lxml import etree as lxml_etree  # type: ignore[import-untyped]
+
+    from imednet.datadict import cdisc_builders
+
+    valid_odm = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>Study 1</StudyName>
+      <StudyDescription>Desc</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV1" Name="v1"/>
+  </Study>
+</ODM>
+"""
+    invalid_odm = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="InvalidType" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <UnknownElement/>
+</ODM>
+"""
+    xxe_payload = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="S1"><GlobalVariables><StudyName>&xxe;</StudyName><StudyDescription>D</StudyDescription><ProtocolName>P</ProtocolName></GlobalVariables></Study>
+</ODM>
+"""
+
+    compile_calls = 0
+    real_xml_schema = lxml_etree.XMLSchema
+
+    def _counting_xml_schema(doc: Any) -> Any:
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_xml_schema(doc)
+
+    monkeypatch.setattr(cdisc_builders, "_ODM_XSD_SCHEMA_CACHE", {})
+    monkeypatch.setattr(lxml_etree, "XMLSchema", _counting_xml_schema)
+
+    assert validate_odm_xml(valid_odm) == []
+    assert len(validate_odm_xml(invalid_odm)) >= 1
+    assert validate_odm_xml(valid_odm) == []
+    assert compile_calls == 1
+
+    payloads = [valid_odm if idx % 2 == 0 else invalid_odm for idx in range(16)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(validate_odm_xml, payloads))
+
+    assert compile_calls == 1
+    for idx, errs in enumerate(results):
+        if idx % 2 == 0:
+            assert errs == []
+        else:
+            assert len(errs) >= 1
+
+    xxe_errors = validate_odm_xml(xxe_payload)
+    assert xxe_errors and any(
+        "DefusedXml" in err or "EntitiesForbidden" in err or "DTDForbidden" in err
+        for err in xxe_errors
+    )
+
+
+def test_validate_odm_xml_skips_xsd_cleanly_when_lxml_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_odm_xml skips XSD compilation cleanly when lxml raises ImportError."""
+    import builtins
+
+    valid_odm = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="F1" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>Study 1</StudyName>
+      <StudyDescription>Desc</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV1" Name="v1"/>
+  </Study>
+</ODM>
+"""
+    real_import = builtins.__import__
+
+    def _block_lxml(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "lxml" or name.startswith("lxml."):
+            raise ImportError("No module named 'lxml'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_lxml)
+    assert validate_odm_xml(valid_odm) == []
+
+
 def test_dataset_json_v11_cdash_and_sdtm_schema_validation_and_roundtrip(tmp_path: Path) -> None:
     """Dataset-JSON v1.1 envelopes validate against official schema for both CDASH Forms and SDTM domains."""
     bundle = _sample_clinical_bundle()
@@ -2124,3 +2221,129 @@ def test_redcap_to_odm_roundtrip_preserves_dmy_checkbox_identifier_phi_masking_a
     assert {v.variableName: v.variableType for v in meta_only_dd.forms[0].variables}[
         "symptoms"
     ] == "Checkbox"
+
+
+def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path) -> None:
+    """Dataset-JSON envelope construction, bundling, serialization, loading, and schema caching avoid redundant work."""
+    from unittest.mock import patch
+
+    from imednet.datadict import cdisc_builders as cb
+    from imednet.datadict.exchange import DatasetJsonBundle, DatasetJsonColumn, DatasetJsonEnvelope
+
+    cb._load_dataset_json_schema.cache_clear()
+    cb._get_dataset_json_validator.cache_clear()
+
+    orig_validate = cb._validate_dataset_json_mapping
+    orig_to_json_dict = DatasetJsonEnvelope.to_json_dict
+    orig_read_text = Path.read_text
+
+    validate_calls = 0
+    dump_calls = 0
+    schema_reads = 0
+
+    def spy_validate(data: Any) -> list[str]:
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(data)
+
+    def spy_to_json_dict(self: DatasetJsonEnvelope) -> dict[str, Any]:
+        nonlocal dump_calls
+        dump_calls += 1
+        return orig_to_json_dict(self)
+
+    def spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal schema_reads
+        if self == cb.DATASET_JSON_110_SCHEMA_PATH:
+            schema_reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    with (
+        patch.object(cb, "_validate_dataset_json_mapping", side_effect=spy_validate),
+        patch.object(DatasetJsonEnvelope, "to_json_dict", spy_to_json_dict),
+        patch.object(Path, "read_text", spy_read_text),
+    ):
+        env = DatasetJsonEnvelope(
+            datasetJSONCreationDateTime="2026-04-01T12:00:00Z",
+            itemGroupOID="IG.DM",
+            records=1,
+            name="DM",
+            label="Demographics",
+            columns=(
+                DatasetJsonColumn(
+                    itemOID="IT.DM.USUBJID",
+                    name="USUBJID",
+                    label="Unique Subject Identifier",
+                    dataType="string",
+                ),
+            ),
+            rows=(("SUBJ-001",),),
+        )
+        assert env._schema_validated is True
+        assert validate_calls == 1
+        assert dump_calls == 1
+        assert schema_reads == 1
+
+        # Bundling validated envelopes must not re-run schema validation
+        bundle = DatasetJsonBundle(
+            studyOID="STUDY1",
+            datasetJSONCreationDateTime="2026-04-01T12:00:00Z",
+            datasets={"IG.DM": env},
+        )
+        assert bundle.datasets["IG.DM"] is env
+        assert validate_calls == 1
+        assert dump_calls == 1
+
+        # to_dataset_json on a validated envelope dumps once and skips re-validation
+        rendered = to_dataset_json(env)
+        assert validate_calls == 1
+        assert dump_calls == 2
+
+        # Writing and reloading via load_dataset_json validates only once
+        dj_file = tmp_path / "dm.json"
+        dj_file.write_text(rendered, encoding="utf-8")
+        validate_calls = 0
+        loaded = load_dataset_json(dj_file)
+        assert loaded._schema_validated is True
+        assert validate_calls == 1
+        assert schema_reads == 1
+
+        # model_copy(update=...) clears _schema_validated and re-validates on to_dataset_json
+        validate_calls = 0
+        dump_calls = 0
+        copied_valid = env.model_copy(update={"file_oid": "FILE.CUSTOM.01"})
+        assert copied_valid._schema_validated is False
+        to_dataset_json(copied_valid)
+        assert validate_calls == 1
+        assert dump_calls == 1
+
+        # Invalid model_copy(update=...) is rejected by to_dataset_json
+        copied_invalid = env.model_copy(update={"dataset_json_creation_datetime": "not-iso"})
+        assert copied_invalid._schema_validated is False
+        with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
+            to_dataset_json(copied_invalid)
+
+        # Invalid model_construct(...) is rejected by to_dataset_json
+        constructed_invalid = DatasetJsonEnvelope.model_construct(
+            dataset_json_creation_datetime="not-iso",
+            dataset_json_version="1.1.0",
+            item_group_oid="IG.DM",
+            records=1,
+            name="DM",
+            label="Demographics",
+            columns=env.columns,
+            rows=env.rows,
+        )
+        with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
+            to_dataset_json(constructed_invalid)
+
+        # Mutating get_dataset_json_schema() output does not affect cached schema or validator
+        schema_copy = get_dataset_json_schema()
+        schema_copy["properties"]["records"]["type"] = "boolean"
+        schema_copy["required"].clear()
+        schema_copy["mutated"] = True
+        fresh_schema = get_dataset_json_schema()
+        assert "mutated" not in fresh_schema
+        assert fresh_schema["properties"]["records"]["type"] == "integer"
+        assert "records" in fresh_schema["required"]
+        assert validate_dataset_json(env) == []
+        assert schema_reads == 1
