@@ -469,7 +469,7 @@ class TestTabularSQLSinkRetryAndSanitization:
         sleeps = []
         monkeypatch.setattr("tenacity.nap.time.sleep", sleeps.append)
         tracer = MagicMock()
-        sentinel = "postgresql://user:password_secret@localhost:5432/db"
+        sentinel = "postgresql://user:password_secret@localhost:5432/db"  # pragma: allowlist secret
         cfg = TabularSinkConfig(study_key="STUDY", max_retries=2, tracer=tracer)
         sink = TabularSQLSink("tbl", MagicMock(), cfg)
 
@@ -495,7 +495,7 @@ class TestTabularSQLSinkRetryAndSanitization:
         """Assert transient driver messages are redacted from error, log, and tracer."""
         monkeypatch.setattr("tenacity.nap.time.sleep", lambda _: None)
         tracer = MagicMock()
-        sentinel = "mysql://root:secret_mysql_pass@localhost/clinical"
+        sentinel = "mysql://root:secret_mysql_pass@localhost/clinical"  # pragma: allowlist secret
         cfg = TabularSinkConfig(study_key="STUDY", max_retries=0, tracer=tracer)
         sink = TabularSQLSink("tbl", MagicMock(), cfg)
 

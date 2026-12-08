@@ -21,6 +21,7 @@ from imednet.spi.utils import (
 )
 
 from .._airflow_compat import (
+    AirflowException,
     AirflowNotFoundException,
     AirflowSecretsBackendAccessDenied,
     BaseHook,
@@ -92,25 +93,39 @@ class ImednetHook(BaseHook):
 
     @staticmethod
     def _parsed_extras(value: object) -> MutableMapping[str, object] | None:
-        """Return parsed connection extras when value is a dict-like payload."""
+        """Return parsed connection extras when value is a dict-like payload.
+
+        Raises :class:`AirflowException` when a non-empty JSON string is malformed
+        or decodes to a non-object JSON value.
+        """
         if isinstance(value, Mapping):
             return cast(MutableMapping[str, object], dict(value))
         if isinstance(value, str):
+            if not value.strip():
+                return None
             try:
                 parsed = json.loads(value)
-            except json.JSONDecodeError:
-                return None
-            if isinstance(parsed, dict):
-                return cast(MutableMapping[str, object], parsed)
+            except json.JSONDecodeError as exc:
+                raise AirflowException(
+                    f"Malformed Airflow connection extra JSON: {exc.msg} "
+                    f"(line {exc.lineno}, column {exc.colno})"
+                ) from None
+            if not isinstance(parsed, dict):
+                raise AirflowException(
+                    "Malformed Airflow connection extra JSON: "
+                    f"expected a JSON object, got {type(parsed).__name__}"
+                )
+            return cast(MutableMapping[str, object], parsed)
+        if isinstance(value, (list, int, float, bool)):
+            raise AirflowException(
+                "Malformed Airflow connection extra JSON: "
+                f"expected a JSON object, got {type(value).__name__}"
+            )
         return None
 
     @classmethod
     def _connection_extras(cls, conn: object) -> MutableMapping[str, object]:
         """Resolve extras from Airflow connection objects across API versions."""
-        extras = cls._parsed_extras(getattr(conn, "extra_dejson", None))
-        if extras is not None:
-            return extras
-
         get_extra = getattr(conn, "get_extra", None)
         if callable(get_extra):
             try:
@@ -122,6 +137,10 @@ class ImednetHook(BaseHook):
                 return extras
 
         extras = cls._parsed_extras(getattr(conn, "extra", None))
+        if extras is not None:
+            return extras
+
+        extras = cls._parsed_extras(getattr(conn, "extra_dejson", None))
         if extras is not None:
             return extras
         return {}
@@ -589,14 +608,21 @@ class ImednetHook(BaseHook):
         from imednet.spi.sinks import redact_uri
 
         default_url = "https://edc.prod.imednetapi.com"
+        conn: object | None = None
         try:
             conn = self._get_airflow_connection(self.imednet_conn_id)
-            extras_dict = self._connection_extras(conn)
-            raw_url = self._resolve_connection_base_url(conn, extras_dict)
         except AirflowSecretsBackendAccessDenied:
             raise
         except Exception:
-            raw_url = None
+            conn = None
+
+        raw_url: str | None = None
+        if conn is not None:
+            extras_dict = self._connection_extras(conn)
+            try:
+                raw_url = self._resolve_connection_base_url(conn, extras_dict)
+            except Exception:
+                raw_url = None
 
         env_url = self._string_or_none(os.environ.get("IMEDNET_BASE_URL"))
         resolved = raw_url or (sanitize_base_url(env_url) if env_url else None) or default_url
