@@ -1035,6 +1035,43 @@ def test_check_pypi_install_tags_enforces_git_release_tags(tmp_path: Path) -> No
     )
     assert check_pypi_install_tags(repo) is True
 
+    # Reset README to valid state and verify docs/ RST and tui_stub checks
+    (repo / "README.md").write_text(
+        "## Installation\n\n```bash\npip install imednet\n```\n",
+        encoding="utf-8",
+    )
+    docs_howto = repo / "docs" / "how-to"
+    docs_howto.mkdir(parents=True)
+    cli_rst = docs_howto / "cli.rst"
+    cli_rst.write_text(
+        'CLI\n===\n\n.. code-block:: bash\n\n   pip install "imednet[tui]"\n',
+        encoding="utf-8",
+    )
+    assert check_pypi_install_tags(repo) is True
+
+    cli_rst.write_text(
+        "CLI\n===\n\n.. code-block:: bash\n\n"
+        '   pip install -e ./packages/plugins-tui -e "./packages/core[tui]"\n',
+        encoding="utf-8",
+    )
+    assert check_pypi_install_tags(repo) is False
+
+    # Advertising unreleased imednet[tui] in tui_stub fails
+    cli_init = repo / "packages" / "core" / "src" / "imednet" / "cli" / "__init__.py"
+    cli_init.parent.mkdir(parents=True)
+    cli_init.write_text(
+        "def tui_stub(args):\n    print(\"Run: pip install 'imednet[tui]'\")\n",
+        encoding="utf-8",
+    )
+    assert check_pypi_install_tags(repo) is True
+
+    cli_init.write_text(
+        "def tui_stub(args):\n"
+        '    print(\'Install from source: pip install -e ./packages/plugins-tui -e "./packages/core[tui]"\')\n',
+        encoding="utf-8",
+    )
+    assert check_pypi_install_tags(repo) is False
+
 
 def test_validate_docs_checks_pass_outside_repo_root_and_fail_fast_on_missing_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
