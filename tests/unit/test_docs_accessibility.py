@@ -426,6 +426,65 @@ def test_headerlink_and_viewcode_css_contracts() -> None:
 
 
 @pytest.mark.unit
+def test_genindex_jumpbox_css_contracts() -> None:
+    """Verify custom.css enforces 24x24px target floors, flex wrapping, and 3-mode focus rings on .genindex-jumpbox."""
+    import re
+
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+
+    jumpbox_container_match = re.search(
+        r"\.genindex-jumpbox\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert jumpbox_container_match is not None
+    jumpbox_container_body = jumpbox_container_match.group(1)
+    for expected_container_decl in (
+        "display: flex;",
+        "flex-wrap: wrap;",
+        "align-items: center;",
+        "gap: 0.25rem;",
+    ):
+        assert expected_container_decl in jumpbox_container_body
+
+    jumpbox_link_match = re.search(
+        r"\.genindex-jumpbox\s+a\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert jumpbox_link_match is not None
+    jumpbox_link_body = jumpbox_link_match.group(1)
+    for expected_link_decl in (
+        "display: inline-flex;",
+        "align-items: center;",
+        "justify-content: center;",
+        "min-width: 24px;",
+        "min-height: 24px;",
+        "border-radius: 2px;",
+    ):
+        assert expected_link_decl in jumpbox_link_body
+
+    # 2px :focus-visible outlines across default, prefers-contrast: more, and forced-colors: active
+    assert css_content.count(".genindex-jumpbox a:focus-visible") >= 3, (
+        "Expected .genindex-jumpbox a:focus-visible in base, prefers-contrast: more, and forced-colors: active blocks"
+    )
+
+    genindex_table_match = re.search(
+        r"table\.genindextable\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert genindex_table_match is not None
+    genindex_table_body = genindex_table_match.group(1)
+    for expected_table_decl in (
+        "table-layout: fixed;",
+        "width: 100%;",
+        "overflow-wrap: anywhere;",
+    ):
+        assert expected_table_decl in genindex_table_body
+
+
+@pytest.mark.unit
 def test_vpat_document_conformance() -> None:
     """Ensure VPAT document and showcase mock reflect community ownership and verified capabilities."""
     from imednet_tui.app import ImednetTuiApp
@@ -6836,6 +6895,68 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                     link_page.emulate_media(forced_colors="none")
                     link_page.evaluate("document.body.setAttribute('data-theme', 'light')")
 
+                    # 7c-2. genindex.html .genindex-jumpbox a 4-mode focus ring
+                    link_page.goto(
+                        f"http://127.0.0.1:{port}/genindex.html",
+                        wait_until="load",
+                    )
+                    link_page.add_script_tag(content=contrast_helper_js)
+                    link_page.add_script_tag(content=outline_helper_js)
+                    jumpbox_count = link_page.evaluate(
+                        """() => {
+                            const links = Array.from(document.querySelectorAll('.genindex-jumpbox a'));
+                            if (links[0]) links[0].id = 'test-genindex-jumpbox-link';
+                            return links.length;
+                        }"""
+                    )
+                    assert jumpbox_count >= 20
+
+                    for theme in ("light", "dark"):
+                        link_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                        link_page.locator("#test-genindex-jumpbox-link").focus()
+                        link_page.keyboard.press("Shift")
+                        jb_std = link_page.evaluate(
+                            "window.__checkToggleOutline('#test-genindex-jumpbox-link')"
+                        )
+                        assert jb_std["matches"] is True
+                        assert jb_std["style"] == "solid" and jb_std["width"] == "2px"
+                        assert jb_std["contrast"] >= 4.5
+
+                    link_page.emulate_media(contrast="more")
+                    for theme in ("light", "dark"):
+                        link_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
+                        link_page.locator("#test-genindex-jumpbox-link").focus()
+                        link_page.keyboard.press("Shift")
+                        jb_hc = link_page.evaluate(
+                            "window.__checkToggleOutline('#test-genindex-jumpbox-link')"
+                        )
+                        assert jb_hc["matches"] is True
+                        assert jb_hc["style"] == "solid" and jb_hc["width"] == "2px"
+                        assert jb_hc["contrast"] >= 7.0
+                    link_page.emulate_media(contrast="no-preference")
+
+                    link_page.emulate_media(forced_colors="active")
+                    fc_jb_hl = link_page.evaluate(
+                        """() => {
+                            const p = document.createElement('span');
+                            p.style.cssText = 'forced-color-adjust: none !important; outline: 2px solid Highlight !important; display: none;';
+                            document.body.appendChild(p);
+                            const c = getComputedStyle(p).outlineColor;
+                            p.remove();
+                            return c;
+                        }"""
+                    )
+                    link_page.locator("#test-genindex-jumpbox-link").focus()
+                    link_page.keyboard.press("Shift")
+                    jb_fc = link_page.evaluate(
+                        "window.__checkToggleOutline('#test-genindex-jumpbox-link')"
+                    )
+                    assert jb_fc["matches"] is True
+                    assert jb_fc["style"] == "solid" and jb_fc["width"] == "2px"
+                    assert jb_fc["color"] == fc_jb_hl
+                    link_page.emulate_media(forced_colors="none")
+                    link_page.evaluate("document.body.setAttribute('data-theme', 'light')")
+
                     # 7d. 24x24px SC 2.5.8 target floors, SC 1.4.10 320px reflow, & axe-core 4.14.1 target-size
                     api_rel_pages = sorted(
                         p.relative_to(html_dir).as_posix()
@@ -6848,6 +6969,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         "explanation/schema_validation.html",
                         "reference/rest_api_reference.html",
                         "reference/VPAT.html",
+                        "genindex.html",
                         "py-modindex.html",
                         "_modules/imednet/auth/api_key.html",
                         "_modules/imednet/validation/cache.html",
@@ -6866,6 +6988,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         "explanation/parsing.html",
                         "explanation/schema_validation.html",
                         "how-to/cli.html",
+                        "genindex.html",
                         "_modules/imednet/auth/api_key.html",
                     )
 
@@ -6874,6 +6997,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         audited_hl = 0
                         audited_src = 0
                         audited_back = 0
+                        audited_jumpbox = 0
                         for ov_rel in target_audit_pages:
                             link_page.goto(
                                 f"http://127.0.0.1:{port}/{ov_rel}",
@@ -6887,18 +7011,21 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                     let hlCount = 0;
                                     let srcCount = 0;
                                     let backCount = 0;
+                                    let jumpboxCount = 0;
 
                                     for (const [sel, kind] of [
                                         ['a.headerlink', 'headerlink'],
                                         ['.viewcode-source-link', 'source'],
-                                        ['a.viewcode-back', 'backlink']
+                                        ['a.viewcode-back', 'backlink'],
+                                        ['.genindex-jumpbox a', 'genindex-jumpbox']
                                     ]) {
                                         for (const el of document.querySelectorAll(sel)) {
                                             const cs = getComputedStyle(el);
                                             if (cs.display === 'none') continue;
                                             if (kind === 'headerlink') hlCount += 1;
                                             else if (kind === 'source') srcCount += 1;
-                                            else backCount += 1;
+                                            else if (kind === 'backlink') backCount += 1;
+                                            else jumpboxCount += 1;
 
                                             const r = el.getBoundingClientRect();
                                             if (r.width < 24.0 - 0.05 || r.height < 24.0 - 0.05) {
@@ -6949,6 +7076,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                         hlCount,
                                         srcCount,
                                         backCount,
+                                        jumpboxCount,
                                         undersized: undersized.slice(0, 5),
                                         misaligned: misaligned.slice(0, 5),
                                         widthDiffViolations: widthDiffViolations.slice(0, 5)
@@ -6958,6 +7086,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                             audited_hl += page_audit["hlCount"]
                             audited_src += page_audit["srcCount"]
                             audited_back += page_audit["backCount"]
+                            audited_jumpbox += page_audit["jumpboxCount"]
                             assert page_audit["scrollWidth"] <= page_audit["innerWidth"], (
                                 f"Horizontal overflow on {ov_rel} at {vp_w}x{vp_h}: {page_audit}"
                             )
@@ -6980,7 +7109,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                 axe_focus_check = link_page.evaluate(
                                     """async () => {
                                         const focusTarget = document.querySelector(
-                                            'dt.sig > a.headerlink, h1 > a.headerlink, a.viewcode-back'
+                                            'dt.sig > a.headerlink, h1 > a.headerlink, a.viewcode-back, .genindex-jumpbox a'
                                         );
                                         if (focusTarget) focusTarget.focus();
                                         const res = await window.axe.run(document, {
@@ -7009,7 +7138,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                     content="a.headerlink { opacity: 1 !important; }"
                                 )
                                 first_hl = link_page.locator(
-                                    "a.headerlink, .viewcode-source-link, a.viewcode-back"
+                                    "a.headerlink, .viewcode-source-link, a.viewcode-back, .genindex-jumpbox a"
                                 ).first
                                 if first_hl.count() > 0:
                                     first_hl.hover()
@@ -7036,6 +7165,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         assert audited_hl >= 4000
                         assert audited_src >= 1400
                         assert audited_back >= 50
+                        assert audited_jumpbox >= 20
 
                     # Preserve 375x667 horizontal overflow check across key pages
                     link_page.set_viewport_size({"width": 375, "height": 667})
