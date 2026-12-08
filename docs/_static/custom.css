@@ -2708,4 +2708,277 @@ img.toggler:focus-visible,
         stroke: CanvasText !important;
         fill: CanvasText !important;
     }
+
+    .landing-hero,
+    .landing-hero-install,
+    .landing-hero-install-pre,
+    .diataxis-card,
+    .cli-reference-callout {
+        forced-color-adjust: none;
+        background-color: Canvas !important;
+        color: CanvasText !important;
+        border: 1px solid CanvasText !important;
+    }
+
+    .hero-copy-btn {
+        forced-color-adjust: none;
+        background-color: ButtonFace !important;
+        color: ButtonText !important;
+        border: 1px solid ButtonText !important;
+    }
+
+    .hero-copy-btn:hover {
+        forced-color-adjust: none;
+        background-color: Highlight !important;
+        color: HighlightText !important;
+        border: 1px solid ButtonText !important;
+    }
+
+    .hero-copy-btn:focus-visible {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px !important;
+    }
 }
+
+/* =========================================================================
+   Landing Hero Onboarding Block
+   ========================================================================= */
+
+.landing-hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: center;
+    background-color: var(--color-background-secondary);
+    border: 1px solid var(--color-background-border);
+    border-radius: 10px;
+    padding: 1.25rem 1.5rem;
+    margin: 1rem 0 1.75rem 0;
+}
+
+.landing-hero-summary p {
+    margin: 0;
+    font-size: 0.98rem;
+    line-height: 1.6;
+    color: var(--color-foreground-primary);
+}
+
+.landing-hero-install {
+    background-color: var(--color-background-primary);
+    border: 1px solid var(--color-background-border);
+    border-radius: 8px;
+    overflow: hidden;
+    min-width: 0;
+}
+
+.landing-hero-install-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 0.75rem;
+    background-color: var(--color-background-secondary);
+    border-bottom: 1px solid var(--color-background-border);
+}
+
+.landing-hero-install-label {
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-foreground-secondary);
+}
+
+.hero-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 48px;
+    min-height: 28px;
+    padding: 0.25rem 0.65rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--color-brand-primary);
+    background-color: var(--color-background-primary);
+    border: 1px solid var(--color-brand-primary);
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.hero-copy-btn:hover,
+.hero-copy-btn:focus-visible {
+    background-color: var(--color-brand-primary);
+    color: var(--color-brand-btn-text, var(--color-brand-button-text, #ffffff));
+}
+
+.hero-copy-btn:focus-visible {
+    outline: 2px solid var(--color-brand-primary);
+    outline-offset: 2px;
+}
+
+.landing-hero-install-pre {
+    margin: 0;
+    padding: 0.8rem 0.9rem;
+    font-family: var(--font-stack--monospace);
+    font-size: 0.85rem;
+    line-height: 1.55;
+    overflow-x: auto;
+    background-color: transparent;
+    color: var(--color-foreground-primary);
+}
+
+.landing-hero-install-pre code {
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: inherit;
+    color: inherit;
+}
+
+.hero-copy-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+/* =========================================================================
+   Diátaxis Documentation Overview Cards Grid
+   ========================================================================= */
+
+.diataxis-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.25rem;
+    margin: 1.25rem 0 2rem 0;
+}
+
+.diataxis-card {
+    background-color: var(--color-background-secondary);
+    border: 1px solid var(--color-background-border);
+    border-radius: 8px;
+    padding: 1.25rem 1.4rem;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.diataxis-card:hover {
+    border-color: var(--color-brand-primary);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+body[data-theme="dark"] .diataxis-card {
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4), 0 0 0 1px var(--color-background-border);
+}
+
+@media (prefers-color-scheme: dark) {
+    body:not([data-theme="light"]) .diataxis-card {
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4), 0 0 0 1px var(--color-background-border);
+    }
+}
+
+.diataxis-card .diataxis-card-title,
+.diataxis-card p.rubric {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--color-brand-primary);
+    margin-top: 0;
+    margin-bottom: 0.5rem;
+    line-height: 1.3;
+}
+
+.diataxis-card p {
+    font-size: 0.92rem;
+    color: var(--color-foreground-secondary);
+    margin-bottom: 0.75rem;
+    line-height: 1.5;
+}
+
+.diataxis-card ul {
+    margin-top: auto;
+    margin-bottom: 0;
+    padding-left: 1.2rem;
+}
+
+.diataxis-card ul li {
+    margin-bottom: 0.35rem;
+    font-size: 0.9rem;
+}
+
+.diataxis-card ul li a {
+    font-weight: 500;
+    text-decoration: none;
+}
+
+.diataxis-card ul li a:hover {
+    text-decoration: underline;
+}
+
+/* =========================================================================
+   Compact CLI Reference Callout Banner
+   ========================================================================= */
+
+.cli-reference-callout {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    background-color: var(--color-background-secondary);
+    border: 1px solid var(--color-background-border);
+    border-radius: 6px;
+    padding: 0.65rem 0.95rem;
+    margin: 1rem 0 1.5rem 0;
+    font-size: 0.875rem;
+    line-height: 1.45;
+    color: var(--color-foreground-secondary);
+}
+
+.cli-reference-callout::before {
+    content: "";
+    flex: 0 0 1rem;
+    width: 1rem;
+    height: 1rem;
+    background-color: var(--color-brand-primary);
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='currentColor'%3E%3Cpath fill-rule='evenodd' d='M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z' clip-rule='evenodd'/%3E%3C/svg%3E") no-repeat center / contain;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='currentColor'%3E%3Cpath fill-rule='evenodd' d='M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z' clip-rule='evenodd'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+
+.cli-reference-callout p {
+    margin: 0;
+    font-size: inherit;
+    color: inherit;
+}
+
+.cli-reference-callout a {
+    font-weight: 600;
+    color: var(--color-brand-primary);
+}
+
+@media (max-width: 768px) {
+    .landing-hero {
+        grid-template-columns: 1fr;
+        padding: 1rem 1.1rem;
+        gap: 0.9rem;
+    }
+
+    .diataxis-cards-grid {
+        grid-template-columns: 1fr;
+        gap: 1rem;
+    }
+
+    .cli-reference-callout {
+        align-items: flex-start;
+    }
+
+    .cli-reference-callout::before {
+        margin-top: 0.15rem;
+    }
+}
+

@@ -2865,8 +2865,14 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
     idx_wrapper_levels = [
         lvl for zone, lvl in page_headings.get("index.html", []) if zone == "toctree-wrapper"
     ]
-    assert idx_wrapper_levels == ["3", "3", "3", "3", "3"], (
-        f"Expected five aria-level='3' toctree captions under <h2> on index.html, got {idx_wrapper_levels}"
+    assert idx_wrapper_levels == [], (
+        f"Expected zero inline toctree captions on index.html (all five toctrees are :hidden:), got {idx_wrapper_levels}"
+    )
+    idx_sidebar_levels = [
+        lvl for zone, lvl in page_headings.get("index.html", []) if zone == "sidebar-tree"
+    ]
+    assert idx_sidebar_levels == ["2", "2", "2", "2", "2"], (
+        f"Expected five aria-level='2' sidebar toctree captions on index.html, got {idx_sidebar_levels}"
     )
     contrib_wrapper_levels = [
         lvl
@@ -3886,9 +3892,11 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         });
                     }"""
                 )
-                assert len(idx_heading_audit) >= 10
+                assert len(idx_heading_audit) == 5
                 idx_wrapper_texts = [h["text"] for h in idx_heading_audit if h["inToctreeWrapper"]]
-                assert "Maintainer & Contributor:" in idx_wrapper_texts
+                assert idx_wrapper_texts == []
+                idx_sidebar_texts = [h["text"] for h in idx_heading_audit if h["inSidebar"]]
+                assert "Maintainer & Contributor:" in idx_sidebar_texts
                 for h_item in idx_heading_audit:
                     assert h_item["ariaLevel"] in {"1", "2", "3", "4", "5", "6"}, (
                         f"index.html [role='heading'] ({h_item['text']!r}) has invalid aria-level={h_item['ariaLevel']!r}"
@@ -6401,8 +6409,8 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 assert static_source_count >= 1400
                 assert static_backlink_count >= 1300
 
-                # Duplicate section heading disambiguation on how-to/cli.html
-                cli_parsed = _parse_html_file(html_dir / "how-to" / "cli.html")
+                # Duplicate section heading disambiguation on reference/cli_reference.html
+                cli_parsed = _parse_html_file(html_dir / "reference" / "cli_reference.html")
                 cli_pos_labels = [
                     lbl
                     for _href, lbl in cli_parsed.headerlinks
@@ -6410,7 +6418,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 ]
                 assert len(cli_pos_labels) >= 2
                 assert len(set(cli_pos_labels)) == len(cli_pos_labels), (
-                    f"Duplicate Positional Arguments headerlink labels on how-to/cli.html: {cli_pos_labels}"
+                    f"Duplicate Positional Arguments headerlink labels on reference/cli_reference.html: {cli_pos_labels}"
                 )
 
                 _reset_context(restart_browser=True)

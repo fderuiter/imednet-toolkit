@@ -7,6 +7,25 @@
 Welcome to imednet's documentation!
 ===================================
 
+.. container:: landing-hero
+
+   .. container:: landing-hero-summary
+
+      **Unofficial Python SDK, CLI, workflow plugins, TUI, and Apache Airflow provider for the iMednet clinical Study EDC API.**
+      Automate ``Study``, ``Subject``, ``Form``, ``Record``, and ``Query`` workflows using typed sync/async clients, schema validation, and offline ``SimulationTransport`` fixtures.
+
+   .. container:: landing-hero-install
+
+      .. raw:: html
+
+         <div class="landing-hero-install-header">
+            <span class="landing-hero-install-label">Install from PyPI</span>
+            <button type="button" class="hero-copy-btn" data-copy-target="landing-hero-install-code" aria-label="Copy pip install commands">Copy</button>
+         </div>
+         <pre id="landing-hero-install-code" class="landing-hero-install-pre"><code class="language-bash">pip install imednet
+         pip install "imednet[cli]"</code></pre>
+         <span class="hero-copy-status" role="status" aria-live="polite" aria-atomic="true"></span>
+
 .. _interactive-showcase:
 
 Role-Based Pathways & Interactive Showcase
@@ -273,8 +292,59 @@ Documentation Overview
 
 This documentation is organized according to the Diátaxis framework into four main sections.
 
+.. container:: diataxis-cards-grid
+
+   .. container:: diataxis-card
+
+      .. rubric:: Tutorials
+         :class: diataxis-card-title
+
+      Learning-oriented guides for getting started with synchronous and asynchronous ``ImednetSDK`` workflows.
+
+      * :doc:`tutorials/quick_start`
+      * :doc:`tutorials/async_quick_start`
+      * :doc:`tutorials/examples/index`
+
+   .. container:: diataxis-card
+
+      .. rubric:: How-to Guides
+         :class: diataxis-card-title
+
+      Problem-oriented recipes for CLI usage, Data Dictionaries, 21 CFR Part 11 audits, exports, and clinical workflows.
+
+      * :doc:`how-to/cli`
+      * :doc:`how-to/data_dictionary`
+      * :doc:`how-to/audit_compliance`
+      * :doc:`how-to/export_destinations`
+      * :doc:`how-to/workflows/uat_workflow`
+
+   .. container:: diataxis-card
+
+      .. rubric:: Explanation
+         :class: diataxis-card-title
+
+      Understanding-oriented deep dives into package architecture, API design, parsing, validation, and plugins.
+
+      * :doc:`explanation/architecture`
+      * :doc:`explanation/api_overview`
+      * :doc:`explanation/schema_validation`
+      * :doc:`explanation/plugins`
+
+   .. container:: diataxis-card
+
+      .. rubric:: Reference
+         :class: diataxis-card-title
+
+      Information-oriented specifications for CLI syntax, REST endpoints, configuration, and automated API docs.
+
+      * :doc:`reference/cli_reference`
+      * :doc:`reference/rest_api_reference`
+      * :doc:`reference/configuration`
+      * :doc:`reference/api/core`
+
 .. toctree::
    :maxdepth: 2
+   :hidden:
    :caption: Tutorials:
 
    tutorials/quick_start
@@ -283,6 +353,7 @@ This documentation is organized according to the Diátaxis framework into four m
 
 .. toctree::
    :maxdepth: 2
+   :hidden:
    :caption: How-to Guides:
 
    how-to/cli
@@ -317,6 +388,7 @@ This documentation is organized according to the Diátaxis framework into four m
 
 .. toctree::
    :maxdepth: 2
+   :hidden:
    :caption: Explanation:
 
    explanation/architecture
@@ -328,8 +400,10 @@ This documentation is organized according to the Diátaxis framework into four m
 
 .. toctree::
    :maxdepth: 2
+   :hidden:
    :caption: Reference:
 
+   reference/cli_reference
    reference/rest_api_reference
    reference/configuration
    reference/compatibility
@@ -345,6 +419,7 @@ This documentation is organized according to the Diátaxis framework into four m
 
 .. toctree::
    :maxdepth: 2
+   :hidden:
    :caption: Maintainer & Contributor:
 
    reference/contributing
