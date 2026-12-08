@@ -107,7 +107,8 @@ def test_clinical_data_manager_routing_targets_data_dictionary_and_uat() -> None
     assert "how-to/workflows/uat_workflow" in cdm_card
     assert "form_builder" not in cdm_card
     assert (
-        'aria-label="Inspect Form Schemas - Open Clinical Data Manager Live Explorer"' in cdm_card
+        'aria-label="Inspect Form Schemas - Open Clinical Data Manager Scenario Explorer"'
+        in cdm_card
     )
 
     panel_match = re.search(

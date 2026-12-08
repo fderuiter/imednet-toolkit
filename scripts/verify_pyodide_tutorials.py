@@ -1062,8 +1062,8 @@ def verify_tutorials_in_browser(
                             f"async_quick_start.html cell 0: Non-error telemetry leaked into danger pre.thebe-stderr: {async_outcome['stderr']!r}"
                         )
                     if (
-                        "DEMO-STUDY" not in async_outcome["stdout"]
-                        or "COMPLETED" not in async_outcome["stdout"]
+                        "Demo Oncology Trial (DEMO-STUDY)" not in async_outcome["stdout"]
+                        or "Primary Clinical Trial (MY_STUDY)" not in async_outcome["stdout"]
                     ):
                         page_errors.append(
                             f"async_quick_start.html cell 0: Missing expected simulated output, "

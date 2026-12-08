@@ -1436,8 +1436,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
     ), f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
 
     assert "permissions" in wf, f"{wf_name} missing top-level permissions"
-    expected_top_perms = {"contents": "read"} if wf_name == "live-tests.yml" else {}
-    assert wf["permissions"] == expected_top_perms, (
+    assert wf["permissions"] == {}, (
         f"{wf_name} unexpected top-level permissions: {wf['permissions']}"
     )
 
