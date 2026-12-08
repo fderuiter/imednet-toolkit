@@ -33,3 +33,9 @@ def test_worktree_allows_local_claude_md(tmp_path):
     (tmp_path / ".git").write_text("gitdir: /synthetic/repository/.git/worktrees/check\n")
     (tmp_path / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
     load_guard(tmp_path).main()
+
+
+def test_worktree_allows_gitattributes(tmp_path):
+    (tmp_path / ".git").write_text("gitdir: /synthetic/repository/.git/worktrees/check\n")
+    (tmp_path / ".gitattributes").write_text("* text=auto eol=lf\n", encoding="utf-8")
+    load_guard(tmp_path).main()

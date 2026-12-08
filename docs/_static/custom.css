@@ -609,7 +609,7 @@ body[data-theme="dark"] .role-card:hover {
     padding: 0.3rem 0.75rem;
     border-radius: 4px;
     cursor: pointer;
-    border: 1px solid var(--color-background-border, #d0d7de);
+    border: 1px solid var(--color-control-border, #6e7781);
     background-color: var(--color-background-primary, #ffffff);
     color: var(--color-foreground-primary, #24292f);
 }
@@ -714,7 +714,7 @@ div[class*=" highlight-"].thebelab-cell {
     line-height: 1.45;
     background-color: var(--color-code-background, #ffffff);
     color: var(--color-code-foreground, #24292f);
-    border: 1px solid var(--color-background-border, #d0d7de);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-radius: 6px;
     padding: 0.625rem 0.75rem;
     resize: vertical;
@@ -987,7 +987,7 @@ div[class*=" highlight-"].thebelab-cell {
     appearance: none;
     background-color: var(--color-background-primary);
     color: var(--color-foreground-primary);
-    border: 1px solid var(--color-background-border);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-radius: 6px;
     padding: 0.45rem 2rem 0.45rem 0.75rem;
     font-size: 0.875rem;
@@ -1018,7 +1018,7 @@ body[data-theme="dark"] .explorer-select {
 .mode-segmented-toggle {
     display: inline-flex;
     background-color: var(--color-background-primary);
-    border: 1px solid var(--color-background-border);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-radius: 6px;
     padding: 2px;
 }
@@ -1104,7 +1104,7 @@ body[data-theme="dark"] .explorer-select {
     box-sizing: border-box;
     min-width: 7.5rem;
     background-color: var(--color-background-secondary);
-    border: 1px solid var(--color-background-border);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-radius: 4px;
     padding: 0.25rem 0.65rem;
     font-size: 0.775rem;
@@ -1149,7 +1149,7 @@ body[data-theme="dark"] .explorer-select {
     padding: 0.85rem 1rem;
     background-color: var(--color-background-primary);
     color: var(--color-foreground-primary);
-    border: 1px solid var(--color-background-border);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-bottom-left-radius: 6px;
     border-bottom-right-radius: 6px;
     resize: vertical;
@@ -1207,7 +1207,7 @@ body[data-theme="dark"] .explorer-metric-badge.explorer-metric-badge--danger {
     display: flex;
     gap: 0.35rem;
     background-color: var(--color-background-primary);
-    border: 1px solid var(--color-background-border);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-radius: 6px;
     padding: 2px;
 }
@@ -1373,7 +1373,7 @@ body[data-theme="dark"] .explorer-dataframe-table tbody tr:hover {
     min-width: 7.5rem;
     margin: 0.5rem 0.6rem;
     background-color: var(--color-background-secondary);
-    border: 1px solid var(--color-background-border);
+    border: 1px solid var(--color-control-border, #6e7781);
     border-radius: 4px;
     padding: 0.25rem 0.65rem;
     font-size: 0.775rem;
@@ -1888,6 +1888,7 @@ img.toggler:focus-visible,
         --color-background-secondary: #f4f6f8;
         --color-background-hover: #eef2f6;
         --color-background-border: #1f2328;
+        --color-control-border: #1f2328;
         --color-foreground-primary: #000000;
         --color-foreground-secondary: #1f2328;
         --color-foreground-muted: #24292f;
@@ -2136,6 +2137,7 @@ img.toggler:focus-visible,
         --color-background-secondary: #11141a;
         --color-background-hover: #161b22;
         --color-background-border: #c9d1d9;
+        --color-control-border: #c9d1d9;
         --color-foreground-primary: #ffffff;
         --color-foreground-secondary: #e6edf3;
         --color-foreground-muted: #c9d1d9;
@@ -2387,6 +2389,7 @@ img.toggler:focus-visible,
         --color-background-secondary: #11141a;
         --color-background-hover: #161b22;
         --color-background-border: #c9d1d9;
+        --color-control-border: #c9d1d9;
         --color-foreground-primary: #ffffff;
         --color-foreground-secondary: #e6edf3;
         --color-foreground-muted: #c9d1d9;
