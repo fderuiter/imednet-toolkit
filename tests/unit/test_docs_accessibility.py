@@ -185,6 +185,217 @@ def test_code_block_keyboard_accessibility() -> None:
 
 
 @pytest.mark.unit
+def test_code_block_unique_region_labels() -> None:
+    """Verify code_blocks.js derives unique, idempotent contextual labels for overflowing <pre> regions."""
+    code_blocks_js = (REPO_ROOT / "docs/_static/code_blocks.js").read_text(encoding="utf-8")
+
+    assert "window." not in code_blocks_js
+    assert "function resolveCodeRegionLabel" in code_blocks_js
+    assert 'data-code-region' in code_blocks_js
+    assert '"Code snippet"' in code_blocks_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to execute code_blocks.js unit tests"
+
+    js_probe = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/code_blocks.js"))}, "utf8");
+
+    function makeEl(opts) {{
+        const attrs = Object.assign({{}}, opts.attrs || {{}});
+        const el = {{
+            tagName: (opts.tagName || "DIV").toUpperCase(),
+            textContent: opts.textContent || "",
+            clientWidth: opts.clientWidth !== undefined ? opts.clientWidth : 300,
+            scrollWidth: opts.scrollWidth !== undefined ? opts.scrollWidth : 600,
+            previousElementSibling: opts.previousElementSibling || null,
+            parentElement: opts.parentElement || null,
+            _closestMap: opts.closestMap || {{}},
+            _queryMap: opts.queryMap || {{}},
+            hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+            getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+            removeAttribute: (k) => {{ delete attrs[k]; }},
+            closest: (sel) => (Object.prototype.hasOwnProperty.call(el._closestMap, sel) ? el._closestMap[sel] : null),
+            querySelector: (sel) => (Object.prototype.hasOwnProperty.call(el._queryMap, sel) ? el._queryMap[sel] : null),
+            snapshot: () => Object.assign({{}}, attrs)
+        }};
+        return el;
+    }}
+
+    // 1. Caption inside .literal-block-wrapper with trailing permalink glyph and extra whitespace
+    const captionEl = makeEl({{ tagName: "DIV", textContent: "  example.py  \\n  ¶  " }});
+    const literalWrapper = makeEl({{
+        tagName: "DIV",
+        queryMap: {{ ".code-block-caption": captionEl }}
+    }});
+    const captionedPre = makeEl({{
+        tagName: "PRE",
+        closestMap: {{ ".literal-block-wrapper": literalWrapper }}
+    }});
+
+    // 2. Preceding sibling heading on wrapper parent (Sphinx .highlight-bash > .highlight > pre)
+    const siblingHeading = makeEl({{ tagName: "H3", textContent: "Quickstart   CLI  #" }});
+    const highlightOuter = makeEl({{
+        tagName: "DIV",
+        previousElementSibling: siblingHeading
+    }});
+    const highlightInner = makeEl({{
+        tagName: "DIV",
+        parentElement: highlightOuter
+    }});
+    const siblingHeadingPre = makeEl({{
+        tagName: "PRE",
+        parentElement: highlightInner
+    }});
+
+    // 3. Multiple overflowing <pre> blocks in the same <section> (duplicate disambiguation)
+    const sectionHeading = makeEl({{ tagName: "H2", textContent: "Data Dictionary Commands¶" }});
+    const cliSection = makeEl({{
+        tagName: "SECTION",
+        queryMap: {{ "h1, h2, h3, h4, h5, h6": sectionHeading }}
+    }});
+    const sectionPre1 = makeEl({{
+        tagName: "PRE",
+        closestMap: {{ section: cliSection }}
+    }});
+    const sectionPre2 = makeEl({{
+        tagName: "PRE",
+        closestMap: {{ section: cliSection }}
+    }});
+    const sectionPre3 = makeEl({{
+        tagName: "PRE",
+        closestMap: {{ section: cliSection }}
+    }});
+
+    // 4. Fallback to "Code snippet" when no caption or heading is found (plus duplicate)
+    const fallbackPre1 = makeEl({{ tagName: "PRE" }});
+    const fallbackPre2 = makeEl({{ tagName: "PRE" }});
+
+    // 5. Author-supplied aria-label preservation and collision avoidance
+    const authorPre = makeEl({{
+        tagName: "PRE",
+        attrs: {{ "aria-label": "Custom author snippet" }}
+    }});
+    const authorCollisionHeading = makeEl({{ tagName: "DIV", textContent: "Custom author snippet" }});
+    const authorCollisionWrapper = makeEl({{
+        tagName: "DIV",
+        queryMap: {{ ".code-block-caption": authorCollisionHeading }}
+    }});
+    const authorCollisionPre = makeEl({{
+        tagName: "PRE",
+        closestMap: {{ ".literal-block-wrapper": authorCollisionWrapper }}
+    }});
+
+    // 6. Non-overflowing <pre> remains unmarked
+    const nonOverflowPre = makeEl({{
+        tagName: "PRE",
+        clientWidth: 600,
+        scrollWidth: 400
+    }});
+
+    const allPres = [
+        captionedPre,
+        siblingHeadingPre,
+        sectionPre1,
+        sectionPre2,
+        sectionPre3,
+        fallbackPre1,
+        fallbackPre2,
+        authorPre,
+        authorCollisionPre,
+        nonOverflowPre
+    ];
+
+    const doc = {{
+        readyState: "complete",
+        querySelectorAll: (sel) => (sel === "pre" ? allPres : []),
+        addEventListener: () => {{}},
+        body: {{}}
+    }};
+
+    const sandbox = {{
+        document: doc,
+        console,
+        Set,
+        Object
+    }};
+    sandbox.globalThis = sandbox;
+    sandbox.addEventListener = () => {{}};
+
+    vm.runInNewContext(source, sandbox);
+
+    const pass1 = allPres.map((el) => el.snapshot());
+
+    // Repeated call must be idempotent (no stacked suffixes like "(2) (2)")
+    sandbox.imednetCheckCodeBlocks();
+    const pass2 = allPres.map((el) => el.snapshot());
+
+    // Simulate viewport widening so sectionPre2 and authorPre stop overflowing
+    sectionPre2.scrollWidth = 250;
+    authorPre.scrollWidth = 250;
+    sandbox.imednetCheckCodeBlocks();
+    const afterResize = {{
+        sectionPre1: sectionPre1.snapshot(),
+        sectionPre2: sectionPre2.snapshot(),
+        sectionPre3: sectionPre3.snapshot(),
+        authorPre: authorPre.snapshot()
+    }};
+
+    console.log(JSON.stringify({{ pass1, pass2, afterResize }}));
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+
+    assert payload["pass1"] == payload["pass2"], (
+        "Repeated checkCodeBlocks() passes must be idempotent"
+    )
+
+    pass1 = payload["pass1"]
+    assert pass1[0] == {
+        "tabindex": "0",
+        "role": "region",
+        "aria-label": "example.py",
+        "data-code-region": "true",
+    }
+    assert pass1[1] == {
+        "tabindex": "0",
+        "role": "region",
+        "aria-label": "Quickstart CLI code snippet",
+        "data-code-region": "true",
+    }
+    assert pass1[2]["aria-label"] == "Data Dictionary Commands code snippet"
+    assert pass1[3]["aria-label"] == "Data Dictionary Commands code snippet (2)"
+    assert pass1[4]["aria-label"] == "Data Dictionary Commands code snippet (3)"
+    assert pass1[5]["aria-label"] == "Code snippet"
+    assert pass1[6]["aria-label"] == "Code snippet (2)"
+    assert pass1[7] == {
+        "tabindex": "0",
+        "role": "region",
+        "aria-label": "Custom author snippet",
+    }
+    assert "data-code-region" not in pass1[7]
+    assert pass1[8]["aria-label"] == "Custom author snippet (2)"
+    assert pass1[9] == {}
+
+    # All overflowing <pre> regions have distinct labels
+    overflow_labels = [entry["aria-label"] for entry in pass1[:9]]
+    assert len(overflow_labels) == len(set(overflow_labels))
+
+    # Resize cleanup removes script-managed attributes but preserves author-supplied aria-label
+    after_resize = payload["afterResize"]
+    assert after_resize["sectionPre2"] == {}
+    assert after_resize["sectionPre1"]["aria-label"] == "Data Dictionary Commands code snippet"
+    assert after_resize["sectionPre3"]["aria-label"] == "Data Dictionary Commands code snippet (2)"
+    assert after_resize["authorPre"] == {
+        "role": "region",
+        "aria-label": "Custom author snippet",
+    }
+
+
+@pytest.mark.unit
 def test_navigation_keyboard_css_and_controller_contracts() -> None:
     """Verify conf.py, custom.css, and navigation.js contracts for switches, drawers, and modindex."""
     from docs import conf as docs_conf
