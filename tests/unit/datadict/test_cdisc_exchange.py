@@ -2221,3 +2221,129 @@ def test_redcap_to_odm_roundtrip_preserves_dmy_checkbox_identifier_phi_masking_a
     assert {v.variableName: v.variableType for v in meta_only_dd.forms[0].variables}[
         "symptoms"
     ] == "Checkbox"
+
+
+def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path) -> None:
+    """Dataset-JSON envelope construction, bundling, serialization, loading, and schema caching avoid redundant work."""
+    from unittest.mock import patch
+
+    from imednet.datadict import cdisc_builders as cb
+    from imednet.datadict.exchange import DatasetJsonBundle, DatasetJsonColumn, DatasetJsonEnvelope
+
+    cb._load_dataset_json_schema.cache_clear()
+    cb._get_dataset_json_validator.cache_clear()
+
+    orig_validate = cb._validate_dataset_json_mapping
+    orig_to_json_dict = DatasetJsonEnvelope.to_json_dict
+    orig_read_text = Path.read_text
+
+    validate_calls = 0
+    dump_calls = 0
+    schema_reads = 0
+
+    def spy_validate(data: Any) -> list[str]:
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(data)
+
+    def spy_to_json_dict(self: DatasetJsonEnvelope) -> dict[str, Any]:
+        nonlocal dump_calls
+        dump_calls += 1
+        return orig_to_json_dict(self)
+
+    def spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal schema_reads
+        if self == cb.DATASET_JSON_110_SCHEMA_PATH:
+            schema_reads += 1
+        return orig_read_text(self, *args, **kwargs)
+
+    with (
+        patch.object(cb, "_validate_dataset_json_mapping", side_effect=spy_validate),
+        patch.object(DatasetJsonEnvelope, "to_json_dict", spy_to_json_dict),
+        patch.object(Path, "read_text", spy_read_text),
+    ):
+        env = DatasetJsonEnvelope(
+            datasetJSONCreationDateTime="2026-04-01T12:00:00Z",
+            itemGroupOID="IG.DM",
+            records=1,
+            name="DM",
+            label="Demographics",
+            columns=(
+                DatasetJsonColumn(
+                    itemOID="IT.DM.USUBJID",
+                    name="USUBJID",
+                    label="Unique Subject Identifier",
+                    dataType="string",
+                ),
+            ),
+            rows=(("SUBJ-001",),),
+        )
+        assert env._schema_validated is True
+        assert validate_calls == 1
+        assert dump_calls == 1
+        assert schema_reads == 1
+
+        # Bundling validated envelopes must not re-run schema validation
+        bundle = DatasetJsonBundle(
+            studyOID="STUDY1",
+            datasetJSONCreationDateTime="2026-04-01T12:00:00Z",
+            datasets={"IG.DM": env},
+        )
+        assert bundle.datasets["IG.DM"] is env
+        assert validate_calls == 1
+        assert dump_calls == 1
+
+        # to_dataset_json on a validated envelope dumps once and skips re-validation
+        rendered = to_dataset_json(env)
+        assert validate_calls == 1
+        assert dump_calls == 2
+
+        # Writing and reloading via load_dataset_json validates only once
+        dj_file = tmp_path / "dm.json"
+        dj_file.write_text(rendered, encoding="utf-8")
+        validate_calls = 0
+        loaded = load_dataset_json(dj_file)
+        assert loaded._schema_validated is True
+        assert validate_calls == 1
+        assert schema_reads == 1
+
+        # model_copy(update=...) clears _schema_validated and re-validates on to_dataset_json
+        validate_calls = 0
+        dump_calls = 0
+        copied_valid = env.model_copy(update={"file_oid": "FILE.CUSTOM.01"})
+        assert copied_valid._schema_validated is False
+        to_dataset_json(copied_valid)
+        assert validate_calls == 1
+        assert dump_calls == 1
+
+        # Invalid model_copy(update=...) is rejected by to_dataset_json
+        copied_invalid = env.model_copy(update={"dataset_json_creation_datetime": "not-iso"})
+        assert copied_invalid._schema_validated is False
+        with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
+            to_dataset_json(copied_invalid)
+
+        # Invalid model_construct(...) is rejected by to_dataset_json
+        constructed_invalid = DatasetJsonEnvelope.model_construct(
+            dataset_json_creation_datetime="not-iso",
+            dataset_json_version="1.1.0",
+            item_group_oid="IG.DM",
+            records=1,
+            name="DM",
+            label="Demographics",
+            columns=env.columns,
+            rows=env.rows,
+        )
+        with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
+            to_dataset_json(constructed_invalid)
+
+        # Mutating get_dataset_json_schema() output does not affect cached schema or validator
+        schema_copy = get_dataset_json_schema()
+        schema_copy["properties"]["records"]["type"] = "boolean"
+        schema_copy["required"].clear()
+        schema_copy["mutated"] = True
+        fresh_schema = get_dataset_json_schema()
+        assert "mutated" not in fresh_schema
+        assert fresh_schema["properties"]["records"]["type"] == "integer"
+        assert "records" in fresh_schema["required"]
+        assert validate_dataset_json(env) == []
+        assert schema_reads == 1
