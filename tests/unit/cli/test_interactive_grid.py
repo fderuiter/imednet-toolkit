@@ -253,7 +253,8 @@ def test_grid_side_panel_toggle_and_inspection() -> None:
     assert "RECORD INSPECTION" in text_open
     assert "RECORD METADATA" in text_open
     assert "SUBMISSION METADATA" not in text_open
-    assert "[[/]] Scroll" in text_open
+    assert "[[/]]" not in text_open
+    assert "[ ]/{ } Scroll" in text_open
     assert "[Esc] Close" in text_open
     assert "PULSE" in text_open
     assert "72" in text_open
@@ -359,7 +360,8 @@ def test_grid_80x24_adaptive_notices_fit_43_and_79_columns() -> None:
             assert "truncated" in bar.lower()
             assert "[a]" in bar
             assert "--all" in bar
-        assert "[[/]] Scroll" in split_bottom
+        assert "[[/]]" not in split_bottom
+        assert "[ ]/{ } Scroll" in split_bottom
         assert "[Esc] Close" in split_bottom
 
 
@@ -1998,3 +2000,237 @@ def test_grid_lazy_search_index_calls_extract_once_extends_on_load_all_and_fast_
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 25.0, f"Keystroke {ch!r} took {elapsed_ms:.2f} ms (>= 25 ms)"
     assert len(grid_2k.filtered_entries) == 80
+
+
+@pytest.mark.parametrize("enter_key", [10, 13, curses.KEY_ENTER, "\n", "\r"])
+def test_grid_enter_toggles_inspection_in_normal_mode_and_commits_search(
+    enter_key: int | str,
+) -> None:
+    """AC 1 & Req 1: Enter toggles side_panel_open in normal mode while committing search mode."""
+    win = MockWindow(height=24, width=80)
+    items = [
+        {"ID": 1, "Subject": "SUBJ-001", "Form": "DM"},
+        {"ID": 2, "Subject": "SUBJ-002", "Form": "VS"},
+    ]
+    grid = InteractiveDataGrid(win, items=items, fields=["ID", "Subject", "Form"], label="records")
+
+    assert grid.side_panel_open is False
+    grid._handle_normal_input(enter_key)
+    assert grid.side_panel_open is True
+
+    grid._handle_normal_input(enter_key)
+    assert grid.side_panel_open is False
+
+    # In search mode, Enter commits the query without opening the inspection panel
+    grid._handle_normal_input("/")
+    assert grid.is_searching is True
+    for ch in "SUBJ-002":
+        grid._handle_search_input(ch)
+    grid._handle_search_input(enter_key)
+    assert grid.is_searching is False
+    assert grid.search_query == "SUBJ-002"
+    assert grid.side_panel_open is False
+
+
+def test_grid_question_mark_toggles_shortcut_overlay_without_mutating_state() -> None:
+    """AC 2 & Req 2: '?' toggles read-only shortcut overlay and Esc dismisses it first."""
+    win = MockWindow(height=24, width=80)
+    items = [{"ID": i, "Subject": f"SUBJ-{i:03d}", "Form": "DM"} for i in range(1, 6)]
+    details = [
+        Record.model_construct(
+            record_id=i,
+            subject_key=f"SUBJ-{i:03d}",
+            form_key="DM",
+            record_status="Complete",
+            record_data={f"VAR_{j:02d}": f"val-{j}" for j in range(1, 30)},
+        )
+        for i in range(1, 6)
+    ]
+    grid = InteractiveDataGrid(
+        win, items=items, fields=["ID", "Subject", "Form"], label="records", details=details
+    )
+
+    # Set up active filter, non-zero selection, open side panel, and non-zero scroll
+    grid._handle_normal_input("/")
+    for ch in "SUBJ-00":
+        grid._handle_search_input(ch)
+    grid._handle_search_input("\n")
+    grid._handle_normal_input(curses.KEY_DOWN)
+    grid._handle_normal_input(curses.KEY_DOWN)
+    grid._handle_normal_input(10)  # Open side panel with Enter
+    grid.draw()
+    grid._handle_normal_input("]")
+    grid._handle_normal_input("]")
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 2
+    assert grid.search_query == "SUBJ-00"
+
+    # '?' opens overlay without altering selection, scroll, panel, or search_query
+    grid._handle_normal_input("?")
+    assert grid.help_overlay_open is True
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 2
+    assert grid.search_query == "SUBJ-00"
+    grid.draw()
+    overlay_text = "\n".join(text for _, _, text, _ in win.strings)
+    assert "KEYBOARD SHORTCUTS" in overlay_text
+    assert "Enter / Space" in overlay_text
+    assert "[?]/[Esc] Close" in overlay_text
+
+    # Navigation/mutation keys are ignored while read-only overlay is open
+    grid._handle_normal_input(curses.KEY_DOWN)
+    grid._handle_normal_input(ord(" "))
+    grid._handle_normal_input("/")
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 2
+    assert grid.is_searching is False
+
+    # '?' closes overlay cleanly
+    grid._handle_normal_input(ord("?"))
+    assert grid.help_overlay_open is False
+    assert grid.selected_idx == 2
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 2
+    assert grid.search_query == "SUBJ-00"
+
+    # Re-open overlay and verify Esc dismisses overlay FIRST, then panel, then filter
+    grid._handle_normal_input("?")
+    assert grid.help_overlay_open is True
+    grid._handle_normal_input(27)
+    assert grid.help_overlay_open is False
+    assert grid.side_panel_open is True
+    assert grid.side_panel_scroll == 2
+    assert grid.search_query == "SUBJ-00"
+
+    grid._handle_normal_input(27)
+    assert grid.side_panel_open is False
+    assert grid.search_query == "SUBJ-00"
+
+    grid._handle_normal_input(27)
+    assert grid.search_query == ""
+
+
+def test_grid_45x18_modal_routes_vertical_and_page_keys_without_changing_selection() -> None:
+    """AC 3 & Req 3-4: At 45x18, vertical/page/home/end keys scroll modal text and keep selected_idx fixed."""
+    win = MockWindow(height=18, width=45)
+    items = [{"ID": i, "Subject": f"SUBJ-{i:03d}", "Form": "VS"} for i in range(1, 6)]
+    details = [
+        Record.model_construct(
+            record_id=i,
+            subject_key=f"SUBJ-{i:03d}",
+            form_key="VS",
+            record_status="Complete",
+            record_data={f"VAR_{j:02d}": f"Observation {j}" for j in range(1, 35)},
+        )
+        for i in range(1, 6)
+    ]
+    grid = InteractiveDataGrid(
+        win, items=items, fields=["ID", "Subject", "Form"], label="records", details=details
+    )
+
+    # Select row index 2 and open full-width detail modal with Enter
+    grid._handle_normal_input(curses.KEY_DOWN)
+    grid._handle_normal_input(curses.KEY_DOWN)
+    assert grid.selected_idx == 2
+
+    grid._handle_normal_input(10)
+    assert grid.side_panel_open is True
+    assert grid._is_modal_inspection(45) is True
+    grid.draw()
+    assert grid._side_panel_max_scroll is not None and grid._side_panel_max_scroll > 10
+
+    modal_text = "\n".join(text for _, _, text, _ in win.strings)
+    assert "[[/]]" not in modal_text
+    assert "↑/↓" in modal_text
+
+    # KEY_DOWN / j scroll down without changing selected_idx
+    grid._handle_normal_input(curses.KEY_DOWN)
+    assert grid.side_panel_scroll == 1
+    assert grid.selected_idx == 2
+
+    grid._handle_normal_input("j")
+    assert grid.side_panel_scroll == 2
+    assert grid.selected_idx == 2
+
+    # KEY_UP / k scroll up without changing selected_idx
+    grid._handle_normal_input(curses.KEY_UP)
+    assert grid.side_panel_scroll == 1
+    assert grid.selected_idx == 2
+
+    grid._handle_normal_input(ord("k"))
+    assert grid.side_panel_scroll == 0
+    assert grid.selected_idx == 2
+
+    # KEY_NPAGE / KEY_PPAGE scroll by modal page step without changing selected_idx
+    grid._handle_normal_input(curses.KEY_NPAGE)
+    page_step = max(1, 18 - 5)
+    assert grid.side_panel_scroll == page_step
+    assert grid.selected_idx == 2
+
+    grid._handle_normal_input(curses.KEY_PPAGE)
+    assert grid.side_panel_scroll == 0
+    assert grid.selected_idx == 2
+
+    # KEY_END / KEY_HOME jump to bottom / top of modal without changing selected_idx
+    grid._handle_normal_input(curses.KEY_END)
+    assert grid.side_panel_scroll == grid._side_panel_max_scroll
+    assert grid.selected_idx == 2
+
+    grid._handle_normal_input(curses.KEY_HOME)
+    assert grid.side_panel_scroll == 0
+    assert grid.selected_idx == 2
+
+    # Close modal with Enter, Space, or Esc; selected_idx stays 2
+    grid._handle_normal_input(13)
+    assert grid.side_panel_open is False
+    assert grid.selected_idx == 2
+
+
+def test_grid_80x24_split_panel_scroll_hints_and_wide_truncated_action_labels() -> None:
+    """AC 4 & Req 5-6: No [[/]], split panel shows {/} hints, and 80x24 truncated bars keep action words."""
+    win = MockWindow(height=24, width=80)
+    fields = [f"col_{i}" for i in range(19)]
+    items = [{f: f"val-{r}-{f}" for f in fields} for r in range(100)]
+    details = [
+        Record.model_construct(
+            record_id=r,
+            subject_key=f"SUBJ-{r:03d}",
+            form_key="VS",
+            record_status="Complete",
+            record_data={f"VAR_{j:02d}": f"Value {j}" for j in range(1, 35)},
+        )
+        for r in range(100)
+    ]
+    grid = InteractiveDataGrid(
+        win,
+        items=items,
+        fields=fields,
+        label="records",
+        details=details,
+        truncated=True,
+        on_load_all=list,
+    )
+
+    # Normal mode on 80x24 wide truncated table retains concise action words
+    grid.draw()
+    normal_bar = "".join(text for y, _, text, _ in win.strings if y == 23)
+    assert "[[/]]" not in normal_bar
+    assert len(normal_bar) <= 79
+    for token in ("Find", "View", "Help", "Quit", "[a]", "--all", "truncated"):
+        assert token in normal_bar, f"Missing {token!r} in 80x24 bar: {normal_bar!r}"
+
+    # Split side panel shows plain [ ] / { } scroll hints in both footer and status bar, never [[/]]
+    grid._handle_normal_input(10)
+    grid.draw()
+    all_text = "\n".join(text for _, _, text, _ in win.strings)
+    footer_line = "".join(text for y, x, text, _ in win.strings if y == 22 and x >= 44)
+    split_bar = "".join(text for y, _, text, _ in win.strings if y == 23)
+    assert "[[/]]" not in all_text
+    assert "{" in footer_line and "}" in footer_line
+    assert "{" in split_bar and "}" in split_bar
+    assert "Scroll" in split_bar
+    assert "Close" in split_bar
+    assert "Help" in split_bar

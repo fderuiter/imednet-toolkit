@@ -265,6 +265,7 @@ class InteractiveDataGrid:
         self.col_offset: int = 0
         self.side_panel_open: bool = False
         self.side_panel_scroll: int = 0
+        self.help_overlay_open: bool = False
 
         self.is_searching: bool = False
         self.search_query: str = ""
@@ -674,6 +675,20 @@ class InteractiveDataGrid:
 
         _, grid_limit, panel_x, panel_width = self._layout_bounds(max_x)
         modal_open = self._is_modal_inspection(max_x)
+
+        if self.help_overlay_open:
+            help_title = self._format_header_bar(
+                max_x,
+                total_rows,
+                0,
+                modal_open=False,
+                help_open=True,
+            )
+            safe_addstr(self.stdscr, 0, 0, _slice_display_width(help_title, max_x), curses.A_BOLD)
+            self._draw_help_overlay(max_x, max_y)
+            self._draw_status_bar(max_y - 1, max_x, total_rows, 0)
+            self.stdscr.refresh()
+            return
 
         # Title / header bar at line 0
         title = self._format_header_bar(grid_limit, total_rows, panel_width, modal_open=modal_open)
@@ -1237,8 +1252,23 @@ class InteractiveDataGrid:
             up_cue = "▲ " if self.side_panel_scroll > 0 else ""
             down_cue = " ▼" if self.side_panel_scroll < max_scroll else ""
             range_cue = f"{up_cue}Lines {start_line}-{end_line} of {total_lines}{down_cue}"
-            hint_cue = f"{range_cue} [[/]]"
-            cue_text = hint_cue if _display_width(hint_cue) <= content_w else range_cue
+            if modal:
+                cue_candidates = [
+                    f"{range_cue} (↑/↓, PgUp/PgDn)",
+                    f"{range_cue} (↑/↓)",
+                    range_cue,
+                ]
+            else:
+                cue_candidates = [
+                    f"{range_cue} ([ ] line, {{ }} page)",
+                    f"{range_cue} ([ ]/{{ }})",
+                    range_cue,
+                ]
+            cue_text = range_cue
+            for candidate in cue_candidates:
+                if _display_width(candidate) <= content_w:
+                    cue_text = candidate
+                    break
             safe_addstr(
                 self.stdscr,
                 max_y - 2,
@@ -1246,6 +1276,50 @@ class InteractiveDataGrid:
                 _fit_display_width(cue_text, content_w),
                 curses.A_DIM,
             )
+
+    def _draw_help_overlay(self, max_x: int, max_y: int) -> None:
+        """Render a compact read-only keyboard shortcut overlay."""
+        blank_row = " " * max_x
+        for y in range(1, max_y - 1):
+            safe_addstr(self.stdscr, y, 0, blank_row)
+
+        content_x = 1
+        content_w = max(10, max_x - 2)
+        long_title = " KEYBOARD SHORTCUTS "
+        short_title = " SHORTCUTS "
+        title = long_title if _display_width(long_title) <= content_w else short_title
+        safe_addstr(
+            self.stdscr,
+            1,
+            content_x,
+            _center_display_width(title, content_w, "─"),
+            curses.A_BOLD,
+        )
+
+        shortcuts: list[tuple[str, str]] = [
+            ("Up/Down, k/j, PgUp/PgDn, Home/End", "Navigate rows (scrolls narrow modal)"),
+            ("Left/Right, h/l", "Scroll wide table columns"),
+            ("Enter / Space", "Toggle inspection panel or modal"),
+            ("[ / ]  { / }", "Scroll split panel by line or page"),
+            ("/", "Live search (Enter commits, Esc cancels)"),
+            ("a", "Load all remaining pages when truncated"),
+            ("?", "Toggle this shortcut overlay"),
+            ("Esc", "Dismiss overlay, close panel, or clear filter"),
+            ("q", "Quit"),
+        ]
+
+        wrapped_lines: list[tuple[str, int]] = []
+        for keys, desc in shortcuts:
+            wrapped_lines.extend(
+                self._wrap_panel_line(f"  {keys}: {desc}", content_w, cont_indent="    ")
+            )
+
+        visible_slots = max(1, max_y - 3)
+        for idx, (text, attr) in enumerate(wrapped_lines[:visible_slots]):
+            y = 2 + idx
+            if y >= max_y - 1:
+                break
+            safe_addstr(self.stdscr, y, content_x, _fit_display_width(text, content_w), attr)
 
     def _draw_detail_modal(self, max_x: int, max_y: int) -> None:
         """Render the full-width detail modal for narrow 24..49-column terminal panes."""
@@ -1283,12 +1357,15 @@ class InteractiveDataGrid:
         panel_width: int,
         *,
         modal_open: bool = False,
+        help_open: bool = False,
     ) -> str:
         """Format line 0 title bar so truncation recovery cues fit narrow 43-col panes."""
         label_title = _sanitize_cell_text(self.label.title())
         mode_str = " [SEARCH MODE]" if self.is_searching else ""
         hc_str = " [HIGH-CONTRAST]" if self.is_high_contrast else ""
-        if modal_open:
+        if help_open:
+            panel_str = " [SHORTCUTS]"
+        elif modal_open:
             panel_str = " [DETAIL MODAL]"
         elif self.side_panel_open and panel_width > 0:
             panel_str = " [SIDE PANEL]"
@@ -1366,59 +1443,83 @@ class InteractiveDataGrid:
             col_info = f"  Col {self.col_offset + 1}/{num_cols}" if has_cols else ""
             col_compact = f" Col {self.col_offset + 1}/{num_cols}" if has_cols else ""
 
-            if self._transient_notice:
+            if self.help_overlay_open:
+                candidates = [
+                    "[?]/[Esc] Close Help  [q] Quit",
+                    "[?]/[Esc] Close [q] Quit",
+                    "[?]/[Esc] [q]",
+                ]
+            elif self._transient_notice:
                 clean_transient = _sanitize_cell_text(self._transient_notice)
                 candidates = [
-                    f"[↑/↓/←/→] Navigate  [/] Search  [Space] Panel  [q] Quit  "
+                    f"[↑/↓/←/→] Navigate  [/] Search  [Enter/Space] Inspect  [?] Help  [q] Quit  "
                     f"{pos_info}{col_info}  [{clean_transient}]",
-                    f"[/] [q] {pos_info}{col_compact} [{clean_transient}]",
+                    f"[/] Find [?] Help [q] Quit {pos_info}{col_compact} [{clean_transient}]",
                     f"[{clean_transient}] {pos_info}",
+                ]
+            elif self._is_modal_inspection(max_x) and self.truncated:
+                candidates = [
+                    "↑/↓ PgUp/PgDn Scroll  [Esc] Close  [?] Help  [q] Quit  [truncated [a]/--all]",
+                    "↑/↓ Scroll [Esc] Close [?] Help [q] [truncated [a]/--all]",
+                    "↑/↓ Scroll [Esc] Close [q] [a]/--all",
+                    "↑/↓ [Esc] Close [q]",
+                ]
+            elif self._is_modal_inspection(max_x):
+                candidates = [
+                    "↑/↓ PgUp/PgDn Scroll  [Esc] Close  [?] Help  [q] Quit",
+                    "↑/↓ Scroll [Esc] Close [?] Help [q] Quit",
+                    "↑/↓ Scroll [Esc] Close [?] [q]",
+                    "↑/↓ [Esc] Close [q]",
                 ]
             elif self.side_panel_open and self.truncated:
                 full_notice = self._full_truncation_notice()
                 candidates = [
-                    f"[↑/↓/←/→] Navigate  [/] Search  [[/]] Scroll  [Esc] Close Panel  "
-                    f"[a] Load All  [q] Quit  {pos_info}{col_info}  [{full_notice}]",
-                    f"[↑↓] [/] [[/]] Scroll [Esc] Close [q] {pos_info}{col_compact} "
-                    f"[truncated: [a]/--all]",
-                    f"[/] [[/]] Scroll [Esc] Close [q] {pos_info}{col_compact} "
+                    f"[↑/↓/←/→] Navigate  [/] Search  [ ] line {{ }} page Scroll  "
+                    f"[Esc] Close Panel  [?] Help  [a] Load All  [q] Quit  "
+                    f"{pos_info}{col_info}  [{full_notice}]",
+                    f"[ ]/{{ }} Scroll [Esc] Close ? Help q Quit {pos_info} [truncated [a]/--all]",
+                    f"[ ]/{{ }} Scroll [Esc] Close ? Help q {pos_info}{col_compact} "
                     f"[truncated [a]/--all]",
-                    f"[[/]] Scroll [Esc] Close {pos_info} [truncated [a]/--all]",
+                    f"[ ]/{{ }} Scroll [Esc] Close {pos_info} [truncated [a]/--all]",
                 ]
             elif self.side_panel_open:
                 extra = (
                     f"  [{_sanitize_cell_text(self.status_notice)}]" if self.status_notice else ""
                 )
                 candidates = [
-                    f"[↑/↓/←/→] Navigate  [/] Search  [[/]] Scroll  [Esc] Close Panel  "
-                    f"[q] Quit  {pos_info}{col_info}{extra}",
-                    f"[↑/↓] Nav  [/] Search  [[/]] Scroll  [Esc] Close  "
+                    f"[↑/↓/←/→] Navigate  [/] Search  [ ] line {{ }} page Scroll  "
+                    f"[Esc] Close Panel  [?] Help  [q] Quit  {pos_info}{col_info}{extra}",
+                    f"[/] Search  [ ]/{{ }} Scroll  [Esc] Close  [?] Help  "
                     f"[q] Quit  {pos_info}{col_compact}{extra}",
-                    f"[↑↓←→] [/] [[/]] Scroll [Esc] Close [q]  {pos_info}{col_compact}{extra}",
-                    f"[[/]] Scroll [Esc] Close [q] {pos_info}{extra}",
-                    f"[[/]] [Esc] [q] {pos_info}",
+                    f"[/] Find [ ]/{{ }} Scroll [Esc] Close ? Help q Quit "
+                    f"{pos_info}{col_compact}{extra}",
+                    f"[ ]/{{ }} Scroll [Esc] Close [?] Help [q] Quit {pos_info}{extra}",
+                    f"[ ]/{{ }} Scroll [Esc] Close [q] {pos_info}",
                 ]
             elif self.truncated:
                 full_notice = self._full_truncation_notice()
                 candidates = [
-                    f"[↑/↓/←/→] Navigate  [/] Search  [Space] Panel  [a] Load All  [q] Quit  "
-                    f"{pos_info}{col_info}  [{full_notice}]",
-                    f"[↑↓] Nav [/] Find [Space] Panel [q] Quit  {pos_info}{col_compact} "
+                    f"[↑/↓/←/→] Navigate  [/] Search  [Enter/Space] Inspect  [?] Help  "
+                    f"[a] Load All  [q] Quit  {pos_info}{col_info}  [{full_notice}]",
+                    f"[/] Search [Enter] Inspect [?] Help [q] Quit {pos_info}{col_compact} "
                     f"[truncated: [a]/--all]",
-                    f"[↑↓←→] [/] [Space] [q] {pos_info}{col_compact} [truncated: [a]/--all]",
-                    f"[/] [Space] [q] {pos_info} [truncated [a]/--all]",
+                    f"/ Find Enter View ? Help q Quit {pos_info}{col_compact} "
+                    f"[truncated [a]/--all]",
+                    f"/ Find Enter View ? Help q Quit {pos_info} [truncated [a]/--all]",
+                    f"/ Find ? Help q Quit {pos_info} [truncated [a]/--all]",
                 ]
             else:
                 notice_suffix = (
                     f"  [{_sanitize_cell_text(self.status_notice)}]" if self.status_notice else ""
                 )
                 candidates = [
-                    f"[↑/↓/←/→] Navigate  [/] Search  [Space] Panel  [q] Quit  "
+                    f"[↑/↓/←/→] Navigate  [/] Search  [Enter/Space] Inspect  [?] Help  [q] Quit  "
                     f"{pos_info}{col_info}{notice_suffix}",
-                    f"[↑↓←→] [/] Search [Space] Panel [q] Quit  "
+                    f"[/] Search [Enter] Inspect [?] Help [q] Quit "
                     f"{pos_info}{col_compact}{notice_suffix}",
-                    f"[/] Search [Space] Inspect [q] Quit {pos_info}{notice_suffix}",
-                    f"[/] [Space] [q] {pos_info}",
+                    f"/ Find Enter View ? Help q Quit {pos_info}{col_compact}{notice_suffix}",
+                    f"[/] Find [Enter] Info [?] Help [q] Quit {pos_info}",
+                    f"[/] [Enter] [?] [q] {pos_info}",
                 ]
 
             help_text = candidates[-1]
@@ -1517,11 +1618,47 @@ class InteractiveDataGrid:
         if ch in (ord("q"), ord("Q"), "q", "Q"):
             return True
 
-        if ch in (ord(" "), " "):
+        if ch in (ord("?"), "?"):
+            self.help_overlay_open = not self.help_overlay_open
+            return False
+
+        if self.help_overlay_open:
+            if ch in (27, "\x1b"):
+                self.help_overlay_open = False
+            return False
+
+        if ch in (ord(" "), " ", 10, 13, curses.KEY_ENTER, "\n", "\r"):
             self.side_panel_open = not self.side_panel_open
             self.side_panel_scroll = 0
             self._side_panel_max_scroll = None
             self.col_offset = max(0, min(self.col_offset, self._max_col_offset()))
+            return False
+
+        if self._is_modal_inspection(max_x):
+            if ch in (27, "\x1b"):
+                self._transient_notice = None
+                self.side_panel_open = False
+                self.side_panel_scroll = 0
+                self._side_panel_max_scroll = None
+                self.col_offset = max(0, min(self.col_offset, self._max_col_offset()))
+                return False
+
+            max_scroll = self._resolve_side_panel_max_scroll(max_y, max_x)
+            clamped = max(0, min(self.side_panel_scroll, max_scroll))
+            page_step = max(1, max_y - 5)
+
+            if ch in (curses.KEY_UP, ord("k"), "k", ord("["), "["):
+                self.side_panel_scroll = max(0, clamped - 1)
+            elif ch in (curses.KEY_DOWN, ord("j"), "j", ord("]"), "]"):
+                self.side_panel_scroll = min(max_scroll, clamped + 1)
+            elif ch in (curses.KEY_PPAGE, ord("{"), "{"):
+                self.side_panel_scroll = max(0, clamped - page_step)
+            elif ch in (curses.KEY_NPAGE, ord("}"), "}"):
+                self.side_panel_scroll = min(max_scroll, clamped + page_step)
+            elif ch in (curses.KEY_HOME, 362):
+                self.side_panel_scroll = 0
+            elif ch in (curses.KEY_END, 385):
+                self.side_panel_scroll = max_scroll
             return False
 
         if ch in (ord("/"), "/"):
