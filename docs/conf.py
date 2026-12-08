@@ -1546,6 +1546,10 @@ def _resolve_viewcode_source_symbol(node: Any) -> str:
 class _AccessibleHTML5Translator(HTML5Translator):
     """HTML5 translator adding contextual ``aria-level`` and accessible link names."""
 
+    _CARD_HEADING_RUBRIC_CLASSES: frozenset[str] = frozenset(
+        {"role-card-title", "diataxis-card-title"}
+    )
+
     def _section_title_counts(self, doc: Any) -> dict[str, int]:
         """Cache section heading title frequencies per document to disambiguate duplicates."""
         cached_doc = getattr(self, "_cached_section_counts_doc", None)
@@ -1683,6 +1687,34 @@ class _AccessibleHTML5Translator(HTML5Translator):
             return
         super().depart_title(node)
 
+    def visit_rubric(self, node: Any) -> None:
+        """Emit contextual ``aria-level`` on card-title rubrics (WCAG 1.3.1, 2.4.6, ARIA12)."""
+        if "level" in node:
+            self.body.append(self.starttag(node, f"h{node['level']}", "", CLASS="rubric"))
+            return
+        node_classes = set(node.get("classes") or ())
+        if node_classes & self._CARD_HEADING_RUBRIC_CLASSES:
+            aria_level = min(6, max(2, self.section_level + self.initial_header_level))
+            self.body.append(
+                self.starttag(
+                    node,
+                    "p",
+                    "",
+                    CLASS="rubric",
+                    ROLE="heading",
+                    **{"aria-level": str(aria_level)},
+                )
+            )
+            return
+        HTML5Translator.visit_rubric(self, node)
+
+    def depart_rubric(self, node: Any) -> None:
+        """Close MyST leveled rubrics or standard ``<p>`` rubrics cleanly."""
+        if "level" in node:
+            self.body.append(f"</h{node['level']}>\n")
+            return
+        HTML5Translator.depart_rubric(self, node)
+
     def visit_reference(self, node: Any) -> None:
         """Add ``.viewcode-source-link`` and ``[source]``-prefixed symbol ``aria-label`` (G208, ARIA8)."""
         is_viewcode_source = (
@@ -1720,6 +1752,11 @@ def setup(app: Any) -> dict[str, Any]:  # pragma: no cover
 
     app.set_translator("html", _AccessibleHTML5Translator)
     app.set_translator("dirhtml", _AccessibleHTML5Translator)
+    app.add_node(
+        nodes.rubric,
+        override=True,
+        html=(_AccessibleHTML5Translator.visit_rubric, _AccessibleHTML5Translator.depart_rubric),
+    )
     app.connect("autodoc-process-bases", _unwrap_shadowed_bases)
     app.connect(
         "autodoc-before-process-signature", _before_process_endpoint_signature, priority=400

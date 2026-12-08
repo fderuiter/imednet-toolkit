@@ -454,7 +454,7 @@ This documentation is organized according to the Diátaxis framework into four m
    reference/security_exceptions
 
 Indices and tables
-==================
+------------------
 
 * :ref:`genindex`
 * :ref:`modindex`
