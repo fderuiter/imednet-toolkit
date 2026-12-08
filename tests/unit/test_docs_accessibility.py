@@ -168,18 +168,20 @@ def test_code_block_keyboard_accessibility() -> None:
     assert "outline: 2px solid var(--color-brand-primary)" in css_content
     assert "window." not in code_blocks_js
 
-    # Verify script logic detects pre and .table-wrapper elements and tests horizontal overflow
-    for script_src in (js_content, code_blocks_js):
-        assert "querySelectorAll" in script_src and "pre" in script_src
-        assert ".table-wrapper" in script_src
-        assert "data-table-region" in script_src
-        assert "Scrollable data table" in script_src
-        assert "scrollWidth >" in script_src and "clientWidth" in script_src
-        assert "tabindex" in script_src and '"0"' in script_src
-        assert "role" in script_src and '"region"' in script_src
-        assert "aria-label" in script_src and '"Code snippet"' in script_src
-        assert "resize" in script_src
-        assert "removeAttribute" in script_src and "tabindex" in script_src
+    # Verify code_blocks.js owns pre and .table-wrapper overflow detection and showcase.js delegates
+    assert "querySelectorAll" in code_blocks_js and "pre" in code_blocks_js
+    assert ".table-wrapper" in code_blocks_js
+    assert "data-table-region" in code_blocks_js
+    assert "Scrollable data table" in code_blocks_js
+    assert "scrollWidth >" in code_blocks_js and "clientWidth" in code_blocks_js
+    assert "tabindex" in code_blocks_js and '"0"' in code_blocks_js
+    assert "role" in code_blocks_js and '"region"' in code_blocks_js
+    assert "aria-label" in code_blocks_js and '"Code snippet"' in code_blocks_js
+    assert "resize" in code_blocks_js
+    assert "removeAttribute" in code_blocks_js and "tabindex" in code_blocks_js
+    assert "__imednetScheduleCheckCodeBlocks" in code_blocks_js
+    assert "__imednetScheduleCheckCodeBlocks" in js_content
+    assert "function checkCodeBlocks()" not in js_content
 
 
 @pytest.mark.unit
@@ -1674,12 +1676,12 @@ def test_role_card_button_accessible_names_satisfy_wcag_2_5_3() -> None:
             "context_keywords": ["Clinical Data Manager", "Explorer"],
         },
         "panel-integration": {
-            "visible_text": "Run Interactive Queries",
-            "context_keywords": ["Integration Engineer", "Console"],
+            "visible_text": "Explore SDK &amp; REST Scenarios",
+            "context_keywords": ["Integration Engineer", "Explorer"],
         },
         "panel-auditor": {
-            "visible_text": "Verify Audit Trails",
-            "context_keywords": ["Regulatory Auditor", "Verification"],
+            "visible_text": "Inspect Audit Trails",
+            "context_keywords": ["Regulatory Auditor", "Explorer"],
         },
     }
 
@@ -2530,19 +2532,21 @@ def test_scroll_padding_reduced_motion_and_back_to_top_focus_transfer() -> None:
         assert required_sel in rm_body
     assert "scroll-behavior: auto" in rm_body
 
-    # Requirements 4 & 5 + terminology guardrail in showcase.js
-    assert "furo-main-content" in showcase_js
-    assert "a.back-to-top" in showcase_js
-    assert "globalThis.scrollTo" in showcase_js
-    assert "globalThis.matchMedia" in showcase_js
-    assert "preventScroll: true" in showcase_js
+    # Requirements 4 & 5: navigation.js owns #furo-main-content & a.back-to-top focus transfer
+    nav_js = (REPO_ROOT / "docs/_static/navigation.js").read_text(encoding="utf-8")
+    assert "furo-main-content" in nav_js
+    assert "a.back-to-top" in nav_js
+    assert "globalThis.scrollTo" in nav_js
+    assert "globalThis.matchMedia" in nav_js
+    assert "preventScroll: true" in nav_js
+    assert "function initMainContentFocus()" not in showcase_js
 
     node_bin = shutil.which("node")
     if node_bin:
         js_probe = f"""
         const fs = require("fs");
         const vm = require("vm");
-        const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/showcase.js"))}, "utf8");
+        const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/navigation.js"))}, "utf8");
 
         function runCase(reducedMotion, presetTabindex) {{
             const attrs = presetTabindex !== null ? {{ tabindex: presetTabindex }} : {{}};
@@ -2581,6 +2585,7 @@ def test_scroll_padding_reduced_motion_and_back_to_top_focus_transfer() -> None:
             const doc = {{
                 readyState: "complete",
                 getElementById: (id) => (id === "furo-main-content" ? mainEl : null),
+                querySelector: () => null,
                 querySelectorAll: (sel) => (sel === "a.back-to-top" ? [bttLink] : []),
                 addEventListener: () => {{}},
                 body: {{}}
@@ -3907,11 +3912,12 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                             str.replace(/^[^A-Za-z0-9]+/, '').replace(/\\s+/g, ' ').trim();
                         const ids = [
                             'ie-dataset-select',
+                            'ie-snippet-copy-btn',
                             'cdm-form-select',
-                            'cdm-validate-btn',
+                            'cdm-snippet-copy-btn',
                             'cdm-copy-btn',
                             'aud-scenario-select',
-                            'aud-verify-btn',
+                            'aud-snippet-copy-btn',
                             'aud-copy-btn'
                         ];
                         return ids.map((id) => {
@@ -4372,7 +4378,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                 crfOptional: h.elementContrast(document.querySelector('#cdm-view-crf .crf-badge-optional')),
                                 activeTab: h.elementContrast(document.getElementById('tab-datamanager')),
                                 inactiveTab: h.elementContrast(document.getElementById('tab-integration')),
-                                validateBtn: h.elementContrast(document.getElementById('cdm-validate-btn')),
+                                modeSdkBtn: h.elementContrast(document.getElementById('cdm-mode-sdk')),
                                 selectCtrl: h.elementContrast(document.getElementById('cdm-form-select')),
                                 minHighlightSpan: hlSpans.length ? Math.min(...hlSpans.map((sp) => h.elementContrast(sp))) : 7.5
                             };
@@ -4412,14 +4418,14 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                     """() => ({
                         roleCard: getComputedStyle(document.querySelector('.role-card')).transitionDuration,
                         personaTab: getComputedStyle(document.getElementById('tab-integration')).transitionDuration,
-                        runBtn: getComputedStyle(document.getElementById('cdm-validate-btn')).transitionDuration,
+                        modePillBtn: getComputedStyle(document.getElementById('cdm-mode-sdk')).transitionDuration,
                         copyBtn: getComputedStyle(document.getElementById('ie-copy-btn')).transitionDuration
                     })"""
                 )
                 assert rm_transitions == {
                     "roleCard": "0s",
                     "personaTab": "0s",
-                    "runBtn": "0s",
+                    "modePillBtn": "0s",
                     "copyBtn": "0s",
                 }
                 idx_page.evaluate("globalThis.scrollTo({ top: 0, behavior: 'auto' })")
@@ -4468,7 +4474,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
                 assert set(rest_records_payload.keys()) == {"metadata", "pagination", "data"}
                 assert rest_records_payload["pagination"]["size"] == 10
-                assert rest_records_payload["pagination"]["totalElements"] == 15
+                assert rest_records_payload["pagination"]["totalElements"] == 4
                 assert isinstance(rest_records_payload["data"][0]["recordData"], dict)
 
                 idx_page.locator("#ie-dataset-select").select_option("queries")
@@ -4479,35 +4485,34 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 assert rest_queries_payload["pagination"]["size"] == 25
                 assert len(rest_queries_payload["data"]) == 4
                 assert rest_queries_payload["data"][0]["annotationId"] == 701
-                assert rest_queries_payload["data"][0]["recordId"] == 611
+                assert rest_queries_payload["data"][0]["recordId"] == 601
                 idx_page.locator("#ie-mode-sdk").click()
                 idx_page.locator("#ie-dataset-select").select_option("records")
 
-                # Live button announcements & VPAT sub-tab labels
+                # Read-only SDK/CLI snippet toggles & VPAT sub-tab labels
                 idx_page.locator("#tab-datamanager").click()
-                cdm_b0 = idx_page.evaluate(
-                    "document.getElementById('cdm-metric-badge').textContent"
+                cdm_sdk_snippet = idx_page.evaluate(
+                    "document.getElementById('cdm-code-display').textContent"
                 )
-                idx_page.locator("#cdm-validate-btn").click()
-                cdm_b1 = idx_page.evaluate(
-                    "document.getElementById('cdm-metric-badge').textContent"
+                idx_page.locator("#cdm-mode-cli").click()
+                cdm_cli_snippet = idx_page.evaluate(
+                    "document.getElementById('cdm-code-display').textContent"
                 )
-                idx_page.locator("#cdm-validate-btn").click()
-                cdm_b2 = idx_page.evaluate(
-                    "document.getElementById('cdm-metric-badge').textContent"
-                )
-                assert cdm_b1 != cdm_b0
-                assert cdm_b2 != cdm_b1
+                assert "load_from_api" in cdm_sdk_snippet
+                assert "imednet datadict from-api STUDY --simulation" in cdm_cli_snippet
+                idx_page.locator("#cdm-mode-sdk").click()
 
                 idx_page.locator("#tab-auditor").click()
-                aud_b0 = idx_page.evaluate(
-                    "document.getElementById('aud-metric-badge').textContent"
+                aud_sdk_snippet = idx_page.evaluate(
+                    "document.getElementById('aud-code-display').textContent"
                 )
-                idx_page.locator("#aud-verify-btn").click()
-                aud_b1 = idx_page.evaluate(
-                    "document.getElementById('aud-metric-badge').textContent"
+                idx_page.locator("#aud-mode-cli").click()
+                aud_cli_snippet = idx_page.evaluate(
+                    "document.getElementById('aud-code-display').textContent"
                 )
-                assert aud_b1 != aud_b0
+                assert "RecordRevision.validate_chain" in aud_sdk_snippet
+                assert "imednet record-revisions list STUDY --simulation" in aud_cli_snippet
+                idx_page.locator("#aud-mode-sdk").click()
                 idx_page.locator("#aud-scenario-select").select_option("vpat")
                 vpat_tabs = idx_page.evaluate(
                     """() => ({
@@ -4802,7 +4807,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         });
                     }"""
                 )
-                idx_page.locator("#aud-verify-btn").click()
+                idx_page.locator("#tab-auditor").click()
                 idx_page.locator("#aud-copy-btn").click()
                 missing_clip_badge = idx_page.evaluate(
                     "document.getElementById('aud-metric-badge').textContent"
