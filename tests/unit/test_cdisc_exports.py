@@ -1696,3 +1696,581 @@ def test_dataset_json_default_bundle_dir_single_file_guards_and_typed_incrementa
     with pytest.raises(ValueError, match="ISO-8601"):
         bad_dt_sink.flush()
     assert not bad_dt_file.exists()
+
+
+def test_merge_odm_archives_preserves_evidence_pools_mdvs_and_is_immutable() -> None:
+    """merge_odm_archives preserves signatures, units, repeat keys, pools, and MDVs without mutating inputs."""
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmLocation,
+        OdmMetaDataVersion,
+        OdmMetaDataVersionRef,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+        merge_odm_archives,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd_v1 = DataDictionary(
+        metadata=DdMetadata(studyKey="S.MERGE"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[
+                    DdVariable(
+                        variableName="WEIGHT",
+                        label="Weight",
+                        variableType="Float",
+                        extraAttributes={"measurementUnits": [{"oid": "MU.KG", "name": "kg"}]},
+                    )
+                ],
+            )
+        ],
+    )
+    dd_v2 = DataDictionary(
+        metadata=DdMetadata(studyKey="S.MERGE"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs v2",
+                variables=[
+                    DdVariable(variableName="WEIGHT", label="Weight", variableType="Float"),
+                    DdVariable(variableName="SYSBP", label="Systolic BP", variableType="Integer"),
+                ],
+            )
+        ],
+    )
+
+    sig_def = OdmSignatureDef(
+        oid="SIGDEF.PI",
+        meaning="PI Approval",
+        legalReason="21 CFR Part 11",
+        methodology="Electronic",
+    )
+    form_sig = OdmSignature(
+        id="SIG.FORM.1",
+        userOID="USR.PI",
+        locationOID="LOC.1",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-01T12:00:00Z",
+    )
+    pool_sig = OdmSignature(
+        id="SIG.POOL.1",
+        userOID="USR.PI",
+        locationOID="LOC.1",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-01T12:05:00Z",
+    )
+    pool_ar = OdmAuditRecord(
+        id="AR.1",
+        userOID="USR.PI",
+        locationOID="LOC.1",
+        dateTimeStamp="2026-02-01T10:00:00Z",
+    )
+    pool_ann = OdmAnnotation(id="ANN.1", seqNum=1, comment="Prior query")
+
+    prior_archive = OdmArchive(
+        fileOID="ODM.S.MERGE",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        metaDataVersionName="Protocol v1",
+        dataDictionary=dd_v1,
+        metaDataVersions=(
+            OdmMetaDataVersion(oid="MDV.001", name="Protocol v1", dataDictionary=dd_v1),
+            OdmMetaDataVersion(oid="MDV.002", name="Protocol v2", dataDictionary=dd_v2),
+        ),
+        adminData=(
+            OdmAdminData(
+                studyOID="S.MERGE",
+                users=(OdmUser(oid="USR.PI", loginName="pi_user"),),
+                locations=(
+                    OdmLocation(
+                        oid="LOC.1",
+                        name="Site 1",
+                        metaDataVersionRefs=(
+                            OdmMetaDataVersionRef(studyOID="S.MERGE", metaDataVersionOID="MDV.001"),
+                        ),
+                    ),
+                ),
+                signatureDefs=(sig_def,),
+            ),
+        ),
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.MERGE",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF",
+                        itemGroupRepeatKey="1",
+                        items=(OdmItemData(itemOID="IT.REF", value="A"),),
+                    ),
+                ),
+                signatures=(pool_sig,),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.MERGE",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        siteLocationOID="LOC.1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                studyEventRepeatKey="1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="FORM-REP-1",
+                                        signature=form_sig,
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="10",
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="WEIGHT",
+                                                        value="70",
+                                                        measurementUnitOID="MU.KG",
+                                                    ),
+                                                ),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="11",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="72"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                auditRecords=(pool_ar,),
+                signatures=(pool_sig,),
+                annotations=(pool_ann,),
+            ),
+        ),
+    )
+
+    delta_ar = OdmAuditRecord(
+        id="AR.2",
+        userOID="USR.CRA",
+        locationOID="LOC.2",
+        dateTimeStamp="2026-02-02T10:00:00Z",
+    )
+    delta_archive = OdmArchive(
+        fileOID="ODM.S.MERGE",
+        creationDateTime="2026-02-02T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        metaDataVersionName="Protocol v1",
+        dataDictionary=dd_v2,
+        adminData=(
+            OdmAdminData(
+                studyOID="S.MERGE",
+                users=(OdmUser(oid="USR.CRA", loginName="cra_user"),),
+                locations=(OdmLocation(oid="LOC.2", name="Site 2"),),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.MERGE",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        siteLocationOID="LOC.1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                studyEventRepeatKey="1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="FORM-REP-1",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="12",
+                                                items=(OdmItemData(itemOID="SYSBP", value="120"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                auditRecords=(pool_ar, delta_ar),
+                signatures=(pool_sig,),
+                annotations=(pool_ann,),
+            ),
+        ),
+    )
+
+    prior_snapshot = prior_archive.model_dump()
+    delta_snapshot = delta_archive.model_dump()
+
+    merged = merge_odm_archives(prior_archive, delta_archive, exclude_record_ids={"11"})
+
+    # Inputs are never mutated
+    assert prior_archive.model_dump() == prior_snapshot
+    assert delta_archive.model_dump() == delta_snapshot
+
+    # AdminData union preserves SignatureDef, prior User/Location, and adds delta User/Location
+    assert [s.oid for s in merged.admin_data[0].signature_defs] == ["SIGDEF.PI"]
+    assert {u.oid for u in merged.admin_data[0].users} == {"USR.PI", "USR.CRA"}
+    assert {loc.oid for loc in merged.admin_data[0].locations} == {"LOC.1", "LOC.2"}
+
+    # Historical MetaDataVersions preserved
+    assert [m.oid for m in merged.metadata_versions] == ["MDV.001", "MDV.002"]
+
+    # Clinical hierarchy preserves formRepeatKey, form Signature, MeasurementUnitOID, prunes 11, adds 12
+    merged_form = merged.clinical_data[0].subjects[0].study_events[0].forms[0]
+    assert merged_form.form_repeat_key == "FORM-REP-1"
+    assert merged_form.signature == form_sig
+    assert [ig.item_group_repeat_key for ig in merged_form.item_groups] == ["10", "12"]
+    assert merged_form.item_groups[0].items[0].measurement_unit_oid == "MU.KG"
+
+    # Pools unioned without duplicate IDs
+    assert [ar.id for ar in merged.clinical_data[0].audit_records] == ["AR.1", "AR.2"]
+    assert [s.id for s in merged.clinical_data[0].signatures] == ["SIG.POOL.1"]
+    assert [a.id for a in merged.clinical_data[0].annotations] == ["ANN.1"]
+    assert [s.id for s in merged.reference_data[0].signatures] == ["SIG.POOL.1"]
+
+
+def test_incremental_export_to_odm_preserves_signatures_repeat_keys_units_and_multi_mdv(
+    tmp_path: Path,
+) -> None:
+    """Incremental export_to_odm preserves SignatureDef, form Signature, FormRepeatKey, MeasurementUnitOID, and 2 MetaDataVersions with 0 XSD errors."""
+    odm_file = tmp_path / "regulatory_archive.odm.xml"
+    ledger_path = tmp_path / "reg_ledger.json"
+
+    # Seed an existing ODM 1.3.2 archive on disk with all five regulatory features
+    odm_file.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" '
+        'FileType="Snapshot" FileOID="ODM.REG.01" CreationDateTime="2026-02-01T12:00:00Z">\n'
+        '  <Study OID="CDISC_STUDY">\n'
+        "    <GlobalVariables>\n"
+        "      <StudyName>CDISC_STUDY</StudyName>\n"
+        "      <StudyDescription>Regulatory Archive</StudyDescription>\n"
+        "      <ProtocolName>CDISC_STUDY</ProtocolName>\n"
+        "    </GlobalVariables>\n"
+        "    <BasicDefinitions>\n"
+        '      <MeasurementUnit OID="MU.KG" Name="Kilograms">\n'
+        '        <Symbol><TranslatedText xml:lang="en">kg</TranslatedText></Symbol>\n'
+        "      </MeasurementUnit>\n"
+        "    </BasicDefinitions>\n"
+        '    <MetaDataVersion OID="MDV.001" Name="Protocol v1">\n'
+        "      <Protocol>\n"
+        '        <StudyEventRef StudyEventOID="SE.Visit_1" OrderNumber="1" Mandatory="No"/>\n'
+        "      </Protocol>\n"
+        '      <StudyEventDef OID="SE.Visit_1" Name="Visit 1" Repeating="Yes" Type="Scheduled">\n'
+        '        <FormRef FormOID="VS" OrderNumber="1" Mandatory="No"/>\n'
+        "      </StudyEventDef>\n"
+        '      <FormDef OID="VS" Name="Vital Signs" Repeating="Yes">\n'
+        '        <ItemGroupRef ItemGroupOID="IG_VS" OrderNumber="1" Mandatory="No"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG_VS" Name="Vital Signs" Repeating="Yes">\n'
+        '        <ItemRef ItemOID="SYSBP" OrderNumber="1" Mandatory="No"/>\n'
+        '        <ItemRef ItemOID="WEIGHT" OrderNumber="2" Mandatory="No"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="SYSBP" Name="SYSBP" DataType="integer">\n'
+        '        <Question><TranslatedText xml:lang="en">Systolic BP</TranslatedText></Question>\n'
+        "      </ItemDef>\n"
+        '      <ItemDef OID="WEIGHT" Name="WEIGHT" DataType="float">\n'
+        '        <Question><TranslatedText xml:lang="en">Weight</TranslatedText></Question>\n'
+        '        <MeasurementUnitRef MeasurementUnitOID="MU.KG"/>\n'
+        "      </ItemDef>\n"
+        "    </MetaDataVersion>\n"
+        '    <MetaDataVersion OID="MDV.002" Name="Protocol v2">\n'
+        '      <Include StudyOID="CDISC_STUDY" MetaDataVersionOID="MDV.001"/>\n'
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        '  <AdminData StudyOID="CDISC_STUDY">\n'
+        '    <User OID="USR.PI" UserType="Investigator">\n'
+        "      <LoginName>pi_user</LoginName>\n"
+        "    </User>\n"
+        '    <Location OID="LOC.1" Name="Site Alpha" LocationType="Site">\n'
+        '      <MetaDataVersionRef StudyOID="CDISC_STUDY" MetaDataVersionOID="MDV.001" EffectiveDate="2026-01-01"/>\n'
+        "    </Location>\n"
+        '    <SignatureDef OID="SIGDEF.PI" Methodology="Electronic">\n'
+        "      <Meaning>PI Sign-off</Meaning>\n"
+        "      <LegalReason>21 CFR Part 11 Electronic Signature</LegalReason>\n"
+        "    </SignatureDef>\n"
+        "  </AdminData>\n"
+        '  <ClinicalData StudyOID="CDISC_STUDY" MetaDataVersionOID="MDV.001">\n'
+        '    <SubjectData SubjectKey="SUBJ-100">\n'
+        '      <SiteRef LocationOID="LOC.1"/>\n'
+        '      <StudyEventData StudyEventOID="SE.Visit_1" StudyEventRepeatKey="600">\n'
+        '        <FormData FormOID="VS" FormRepeatKey="FORM-REP-1">\n'
+        "          <Signature>\n"
+        '            <UserRef UserOID="USR.PI"/>\n'
+        '            <LocationRef LocationOID="LOC.1"/>\n'
+        '            <SignatureRef SignatureOID="SIGDEF.PI"/>\n'
+        "            <DateTimeStamp>2026-02-01T12:00:00Z</DateTimeStamp>\n"
+        "          </Signature>\n"
+        '          <ItemGroupData ItemGroupOID="IG_VS" ItemGroupRepeatKey="1">\n'
+        '            <ItemData ItemOID="WEIGHT" Value="70.5">\n'
+        '              <MeasurementUnitRef MeasurementUnitOID="MU.KG"/>\n'
+        "            </ItemData>\n"
+        "          </ItemGroupData>\n"
+        "        </FormData>\n"
+        "      </StudyEventData>\n"
+        "    </SubjectData>\n"
+        "  </ClinicalData>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+    assert validate_odm_xml(odm_file) == []
+
+    # Incremental export adds new Record 2 while Record 1 is not re-fetched
+    records: dict[int, Record] = {
+        2: Record(
+            record_id=2,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=102,
+            form_key="VS",
+            visit_id=600,
+            interval_id=201,
+            interval_name="Visit 1",
+            date_modified="2026-02-03T10:00:00Z",
+            record_data={"SYSBP": 122},
+        )
+    }
+    sdk = _build_stateful_cdisc_sdk(records)
+
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        ledger_path=ledger_path,
+        stream_name="reg_stream",
+        creation_datetime="2026-02-04T00:00:00Z",
+    )
+
+    assert validate_odm_xml(odm_file) == []
+    merged = load_odm_archive(odm_file, strict=True)
+
+    # 1. SignatureDef retained
+    sig_defs = [sd for ad in merged.admin_data for sd in ad.signature_defs]
+    assert len(sig_defs) == 1
+    assert sig_defs[0].oid == "SIGDEF.PI"
+
+    # 2. Both MetaDataVersions retained
+    assert [m.oid for m in merged.metadata_versions] == ["MDV.001", "MDV.002"]
+
+    # 3. FormRepeatKey, Form Signature, and MeasurementUnitOID retained on prior form
+    se = merged.clinical_data[0].subjects[0].study_events[0]
+    signed_form = next(f for f in se.forms if f.form_repeat_key == "FORM-REP-1")
+    assert signed_form.signature is not None
+    assert signed_form.signature.signature_oid == "SIGDEF.PI"
+    weight_item = signed_form.item_groups[0].items[0]
+    assert weight_item.item_oid == "WEIGHT"
+    assert weight_item.value == "70.5"
+    assert weight_item.measurement_unit_oid == "MU.KG"
+
+    # 4. New record 2 was merged cleanly
+    new_form = next(f for f in se.forms if f.form_repeat_key is None)
+    assert new_form.item_groups[0].item_group_repeat_key == "2"
+    assert new_form.item_groups[0].items[0].value == "122"
+
+
+def test_incremental_export_to_odm_enrichment_runs_only_on_new_records(
+    tmp_path: Path,
+) -> None:
+    """Incremental export_to_odm runs enrichment once on new records and never re-enriches prior rows."""
+
+    class _TaggingPipeline:
+        def __init__(self) -> None:
+            self.seen_values: list[Any] = []
+
+        def process(self, record: dict[str, Any]) -> dict[str, Any]:
+            self.seen_values.append(record.get("SEX"))
+            return {k: f"{v}_TAG" if v is not None else None for k, v in record.items()}
+
+    records: dict[int, Record] = {
+        1: Record(
+            record_id=1,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=101,
+            form_key="DM",
+            date_modified="2026-01-15T10:00:00Z",
+            record_data={"SEX": "70"},
+        ),
+        2: Record(
+            record_id=2,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=101,
+            form_key="DM",
+            date_modified="2026-02-01T10:00:00Z",
+            record_data={"SEX": "75"},
+        ),
+    }
+    sdk = _build_stateful_cdisc_sdk(records)
+    odm_file = tmp_path / "enriched_inc.odm.xml"
+    ledger_path = tmp_path / "enriched_ledger.json"
+
+    # Run 1: initial sync tags records 1 and 2, advancing watermark to 2026-02-01T10:00:00Z
+    pipe_run1 = _TaggingPipeline()
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        ledger_path=ledger_path,
+        stream_name="enrich_stream",
+        enrichment_pipeline=pipe_run1,
+    )
+    assert sorted(pipe_run1.seen_values) == ["70", "75"]
+    assert validate_odm_xml(odm_file) == []
+
+    # Run 2: add record 3 after watermark; untouched record 1 ("70_TAG") is never re-enriched
+    records[3] = Record(
+        record_id=3,
+        study_key="CDISC_STUDY",
+        subject_id=500,
+        subject_key="SUBJ-100",
+        site_id=1,
+        form_id=101,
+        form_key="DM",
+        date_modified="2026-02-05T10:00:00Z",
+        record_data={"SEX": "80"},
+    )
+    pipe_run2 = _TaggingPipeline()
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        ledger_path=ledger_path,
+        stream_name="enrich_stream",
+        enrichment_pipeline=pipe_run2,
+    )
+    assert "70" not in pipe_run2.seen_values
+    assert "70_TAG" not in pipe_run2.seen_values
+    assert "80" in pipe_run2.seen_values
+    assert validate_odm_xml(odm_file) == []
+
+    arch = load_odm_archive(odm_file, strict=True)
+    dm_igs = arch.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups
+    by_rec = {ig.item_group_repeat_key: {i.item_oid: i.value for i in ig.items} for ig in dm_igs}
+    assert by_rec["1"]["SEX"] == "70_TAG"
+    assert by_rec["2"]["SEX"] == "75_TAG"
+    assert by_rec["3"]["SEX"] == "80_TAG"
+
+
+def test_odm_sink_reconcile_deleted_prunes_only_voided_record_preserving_siblings_and_signatures(
+    tmp_path: Path,
+) -> None:
+    """Voiding a record via _OdmArchiveSink.reconcile_deleted removes only that ItemGroupData and preserves siblings and signatures."""
+    from imednet.integrations.cdisc_export import _OdmArchiveSink
+
+    odm_file = tmp_path / "void_sibling.odm.xml"
+    odm_file.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" '
+        'FileType="Snapshot" FileOID="ODM.VOID.01" CreationDateTime="2026-02-01T12:00:00Z">\n'
+        '  <Study OID="CDISC_STUDY">\n'
+        "    <GlobalVariables>\n"
+        "      <StudyName>CDISC_STUDY</StudyName>\n"
+        "      <StudyDescription>Void Test</StudyDescription>\n"
+        "      <ProtocolName>CDISC_STUDY</ProtocolName>\n"
+        "    </GlobalVariables>\n"
+        '    <MetaDataVersion OID="MDV.001" Name="v1">\n'
+        "      <Protocol>\n"
+        '        <StudyEventRef StudyEventOID="SE.Visit_1" OrderNumber="1" Mandatory="No"/>\n'
+        "      </Protocol>\n"
+        '      <StudyEventDef OID="SE.Visit_1" Name="Visit 1" Repeating="Yes" Type="Scheduled">\n'
+        '        <FormRef FormOID="VS" OrderNumber="1" Mandatory="No"/>\n'
+        "      </StudyEventDef>\n"
+        '      <FormDef OID="VS" Name="Vital Signs" Repeating="Yes">\n'
+        '        <ItemGroupRef ItemGroupOID="IG_VS" OrderNumber="1" Mandatory="No"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG_VS" Name="Vital Signs" Repeating="Yes">\n'
+        '        <ItemRef ItemOID="SYSBP" OrderNumber="1" Mandatory="No"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="SYSBP" Name="SYSBP" DataType="integer"/>\n'
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        '  <AdminData StudyOID="CDISC_STUDY">\n'
+        '    <User OID="USR.PI" UserType="Investigator"><LoginName>pi</LoginName></User>\n'
+        '    <Location OID="LOC.1" Name="Site 1" LocationType="Site">\n'
+        '      <MetaDataVersionRef StudyOID="CDISC_STUDY" MetaDataVersionOID="MDV.001" EffectiveDate="2026-01-01"/>\n'
+        "    </Location>\n"
+        '    <SignatureDef OID="SIGDEF.PI" Methodology="Electronic">\n'
+        "      <Meaning>Approval</Meaning>\n"
+        "      <LegalReason>21 CFR Part 11</LegalReason>\n"
+        "    </SignatureDef>\n"
+        "  </AdminData>\n"
+        '  <ClinicalData StudyOID="CDISC_STUDY" MetaDataVersionOID="MDV.001">\n'
+        '    <SubjectData SubjectKey="SUBJ-100">\n'
+        '      <SiteRef LocationOID="LOC.1"/>\n'
+        '      <StudyEventData StudyEventOID="SE.Visit_1" StudyEventRepeatKey="600">\n'
+        '        <FormData FormOID="VS" FormRepeatKey="FORM-REP-1">\n'
+        "          <Signature>\n"
+        '            <UserRef UserOID="USR.PI"/>\n'
+        '            <LocationRef LocationOID="LOC.1"/>\n'
+        '            <SignatureRef SignatureOID="SIGDEF.PI"/>\n'
+        "            <DateTimeStamp>2026-02-01T12:00:00Z</DateTimeStamp>\n"
+        "          </Signature>\n"
+        '          <ItemGroupData ItemGroupOID="IG_VS" ItemGroupRepeatKey="101">\n'
+        '            <ItemData ItemOID="SYSBP" Value="118"/>\n'
+        "          </ItemGroupData>\n"
+        '          <ItemGroupData ItemGroupOID="IG_VS" ItemGroupRepeatKey="102">\n'
+        '            <ItemData ItemOID="SYSBP" Value="124"/>\n'
+        "          </ItemGroupData>\n"
+        "        </FormData>\n"
+        "      </StudyEventData>\n"
+        "    </SubjectData>\n"
+        "  </ClinicalData>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+    assert validate_odm_xml(odm_file) == []
+
+    sdk = _build_stateful_cdisc_sdk({})
+    sink = _OdmArchiveSink(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        SinkConfig(study_key="CDISC_STUDY", idempotent=True),
+    )
+    sink.reconcile_deleted([{"record_id": 102, "deleted": True}], batch_id="void-1")
+    sink.flush()
+
+    assert validate_odm_xml(odm_file) == []
+    arch = load_odm_archive(odm_file, strict=True)
+    form = arch.clinical_data[0].subjects[0].study_events[0].forms[0]
+    assert form.form_repeat_key == "FORM-REP-1"
+    assert form.signature is not None
+    assert form.signature.signature_oid == "SIGDEF.PI"
+    assert [ig.item_group_repeat_key for ig in form.item_groups] == ["101"]
+    assert form.item_groups[0].items[0].value == "118"

@@ -15,7 +15,6 @@ from unittest.mock import NonCallableMock
 
 from imednet.core.context import sdk_governance_context
 from imednet.datadict.cdisc_builders import (
-    UNSCHEDULED_EVENT_OID,
     _coerce_dataset_json_cell,
     _try_coerce_dataset_json_cell,
     build_datadict_from_sdk_metadata,
@@ -23,6 +22,7 @@ from imednet.datadict.cdisc_builders import (
     build_odm_archive,
     load_dataset_json,
     make_oid_slug,
+    merge_odm_archives,
     normalize_odm_datetime,
     to_dataset_json,
     validate_dataset_json,
@@ -32,6 +32,7 @@ from imednet.datadict.emit import write_odm_xml_stream
 from imednet.datadict.exchange import (
     DatasetJsonColumn,
     DatasetJsonEnvelope,
+    OdmArchive,
     OdmReferenceData,
 )
 from imednet.datadict.loaders.cdisc_odm import load_odm_archive
@@ -236,230 +237,17 @@ def _append_file_manifest(
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
-def _extract_existing_odm_records(
-    existing_archive: Any,
-    *,
-    exclude_record_ids: set[str],
-    study_key: str,
-) -> list[dict[str, Any]]:
-    """Reconstruct synthetic Record dicts from an existing ``OdmArchive`` for incremental upsert."""
-    dd = existing_archive.data_dictionary
-    known_form_keys = {form.formKey for form in dd.forms if form.formKey}
-    oid_to_var: dict[tuple[str, str], str] = {}
-    ig_oid_to_form_key: dict[str, str] = {}
-    for form in dd.forms:
-        extra_form = form.extraAttributes if isinstance(form.extraAttributes, Mapping) else {}
-        preserved_ig = extra_form.get("itemGroupOID")
-        ig_oids = [f"IG.{form.formKey}", f"IG_{form.formKey}"]
-        if isinstance(preserved_ig, str) and preserved_ig.strip():
-            ig_oids.append(preserved_ig.strip())
-        for ig_oid in ig_oids:
-            ig_oid_to_form_key[ig_oid] = form.formKey
-        for var in form.variables:
-            extra_var = var.extraAttributes if isinstance(var.extraAttributes, Mapping) else {}
-            preserved_it = extra_var.get("itemOID")
-            cand_oids = [
-                var.variableName,
-                f"{form.formKey}.{var.variableName}",
-                f"IT.{form.formKey}.{var.variableName}",
-            ]
-            if isinstance(preserved_it, str) and preserved_it.strip():
-                cand_oids.append(preserved_it.strip())
-            for cand_oid in cand_oids:
-                oid_to_var[(form.formKey, cand_oid)] = var.variableName
-                for ig_oid in ig_oids:
-                    oid_to_var[(ig_oid, cand_oid)] = var.variableName
-
-    se_oid_to_interval_name: dict[str, str] = {}
-    visits_meta = (
-        dd.metadata.extraAttributes.get("visits")
-        if isinstance(dd.metadata.extraAttributes, Mapping)
-        else None
-    )
-    if isinstance(visits_meta, Sequence):
-        for v_entry in visits_meta:
-            if isinstance(v_entry, Mapping):
-                v_oid = v_entry.get("oid")
-                v_name = v_entry.get("name")
-                if (
-                    isinstance(v_oid, str)
-                    and v_oid.strip()
-                    and isinstance(v_name, str)
-                    and v_name.strip()
-                ):
-                    se_oid_to_interval_name[v_oid.strip()] = v_name.strip()
-
-    def _collect_item_groups(
-        item_groups: Sequence[Any],
-        *,
-        form_key: str,
-        subj_key: str | None,
-        site_oid: str | None,
-        visit_id: int | None,
-        interval_name: str | None,
-        study_event_oid: str | None,
-        study_event_repeat_key: str | None,
-    ) -> None:
-        for ig in item_groups:
-            if getattr(ig, "transaction_type", None) == "Remove":
-                continue
-            rep_key = ig.item_group_repeat_key
-            if rep_key and rep_key in exclude_record_ids:
-                continue
-            rec_id: int | str | None = None
-            rec_oid: str | None = None
-            if rep_key is not None:
-                if rep_key.isdigit():
-                    rec_id = int(rep_key)
-                else:
-                    rec_id = rep_key
-                    rec_oid = rep_key
-            rec_data: dict[str, Any] = {}
-            for item in ig.items:
-                if getattr(item, "transaction_type", None) == "Remove":
-                    continue
-                vname = oid_to_var.get((form_key, item.item_oid)) or oid_to_var.get(
-                    (ig.item_group_oid, item.item_oid)
-                )
-                if vname is None:
-                    for prefix in (f"IT.{form_key}.", f"{form_key}."):
-                        if item.item_oid.startswith(prefix):
-                            vname = item.item_oid[len(prefix) :]
-                            break
-                    else:
-                        vname = item.item_oid
-                rec_data[vname] = None if item.is_null else item.value
-            rec_entry: dict[str, Any] = {
-                "study_key": study_key,
-                "subject_key": subj_key,
-                "site_name": (
-                    site_oid[4:] if site_oid and site_oid.startswith("LOC.") else site_oid
-                ),
-                "visit_id": visit_id,
-                "interval_name": interval_name,
-                "form_key": form_key,
-                "record_id": rec_id,
-                "record_oid": rec_oid,
-                "record_data": rec_data,
-            }
-            if study_event_oid:
-                rec_entry["study_event_oid"] = study_event_oid
-            if study_event_repeat_key is not None:
-                rec_entry["study_event_repeat_key"] = study_event_repeat_key
-            retained.append(rec_entry)
-
-    def _collect_form_records(
-        fd: Any,
-        *,
-        subj_key: str | None,
-        site_oid: str | None,
-        visit_id: int | None,
-        interval_name: str | None,
-        study_event_oid: str | None,
-        study_event_repeat_key: str | None,
-    ) -> None:
-        if getattr(fd, "transaction_type", None) == "Remove":
-            return
-        if fd.form_oid in known_form_keys:
-            form_key = fd.form_oid
-        elif fd.form_oid.startswith("F.") and fd.form_oid.removeprefix("F.") in known_form_keys:
-            form_key = fd.form_oid.removeprefix("F.")
-        else:
-            form_key = next(
-                (
-                    ig_oid_to_form_key[ig.item_group_oid]
-                    for ig in fd.item_groups
-                    if ig.item_group_oid in ig_oid_to_form_key
-                ),
-                fd.form_oid,
-            )
-        _collect_item_groups(
-            fd.item_groups,
-            form_key=form_key,
-            subj_key=subj_key,
-            site_oid=site_oid,
-            visit_id=visit_id,
-            interval_name=interval_name,
-            study_event_oid=study_event_oid,
-            study_event_repeat_key=study_event_repeat_key,
-        )
-
-    retained: list[dict[str, Any]] = []
-    for ref_container in getattr(existing_archive, "reference_data", ()):
-        for ig in ref_container.item_groups:
-            if getattr(ig, "transaction_type", None) == "Remove":
-                continue
-            mapped_fk = ig_oid_to_form_key.get(ig.item_group_oid)
-            if mapped_fk is not None:
-                _collect_item_groups(
-                    (ig,),
-                    form_key=mapped_fk,
-                    subj_key=None,
-                    site_oid=None,
-                    visit_id=None,
-                    interval_name=None,
-                    study_event_oid=None,
-                    study_event_repeat_key=None,
-                )
-    for cdata in existing_archive.clinical_data:
+def _count_odm_archive_item_groups(archive: OdmArchive) -> int:
+    """Count total ``OdmItemGroupData`` nodes across clinical and reference containers."""
+    count = sum(len(ref.item_groups) for ref in archive.reference_data)
+    for cdata in archive.clinical_data:
         for subj in cdata.subjects:
-            if getattr(subj, "transaction_type", None) == "Remove":
-                continue
-            site_oid = subj.site_location_oid
             for se in subj.study_events:
-                if getattr(se, "transaction_type", None) == "Remove":
-                    continue
-                visit_id: int | None = None
-                if se.study_event_repeat_key and se.study_event_repeat_key.isdigit():
-                    visit_id = int(se.study_event_repeat_key)
-                is_scheduled = se.study_event_oid != UNSCHEDULED_EVENT_OID
-                interval_name = (
-                    se_oid_to_interval_name.get(se.study_event_oid, se.study_event_oid)
-                    if is_scheduled
-                    else None
-                )
                 for fd in se.forms:
-                    _collect_form_records(
-                        fd,
-                        subj_key=subj.subject_key,
-                        site_oid=site_oid,
-                        visit_id=visit_id,
-                        interval_name=interval_name,
-                        study_event_oid=se.study_event_oid if is_scheduled else None,
-                        study_event_repeat_key=se.study_event_repeat_key if is_scheduled else None,
-                    )
+                    count += len(fd.item_groups)
             for fd in subj.forms:
-                _collect_form_records(
-                    fd,
-                    subj_key=subj.subject_key,
-                    site_oid=site_oid,
-                    visit_id=None,
-                    interval_name=None,
-                    study_event_oid=None,
-                    study_event_repeat_key=None,
-                )
-    return retained
-
-
-def _retain_static_odm_reference_data(existing_archive: Any) -> list[OdmReferenceData]:
-    """Return non-form static ``OdmReferenceData`` blocks from *existing_archive*."""
-    dd = existing_archive.data_dictionary
-    form_ig_oids: set[str] = set()
-    for form in dd.forms:
-        form_ig_oids.add(f"IG.{form.formKey}")
-        form_ig_oids.add(f"IG_{form.formKey}")
-        extra_form = form.extraAttributes if isinstance(form.extraAttributes, Mapping) else {}
-        preserved_ig = extra_form.get("itemGroupOID")
-        if isinstance(preserved_ig, str) and preserved_ig.strip():
-            form_ig_oids.add(preserved_ig.strip())
-    static_refs: list[OdmReferenceData] = []
-    for ref_container in getattr(existing_archive, "reference_data", ()):
-        kept_igs = tuple(
-            ig for ig in ref_container.item_groups if ig.item_group_oid not in form_ig_oids
-        )
-        if kept_igs:
-            static_refs.append(ref_container.model_copy(update={"item_groups": kept_igs}))
-    return static_refs
+                count += len(fd.item_groups)
+    return count
 
 
 class _OdmArchiveSink(ExportSink):
@@ -583,8 +371,8 @@ class _OdmArchiveSink(ExportSink):
 
         is_incremental = is_incremental_sink_config(self.config)
         staged_records = [*self._staged_by_id.values(), *self._unkeyed_records]
-        merged_records: list[Any] = list(staged_records)
-        existing_ref_data: list[OdmReferenceData] = list(self._reference_data)
+        prior_archive: OdmArchive | None = None
+        exclude_ids: set[str] = set()
         prior_file_oid: str | None = None
         prior_creation_dt: str | None = None
 
@@ -601,20 +389,13 @@ class _OdmArchiveSink(ExportSink):
                 prior_file_oid = prior_archive.file_oid
                 prior_creation_dt = prior_archive.creation_datetime
                 exclude_ids = set(self._staged_by_id.keys()) | self._voided_ids
-                prior_records = _extract_existing_odm_records(
-                    prior_archive,
-                    exclude_record_ids=exclude_ids,
-                    study_key=self._study_key,
-                )
-                merged_records = [*prior_records, *staged_records]
-                if not existing_ref_data and prior_archive.reference_data:
-                    existing_ref_data = _retain_static_odm_reference_data(prior_archive)
             except Exception as exc:
                 logger.warning(
                     "Unable to merge existing ODM archive at '%s'; writing fresh snapshot: %s",
                     self._path,
                     exc,
                 )
+                prior_archive = None
 
         forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
         variables = _safe_fetch_sdk_items(self._sdk, self._study_key, "variables", "get_variables")
@@ -684,7 +465,7 @@ class _OdmArchiveSink(ExportSink):
                 variables=variables,
                 intervals=intervals,
             )
-            archive = build_odm_archive(
+            delta_archive = build_odm_archive(
                 self._study_key,
                 data_dictionary=dd,
                 forms=forms,
@@ -692,12 +473,12 @@ class _OdmArchiveSink(ExportSink):
                 intervals=intervals,
                 subjects=subjects,
                 visits=visits,
-                records=merged_records,
+                records=staged_records,
                 revisions=revisions,
                 queries=queries,
                 sites=sites,
                 users=users,
-                reference_data=existing_ref_data,
+                reference_data=self._reference_data,
                 metadata_version_oid=self._metadata_version_oid,
                 file_oid=self._file_oid or prior_file_oid,
                 creation_datetime=self._creation_datetime or prior_creation_dt,
@@ -705,6 +486,15 @@ class _OdmArchiveSink(ExportSink):
                 custom_phi_keys=self._phi_keys or None,
                 enrichment_pipeline=self._pipeline,
                 include_deleted=self.config.include_deleted,
+            )
+            archive = (
+                merge_odm_archives(
+                    prior_archive,
+                    delta_archive,
+                    exclude_record_ids=exclude_ids,
+                )
+                if prior_archive is not None
+                else delta_archive
             )
 
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -735,7 +525,11 @@ class _OdmArchiveSink(ExportSink):
             self._manifest_path,
             destination="odm",
             study_key=self._study_key,
-            row_count=len(merged_records),
+            row_count=(
+                _count_odm_archive_item_groups(archive)
+                if prior_archive is not None
+                else len(staged_records)
+            ),
             file_path=self._path,
         )
 
