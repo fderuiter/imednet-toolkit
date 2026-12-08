@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from imednet.spi.cli import (
+    add_mask_phi_arg,
     add_no_interactive,
     add_simulation_arg,
     add_study_key_args,
@@ -72,6 +73,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
     )
     add_no_interactive(tui_parser)
     add_simulation_arg(tui_parser)
+    add_mask_phi_arg(tui_parser)
 
     @with_sdk
     def _launch(sdk: ImednetFacade, args: argparse.Namespace | None = None) -> None:
@@ -81,10 +83,12 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         raw_study = None
         raw_batches = None
         high_contrast = False
+        mask_phi = True
         if args is not None:
             raw_study = getattr(args, "study_key", None) or getattr(args, "study", None)
             raw_batches = getattr(args, "batch_ids", None) or getattr(args, "batch", None)
             high_contrast = bool(getattr(args, "high_contrast", False))
+            mask_phi = bool(getattr(args, "mask_phi", True))
 
         study_key = str(raw_study).strip() if raw_study and str(raw_study).strip() else None
         batch_ids = _parse_batch_args(raw_batches)
@@ -96,6 +100,8 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             run_kwargs["study_key"] = study_key
         if batch_ids:
             run_kwargs["batch_ids"] = batch_ids
+        if not mask_phi:
+            run_kwargs["mask_phi"] = False
         run_tui(sdk, **run_kwargs)
 
     def run_tui_command(args: argparse.Namespace | None = None) -> None:

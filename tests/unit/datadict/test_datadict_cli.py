@@ -1240,3 +1240,144 @@ def test_cli_validate_odm_archive_json_text_and_json_modes(
     )
     app(["datadict", "validate", str(dsj_file)])
     assert "CDISC Dataset-JSON v1.1 specification" in capsys.readouterr().out
+
+
+def test_cli_from_odm_archive_masks_phi_by_default_and_honors_no_mask_phi(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """from-odm --archive scrubs AdminData, ClinicalData, AuditRecord, and Annotation by default."""
+    from imednet.datadict import load_odm_archive
+    from imednet.models.study_config import StudyConfiguration
+
+    study_cfg = StudyConfiguration(
+        study_key="S.PHI.ARCH",
+        phi_fields=["SITE_CUSTOM_TAG"],
+    )
+    monkeypatch.setattr(
+        "imednet.cli.utils.export.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "S.PHI.ARCH" else None,
+    )
+
+    odm_file = tmp_path / "phi_archive.xml"
+    odm_file.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" '
+        'FileType="Snapshot" FileOID="ODM.PHI.ARCH" CreationDateTime="2026-03-15T10:00:00Z">\n'
+        '  <Study OID="S.PHI.ARCH">\n'
+        "    <GlobalVariables>\n"
+        "      <StudyName>PHI Archive Study</StudyName>\n"
+        "      <StudyDescription>Archive masking test</StudyDescription>\n"
+        "      <ProtocolName>S.PHI.ARCH</ProtocolName>\n"
+        "    </GlobalVariables>\n"
+        '    <MetaDataVersion OID="MDV.1" Name="v1">\n'
+        '      <FormDef OID="FORM.DM" Name="Demographics" Repeating="No">\n'
+        '        <ItemGroupRef ItemGroupOID="IG.DM" OrderNumber="1" Mandatory="Yes"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG.DM" Name="DM Group" Repeating="No">\n'
+        '        <ItemRef ItemOID="IT.BRTHDAT" OrderNumber="1" Mandatory="No"/>\n'
+        '        <ItemRef ItemOID="IT.TAG" OrderNumber="2" Mandatory="No"/>\n'
+        '        <ItemRef ItemOID="IT.SEX" OrderNumber="3" Mandatory="No"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.BRTHDAT" Name="BRTHDAT" DataType="date"/>\n'
+        '      <ItemDef OID="IT.TAG" Name="SITE_CUSTOM_TAG" DataType="text"/>\n'
+        '      <ItemDef OID="IT.SEX" Name="SEX" DataType="text"/>\n'
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        '  <AdminData StudyOID="S.PHI.ARCH">\n'
+        '    <User OID="USR.1" UserType="Investigator">\n'
+        "      <LoginName>pi_user</LoginName>\n"
+        "      <Email>pi.doctor@clinic.example</Email>\n"
+        "      <Phone>555-867-5309</Phone>\n"
+        "    </User>\n"
+        '    <Location OID="LOC.1" Name="Site 1" LocationType="Site">\n'
+        '      <MetaDataVersionRef StudyOID="S.PHI.ARCH" MetaDataVersionOID="MDV.1" EffectiveDate="2026-01-01"/>\n'
+        "    </Location>\n"
+        "  </AdminData>\n"
+        '  <ClinicalData StudyOID="S.PHI.ARCH" MetaDataVersionOID="MDV.1">\n'
+        '    <SubjectData SubjectKey="SUBJ-01">\n'
+        '      <FormData FormOID="FORM.DM">\n'
+        '        <ItemGroupData ItemGroupOID="IG.DM">\n'
+        '          <ItemData ItemOID="IT.BRTHDAT" Value="1980-05-20"/>\n'
+        '          <ItemData ItemOID="IT.TAG" Value="CUSTOM-PHI-777"/>\n'
+        '          <ItemData ItemOID="IT.SEX" Value="F"/>\n'
+        "        </ItemGroupData>\n"
+        "      </FormData>\n"
+        "    </SubjectData>\n"
+        "    <AuditRecords>\n"
+        '      <AuditRecord ID="AR.1">\n'
+        '        <UserRef UserOID="USR.1"/>\n'
+        '        <LocationRef LocationOID="LOC.1"/>\n'
+        "        <DateTimeStamp>2026-03-15T10:05:00Z</DateTimeStamp>\n"
+        "        <ReasonForChange>Updated email=patient@clinic.example and ssn=123-45-6789</ReasonForChange>\n"
+        "      </AuditRecord>\n"
+        "    </AuditRecords>\n"
+        "    <Annotations>\n"
+        '      <Annotation SeqNum="1" ID="ANN.1">\n'
+        "        <Comment>Query for dob=1980-05-20 SITE_CUSTOM_TAG=CUSTOM-PHI-777</Comment>\n"
+        "      </Annotation>\n"
+        "    </Annotations>\n"
+        "  </ClinicalData>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+
+    # Programmatic load_odm_archive remains raw/unmasked
+    raw_sdk_archive = load_odm_archive(odm_file)
+    assert raw_sdk_archive.admin_data[0].users[0].email == "pi.doctor@clinic.example"
+    assert (
+        raw_sdk_archive.clinical_data[0].subjects[0].forms[0].item_groups[0].items[0].value
+        == "1980-05-20"
+    )
+
+    # 1. Default CLI from-odm --archive masks PHI across AdminData, ClinicalData, AuditRecord, Annotation
+    masked_out = tmp_path / "masked_archive.json"
+    app(["datadict", "from-odm", str(odm_file), "--archive", "-o", str(masked_out)])
+    capsys.readouterr()
+    masked_text = masked_out.read_text(encoding="utf-8")
+    for leaked in (
+        "pi.doctor@clinic.example",
+        "555-867-5309",
+        "1980-05-20",
+        "CUSTOM-PHI-777",
+        "patient@clinic.example",
+        "123-45-6789",
+    ):
+        assert leaked not in masked_text
+    assert "***MASKED***" in masked_text
+    masked_payload = json.loads(masked_text)
+    assert masked_payload["clinicalData"][0]["subjects"][0]["subjectKey"] == "SUBJ-01"
+    items = masked_payload["clinicalData"][0]["subjects"][0]["forms"][0]["itemGroups"][0]["items"]
+    assert items[0]["value"] == "***MASKED***"
+    assert items[1]["value"] == "***MASKED***"
+    assert items[2]["value"] == "F"
+
+    # 2. --no-mask-phi restores raw archive values
+    unmasked_out = tmp_path / "unmasked_archive.json"
+    app(
+        [
+            "datadict",
+            "from-odm",
+            str(odm_file),
+            "--archive",
+            "--no-mask-phi",
+            "-o",
+            str(unmasked_out),
+        ]
+    )
+    capsys.readouterr()
+    unmasked_text = unmasked_out.read_text(encoding="utf-8")
+    assert "pi.doctor@clinic.example" in unmasked_text
+    assert "555-867-5309" in unmasked_text
+    assert "1980-05-20" in unmasked_text
+    assert "CUSTOM-PHI-777" in unmasked_text
+
+    # 3. Metadata-only from-odm (without --archive) is unchanged by --mask-phi / --no-mask-phi
+    meta_default = tmp_path / "meta_default.json"
+    meta_nomask = tmp_path / "meta_nomask.json"
+    app(["datadict", "from-odm", str(odm_file), "-o", str(meta_default)])
+    capsys.readouterr()
+    app(["datadict", "from-odm", str(odm_file), "--no-mask-phi", "-o", str(meta_nomask)])
+    capsys.readouterr()
+    assert meta_default.read_text(encoding="utf-8") == meta_nomask.read_text(encoding="utf-8")

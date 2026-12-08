@@ -611,3 +611,72 @@ def test_spi_load_offline_schema_supports_json_odm_redcap_and_csv_dir(tmp_path: 
         api_cache = spi_cli.resolve_cli_schema(sdk, "STUDY", "api")
         assert api_cache is not None
         assert len(api_cache.variables_for_form("F_DM", study_key="STUDY")) >= 1
+
+
+def test_spi_cli_add_mask_phi_arg_and_job_sanitizers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify add_mask_phi_arg, sanitize_cli_job, and sanitize_cli_diagnostic_text via SPI."""
+    import argparse
+
+    from imednet.cli.decorators import cli_secret_context
+    from imednet.models.jobs import JobStatus
+    from imednet.models.study_config import StudyConfiguration
+
+    parser = argparse.ArgumentParser()
+    spi_cli.add_mask_phi_arg(parser)
+    spi_cli.add_mask_phi_arg(parser)  # idempotent
+    assert parser.parse_args([]).mask_phi is True
+    assert parser.parse_args(["--mask-phi"]).mask_phi is True
+    assert parser.parse_args(["--no-mask-phi"]).mask_phi is False
+
+    study_cfg = StudyConfiguration(study_key="S-SPI-JOB", phi_fields=["CUSTOM_CLINICAL_ID"])
+    monkeypatch.setattr(
+        "imednet.cli.utils.export.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "S-SPI-JOB" else None,
+    )
+    monkeypatch.setenv("IMEDNET_NEO4J_PASSWORD", "neo4j-env-secret-val")  # pragma: allowlist secret
+
+    raw_job = JobStatus(
+        batchId="B-SPI-1",
+        jobId="J-SPI-1",
+        state="FAILED",
+        results=[
+            {
+                "subjectKey": "SUBJ-01",
+                "email": "alice@example.com",
+                "CUSTOM_CLINICAL_ID": "CLIN-999",
+                "token": "tok-job-secret",  # pragma: allowlist secret
+            }
+        ],
+        resultError=(
+            "Failed email=alice@example.com CUSTOM_CLINICAL_ID=CLIN-999 "
+            "password=neo4j-env-secret-val runtime=rt-secret-val"  # pragma: allowlist secret
+        ),
+    )
+
+    with cli_secret_context("rt-secret-val"):
+        masked_job = spi_cli.sanitize_cli_job(raw_job, study_key="S-SPI-JOB", mask_phi=True)
+        assert masked_job.results[0]["subjectKey"] == "SUBJ-01"
+        assert masked_job.results[0]["email"] == "***MASKED***"
+        assert masked_job.results[0]["CUSTOM_CLINICAL_ID"] == "***MASKED***"
+        assert masked_job.results[0]["token"] != "tok-job-secret"  # pragma: allowlist secret
+        assert "alice@example.com" not in (masked_job.result_error or "")
+        assert "CLIN-999" not in (masked_job.result_error or "")
+        assert "neo4j-env-secret-val" not in (masked_job.result_error or "")
+        assert "rt-secret-val" not in (masked_job.result_error or "")
+
+        # --no-mask-phi restores PHI but keeps secret redaction active
+        unmasked_job = spi_cli.sanitize_cli_job(raw_job, study_key="S-SPI-JOB", mask_phi=False)
+        assert unmasked_job.results[0]["email"] == "alice@example.com"
+        assert unmasked_job.results[0]["CUSTOM_CLINICAL_ID"] == "CLIN-999"
+        assert unmasked_job.results[0]["token"] != "tok-job-secret"  # pragma: allowlist secret
+        assert "alice@example.com" in (unmasked_job.result_error or "")
+        assert "neo4j-env-secret-val" not in (unmasked_job.result_error or "")
+        assert "rt-secret-val" not in (unmasked_job.result_error or "")
+
+        scrubbed_diag = spi_cli.sanitize_cli_diagnostic_text(
+            "email=alice@example.com password=rt-secret-val",  # pragma: allowlist secret
+            study_key="S-SPI-JOB",
+            mask_phi=False,
+        )
+        assert "alice@example.com" in scrubbed_diag
+        assert "rt-secret-val" not in scrubbed_diag

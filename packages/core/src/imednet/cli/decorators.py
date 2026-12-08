@@ -7,6 +7,7 @@ import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
@@ -39,17 +40,52 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
-def redact_cli_secrets(msg: str, *, sdk: Any = None) -> str:
-    """Redact environment secrets, credentials, and inline clinical PHI from CLI messages."""
+_CLI_SECRET_ENV_VARS: tuple[str, ...] = (
+    "IMEDNET_API_KEY",
+    "IMEDNET_SECURITY_KEY",
+    "IMEDNET_OIDC_TOKEN",
+    "IMEDNET_NEO4J_PASSWORD",
+    "IMEDNET_SNOWFLAKE_PASSWORD",
+)
+_CLI_RUNTIME_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_CLI_RUNTIME_SECRETS", default=())
+
+
+@contextmanager
+def cli_secret_context(*secrets: str | None) -> Iterator[None]:
+    """Register transient CLI secret values so error/log redaction scrubs them."""
+    additions = tuple(s for s in secrets if isinstance(s, str) and s)
+    if not additions:
+        yield
+        return
+    current = _CLI_RUNTIME_SECRETS.get()
+    token = _CLI_RUNTIME_SECRETS.set(current + additions)
+    try:
+        yield
+    finally:
+        _CLI_RUNTIME_SECRETS.reset(token)
+
+
+def _redact_env_and_runtime_secrets(msg: str) -> str:
+    """Replace active environment and runtime CLI secret literals with ``********``."""
     redacted = msg
-    for env_var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+    secret_values: list[str] = []
+    for env_var in _CLI_SECRET_ENV_VARS:
         val = os.environ.get(env_var)
         if val:
-            if val in redacted:
-                redacted = redacted.replace(val, "********")
-            stripped = val.strip()
-            if stripped and stripped in redacted:
-                redacted = redacted.replace(stripped, "********")
+            secret_values.append(val)
+    secret_values.extend(_CLI_RUNTIME_SECRETS.get())
+    for val in secret_values:
+        if val in redacted:
+            redacted = redacted.replace(val, "********")
+        stripped = val.strip()
+        if stripped and stripped in redacted:
+            redacted = redacted.replace(stripped, "********")
+    return redacted
+
+
+def redact_cli_secrets(msg: str, *, sdk: Any = None) -> str:
+    """Redact environment secrets, credentials, and inline clinical PHI from CLI messages."""
+    redacted = _redact_env_and_runtime_secrets(msg)
     registry = resolve_active_study_sensitivity_registry(sdk=sdk)
     return sanitize_diagnostic_text(redacted, registry=registry)
 

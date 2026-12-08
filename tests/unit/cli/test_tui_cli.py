@@ -399,3 +399,37 @@ def test_tui_positional_study_and_flag_conflict_exits_two(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert out == ""
     assert "conflicting values provided for study_key" in err
+
+
+def test_tui_cli_mask_phi_and_no_mask_phi_flags(monkeypatch):
+    """Verify tui accepts --mask-phi and --no-mask-phi cleanly and forwards mask_phi=False."""
+    from imednet import cli as cli_mod
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch("imednet_tui.app.run_tui") as mock_run_tui,
+        patch("imednet.cli.utils.context.get_sdk") as mock_get_sdk,
+    ):
+        mock_sdk = MagicMock()
+        mock_get_sdk.return_value = mock_sdk
+
+        cli_mod.app(["tui", "--mask-phi"])
+        mock_run_tui.assert_called_once_with(mock_sdk, force=False)
+
+        mock_run_tui.reset_mock()
+        cli_mod.app(["tui", "--no-mask-phi"])
+        mock_run_tui.assert_called_once_with(mock_sdk, force=False, mask_phi=False)

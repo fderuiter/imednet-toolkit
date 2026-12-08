@@ -5513,3 +5513,122 @@ async def test_tui_job_monitor_created_lifecycle_and_study_scoped_phi_resolution
     assert "RAW-TUI-TAG-SECRET" not in mon._detail_text
     assert "RAW-TUI-INDIRECT-TAG" not in mon._detail_text
     assert "SUBJ-901" in mon._detail_text
+
+
+@pytest.mark.asyncio
+async def test_tui_app_panes_mask_default_and_study_phi_and_honor_no_mask_phi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headless ImednetTuiApp masks StudyList, SiteList, and SubjectTable PHI by default and honors mask_phi=False."""
+    from types import SimpleNamespace
+
+    from textual.widgets import Label, ListItem
+
+    from imednet.models.study_config import StudyConfiguration
+
+    study_cfg = StudyConfiguration(
+        study_key="STUDY-PHI-1",
+        phi_fields=["study_name", "site_name", "subject_status"],
+    )
+    monkeypatch.setattr(
+        "imednet_tui.app.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "STUDY-PHI-1" else None,
+    )
+    monkeypatch.setattr(
+        "imednet.cli.utils.export.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "STUDY-PHI-1" else None,
+    )
+
+    class _PhiPanesFacade:
+        def get_studies(self, **_kw: Any) -> list[Any]:
+            return [
+                SimpleNamespace(
+                    study_key="STUDY-PHI-1",
+                    study_name="Confidential Oncology Trial",
+                ),
+                SimpleNamespace(
+                    study_key="STUDY-DEF-2",
+                    study_name="Default Trial email=lead@clinic.example",
+                ),
+            ]
+
+        def get_sites(self, study_key: str, **_kw: Any) -> list[Any]:
+            if study_key == "STUDY-PHI-1":
+                return [SimpleNamespace(site_id=101, site_name="Secret Clinic Alpha")]
+            return [SimpleNamespace(site_id=202, site_name="Clinic ssn=123-45-6789")]
+
+        def get_subjects(self, study_key: str, **_kw: Any) -> list[Any]:
+            return [
+                SimpleNamespace(
+                    subject_id=501,
+                    subject_key="SUBJ-501",
+                    site_id=101,
+                    subject_status="SENSITIVE-COHORT-X",
+                    date_created="2026-01-01",
+                )
+            ]
+
+        def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            return JobStatus(
+                batch_id=batch_id,
+                study_key=study_key,
+                state=JobState.COMPLETED,
+                progress=100,
+            )
+
+    def _list_labels(widget: Any) -> list[str]:
+        return [
+            str(item.query_one(Label).render())
+            for item in widget.children
+            if isinstance(item, ListItem)
+        ]
+
+    # 1. Default mask_phi=True masks Study-configured and default inline PHI across all panes
+    masked_app = ImednetTuiApp(_PhiPanesFacade(), study_key="STUDY-PHI-1")
+    async with masked_app.run_test() as pilot:
+        await pilot.pause(0.15)
+        dash = masked_app._get_dashboard()
+        assert dash is not None
+        study_labels = _list_labels(dash.query_one(StudyList))
+        assert any("***MASKED*** (STUDY-PHI-1)" in lbl for lbl in study_labels)
+        assert all("Confidential Oncology Trial" not in lbl for lbl in study_labels)
+        assert all("lead@clinic.example" not in lbl for lbl in study_labels)
+
+        site_labels = _list_labels(dash.query_one(SiteList))
+        assert any("***MASKED*** (101)" in lbl for lbl in site_labels)
+        assert all("Secret Clinic Alpha" not in lbl for lbl in site_labels)
+
+        subject_table = dash.query_one(SubjectTable)
+        assert subject_table.row_count == 1
+        row_cells = [str(cell) for cell in subject_table.get_row_at(0)]
+        assert row_cells[2] == "***MASKED***"
+        assert "SENSITIVE-COHORT-X" not in " ".join(row_cells)
+
+    # 2. mask_phi=False restores raw PHI values while keeping credential redaction active
+    unmasked_app = ImednetTuiApp(_PhiPanesFacade(), study_key="STUDY-PHI-1", mask_phi=False)
+    async with unmasked_app.run_test() as pilot:
+        await pilot.pause(0.15)
+        dash = unmasked_app._get_dashboard()
+        assert dash is not None
+        study_labels = _list_labels(dash.query_one(StudyList))
+        assert any("Confidential Oncology Trial (STUDY-PHI-1)" in lbl for lbl in study_labels)
+        assert any("lead@clinic.example" in lbl for lbl in study_labels)
+
+        site_labels = _list_labels(dash.query_one(SiteList))
+        assert any("Secret Clinic Alpha (101)" in lbl for lbl in site_labels)
+
+        subject_table = dash.query_one(SubjectTable)
+        assert subject_table.row_count == 1
+        row_cells = [str(cell) for cell in subject_table.get_row_at(0)]
+        assert row_cells[2] == "SENSITIVE-COHORT-X"
+
+        # Credential redaction remains active in LogViewer / active_phi_registry under --no-mask-phi
+        from imednet.utils.security import sanitize_diagnostic_text
+
+        reg = dash.active_phi_registry()
+        sanitized = sanitize_diagnostic_text(
+            "email=lead@clinic.example token=tok-tui-secret",  # pragma: allowlist secret
+            registry=reg,
+        )
+        assert "lead@clinic.example" in sanitized
+        assert "tok-tui-secret" not in sanitized  # pragma: allowlist secret

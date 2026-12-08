@@ -530,3 +530,455 @@ def mask_cli_models(
         sdk=sdk,
         custom_phi_fields=custom_phi_fields,
     )
+
+
+def _build_secrets_only_registry() -> SensitivityRegistry:
+    """Return an isolated SensitivityRegistry with no PHI keys for secret-only redaction."""
+    reg = SensitivityRegistry()
+    reg._sensitive_keys.clear()
+    reg._sync_collapsed_sets()
+    return reg
+
+
+_SECRETS_ONLY_REGISTRY = _build_secrets_only_registry()
+
+
+def resolve_cli_sensitivity_registry(
+    *,
+    study_key: str | None = None,
+    mask_phi: bool = True,
+    sdk: Any = None,
+    custom_phi_fields: Collection[str] | None = None,
+) -> SensitivityRegistry:
+    """Resolve a study-scoped ``SensitivityRegistry``, or a secrets-only registry when ``mask_phi`` is False."""
+    if not mask_phi:
+        return _SECRETS_ONLY_REGISTRY
+    if custom_phi_fields is not None:
+        return build_study_sensitivity_registry(_normalize_custom_phi_keys(custom_phi_fields))
+    if isinstance(study_key, str) and study_key.strip():
+        phi_keys = resolve_cli_phi_fields(study_key.strip(), sdk=sdk)
+        if phi_keys:
+            return build_study_sensitivity_registry(phi_keys)
+    return global_sensitivity_registry
+
+
+def sanitize_cli_diagnostic_text(
+    text: str,
+    *,
+    study_key: str | None = None,
+    mask_phi: bool = True,
+    sdk: Any = None,
+    registry: SensitivityRegistry | None = None,
+) -> str:
+    """Redact credentials and optionally mask study-scoped PHI in CLI diagnostic text."""
+    from ..decorators import _redact_env_and_runtime_secrets
+
+    redacted = _redact_env_and_runtime_secrets(text)
+    with sdk_governance_context(sdk):
+        active_registry = (
+            registry
+            if registry is not None
+            else resolve_cli_sensitivity_registry(
+                study_key=study_key,
+                mask_phi=mask_phi,
+                sdk=sdk,
+            )
+        )
+        return sanitize_diagnostic_text(redacted, registry=active_registry)
+
+
+def sanitize_cli_job(
+    job: Any,
+    *,
+    study_key: str | None = None,
+    mask_phi: bool = True,
+    sdk: Any = None,
+    registry: SensitivityRegistry | None = None,
+) -> Any:
+    """Return a copy of ``job`` with secrets redacted and study-scoped PHI masked when ``mask_phi`` is True."""
+    from imednet.utils.batch_coordinator import sanitize_job_diagnostics
+
+    from ..decorators import _redact_env_and_runtime_secrets
+
+    with sdk_governance_context(sdk):
+        active_registry = (
+            registry
+            if registry is not None
+            else resolve_cli_sensitivity_registry(
+                study_key=study_key,
+                mask_phi=mask_phi,
+                sdk=sdk,
+            )
+        )
+        sanitized = sanitize_job_diagnostics(
+            job,
+            study_key=study_key,
+            registry=active_registry,
+        )
+        raw_err = getattr(sanitized, "result_error", None)
+        if isinstance(raw_err, str) and raw_err:
+            redacted_err = _redact_env_and_runtime_secrets(raw_err)
+            if redacted_err != raw_err and hasattr(sanitized, "model_copy"):
+                sanitized = sanitized.model_copy(update={"result_error": redacted_err})
+        return sanitized
+
+
+def _collect_odm_item_meta(archive: Any) -> dict[str, tuple[str, str | None]]:
+    """Build an ItemOID -> (variableName, label) lookup across archive DataDictionaries."""
+    item_meta: dict[str, tuple[str, str | None]] = {}
+    dictionaries = [archive.data_dictionary]
+    for mdv in getattr(archive, "metadata_versions", ()):
+        mdv_dd = getattr(mdv, "data_dictionary", None)
+        if mdv_dd is not None:
+            dictionaries.append(mdv_dd)
+    for dd in dictionaries:
+        for form in getattr(dd, "forms", ()):
+            for var in getattr(form, "variables", ()):
+                extra = getattr(var, "extraAttributes", None) or {}
+                item_oid = extra.get("itemOID")
+                if isinstance(item_oid, str) and item_oid.strip():
+                    item_meta.setdefault(item_oid.strip(), (var.variableName, var.label))
+                item_meta.setdefault(var.variableName, (var.variableName, var.label))
+            for ig in getattr(form, "itemGroups", ()):
+                for ig_var in getattr(ig, "variables", ()):
+                    extra = getattr(ig_var, "extraAttributes", None) or {}
+                    item_oid = extra.get("itemOID")
+                    if isinstance(item_oid, str) and item_oid.strip():
+                        item_meta.setdefault(item_oid.strip(), (ig_var.variableName, ig_var.label))
+                    item_meta.setdefault(ig_var.variableName, (ig_var.variableName, ig_var.label))
+        for ref_ig in getattr(dd, "referenceItemGroups", ()):
+            for ref_var in getattr(ref_ig, "variables", ()):
+                extra = getattr(ref_var, "extraAttributes", None) or {}
+                item_oid = extra.get("itemOID")
+                if isinstance(item_oid, str) and item_oid.strip():
+                    item_meta.setdefault(item_oid.strip(), (ref_var.variableName, ref_var.label))
+                item_meta.setdefault(ref_var.variableName, (ref_var.variableName, ref_var.label))
+    return item_meta
+
+
+def _mask_odm_audit_record(audit: Any, *, registry: SensitivityRegistry) -> Any:
+    """Scrub PHI free text inside an ``OdmAuditRecord``."""
+    from imednet.datadict.emit import _scrub_clinical_free_text
+
+    if audit is None:
+        return None
+    reason = getattr(audit, "reason_for_change", None)
+    if isinstance(reason, str) and reason:
+        scrubbed = _scrub_clinical_free_text(reason, registry=registry)
+        if scrubbed != reason:
+            return audit.model_copy(update={"reason_for_change": scrubbed})
+    return audit
+
+
+def _mask_odm_annotation(ann: Any, *, registry: SensitivityRegistry) -> Any:
+    """Scrub PHI free text inside an ``OdmAnnotation``."""
+    from imednet.datadict.emit import _scrub_clinical_free_text
+
+    comment = getattr(ann, "comment", None)
+    if isinstance(comment, str) and comment:
+        scrubbed = _scrub_clinical_free_text(comment, registry=registry)
+        if scrubbed != comment:
+            return ann.model_copy(update={"comment": scrubbed})
+    return ann
+
+
+def _mask_odm_annotations(
+    anns: tuple[Any, ...], *, registry: SensitivityRegistry
+) -> tuple[Any, ...]:
+    if not anns:
+        return anns
+    masked = tuple(_mask_odm_annotation(a, registry=registry) for a in anns)
+    if all(new_a is old_a for new_a, old_a in zip(masked, anns, strict=False)):
+        return anns
+    return masked
+
+
+def _mask_odm_audit_records(
+    audits: tuple[Any, ...], *, registry: SensitivityRegistry
+) -> tuple[Any, ...]:
+    if not audits:
+        return audits
+    masked = tuple(_mask_odm_audit_record(a, registry=registry) for a in audits)
+    if all(new_a is old_a for new_a, old_a in zip(masked, audits, strict=False)):
+        return audits
+    return masked
+
+
+def _mask_odm_item_data(
+    item: Any,
+    *,
+    item_meta_by_oid: dict[str, tuple[str, str | None]],
+    registry: SensitivityRegistry,
+) -> Any:
+    from imednet.datadict.emit import _is_cdisc_identifier_sensitive
+
+    updates: dict[str, Any] = {}
+    var_name, var_label = item_meta_by_oid.get(item.item_oid, (item.item_oid, None))
+    if (
+        item.value is not None
+        and not item.is_null
+        and _is_cdisc_identifier_sensitive(registry, item.item_oid, var_name, label=var_label)
+        and item.value != _MASKED_VALUE
+    ):
+        updates["value"] = _MASKED_VALUE
+    masked_audit = _mask_odm_audit_record(item.audit_record, registry=registry)
+    if masked_audit is not item.audit_record:
+        updates["audit_record"] = masked_audit
+    masked_anns = _mask_odm_annotations(item.annotations, registry=registry)
+    if masked_anns is not item.annotations:
+        updates["annotations"] = masked_anns
+    return item.model_copy(update=updates) if updates else item
+
+
+def _mask_odm_item_group(
+    ig: Any,
+    *,
+    item_meta_by_oid: dict[str, tuple[str, str | None]],
+    registry: SensitivityRegistry,
+) -> Any:
+    updates: dict[str, Any] = {}
+    masked_audit = _mask_odm_audit_record(ig.audit_record, registry=registry)
+    if masked_audit is not ig.audit_record:
+        updates["audit_record"] = masked_audit
+    masked_anns = _mask_odm_annotations(ig.annotations, registry=registry)
+    if masked_anns is not ig.annotations:
+        updates["annotations"] = masked_anns
+    if ig.items:
+        masked_items = tuple(
+            _mask_odm_item_data(it, item_meta_by_oid=item_meta_by_oid, registry=registry)
+            for it in ig.items
+        )
+        if any(n is not o for n, o in zip(masked_items, ig.items, strict=False)):
+            updates["items"] = masked_items
+    return ig.model_copy(update=updates) if updates else ig
+
+
+def _mask_odm_form_data(
+    form: Any,
+    *,
+    item_meta_by_oid: dict[str, tuple[str, str | None]],
+    registry: SensitivityRegistry,
+) -> Any:
+    updates: dict[str, Any] = {}
+    masked_audit = _mask_odm_audit_record(form.audit_record, registry=registry)
+    if masked_audit is not form.audit_record:
+        updates["audit_record"] = masked_audit
+    masked_anns = _mask_odm_annotations(form.annotations, registry=registry)
+    if masked_anns is not form.annotations:
+        updates["annotations"] = masked_anns
+    if form.item_groups:
+        masked_igs = tuple(
+            _mask_odm_item_group(ig, item_meta_by_oid=item_meta_by_oid, registry=registry)
+            for ig in form.item_groups
+        )
+        if any(n is not o for n, o in zip(masked_igs, form.item_groups, strict=False)):
+            updates["item_groups"] = masked_igs
+    return form.model_copy(update=updates) if updates else form
+
+
+def _mask_odm_study_event(
+    ev: Any,
+    *,
+    item_meta_by_oid: dict[str, tuple[str, str | None]],
+    registry: SensitivityRegistry,
+) -> Any:
+    updates: dict[str, Any] = {}
+    masked_audit = _mask_odm_audit_record(ev.audit_record, registry=registry)
+    if masked_audit is not ev.audit_record:
+        updates["audit_record"] = masked_audit
+    masked_anns = _mask_odm_annotations(ev.annotations, registry=registry)
+    if masked_anns is not ev.annotations:
+        updates["annotations"] = masked_anns
+    if ev.forms:
+        masked_forms = tuple(
+            _mask_odm_form_data(f, item_meta_by_oid=item_meta_by_oid, registry=registry)
+            for f in ev.forms
+        )
+        if any(n is not o for n, o in zip(masked_forms, ev.forms, strict=False)):
+            updates["forms"] = masked_forms
+    return ev.model_copy(update=updates) if updates else ev
+
+
+def _mask_odm_subject_data(
+    sub: Any,
+    *,
+    item_meta_by_oid: dict[str, tuple[str, str | None]],
+    registry: SensitivityRegistry,
+) -> Any:
+    updates: dict[str, Any] = {}
+    masked_audit = _mask_odm_audit_record(sub.audit_record, registry=registry)
+    if masked_audit is not sub.audit_record:
+        updates["audit_record"] = masked_audit
+    masked_anns = _mask_odm_annotations(sub.annotations, registry=registry)
+    if masked_anns is not sub.annotations:
+        updates["annotations"] = masked_anns
+    if sub.study_events:
+        masked_evs = tuple(
+            _mask_odm_study_event(ev, item_meta_by_oid=item_meta_by_oid, registry=registry)
+            for ev in sub.study_events
+        )
+        if any(n is not o for n, o in zip(masked_evs, sub.study_events, strict=False)):
+            updates["study_events"] = masked_evs
+    if sub.forms:
+        masked_forms = tuple(
+            _mask_odm_form_data(f, item_meta_by_oid=item_meta_by_oid, registry=registry)
+            for f in sub.forms
+        )
+        if any(n is not o for n, o in zip(masked_forms, sub.forms, strict=False)):
+            updates["forms"] = masked_forms
+    return sub.model_copy(update=updates) if updates else sub
+
+
+def _mask_odm_admin_data(admin: Any, *, registry: SensitivityRegistry) -> Any:
+    updates: dict[str, Any] = {}
+    if admin.users:
+        masked_users = []
+        users_changed = False
+        user_fields = (
+            ("login_name", "loginName"),
+            ("display_name", "displayName"),
+            ("full_name", "fullName"),
+            ("first_name", "firstName"),
+            ("last_name", "lastName"),
+            ("organization", "organization"),
+            ("email", "email"),
+            ("phone", "phone"),
+        )
+        for user in admin.users:
+            u_updates: dict[str, Any] = {}
+            for fname, alias in user_fields:
+                raw_val = getattr(user, fname, None)
+                if (
+                    raw_val
+                    and raw_val != _MASKED_VALUE
+                    and not (registry.is_exempt(fname) or registry.is_exempt(alias))
+                    and (registry.is_sensitive(fname) or registry.is_sensitive(alias))
+                ):
+                    u_updates[fname] = _MASKED_VALUE
+            if user.extra_attributes:
+                masked_extra = _mask_record_tree(
+                    user.extra_attributes,
+                    custom_phi_keys=set(),
+                    active_registry=registry,
+                )
+                if masked_extra != user.extra_attributes:
+                    u_updates["extra_attributes"] = masked_extra
+            if u_updates:
+                masked_users.append(user.model_copy(update=u_updates))
+                users_changed = True
+            else:
+                masked_users.append(user)
+        if users_changed:
+            updates["users"] = tuple(masked_users)
+    if admin.extra_attributes:
+        masked_admin_extra = _mask_record_tree(
+            admin.extra_attributes,
+            custom_phi_keys=set(),
+            active_registry=registry,
+        )
+        if masked_admin_extra != admin.extra_attributes:
+            updates["extra_attributes"] = masked_admin_extra
+    return admin.model_copy(update=updates) if updates else admin
+
+
+def mask_odm_archive(
+    archive: Any,
+    *,
+    study_key: str | None = None,
+    mask_phi: bool = True,
+    sdk: Any = None,
+    custom_phi_fields: Collection[str] | None = None,
+) -> Any:
+    """Return a PHI-masked copy of an ``OdmArchive`` when *mask_phi* is True."""
+    if not mask_phi or archive is None:
+        return archive
+
+    eff_study = study_key
+    if not eff_study:
+        dd_meta = getattr(getattr(archive, "data_dictionary", None), "metadata", None)
+        eff_study = getattr(dd_meta, "studyKey", None) or getattr(dd_meta, "study_key", None)
+    if not eff_study:
+        for cd in getattr(archive, "clinical_data", ()):
+            if getattr(cd, "study_oid", None):
+                eff_study = cd.study_oid
+                break
+    if not eff_study:
+        for ad in getattr(archive, "admin_data", ()):
+            if getattr(ad, "study_oid", None):
+                eff_study = ad.study_oid
+                break
+
+    with sdk_governance_context(sdk):
+        registry = resolve_cli_sensitivity_registry(
+            study_key=eff_study,
+            mask_phi=True,
+            sdk=sdk,
+            custom_phi_fields=custom_phi_fields,
+        )
+        item_meta_by_oid = _collect_odm_item_meta(archive)
+        updates: dict[str, Any] = {}
+
+        if getattr(archive, "admin_data", ()):
+            masked_admin = tuple(
+                _mask_odm_admin_data(ad, registry=registry) for ad in archive.admin_data
+            )
+            if any(n is not o for n, o in zip(masked_admin, archive.admin_data, strict=False)):
+                updates["admin_data"] = masked_admin
+
+        if getattr(archive, "reference_data", ()):
+            masked_ref = []
+            ref_changed = False
+            for rd in archive.reference_data:
+                rd_updates: dict[str, Any] = {}
+                if rd.item_groups:
+                    m_igs = tuple(
+                        _mask_odm_item_group(
+                            ig, item_meta_by_oid=item_meta_by_oid, registry=registry
+                        )
+                        for ig in rd.item_groups
+                    )
+                    if any(n is not o for n, o in zip(m_igs, rd.item_groups, strict=False)):
+                        rd_updates["item_groups"] = m_igs
+                m_audits = _mask_odm_audit_records(rd.audit_records, registry=registry)
+                if m_audits is not rd.audit_records:
+                    rd_updates["audit_records"] = m_audits
+                m_anns = _mask_odm_annotations(rd.annotations, registry=registry)
+                if m_anns is not rd.annotations:
+                    rd_updates["annotations"] = m_anns
+                if rd_updates:
+                    masked_ref.append(rd.model_copy(update=rd_updates))
+                    ref_changed = True
+                else:
+                    masked_ref.append(rd)
+            if ref_changed:
+                updates["reference_data"] = tuple(masked_ref)
+
+        if getattr(archive, "clinical_data", ()):
+            masked_clin = []
+            clin_changed = False
+            for cd in archive.clinical_data:
+                cd_updates: dict[str, Any] = {}
+                if cd.subjects:
+                    m_subs = tuple(
+                        _mask_odm_subject_data(
+                            sub, item_meta_by_oid=item_meta_by_oid, registry=registry
+                        )
+                        for sub in cd.subjects
+                    )
+                    if any(n is not o for n, o in zip(m_subs, cd.subjects, strict=False)):
+                        cd_updates["subjects"] = m_subs
+                m_audits = _mask_odm_audit_records(cd.audit_records, registry=registry)
+                if m_audits is not cd.audit_records:
+                    cd_updates["audit_records"] = m_audits
+                m_anns = _mask_odm_annotations(cd.annotations, registry=registry)
+                if m_anns is not cd.annotations:
+                    cd_updates["annotations"] = m_anns
+                if cd_updates:
+                    masked_clin.append(cd.model_copy(update=cd_updates))
+                    clin_changed = True
+                else:
+                    masked_clin.append(cd)
+            if clin_changed:
+                updates["clinical_data"] = tuple(masked_clin)
+
+        return archive.model_copy(update=updates) if updates else archive

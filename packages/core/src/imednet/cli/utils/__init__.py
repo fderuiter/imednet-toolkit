@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from .args import (
     STUDY_KEY_ARG,
     UniqueStoreAction,
+    add_mask_phi_arg,
     add_no_interactive,
     add_output_format,
     add_simulation_arg,
@@ -72,6 +73,7 @@ __all__ = [
     "_format_cell_value",
     "_format_header_label",
     "_truncate",
+    "add_mask_phi_arg",
     "add_no_interactive",
     "add_output_format",
     "add_simulation_arg",

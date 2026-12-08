@@ -37,6 +37,7 @@ from ...sdk import ImednetSDK
 from ..decorators import redact_cli_secrets, validate_cli_path_segment, with_sdk
 from ..utils import (
     UniqueStoreAction,
+    add_mask_phi_arg,
     add_simulation_arg,
     add_study_key_args,
     flush_stdout,
@@ -48,6 +49,7 @@ from ..utils import (
     simulation_mode_context,
     write_stdout,
 )
+from ..utils.export import mask_odm_archive
 
 __all__ = ["get_sdk", "setup_parser"]
 
@@ -159,9 +161,14 @@ def _handle_from_odm(args: argparse.Namespace) -> None:
             print_error(redact_cli_secrets(f"Error loading from CDISC ODM: {exc}"))
             sys.exit(1)
 
+        rendered_archive = mask_odm_archive(
+            archive,
+            study_key=getattr(args, "study_key", None),
+            mask_phi=bool(getattr(args, "mask_phi", True)),
+        )
         archive_json = (
             json.dumps(
-                archive.model_dump(mode="json", by_alias=True, exclude_none=True),
+                rendered_archive.model_dump(mode="json", by_alias=True, exclude_none=True),
                 indent=2,
                 ensure_ascii=False,
             )
@@ -596,6 +603,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "--archive",
         action="store_true",
         help="Parse full ODM 1.3.2 archive including AdminData, ReferenceData, and ClinicalData.",
+    )
+    add_mask_phi_arg(
+        odm_parser,
+        help="Mask sensitive clinical PHI fields in ODM archive output with ***MASKED*** (default: enabled).",
     )
     odm_parser.set_defaults(func=_handle_from_odm)
 

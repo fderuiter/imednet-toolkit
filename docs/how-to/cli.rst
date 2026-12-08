@@ -324,6 +324,6 @@ subcommands, including SQLite per-``Form``, ``--single-table``, and
    imednet workflows validate-standards STUDY --profile drug --simulation
    imednet export parquet STUDY ./aligned_study.parquet --naming-convention snake_case
    imednet export json STUDY ./study_tree.json --hierarchical --use-labels
-   imednet export neo4j STUDY bolt://localhost:7687 neo4j "$NEO4J_PASSWORD" \
+   IMEDNET_NEO4J_PASSWORD="$NEO4J_PASSWORD" imednet export neo4j STUDY bolt://localhost:7687 neo4j \
        --quality-gate --min-readiness-score 90 --standards-profile general
    imednet export parquet STUDY /secure/enclave/raw_study.parquet --no-mask-phi

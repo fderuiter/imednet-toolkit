@@ -969,3 +969,262 @@ def test_cli_export_json_hierarchical_honors_incremental_filters_ledger_and_qual
     data2 = json.loads(out_file.read_text(encoding="utf-8"))
     assert len(data2) == 1
     assert data2[0]["visits"][0]["forms"][0]["records"][0]["recordId"] == 1
+
+
+def test_cli_export_neo4j_password_resolution_precedence_and_guards(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Neo4j password precedence (--password-stdin > env > getpass), deprecation, and guards."""
+    import io
+    import sys
+
+    from imednet.errors import ExportError
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    sdk.sinks.Neo4jSinkConfig = Neo4jSinkConfig
+    monkeypatch.delenv("IMEDNET_NEO4J_PASSWORD", raising=False)
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 1. --password-stdin takes precedence over IMEDNET_NEO4J_PASSWORD
+    monkeypatch.setenv("IMEDNET_NEO4J_PASSWORD", "env-neo4j-pw")  # pragma: allowlist secret
+    monkeypatch.setattr(sys, "stdin", io.StringIO("stdin-neo4j-pw\n"))
+    res_stdin = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "STUDY", "bolt://localhost:7687", "neo4j", "--password-stdin"],
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    assert sdk.sinks.export_to_neo4j.call_args.kwargs["config"].auth == ("neo4j", "stdin-neo4j-pw")
+
+    # 2. IMEDNET_NEO4J_PASSWORD used when positional password and --password-stdin are omitted
+    sdk.sinks.export_to_neo4j.reset_mock()
+    res_env = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "--study-key", "STUDY", "bolt://localhost:7687", "neo4j"],
+    )
+    assert res_env.exit_code == 0, res_env.output
+    assert sdk.sinks.export_to_neo4j.call_args.kwargs["config"].auth == ("neo4j", "env-neo4j-pw")
+
+    # 3. getpass fallback when neither stdin nor env var is set
+    monkeypatch.delenv("IMEDNET_NEO4J_PASSWORD", raising=False)
+    sdk.sinks.export_to_neo4j.reset_mock()
+    getpass_mock = MagicMock(return_value="prompt-neo4j-pw")
+    monkeypatch.setattr("getpass.getpass", getpass_mock)
+    res_prompt = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "STUDY", "bolt://localhost:7687", "neo4j"],
+    )
+    assert res_prompt.exit_code == 0, res_prompt.output
+    getpass_mock.assert_called_once()
+    assert sdk.sinks.export_to_neo4j.call_args.kwargs["config"].auth == ("neo4j", "prompt-neo4j-pw")
+
+    # 4. --no-interactive and IMEDNET_NON_INTERACTIVE=1 never invoke getpass and exit 2
+    getpass_mock.reset_mock()
+    res_no_int = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "STUDY", "bolt://localhost:7687", "neo4j", "--no-interactive"],
+    )
+    assert res_no_int.exit_code == 2
+    assert "IMEDNET_NEO4J_PASSWORD" in res_no_int.stderr
+    getpass_mock.assert_not_called()
+
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    res_env_no_int = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "STUDY", "bolt://localhost:7687", "neo4j"],
+    )
+    assert res_env_no_int.exit_code == 2
+    assert "--password-stdin" in res_env_no_int.stderr
+    getpass_mock.assert_not_called()
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 5. Combining --password-stdin with positional password exits 2
+    res_conflict = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "neo4j",
+            "STUDY",
+            "bolt://localhost:7687",
+            "neo4j",
+            "legacy-pw",
+            "--password-stdin",
+        ],
+    )
+    assert res_conflict.exit_code == 2
+    assert "Cannot combine --password-stdin" in res_conflict.stderr
+
+    # 6. Deprecated positional password warns on stderr and redacts secret from error logs
+    sdk.sinks.export_to_neo4j.reset_mock()
+    res_legacy = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "--study-key", "STUDY", "bolt://localhost:7687", "neo4j", "legacy-pw"],
+    )
+    assert res_legacy.exit_code == 0, res_legacy.output
+    assert "deprecated" in res_legacy.stderr.lower()
+    assert sdk.sinks.export_to_neo4j.call_args.kwargs["config"].auth == ("neo4j", "legacy-pw")
+
+    sdk.sinks.export_to_neo4j.side_effect = ExportError(
+        "Neo4j auth failed for secret-pos-pw-999"  # pragma: allowlist secret
+    )
+    res_err = runner.invoke(
+        cli.app,
+        ["export", "neo4j", "STUDY", "bolt://localhost:7687", "neo4j", "secret-pos-pw-999"],
+    )
+    assert res_err.exit_code == 1
+    assert "secret-pos-pw-999" not in res_err.stderr
+    assert "********" in res_err.stderr
+
+
+def test_cli_export_snowflake_password_resolution_precedence_and_guards(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Snowflake password precedence, 7-arg and legacy 8-arg forms, deprecation, and guards."""
+    import io
+    import sys
+
+    from imednet.errors import ExportError
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    sdk.sinks.SnowflakeSinkConfig = SnowflakeSinkConfig
+    monkeypatch.delenv("IMEDNET_SNOWFLAKE_PASSWORD", raising=False)
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 1. --password-stdin takes precedence over IMEDNET_SNOWFLAKE_PASSWORD (7-arg form)
+    monkeypatch.setenv("IMEDNET_SNOWFLAKE_PASSWORD", "env-sf-pw")  # pragma: allowlist secret
+    monkeypatch.setattr(sys, "stdin", io.StringIO("stdin-sf-pw\n"))
+    res_stdin = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "snowflake",
+            "STUDY",
+            "acct",
+            "sfuser",
+            "DB",
+            "PUBLIC",
+            "WH",
+            "STAGE",
+            "TBL",
+            "--password-stdin",
+        ],
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    cfg_stdin = sdk.sinks.export_to_snowflake.call_args.kwargs["config"]
+    assert cfg_stdin.password == "stdin-sf-pw"  # pragma: allowlist secret
+    assert cfg_stdin.database == "DB"
+    assert cfg_stdin.table == "TBL"
+
+    # 2. IMEDNET_SNOWFLAKE_PASSWORD with --study-key flag and 7 positionals
+    sdk.sinks.export_to_snowflake.reset_mock()
+    res_env = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "snowflake",
+            "--study-key",
+            "STUDY",
+            "acct",
+            "sfuser",
+            "DB",
+            "PUBLIC",
+            "WH",
+            "STAGE",
+            "TBL",
+        ],
+    )
+    assert res_env.exit_code == 0, res_env.output
+    assert (
+        sdk.sinks.export_to_snowflake.call_args.kwargs["config"].password
+        == "env-sf-pw"  # pragma: allowlist secret
+    )
+
+    # 3. getpass fallback
+    monkeypatch.delenv("IMEDNET_SNOWFLAKE_PASSWORD", raising=False)
+    sdk.sinks.export_to_snowflake.reset_mock()
+    getpass_mock = MagicMock(return_value="prompt-sf-pw")
+    monkeypatch.setattr("getpass.getpass", getpass_mock)
+    res_prompt = runner.invoke(
+        cli.app,
+        ["export", "snowflake", "STUDY", "acct", "sfuser", "DB", "PUBLIC", "WH", "STAGE", "TBL"],
+    )
+    assert res_prompt.exit_code == 0, res_prompt.output
+    getpass_mock.assert_called_once()
+    assert (
+        sdk.sinks.export_to_snowflake.call_args.kwargs["config"].password
+        == "prompt-sf-pw"  # pragma: allowlist secret
+    )
+
+    # 4. --no-interactive exits 2 without calling getpass
+    getpass_mock.reset_mock()
+    res_no_int = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "snowflake",
+            "STUDY",
+            "acct",
+            "sfuser",
+            "DB",
+            "PUBLIC",
+            "WH",
+            "STAGE",
+            "TBL",
+            "--no-interactive",
+        ],
+    )
+    assert res_no_int.exit_code == 2
+    assert "IMEDNET_SNOWFLAKE_PASSWORD" in res_no_int.stderr
+    getpass_mock.assert_not_called()
+
+    # 5. Legacy 8-arg form with --study-key warns on stderr and redacts errors
+    sdk.sinks.export_to_snowflake.reset_mock()
+    res_legacy_flag = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "snowflake",
+            "--study-key",
+            "STUDY",
+            "acct",
+            "sfuser",
+            "legacy-sf-pw",
+            "DB",
+            "PUBLIC",
+            "WH",
+            "STAGE",
+            "TBL",
+        ],
+    )
+    assert res_legacy_flag.exit_code == 0, res_legacy_flag.output
+    assert "deprecated" in res_legacy_flag.stderr.lower()
+    cfg_legacy = sdk.sinks.export_to_snowflake.call_args.kwargs["config"]
+    assert cfg_legacy.password == "legacy-sf-pw"  # pragma: allowlist secret
+    assert cfg_legacy.database == "DB"
+    assert cfg_legacy.table == "TBL"
+
+    sdk.sinks.export_to_snowflake.side_effect = ExportError(
+        "Snowflake error leaking sf-secret-pos-888"  # pragma: allowlist secret
+    )
+    res_err = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "snowflake",
+            "STUDY",
+            "acct",
+            "sfuser",
+            "sf-secret-pos-888",
+            "DB",
+            "PUBLIC",
+            "WH",
+            "STAGE",
+            "TBL",
+        ],
+    )
+    assert res_err.exit_code == 1
+    assert "sf-secret-pos-888" not in res_err.stderr
+    assert "********" in res_err.stderr

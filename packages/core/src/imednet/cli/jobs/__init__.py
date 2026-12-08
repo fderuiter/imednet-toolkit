@@ -7,23 +7,26 @@ import sys
 
 from ...sdk import ImednetSDK
 from ...utils.job_poller import JobFailedError, JobTimeoutError
-from ...utils.security import sanitize_diagnostic_text
-from ..decorators import _redact_secrets, validate_cli_path_segment, with_sdk
+from ..decorators import validate_cli_path_segment, with_sdk
 from ..utils import (
     fetching_status,
     simulation_mode_context,
 )
 from ..utils.args import (
+    add_mask_phi_arg,
     add_output_format,
     add_simulation_arg,
     add_study_key_args,
     resolve_output_format,
     resolve_study_key,
 )
+from ..utils.export import (
+    resolve_cli_sensitivity_registry,
+    sanitize_cli_diagnostic_text,
+    sanitize_cli_job,
+)
 from ..utils.output import display_list, emit_json, print_error
 from ..utils.write_helpers import (
-    _resolve_cli_study_registry,
-    _sanitize_job_for_cli,
     _serialize_job_for_json,
     format_bounded_record_error_lines,
     make_job_progress_callback,
@@ -58,20 +61,31 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
 
     add_output_format(status_parser)
     add_simulation_arg(status_parser)
+    add_mask_phi_arg(status_parser)
 
     @with_sdk
     def job_status(
-        sdk: ImednetSDK, study_key: str, batch_id: str, output_format: str | None = None
+        sdk: ImednetSDK,
+        study_key: str,
+        batch_id: str,
+        output_format: str | None = None,
+        mask_phi: bool = True,
     ) -> None:
         resolved_format = resolve_output_format(output_format)
         with fetching_status("job status", study_key):
             job = sdk.get_job(study_key, batch_id)
+        rendered_job = sanitize_cli_job(
+            job,
+            study_key=study_key,
+            mask_phi=mask_phi,
+            sdk=sdk,
+        )
         display_list(
-            [job],
+            [rendered_job],
             "jobs",
             fields=JOB_SUMMARY_FIELDS,
             output_format=resolved_format,
-            details=[job],
+            details=[rendered_job],
             interactive=False,
         )
 
@@ -85,6 +99,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 study_key=study_key,
                 batch_id=args.batch_id,
                 output_format=resolve_output_format(args.output_format),
+                mask_phi=bool(getattr(args, "mask_phi", True)),
             )
 
     status_parser.set_defaults(func=_dispatch_job_status)
@@ -103,6 +118,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
 
     add_output_format(wait_parser)
     add_simulation_arg(wait_parser)
+    add_mask_phi_arg(wait_parser)
 
     @with_sdk
     def job_wait(
@@ -113,8 +129,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         timeout: int,
         output_format: str | None = None,
         resolve_results: bool = False,
+        mask_phi: bool = True,
     ) -> None:
         resolved_format = resolve_output_format(output_format)
+        active_reg = resolve_cli_sensitivity_registry(
+            study_key=study_key,
+            mask_phi=mask_phi,
+            sdk=sdk,
+        )
         try:
             with fetching_status("job result", study_key) as status_ctrl:
                 progress_cb = make_job_progress_callback(status_ctrl)
@@ -136,17 +158,26 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                         on_progress=progress_cb,
                     )
         except JobFailedError as exc:
-            study_reg = _resolve_cli_study_registry(study_key)
-            redacted_msg = _redact_secrets(sanitize_diagnostic_text(str(exc), registry=study_reg))
+            redacted_msg = sanitize_cli_diagnostic_text(
+                str(exc),
+                study_key=study_key,
+                mask_phi=mask_phi,
+                sdk=sdk,
+                registry=active_reg,
+            )
             if resolve_results:
-                rendered_failed = _sanitize_job_for_cli(
-                    exc.status, study_key=study_key, registry=study_reg
+                rendered_failed = sanitize_cli_job(
+                    exc.status,
+                    study_key=study_key,
+                    mask_phi=mask_phi,
+                    sdk=sdk,
+                    registry=active_reg,
                 )
                 if resolved_format == "json":
                     emit_json(
                         [
                             _serialize_job_for_json(
-                                rendered_failed, study_key=study_key, registry=study_reg
+                                rendered_failed, study_key=study_key, registry=active_reg
                             )
                         ],
                         "jobs",
@@ -166,12 +197,18 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 for rec_line in format_bounded_record_error_lines(
                     exc.record_errors,
                     study_key=study_key,
+                    registry=active_reg,
                 ):
                     print_error(rec_line)
             sys.exit(1)
         except (JobTimeoutError, TimeoutError) as exc:
-            study_reg = _resolve_cli_study_registry(study_key)
-            redacted_msg = _redact_secrets(sanitize_diagnostic_text(str(exc), registry=study_reg))
+            redacted_msg = sanitize_cli_diagnostic_text(
+                str(exc),
+                study_key=study_key,
+                mask_phi=mask_phi,
+                sdk=sdk,
+                registry=active_reg,
+            )
             if resolve_results and resolved_format == "json":
                 emit_json(
                     [
@@ -188,15 +225,16 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             print_error(f"Job Error: {redacted_msg}")
             sys.exit(1)
 
-        study_reg = _resolve_cli_study_registry(study_key) if resolve_results else None
-        rendered_job = (
-            _sanitize_job_for_cli(job, study_key=study_key, registry=study_reg)
-            if resolve_results
-            else job
+        rendered_job = sanitize_cli_job(
+            job,
+            study_key=study_key,
+            mask_phi=mask_phi,
+            sdk=sdk,
+            registry=active_reg,
         )
         if resolve_results and resolved_format == "json":
             emit_json(
-                [_serialize_job_for_json(rendered_job, study_key=study_key, registry=study_reg)],
+                [_serialize_job_for_json(rendered_job, study_key=study_key, registry=active_reg)],
                 "jobs",
                 status="complete",
             )
@@ -224,6 +262,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 timeout=args.timeout,
                 output_format=resolve_output_format(args.output_format),
                 resolve_results=bool(getattr(args, "resolve_results", False)),
+                mask_phi=bool(getattr(args, "mask_phi", True)),
             )
 
     wait_parser.set_defaults(func=_dispatch_job_wait)
