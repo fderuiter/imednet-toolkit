@@ -1747,6 +1747,11 @@ body[data-theme="dark"] .explorer-dataframe-table tbody tr:hover {
     outline-offset: -2px;
 }
 
+.sidebar-search::placeholder {
+    color: var(--color-sidebar-search-placeholder, var(--color-foreground-secondary));
+    opacity: 1;
+}
+
 .nav-overlay-icon:focus-visible,
 .toc-overlay-icon:focus-visible,
 .toc-header-icon:focus-visible,
@@ -1915,6 +1920,7 @@ img.toggler:focus-visible,
         --color-sidebar-brand-text: #000000;
         --color-sidebar-link-text: #1f2328;
         --color-sidebar-link-text--top-level: #000000;
+        --color-sidebar-search-placeholder: #1f2328;
         --color-api-name: #004385;
         --color-api-pre-name: #004385;
     }
@@ -2162,6 +2168,7 @@ img.toggler:focus-visible,
         --color-sidebar-brand-text: #ffffff;
         --color-sidebar-link-text: #e6edf3;
         --color-sidebar-link-text--top-level: #ffffff;
+        --color-sidebar-search-placeholder: #e6edf3;
         --color-api-name: #79c0ff;
         --color-api-pre-name: #79c0ff;
     }
@@ -2412,6 +2419,7 @@ img.toggler:focus-visible,
         --color-sidebar-brand-text: #ffffff;
         --color-sidebar-link-text: #e6edf3;
         --color-sidebar-link-text--top-level: #ffffff;
+        --color-sidebar-search-placeholder: #e6edf3;
         --color-api-name: #79c0ff;
         --color-api-pre-name: #79c0ff;
     }
@@ -2671,6 +2679,11 @@ img.toggler:focus-visible,
         forced-color-adjust: none;
         outline: 2px solid Highlight !important;
         outline-offset: -2px !important;
+    }
+
+    .sidebar-search::placeholder {
+        color: CanvasText;
+        opacity: 1;
     }
 
     #furo-main-content:focus-visible,

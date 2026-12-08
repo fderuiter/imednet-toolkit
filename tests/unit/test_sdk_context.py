@@ -7,7 +7,21 @@ import pytest
 
 from imednet.core.async_client import AsyncClient
 from imednet.core.client import Client
-from imednet.core.context import get_current_study, get_study_context
+from imednet.core.context import (
+    get_base_url_context,
+    get_current_study,
+    get_security_key_context,
+    get_study_context,
+    is_strict_mode,
+    reset_base_url_context,
+    reset_security_key_context,
+    reset_strict_mode_context,
+    reset_study_context,
+    set_base_url_context,
+    set_security_key_context,
+    set_strict_mode_context,
+    set_study_context,
+)
 from imednet.errors.validation import ConfigurationError
 from imednet.sdk import AsyncImednetSDK, ImednetSDK
 
@@ -255,3 +269,124 @@ async def test_sync_sdk_rejects_async_context_via_async_with():
     with pytest.raises(TypeError, match="synchronous client"):
         async with sdk:
             pass  # pragma: no cover
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_study_context_async_with_sets_and_resets_context():
+    """AsyncImednetSDK.study_context supports async with and restores prior contextvars."""
+    prior_study = set_study_context("PRIOR-STUDY")
+    prior_base = set_base_url_context("https://prior.example.com")
+    prior_sec = set_security_key_context("prior-secret")
+    prior_strict = set_strict_mode_context(False)
+    try:
+        async_client_mock = MagicMock(spec=AsyncClient)
+        sdk = AsyncImednetSDK(
+            async_client=async_client_mock,
+            base_url="https://demo.example.com",
+            security_key="demo-secret",
+            strict_mode=True,
+        )
+
+        async with sdk.study_context("DEMO-STUDY") as scoped:
+            assert scoped is sdk
+            assert get_study_context() == "DEMO-STUDY"
+            assert get_current_study() == "DEMO-STUDY"
+            assert get_base_url_context() == "https://demo.example.com"
+            assert get_security_key_context() == "demo-secret"
+            assert is_strict_mode() is True
+
+        assert get_study_context() == "PRIOR-STUDY"
+        assert get_base_url_context() == "https://prior.example.com"
+        assert get_security_key_context() == "prior-secret"
+        assert is_strict_mode() is False
+    finally:
+        reset_strict_mode_context(prior_strict)
+        reset_security_key_context(prior_sec)
+        reset_base_url_context(prior_base)
+        reset_study_context(prior_study)
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_study_context_async_with_resets_on_exception():
+    """AsyncImednetSDK.study_context restores prior contextvars when an exception is raised."""
+    prior_study = set_study_context("OUTER-STUDY")
+    prior_strict = set_strict_mode_context(False)
+    try:
+        async_client_mock = MagicMock(spec=AsyncClient)
+        sdk = AsyncImednetSDK(
+            async_client=async_client_mock,
+            base_url="https://err.example.com",
+            security_key="err-secret",
+            strict_mode=True,
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            async with sdk.study_context("FAIL-STUDY"):
+                assert get_study_context() == "FAIL-STUDY"
+                assert is_strict_mode() is True
+                raise RuntimeError("boom")
+
+        assert get_study_context() == "OUTER-STUDY"
+        assert get_base_url_context() is None
+        assert get_security_key_context() is None
+        assert is_strict_mode() is False
+    finally:
+        reset_strict_mode_context(prior_strict)
+        reset_study_context(prior_study)
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_study_context_sync_with_backwards_compatible():
+    """Synchronous with sdk.study_context(...) on AsyncImednetSDK remains supported."""
+    async_client_mock = MagicMock(spec=AsyncClient)
+    sdk = AsyncImednetSDK(
+        async_client=async_client_mock,
+        base_url="https://sync-compat.example.com",
+        security_key="sync-compat-secret",
+        strict_mode=True,
+    )
+
+    with sdk.study_context("SYNC-COMPAT-STUDY") as scoped:
+        assert scoped is sdk
+        assert get_study_context() == "SYNC-COMPAT-STUDY"
+        assert get_base_url_context() == "https://sync-compat.example.com"
+        assert get_security_key_context() == "sync-compat-secret"
+        assert is_strict_mode() is True
+
+    assert get_study_context() is None
+    assert get_base_url_context() is None
+    assert get_security_key_context() is None
+
+    with pytest.raises(ValueError, match="sync-err"), sdk.study_context("SYNC-ERR-STUDY"):
+        assert get_study_context() == "SYNC-ERR-STUDY"
+        raise ValueError("sync-err")
+
+    assert get_study_context() is None
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_study_context_simulation_mode_and_isolation():
+    """AsyncImednetSDK(simulation_mode=True).study_context works under async with and isolates tasks."""
+    sdk = AsyncImednetSDK(simulation_mode=True, strict_mode=True)
+    try:
+        async with sdk.study_context("DEMO-STUDY") as scoped:
+            assert scoped is sdk
+            assert get_study_context() == "DEMO-STUDY"
+            assert is_strict_mode() is True
+
+        assert get_study_context() is None
+
+        async def worker(study_key: str, delay: float) -> str:
+            async with sdk.study_context(study_key):
+                await asyncio.sleep(delay)
+                return get_current_study()
+
+        results = await asyncio.gather(
+            worker("DEMO-STUDY", 0.05),
+            worker("STUDY", 0.01),
+            worker("MY_STUDY", 0.03),
+        )
+        assert results == ["DEMO-STUDY", "STUDY", "MY_STUDY"]
+        assert get_study_context() is None
+    finally:
+        await sdk.aclose()

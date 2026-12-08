@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import sys
 
-from imednet import ImednetSDK, load_config
+from imednet import ImednetSDK
+from imednet.errors import ConfigurationError
 from imednet.utils import configure_json_logging
 
 """Quick start example using environment variables for authentication.
@@ -31,17 +32,11 @@ def main() -> None:
     configure_json_logging()
 
     try:
-        cfg = load_config()
-    except ValueError as e:
+        with ImednetSDK() as sdk:
+            print(list(sdk.studies.list()))
+    except ConfigurationError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-
-    with ImednetSDK(
-        api_key=cfg.api_key,
-        security_key=cfg.security_key,
-        base_url=cfg.base_url,
-    ) as sdk:
-        print(list(sdk.studies.list()))
 
 
 if __name__ == "__main__":
