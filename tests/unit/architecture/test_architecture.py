@@ -55,6 +55,9 @@ def test_core_does_not_import_cli():
         # Skip SPI directory because it intentionally re-exports the CLI module for extensions
         if spi_dir in file.parents or file.parent == spi_dir:
             continue
+        # Skip package CLI entrypoint (`python -m imednet`)
+        if file == core_dir / "__main__.py":
+            continue
 
         imports = get_imports_from_file(file)
         for imp in imports:

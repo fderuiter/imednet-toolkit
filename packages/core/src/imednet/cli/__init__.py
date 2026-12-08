@@ -10,11 +10,13 @@ import sys
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
+from .. import __version__
 from .decorators import _redact_secrets, cli_execution_guard, with_sdk
 from .utils import (
     NON_INTERACTIVE_ENV,
     OUTPUT_FORMAT_ENV,
     SIMULATION_MODE_ENV,
+    add_high_contrast,
     add_no_interactive,
     add_simulation_arg,
     get_sdk,
@@ -132,11 +134,42 @@ def _create_root_parser() -> argparse.ArgumentParser:
         epilog="Install optional CLI features: pip install 'imednet[cli]'",
     )
     parser.add_argument(
-        "--high-contrast", action="store_true", help="Enable high-contrast mode for accessibility."
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
+    add_high_contrast(parser, suppress_default=False)
     add_no_interactive(parser, suppress_default=False)
     add_simulation_arg(parser, suppress_default=False)
     return parser
+
+
+def _attach_global_flags_to_leaves(
+    parser: argparse.ArgumentParser,
+    *,
+    _seen: set[int] | None = None,
+) -> None:
+    """Recursively attach shared global flags to every instantiated leaf subparser."""
+    if _seen is None:
+        _seen = set()
+    parser_id = id(parser)
+    if parser_id in _seen:
+        return
+    _seen.add(parser_id)
+
+    subparser_actions = [
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    ]
+    if not subparser_actions:
+        add_high_contrast(parser, suppress_default=True)
+        add_no_interactive(parser, suppress_default=True)
+        add_simulation_arg(parser, suppress_default=True)
+        return
+
+    for subparser_action in subparser_actions:
+        for child_parser in subparser_action.choices.values():
+            _attach_global_flags_to_leaves(child_parser, _seen=_seen)
 
 
 def _extract_root_command(parser: argparse.ArgumentParser, args: list[str]) -> str | None:
@@ -245,6 +278,7 @@ def _populate_subparsers(
 
         tui_parser.set_defaults(func=tui_stub)
 
+    _attach_global_flags_to_leaves(parser)
     return parser
 
 
