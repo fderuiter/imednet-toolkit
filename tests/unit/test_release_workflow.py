@@ -48,17 +48,18 @@ def determine_packages_script(release_workflow: dict) -> str:
     return step["run"]
 
 
-def test_release_workflow_tag_triggers(release_workflow: dict) -> None:
-    """Verify push tag triggers and workflow_dispatch recovery trigger on release.yml."""
+def test_release_workflow_triggers_and_concurrency(release_workflow: dict) -> None:
+    """Verify release.yml triggers only on main pushes plus workflow_dispatch with workflow-wide concurrency."""
     on_cfg = release_workflow["on"]
-    tags = on_cfg["push"]["tags"]
-    assert "imednet-tui-v*.*.*" in tags
-    assert "imednet-v*.*.*" in tags
-    assert "imednet-workflows-v*.*.*" in tags
-    assert "apache-airflow-providers-imednet-v*.*.*" in tags
-    assert "imednet-plugins-sinks-v*.*.*" in tags
-    assert "v*.*.*" in tags
+    assert on_cfg["push"]["branches"] == ["main"]
+    assert "tags" not in on_cfg["push"]
     assert "workflow_dispatch" in on_cfg
+
+    concurrency = release_workflow.get("concurrency")
+    assert concurrency == {
+        "group": "${{ github.workflow }}",
+        "cancel-in-progress": "false",
+    }
 
 
 def test_release_workflow_permissions(release_workflow: dict) -> None:
@@ -97,7 +98,9 @@ def _eval_release_plan_if(
     repo_ok = repository == "fderuiter/imednet-toolkit" or not is_fork
     assert "github.repository == 'fderuiter/imednet-toolkit'" in expr
     assert "!github.event.repository.fork" in expr
+    assert "github.event_name == 'push'" in expr
     assert "github.event_name == 'workflow_dispatch'" in expr
+    assert "github.ref == 'refs/heads/main'" in expr
     assert "startsWith(github.event.head_commit.message, 'chore: release main')" in expr
     tag_prefixes = (
         "refs/tags/imednet-v",
@@ -111,14 +114,19 @@ def _eval_release_plan_if(
         assert f"startsWith(github.ref, '{prefix}')" in expr
 
     is_release_tag = any(ref.startswith(prefix) for prefix in tag_prefixes)
-    is_allowed_main = ref == "refs/heads/main" and (
-        event_name == "workflow_dispatch" or head_commit_message.startswith("chore: release main")
+    is_allowed_push = (
+        event_name == "push"
+        and ref == "refs/heads/main"
+        and head_commit_message.startswith("chore: release main")
     )
-    return repo_ok and (is_release_tag or is_allowed_main)
+    is_allowed_dispatch = event_name == "workflow_dispatch" and (
+        ref == "refs/heads/main" or is_release_tag
+    )
+    return repo_ok and (is_allowed_push or is_allowed_dispatch)
 
 
 def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflow: dict) -> None:
-    """Verify plan.if allows main release pushes, release tags, and workflow_dispatch on main/tags only."""
+    """Verify plan.if allows main release pushes and workflow_dispatch on main/release tags only."""
     plan_if = " ".join(str(release_workflow["jobs"]["plan"]["if"]).split())
     assert _eval_release_plan_if(
         plan_if, ref="refs/heads/main", event_name="push", head_commit_message="chore: release main"
@@ -126,14 +134,18 @@ def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflo
     assert not _eval_release_plan_if(
         plan_if, ref="refs/heads/main", event_name="push", head_commit_message="feat: add endpoint"
     )
+    assert not _eval_release_plan_if(plan_if, ref="refs/tags/imednet-tui-v1.0.0", event_name="push")
+    assert not _eval_release_plan_if(plan_if, ref="refs/tags/v1.2.0", event_name="push")
     assert _eval_release_plan_if(
         plan_if, ref="refs/heads/main", event_name="workflow_dispatch", head_commit_message=""
     )
     assert _eval_release_plan_if(
         plan_if, ref="refs/tags/imednet-v1.2.0", event_name="workflow_dispatch"
     )
-    assert _eval_release_plan_if(plan_if, ref="refs/tags/imednet-tui-v1.0.0", event_name="push")
-    assert _eval_release_plan_if(plan_if, ref="refs/tags/v1.2.0", event_name="push")
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/tags/imednet-tui-v1.0.0", event_name="workflow_dispatch"
+    )
+    assert _eval_release_plan_if(plan_if, ref="refs/tags/v1.2.0", event_name="workflow_dispatch")
     assert not _eval_release_plan_if(
         plan_if, ref="refs/heads/feature-branch", event_name="workflow_dispatch"
     )
@@ -145,7 +157,15 @@ def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflo
         repository="fork-owner/imednet-toolkit",
         is_fork=True,
         ref="refs/tags/imednet-v1.2.0",
+        event_name="workflow_dispatch",
+    )
+    assert not _eval_release_plan_if(
+        plan_if,
+        repository="fork-owner/imednet-toolkit",
+        is_fork=True,
+        ref="refs/heads/main",
         event_name="push",
+        head_commit_message="chore: release main",
     )
 
 
@@ -1134,7 +1154,7 @@ def test_release_checksum_persistence_retentions_and_github_release_upload(
     )
     assert tampered.returncode != 0
 
-    # Verify post-publish release-assets uploads SHA256SUMS to matching GitHub Releases
+    # Verify post-publish release-assets polls for GitHub Releases and uploads SHA256SUMS
     attach_step = next(
         s for s in jobs["release-assets"]["steps"] if "gh release upload" in s.get("run", "")
     )
@@ -1150,18 +1170,32 @@ def test_release_checksum_persistence_retentions_and_github_release_upload(
     bin_dir = tmp_path / "stub_bin"
     bin_dir.mkdir()
     uploads_log = tmp_path / "gh_uploads.jsonl"
+    view_counts_file = tmp_path / "gh_view_counts.json"
     stub_gh = bin_dir / "gh"
     core_version = tomllib.loads(
         (ROOT / "packages" / "core" / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]
-    existing_tag = f"imednet-v{core_version}"
+    tui_version = tomllib.loads(
+        (ROOT / "packages" / "plugins-tui" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    core_tag = f"imednet-v{core_version}"
+    tui_tag = f"imednet-tui-v{tui_version}"
     stub_gh.write_text(
         f"""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+from pathlib import Path
 args = sys.argv[1:]
+counts_path = Path({str(view_counts_file)!r})
+counts = json.loads(counts_path.read_text(encoding="utf-8")) if counts_path.exists() else {{}}
 if args[:2] == ["release", "view"]:
     tag = args[2]
-    sys.exit(0 if tag in {{{existing_tag!r}, "v9.9.9"}} else 1)
+    counts[tag] = counts.get(tag, 0) + 1
+    counts_path.write_text(json.dumps(counts), encoding="utf-8")
+    if os.environ.get("STUB_FAIL_TUI") == "1" and tag == {tui_tag!r}:
+        sys.exit(1)
+    if tag == {tui_tag!r}:
+        sys.exit(0 if counts[tag] >= 2 else 1)
+    sys.exit(0 if tag in {{{core_tag!r}, "v9.9.9"}} else 1)
 if args[:2] == ["release", "upload"]:
     with open({str(uploads_log)!r}, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(args) + "\\n")
@@ -1174,18 +1208,21 @@ sys.exit(1)
 
     runner_temp = tmp_path / "runner_temp"
     runner_temp.mkdir()
+    base_asset_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GH_TOKEN": "ephemeral-token",
+        "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+        "GITHUB_REF": "refs/tags/v9.9.9",
+        "RUNNER_TEMP": str(runner_temp),
+        "PACKAGES_JSON": '["core", "plugins-tui"]',
+        "RELEASE_WAIT_ATTEMPTS": "3",
+        "RELEASE_WAIT_SECONDS": "0",
+    }
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
         cwd=asset_dir,
-        env={
-            **os.environ,
-            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-            "GH_TOKEN": "ephemeral-token",
-            "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
-            "GITHUB_REF": "refs/tags/v9.9.9",
-            "RUNNER_TEMP": str(runner_temp),
-            "PACKAGES_JSON": '["core", "plugins-tui"]',
-        },
+        env=base_asset_env,
         check=True,
         capture_output=True,
         text=True,
@@ -1194,8 +1231,29 @@ sys.exit(1)
         json.loads(line) for line in uploads_log.read_text(encoding="utf-8").splitlines()
     ]
     uploaded_tags = [call[2] for call in logged_calls]
-    assert uploaded_tags == [existing_tag, "v9.9.9"]
+    assert uploaded_tags == [core_tag, tui_tag, "v9.9.9"]
     assert all("--clobber" in call for call in logged_calls)
+    view_counts = json.loads(view_counts_file.read_text(encoding="utf-8"))
+    assert view_counts[tui_tag] == 2
+
+    # Missing GitHub Release after bounded retry window must fail non-zero instead of skipping
+    view_counts_file.unlink()
+    missing_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
+        cwd=asset_dir,
+        env={
+            **base_asset_env,
+            "RELEASE_WAIT_ATTEMPTS": "2",
+            "STUB_FAIL_TUI": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_res.returncode != 0
+    assert tui_tag in missing_res.stderr
+    failed_view_counts = json.loads(view_counts_file.read_text(encoding="utf-8"))
+    assert failed_view_counts[tui_tag] == 2
 
 
 def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_upload(
