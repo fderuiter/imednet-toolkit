@@ -2347,3 +2347,393 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
         assert "records" in fresh_schema["required"]
         assert validate_dataset_json(env) == []
         assert schema_reads == 1
+
+
+def test_dataset_json_dmy_date_and_datetime_coercion() -> None:
+    """Date DMY and DateTime DMY variables preserve DMY ordering without transposing or widening."""
+    forms = [Form(form_id=601, form_key="VIS", form_name="Visit Dates", form_type="Visit")]
+    variables = [
+        Variable(
+            variable_id=1,
+            variable_name="VISDAT_DMY",
+            label="Visit Date DMY",
+            variable_type="Date DMY",
+            form_id=601,
+            form_key="VIS",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="VISDTM_DMY",
+            label="Visit DateTime DMY",
+            variable_type="Date/Time DMY",
+            form_id=601,
+            form_key="VIS",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="VISDAT_MDY",
+            label="Visit Date MDY",
+            variable_type="Date",
+            form_id=601,
+            form_key="VIS",
+            sequence=3,
+        ),
+        Variable(
+            variable_id=4,
+            variable_name="VISDTM_MDY",
+            label="Visit DateTime MDY",
+            variable_type="DateTime",
+            form_id=601,
+            form_key="VIS",
+            sequence=4,
+        ),
+    ]
+    records = [
+        Record(
+            study_key="STUDY_DMY",
+            record_id=1,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "05-03-2026",
+                "VISDTM_DMY": "05-03-2026 14:30:00",
+                "VISDAT_MDY": "05-03-2026",
+                "VISDTM_MDY": "05-03-2026 14:30:00",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY",
+            record_id=2,
+            subject_key="SUBJ-02",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "05/03/2026",
+                "VISDTM_DMY": "05/03/2026 14:30:00+02:00",
+                "VISDAT_MDY": "05/03/2026",
+                "VISDTM_MDY": "05/03/2026 14:30:00Z",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY",
+            record_id=3,
+            subject_key="SUBJ-03",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "25-03-2026",
+                "VISDTM_DMY": "25-03-2026 09:15:00",
+                "VISDAT_MDY": "03-25-2026",
+                "VISDTM_MDY": "03-25-2026 09:15:00",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY",
+            record_id=4,
+            subject_key="SUBJ-04",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "25/03/2026",
+                "VISDTM_DMY": "25/03/2026",
+                "VISDAT_MDY": "03/25/2026",
+                "VISDTM_MDY": "03/25/2026",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY",
+            record_id=5,
+            subject_key="SUBJ-05",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "15/04/2026 08:30:00",
+                "VISDTM_DMY": "05-03-2026",
+                "VISDAT_MDY": "2026-04-15",
+                "VISDTM_MDY": "2026-03-05T14:30:00Z",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY",
+            record_id=6,
+            subject_key="SUBJ-06",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "2026-03-05",
+                "VISDTM_DMY": "2026/03/05 14:30:00",
+                "VISDAT_MDY": "2026/03/05",
+                "VISDTM_MDY": "2026/03/05 14:30:00",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY",
+            record_id=7,
+            subject_key="SUBJ-07",
+            site_id=1,
+            form_id=601,
+            form_key="VIS",
+            visit_id=1,
+            record_data={
+                "VISDAT_DMY": "2026-03-05T14:30:00Z",
+                "VISDTM_DMY": "2026-03-05T14:30:00Z",
+                "VISDAT_MDY": "05-04-2026 08:30:00",
+                "VISDTM_MDY": "05-04-2026",
+            },
+        ),
+    ]
+
+    bundle = build_dataset_json_bundle(
+        "STUDY_DMY",
+        records=records,
+        forms=forms,
+        variables=variables,
+        as_sdtm=False,
+        mask_phi=False,
+    )
+    env = bundle.datasets["IG.VIS"]
+    assert validate_dataset_json(env) == []
+
+    col_types = {col.name: col.data_type for col in env.columns}
+    assert col_types["VISDAT_DMY"] == "date"
+    assert col_types["VISDTM_DMY"] == "datetime"
+    assert col_types["VISDAT_MDY"] == "date"
+    assert col_types["VISDTM_MDY"] == "datetime"
+
+    col_idx = {col.name: idx for idx, col in enumerate(env.columns)}
+    rows_by_subj = {row[col_idx["subjectKey"]]: row for row in env.rows}
+
+    assert rows_by_subj["SUBJ-01"][col_idx["VISDAT_DMY"]] == "2026-03-05"
+    assert rows_by_subj["SUBJ-01"][col_idx["VISDTM_DMY"]] == "2026-03-05T14:30:00Z"
+    assert rows_by_subj["SUBJ-01"][col_idx["VISDAT_MDY"]] == "2026-05-03"
+    assert rows_by_subj["SUBJ-01"][col_idx["VISDTM_MDY"]] == "2026-05-03T14:30:00Z"
+
+    assert rows_by_subj["SUBJ-02"][col_idx["VISDAT_DMY"]] == "2026-03-05"
+    assert rows_by_subj["SUBJ-02"][col_idx["VISDTM_DMY"]] == "2026-03-05T12:30:00Z"
+    assert rows_by_subj["SUBJ-02"][col_idx["VISDAT_MDY"]] == "2026-05-03"
+    assert rows_by_subj["SUBJ-02"][col_idx["VISDTM_MDY"]] == "2026-05-03T14:30:00Z"
+
+    assert rows_by_subj["SUBJ-03"][col_idx["VISDAT_DMY"]] == "2026-03-25"
+    assert rows_by_subj["SUBJ-03"][col_idx["VISDTM_DMY"]] == "2026-03-25T09:15:00Z"
+    assert rows_by_subj["SUBJ-03"][col_idx["VISDAT_MDY"]] == "2026-03-25"
+    assert rows_by_subj["SUBJ-03"][col_idx["VISDTM_MDY"]] == "2026-03-25T09:15:00Z"
+
+    assert rows_by_subj["SUBJ-04"][col_idx["VISDAT_DMY"]] == "2026-03-25"
+    assert rows_by_subj["SUBJ-04"][col_idx["VISDTM_DMY"]] == "2026-03-25T00:00:00Z"
+    assert rows_by_subj["SUBJ-04"][col_idx["VISDAT_MDY"]] == "2026-03-25"
+    assert rows_by_subj["SUBJ-04"][col_idx["VISDTM_MDY"]] == "2026-03-25T00:00:00Z"
+
+    assert rows_by_subj["SUBJ-05"][col_idx["VISDAT_DMY"]] == "2026-04-15"
+    assert rows_by_subj["SUBJ-05"][col_idx["VISDTM_DMY"]] == "2026-03-05T00:00:00Z"
+    assert rows_by_subj["SUBJ-05"][col_idx["VISDAT_MDY"]] == "2026-04-15"
+    assert rows_by_subj["SUBJ-05"][col_idx["VISDTM_MDY"]] == "2026-03-05T14:30:00Z"
+
+    assert rows_by_subj["SUBJ-06"][col_idx["VISDAT_DMY"]] == "2026-03-05"
+    assert rows_by_subj["SUBJ-06"][col_idx["VISDTM_DMY"]] == "2026-03-05T14:30:00Z"
+    assert rows_by_subj["SUBJ-06"][col_idx["VISDAT_MDY"]] == "2026-03-05"
+    assert rows_by_subj["SUBJ-06"][col_idx["VISDTM_MDY"]] == "2026-03-05T14:30:00Z"
+
+    assert rows_by_subj["SUBJ-07"][col_idx["VISDAT_DMY"]] == "2026-03-05"
+    assert rows_by_subj["SUBJ-07"][col_idx["VISDTM_DMY"]] == "2026-03-05T14:30:00Z"
+    assert rows_by_subj["SUBJ-07"][col_idx["VISDAT_MDY"]] == "2026-05-04"
+    assert rows_by_subj["SUBJ-07"][col_idx["VISDTM_MDY"]] == "2026-05-04T00:00:00Z"
+
+
+def test_dataset_json_dmy_renamed_variables_preserve_date_order() -> None:
+    """Enrichment-renamed Date DMY and DateTime DMY variables inherit DMY date order."""
+    from imednet.integrations.enrichment import EnrichmentPipeline
+    from imednet.models.study_config import MappingRule, StudyConfiguration
+
+    forms = [Form(form_id=602, form_key="ECRF_DMY", form_name="DMY Form", form_type="Visit")]
+    variables = [
+        Variable(
+            variable_id=10,
+            variable_name="RAW_DT",
+            label="Raw Date",
+            variable_type="Date DMY",
+            form_id=602,
+            form_key="ECRF_DMY",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=11,
+            variable_name="RAW_DTM",
+            label="Raw DateTime",
+            variable_type="DateTime DMY",
+            form_id=602,
+            form_key="ECRF_DMY",
+            sequence=2,
+        ),
+    ]
+    records = [
+        Record(
+            study_key="STUDY_RENAME_DMY",
+            record_id=1,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=602,
+            form_key="ECRF_DMY",
+            visit_id=1,
+            record_data={
+                "RAW_DT": "04-07-2026",
+                "RAW_DTM": "04/07/2026 10:20:30",
+            },
+        ),
+        Record(
+            study_key="STUDY_RENAME_DMY",
+            record_id=2,
+            subject_key="SUBJ-02",
+            site_id=1,
+            form_id=602,
+            form_key="ECRF_DMY",
+            visit_id=1,
+            record_data={
+                "RAW_DT": "28-07-2026",
+                "RAW_DTM": "28/07/2026 10:20:30",
+            },
+        ),
+    ]
+
+    cfg = StudyConfiguration(
+        study_key="STUDY_RENAME_DMY",
+        mappings=[
+            MappingRule(
+                domain="VS",
+                source_form_key="ECRF_DMY",
+                source_variable_name="RAW_DT",
+                target_field="RENAMED_DT",
+            ),
+            MappingRule(
+                domain="VS",
+                source_form_key="ECRF_DMY",
+                source_variable_name="RAW_DTM",
+                target_field="RENAMED_DTM",
+            ),
+        ],
+    )
+    pipeline = EnrichmentPipeline(cfg)
+    env = build_dataset_json_envelope(
+        "STUDY_RENAME_DMY",
+        records=records,
+        forms=forms,
+        variables=variables,
+        as_sdtm=False,
+        mask_phi=False,
+        enrichment_pipeline=pipeline,
+    )
+    assert validate_dataset_json(env) == []
+    col_types = {col.name: col.data_type for col in env.columns}
+    assert col_types["RENAMED_DT"] == "date"
+    assert col_types["RENAMED_DTM"] == "datetime"
+
+    col_idx = {col.name: idx for idx, col in enumerate(env.columns)}
+    rows_by_subj = {row[col_idx["subjectKey"]]: row for row in env.rows}
+    assert rows_by_subj["SUBJ-01"][col_idx["RENAMED_DT"]] == "2026-07-04"
+    assert rows_by_subj["SUBJ-01"][col_idx["RENAMED_DTM"]] == "2026-07-04T10:20:30Z"
+    assert rows_by_subj["SUBJ-02"][col_idx["RENAMED_DT"]] == "2026-07-28"
+    assert rows_by_subj["SUBJ-02"][col_idx["RENAMED_DTM"]] == "2026-07-28T10:20:30Z"
+
+
+def test_dataset_json_dmy_invalid_dates_and_masked_values_widen_to_string() -> None:
+    """Invalid DMY dates and MASKED_SENTINEL widen columns to string and remain schema-valid."""
+    from imednet.utils.tabular import MASKED_SENTINEL
+
+    forms = [Form(form_id=603, form_key="DMY_ERR", form_name="DMY Edge Cases", form_type="Visit")]
+    variables = [
+        Variable(
+            variable_id=20,
+            variable_name="BAD_DATE_DMY",
+            label="Bad Date DMY",
+            variable_type="Date DMY",
+            form_id=603,
+            form_key="DMY_ERR",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=21,
+            variable_name="BAD_DTM_DMY",
+            label="Bad DateTime DMY",
+            variable_type="DateTime DMY",
+            form_id=603,
+            form_key="DMY_ERR",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=22,
+            variable_name="BRTHDAT",
+            label="Birth Date",
+            variable_type="Date DMY",
+            form_id=603,
+            form_key="DMY_ERR",
+            sequence=3,
+        ),
+    ]
+    records = [
+        Record(
+            study_key="STUDY_DMY_ERR",
+            record_id=1,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=603,
+            form_key="DMY_ERR",
+            visit_id=1,
+            record_data={
+                "BAD_DATE_DMY": "31-02-2026",
+                "BAD_DTM_DMY": "31/02/2026 10:00:00",
+                "BRTHDAT": "15-06-1985",
+            },
+        ),
+        Record(
+            study_key="STUDY_DMY_ERR",
+            record_id=2,
+            subject_key="SUBJ-02",
+            site_id=1,
+            form_id=603,
+            form_key="DMY_ERR",
+            visit_id=1,
+            record_data={
+                "BAD_DATE_DMY": "05-03-2026",
+                "BAD_DTM_DMY": "05-15-2026 10:00:00",
+                "BRTHDAT": "05-03-1990",
+            },
+        ),
+    ]
+
+    env = build_dataset_json_envelope(
+        "STUDY_DMY_ERR",
+        records=records,
+        forms=forms,
+        variables=variables,
+        as_sdtm=False,
+        mask_phi=True,
+    )
+    assert validate_dataset_json(env) == []
+
+    col_types = {col.name: col.data_type for col in env.columns}
+    assert col_types["BAD_DATE_DMY"] == "string"
+    assert col_types["BAD_DTM_DMY"] == "string"
+    assert col_types["BRTHDAT"] == "string"
+
+    col_idx = {col.name: idx for idx, col in enumerate(env.columns)}
+    rows_by_subj = {row[col_idx["subjectKey"]]: row for row in env.rows}
+    assert rows_by_subj["SUBJ-01"][col_idx["BAD_DATE_DMY"]] == "31-02-2026"
+    assert rows_by_subj["SUBJ-01"][col_idx["BAD_DTM_DMY"]] == "31/02/2026 10:00:00"
+    assert rows_by_subj["SUBJ-01"][col_idx["BRTHDAT"]] == MASKED_SENTINEL
+    assert rows_by_subj["SUBJ-02"][col_idx["BAD_DATE_DMY"]] == "05-03-2026"
+    assert rows_by_subj["SUBJ-02"][col_idx["BAD_DTM_DMY"]] == "05-15-2026 10:00:00"
+    assert rows_by_subj["SUBJ-02"][col_idx["BRTHDAT"]] == MASKED_SENTINEL

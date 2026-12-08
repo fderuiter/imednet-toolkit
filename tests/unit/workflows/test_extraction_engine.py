@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from datetime import datetime
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import pytest
 
 from imednet.models import Record
 from imednet.models.study_config import MappingRule, StudyConfiguration
+from imednet.spi.models import classify_dd_domain_fields
 from imednet_workflows.extraction_engine import (
     SubjectContext,
     _compile_business_logic,
@@ -74,28 +76,28 @@ def test_extract_canonical_records_maps_ae_pd_dd_and_collects_row_errors() -> No
                 source_variable_name="recordData.dv.date",
             ),
             MappingRule(
-                domain="DD",
+                domain="DE",
                 target_field="subjectKey",
-                source_form_key="DD_FORM",
+                source_form_key="DE_FORM",
                 source_variable_name="subjectKey",
             ),
             MappingRule(
-                domain="DD",
-                target_field="ddTerm",
-                source_form_key="DD_FORM",
-                source_variable_name="recordData.dd.term",
+                domain="DE",
+                target_field="deTerm",
+                source_form_key="DE_FORM",
+                source_variable_name="recordData.de.term",
             ),
             MappingRule(
-                domain="DD",
-                target_field="ddCategory",
-                source_form_key="DD_FORM",
-                source_variable_name="recordData.dd.category",
+                domain="DE",
+                target_field="deCategory",
+                source_form_key="DE_FORM",
+                source_variable_name="recordData.de.category",
             ),
             MappingRule(
-                domain="DD",
-                target_field="ddDate",
-                source_form_key="DD_FORM",
-                source_variable_name="recordData.dd.date",
+                domain="DE",
+                target_field="deDate",
+                source_form_key="DE_FORM",
+                source_variable_name="recordData.de.date",
             ),
         ],
     )
@@ -124,11 +126,11 @@ def test_extract_canonical_records_maps_ae_pd_dd_and_collects_row_errors() -> No
         ),
         Record(
             record_id=3,
-            form_key="DD_FORM",
+            form_key="DE_FORM",
             subject_key="SUBJ-002",
             date_created=datetime(2024, 1, 1),
             record_data={
-                "dd": {
+                "de": {
                     "term": "Battery failed",
                     "category": "HARDWARE",
                     "date": "2024-03-15T12:30:00+00:00",
@@ -753,3 +755,129 @@ def test_extract_canonical_records_blocks_payload_clear(
     # Derived logic failed safely, keeping initial extracted value
     assert result.adverse_events[0].ae_term == "Headache"
     assert any("Derivation logic failed for SUBJ-001" in r.message for r in caplog.records)
+
+
+def test_extract_canonical_records_legacy_dd_device_warns_and_extracts() -> None:
+    """Legacy DD device rules emit DeprecationWarning and preserve DeviceDeficiency extraction."""
+    config = StudyConfiguration(
+        study_key="STUDY-LEGACY-DD",
+        mappings=[
+            MappingRule(
+                domain="DD",
+                target_field="subjectKey",
+                source_form_key="DD_FORM",
+                source_variable_name="subjectKey",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="ddTerm",
+                source_form_key="DD_FORM",
+                source_variable_name="recordData.dd.term",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="ddCategory",
+                source_form_key="DD_FORM",
+                source_variable_name="recordData.dd.category",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="ddDate",
+                source_form_key="DD_FORM",
+                source_variable_name="recordData.dd.date",
+            ),
+        ],
+    )
+    records = [
+        Record(
+            record_id=10,
+            form_key="DD_FORM",
+            subject_key="SUBJ-LEG-01",
+            date_created=datetime(2024, 1, 1),
+            record_data={
+                "dd": {
+                    "term": "Lead fracture",
+                    "category": "HARDWARE",
+                    "date": "2024-03-15T12:30:00+00:00",
+                }
+            },
+        ),
+    ]
+
+    with pytest.warns(DeprecationWarning, match="DE"):
+        result = extract_canonical_records(records=records, study_configuration=config)
+
+    assert result.validation_errors == []
+    assert len(result.device_deficiencies) == 1
+    assert result.device_deficiencies[0].subject_key == "SUBJ-LEG-01"
+    assert result.device_deficiencies[0].dd_term == "Lead fracture"
+    assert result.device_deficiencies[0].de_term == "Lead fracture"
+
+
+def test_extract_canonical_records_findings_dd_skips_device_deficiency_without_errors() -> None:
+    """Findings Death Details DD rules produce zero validation_errors and zero device_deficiencies."""
+    config = StudyConfiguration(
+        study_key="STUDY-FINDINGS-DD",
+        mappings=[
+            MappingRule(
+                domain="DD",
+                target_field="subjectKey",
+                source_form_key="DEATH_FORM",
+                source_variable_name="subjectKey",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="DDTESTCD",
+                source_form_key="DEATH_FORM",
+                source_variable_name="recordData.testcd",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="DDTEST",
+                source_form_key="DEATH_FORM",
+                source_variable_name="recordData.test",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="DDORRES",
+                source_form_key="DEATH_FORM",
+                source_variable_name="recordData.orres",
+            ),
+            MappingRule(
+                domain="DD",
+                target_field="DDDTC",
+                source_form_key="DEATH_FORM",
+                source_variable_name="recordData.dtc",
+            ),
+        ],
+    )
+    records = [
+        Record(
+            record_id=11,
+            form_key="DEATH_FORM",
+            subject_key="SUBJ-DTH-01",
+            date_created=datetime(2024, 1, 1),
+            record_data={
+                "testcd": "PRCDTH",
+                "test": "Primary Cause of Death",
+                "orres": "CARDIAC ARREST",
+                "dtc": "2024-03-15T09:30:00+00:00",
+            },
+        ),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = extract_canonical_records(records=records, study_configuration=config)
+
+    assert result.validation_errors == []
+    assert result.device_deficiencies == []
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+
+def test_spi_classify_dd_domain_fields() -> None:
+    """Shared SPI DD classifier distinguishes Findings Death Details, legacy device, and unknown keys."""
+    assert classify_dd_domain_fields(["subjectKey", "DDTESTCD", "DDORRES", "DDDTC"]) == "findings"
+    assert classify_dd_domain_fields(["subjectKey", "ddTerm", "ddSerious"]) == "legacy_device"
+    assert classify_dd_domain_fields(["subjectKey", "DDTESTCD", "ddTerm"]) == "findings"
+    assert classify_dd_domain_fields(["subjectKey", "otherField"]) == "unknown"

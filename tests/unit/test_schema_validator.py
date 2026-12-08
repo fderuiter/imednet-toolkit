@@ -148,7 +148,7 @@ def test_validate_record_with_form_id_fallback(async_mode: bool) -> None:
 
 @pytest.mark.parametrize("async_mode", [False, True])
 def test_validate_record_missing_form_identifier(async_mode: bool) -> None:
-    """Test that validate record missing form identifier."""
+    """Missing formKey, formId, and existing-record target raises ValidationError without refresh."""
     var = Variable(variable_name="age", variable_type="integer", form_id=1, form_key="F1")
     sdk = _build_sdk(var, async_mode)
     if async_mode:
@@ -158,13 +158,24 @@ def test_validate_record_missing_form_identifier(async_mode: bool) -> None:
 
     validator.schema._form_variables["F1"] = {"age": var}
 
-    # Missing formKey and formId entirely should just skip validation without error
+    payload = {"data": {"age": "bad"}}
     if async_mode:
-        asyncio.run(validator.validate_record("STUDY", {"data": {"age": "bad"}}))
+        with pytest.raises(ValidationError, match="formKey.*formId"):
+            asyncio.run(validator.validate_record("STUDY", payload))
+        with pytest.raises(ValidationError, match="formKey.*formId"):
+            asyncio.run(validator.validate_batch("STUDY", [payload], collect_errors=False))
+        report = asyncio.run(validator.validate_batch("STUDY", [payload], collect_errors=True))
         sdk.get_variables.assert_not_awaited()
     else:
-        validator.validate_record("STUDY", {"data": {"age": "bad"}})
+        with pytest.raises(ValidationError, match="formKey.*formId"):
+            validator.validate_record("STUDY", payload)
+        with pytest.raises(ValidationError, match="formKey.*formId"):
+            validator.validate_batch("STUDY", [payload], collect_errors=False)
+        report = validator.validate_batch("STUDY", [payload], collect_errors=True)
         sdk.get_variables.assert_not_called()
+
+    assert not report.is_valid
+    assert [e.rule_id for e in report.errors] == ["missing_form_identifier"]
 
 
 def test_schema_validator_rejects_is_async() -> None:
@@ -852,3 +863,96 @@ def test_validators_and_entry_delegate_to_validate_record_data_and_skip_unconfig
             )
             assert spy.call_count == 2
             assert all(c.kwargs.get("allow_disabled_form") is True for c in spy.call_args_list)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_schema_validator_cold_cache_formless_update_refreshes_once_and_validates(
+    async_mode: bool,
+) -> None:
+    """SchemaValidator and AsyncSchemaValidator refresh a cold cache once for formless updates."""
+    from imednet.utils.tabular import MASKED_SENTINEL
+
+    age_var = Variable(
+        studyKey="STUDY",
+        variable_name="AGE",
+        variable_type="integer",
+        form_id=1,
+        form_key="F1",
+    )
+    name_var = Variable(
+        studyKey="STUDY",
+        variable_name="PATIENT_NAME",
+        variable_type="text",
+        form_id=1,
+        form_key="F1",
+    )
+    sdk = MagicMock()
+    if async_mode:
+        sdk.get_variables = AsyncMock(return_value=[age_var, name_var])
+        validator = AsyncSchemaValidator(sdk)  # type: ignore[assignment]
+    else:
+        sdk.get_variables.return_value = [age_var, name_var]
+        validator = SchemaValidator(sdk)  # type: ignore[assignment]
+
+    valid_update = {"recordId": 42, "data": {"AGE": 35, "PATIENT_NAME": "Jane"}}
+    bad_type_update = {"recordId": 42, "data": {"AGE": "not-an-int"}}
+    unknown_var_update = {"recordId": 42, "data": {"UNKNOWN_FIELD": 1}}
+    masked_phi_update = {"recordId": 42, "data": {"PATIENT_NAME": MASKED_SENTINEL}}
+
+    if async_mode:
+        asyncio.run(validator.validate_record("STUDY", valid_update))
+        with pytest.raises(ValidationError, match="integer"):
+            asyncio.run(validator.validate_record("STUDY", bad_type_update))
+        with pytest.raises(ValidationError, match="Unknown variable UNKNOWN_FIELD"):
+            asyncio.run(validator.validate_record("STUDY", unknown_var_update))
+        with pytest.raises(ValidationError, match="masked PHI sentinel"):
+            asyncio.run(validator.validate_record("STUDY", masked_phi_update))
+        with pytest.raises(ValidationError, match="integer"):
+            asyncio.run(validator.validate_batch("STUDY", [bad_type_update], collect_errors=False))
+        report = asyncio.run(
+            validator.validate_batch(
+                "STUDY",
+                [bad_type_update, unknown_var_update, masked_phi_update],
+                collect_errors=True,
+            )
+        )
+        sdk.get_variables.assert_awaited_once_with(study_key="STUDY")
+    else:
+        validator.validate_record("STUDY", valid_update)
+        with pytest.raises(ValidationError, match="integer"):
+            validator.validate_record("STUDY", bad_type_update)
+        with pytest.raises(ValidationError, match="Unknown variable UNKNOWN_FIELD"):
+            validator.validate_record("STUDY", unknown_var_update)
+        with pytest.raises(ValidationError, match="masked PHI sentinel"):
+            validator.validate_record("STUDY", masked_phi_update)
+        with pytest.raises(ValidationError, match="integer"):
+            validator.validate_batch("STUDY", [bad_type_update], collect_errors=False)
+        report = validator.validate_batch(
+            "STUDY",
+            [bad_type_update, unknown_var_update, masked_phi_update],
+            collect_errors=True,
+        )
+        sdk.get_variables.assert_called_once_with(study_key="STUDY")
+
+    assert not report.is_valid
+    assert [e.rule_id for e in report.errors] == ["invalid_type", "unknown_variable", "masked_phi"]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_schema_validator_cold_cache_empty_study_refreshes_only_once_for_formless_updates(
+    async_mode: bool,
+) -> None:
+    """A cold-cache study with zero forms still refreshes only once for formless updates."""
+    sdk = MagicMock()
+    if async_mode:
+        sdk.get_variables = AsyncMock(return_value=[])
+        validator = AsyncSchemaValidator(sdk)  # type: ignore[assignment]
+        asyncio.run(validator.validate_record("EMPTY_STUDY", {"recordId": 1, "data": {"AGE": 10}}))
+        asyncio.run(validator.validate_record("EMPTY_STUDY", {"recordId": 2, "data": {"AGE": 20}}))
+        sdk.get_variables.assert_awaited_once_with(study_key="EMPTY_STUDY")
+    else:
+        sdk.get_variables.return_value = []
+        validator = SchemaValidator(sdk)  # type: ignore[assignment]
+        validator.validate_record("EMPTY_STUDY", {"recordId": 1, "data": {"AGE": 10}})
+        validator.validate_record("EMPTY_STUDY", {"recordId": 2, "data": {"AGE": 20}})
+        sdk.get_variables.assert_called_once_with(study_key="EMPTY_STUDY")

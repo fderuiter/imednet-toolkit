@@ -217,7 +217,7 @@ def _add_streaming_export_args(
         default=None,
         help=(
             (
-                "Target CDISC SDTM domain code (e.g. AE, DM, VS, LB, CM, EX, MH, DV, DD); "
+                "Target CDISC SDTM domain code (e.g. AE, DM, VS, LB, CM, EX, MH, DV, DE, DD); "
                 "implies --as-sdtm."
             )
             if allow_sdtm_and_naming

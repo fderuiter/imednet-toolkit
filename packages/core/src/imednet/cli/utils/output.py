@@ -20,8 +20,6 @@ from datetime import date, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
-
 from .terminal import (
     is_machine_output_mode,
     supports_ansi_color,
@@ -30,6 +28,16 @@ from .terminal import (
 
 if TYPE_CHECKING:
     from imednet.utils.job_poller import JobStatusEvent
+
+
+def _is_pydantic_model(obj: Any) -> bool:
+    """Return True when *obj* is a Pydantic ``BaseModel`` without eagerly importing ``pydantic``."""
+    pydantic_mod = sys.modules.get("pydantic")
+    if pydantic_mod is None:
+        return False
+    base_model = getattr(pydantic_mod, "BaseModel", None)
+    return isinstance(base_model, type) and isinstance(obj, base_model)
+
 
 _ANSI_COLORS = {
     "green": "\033[32m",
@@ -875,7 +883,7 @@ def _dump_csv_row(item: Any, fields: list[str] | None = None) -> dict[str, Any]:
         if isinstance(item, dict):
             return {k: item.get(k) for k in fields}
         return {k: getattr(item, k, None) for k in fields}
-    if isinstance(item, BaseModel):
+    if _is_pydantic_model(item):
         try:
             row: dict[str, Any] = item.model_dump(by_alias=True, warnings=False)
         except TypeError:
@@ -990,7 +998,7 @@ def display_list(
         data_list = [_project_item_to_row(item, field_keys, explicit_fields=True) for item in items]
     else:
         first = items[0]
-        if isinstance(first, BaseModel):
+        if _is_pydantic_model(first):
             data_list = [item.model_dump(warnings=False) for item in items]
         elif hasattr(first, "model_dump"):
             data_list = [item.model_dump() for item in items]
@@ -1110,7 +1118,7 @@ def print_error(
 
 def _json_default(value: Any) -> Any:
     """Serialize model/date/enum values without lossy string fallbacks."""
-    if isinstance(value, BaseModel):
+    if _is_pydantic_model(value):
         return value.model_dump(mode="json", by_alias=True, warnings=False)
     if isinstance(value, (date, datetime)):
         return value.isoformat()

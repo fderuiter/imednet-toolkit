@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import functools
 import logging
+import warnings
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -25,6 +26,7 @@ from imednet.spi.models import (
     Record,
     StudyConfiguration,
     SubjectLevelAnalysis,
+    classify_dd_domain_fields,
 )
 from imednet.spi.utils import (
     evaluate_expression,
@@ -34,11 +36,10 @@ from imednet.spi.utils import (
 
 logger = logging.getLogger(__name__)
 
-_DOMAIN_MODEL_MAP = {
+_DOMAIN_MODEL_MAP: dict[str, type[BaseModel]] = {
     "AE": AdverseEvent,
     "PD": ProtocolDeviation,
     "DV": ProtocolDeviation,
-    "DD": DeviceDeficiency,
     "DE": DeviceDeficiency,
     "ADSL": SubjectLevelAnalysis,
     "ADAE": AnalysisAdverseEvent,
@@ -209,7 +210,7 @@ def _group_mappings_by_domain_and_form(
     grouped: dict[str, dict[str, list[MappingRule]]] = {}
     for rule in study_configuration.mappings:
         domain_key = rule.domain.upper()
-        if domain_key not in _DOMAIN_MODEL_MAP:
+        if domain_key not in _DOMAIN_MODEL_MAP and domain_key != "DD":
             continue
         grouped.setdefault(domain_key, {}).setdefault(rule.source_form_key, []).append(rule)
     return grouped
@@ -296,6 +297,7 @@ def extract_canonical_records(
 
     result = ExtractionResult()
     grouped_mappings = _group_mappings_by_domain_and_form(study_configuration)
+    warned_legacy_dd = False
 
     # Subject-centric processing: group records by subject, sort chronologically
     subject_records: dict[str, list[Record]] = collections.defaultdict(list)
@@ -362,7 +364,24 @@ def extract_canonical_records(
                 if domain == "ADSL":
                     continue
 
-                model_type = _DOMAIN_MODEL_MAP[domain]
+                if domain == "DD":
+                    dd_classification = classify_dd_domain_fields(
+                        (*(rule.target_field for rule in rules), *payload.keys())
+                    )
+                    if dd_classification == "findings":
+                        continue
+                    if dd_classification == "legacy_device" and not warned_legacy_dd:
+                        warnings.warn(
+                            "Mapping legacy Device Deficiency fields under domain 'DD' in "
+                            "extract_canonical_records is deprecated; use CDISC SDTM domain 'DE' "
+                            "(Device Events) instead. 'DD' is reserved for Findings Death Details.",
+                            DeprecationWarning,
+                            stacklevel=2,
+                        )
+                        warned_legacy_dd = True
+                    model_type: type[BaseModel] = DeviceDeficiency
+                else:
+                    model_type = _DOMAIN_MODEL_MAP[domain]
                 try:
                     model_instance = model_type(**payload)
                 except ValidationError as exc:
@@ -378,15 +397,15 @@ def extract_canonical_records(
                     continue
 
                 if domain == "AE":
-                    result.adverse_events.append(model_instance)
+                    result.adverse_events.append(cast(AdverseEvent, model_instance))
                 elif domain in ("PD", "DV"):
-                    result.protocol_deviations.append(model_instance)
+                    result.protocol_deviations.append(cast(ProtocolDeviation, model_instance))
                 elif domain in ("DD", "DE"):
-                    result.device_deficiencies.append(model_instance)
+                    result.device_deficiencies.append(cast(DeviceDeficiency, model_instance))
                 elif domain == "ADAE":
-                    result.adae_records.append(model_instance)
+                    result.adae_records.append(cast(AnalysisAdverseEvent, model_instance))
                 elif domain == "ADLB":
-                    result.adlb_records.append(model_instance)
+                    result.adlb_records.append(cast(AnalysisLabResult, model_instance))
 
         if has_adsl_rules:
             try:
