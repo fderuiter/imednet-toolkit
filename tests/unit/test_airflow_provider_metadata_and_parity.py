@@ -250,6 +250,98 @@ def test_hook_get_base_url_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ImednetHook("missing_conn").get_base_url() == "https://edc.prod.imednetapi.com"
 
 
+def test_hook_task_sdk_connection_malformed_and_non_object_extra_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real Airflow Task SDK Connection fails fast on malformed or non-object extra JSON."""
+    from airflow.sdk import Connection
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    secret_val = "sdk-conn-inline-secret-555"  # pragma: allowlist secret
+    malformed_conn = Connection(
+        conn_id="imednet_staging",
+        conn_type="imednet",
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra=(
+            f'{{"base_url": "https://staging.example.com", '
+            f'"simulation_mode": true, "api_key": "{secret_val}",}}'
+        ),
+    )
+    monkeypatch.setattr(
+        ImednetHook,
+        "_get_airflow_connection",
+        classmethod(lambda cls, cid: malformed_conn),
+    )
+
+    hook = ImednetHook("imednet_staging")
+    with pytest.raises(AirflowException) as conn_exc:
+        hook.get_conn()
+    assert "Malformed Airflow connection extra JSON" in str(conn_exc.value)
+    assert secret_val not in str(conn_exc.value)
+
+    with pytest.raises(AirflowException) as url_exc:
+        hook.get_base_url()
+    assert "Malformed Airflow connection extra JSON" in str(url_exc.value)
+    assert secret_val not in str(url_exc.value)
+
+    ok, msg = hook.test_connection()
+    assert ok is False
+    assert "Malformed Airflow connection extra JSON" in msg
+    assert secret_val not in msg
+
+    list_conn = Connection(
+        conn_id="imednet_list",
+        conn_type="imednet",
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra='["not", "an", "object"]',
+    )
+    monkeypatch.setattr(
+        ImednetHook,
+        "_get_airflow_connection",
+        classmethod(lambda cls, cid: list_conn),
+    )
+    with pytest.raises(AirflowException, match="expected a JSON object, got list"):
+        ImednetHook("imednet_list").get_conn()
+    with pytest.raises(AirflowException, match="expected a JSON object, got list"):
+        ImednetHook("imednet_list").get_base_url()
+
+    neo4j_conn = Connection(
+        conn_id="neo4j_prod",
+        conn_type="generic",
+        host="neo4j.internal",
+        port=7687,
+        login="neo4j",
+        password="neo4j-secret",  # pragma: allowlist secret
+        extra='{"encrypted": true, "database": "clinical",}',
+    )
+    monkeypatch.setattr(
+        ImednetHook,
+        "_get_airflow_connection",
+        classmethod(lambda cls, cid: neo4j_conn),
+    )
+    with pytest.raises(AirflowException, match="Malformed Airflow connection extra JSON"):
+        ImednetHook.resolve_destination_connection("neo4j_prod", "neo4j")
+
+    empty_extra_conn = Connection(
+        conn_id="imednet_empty",
+        conn_type="imednet",
+        host="edc-staging.example.org",
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra="   ",
+    )
+    monkeypatch.setattr(
+        ImednetHook,
+        "_get_airflow_connection",
+        classmethod(lambda cls, cid: empty_extra_conn),
+    )
+    assert ImednetHook("imednet_empty").get_base_url() == "https://edc-staging.example.org"
+
+
 def test_hook_get_async_conn_uses_aget_connection_and_thread_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

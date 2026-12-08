@@ -176,7 +176,7 @@ def test_export_operator_rejects_unknown_export_callable(monkeypatch):
 
 
 def test_imednet_hook_non_dict_extras(monkeypatch):
-    """Test that imednet hook non dict extras."""
+    """Test that imednet hook rejects non-dict and malformed extras."""
     _setup_airflow(monkeypatch)
 
     conn = MagicMock()
@@ -192,12 +192,16 @@ def test_imednet_hook_non_dict_extras(monkeypatch):
         classmethod(lambda cls, cid: conn),
     )
 
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
     from apache_airflow_providers_imednet.hooks import ImednetHook
 
     hook = ImednetHook()
-    sdk = hook.get_sdk_client()
+    with pytest.raises(AirflowException, match="Malformed Airflow connection extra JSON"):
+        hook.get_sdk_client()
 
-    assert sdk.auth.get_headers() == {"x-api-key": "KEY", "x-imn-security-key": "SEC"}
+    conn.extra_dejson = ["not", "a", "dict"]
+    with pytest.raises(AirflowException, match="expected a JSON object, got list"):
+        hook.get_sdk_client()
 
 
 def test_imednet_hook_get_extra_json_fallback(monkeypatch):
@@ -236,17 +240,141 @@ def test_imednet_hook_get_extra_json_fallback(monkeypatch):
 
 
 def test_imednet_hook_extra_json_string_fallback(monkeypatch):
-    """Test that imednet hook extra json string fallback."""
+    """Test that imednet hook falls back to conn.extra when get_extra is empty and fails on invalid JSON."""
     _setup_airflow(monkeypatch)
 
     conn = MagicMock()
     conn.login = None
     conn.password = None
     conn.extra_dejson = None
-    conn.get_extra = MagicMock(return_value="not-json")
+    conn.get_extra = MagicMock(return_value="   ")
     conn.extra = (
         '{"api_key":"EXTRA_FIELD_KEY","security_key":"EXTRA_FIELD_SEC","base_url":"https://extra"}'
     )
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    hook = ImednetHook()
+    sdk = hook.get_sdk_client()
+
+    assert sdk.auth.get_headers() == {
+        "x-api-key": "EXTRA_FIELD_KEY",
+        "x-imn-security-key": "EXTRA_FIELD_SEC",
+    }
+    assert sdk._client.base_url == "https://extra"
+    conn.get_extra.assert_called_once_with()
+
+    conn.get_extra = MagicMock(return_value="not-json")
+    with pytest.raises(AirflowException, match="Malformed Airflow connection extra JSON"):
+        hook.get_sdk_client()
+    conn.get_extra.assert_called_once_with()
+
+
+@pytest.mark.parametrize("source", ["extra", "get_extra", "extra_with_empty_dejson"])
+def test_imednet_hook_malformed_extra_json_fails_fast_without_leaking_secrets(monkeypatch, source):
+    """Test that trailing-comma extra JSON fails fast and never leaks raw secret payloads."""
+    _setup_airflow(monkeypatch)
+
+    secret_val = "super-secret-inline-key-98765"  # pragma: allowlist secret
+    malformed = f'{{"base_url": "https://staging.example.com", "api_key": "{secret_val}",}}'
+
+    conn = MagicMock()
+    conn.login = "LOGIN_KEY"
+    conn.password = "LOGIN_SEC"  # pragma: allowlist secret
+    conn.extra_dejson = {} if source == "extra_with_empty_dejson" else None
+    if source == "get_extra":
+        conn.get_extra = MagicMock(return_value=malformed)
+        conn.extra = None
+    else:
+        conn.get_extra = MagicMock(return_value=None)
+        conn.extra = malformed
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    hook = ImednetHook()
+    with pytest.raises(AirflowException) as exc_info:
+        hook.get_sdk_client()
+
+    msg = str(exc_info.value)
+    assert "Malformed Airflow connection extra JSON" in msg
+    assert "line 1" in msg
+    assert "column" in msg
+    assert secret_val not in msg
+    assert "staging.example.com" not in msg
+
+
+@pytest.mark.parametrize(
+    ("raw_json", "expected_type"),
+    [
+        ('["a", "b"]', "list"),
+        ('"just-a-string"', "str"),
+        ("123", "int"),
+        ("true", "bool"),
+    ],
+)
+def test_imednet_hook_non_object_extra_json_fails_fast(monkeypatch, raw_json, expected_type):
+    """Test that valid JSON decoding to non-object types raises AirflowException."""
+    _setup_airflow(monkeypatch)
+
+    conn = MagicMock()
+    conn.login = "KEY"
+    conn.password = "SEC"
+    conn.extra_dejson = {}
+    conn.get_extra = MagicMock(return_value=None)
+    conn.extra = raw_json
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    hook = ImednetHook()
+    with pytest.raises(
+        AirflowException,
+        match=f"expected a JSON object, got {expected_type}",
+    ):
+        hook.get_sdk_client()
+
+
+@pytest.mark.parametrize("empty_value", [None, "", "   \n\t  "])
+def test_imednet_hook_empty_and_whitespace_extras_allowed(monkeypatch, empty_value):
+    """Test that None, empty, and whitespace-only extra strings are treated as empty extras."""
+    _setup_airflow(monkeypatch)
+
+    conn = MagicMock()
+    conn.login = "KEY"
+    conn.password = "SEC"
+    conn.host = "edc-staging.example.com"
+    conn.port = None
+    conn.schema = None
+    conn.conn_type = "imednet"
+    conn.extra_dejson = {}
+    conn.get_extra = MagicMock(return_value=empty_value)
+    conn.extra = empty_value
 
     import airflow.sdk.bases.hook as hooks_base
 
@@ -260,13 +388,98 @@ def test_imednet_hook_extra_json_string_fallback(monkeypatch):
 
     hook = ImednetHook()
     sdk = hook.get_sdk_client()
+    assert sdk.auth.get_headers() == {"x-api-key": "KEY", "x-imn-security-key": "SEC"}
+    assert sdk._client.base_url == "https://edc-staging.example.com"
 
-    assert sdk.auth.get_headers() == {
-        "x-api-key": "EXTRA_FIELD_KEY",
-        "x-imn-security-key": "EXTRA_FIELD_SEC",
-    }
-    assert sdk._client.base_url == "https://extra"
-    conn.get_extra.assert_called_once_with()
+
+def test_imednet_hook_get_base_url_propagates_malformed_extra_json(monkeypatch):
+    """Test that get_base_url propagates malformed extra JSON instead of falling back to prod."""
+    _setup_airflow(monkeypatch)
+
+    conn = MagicMock()
+    conn.host = None
+    conn.extra_dejson = {}
+    conn.get_extra = MagicMock(return_value=None)
+    conn.extra = '{"base_url": "https://staging.example.com",}'
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    hook = ImednetHook()
+    with pytest.raises(AirflowException, match="Malformed Airflow connection extra JSON"):
+        hook.get_base_url()
+
+
+def test_imednet_hook_test_connection_fails_fast_on_malformed_extra_json(monkeypatch):
+    """Test that test_connection returns failure without hitting prod or leaking secrets."""
+    _setup_airflow(monkeypatch)
+
+    secret_val = "secret-in-broken-json-12345"  # pragma: allowlist secret
+    conn = MagicMock()
+    conn.login = "KEY"
+    conn.password = "SEC"
+    conn.extra_dejson = {}
+    conn.get_extra = MagicMock(return_value=None)
+    conn.extra = f'{{"base_url": "https://staging.example.com", "api_key": "{secret_val}",}}'
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    import apache_airflow_providers_imednet.hooks as hooks_mod
+
+    sdk_spy = MagicMock(side_effect=AssertionError("ImednetSDK must not be instantiated"))
+    monkeypatch.setattr(hooks_mod, "ImednetSDK", sdk_spy)
+
+    hook = hooks_mod.ImednetHook()
+    ok, message = hook.test_connection()
+
+    assert ok is False
+    assert "Malformed Airflow connection extra JSON" in message
+    assert secret_val not in message
+    sdk_spy.assert_not_called()
+
+
+def test_resolve_destination_connection_fails_fast_on_malformed_neo4j_extra_json(monkeypatch):
+    """Test that malformed Neo4j extra JSON fails fast instead of silently downgrading TLS."""
+    _setup_airflow(monkeypatch)
+
+    conn = MagicMock()
+    conn.host = "neo4j.internal"
+    conn.port = 7687
+    conn.conn_type = "generic"
+    conn.login = "neo4j"
+    conn.password = "neo4j-pass"  # pragma: allowlist secret
+    conn.schema = None
+    conn.extra_dejson = {}
+    conn.get_extra = MagicMock(return_value=None)
+    conn.extra = '{"encrypted": true, "database": "clinical",}'
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    with pytest.raises(AirflowException, match="Malformed Airflow connection extra JSON"):
+        ImednetHook.resolve_destination_connection("neo4j_conn", "neo4j")
 
 
 def test_imednet_hook_non_string_login(monkeypatch):
