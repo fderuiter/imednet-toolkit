@@ -7,7 +7,8 @@ import asyncio
 import os
 import sys
 
-from imednet import AsyncImednetSDK, load_config
+from imednet import AsyncImednetSDK
+from imednet.errors import ConfigurationError
 from imednet.utils import configure_json_logging
 
 """Async quick start example using environment variables for authentication.
@@ -34,24 +35,18 @@ async def main() -> None:
     configure_json_logging()
 
     try:
-        cfg = load_config()
-    except ValueError as e:
+        async with AsyncImednetSDK() as sdk:
+            studies = [s async for s in sdk.studies.list()]
+            print(studies)
+
+            job_study = os.getenv("IMEDNET_JOB_STUDY_KEY")
+            batch_id = os.getenv("IMEDNET_BATCH_ID")
+            if job_study and batch_id:
+                status = await sdk.poll_job(job_study, batch_id, interval=2, timeout=60)
+                print(status)
+    except ConfigurationError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-
-    async with AsyncImednetSDK(
-        api_key=cfg.api_key,
-        security_key=cfg.security_key,
-        base_url=cfg.base_url,
-    ) as sdk:
-        studies = [s async for s in sdk.studies.list()]
-        print(studies)
-
-        job_study = os.getenv("IMEDNET_JOB_STUDY_KEY")
-        batch_id = os.getenv("IMEDNET_BATCH_ID")
-        if job_study and batch_id:
-            status = await sdk.poll_job(job_study, batch_id, interval=2, timeout=60)
-            print(status)
 
 
 if __name__ == "__main__":
