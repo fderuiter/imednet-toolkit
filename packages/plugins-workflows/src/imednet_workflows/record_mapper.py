@@ -1558,8 +1558,8 @@ class RecordMapper:
             label_map = {
                 v.variable_name: v.label for v in (form.variables or []) if v.variable_name
             }
-            form_models[form.form_id] = self._build_record_model(var_keys, label_map)  # type: ignore
-            form_label_maps[form.form_id] = label_map  # type: ignore
+            form_models[form.form_id] = self._build_record_model(var_keys, label_map)
+            form_label_maps[form.form_id] = label_map
 
         extra_filters: dict[str, Any] = {}
         if form_whitelist is not None:
@@ -1645,7 +1645,7 @@ class RecordMapper:
                 continue
 
             model = form_models[rec.form_id]
-            label_map = form_label_maps[rec.form_id]  # type: ignore
+            label_map = form_label_maps[rec.form_id]
 
             try:
                 parsed_data = self._parse_record(
@@ -2737,7 +2737,7 @@ class AsyncRecordMapper(RecordMapper):
         for df in frames:
             yield df
 
-    async def dataframe(  # type: ignore[override]
+    async def dataframe(
         self,
         study_key: str,
         visit_key: str | None = None,
@@ -2874,7 +2874,7 @@ class AsyncRecordMapper(RecordMapper):
         for df in frames:
             yield df
 
-    async def sdtm_dataframe(  # type: ignore[override]
+    async def sdtm_dataframe(
         self,
         study_key: str,
         domain: str,

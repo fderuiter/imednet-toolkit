@@ -17,6 +17,7 @@ Environment variables
    # export IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
    # export IMEDNET_JOB_STUDY_KEY="your_study_key"
    # export IMEDNET_BATCH_ID="your_batch_id"
+
 Description
 -----------
 

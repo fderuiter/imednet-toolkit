@@ -1859,9 +1859,36 @@ def _mock_print(*args, **kwargs):
 
 _print_patcher = patch.object(builtins, "print", side_effect=_mock_print)
 _print_patcher.start()
+
+from imednet.utils import json_logging as _imednet_json_logging
+
+_original_configure_json_logging = _imednet_json_logging.configure_json_logging
+
+
+def _doctest_configure_json_logging(level: int = logging.INFO) -> None:
+    _original_configure_json_logging(level=level)
+    for _handler in logging.getLogger().handlers:
+        if isinstance(_handler, logging.StreamHandler) and _handler.stream is sys.stdout:
+            _handler.setStream(sys.stderr)
+
+
+_json_logging_patchers = [
+    patch(
+        "imednet.utils.json_logging.configure_json_logging",
+        side_effect=_doctest_configure_json_logging,
+    ),
+    patch(
+        "imednet.utils.configure_json_logging",
+        side_effect=_doctest_configure_json_logging,
+    ),
+]
+for _patcher in _json_logging_patchers:
+    _patcher.start()
 """
 
 doctest_global_cleanup = """
+for _patcher in _json_logging_patchers:
+    _patcher.stop()
 _mongo_client_patcher.stop()
 _neo4j_driver_patcher.stop()
 _snowflake_connect_patcher.stop()
