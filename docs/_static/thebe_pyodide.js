@@ -736,7 +736,10 @@ finally:
     const launchTitle = detail
       ? `Pyodide (WebAssembly): failed (${detail}) — click to retry`
       : "Pyodide (WebAssembly): failed — click to retry";
-    updateLaunchButtons("failed", launchTitle);
+    const launchFailureAnnouncement = detail
+      ? `Pyodide runtime failed to initialize: ${detail}. Activate the launch button to retry.`
+      : "Pyodide runtime failed to initialize. Activate the launch button to retry.";
+    updateLaunchButtons("failed", launchTitle, launchFailureAnnouncement);
 
     const cellFailureText = detail
       ? `Runtime initialization failed: ${detail}. Click the Pyodide button above to retry.`
@@ -760,7 +763,11 @@ finally:
     pyodideFailureMessage = "";
     clearRuntimeFailureStatuses("Initializing runtime...");
     setCellRunButtonsDisabled(true);
-    updateLaunchButtons("loading", "Pyodide (WebAssembly): loading");
+    updateLaunchButtons(
+      "loading",
+      "Pyodide (WebAssembly): loading",
+      "Pyodide runtime is loading. Please wait."
+    );
 
     const config = getConfig();
 
@@ -779,7 +786,11 @@ finally:
             pyodideFailureMessage = "";
             clearRuntimeFailureStatuses("");
             setCellRunButtonsDisabled(false);
-            updateLaunchButtons("ready", "Pyodide (WebAssembly): ready");
+            updateLaunchButtons(
+              "ready",
+              "Pyodide (WebAssembly): ready",
+              "Pyodide runtime is ready. Interactive code cells can now be run."
+            );
             trigger("status", { status: "ready", message: data.message });
           } else {
             handleRuntimeFailure(data.message);
@@ -877,7 +888,11 @@ await micropip.install("${wheelUrl}", deps=False)
     pyodideFailureMessage = "";
     clearRuntimeFailureStatuses("");
     setCellRunButtonsDisabled(false);
-    updateLaunchButtons("ready", "Pyodide (WebAssembly): ready");
+    updateLaunchButtons(
+      "ready",
+      "Pyodide (WebAssembly): ready",
+      "Pyodide runtime is ready. Interactive code cells can now be run."
+    );
     trigger("status", { status: "ready", message: "Pyodide runtime initialized (main thread)" });
   }
 
@@ -1080,7 +1095,85 @@ finally:
     }
   }
 
-  function updateLaunchButtons(status, text) {
+  function getLaunchStatusAnnouncement(status, detailText) {
+    if (status === "loading") {
+      return "Pyodide runtime is loading. Please wait.";
+    }
+    if (status === "ready") {
+      return "Pyodide runtime is ready. Interactive code cells can now be run.";
+    }
+    if (status === "failed") {
+      return detailText || "Pyodide runtime failed to initialize. Activate the launch button to retry.";
+    }
+    return detailText || "";
+  }
+
+  function ensureLaunchStatusRegion(btn) {
+    if (!btn) return null;
+
+    const nextSibling = btn.nextElementSibling || null;
+    if (
+      nextSibling &&
+      nextSibling.classList &&
+      typeof nextSibling.classList.contains === "function" &&
+      nextSibling.classList.contains("pyodide-launch-status")
+    ) {
+      return nextSibling;
+    }
+
+    const parent = btn.parentNode || null;
+    if (parent && parent.children && typeof parent.children.length === "number") {
+      const siblings = Array.from(parent.children);
+      const idx = siblings.indexOf(btn);
+      if (idx !== -1) {
+        const candidate = siblings[idx + 1];
+        if (
+          candidate &&
+          candidate.classList &&
+          typeof candidate.classList.contains === "function" &&
+          candidate.classList.contains("pyodide-launch-status")
+        ) {
+          return candidate;
+        }
+      }
+    }
+
+    if (btn._pyodideStatusEl) {
+      return btn._pyodideStatusEl;
+    }
+
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return null;
+    }
+
+    const statusEl = document.createElement("span");
+    statusEl.className = "pyodide-launch-status";
+    if (typeof statusEl.setAttribute === "function") {
+      statusEl.setAttribute("role", "status");
+      statusEl.setAttribute("aria-live", "polite");
+      statusEl.setAttribute("aria-atomic", "true");
+    }
+
+    if (parent) {
+      if (typeof parent.insertBefore === "function") {
+        parent.insertBefore(statusEl, nextSibling);
+      } else if (typeof parent.appendChild === "function") {
+        parent.appendChild(statusEl);
+      }
+    } else if (document.body && typeof document.body.appendChild === "function") {
+      document.body.appendChild(statusEl);
+    }
+
+    btn._pyodideStatusEl = statusEl;
+    return statusEl;
+  }
+
+  function updateLaunchButtons(status, text, announcement) {
+    const liveMessage =
+      typeof announcement === "string" && announcement.length > 0
+        ? announcement
+        : getLaunchStatusAnnouncement(status, text);
+
     document
       .querySelectorAll(".thebe-launch-button, .pyodide-launch-button")
       .forEach((btn) => {
@@ -1105,7 +1198,84 @@ finally:
         statusSpan.textContent = status === "failed" ? "failed — click to retry" : status;
         target.appendChild(msgSpan);
         target.appendChild(statusSpan);
+
+        const statusRegion = ensureLaunchStatusRegion(btn);
+        if (statusRegion) {
+          statusRegion.textContent = liveMessage;
+        }
       });
+  }
+
+  function cleanHeadingText(rawText) {
+    return String(rawText || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/\s*[\u00B6#]+$/g, "")
+      .trim();
+  }
+
+  function findHeadingInSection(section) {
+    if (!section) return "";
+    let heading = null;
+    if (section.children && typeof section.children.length === "number") {
+      heading = Array.from(section.children).find(
+        (child) => child && /^H[1-6]$/i.test(String(child.tagName || ""))
+      );
+    }
+    if (!heading && typeof section.querySelector === "function") {
+      heading = section.querySelector("h1, h2, h3, h4, h5, h6");
+    }
+    if (!heading) return "";
+
+    if (typeof heading.cloneNode === "function" && typeof heading.querySelectorAll === "function") {
+      try {
+        const clone = heading.cloneNode(true);
+        if (clone && typeof clone.querySelectorAll === "function") {
+          clone.querySelectorAll(".headerlink").forEach((link) => {
+            if (typeof link.remove === "function") {
+              link.remove();
+            } else if (link.parentNode && typeof link.parentNode.removeChild === "function") {
+              link.parentNode.removeChild(link);
+            }
+          });
+          const cleanedClone = cleanHeadingText(clone.textContent);
+          if (cleanedClone) return cleanedClone;
+        }
+      } catch (_cloneErr) {
+        // Fall back to direct heading textContent
+      }
+    }
+
+    return cleanHeadingText(heading.textContent);
+  }
+
+  function getEnclosingSectionHeading(block) {
+    if (!block) return "";
+    let section = null;
+    if (typeof block.closest === "function") {
+      section = block.closest("section, .section");
+    } else {
+      let cursor = block.parentNode;
+      while (cursor) {
+        const tag = String(cursor.tagName || "").toUpperCase();
+        const isSectionClass =
+          cursor.classList &&
+          typeof cursor.classList.contains === "function" &&
+          cursor.classList.contains("section");
+        if (tag === "SECTION" || isSectionClass) {
+          section = cursor;
+          break;
+        }
+        cursor = cursor.parentNode;
+      }
+    }
+    return findHeadingInSection(section);
+  }
+
+  function buildCellEditorLabel(block, cellNumber) {
+    const baseLabel = `Python interactive code cell ${cellNumber}`;
+    const heading = getEnclosingSectionHeading(block);
+    return heading ? `${baseLabel}: ${heading}` : baseLabel;
   }
 
   function measureElementHeight(el) {
@@ -1154,7 +1324,7 @@ finally:
       textarea.className = "thebe-editor";
       textarea.value = originalCode;
       textarea.spellcheck = false;
-      textarea.setAttribute("aria-label", "Python interactive code cell");
+      textarea.setAttribute("aria-label", buildCellEditorLabel(block, index + 1));
 
       // Size rows to full code length so tall blocks do not collapse
       const lineCount = (originalCode.match(/\n/g) || []).length + 1;
@@ -1169,7 +1339,7 @@ finally:
       const runBtn = document.createElement("button");
       runBtn.type = "button";
       runBtn.className = "thebelab-button thebelab-run-button";
-      runBtn.innerHTML = "&#9654; Run";
+      runBtn.innerHTML = '<span aria-hidden="true">&#9654;</span> Run';
       runBtn.disabled = !pyodideReady;
       const initialRuntimeStatus = getRunButtonStatus();
       if (runBtn.dataset) {
@@ -1253,7 +1423,7 @@ finally:
         if (runBtn.dataset) {
           runBtn.dataset.runtimeStatus = "loading";
         }
-        runBtn.innerHTML = '<span class="thebe-spin">&#8635;</span> Running...';
+        runBtn.innerHTML = '<span class="thebe-spin" aria-hidden="true">&#8635;</span> Running...';
         if (cellStatus.dataset) {
           delete cellStatus.dataset.runtimeFailure;
         }
@@ -1261,7 +1431,7 @@ finally:
 
         executeCode(code, (res) => {
           runBtn.disabled = false;
-          runBtn.innerHTML = "&#9654; Run";
+          runBtn.innerHTML = '<span aria-hidden="true">&#9654;</span> Run';
           if (
             res.error !== undefined && res.error !== null
               ? Boolean(res.error)
