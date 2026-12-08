@@ -3132,6 +3132,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     t_assign_parser.add_argument(
         "--item-id",
         dest="item_id_flag",
+        metavar="ITEM_ID",
         default=None,
         action=UniqueStoreAction,
         help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
@@ -3146,6 +3147,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         "-a",
         "--assignee",
         dest="assignee_flag",
+        metavar="ASSIGNEE",
         default=None,
         action=UniqueStoreAction,
         help="Reviewer user ID to assign ownership to.",
@@ -3274,6 +3276,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     t_annotate_parser.add_argument(
         "--item-id",
         dest="item_id_flag",
+        metavar="ITEM_ID",
         default=None,
         action=UniqueStoreAction,
         help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
@@ -3288,6 +3291,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         "-c",
         "--comment",
         dest="comment_flag",
+        metavar="COMMENT",
         default=None,
         action=UniqueStoreAction,
         help="Reviewer note scrubbed for PHI and appended to item annotations.",
@@ -3395,6 +3399,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     t_resolve_parser.add_argument(
         "--item-id",
         dest="item_id_flag",
+        metavar="ITEM_ID",
         default=None,
         action=UniqueStoreAction,
         help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
@@ -3499,6 +3504,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     t_history_parser.add_argument(
         "--item-id",
         dest="item_id_flag",
+        metavar="ITEM_ID",
         default=None,
         action=UniqueStoreAction,
         help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
@@ -3845,6 +3851,7 @@ def setup_subject_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         "--subject-key",
         "--subject",
         dest="subject_key_flag",
+        metavar="SUBJECT_KEY",
         default=None,
         action=UniqueStoreAction,
         help="The key identifying the subject.",

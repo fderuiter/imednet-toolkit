@@ -2084,16 +2084,22 @@ class _SnowflakeSinkCoreMixin:
         finally:
             cur.close()
 
-    @staticmethod
+    _SDTM_DELETE_MAX_PARAMS = 500
+
+    @classmethod
     def _delete_sdtm_entries_on_cursor(
+        cls,
         cur: Any,
         target_table: str,
         sdtm_entries: Sequence[dict[str, Any]],
         *,
         only_when_record_id_null: bool = False,
     ) -> int:
-        deleted = 0
-        null_guard = ' AND "RECORD_ID" IS NULL' if only_when_record_id_null else ""
+        unsequenced_seen: dict[tuple[Any, str], set[Any]] = {}
+        unsequenced: dict[tuple[Any, str], list[Any]] = {}
+        sequenced_seen: dict[tuple[Any, str, str], dict[Any, set[int]]] = {}
+        sequenced: dict[tuple[Any, str, str], dict[Any, list[int]]] = {}
+
         for entry in sdtm_entries:
             st_id = entry.get("study_id")
             dom = str(entry.get("domain") or "").strip().upper()
@@ -2103,21 +2109,99 @@ class _SnowflakeSinkCoreMixin:
             if not st_id or not dom or not usubj:
                 continue
             if dom == "DM" or seq_col is None:
-                cur.execute(
-                    f"DELETE FROM {target_table} "  # noqa: S608
-                    f'WHERE "STUDYID" = %s AND "DOMAIN" = %s AND "USUBJID" = %s{null_guard}',
-                    [st_id, dom, usubj],
-                )  # nosem
-                deleted += 1
+                u_group = (st_id, dom)
+                seen_subjects = unsequenced_seen.setdefault(u_group, set())
+                if usubj not in seen_subjects:
+                    seen_subjects.add(usubj)
+                    unsequenced.setdefault(u_group, []).append(usubj)
             elif seq_val is not None and _IDENTIFIER_PATTERN.match(str(seq_col)):
-                q_seq = _quote_identifier(str(seq_col).upper())
+                s_group = (st_id, dom, str(seq_col).upper())
+                seq_int = int(seq_val)
+                seen_by_subj = sequenced_seen.setdefault(s_group, {})
+                seen_seqs = seen_by_subj.setdefault(usubj, set())
+                if seq_int not in seen_seqs:
+                    seen_seqs.add(seq_int)
+                    sequenced.setdefault(s_group, {}).setdefault(usubj, []).append(seq_int)
+
+        if not unsequenced and not sequenced:
+            return 0
+
+        max_params = cls._SDTM_DELETE_MAX_PARAMS
+        max_body_params = max(2, max_params - 2)
+        max_seqs_per_entry = max(1, max_body_params - 1)
+        null_guard = ' AND "RECORD_ID" IS NULL' if only_when_record_id_null else ""
+        deleted = 0
+
+        for (st_id, dom), usubjids in unsequenced.items():
+            for start in range(0, len(usubjids), max_body_params):
+                u_chunk = usubjids[start : start + max_body_params]
+                placeholders = ", ".join(["%s"] * len(u_chunk))
                 cur.execute(
                     f"DELETE FROM {target_table} "  # noqa: S608
                     f'WHERE "STUDYID" = %s AND "DOMAIN" = %s '
-                    f'AND "USUBJID" = %s AND {q_seq} = %s{null_guard}',
-                    [st_id, dom, usubj, int(seq_val)],
+                    f'AND "USUBJID" IN ({placeholders}){null_guard}',
+                    [st_id, dom, *u_chunk],
                 )  # nosem
-                deleted += 1
+                deleted += len(u_chunk)
+
+        for (st_id, dom, seq_col_upper), by_usubjid in sequenced.items():
+            q_seq = _quote_identifier(seq_col_upper)
+            by_seq: dict[int, list[Any]] = {}
+            for usubj_val, seq_vals in by_usubjid.items():
+                for seq_int in seq_vals:
+                    by_seq.setdefault(seq_int, []).append(usubj_val)
+            if len(by_seq) < len(by_usubjid):
+                grouped_items: list[tuple[Any, list[Any]]] = list(by_seq.items())
+                q_lhs, q_rhs = q_seq, '"USUBJID"'
+            else:
+                grouped_items = list(by_usubjid.items())
+                q_lhs, q_rhs = '"USUBJID"', q_seq
+
+            chunk: list[tuple[Any, list[Any]]] = []
+            used_params = 0
+
+            def _flush_chunk(
+                cur_chunk: list[tuple[Any, list[Any]]],
+                *,
+                _st_id: Any = st_id,
+                _dom: str = dom,
+                _q_lhs: str = q_lhs,
+                _q_rhs: str = q_rhs,
+            ) -> int:
+                params: list[Any] = [_st_id, _dom]
+                clauses: list[str] = []
+                chunk_key_count = 0
+                for lhs_val, rhs_vals in cur_chunk:
+                    params.append(lhs_val)
+                    chunk_key_count += len(rhs_vals)
+                    if len(rhs_vals) == 1:
+                        params.append(rhs_vals[0])
+                        clauses.append(f"({_q_lhs} = %s AND {_q_rhs} = %s)")
+                    else:
+                        params.extend(rhs_vals)
+                        placeholders = ", ".join(["%s"] * len(rhs_vals))
+                        clauses.append(f"({_q_lhs} = %s AND {_q_rhs} IN ({placeholders}))")
+                cur.execute(
+                    f"DELETE FROM {target_table} "  # noqa: S608
+                    f'WHERE "STUDYID" = %s AND "DOMAIN" = %s '
+                    f"AND ({' OR '.join(clauses)}){null_guard}",
+                    params,
+                )  # nosem
+                return chunk_key_count
+
+            for lhs_val, rhs_vals in grouped_items:
+                for start in range(0, len(rhs_vals), max_seqs_per_entry):
+                    sub_vals = rhs_vals[start : start + max_seqs_per_entry]
+                    entry_params = 1 + len(sub_vals)
+                    if chunk and used_params + entry_params > max_body_params:
+                        deleted += _flush_chunk(chunk)
+                        chunk = []
+                        used_params = 0
+                    chunk.append((lhs_val, sub_vals))
+                    used_params += entry_params
+            if chunk:
+                deleted += _flush_chunk(chunk)
+
         return deleted
 
     def _execute_sdtm_reconcile_sync(

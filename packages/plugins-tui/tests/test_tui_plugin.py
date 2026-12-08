@@ -858,7 +858,7 @@ async def test_job_monitor_wire_payload_missing_and_invalid_state_via_async_sdk(
 
 @pytest.mark.asyncio
 async def test_job_monitor_tracked_job_failure_retains_failed_state() -> None:
-    """Test that a tracked job whose get_job() raises is retained as FAILED rather than dropped."""
+    """Test that a tracked job whose get_job() raises is retained as POLL_ERROR rather than dropped."""
     sdk = MagicMock(spec=ImednetFacade)
     sdk.get_job = MagicMock(side_effect=RuntimeError("Internal job lookup error"))
 
@@ -871,7 +871,8 @@ async def test_job_monitor_tracked_job_failure_retains_failed_state() -> None:
     assert "Active & Recent Jobs (1)" in rendered
     assert "Active & Recent Jobs (0)" not in rendered
     assert "BATCH-ERR-101" in rendered
-    assert "FAILED" in rendered
+    assert "POLL_ERROR" in rendered
+    assert "Poll error: Internal job lookup error" in rendered
 
 
 @pytest.mark.asyncio
@@ -936,7 +937,8 @@ async def test_job_monitor_with_real_jobs_endpoint_via_facade() -> None:
 
     rendered = str(monitor.render())
     assert "Active & Recent Jobs (1)" in rendered
-    assert "FAILED" in rendered
+    assert "POLL_ERROR" in rendered
+    assert "Poll error: Connection timed out" in rendered
     assert "BATCH-REAL-ERR" in rendered
 
 
@@ -1335,7 +1337,7 @@ async def test_job_monitor_semaphore_bounds_maximum_concurrency() -> None:
 async def test_job_monitor_partial_network_timeout_does_not_abort_batch(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Network timeout on one tracked job displays FAILED while sibling jobs succeed."""
+    """Network timeout on one tracked job displays POLL_ERROR while sibling jobs succeed."""
 
     async def _get_job_async(study_key: str, batch_id: str) -> JobStatus:
         assert study_key == "STUDY-PARTIAL-FAIL"
@@ -1360,8 +1362,14 @@ async def test_job_monitor_partial_network_timeout_does_not_abort_batch(
     assert "BATCH-OK-1" in rendered
     assert "BATCH-TIMEOUT" in rendered
     assert "BATCH-OK-2" in rendered
-    assert "FAILED" in rendered
+    assert "POLL_ERROR" in rendered
+    assert "FAILED" not in rendered
+    assert "Poll error: Gateway timeout connecting to iMednet Jobs API" in rendered
     assert "COMPLETED" in rendered
+
+    timeout_entry = monitor._entries_for_study("STUDY-PARTIAL-FAIL")["BATCH-TIMEOUT"]
+    assert timeout_entry.is_terminal is False
+    assert timeout_entry.warning == "Poll error: Gateway timeout connecting to iMednet Jobs API"
 
     assert any("Failed to poll job BATCH-TIMEOUT" in record.message for record in caplog.records)
 
@@ -2411,17 +2419,20 @@ async def test_inline_batch_input_suppresses_shortcuts_and_polls_immediately() -
         batch_input = app.screen.query_one("#batch_id_input", Input)
         job_table = app.screen.query_one("#job_table", JobTable)
 
-        # Submit while no text entered does nothing
+        # Submit while no text entered does nothing and returns focus to #job_table
         batch_input.focus()
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
         assert job_table.row_count == 0
+        assert app.focused is job_table
 
         initial_dark = app.theme
         initial_hc = app.high_contrast_enabled
 
-        # Verify check_action suppresses single-key shortcuts while Input is focused
+        # Re-focus #batch_id_input and verify check_action suppresses single-key shortcuts
+        batch_input.focus()
+        await pilot.pause()
         assert app.check_action("quit", ()) is False
         assert app.check_action("toggle_dark", ()) is False
         assert app.check_action("toggle_high_contrast", ()) is False
@@ -2449,9 +2460,7 @@ async def test_inline_batch_input_suppresses_shortcuts_and_polls_immediately() -
         assert row0 == ["qdhra-batch-1", "COMPLETED", "100%", "25", "3", "2026-06-01T12:00:00Z"]
         assert row1 == ["qdrh-batch-2", "COMPLETED", "100%", "25", "3", "2026-06-01T12:00:00Z"]
 
-        # Move focus to JobTable via Tab and verify single-key shortcuts work again
-        await pilot.press("tab")
-        await pilot.pause()
+        # Valid submit returns focus to JobTable so single-key shortcuts work immediately
         assert app.focused is job_table
         assert app.check_action("toggle_high_contrast", ()) is True
         await pilot.press("h")
@@ -2519,6 +2528,8 @@ async def test_study_switching_isolates_tracked_batches_and_retains_prior_list()
         assert ("STUDY-TWO", "S1-BATCH-B") not in polled_pairs
 
         # Add a job in STUDY-TWO
+        batch_input.focus()
+        await pilot.pause()
         batch_input.value = "S2-BATCH-ONLY"
         await pilot.press("enter")
         await _settle(pilot)
@@ -3504,21 +3515,47 @@ async def test_transient_poll_errors_stay_retryable_and_recover() -> None:
         await _settle(pilot)
         job_monitor = app.screen.query_one(JobMonitor)
         job_table = app.screen.query_one("#job_table", JobTable)
+        notice = job_monitor.query_one("#job_monitor_notice", Static)
+        detail_panel = job_monitor.query_one("#job_detail_panel", JobDetailPanel)
 
-        # Poll 1: BATCH-FLAKY failed transiently -> FAILED placeholder, timer still active
+        # Poll 1: BATCH-FLAKY failed transiently -> non-terminal POLL_ERROR placeholder, timer active
         assert attempts == {"BATCH-FLAKY": 1, "BATCH-ACTIVE-ERR": 1}
         assert job_monitor.is_polling_active is True
-        assert str(job_table.get_row_at(0)[1]) == "FAILED"
+        flaky_state_cell = job_table.get_row_at(0)[1]
+        assert str(flaky_state_cell) == "POLL_ERROR"
         assert str(job_table.get_row_at(1)[1]) == "RUNNING"
+        notice_poll1 = str(notice.render())
+        assert "2 active" in notice_poll1
+        assert "Poll error: 503 Gateway Timeout" in notice_poll1
 
-        # Poll 2 (background refresh): BATCH-FLAKY recovers to RUNNING; BATCH-ACTIVE-ERR hits
-        # a transient error while preserving RUNNING and staying non-terminal
+        # Inspect BATCH-FLAKY in JobDetailPanel -> shows gateway error, not terminal FAILED state
+        job_table.focus()
+        job_table.move_cursor(row=0)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert detail_panel.has_class("visible")
+        panel_poll1 = str(detail_panel.render())
+        assert "Status: POLL_ERROR" in panel_poll1
+        assert "Diagnostic: Poll error: 503 Gateway Timeout" in panel_poll1
+        assert "terminal state" not in panel_poll1
+        assert "FAILED" not in panel_poll1
+
+        # Poll 2 (background refresh): BATCH-FLAKY recovers to RUNNING and clears warning;
+        # BATCH-ACTIVE-ERR hits a transient error while preserving RUNNING and staying non-terminal
         await job_monitor.refresh_jobs()
         await _settle(pilot)
         assert attempts == {"BATCH-FLAKY": 2, "BATCH-ACTIVE-ERR": 2}
         assert job_monitor.is_polling_active is True
         assert str(job_table.get_row_at(0)[1]) == "RUNNING"
         assert str(job_table.get_row_at(1)[1]) == "RUNNING"
+        panel_poll2 = str(detail_panel.render())
+        assert "Status: RUNNING" in panel_poll2
+        assert "503 Gateway Timeout" not in panel_poll2
+        assert "No errors reported." in panel_poll2
+        notice_poll2 = str(notice.render())
+        assert "BATCH-ACTIVE-ERR: Poll error: Temporary socket reset" in notice_poll2
+        assert "503 Gateway Timeout" not in notice_poll2
 
         # Poll 3 (background refresh): both finish COMPLETED -> timer pauses automatically
         await job_monitor.refresh_jobs()
@@ -3527,6 +3564,60 @@ async def test_transient_poll_errors_stay_retryable_and_recover() -> None:
         assert job_monitor.is_polling_active is False
         assert str(job_table.get_row_at(0)[1]) == "COMPLETED"
         assert str(job_table.get_row_at(1)[1]) == "COMPLETED"
+        assert "Warning:" not in str(notice.render())
+
+
+@pytest.mark.asyncio
+async def test_initial_transient_poll_error_empty_message_and_detail_fallbacks() -> None:
+    """Verify empty transient error fallback, warning styling, and guarded terminal diagnostics."""
+    from imednet_tui.app import (
+        _resolve_entry_state_color,
+        _resolve_job_status_style,
+        _TrackedJobEntry,
+        _TrackedJobPlaceholder,
+    )
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_job = AsyncMock(side_effect=RuntimeError("   "))
+
+    monitor = JobMonitor(sdk)
+    monitor.current_study_key = "STUDY-EMPTY-ERR"
+    monitor.track_job("BATCH-BLANK")
+    await monitor.refresh_jobs()
+
+    entry = monitor._entries_for_study("STUDY-EMPTY-ERR")["BATCH-BLANK"]
+    assert entry.is_terminal is False
+    assert isinstance(entry.last_job, _TrackedJobPlaceholder)
+    assert entry.last_job.state == "POLL_ERROR"
+    assert entry.warning is not None
+    assert entry.warning.startswith("Poll error: ")
+    assert _resolve_entry_state_color(entry, "POLL_ERROR", theme_mode="dark") == (
+        _resolve_job_status_style("warning", "dark")
+    )
+
+    detail_with_warning = monitor._format_job_detail_text("BATCH-BLANK")
+    assert detail_with_warning is not None
+    assert "Diagnostic: Poll error:" in detail_with_warning
+    assert "No errors reported." not in detail_with_warning
+
+    # Clearing warning on a POLL_ERROR placeholder still emits retry diagnostic fallback
+    entry.warning = None
+    detail_poll_error_fallback = monitor._format_job_detail_text("BATCH-BLANK")
+    assert detail_poll_error_fallback is not None
+    assert "polling will retry" in detail_poll_error_fallback.lower()
+    assert "terminal state" not in detail_poll_error_fallback
+
+    # Non-terminal FAILED placeholder must not emit a terminal-state diagnostic
+    non_terminal_failed = _TrackedJobEntry(
+        job_id="BATCH-NONTERM",
+        last_job=_TrackedJobPlaceholder("BATCH-NONTERM", "FAILED", is_terminal=False),
+        is_terminal=False,
+        warning=None,
+    )
+    monitor._entries_for_study("STUDY-EMPTY-ERR")["BATCH-NONTERM"] = non_terminal_failed
+    detail_non_terminal = monitor._format_job_detail_text("BATCH-NONTERM")
+    assert detail_non_terminal is not None
+    assert "terminal state" not in detail_non_terminal
 
 
 @pytest.mark.asyncio
@@ -4843,10 +4934,13 @@ async def test_batch_input_stages_queued_before_study_and_preserves_invalid_inpu
         sdk.get_job.assert_not_called()
 
         # Mixed valid + invalid input preserves text in #batch_id_input without adding BATCH-GOOD-1
+        batch_input.focus()
+        await pilot.pause()
         batch_input.value = "BATCH-GOOD-1 ../bad"
         await pilot.press("enter")
         await pilot.pause()
 
+        assert app.focused is batch_input
         assert batch_input.value == "BATCH-GOOD-1 ../bad"
         assert job_table.row_count == 2
         assert "BATCH-GOOD-1" not in [
@@ -6121,8 +6215,13 @@ async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() 
         assert "visible" not in studies_ph.classes
         assert "visible" in sites_ph.classes
         assert "visible" in subjects_ph.classes
-        assert str(sites_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
-        assert str(subjects_ph.render()) == "Press Enter on a Study to load Sites and Subjects"
+        assert (
+            str(sites_ph.render()) == "Press Enter or Space on a Study to load Sites and Subjects"
+        )
+        assert (
+            str(subjects_ph.render())
+            == "Press Enter or Space on a Study to load Sites and Subjects"
+        )
 
         # Activate zero-item Study -> enters loading state before gates release
         study_list.post_message(StudyList.StudySelected("EMPTY-STUDY", "Empty Study"))
@@ -6143,8 +6242,13 @@ async def test_default_startup_unselected_vs_loading_vs_empty_states_at_80x24() 
         assert "visible" in subjects_ph.classes
         assert str(sites_ph.render()) == "No Sites found for this Study."
         assert str(subjects_ph.render()) == "No Subjects found matching the criteria."
-        assert str(sites_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
-        assert str(subjects_ph.render()) != "Press Enter on a Study to load Sites and Subjects"
+        assert (
+            str(sites_ph.render()) != "Press Enter or Space on a Study to load Sites and Subjects"
+        )
+        assert (
+            str(subjects_ph.render())
+            != "Press Enter or Space on a Study to load Sites and Subjects"
+        )
 
 
 @pytest.mark.asyncio
@@ -6468,3 +6572,280 @@ def test_posix_pty_imednet_tui_batch_exits_cleanly_on_q() -> None:
         assert proc.returncode == 0
     finally:
         os.close(master_fd)
+
+
+@pytest.mark.asyncio
+async def test_space_selects_study_and_site_and_toggles_site_filter() -> None:
+    """Space selects items in StudyList and SiteList and toggles the active site filter."""
+    from imednet.models.sites import Site
+    from imednet.models.studies import Study
+    from imednet.models.subjects import Subject
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(
+        return_value=[Study(study_key="STUDY-SPACE", study_name="Space Study")]
+    )
+    sdk.get_sites = AsyncMock(
+        return_value=[Site(study_key="STUDY-SPACE", site_id=10, site_name="Site Ten")]
+    )
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Subject]:
+        assert study_key == "STUDY-SPACE"
+        all_subjects = [
+            Subject(
+                study_key="STUDY-SPACE", subject_key="SUB-10", site_id=10, site_name="Site Ten"
+            ),
+            Subject(
+                study_key="STUDY-SPACE", subject_key="SUB-20", site_id=20, site_name="Site Twenty"
+            ),
+        ]
+        if "site_id" in filters:
+            return [s for s in all_subjects if str(s.site_id) == str(filters["site_id"])]
+        return all_subjects
+
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+
+        study_list.focus()
+        await pilot.pause()
+        await pilot.press("space")
+        await _settle(pilot)
+        assert dashboard.selected_study_key == "STUDY-SPACE"
+        assert site_list.item_count == 1
+        assert subject_table.row_count == 2
+
+        site_list.focus()
+        await pilot.pause()
+        await pilot.press("space")
+        await _settle(pilot)
+        assert dashboard.selected_site_id == "10"
+        assert subject_table.row_count == 1
+
+        # Re-pressing Space on the active site toggles off the site filter
+        await pilot.press("space")
+        await _settle(pilot)
+        assert dashboard.selected_site_id is None
+        assert subject_table.row_count == 2
+
+
+@pytest.mark.asyncio
+async def test_batch_input_submit_focus_and_escape_draft_clear() -> None:
+    """Valid/empty submit returns focus to #job_table; invalid keeps focus; Escape clears draft."""
+    from imednet.models.jobs import JobState, JobStatus
+    from imednet.models.studies import Study
+    from imednet_tui.app import JobTable
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(
+        return_value=[Study(study_key="STUDY-FOCUS", study_name="Focus Study")]
+    )
+    sdk.get_sites = AsyncMock(return_value=[])
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_job = AsyncMock(
+        return_value=JobStatus(batch_id="BATCH-OK", state=JobState.COMPLETED, progress=100)
+    )
+
+    app = ImednetTuiApp(sdk, study_key="STUDY-FOCUS")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        batch_input = dashboard.query_one("#batch_id_input", Input)
+        job_table = dashboard.query_one("#job_table", JobTable)
+
+        # Valid submit clears input, tracks job, returns focus to #job_table, and re-enables shortcuts
+        batch_input.focus()
+        await pilot.pause()
+        assert app.focused is batch_input
+        assert app.check_action("quit", ()) is False
+        batch_input.value = "BATCH-OK"
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert batch_input.value == ""
+        assert app.focused is job_table
+        assert app.check_action("quit", ()) is True
+        assert job_table.row_count == 1
+
+        # Empty submit returns focus to #job_table
+        batch_input.focus()
+        await pilot.pause()
+        batch_input.value = "   "
+        await pilot.press("enter")
+        await pilot.pause()
+        assert batch_input.value == ""
+        assert app.focused is job_table
+
+        # Invalid submit keeps focus and text in #batch_id_input
+        batch_input.focus()
+        await pilot.pause()
+        batch_input.value = "../invalid"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.focused is batch_input
+        assert batch_input.value == "../invalid"
+
+        # Escape clears draft text and moves focus to #job_table
+        await pilot.press("escape")
+        await pilot.pause()
+        assert batch_input.value == ""
+        assert app.focused is job_table
+        assert app.check_action("quit", ()) is True
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_load_all_and_resets_on_scope_change() -> None:
+    """Manual refresh preserves load_all=True state, while switching study or site filter resets it."""
+    from imednet.models.sites import Site
+    from imednet.models.studies import Study
+    from imednet.models.subjects import Subject
+    from imednet_tui.app import DEFAULT_FETCH_LIMIT
+
+    total_items = DEFAULT_FETCH_LIMIT + 5
+    studies = [
+        Study(study_key=f"STUDY-{i:03d}", study_name=f"Study {i:03d}") for i in range(total_items)
+    ]
+    sites_by_study = {
+        "STUDY-000": [
+            Site(study_key="STUDY-000", site_id=i, site_name=f"Site {i:03d}")
+            for i in range(total_items)
+        ],
+        "STUDY-001": [
+            Site(study_key="STUDY-001", site_id=i, site_name=f"Other Site {i:03d}")
+            for i in range(total_items)
+        ],
+    }
+
+    async def _get_studies(**_filters: Any) -> list[Study]:
+        return list(studies)
+
+    async def _get_sites(study_key: str, **_filters: Any) -> list[Site]:
+        return list(sites_by_study.get(study_key, []))
+
+    async def _get_subjects(study_key: str, **filters: Any) -> list[Subject]:
+        site_id = int(filters["site_id"]) if "site_id" in filters else 0
+        return [
+            Subject(
+                study_key=study_key,
+                subject_key=f"{study_key}-S{site_id}-SUB-{i:03d}",
+                site_id=site_id,
+                site_name=f"Site {site_id:03d}",
+            )
+            for i in range(total_items)
+        ]
+
+    sdk = MagicMock(spec=AsyncImednetFacade)
+    sdk.get_studies = AsyncMock(side_effect=_get_studies)
+    sdk.get_sites = AsyncMock(side_effect=_get_sites)
+    sdk.get_subjects = AsyncMock(side_effect=_get_subjects)
+
+    app = ImednetTuiApp(sdk, study_key="STUDY-000")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+        study_list = dashboard.query_one(StudyList)
+        site_list = dashboard.query_one(SiteList)
+        subject_table = dashboard.query_one(SubjectTable)
+
+        # Initial load is bounded to DEFAULT_FETCH_LIMIT
+        assert study_list.item_count == DEFAULT_FETCH_LIMIT
+        assert site_list.item_count == DEFAULT_FETCH_LIMIT
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+        assert study_list.load_all_active is False
+        assert site_list.load_all_active is False
+        assert subject_table.load_all_active is False
+
+        # Press 'a' -> expands all three panes
+        await pilot.press("a")
+        await _settle(pilot)
+        assert study_list.item_count == total_items
+        assert site_list.item_count == total_items
+        assert subject_table.row_count == total_items
+        assert study_list.load_all_active is True
+        assert site_list.load_all_active is True
+        assert subject_table.load_all_active is True
+
+        # Press 'r' -> preserves expanded state across all three panes
+        await pilot.press("r")
+        await _settle(pilot)
+        assert study_list.item_count == total_items
+        assert site_list.item_count == total_items
+        assert subject_table.row_count == total_items
+        assert study_list.load_all_active is True
+        assert site_list.load_all_active is True
+        assert subject_table.load_all_active is True
+
+        # Selecting a site filter resets subject_table.load_all_active to False
+        dashboard.on_site_list_site_selected(SiteList.SiteSelected("0", "Site 000"))
+        await _settle(pilot)
+        assert subject_table.load_all_active is False
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+        assert site_list.load_all_active is True
+
+        # Expand filtered subjects, then clear site filter -> resets subject_table.load_all_active
+        await pilot.press("a")
+        await _settle(pilot)
+        assert subject_table.load_all_active is True
+        assert subject_table.row_count == total_items
+
+        dashboard.clear_site_filter()
+        await _settle(pilot)
+        assert subject_table.load_all_active is False
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+
+        # Switching to another study resets site_list and subject_table load_all_active
+        dashboard.on_study_list_study_selected(StudyList.StudySelected("STUDY-001", "Study 001"))
+        await _settle(pilot)
+        assert study_list.load_all_active is True
+        assert site_list.load_all_active is False
+        assert subject_table.load_all_active is False
+        assert site_list.item_count == DEFAULT_FETCH_LIMIT
+        assert subject_table.row_count == DEFAULT_FETCH_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_unmasked_phi_header_chrome_and_high_contrast() -> None:
+    """mask_phi=False appends PHI UNMASKED subtitle and applies warning header styling."""
+    from textual.color import Color
+    from textual.widgets import Header
+
+    with ImednetSDK(simulation_mode=True) as sim_sdk:
+        # Default mask_phi=True keeps subtitle and classes unchanged
+        masked_app = ImednetTuiApp(sim_sdk)
+        async with masked_app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            dashboard = masked_app.screen
+            assert isinstance(dashboard, DashboardScreen)
+            assert masked_app.sub_title == "Env: Simulation"
+            assert not masked_app.has_class("phi-unmasked")
+            assert not dashboard.has_class("phi-unmasked")
+            default_header_bg = dashboard.query_one(Header).styles.background
+
+        # mask_phi=False appends subtitle warning and applies .phi-unmasked styles
+        unmasked_app = ImednetTuiApp(sim_sdk, mask_phi=False)
+        async with unmasked_app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            dashboard = unmasked_app.screen
+            assert isinstance(dashboard, DashboardScreen)
+            assert unmasked_app.sub_title == "Env: Simulation | PHI UNMASKED"
+            assert unmasked_app.has_class("phi-unmasked")
+            assert dashboard.has_class("phi-unmasked")
+            header = dashboard.query_one(Header)
+            assert header.styles.background != default_header_bg
+            assert header.styles.color == Color(0, 0, 0)
+
+            # Toggling high-contrast switches to inverted monochrome warning header
+            await pilot.press("h")
+            await pilot.pause()
+            assert unmasked_app.has_class("high-contrast")
+            assert unmasked_app.has_class("phi-unmasked")
+            assert header.styles.background == Color(255, 255, 255)
+            assert header.styles.color == Color(0, 0, 0)
