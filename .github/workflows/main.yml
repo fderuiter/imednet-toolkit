@@ -221,7 +221,6 @@ jobs:
         run: |
           uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
           uvx --from "vulture==2.16" vulture packages vulture_whitelist.py --min-confidence 80 --exclude "**/tests/**,**/docs/**,**/scripts/**"
-          uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=similarities --min-similarity-lines=20 --ignore-paths='.*/tests/.*,.*/docs/.*,.*/scripts/.*,.*/models/.*,tests/.*,docs/.*,scripts/.*,.*\.json$' --ignore-patterns='.*monitor.*,.*integrations.*,.*sinks.*,.*testing.*' packages
           uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code packages
 
       - name: Run Canonical Workspace Verification
