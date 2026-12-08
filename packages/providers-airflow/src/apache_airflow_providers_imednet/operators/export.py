@@ -8,7 +8,7 @@ import uuid
 import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from typing import Any, cast
+from typing import Any
 from urllib.parse import quote_plus, urlsplit
 
 from imednet import ImednetSDK
@@ -165,7 +165,7 @@ def _load_openlineage_types() -> tuple[Any, Any] | None:
         from airflow.providers.common.compat.openlineage.facet import Dataset
     except (ImportError, ModuleNotFoundError):
         try:
-            from openlineage.client.event_v2 import Dataset  # type: ignore[no-redef]
+            from openlineage.client.event_v2 import Dataset
         except (ImportError, ModuleNotFoundError):
             return None
     if OperatorLineage is None or Dataset is None:
@@ -266,7 +266,7 @@ class ImednetExportOperator(BaseOperator):
 
     def __new__(cls, *args: Any, **kwargs: Any) -> ImednetExportOperator:
         """Record explicitly supplied operational flags prior to default binding."""
-        instance = cast("ImednetExportOperator", super().__new__(cls))
+        instance = super().__new__(cls)
         object.__setattr__(
             instance,
             "_explicit_tabular_options",

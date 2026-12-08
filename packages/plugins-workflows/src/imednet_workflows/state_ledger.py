@@ -651,17 +651,17 @@ class FileStateProvider(BaseStateProvider):
     def _lock(self) -> Generator[None, None, None]:
         """Cross-process file lock using flock on UNIX."""
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-        if fcntl is None or not hasattr(fcntl, "flock"):
+        if sys.platform == "win32" or fcntl is None or not hasattr(fcntl, "flock"):
             # Fallback for systems without fcntl (e.g. Windows)
             yield
             return
 
         with open(self._lock_path, "w") as lock_file:
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 yield
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def read_state(self) -> LedgerState:
         """Reads and validates the current ledger state."""

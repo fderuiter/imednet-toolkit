@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from collections.abc import Mapping, Sequence
 from fnmatch import fnmatchcase
 from typing import Any
@@ -36,6 +37,7 @@ _CORE_AND_WORKFLOW_TESTS = frozenset(
         "tests/unit/test_keyed_upserts_and_watermark_recovery.py",
         "tests/unit/test_mode_safe_plugin_protocols.py",
         "tests/unit/test_scoped_sdtm_enrichment_standards_contracts.py",
+        "tests/unit/test_sink_phi_resolution_unification.py",
         "tests/unit/test_spi_streaming_checkpoints.py",
         "tests/unit/test_tabular_import.py",
     }
@@ -43,16 +45,6 @@ _CORE_AND_WORKFLOW_TESTS = frozenset(
 _AIRFLOW_AND_WORKFLOW_TESTS = frozenset(
     {
         "tests/unit/test_airflow_cas_and_wildcards.py",
-    }
-)
-_SINK_AND_WORKFLOW_TESTS = frozenset(
-    {
-        "tests/unit/test_sink_phi_resolution_unification.py",
-    }
-)
-_CORE_ONLY_TESTS = frozenset(
-    {
-        "tests/unit/test_export_sinks_and_schema_caches.py",
     }
 )
 _SHARED_TEST_PREFIXES = ("tests/fixtures/", "tests/utils/", "tests/typing/")
@@ -124,24 +116,6 @@ def _owners_for_top_level_test(
             name_to_dir,
         )
 
-    if normalized in _SINK_AND_WORKFLOW_TESTS:
-        return _resolve_package_dirs(
-            [
-                ("core", "imednet"),
-                ("plugins-sinks", "imednet-plugins-sinks"),
-                ("plugins-workflows", "imednet-workflows"),
-            ],
-            packages,
-            name_to_dir,
-        )
-
-    if normalized in _CORE_ONLY_TESTS:
-        return _resolve_package_dirs(
-            [("core", "imednet")],
-            packages,
-            name_to_dir,
-        )
-
     if fnmatchcase(normalized, "tests/unit/test_airflow*.py") or "airflow" in normalized:
         return _resolve_package_dirs(
             [("providers-airflow", "apache-airflow-providers-imednet")],
@@ -156,13 +130,6 @@ def _owners_for_top_level_test(
     ):
         return _resolve_package_dirs(
             [("plugins-tui", "imednet-tui")],
-            packages,
-            name_to_dir,
-        )
-
-    if "sinks" in normalized:
-        return _resolve_package_dirs(
-            [("plugins-sinks", "imednet-plugins-sinks")],
             packages,
             name_to_dir,
         )
@@ -252,28 +219,55 @@ def plan_ci_impact(
                     added = True
                     break
 
-    test_impacted = behavior_changed.union(test_only_impacted)
+    optional_test_impacted: set[str] = set()
+    for pkg_dir, info in packages.items():
+        if pkg_dir in behavior_changed:
+            continue
+        for dep in info.get("optional_deps", []):
+            dep_dir = name_to_dir.get(dep)
+            if dep_dir and dep_dir in behavior_changed:
+                optional_test_impacted.add(pkg_dir)
+                break
+
+    test_impacted = behavior_changed.union(test_only_impacted, optional_test_impacted)
     ordered_build = [pkg for pkg in packages if pkg in build_impacted]
     ordered_test = [pkg for pkg in packages if pkg in test_impacted]
     return {"build": ordered_build, "test": ordered_test, "quality": run_quality}
 
 
-def main() -> None:
-    """Read changed file paths from stdin and print the impacted package JSON plan."""
-    import tomllib
+def _deduplicate_dependencies(raw_deps: Sequence[str]) -> list[str]:
+    """Return deduplicated PEP 508 base package names in first-seen order."""
+    return list(dict.fromkeys(parse_dependency_name(dep) for dep in raw_deps))
 
+
+def load_workspace_packages(root: str | os.PathLike[str] = ".") -> dict[str, dict[str, Any]]:
+    """Load package names, required dependencies, and optional dependencies from manifests."""
     packages: dict[str, dict[str, Any]] = {}
-    for pyproject in sorted(glob.glob("packages/*/pyproject.toml")):
+    pattern = os.path.join(os.fspath(root), "packages", "*", "pyproject.toml")
+    for pyproject in sorted(glob.glob(pattern)):
         with open(pyproject, "rb") as f:
             data = tomllib.load(f)
         pkg_dir = os.path.basename(os.path.dirname(pyproject))
-        pkg_name = data.get("project", {}).get("name")
-        deps = list(data.get("project", {}).get("dependencies", []))
+        project = data.get("project", {})
+        pkg_name = project.get("name")
+        deps = list(project.get("dependencies", []))
+        raw_optional_deps: list[str] = []
+        optional_groups = project.get("optional-dependencies", {})
+        if isinstance(optional_groups, Mapping):
+            for group_deps in optional_groups.values():
+                if isinstance(group_deps, Sequence) and not isinstance(group_deps, (str, bytes)):
+                    raw_optional_deps.extend(group_deps)
         packages[pkg_dir] = {
             "name": pkg_name,
-            "deps": [parse_dependency_name(dep) for dep in deps],
+            "deps": _deduplicate_dependencies(deps),
+            "optional_deps": _deduplicate_dependencies(raw_optional_deps),
         }
+    return packages
 
+
+def main() -> None:
+    """Read changed file paths from stdin and print the impacted package JSON plan."""
+    packages = load_workspace_packages()
     changed_files = sys.stdin.read().splitlines()
     print(json.dumps(plan_ci_impact(changed_files, packages)))
 

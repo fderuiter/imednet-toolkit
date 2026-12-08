@@ -226,8 +226,16 @@ def _assert_guardrail_contract(
     )
     assert semgrep_match is not None
     semgrep_version = semgrep_match.group(1)
-    assert lint_scripts["mypy-check"] == "mypy {args:packages}"
-    assert "mypy_path" not in project["tool"]["mypy"]
+    assert (
+        lint_scripts["mypy-check"]
+        == "mypy {args:packages examples tests/typing/endpoint_contracts.py}"
+    )
+    mypy_cfg = project["tool"]["mypy"]
+    assert "mypy_path" not in mypy_cfg
+    assert mypy_cfg.get("python_version") == "3.11"
+    assert mypy_cfg.get("strict") is True
+    assert mypy_cfg.get("warn_unused_ignores") is not False
+    assert mypy_cfg.get("warn_redundant_casts") is not False
     for pkg_scoped_task in ("semgrep-check", "vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
@@ -822,6 +830,36 @@ def _mutate_widened_mypy_scope(project: dict, hooks: dict, typos_cfg: dict, pipe
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"] = "mypy {args:.}"
 
 
+def _mutate_narrowed_mypy_scope(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"] = "mypy {args:packages}"
+
+
+def _mutate_mypy_python_version_drift(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["python_version"] = "3.12"
+
+
+def _mutate_mypy_strict_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["strict"] = False
+
+
+def _mutate_mypy_warn_unused_ignores_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["warn_unused_ignores"] = False
+
+
+def _mutate_mypy_warn_redundant_casts_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["mypy"]["warn_redundant_casts"] = False
+
+
 def _mutate_global_mypy_path(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
     project["tool"]["mypy"]["mypy_path"] = ["packages/core/src"]
 
@@ -1240,6 +1278,11 @@ def _mutate_plan_missing_renamed_files(
         _mutate_package_scoped_fmt,
         _mutate_quality_all_packages_arg,
         _mutate_widened_mypy_scope,
+        _mutate_narrowed_mypy_scope,
+        _mutate_mypy_python_version_drift,
+        _mutate_mypy_strict_disabled,
+        _mutate_mypy_warn_unused_ignores_disabled,
+        _mutate_mypy_warn_redundant_casts_disabled,
         _mutate_global_mypy_path,
         _mutate_lint_shared_mypy_cache,
         _mutate_reintroduced_global_lint,
