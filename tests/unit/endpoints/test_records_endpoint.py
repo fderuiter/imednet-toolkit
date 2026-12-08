@@ -122,11 +122,15 @@ def test_create_sends_headers_and_parses_job(dummy_client, response_factory, mon
 
     monkeypatch.setattr(records.Job, "from_json", staticmethod(fake_from_json))
 
-    res = ep.create("S1", [{"formKey": "F1", "data": {"foo": "bar"}}], email_notify=True)
+    res = ep.create(
+        "S1",
+        [{"formKey": "F1", "subjectKey": "SUB1", "data": {"foo": "bar"}}],
+        email_notify=True,
+    )
 
     dummy_client.post.assert_called_once_with(
         "/api/v1/edc/studies/S1/records",
-        json=[{"formKey": "F1", "data": {"foo": "bar"}}],
+        json=[{"formKey": "F1", "subjectKey": "SUB1", "data": {"foo": "bar"}}],
         headers={"x-email-notify": "true"},
     )
     assert called["data"] == {"jobId": "1"}
@@ -144,16 +148,18 @@ def test_create_validates_data(dummy_client, response_factory):
     dummy_client.post.return_value = response_factory({"jobId": "1"})
     # unknown form key
     with pytest.raises(ValidationError, match="Unknown form BAD"):
-        ep.create("S1", [{"formKey": "BAD", "data": {}}], schema=schema)
+        ep.create("S1", [{"formKey": "BAD", "subjectKey": "SUB1", "data": {}}], schema=schema)
     dummy_client.post.assert_not_called()
 
     # invalid variable key
     with pytest.raises(ValidationError):
-        ep.create("S1", [{"formKey": "F1", "data": {"bad": 1}}], schema=schema)
+        ep.create(
+            "S1", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"bad": 1}}], schema=schema
+        )
     dummy_client.post.assert_not_called()
 
     # valid
-    ep.create("S1", [{"formKey": "F1", "data": {"age": 5}}], schema=schema)
+    ep.create("S1", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}], schema=schema)
     dummy_client.post.assert_called_once()
 
 
@@ -170,14 +176,22 @@ def test_create_validates_data_with_snake_case_keys(dummy_client, response_facto
     # Should raise validation error because "bad" is not in schema
     # Even if we use snake_case "form_key"
     with pytest.raises(ValidationError):
-        ep.create("S1", [{"form_key": "F1", "data": {"bad": 1}}], schema=schema)
+        ep.create(
+            "S1",
+            [{"form_key": "F1", "subject_key": "SUB1", "data": {"bad": 1}}],
+            schema=schema,
+        )
 
 
 def test_create_raises_on_header_injection(dummy_client):
     """Test that create raises on header injection."""
     ep = records.RecordsEndpoint(dummy_client)
     with pytest.raises(ClientError, match="Header value must not contain newlines"):
-        ep.create("S1", [{"data": {}}], email_notify="test\n@example.com")
+        ep.create(
+            "S1",
+            [{"formKey": "F1", "subjectKey": "SUB1", "data": {}}],
+            email_notify="test\n@example.com",
+        )
 
 
 def test_to_dataframe_success(dummy_client, paginator_factory):

@@ -17,6 +17,7 @@ from imednet.core.context import (
 )
 from imednet.core.endpoint.dispatch import Operation
 from imednet.core.protocols import AsyncRequesterProtocol, RequesterProtocol
+from imednet.errors import ValidationError
 from imednet.utils.security import validate_header_value
 from imednet.utils.tabular import normalize_record_sequence
 from imednet.validation.cache import (
@@ -73,6 +74,8 @@ class RecordCreateOperation(Operation[T]):
         """
         self.path = path
         raw_items = list(records_data)
+        if not raw_items:
+            raise ValidationError("records_data must contain at least one record.")
         self._simulated_keywords = (
             extract_sequence_keywords(raw_items) or get_simulated_record_keywords_context()
         )

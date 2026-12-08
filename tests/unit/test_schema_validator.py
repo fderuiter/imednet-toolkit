@@ -601,7 +601,7 @@ def test_disabled_form_rejects_new_records_and_allows_existing_updates(async_mod
         wf_summary = asyncio.run(
             wf.create_or_update_records_batch(
                 "STUDY",
-                [{"formKey": "F_RETIRED", "data": {"SCORE": 10}}],
+                [{"formKey": "F_RETIRED", "subjectKey": "SUB1", "data": {"SCORE": 10}}],
                 dry_run=True,
                 collect_errors=True,
             )
@@ -640,7 +640,7 @@ def test_disabled_form_rejects_new_records_and_allows_existing_updates(async_mod
         wf = RecordUpdateWorkflow(sync_sdk)
         wf_dry = wf.create_or_update_records_batch(
             "STUDY",
-            [{"formKey": "F_RETIRED", "data": {"SCORE": 10}}],
+            [{"formKey": "F_RETIRED", "subjectKey": "SUB1", "data": {"SCORE": 10}}],
             dry_run=True,
         )
         assert wf_dry.validation_report is not None
@@ -649,7 +649,7 @@ def test_disabled_form_rejects_new_records_and_allows_existing_updates(async_mod
         with pytest.raises(ValidationError, match="Form F_RETIRED is disabled"):
             wf.create_or_update_records(
                 "STUDY",
-                [{"formKey": "F_RETIRED", "data": {"SCORE": 10}}],
+                [{"formKey": "F_RETIRED", "subjectKey": "SUB1", "data": {"SCORE": 10}}],
             )
         sync_sdk.create_record.assert_not_called()
 
@@ -678,8 +678,12 @@ def test_record_update_workflow_avoids_repeat_refresh_on_cached_zero_variable_fo
     )
 
     wf = RecordUpdateWorkflow(sdk)
-    wf.create_or_update_records_batch("STUDY", [{"formKey": "F_CONSENT", "data": {}}], dry_run=True)
-    wf.create_or_update_records_batch("STUDY", [{"formId": 555, "data": {}}], dry_run=True)
+    wf.create_or_update_records_batch(
+        "STUDY", [{"formKey": "F_CONSENT", "subjectKey": "SUB1", "data": {}}], dry_run=True
+    )
+    wf.create_or_update_records_batch(
+        "STUDY", [{"formId": 555, "subjectKey": "SUB1", "data": {}}], dry_run=True
+    )
 
     sdk.get_forms.assert_called_once_with(study_key="STUDY")
     sdk.get_variables.assert_called_once_with(study_key="STUDY")

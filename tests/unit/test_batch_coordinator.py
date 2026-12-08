@@ -221,7 +221,9 @@ def test_sdk_create_records_batch_and_poll_jobs_with_transport() -> None:
         transport=httpx.MockTransport(handler),
     )
     try:
-        records = [{"formKey": "F1", "data": {"age": i}} for i in range(250)]
+        records = [
+            {"formKey": "F1", "subjectKey": f"SUB-{i}", "data": {"age": i}} for i in range(250)
+        ]
         jobs = sdk.create_records_batch("STUDY", records)
         assert len(jobs) == 3
         assert [len(chunk) for chunk in post_payloads] == [100, 100, 50]
@@ -420,7 +422,11 @@ async def test_prevalidated_without_records_does_not_leak_to_spawned_child_task(
         ]
     )
 
-    shared_record: dict[str, Any] = {"formKey": "F1", "data": {"age": "invalid-in-child"}}
+    shared_record: dict[str, Any] = {
+        "formKey": "F1",
+        "subjectKey": "SUB-1",
+        "data": {"age": "invalid-in-child"},
+    }
 
     async def child_attempt() -> None:
         assert cache.is_prevalidated is False
@@ -481,7 +487,9 @@ def test_sdk_create_records_batch_with_data_dictionary_prevalidates_once() -> No
         transport=httpx.MockTransport(handler),
     )
     try:
-        valid_records = [{"formKey": "F1", "data": {"age": i}} for i in range(105)]
+        valid_records = [
+            {"formKey": "F1", "subjectKey": f"SUB-{i}", "data": {"age": i}} for i in range(105)
+        ]
         with patch(
             "imednet.validation.cache.validate_record_data",
             wraps=validate_record_data,
@@ -493,8 +501,8 @@ def test_sdk_create_records_batch_with_data_dictionary_prevalidates_once() -> No
         assert spy_dd_validate.call_count == 105
 
         invalid_records = [
-            {"formKey": "F1", "data": {"age": 20}},
-            {"formKey": "F1", "data": {"age": "bad"}},
+            {"formKey": "F1", "subjectKey": "SUB-1", "data": {"age": 20}},
+            {"formKey": "F1", "subjectKey": "SUB-2", "data": {"age": "bad"}},
         ]
         with pytest.raises(ValidationError, match="integer") as val_exc:
             sdk.create_records_batch("STUDY", invalid_records, schema=dd)

@@ -5,9 +5,15 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Self
 
-from pydantic import Field, RootModel, ValidatorFunctionWrapHandler, field_validator
+from pydantic import (
+    Field,
+    RootModel,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 
 from imednet.models.base import ImednetBaseModel
 from imednet.models.jobs import JobState
@@ -184,6 +190,8 @@ class RecordJobResponse(ImednetBaseModel):
 class RecordData(RootModel[dict[str, Any]]):
     """Arbitrary record data as a dictionary."""
 
+_IDENTIFIER_STRING_FIELDS: tuple[str, ...]
+
 class BaseRecordRequest(ImednetBaseModel):
     """Base class for record creation and update requests.
 
@@ -246,6 +254,10 @@ class BaseRecordRequest(ImednetBaseModel):
     def _validate_request_record_status(
         cls, value: Any, handler: ValidatorFunctionWrapHandler
     ) -> RecordStatus | str | None: ...
+    @model_validator(mode="after")
+    def _normalize_blank_identifiers(self) -> Self: ...
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self: ...
     def model_dump(self, **kwargs: Any) -> dict[str, Any]: ...
 
 class RegisterSubjectRequest(BaseRecordRequest):
@@ -291,6 +303,8 @@ class RegisterSubjectRequest(BaseRecordRequest):
         reasonForChange: str | None = None,
         data: RecordData | dict[str, Any] = ...,
     ) -> None: ...
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self: ...
 
 class UpdateScheduledRecordRequest(BaseRecordRequest):
     """Payload for updating an existing scheduled record.
@@ -333,6 +347,8 @@ class UpdateScheduledRecordRequest(BaseRecordRequest):
         reasonForChange: str | None = None,
         data: RecordData | dict[str, Any] = ...,
     ) -> None: ...
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self: ...
 
 class CreateNewRecordRequest(BaseRecordRequest):
     """Payload for creating a new unscheduled record.
@@ -375,6 +391,8 @@ class CreateNewRecordRequest(BaseRecordRequest):
         reasonForChange: str | None = None,
         data: RecordData | dict[str, Any] = ...,
     ) -> None: ...
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self: ...
 
 class UpdateRecordRequest(BaseRecordRequest):
     """Payload for directly updating an existing record by identifier.
@@ -417,6 +435,8 @@ class UpdateRecordRequest(BaseRecordRequest):
         reasonForChange: str | None = None,
         data: RecordData | dict[str, Any] = ...,
     ) -> None: ...
+    @model_validator(mode="after")
+    def _validate_targeting(self) -> Self: ...
 
 __all__ = [
     "ALLOWED_RECORD_TRANSITIONS",

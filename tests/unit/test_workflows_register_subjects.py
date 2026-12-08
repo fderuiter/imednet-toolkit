@@ -69,16 +69,11 @@ def test_register_subjects_missing_site() -> None:
 
 
 def test_register_subjects_missing_site_name() -> None:
-    """Test that register subjects missing site name."""
-    sdk = MagicMock()
-    sdk.get_sites.return_value = [
-        Site(studyKey="S", siteId=1, siteName="SITE", siteEnrollmentStatus="Active")
-    ]
-    wf = RegisterSubjectsWorkflow(sdk)
-    req = RegisterSubjectRequest(formKey="F", siteName="")
+    """Test that register subjects missing site name fails model validation."""
+    from pydantic import ValidationError as PydanticValidationError
 
-    with pytest.raises(ValueError, match="siteName is required"):
-        wf.register_subjects("STUDY", [req])
+    with pytest.raises(PydanticValidationError, match="site identifier"):
+        RegisterSubjectRequest(formKey="F", siteName="")
 
 
 def test_register_subjects_accepts_enrollment_open_and_rejects_closed_site() -> None:

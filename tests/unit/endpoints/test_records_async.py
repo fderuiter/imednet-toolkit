@@ -28,16 +28,20 @@ async def test_async_create_validates_data(dummy_client, response_factory, schem
 
     # Validation error: unknown form
     with pytest.raises(ValidationError, match="Unknown form BAD"):
-        await ep.create("S1", [{"formKey": "BAD", "data": {}}], schema=schema)
+        await ep.create("S1", [{"formKey": "BAD", "subjectKey": "SUB1", "data": {}}], schema=schema)
     dummy_client.post.assert_not_called()
 
     # Validation error: invalid data
     with pytest.raises(ValidationError):
-        await ep.create("S1", [{"formKey": "F1", "data": {"bad": 1}}], schema=schema)
+        await ep.create(
+            "S1", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"bad": 1}}], schema=schema
+        )
     dummy_client.post.assert_not_called()
 
     # Valid data
-    await ep.create("S1", [{"formKey": "F1", "data": {"age": 5}}], schema=schema)
+    await ep.create(
+        "S1", [{"formKey": "F1", "subjectKey": "SUB1", "data": {"age": 5}}], schema=schema
+    )
     dummy_client.post.assert_called_once()
 
 
@@ -52,7 +56,11 @@ async def test_async_create_validates_data_with_snake_case_keys(
     # Should raise validation error because "bad" is not in schema
     # Even if we use snake_case "form_key"
     with pytest.raises(ValidationError):
-        await ep.create("S1", [{"form_key": "F1", "data": {"bad": 1}}], schema=schema)
+        await ep.create(
+            "S1",
+            [{"form_key": "F1", "subject_key": "SUB1", "data": {"bad": 1}}],
+            schema=schema,
+        )
 
 
 @pytest.mark.asyncio
@@ -62,14 +70,16 @@ async def test_async_create_resolves_form_id(dummy_client, response_factory, sch
     dummy_client.post = AsyncMock(return_value=response_factory({"jobId": "1"}))
 
     # Valid data using formId instead of formKey
-    await ep.create("S1", [{"formId": 1, "data": {"age": 5}}], schema=schema)
+    await ep.create("S1", [{"formId": 1, "subjectKey": "SUB1", "data": {"age": 5}}], schema=schema)
     dummy_client.post.assert_called_once()
 
     # reset mock
     dummy_client.post.reset_mock()
 
     # Valid data using form_id (snake case)
-    await ep.create("S1", [{"form_id": 1, "data": {"age": 5}}], schema=schema)
+    await ep.create(
+        "S1", [{"form_id": 1, "subject_key": "SUB1", "data": {"age": 5}}], schema=schema
+    )
     dummy_client.post.assert_called_once()
 
 

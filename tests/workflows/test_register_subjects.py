@@ -39,14 +39,18 @@ def test_register_subjects_passes_records_correctly(schema) -> None:
 
 def test_register_subjects_validation_errors() -> None:
     """Test that register subjects validation errors."""
+    from pydantic import ValidationError as PydanticValidationError
+
     sdk = MagicMock()
     sdk.get_sites.return_value = [
         Site(studyKey="S", siteId=1, siteName="VALID_SITE", siteEnrollmentStatus="Active")
     ]
     wf = RegisterSubjectsWorkflow(sdk)
 
+    with pytest.raises(PydanticValidationError, match="site identifier"):
+        RegisterSubjectRequest(formKey="F1", siteName="")
+
     subjects = [
-        RegisterSubjectRequest(formKey="F1", siteName=""),
         RegisterSubjectRequest(formKey="F2", siteName="INVALID_SITE"),
     ]
 
@@ -54,8 +58,7 @@ def test_register_subjects_validation_errors() -> None:
         wf.register_subjects("STUDY", subjects)
 
     error_msg = str(excinfo.value)
-    assert "Index 0: siteName is required" in error_msg
-    assert "Index 1: site 'INVALID_SITE' not found" in error_msg
+    assert "Index 0: site 'INVALID_SITE' not found" in error_msg
 
     sdk.create_record.assert_not_called()
 
