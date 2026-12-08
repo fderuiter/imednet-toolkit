@@ -60,11 +60,12 @@ When ``stdin`` and ``stdout`` are attached to an interactive terminal (with a va
 non-``dumb`` ``TERM`` entry in terminfo), core list commands render results in
 ``InteractiveDataGrid``, a curses-driven table with live filtering and record inspection:
 
-* ``Up`` / ``Down`` (or ``k`` / ``j``), ``Page Up`` / ``Page Down``, ``Home`` / ``End``: navigate rows.
+* ``Up`` / ``Down`` (or ``k`` / ``j``), ``Page Up`` / ``Page Down``, ``Home`` / ``End``: navigate rows (or scroll detail text inside narrow ``24``–``49``-column full-width modals while keeping the list selection fixed).
 * ``Left`` / ``Right`` (or ``h`` / ``l``): scroll columns horizontally across wide tables.
-* ``/``: enter live search mode across table columns, record metadata, and form variables (``Enter`` commits search input; ``Esc`` cancels uncommitted search edits and restores the anchored selection; in normal mode, ``Esc`` closes an open inspection panel/modal first and then clears the active filter).
+* ``/``: enter live search mode across table columns, record metadata, and form variables (``Enter`` commits search input; ``Esc`` cancels uncommitted search edits and restores the anchored selection).
 * ``a``: load all remaining pages into ``InteractiveDataGrid`` when the initial 100-item TTY view is truncated, re-evaluating any active ``/`` filter.
-* ``Space``: toggle record inspection—opening a split side panel on ``>= 50``-column terminals or a full-width detail modal on narrow ``24``–``49``-column panes (``[`` / ``]`` scrolls overflowing lines and ``{`` / ``}`` scrolls pages with ``Lines X-Y of Z`` ``▲`` / ``▼`` cues; ``Esc`` or ``Space`` closes the panel or modal).
+* ``Enter`` or ``Space``: toggle item inspection—opening a split side panel on ``>= 50``-column terminals (``[`` / ``]`` scrolls lines and ``{`` / ``}`` scrolls pages with ``Lines X-Y of Z`` ``▲`` / ``▼`` cues) or a full-width detail modal on narrow ``24``–``49``-column panes (scrolled with ``Up`` / ``Down``, ``k`` / ``j``, ``Page Up`` / ``Page Down``, ``Home`` / ``End``, ``[`` / ``]``, or ``{`` / ``}``; closed with ``Esc``, ``Enter``, or ``Space``).
+* ``?``: toggle a compact read-only keyboard shortcut overlay without altering row selection, panel scroll offset, or active filters (``Esc`` or ``?`` dismisses the overlay first before closing an inspection panel/modal or clearing an active filter).
 * ``q``: exit ``InteractiveDataGrid``.
 
 Set ``IMEDNET_NON_INTERACTIVE=1`` or pass ``--no-interactive`` (or pipe stdout in scripts
@@ -125,7 +126,7 @@ write commands emit ``status: "failed"`` with exit code ``1`` (including
 ``unsubmittedChunks`` when a batch write stops mid-submission) when schema/input
 validation, a chunk ``POST``, or ``--wait`` polling fails; API or path-validation errors
 occurring before chunk writes start leave ``stdout`` empty and report redacted diagnostics
-on ``stderr``. Empty list results use an empty items array, whereas ``subject-data`` exits ``1`` on ``stderr`` when the requested Subject does not exist in the Study. Item fields use the SDK models'
+on ``stderr``. Empty list results use an empty items array, whereas ``subject-data`` exits ``1`` on ``stderr`` when the requested Subject does not exist in the Study (in table mode, non-interactive runs print four labeled ASCII tables for the ``Subject`` summary, ``Visit`` schedule, ``Record`` payloads, and ``Query`` items with PHI masked, while interactive TTY runs open ``InteractiveDataGrid`` with formatted dossier cards). Item fields use the SDK models'
 JSON aliases; the JSON view includes model fields beyond the human summary table.
 Progress and diagnostics use stderr. A retrieval or serialization failure emits
 no success response and exits 1; partial iterators are not reported as complete.

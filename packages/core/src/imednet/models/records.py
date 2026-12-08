@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from pydantic import (
     ConfigDict,
@@ -238,6 +238,8 @@ class BaseRecordRequest(ImednetBaseModel):
     with ``None`` defaults, forbids undeclared keys (``extra="forbid"``), and
     serializes to camelCase keys omitting ``None`` and blank identifiers by default.
     """
+
+    _drift_detection_enabled: ClassVar[bool] = False
 
     model_config = ConfigDict(
         populate_by_name=True,

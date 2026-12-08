@@ -738,16 +738,25 @@ def _execute_show_state(
         validate_cli_path_segment(study_key, name="study_key")
 
     if interactive:
-        from .wizard import ensure_interactive_stdin, prompt_input
+        from imednet.spi.utils import PathTraversalValidationError, validate_path_segment
+
+        from .wizard import ensure_interactive_stdin, print_progress, prompt_input
 
         ensure_interactive_stdin(force_non_interactive=no_interactive)
-        study_input = prompt_input(
-            "Enter study key to filter (leave blank for all studies)",
-            default=study_key or "",
-        )
-        study_key = study_input if study_input else None
-        if study_key is not None:
-            validate_cli_path_segment(study_key, name="study_key")
+        while True:
+            study_input = prompt_input(
+                "Enter study key to filter (leave blank for all studies)",
+                default=study_key or "",
+            )
+            if not study_input:
+                study_key = None
+                break
+            try:
+                validate_path_segment(study_input, name="study_key")
+                study_key = study_input
+                break
+            except PathTraversalValidationError as exc:
+                print_progress(f"Validation Error: {exc}")
 
     ledger = _resolve_attr("get_state_provider")(ledger_path)
     try:
@@ -3558,6 +3567,265 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     t_history_parser.set_defaults(func=_dispatch_triage_history)
 
 
+def _get_dossier_field(item: Any, *keys: str) -> Any:
+    """Safely read the first non-None field from a mapping or model object."""
+    if isinstance(item, Mapping):
+        for key in keys:
+            if key in item and item[key] is not None:
+                return item[key]
+        return None
+    for key in keys:
+        val = getattr(item, key, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_dossier_sequence(container: Any, *keys: str) -> list[Any]:
+    """Safely extract a list of Visit, Record, or Query items from a dossier object."""
+    raw = _get_dossier_field(container, *keys)
+    if raw is None or isinstance(raw, (str, bytes, Mapping)):
+        return []
+    try:
+        return list(raw)
+    except TypeError:
+        return []
+
+
+def _extract_record_variables(raw_data: Any) -> dict[str, Any]:
+    """Normalize a Record's variable mapping into a plain dict."""
+    if isinstance(raw_data, Mapping):
+        return {str(k): v for k, v in raw_data.items()}
+    root = getattr(raw_data, "root", None)
+    if isinstance(root, Mapping):
+        return {str(k): v for k, v in root.items()}
+    return {}
+
+
+def _format_record_variables_summary(variables: Mapping[str, Any]) -> str | None:
+    """Format non-empty Record variables into a concise inline summary string."""
+    pairs = [
+        f"{key}={val}" for key, val in sorted(variables.items()) if val is not None and val != ""
+    ]
+    return ", ".join(pairs) if pairs else None
+
+
+def _build_subject_dossier_views(
+    masked_data: Any,
+    subject_key: str,
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Build Subject, Visit, Record, and Query table rows and formatted interactive cards."""
+    subj: Any
+    if isinstance(masked_data, Mapping):
+        subj_obj = masked_data.get("subject_details", masked_data.get("subjectDetails"))
+        subj = subj_obj if isinstance(subj_obj, Mapping) else masked_data
+    else:
+        subj = getattr(masked_data, "subject_details", None)
+
+    visits = _extract_dossier_sequence(masked_data, "visits")
+    records = _extract_dossier_sequence(masked_data, "records")
+    queries = _extract_dossier_sequence(masked_data, "queries")
+
+    raw_keywords = _extract_dossier_sequence(subj, "keywords") if subj is not None else []
+    keywords_str = ", ".join(
+        str(_get_dossier_field(k, "keyword_name", "keywordName") or k) for k in raw_keywords
+    )
+
+    resolved_subject_key = (
+        _get_dossier_field(subj, "subject_key", "subjectKey") if subj is not None else None
+    ) or subject_key
+    subject_status = (
+        _get_dossier_field(subj, "subject_status", "subjectStatus") if subj is not None else None
+    )
+    site_name = _get_dossier_field(subj, "site_name", "siteName") if subj is not None else None
+    enrollment_date = (
+        _get_dossier_field(subj, "enrollment_start_date", "enrollmentStartDate")
+        if subj is not None
+        else None
+    )
+
+    summary_row: dict[str, Any] = {
+        "subject_key": resolved_subject_key,
+        "status": subject_status,
+        "site": site_name,
+        "enrollment_date": enrollment_date,
+        "visits": len(visits),
+        "records": len(records),
+        "queries": len(queries),
+        "keywords": keywords_str or None,
+    }
+
+    subject_card: dict[str, Any] = {
+        "section": "Subject",
+        "subject_key": resolved_subject_key,
+        "status": subject_status,
+        "site": site_name,
+        "enrollment_date": enrollment_date,
+        "keywords": keywords_str or None,
+        "visits": len(visits),
+        "records": len(records),
+        "queries": len(queries),
+    }
+
+    dossier_rows: list[dict[str, Any]] = [
+        {
+            "section": "Subject",
+            "key": resolved_subject_key,
+            "summary": site_name or "-",
+            "status": subject_status,
+            "date": enrollment_date,
+        }
+    ]
+    dossier_cards: list[dict[str, Any]] = [subject_card]
+
+    visit_rows: list[dict[str, Any]] = []
+    for visit in visits:
+        visit_id = _get_dossier_field(visit, "visit_id", "visitId")
+        interval = _get_dossier_field(visit, "interval_name", "intervalName")
+        visit_date = _get_dossier_field(visit, "visit_date", "visitDate")
+        start_date = _get_dossier_field(visit, "start_date", "startDate")
+        end_date = _get_dossier_field(visit, "end_date", "endDate")
+        due_date = _get_dossier_field(visit, "due_date", "dueDate")
+        visit_row = {
+            "visit_id": visit_id,
+            "interval": interval,
+            "visit_date": visit_date,
+            "start_date": start_date,
+            "end_date": end_date,
+            "due_date": due_date,
+        }
+        visit_rows.append(visit_row)
+        dossier_rows.append(
+            {
+                "section": "Visit",
+                "key": visit_id,
+                "summary": interval or "-",
+                "status": "Scheduled",
+                "date": visit_date or start_date,
+            }
+        )
+        dossier_cards.append({"section": "Visit", **visit_row})
+
+    record_rows: list[dict[str, Any]] = []
+    for record in records:
+        record_id = _get_dossier_field(record, "record_id", "recordId")
+        record_oid = _get_dossier_field(record, "record_oid", "recordOid")
+        form_key = _get_dossier_field(record, "form_key", "formKey")
+        rec_status = _get_dossier_field(record, "record_status", "recordStatus")
+        visit_id = _get_dossier_field(record, "visit_id", "visitId")
+        rec_type = _get_dossier_field(record, "record_type", "recordType")
+        date_created = _get_dossier_field(record, "date_created", "dateCreated")
+        date_modified = _get_dossier_field(record, "date_modified", "dateModified")
+        raw_vars = _get_dossier_field(record, "record_data", "recordData")
+        variables = _extract_record_variables(raw_vars)
+        record_rows.append(
+            {
+                "record_id": record_id,
+                "form_key": form_key,
+                "status": rec_status,
+                "visit_id": visit_id,
+                "date_created": date_created,
+                "variables": _format_record_variables_summary(variables),
+            }
+        )
+        dossier_rows.append(
+            {
+                "section": "Record",
+                "key": record_id,
+                "summary": form_key or "-",
+                "status": rec_status,
+                "date": date_created,
+            }
+        )
+        dossier_cards.append(
+            {
+                "section": "Record",
+                "record_id": record_id,
+                "record_oid": record_oid,
+                "form_key": form_key,
+                "record_status": rec_status,
+                "visit_id": visit_id,
+                "record_type": rec_type,
+                "date_created": date_created,
+                "date_modified": date_modified,
+                "record_data": variables,
+            }
+        )
+
+    query_rows: list[dict[str, Any]] = []
+    for query in queries:
+        query_id = _get_dossier_field(query, "annotation_id", "annotationId")
+        record_id = _get_dossier_field(query, "record_id", "recordId")
+        variable = _get_dossier_field(query, "variable")
+        query_type = _get_dossier_field(query, "type")
+        description = _get_dossier_field(query, "description")
+        raw_comments = _extract_dossier_sequence(query, "query_comments", "queryComments")
+        formatted_comments: list[dict[str, Any]] = []
+        for comment in raw_comments:
+            formatted_comments.append(
+                {
+                    "user": _get_dossier_field(comment, "user"),
+                    "date": _get_dossier_field(comment, "date"),
+                    "comment": _get_dossier_field(comment, "comment"),
+                    "closed": _get_dossier_field(comment, "closed"),
+                }
+            )
+        query_status = _get_dossier_field(query, "status")
+        if query_status is None and raw_comments:
+            last_comment = raw_comments[-1]
+            query_status = _get_dossier_field(last_comment, "annotation_status", "annotationStatus")
+            if query_status is None:
+                is_closed = _get_dossier_field(last_comment, "closed")
+                query_status = "Closed" if is_closed else "Open"
+        latest_comment = formatted_comments[-1]["comment"] if formatted_comments else None
+        latest_date = (
+            formatted_comments[-1]["date"]
+            if formatted_comments
+            else _get_dossier_field(query, "date_created", "dateCreated")
+        )
+        query_rows.append(
+            {
+                "query_id": query_id,
+                "record_id": record_id,
+                "variable": variable,
+                "type": query_type,
+                "status": query_status,
+                "description": description,
+                "latest_comment": latest_comment,
+            }
+        )
+        dossier_rows.append(
+            {
+                "section": "Query",
+                "key": query_id,
+                "summary": description or variable or "-",
+                "status": query_status,
+                "date": latest_date,
+            }
+        )
+        dossier_cards.append(
+            {
+                "section": "Query",
+                "query_id": query_id,
+                "record_id": record_id,
+                "variable": variable,
+                "type": query_type,
+                "status": query_status,
+                "description": description,
+                "comments": formatted_comments,
+            }
+        )
+
+    return summary_row, visit_rows, record_rows, query_rows, dossier_rows, dossier_cards
+
+
 def setup_subject_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
     """Set up the subject-data argparse subparsers."""
     subj_parser = subparsers.add_parser(
@@ -3628,51 +3896,53 @@ def setup_subject_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             emit_json([masked_data], "subject_data")
             return
 
-        if isinstance(masked_data, Mapping):
-            subj_dict = masked_data.get("subject_details", masked_data.get("subjectDetails"))
-            subj_map = subj_dict if isinstance(subj_dict, Mapping) else masked_data
-            raw_keywords = subj_map.get("keywords") or []
-            keywords_str = ", ".join(
-                str(
-                    k.get("keyword_name", k)
-                    if isinstance(k, Mapping)
-                    else getattr(k, "keyword_name", k)
-                )
-                for k in raw_keywords
+        (
+            summary_row,
+            visit_rows,
+            record_rows,
+            query_rows,
+            dossier_rows,
+            dossier_cards,
+        ) = _build_subject_dossier_views(masked_data, subject_key)
+
+        if not no_interactive and _spi_cli.is_interactive_terminal():
+            display_list(
+                dossier_rows,
+                "subject data",
+                details=dossier_cards,
+                interactive=True,
+                output_format=resolved_format,
             )
-            view_row = {
-                "subject_key": subj_map.get("subject_key", subj_map.get("subjectKey"))
-                or subject_key,
-                "status": subj_map.get("subject_status", subj_map.get("subjectStatus")),
-                "site": subj_map.get("site_name", subj_map.get("siteName")),
-                "enrollment_date": subj_map.get(
-                    "enrollment_start_date", subj_map.get("enrollmentStartDate")
-                ),
-                "visits": len(masked_data.get("visits") or []),
-                "records": len(masked_data.get("records") or []),
-                "queries": len(masked_data.get("queries") or []),
-                "keywords": keywords_str or None,
-            }
-        else:
-            subj = masked_data.subject_details
-            raw_keywords = getattr(subj, "keywords", None) or []
-            keywords_str = ", ".join(str(getattr(k, "keyword_name", k)) for k in raw_keywords)
-            view_row = {
-                "subject_key": getattr(subj, "subject_key", None) or subject_key,
-                "status": getattr(subj, "subject_status", None),
-                "site": getattr(subj, "site_name", None),
-                "enrollment_date": getattr(subj, "enrollment_start_date", None),
-                "visits": len(masked_data.visits),
-                "records": len(masked_data.records),
-                "queries": len(masked_data.queries),
-                "keywords": keywords_str or None,
-            }
+            return
 
         display_list(
-            [view_row],
+            [summary_row],
             "subject data",
-            details=[masked_data],
-            interactive=False if no_interactive else None,
+            interactive=False,
+            output_format=resolved_format,
+        )
+        write_stdout("")
+        display_list(
+            visit_rows,
+            "visits",
+            empty_msg="No Visits found.",
+            interactive=False,
+            output_format=resolved_format,
+        )
+        write_stdout("")
+        display_list(
+            record_rows,
+            "records",
+            empty_msg="No Records found.",
+            interactive=False,
+            output_format=resolved_format,
+        )
+        write_stdout("")
+        display_list(
+            query_rows,
+            "queries",
+            empty_msg="No Queries found.",
+            interactive=False,
             output_format=resolved_format,
         )
 
