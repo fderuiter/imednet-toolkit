@@ -5418,3 +5418,98 @@ async def test_tui_on_demand_resolution_sync_poll_fetch_result_fallbacks_and_err
     assert sfetch_entry.result_resolved is True
     assert sfetch_entry.record_errors is not None
     assert len(sync_fetch_facade.jobs.urls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tui_job_monitor_created_lifecycle_and_study_scoped_phi_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC 1 & AC 5: JobMonitor tracks CREATED jobs as active and masks study-scoped PHI during resolve_job_result."""
+    from imednet.models.study_config import StudyConfiguration
+
+    study_cfg = StudyConfiguration(
+        study_key="STUDY-TUI-PHI",
+        phi_fields=["CUSTOM_PATIENT_TAG"],
+    )
+    monkeypatch.setattr(
+        "imednet.integrations.enrichment.resolve_study_configuration",
+        lambda sk: study_cfg if sk == "STUDY-TUI-PHI" else None,
+    )
+
+    class _CreatedToCompletedJobs:
+        def fetch_result(self, _url: str) -> dict[str, Any]:
+            return {
+                "items": [
+                    {
+                        "recordId": 901,
+                        "subjectKey": "SUBJ-901",
+                        "status": "REJECTED",
+                        "CUSTOM_PATIENT_TAG": "RAW-TUI-TAG-SECRET",
+                        "variableErrors": [
+                            {
+                                "variable": "CUSTOM_PATIENT_TAG",
+                                "value": "RAW-TUI-INDIRECT-TAG",
+                                "message": "Invalid tag format",
+                            }
+                        ],
+                    }
+                ]
+            }
+
+    class _CreatedLifecycleFacade:
+        def __init__(self) -> None:
+            self.jobs = _CreatedToCompletedJobs()
+            self._step = 0
+
+        def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+            self._step += 1
+            if self._step == 1:
+                return JobStatus(batch_id=batch_id, study_key=study_key, state="created")
+            if self._step == 2:
+                return JobStatus(
+                    batch_id=batch_id, study_key=study_key, state=JobState.PROCESSING, progress=50
+                )
+            return JobStatus(
+                batch_id=batch_id,
+                study_key=study_key,
+                state=JobState.COMPLETED,
+                progress=100,
+                result_url=f"https://edc.example.test/{study_key}/{batch_id}/results",
+            )
+
+    mon = JobMonitor(_CreatedLifecycleFacade())
+    mon.current_study_key = "STUDY-TUI-PHI"
+    mon.track_jobs(["B-CREATED-PHI"], refresh=False)
+
+    # Step 1: CREATED state is active, not terminal
+    await mon.refresh_jobs()
+    entry = mon._entries_for_study("STUDY-TUI-PHI")["B-CREATED-PHI"]
+    assert entry.last_state is JobState.CREATED
+    assert entry.is_terminal is False
+
+    # Step 2: CREATED -> PROCESSING
+    await mon.refresh_jobs()
+    assert entry.last_state is JobState.PROCESSING
+    assert entry.is_terminal is False
+
+    # Step 3: PROCESSING -> COMPLETED
+    await mon.refresh_jobs()
+    assert entry.last_state is JobState.COMPLETED
+    assert entry.is_terminal is True
+
+    # On-demand resultUrl resolution applies study SensitivityRegistry
+    assert await mon.resolve_job_result("B-CREATED-PHI") is True
+    assert entry.result_resolved is True
+    assert entry.record_errors is not None
+    assert len(entry.record_errors) == 1
+    assert entry.record_errors[0]["CUSTOM_PATIENT_TAG"] == "***MASKED***"
+    assert entry.record_errors[0]["variableErrors"][0]["value"] == "***MASKED***"
+    assert entry.record_errors[0]["subjectKey"] == "SUBJ-901"
+    assert entry.warning is not None
+    assert "RAW-TUI-TAG-SECRET" not in entry.warning
+    assert "RAW-TUI-INDIRECT-TAG" not in entry.warning
+
+    assert mon.toggle_job_detail("B-CREATED-PHI") is True
+    assert "RAW-TUI-TAG-SECRET" not in mon._detail_text
+    assert "RAW-TUI-INDIRECT-TAG" not in mon._detail_text
+    assert "SUBJ-901" in mon._detail_text

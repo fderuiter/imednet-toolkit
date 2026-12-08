@@ -6,10 +6,14 @@ import inspect
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
+from imednet.core.context import (
+    resolve_active_study_sensitivity_registry,
+    study_context,
+)
 from imednet.errors import (
     ApiError,
     AuthenticationError,
@@ -35,7 +39,7 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
-def redact_cli_secrets(msg: str) -> str:
+def redact_cli_secrets(msg: str, *, sdk: Any = None) -> str:
     """Redact environment secrets, credentials, and inline clinical PHI from CLI messages."""
     redacted = msg
     for env_var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
@@ -46,7 +50,8 @@ def redact_cli_secrets(msg: str) -> str:
             stripped = val.strip()
             if stripped and stripped in redacted:
                 redacted = redacted.replace(stripped, "********")
-    return sanitize_diagnostic_text(redacted)
+    registry = resolve_active_study_sensitivity_registry(sdk=sdk)
+    return sanitize_diagnostic_text(redacted, registry=registry)
 
 
 _redact_secrets = redact_cli_secrets
@@ -145,70 +150,77 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                 sdk = mod_get_sdk()
             else:
                 sdk = _context_mod.get_sdk()
-        try:
-            return func(sdk, *args, **kwargs)
-        except SystemExit:
-            raise
-        except PathTraversalValidationError as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Error: {msg}")
-            sys.exit(1)
-        except (AuthenticationError, UnauthorizedError) as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Authentication Failed: {msg}")
-            sys.exit(1)
-        except (AuthorizationError, ForbiddenError) as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Permission Denied: {msg}")
-            sys.exit(1)
-        except RateLimitError as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Rate Limit Exceeded: {msg}")
-            sys.exit(1)
-        except NotFoundError as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Not Found: {msg}")
-            sys.exit(1)
-        except ClientError as exc:
-            msg = _redact_secrets(str(exc))
-            if isinstance(exc, ApiError) and exc.status_code is not None:
-                print_error(f"API Error: {msg}")
-            elif isinstance(exc, ValidationError):
-                print_error(f"Validation Error: {msg}")
-            else:
+        raw_study_arg = bound.arguments.get("study_key")
+        cli_study_ctx = (
+            study_context(raw_study_arg)
+            if isinstance(raw_study_arg, str) and raw_study_arg.strip()
+            else nullcontext()
+        )
+        with cli_study_ctx:
+            try:
+                return func(sdk, *args, **kwargs)
+            except SystemExit:
+                raise
+            except PathTraversalValidationError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
                 print_error(f"Error: {msg}")
-            sys.exit(1)
-        except ApiError as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"API Error: {msg}")
-            sys.exit(1)
-        except (JobFailedError, JobTimeoutError, TimeoutError) as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Job Error: {msg}")
-            sys.exit(1)
-        except ExportConfigurationError as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"ExportConfigurationError: {msg}")
-            sys.exit(1)
-        except ExportError as exc:
-            msg = _redact_secrets(str(exc))
-            print_error(f"Export Error: {msg}")
-            sys.exit(1)
-        except KeyboardInterrupt:
-            clear_line()
-            print_error("\nAborted by user.")
-            sys.exit(130)
-        except Exception as exc:  # pragma: no cover - defensive
-            if _is_broken_pipe_error(exc):
-                _silence_broken_pipe(sys.stdout)
-                return None  # type: ignore[return-value]
-            msg = _redact_secrets(str(exc))
-            print_error(f"Unexpected error: {msg}")
-            sys.exit(1)
-        finally:
-            close = getattr(sdk, "close", None)
-            if callable(close):
-                close()
+                sys.exit(1)
+            except (AuthenticationError, UnauthorizedError) as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Authentication Failed: {msg}")
+                sys.exit(1)
+            except (AuthorizationError, ForbiddenError) as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Permission Denied: {msg}")
+                sys.exit(1)
+            except RateLimitError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Rate Limit Exceeded: {msg}")
+                sys.exit(1)
+            except NotFoundError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Not Found: {msg}")
+                sys.exit(1)
+            except ClientError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                if isinstance(exc, ApiError) and exc.status_code is not None:
+                    print_error(f"API Error: {msg}")
+                elif isinstance(exc, ValidationError):
+                    print_error(f"Validation Error: {msg}")
+                else:
+                    print_error(f"Error: {msg}")
+                sys.exit(1)
+            except ApiError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"API Error: {msg}")
+                sys.exit(1)
+            except (JobFailedError, JobTimeoutError, TimeoutError) as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Job Error: {msg}")
+                sys.exit(1)
+            except ExportConfigurationError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"ExportConfigurationError: {msg}")
+                sys.exit(1)
+            except ExportError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Export Error: {msg}")
+                sys.exit(1)
+            except KeyboardInterrupt:
+                clear_line()
+                print_error("\nAborted by user.")
+                sys.exit(130)
+            except Exception as exc:  # pragma: no cover - defensive
+                if _is_broken_pipe_error(exc):
+                    _silence_broken_pipe(sys.stdout)
+                    return None  # type: ignore[return-value]
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Unexpected error: {msg}")
+                sys.exit(1)
+            finally:
+                close = getattr(sdk, "close", None)
+                if callable(close):
+                    close()
 
     wrapper.__signature__ = wrapper_sig  # type: ignore[attr-defined]
 

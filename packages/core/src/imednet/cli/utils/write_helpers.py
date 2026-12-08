@@ -1122,9 +1122,14 @@ def render_write_summary(
     """Render a :class:`BatchSubmissionSummary` and exit 1 when validation or jobs fail."""
     resolved_format = resolve_output_format(output_format)
     if summary.validation_report is not None and not summary.validation_report.is_valid:
+        reg = _resolve_cli_study_registry(summary.study_key)
         if resolved_format == "json":
             emit_json([_summary_to_json_item(summary)], resource, status="failed")
-        print_error(_redact_secrets(summary.validation_report.format_summary()))
+        print_error(
+            _redact_secrets(
+                sanitize_diagnostic_text(summary.validation_report.format_summary(), registry=reg)
+            )
+        )
         sys.exit(1)
 
     if not summary.all_successful:
@@ -1242,9 +1247,16 @@ def execute_cli_write(
         if partial is not None and (
             partial.validation_report is not None and not partial.validation_report.is_valid
         ):
+            reg = _resolve_cli_study_registry(partial.study_key)
             if resolved_format == "json":
                 emit_json([_summary_to_json_item(partial)], resource, status="failed")
-            print_error(_redact_secrets(partial.validation_report.format_summary()))
+            print_error(
+                _redact_secrets(
+                    sanitize_diagnostic_text(
+                        partial.validation_report.format_summary(), registry=reg
+                    )
+                )
+            )
             sys.exit(1)
 
         if partial is not None and (partial.jobs or partial.unsubmitted_chunks):
@@ -1296,7 +1308,12 @@ def exit_cli_validation_error(
     output_format: str | None = None,
 ) -> NoReturn:
     """Print a secret-redacted and PHI-masked CLI validation error, emit JSON if needed, and exit 1."""
-    redacted_msg = _redact_secrets(str(exc))
+    from imednet.core.context import resolve_active_study_sensitivity_registry
+
+    reg = _resolve_cli_study_registry(study_key)
+    if reg is None:
+        reg = resolve_active_study_sensitivity_registry(study_key)
+    redacted_msg = _redact_secrets(sanitize_diagnostic_text(str(exc), registry=reg))
     print_error(f"Validation Error: {redacted_msg}")
     if resolve_output_format(output_format) == "json":
         val_report = getattr(exc, "validation_report", None)
@@ -1305,7 +1322,7 @@ def exit_cli_validation_error(
             "allSuccessful": False,
             "error": redacted_msg,
             "validationReport": (
-                sanitize_diagnostic_payload(val_report.to_dict())
+                sanitize_diagnostic_payload(val_report.to_dict(), registry=reg)
                 if val_report is not None and hasattr(val_report, "to_dict")
                 else None
             ),

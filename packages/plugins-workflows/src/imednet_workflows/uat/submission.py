@@ -22,6 +22,7 @@ from imednet.spi.utils import (
     JobPoller,
     JobPollSummary,
     JobTimeoutError,
+    NormalizedBatchResult,
     call_async_facade_method,
     chunk_records,
     run_sync_over_async,
@@ -38,7 +39,6 @@ from .models import RecordTestType
 
 logger = logging.getLogger(__name__)
 
-_FAILED_ENTRY_STATUSES = {"FAIL", "FAILED", "ERROR"}
 _ENTRY_ID_FIELDS = (
     "subjectKey",
     "subject_key",
@@ -170,32 +170,13 @@ def _entry_has_identifier(entry: Any) -> bool:
 
 
 def _filter_non_failed_entries(items: list[Any]) -> list[Any]:
-    """Filter out per-record entries marked as failed."""
-    return [
-        entry
-        for entry in items
-        if not (
-            isinstance(entry, dict)
-            and str(entry.get("status") or "").upper() in _FAILED_ENTRY_STATUSES
-        )
-    ]
+    """Filter out per-record entries marked as failed, rejected, invalid, or carrying errors."""
+    return list(NormalizedBatchResult.from_payload(items).non_failed_entries)
 
 
 def _extract_batch_result_entries(results_payload: Any) -> list[Any]:
     """Extract non-failed per-record result entries from a polled JobStatus.results payload."""
-    if isinstance(results_payload, list):
-        return _filter_non_failed_entries(results_payload)
-    if isinstance(results_payload, dict):
-        for list_field in ("subjectKeys", "subject_keys", "subjects", "records", "data"):
-            nested = results_payload.get(list_field)
-            if isinstance(nested, list):
-                return _filter_non_failed_entries(nested)
-        if (
-            _entry_has_identifier(results_payload)
-            and str(results_payload.get("status") or "").upper() not in _FAILED_ENTRY_STATUSES
-        ):
-            return [results_payload]
-    return []
+    return list(NormalizedBatchResult.from_payload(results_payload).non_failed_entries)
 
 
 class SubmissionPhase(StrEnum):

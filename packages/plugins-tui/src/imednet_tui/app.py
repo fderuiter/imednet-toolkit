@@ -55,6 +55,7 @@ from imednet.spi.utils import (
     format_record_error_line,
     global_sensitivity_registry,
     is_fetchable_result_url,
+    resolve_active_study_sensitivity_registry,
     resolve_study_configuration,
     sanitize_diagnostic_payload,
     sanitize_diagnostic_text,
@@ -87,17 +88,19 @@ _VALID_ID_START_RE = re.compile(r"^[A-Za-z_]")
 _BATCH_TOKEN_SPLIT_RE = re.compile(r"[\s,]+")
 _SUCCESS_STATE_NAMES: frozenset[str] = frozenset({"COMPLETED", "COMPLETE", "SUCCESS"})
 _ACTIVE_STATE_NAMES: frozenset[str] = frozenset(
-    {"PROCESSING", "PENDING", "RUNNING", "QUEUED", "OPEN", "ACTIVE"}
+    {"CREATED", "PROCESSING", "PENDING", "RUNNING", "QUEUED", "OPEN", "ACTIVE"}
 )
+_ORIG_RESOLVE_STUDY_CONFIG = resolve_study_configuration
 
 
 class _StudyPhiRegistryCache:
-    """Session-scoped cache resolving ``StudyConfiguration.phi_fields`` per study."""
+    """Session-scoped cache resolving study-scoped ``SensitivityRegistry`` instances."""
 
     def __init__(self, sdk: object | None = None) -> None:
         """Initialize the per-study sensitivity registry cache."""
         self.sdk = sdk
         self._phi_fields_by_study: dict[str, tuple[str, ...]] = {}
+        self._registry_by_study: dict[str, SensitivityRegistry] = {}
         self._registry_cache: dict[
             tuple[str, frozenset[str], frozenset[str]],
             SensitivityRegistry,
@@ -106,6 +109,7 @@ class _StudyPhiRegistryCache:
     def clear(self) -> None:
         """Invalidate cached per-study ``phi_fields`` and isolated registries."""
         self._phi_fields_by_study.clear()
+        self._registry_by_study.clear()
         self._registry_cache.clear()
 
     def _resolve_phi_fields(self, study_key: str) -> tuple[str, ...]:
@@ -135,6 +139,16 @@ class _StudyPhiRegistryCache:
         )
         if cleaned_study is None:
             return global_sensitivity_registry
+        if resolve_study_configuration is _ORIG_RESOLVE_STUDY_CONFIG:
+            cached_reg = self._registry_by_study.get(cleaned_study)
+            if cached_reg is not None:
+                return cached_reg
+            resolved_reg = cast(
+                SensitivityRegistry,
+                resolve_active_study_sensitivity_registry(cleaned_study, sdk=self.sdk),
+            )
+            self._registry_by_study[cleaned_study] = resolved_reg
+            return resolved_reg
         phi_fields = self._resolve_phi_fields(cleaned_study)
         if not phi_fields:
             return global_sensitivity_registry
@@ -1596,6 +1610,7 @@ class JobMonitor(Container):
                             cloned_job,
                             fn,
                             batch_id=batch_id,
+                            registry=reg,
                         )
                     else:
                         resolved = await asyncio.to_thread(
@@ -1603,8 +1618,9 @@ class JobMonitor(Container):
                             cloned_job,
                             fn,
                             batch_id=batch_id,
+                            registry=reg,
                         )
-                    evaluate_job_state(resolved)
+                    evaluate_job_state(resolved, registry=reg)
         except JobFailedError as err:
             resolved_status = getattr(err, "status", None) or entry.last_job
             entry.last_job = resolved_status
@@ -1615,7 +1631,9 @@ class JobMonitor(Container):
             entry.result_resolved = True
             entry.resolving_result = False
             extracted = (
-                extract_record_errors(resolved_status) if resolved_status is not None else []
+                extract_record_errors(resolved_status, registry=reg)
+                if resolved_status is not None
+                else []
             )
             entry.record_errors = (
                 extracted if extracted else (list(err.record_errors) if err.record_errors else None)
@@ -1636,7 +1654,7 @@ class JobMonitor(Container):
                 raw_state = getattr(resolved, "state", None)
                 if raw_state is not None:
                     entry.last_state = raw_state
-                extracted = extract_record_errors(resolved)
+                extracted = extract_record_errors(resolved, registry=reg)
                 entry.record_errors = extracted if extracted else None
                 raw_failed = getattr(resolved, "failed_records", 0)
                 res_err = getattr(resolved, "result_error", None)
@@ -1644,6 +1662,7 @@ class JobMonitor(Container):
                     synth_err = JobFailedError(
                         f"Job {batch_id} ended in state {getattr(resolved, 'state', 'COMPLETED')}",
                         resolved,
+                        registry=reg,
                     )
                     entry.warning = _sanitize_text(synth_err, registry=reg)
 
@@ -2043,7 +2062,7 @@ class JobMonitor(Container):
             return
 
         try:
-            is_done = evaluate_job_state(job, previous_state=prev_state)
+            is_done = evaluate_job_state(job, previous_state=prev_state, registry=reg)
         except JobFailedError as err:
             if prev_state is not None and (
                 raw_state is None or not is_valid_job_transition(prev_state, raw_state)

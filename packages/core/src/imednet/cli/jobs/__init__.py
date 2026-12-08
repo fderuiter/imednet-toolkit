@@ -188,7 +188,19 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             print_error(f"Job Error: {redacted_msg}")
             sys.exit(1)
 
-        rendered_job = _sanitize_job_for_cli(job, study_key=study_key) if resolve_results else job
+        study_reg = _resolve_cli_study_registry(study_key) if resolve_results else None
+        rendered_job = (
+            _sanitize_job_for_cli(job, study_key=study_key, registry=study_reg)
+            if resolve_results
+            else job
+        )
+        if resolve_results and resolved_format == "json":
+            emit_json(
+                [_serialize_job_for_json(rendered_job, study_key=study_key, registry=study_reg)],
+                "jobs",
+                status="complete",
+            )
+            return
         summary_fields = JOB_RESOLVED_SUMMARY_FIELDS if resolve_results else JOB_SUMMARY_FIELDS
         display_list(
             [rendered_job],

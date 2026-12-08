@@ -29,6 +29,7 @@ from imednet.models._lifecycle import (
 )
 from imednet.models.base import ImednetBaseModel
 from imednet.models.engine import ModelEngine
+from imednet.models.jobs import JobState, normalize_job_state
 
 
 class RecordStatus(str, Enum):
@@ -199,7 +200,20 @@ class RecordJobResponse(ImednetBaseModel):
 
     job_id: str = Field("", alias="jobId")
     batch_id: str = Field("", alias="batchId")
-    state: str = Field("", alias="state")
+    state: JobState | str | None = Field(default="", alias="state")
+    date_created: str | None = Field(default=None, alias="dateCreated")
+    date_started: str | None = Field(default=None, alias="dateStarted")
+    date_finished: str | None = Field(default=None, alias="dateFinished")
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def _validate_state(cls, v: Any) -> JobState | str | None:
+        """Validate and normalize non-empty job state values to JobState."""
+        if v is None:
+            return None
+        if isinstance(v, str) and not v.strip():
+            return ""
+        return normalize_job_state(v)
 
 
 class RecordData(RootModel[dict[str, Any]]):

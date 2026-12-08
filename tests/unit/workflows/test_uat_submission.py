@@ -1592,3 +1592,154 @@ def test_submission_site_scoped_subject_isolation_south_site_never_reuses_other_
     )
     assert len(res_reuse.registration_batches) == 0
     assert res_reuse.enrolled_subject_keys == ["SUBJ-1001"]
+
+
+def test_uat_submission_unwraps_items_and_results_and_excludes_rejected_entries(mock_sdk):
+    """AC 3 & AC 6: BulkRecordSubmissionWorkflow unwraps items/results via NormalizedBatchResult and never writes Phase 2 data for rejected subjects."""
+    import ast
+    from pathlib import Path
+
+    from imednet_workflows.uat.submission import (
+        SubmissionPhase,
+        _extract_batch_result_entries,
+        _filter_non_failed_entries,
+    )
+
+    # 1. Verify uat/submission.py imports shared helpers exclusively via imednet.spi.*
+    submission_src = (
+        Path(__file__).resolve().parents[3]
+        / "packages/plugins-workflows/src/imednet_workflows/uat/submission.py"
+    )
+    tree = ast.parse(submission_src.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("imednet."):
+            assert node.module.startswith("imednet.spi."), (
+                f"Direct private core import found in uat/submission.py: {node.module}"
+            )
+
+    # 2. Direct filtering excludes REJECTED, INVALID, success=False, success='false', variableErrors, and failed lists
+    mixed_items = [
+        {"subjectKey": "SUBJ-OK-1", "status": "COMPLETED"},
+        {"subjectKey": "SUBJ-REJ", "status": "REJECTED"},
+        {"subjectKey": "SUBJ-INV", "status": "INVALID"},
+        {"subjectKey": "SUBJ-FALSE", "success": False},
+        {"subjectKey": "SUBJ-STR-FALSE", "success": "false"},
+        {
+            "subjectKey": "SUBJ-VAR-ERR",
+            "status": "COMPLETED",
+            "variableErrors": [{"variable": "AGE", "error": "Out of range"}],
+        },
+    ]
+    assert _filter_non_failed_entries(mixed_items) == [
+        {"subjectKey": "SUBJ-OK-1", "status": "COMPLETED"}
+    ]
+    assert _extract_batch_result_entries({"items": mixed_items}) == [
+        {"subjectKey": "SUBJ-OK-1", "status": "COMPLETED"}
+    ]
+    assert _extract_batch_result_entries(
+        {
+            "results": [{"subjectKey": "SUBJ-OK-2", "status": "CREATED"}],
+            "failed": [{"subjectKey": "SUBJ-FAIL-LIST"}],
+        }
+    ) == [{"subjectKey": "SUBJ-OK-2", "status": "CREATED"}]
+
+    # 3. Phase 1 accepted subjects wrapped in {"items": [...]} and {"results": [...]} correlate cleanly into Phase 2
+    for wrapper_key, enrolled_key in (("items", "SUBJ-ITEMS-1"), ("results", "SUBJ-RESULTS-1")):
+        wf_ok = BulkRecordSubmissionWorkflow(mock_sdk, skip_existing_subjects=False)
+        submitted_batches: list[list[dict[str, object]]] = []
+
+        def _create_ok(
+            _study: str,
+            payloads: list[dict[str, object]],
+            email_notify: object = None,
+            _captured: list[list[dict[str, object]]] = submitted_batches,
+        ) -> Job:
+            _captured.append(payloads)
+            return Job(batch_id=f"batch_{len(_captured)}", state="CREATED")
+
+        mock_sdk.create_record.side_effect = _create_ok
+        mock_sdk.get_subjects.side_effect = [[], []]
+        mock_sdk.get_job.return_value = JobStatus(
+            batch_id="batch_1",
+            state="COMPLETED",
+            results={wrapper_key: [{"subjectKey": enrolled_key, "status": "COMPLETED"}]},
+        )
+
+        rs_reg = GeneratedRecordSet(
+            form_key="REG",
+            form_name="Registration",
+            test_type=RecordTestType.REGISTER_SUBJECT,
+            payloads=[{"formKey": "REG", "siteName": "Site1", "data": {"AGE": 35}}],
+            subject_keys=["UAT-PH-1"],
+        )
+        rs_data = GeneratedRecordSet(
+            form_key="VIS",
+            form_name="Visit",
+            test_type=RecordTestType.CREATE_NEW_RECORD,
+            payloads=[{"formKey": "VIS", "subjectKey": "UAT-PH-1", "data": {"BP": 118}}],
+            subject_keys=["UAT-PH-1"],
+        )
+        res_ok = wf_ok.submit("study1", [rs_reg, rs_data])
+        assert res_ok.enrolled_subject_keys == [enrolled_key]
+        assert len(submitted_batches) == 2
+        assert submitted_batches[1][0]["subjectKey"] == enrolled_key
+
+    # 4. Rejected / invalid / success=False / variableErrors entries never proceed to Phase 2 Form submissions
+    for bad_entry in (
+        {"subjectKey": "SUBJ-REJECTED", "status": "REJECTED"},
+        {"subjectKey": "SUBJ-INVALID", "status": "INVALID"},
+        {"subjectKey": "SUBJ-BOOL-FALSE", "success": False},
+        {
+            "subjectKey": "SUBJ-VAR-ERR",
+            "variableErrors": [{"variable": "AGE", "error": "Invalid"}],
+        },
+    ):
+        wf_bad = BulkRecordSubmissionWorkflow(mock_sdk, skip_existing_subjects=False)
+        calls_for_bad: list[list[dict[str, object]]] = []
+
+        def _create_bad(
+            _study: str,
+            payloads: list[dict[str, object]],
+            email_notify: object = None,
+            _captured: list[list[dict[str, object]]] = calls_for_bad,
+        ) -> Job:
+            _captured.append(payloads)
+            return Job(batch_id="batch_bad", state="CREATED")
+
+        mock_sdk.create_record.side_effect = _create_bad
+        mock_sdk.get_subjects.side_effect = [[], []]
+        mock_sdk.get_job.return_value = JobStatus(
+            batch_id="batch_bad",
+            state="COMPLETED",
+            results={
+                "items": [
+                    {"subjectKey": "SUBJ-GOOD", "status": "COMPLETED"},
+                    bad_entry,
+                ]
+            },
+        )
+        rs_reg_mix = GeneratedRecordSet(
+            form_key="REG",
+            form_name="Registration",
+            test_type=RecordTestType.REGISTER_SUBJECT,
+            payloads=[
+                {"formKey": "REG", "siteName": "Site1", "data": {"AGE": 30}},
+                {"formKey": "REG", "siteName": "Site1", "data": {"AGE": 31}},
+            ],
+            subject_keys=["UAT-1", "UAT-2"],
+        )
+        rs_data_mix = GeneratedRecordSet(
+            form_key="VIS",
+            form_name="Visit",
+            test_type=RecordTestType.CREATE_NEW_RECORD,
+            payloads=[
+                {"formKey": "VIS", "subjectKey": "UAT-1", "data": {"BP": 120}},
+                {"formKey": "VIS", "subjectKey": "UAT-2", "data": {"BP": 121}},
+            ],
+            subject_keys=["UAT-1", "UAT-2"],
+        )
+        with pytest.raises(BulkSubmissionError):
+            wf_bad.submit("study1", [rs_reg_mix, rs_data_mix])
+        assert wf_bad.phase == SubmissionPhase.FAILED
+        # Phase 2 was never called
+        assert len(calls_for_bad) == 1
