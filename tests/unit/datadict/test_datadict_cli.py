@@ -1090,3 +1090,153 @@ def test_cli_to_odm_preserves_multi_mdv_signatures_reference_data_and_phi_maskin
     assert 'MetaDataVersion OID="MDV.1"' in from_json_text
     assert 'MetaDataVersion OID="MDV.2"' in from_json_text
     assert "***MASKED***" in from_json_text
+
+
+def test_cli_validate_odm_archive_json_text_and_json_modes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """from-odm --archive followed by validate exits 0 in text and json modes, and rejects malformed archives."""
+    source_odm = tmp_path / "signed_multi_mdv.xml"
+    source_odm.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" '
+        'FileType="Snapshot" FileOID="ODM.CLI.ARCH" CreationDateTime="2026-03-15T10:00:00Z">\n'
+        '  <Study OID="S.CLI">\n'
+        "    <GlobalVariables>\n"
+        "      <StudyName>CLI Archive Study</StudyName>\n"
+        "      <StudyDescription>CLI validation test</StudyDescription>\n"
+        "      <ProtocolName>S.CLI</ProtocolName>\n"
+        "    </GlobalVariables>\n"
+        '    <MetaDataVersion OID="MDV.1" Name="v1">\n'
+        '      <FormDef OID="FORM.DM" Name="Demographics" Repeating="No">\n'
+        '        <ItemGroupRef ItemGroupOID="IG.DM" OrderNumber="1" Mandatory="Yes"/>\n'
+        "      </FormDef>\n"
+        '      <ItemGroupDef OID="IG.DM" Name="DM Group" Repeating="No">\n'
+        '        <ItemRef ItemOID="IT.SEX" OrderNumber="1" Mandatory="No"/>\n'
+        "      </ItemGroupDef>\n"
+        '      <ItemDef OID="IT.SEX" Name="SEX" DataType="text">\n'
+        '        <Question><TranslatedText xml:lang="en">Sex</TranslatedText></Question>\n'
+        "      </ItemDef>\n"
+        "    </MetaDataVersion>\n"
+        "  </Study>\n"
+        '  <AdminData StudyOID="S.CLI">\n'
+        '    <User OID="USR.1" UserType="Investigator"><LoginName>pi</LoginName></User>\n'
+        '    <Location OID="LOC.1" Name="Site 1" LocationType="Site">\n'
+        '      <MetaDataVersionRef StudyOID="S.CLI" MetaDataVersionOID="MDV.1" EffectiveDate="2026-01-01"/>\n'
+        "    </Location>\n"
+        '    <SignatureDef OID="SIGDEF.PI" Methodology="Electronic">\n'
+        "      <Meaning>PI Approval</Meaning>\n"
+        "      <LegalReason>21 CFR Part 11</LegalReason>\n"
+        "    </SignatureDef>\n"
+        "  </AdminData>\n"
+        '  <ClinicalData StudyOID="S.CLI" MetaDataVersionOID="MDV.1">\n'
+        '    <SubjectData SubjectKey="SUBJ-01">\n'
+        '      <FormData FormOID="FORM.DM">\n'
+        '        <ItemGroupData ItemGroupOID="IG.DM">\n'
+        '          <ItemData ItemOID="IT.SEX" Value="F"/>\n'
+        "        </ItemGroupData>\n"
+        "        <Signature>\n"
+        '          <UserRef UserOID="USR.1"/>\n'
+        '          <LocationRef LocationOID="LOC.1"/>\n'
+        '          <SignatureRef SignatureOID="SIGDEF.PI"/>\n'
+        "          <DateTimeStamp>2026-03-15T09:30:00Z</DateTimeStamp>\n"
+        "        </Signature>\n"
+        "      </FormData>\n"
+        "    </SubjectData>\n"
+        "  </ClinicalData>\n"
+        "</ODM>\n",
+        encoding="utf-8",
+    )
+
+    archive_json = tmp_path / "extracted_archive.json"
+    app(["datadict", "from-odm", str(source_odm), "--archive", "--output", str(archive_json)])
+    capsys.readouterr()
+
+    # 1. Text mode passes with ODM archive specification label
+    app(["datadict", "validate", str(archive_json)])
+    text_out = capsys.readouterr().out
+    assert "Validation passed" in text_out
+    assert "CDISC ODM 1.3.2 archive specification" in text_out
+
+    # 2. JSON mode passes with valid=True and error_count=0
+    app(["datadict", "validate", str(archive_json), "--format", "json"])
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["valid"] is True
+    assert json_out["error_count"] == 0
+    assert json_out["errors"] == []
+
+    # 3. Custom --schema applies to nested DataDictionary
+    schema_file = tmp_path / "dd_schema.json"
+    app(["datadict", "schema", "-o", str(schema_file)])
+    capsys.readouterr()
+    app(["datadict", "validate", str(archive_json), "--schema", str(schema_file)])
+    assert "CDISC ODM 1.3.2 archive specification" in capsys.readouterr().out
+
+    # 4. Malformed OdmArchive JSON missing dataDictionary exits 1 with actionable error
+    missing_dd_file = tmp_path / "malformed_missing_dd.json"
+    missing_dd_file.write_text(
+        json.dumps({"fileOID": "ODM.BAD", "metaDataVersions": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_missing:
+        app(["datadict", "validate", str(missing_dd_file)])
+    assert exc_missing.value.code == 1
+    assert "dataDictionary" in capsys.readouterr().err
+
+    # 5. Malformed OdmArchive JSON with invalid nested dataDictionary exits 1 in JSON mode
+    bad_nested_file = tmp_path / "malformed_nested_dd.json"
+    bad_nested_file.write_text(
+        json.dumps(
+            {
+                "fileOID": "ODM.BAD.DD",
+                "dataDictionary": {
+                    "forms": [
+                        {"formKey": "DM", "variables": []},
+                        {"formKey": "DM", "variables": []},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc_nested:
+        app(["datadict", "validate", str(bad_nested_file), "--format", "json"])
+    assert exc_nested.value.code == 1
+    nested_payload = json.loads(capsys.readouterr().out)
+    assert nested_payload["valid"] is False
+    assert any("Duplicate formKey 'DM'" in err for err in nested_payload["errors"])
+
+    # 6. Standard DataDictionary and Dataset-JSON validation continue to report their own labels
+    dd_file = tmp_path / "plain_dd.json"
+    dd_file.write_text(
+        json.dumps({"forms": [{"formKey": "DM", "variables": []}]}),
+        encoding="utf-8",
+    )
+    app(["datadict", "validate", str(dd_file)])
+    assert "data dictionary specification" in capsys.readouterr().out
+
+    dsj_file = tmp_path / "dm.dataset.json"
+    dsj_file.write_text(
+        json.dumps(
+            {
+                "datasetJSONCreationDateTime": "2026-03-15T10:00:00Z",
+                "datasetJSONVersion": "1.1.0",
+                "itemGroupOID": "IG.DM",
+                "records": 1,
+                "name": "DM",
+                "label": "Demographics",
+                "columns": [
+                    {
+                        "itemOID": "IT.DM.USUBJID",
+                        "name": "USUBJID",
+                        "label": "Unique Subject Identifier",
+                        "dataType": "string",
+                    }
+                ],
+                "rows": [["SUBJ-01"]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    app(["datadict", "validate", str(dsj_file)])
+    assert "CDISC Dataset-JSON v1.1 specification" in capsys.readouterr().out

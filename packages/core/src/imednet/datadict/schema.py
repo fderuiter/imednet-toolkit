@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from .exchange import OdmArchive, OdmFormData, OdmItemGroupData, OdmSignature
 from .logic import (
     LogicTreeEvaluator,
     _is_dmy_variable,
@@ -34,6 +35,7 @@ __all__ = [
     "_safe_is_file",
     "get_schema",
     "validate",
+    "validate_odm_archive",
 ]
 
 
@@ -598,4 +600,137 @@ def validate(
     # 4. Regex safety and semantic validation (duplicate keys, broken references, inverted bounds)
     errors.extend(_validate_business_logic_regexes(dd))
     errors.extend(_validate_semantics(dd))
+    return errors
+
+
+def _check_odm_signature_ref(
+    sig: OdmSignature | None,
+    loc: str,
+    defined_sig_oids: set[str],
+    errors: list[str],
+) -> None:
+    if sig is None:
+        return
+    if sig.signature_oid not in defined_sig_oids:
+        errors.append(
+            f"[{loc}.signatureOID] Broken reference: signatureOID '{sig.signature_oid}' "
+            "does not exist in adminData.signatureDefs"
+        )
+
+
+def _check_odm_item_group_signatures(
+    item_groups: tuple[OdmItemGroupData, ...],
+    loc_prefix: str,
+    defined_sig_oids: set[str],
+    errors: list[str],
+) -> None:
+    for ig_idx, ig in enumerate(item_groups):
+        ig_loc = f"{loc_prefix}.{ig_idx}"
+        _check_odm_signature_ref(ig.signature, f"{ig_loc}.signature", defined_sig_oids, errors)
+        for item_idx, item in enumerate(ig.items):
+            _check_odm_signature_ref(
+                item.signature,
+                f"{ig_loc}.items.{item_idx}.signature",
+                defined_sig_oids,
+                errors,
+            )
+
+
+def _check_odm_form_signatures(
+    forms: tuple[OdmFormData, ...],
+    loc_prefix: str,
+    defined_sig_oids: set[str],
+    errors: list[str],
+) -> None:
+    for f_idx, fd in enumerate(forms):
+        f_loc = f"{loc_prefix}.{f_idx}"
+        _check_odm_signature_ref(fd.signature, f"{f_loc}.signature", defined_sig_oids, errors)
+        _check_odm_item_group_signatures(
+            fd.item_groups, f"{f_loc}.itemGroups", defined_sig_oids, errors
+        )
+
+
+def _validate_odm_archive_signature_refs(archive: OdmArchive) -> list[str]:
+    """Verify every referenced ``OdmSignature.signature_oid`` exists in ``admin_data``."""
+    defined_sig_oids = {
+        sdef.oid for admin in archive.admin_data for sdef in admin.signature_defs if sdef.oid
+    }
+    errors: list[str] = []
+    for c_idx, cd in enumerate(archive.clinical_data):
+        c_loc = f"clinicalData.{c_idx}"
+        for s_idx, sig in enumerate(cd.signatures):
+            _check_odm_signature_ref(sig, f"{c_loc}.signatures.{s_idx}", defined_sig_oids, errors)
+        for subj_idx, subj in enumerate(cd.subjects):
+            subj_loc = f"{c_loc}.subjects.{subj_idx}"
+            _check_odm_signature_ref(
+                subj.signature, f"{subj_loc}.signature", defined_sig_oids, errors
+            )
+            for se_idx, se in enumerate(subj.study_events):
+                se_loc = f"{subj_loc}.studyEvents.{se_idx}"
+                _check_odm_signature_ref(
+                    se.signature, f"{se_loc}.signature", defined_sig_oids, errors
+                )
+                _check_odm_form_signatures(se.forms, f"{se_loc}.forms", defined_sig_oids, errors)
+            _check_odm_form_signatures(subj.forms, f"{subj_loc}.forms", defined_sig_oids, errors)
+    for r_idx, ref in enumerate(archive.reference_data):
+        r_loc = f"referenceData.{r_idx}"
+        for s_idx, sig in enumerate(ref.signatures):
+            _check_odm_signature_ref(sig, f"{r_loc}.signatures.{s_idx}", defined_sig_oids, errors)
+        _check_odm_item_group_signatures(
+            ref.item_groups, f"{r_loc}.itemGroups", defined_sig_oids, errors
+        )
+    return errors
+
+
+def validate_odm_archive(
+    target: dict[str, Any] | str | Path | OdmArchive,
+    schema: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate an :class:`OdmArchive` instance, dict, JSON string, or JSON file.
+
+    Validates the canonical ``OdmArchive`` model structure, validates
+    ``archive.data_dictionary`` and every entry in ``archive.metadata_versions``
+    via :func:`validate`, and verifies that all referenced ``signatureOID`` values
+    exist in ``adminData.signatureDefs``.
+
+    Args:
+        target: ``OdmArchive`` instance, dict, JSON string, or path to JSON file.
+        schema: Optional JSON Schema applied to nested ``DataDictionary`` payloads.
+
+    Returns:
+        List of error strings (empty if valid).
+    """
+    archive: OdmArchive
+    if isinstance(target, OdmArchive):
+        archive = target
+    else:
+        data: Any
+        if isinstance(target, str | Path):
+            data, load_err = _parse_json_validation_source(target)
+            if load_err is not None:
+                return [load_err]
+        elif isinstance(target, dict):
+            data = target
+        else:
+            return [f"Unsupported target type for ODM archive validation: {type(target)}"]
+
+        try:
+            archive = OdmArchive.model_validate(data)
+        except ValidationError as val_err:
+            errors: list[str] = []
+            for err in val_err.errors():
+                loc = ".".join(str(p) for p in err.get("loc", ()))
+                msg = err.get("msg", "Validation error")
+                errors.append(f"[{loc}] {msg}" if loc else msg)
+            return errors
+
+    errors = []
+    for dd_err in validate(archive.data_dictionary, schema=schema):
+        errors.append(f"[dataDictionary] {dd_err}")
+
+    for mdv_idx, mdv in enumerate(archive.metadata_versions):
+        for mdv_err in validate(mdv.data_dictionary, schema=schema):
+            errors.append(f"[metaDataVersions.{mdv_idx}.dataDictionary] {mdv_err}")
+
+    errors.extend(_validate_odm_archive_signature_refs(archive))
     return errors

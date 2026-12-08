@@ -11,7 +11,7 @@ from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 
 from defusedxml import ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
@@ -65,8 +65,10 @@ from .exchange import (
     OdmItemData,
     OdmItemGroupData,
     OdmLocation,
+    OdmMetaDataVersion,
     OdmMetaDataVersionRef,
     OdmReferenceData,
+    OdmSignature,
     OdmStudyEventData,
     OdmSubjectData,
     OdmUser,
@@ -1574,6 +1576,879 @@ def build_odm_archive(
     )
 
 
+def _merge_dict_list_by_key(
+    prior_items: Sequence[Any],
+    delta_items: Sequence[Any],
+    key_field: str,
+) -> list[Any]:
+    """Union two lists of mapping items by *key_field*, preserving prior order."""
+    merged: list[Any] = []
+    index_by_key: dict[str, int] = {}
+    for entry in prior_items:
+        if isinstance(entry, Mapping):
+            key_val = entry.get(key_field)
+            if isinstance(key_val, str) and key_val.strip():
+                index_by_key[key_val.strip()] = len(merged)
+            merged.append(dict(entry))
+        else:
+            merged.append(entry)
+    for entry in delta_items:
+        if isinstance(entry, Mapping):
+            key_val = entry.get(key_field)
+            if isinstance(key_val, str) and key_val.strip():
+                norm_key = key_val.strip()
+                if norm_key in index_by_key:
+                    idx = index_by_key[norm_key]
+                    existing = merged[idx]
+                    if isinstance(existing, Mapping):
+                        merged[idx] = {**existing, **entry}
+                    else:
+                        merged[idx] = dict(entry)
+                else:
+                    index_by_key[norm_key] = len(merged)
+                    merged.append(dict(entry))
+            else:
+                merged.append(dict(entry))
+        elif entry not in merged:
+            merged.append(entry)
+    return merged
+
+
+def _merge_variables(
+    prior_vars: Sequence[Variable],
+    delta_vars: Sequence[Variable],
+) -> list[Variable]:
+    """Merge two variable lists by ``variableName``, preserving prior metadata attributes."""
+    merged: list[Variable] = list(prior_vars)
+    idx_by_name: dict[str, int] = {v.variableName: i for i, v in enumerate(merged)}
+    for d_var in delta_vars:
+        if d_var.variableName in idx_by_name:
+            idx = idx_by_name[d_var.variableName]
+            p_var = merged[idx]
+            p_extra = dict(p_var.extraAttributes)
+            d_extra = dict(d_var.extraAttributes)
+            merged_extra = {**p_extra, **d_extra}
+            if isinstance(p_extra.get("measurementUnits"), Sequence) and isinstance(
+                d_extra.get("measurementUnits"), Sequence
+            ):
+                merged_extra["measurementUnits"] = _merge_dict_list_by_key(
+                    p_extra["measurementUnits"],
+                    d_extra["measurementUnits"],
+                    "oid",
+                )
+            elif "measurementUnits" in p_extra and "measurementUnits" not in d_extra:
+                merged_extra["measurementUnits"] = p_extra["measurementUnits"]
+            merged[idx] = p_var.model_copy(
+                update={
+                    "label": d_var.label or p_var.label,
+                    "variableType": d_var.variableType or p_var.variableType,
+                    "choices": d_var.choices or p_var.choices,
+                    "extraAttributes": merged_extra,
+                }
+            )
+        else:
+            idx_by_name[d_var.variableName] = len(merged)
+            merged.append(d_var)
+    return merged
+
+
+def _is_synthetic_reference_item_group(ref_ig: Any) -> bool:
+    """Return True when *ref_ig* matches a bare auto-synthesized ReferenceData ItemGroupDef."""
+    if not ref_ig.variables:
+        return False
+    for var in ref_ig.variables:
+        if var.choices or var.variableType not in (None, "Text"):
+            return False
+        if var.label is not None and var.label != var.variableName:
+            return False
+        extra_keys = {k for k in var.extraAttributes if k != "itemOID"}
+        if extra_keys:
+            return False
+    return True
+
+
+def _merge_data_dictionaries(
+    prior_dd: DataDictionary,
+    delta_dd: DataDictionary,
+) -> DataDictionary:
+    """Immutably merge *delta_dd* into *prior_dd*, retaining prior forms, units, and visits."""
+    merged_forms: list[Form] = list(prior_dd.forms)
+    form_idx_by_key: dict[str, int] = {f.formKey: i for i, f in enumerate(merged_forms)}
+    for d_form in delta_dd.forms:
+        if d_form.formKey in form_idx_by_key:
+            idx = form_idx_by_key[d_form.formKey]
+            p_form = merged_forms[idx]
+            merged_vars = _merge_variables(p_form.variables, d_form.variables)
+            merged_var_by_name = {v.variableName: v for v in merged_vars}
+            merged_form_extra = {**p_form.extraAttributes, **d_form.extraAttributes}
+            merged_igs = [
+                ig.model_copy(
+                    update={
+                        "variables": [
+                            merged_var_by_name.get(v.variableName, v) for v in ig.variables
+                        ]
+                    }
+                )
+                for ig in p_form.itemGroups
+            ]
+            ig_oids = {ig.oid for ig in merged_igs if ig.oid}
+            for d_ig in d_form.itemGroups:
+                if not d_ig.oid or d_ig.oid not in ig_oids:
+                    merged_igs.append(d_ig)
+                    if d_ig.oid:
+                        ig_oids.add(d_ig.oid)
+            merged_forms[idx] = p_form.model_copy(
+                update={
+                    "formName": d_form.formName or p_form.formName,
+                    "variables": merged_vars,
+                    "itemGroups": merged_igs,
+                    "extraAttributes": merged_form_extra,
+                }
+            )
+        else:
+            form_idx_by_key[d_form.formKey] = len(merged_forms)
+            merged_forms.append(d_form)
+
+    p_meta_extra = dict(prior_dd.metadata.extraAttributes)
+    d_meta_extra = dict(delta_dd.metadata.extraAttributes)
+    merged_meta_extra = {**p_meta_extra, **d_meta_extra}
+
+    if isinstance(p_meta_extra.get("visits"), Sequence) or isinstance(
+        d_meta_extra.get("visits"), Sequence
+    ):
+        p_visits = (
+            p_meta_extra["visits"] if isinstance(p_meta_extra.get("visits"), Sequence) else ()
+        )
+        d_visits = (
+            d_meta_extra["visits"] if isinstance(d_meta_extra.get("visits"), Sequence) else ()
+        )
+        merged_meta_extra["visits"] = _merge_dict_list_by_key(p_visits, d_visits, "oid")
+
+    if isinstance(p_meta_extra.get("measurementUnits"), Sequence) or isinstance(
+        d_meta_extra.get("measurementUnits"), Sequence
+    ):
+        p_units = (
+            p_meta_extra["measurementUnits"]
+            if isinstance(p_meta_extra.get("measurementUnits"), Sequence)
+            else ()
+        )
+        d_units = (
+            d_meta_extra["measurementUnits"]
+            if isinstance(d_meta_extra.get("measurementUnits"), Sequence)
+            else ()
+        )
+        merged_meta_extra["measurementUnits"] = _merge_dict_list_by_key(p_units, d_units, "oid")
+
+    if isinstance(p_meta_extra.get("codeLists"), Sequence) or isinstance(
+        d_meta_extra.get("codeLists"), Sequence
+    ):
+        p_cls = (
+            p_meta_extra["codeLists"] if isinstance(p_meta_extra.get("codeLists"), Sequence) else ()
+        )
+        d_cls = (
+            d_meta_extra["codeLists"] if isinstance(d_meta_extra.get("codeLists"), Sequence) else ()
+        )
+        merged_meta_extra["codeLists"] = _merge_dict_list_by_key(p_cls, d_cls, "oid")
+
+    p_proto = p_meta_extra.get("protocol")
+    d_proto = d_meta_extra.get("protocol")
+    if isinstance(p_proto, Mapping) or isinstance(d_proto, Mapping):
+        merged_proto = {
+            **(dict(p_proto) if isinstance(p_proto, Mapping) else {}),
+            **(dict(d_proto) if isinstance(d_proto, Mapping) else {}),
+        }
+        p_se_refs = (
+            p_proto.get("studyEventRefs", ())
+            if isinstance(p_proto, Mapping) and isinstance(p_proto.get("studyEventRefs"), Sequence)
+            else ()
+        )
+        d_se_refs = (
+            d_proto.get("studyEventRefs", ())
+            if isinstance(d_proto, Mapping) and isinstance(d_proto.get("studyEventRefs"), Sequence)
+            else ()
+        )
+        if p_se_refs or d_se_refs:
+            merged_proto["studyEventRefs"] = _merge_dict_list_by_key(
+                p_se_refs, d_se_refs, "studyEventOid"
+            )
+        merged_meta_extra["protocol"] = merged_proto
+
+    merged_ref_igs = [
+        ig for ig in prior_dd.referenceItemGroups if not _is_synthetic_reference_item_group(ig)
+    ]
+    known_ref_ig_oids = {ig.oid for ig in merged_ref_igs if ig.oid}
+    for d_ref_ig in delta_dd.referenceItemGroups:
+        if not d_ref_ig.oid or d_ref_ig.oid not in known_ref_ig_oids:
+            merged_ref_igs.append(d_ref_ig)
+            if d_ref_ig.oid:
+                known_ref_ig_oids.add(d_ref_ig.oid)
+
+    merged_unassigned = list(prior_dd.unassignedBusinessLogic)
+    known_rule_ids = {r.id for r in merged_unassigned if r.id}
+    for d_rule in delta_dd.unassignedBusinessLogic:
+        if not d_rule.id or d_rule.id not in known_rule_ids:
+            merged_unassigned.append(d_rule)
+            if d_rule.id:
+                known_rule_ids.add(d_rule.id)
+
+    merged_metadata = prior_dd.metadata.model_copy(
+        update={
+            "studyKey": delta_dd.metadata.studyKey or prior_dd.metadata.studyKey,
+            "generatedAt": delta_dd.metadata.generatedAt or prior_dd.metadata.generatedAt,
+            "extraAttributes": merged_meta_extra,
+        }
+    )
+    return prior_dd.model_copy(
+        update={
+            "metadata": merged_metadata,
+            "forms": merged_forms,
+            "referenceItemGroups": merged_ref_igs,
+            "unassignedBusinessLogic": merged_unassigned,
+        }
+    )
+
+
+def _merge_metadata_versions(
+    prior_archive: OdmArchive,
+    delta_archive: OdmArchive,
+) -> tuple[DataDictionary, tuple[OdmMetaDataVersion, ...], str, str | None]:
+    """Preserve historical ``OdmMetaDataVersion`` entries and update or append the active MDV."""
+    delta_oid = delta_archive.metadata_version_oid
+    delta_name = delta_archive.metadata_version_name
+    prior_mdvs = list(prior_archive.metadata_versions)
+
+    if not prior_mdvs and not delta_archive.metadata_versions:
+        if delta_oid == prior_archive.metadata_version_oid:
+            merged_dd = _merge_data_dictionaries(
+                prior_archive.data_dictionary, delta_archive.data_dictionary
+            )
+            return (
+                merged_dd,
+                (),
+                delta_oid,
+                delta_name or prior_archive.metadata_version_name,
+            )
+        prior_mdvs = [
+            OdmMetaDataVersion(
+                oid=prior_archive.metadata_version_oid,
+                name=prior_archive.metadata_version_name or prior_archive.metadata_version_oid,
+                dataDictionary=prior_archive.data_dictionary,
+            )
+        ]
+
+    if not prior_mdvs:
+        prior_mdvs = [
+            OdmMetaDataVersion(
+                oid=prior_archive.metadata_version_oid,
+                name=prior_archive.metadata_version_name or prior_archive.metadata_version_oid,
+                dataDictionary=prior_archive.data_dictionary,
+            )
+        ]
+
+    mdv_idx_by_oid: dict[str, int] = {m.oid: i for i, m in enumerate(prior_mdvs)}
+    delta_mdv_entries: list[OdmMetaDataVersion] = (
+        list(delta_archive.metadata_versions)
+        if delta_archive.metadata_versions
+        else [
+            OdmMetaDataVersion(
+                oid=delta_oid,
+                name=delta_name or delta_oid,
+                dataDictionary=delta_archive.data_dictionary,
+            )
+        ]
+    )
+
+    for d_mdv in delta_mdv_entries:
+        if d_mdv.oid in mdv_idx_by_oid:
+            idx = mdv_idx_by_oid[d_mdv.oid]
+            p_mdv = prior_mdvs[idx]
+            merged_mdv_dd = _merge_data_dictionaries(p_mdv.data_dictionary, d_mdv.data_dictionary)
+            prior_mdvs[idx] = p_mdv.model_copy(
+                update={
+                    "name": p_mdv.name or d_mdv.name,
+                    "description": p_mdv.description or d_mdv.description,
+                    "include": p_mdv.include or d_mdv.include,
+                    "data_dictionary": merged_mdv_dd,
+                }
+            )
+        else:
+            mdv_idx_by_oid[d_mdv.oid] = len(prior_mdvs)
+            prior_mdvs.append(d_mdv)
+
+    active_idx = mdv_idx_by_oid.get(delta_oid)
+    active_dd = (
+        prior_mdvs[active_idx].data_dictionary
+        if active_idx is not None
+        else _merge_data_dictionaries(prior_archive.data_dictionary, delta_archive.data_dictionary)
+    )
+    active_name = (
+        prior_mdvs[active_idx].name
+        if active_idx is not None
+        else (delta_name or prior_archive.metadata_version_name)
+    )
+    return active_dd, tuple(prior_mdvs), delta_oid, active_name
+
+
+def _merge_admin_data(
+    prior_admins: Sequence[OdmAdminData],
+    delta_admins: Sequence[OdmAdminData],
+) -> tuple[OdmAdminData, ...]:
+    """Union ``OdmAdminData`` containers by ``study_oid`` and child OIDs."""
+    merged: list[OdmAdminData] = list(prior_admins)
+    idx_by_study: dict[str | None, int] = {ad.study_oid: i for i, ad in enumerate(merged)}
+
+    for d_ad in delta_admins:
+        if d_ad.study_oid not in idx_by_study:
+            idx_by_study[d_ad.study_oid] = len(merged)
+            merged.append(d_ad)
+            continue
+
+        idx = idx_by_study[d_ad.study_oid]
+        p_ad = merged[idx]
+
+        users_out = list(p_ad.users)
+        user_oids = {u.oid for u in users_out}
+        for d_user in d_ad.users:
+            if d_user.oid not in user_oids:
+                users_out.append(d_user)
+                user_oids.add(d_user.oid)
+
+        locs_out = list(p_ad.locations)
+        loc_idx_by_oid = {loc.oid: i for i, loc in enumerate(locs_out)}
+        for d_loc in d_ad.locations:
+            if d_loc.oid not in loc_idx_by_oid:
+                loc_idx_by_oid[d_loc.oid] = len(locs_out)
+                locs_out.append(d_loc)
+            else:
+                l_idx = loc_idx_by_oid[d_loc.oid]
+                p_loc = locs_out[l_idx]
+                existing_refs = list(p_loc.metadata_version_refs)
+                seen_ref_keys = {(r.study_oid, r.metadata_version_oid) for r in existing_refs}
+                refs_changed = False
+                for d_ref in d_loc.metadata_version_refs:
+                    rk = (d_ref.study_oid, d_ref.metadata_version_oid)
+                    if rk not in seen_ref_keys:
+                        existing_refs.append(d_ref)
+                        seen_ref_keys.add(rk)
+                        refs_changed = True
+                if refs_changed:
+                    locs_out[l_idx] = p_loc.model_copy(
+                        update={"metadata_version_refs": tuple(existing_refs)}
+                    )
+
+        sigs_out = list(p_ad.signature_defs)
+        sig_oids = {s.oid for s in sigs_out}
+        for d_sig in d_ad.signature_defs:
+            if d_sig.oid not in sig_oids:
+                sigs_out.append(d_sig)
+                sig_oids.add(d_sig.oid)
+
+        merged[idx] = p_ad.model_copy(
+            update={
+                "users": tuple(users_out),
+                "locations": tuple(locs_out),
+                "signature_defs": tuple(sigs_out),
+                "extra_attributes": {**p_ad.extra_attributes, **d_ad.extra_attributes},
+            }
+        )
+
+    return tuple(merged)
+
+
+_PoolEntryT = TypeVar("_PoolEntryT", OdmAuditRecord, OdmSignature, OdmAnnotation)
+
+
+def _merge_pool_entries(
+    prior_entries: Sequence[_PoolEntryT],
+    delta_entries: Sequence[_PoolEntryT],
+) -> tuple[_PoolEntryT, ...]:
+    """Union ODM pool entries preserving prior items and avoiding duplicate IDs or values."""
+    merged: list[_PoolEntryT] = list(prior_entries)
+    seen_ids: set[str] = {entry.id for entry in merged if entry.id is not None}
+    for d_entry in delta_entries:
+        if d_entry.id is not None:
+            if d_entry.id in seen_ids:
+                continue
+            seen_ids.add(d_entry.id)
+            merged.append(d_entry)
+        elif d_entry not in merged:
+            merged.append(d_entry)
+    return tuple(merged)
+
+
+def _is_excluded_item_group(
+    ig: OdmItemGroupData,
+    excluded_ids: set[str],
+    *,
+    filter_removed: bool = False,
+) -> bool:
+    if filter_removed and ig.transaction_type == "Remove":
+        return True
+    rep = ig.item_group_repeat_key
+    return rep is not None and rep.strip() in excluded_ids
+
+
+def _prune_removed_items(
+    ig: OdmItemGroupData,
+    *,
+    filter_removed: bool,
+) -> OdmItemGroupData:
+    if not filter_removed or not any(it.transaction_type == "Remove" for it in ig.items):
+        return ig
+    return ig.model_copy(
+        update={"items": tuple(it for it in ig.items if it.transaction_type != "Remove")}
+    )
+
+
+def _has_form_evidence(fd: OdmFormData) -> bool:
+    return bool(
+        fd.signature is not None
+        or fd.signature_id is not None
+        or fd.audit_record is not None
+        or fd.annotations
+    )
+
+
+def _has_event_evidence(se: OdmStudyEventData) -> bool:
+    return bool(
+        se.signature is not None
+        or se.signature_id is not None
+        or se.audit_record is not None
+        or se.annotations
+    )
+
+
+def _merge_item_group_lists(
+    prior_igs: Sequence[OdmItemGroupData],
+    delta_igs: Sequence[OdmItemGroupData],
+    excluded_ids: set[str],
+    *,
+    filter_removed: bool = False,
+) -> tuple[OdmItemGroupData, ...]:
+    """Prune excluded prior item groups and upsert delta item groups in order."""
+    merged: list[OdmItemGroupData] = [
+        _prune_removed_items(ig, filter_removed=filter_removed)
+        for ig in prior_igs
+        if not _is_excluded_item_group(ig, excluded_ids, filter_removed=filter_removed)
+    ]
+    idx_by_key: dict[tuple[str, str | None], int] = {
+        (ig.item_group_oid, ig.item_group_repeat_key): i for i, ig in enumerate(merged)
+    }
+    for d_ig in delta_igs:
+        key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
+        if d_ig.item_group_repeat_key is not None and key in idx_by_key:
+            merged[idx_by_key[key]] = d_ig
+        elif d_ig.item_group_repeat_key is None and d_ig in merged:
+            continue
+        else:
+            idx_by_key[key] = len(merged)
+            merged.append(d_ig)
+    return tuple(merged)
+
+
+def _merge_form_lists(
+    prior_forms: Sequence[OdmFormData],
+    delta_forms: Sequence[OdmFormData],
+    excluded_ids: set[str],
+    *,
+    filter_removed: bool = False,
+) -> tuple[OdmFormData, ...]:
+    """Merge ``OdmFormData`` sequences by ``(form_oid, form_repeat_key)``."""
+    delta_by_key: dict[tuple[str, str | None], OdmFormData] = {
+        (fd.form_oid, fd.form_repeat_key): fd for fd in delta_forms
+    }
+    merged: list[OdmFormData] = []
+    handled_keys: set[tuple[str, str | None]] = set()
+
+    for p_fd in prior_forms:
+        if filter_removed and p_fd.transaction_type == "Remove":
+            continue
+        key = (p_fd.form_oid, p_fd.form_repeat_key)
+        d_fd = delta_by_key.get(key)
+        if d_fd is not None:
+            handled_keys.add(key)
+            new_igs = _merge_item_group_lists(
+                p_fd.item_groups, d_fd.item_groups, excluded_ids, filter_removed=filter_removed
+            )
+            merged.append(
+                p_fd.model_copy(
+                    update={
+                        "transaction_type": p_fd.transaction_type or d_fd.transaction_type,
+                        "signature_id": p_fd.signature_id or d_fd.signature_id,
+                        "audit_record": p_fd.audit_record or d_fd.audit_record,
+                        "signature": p_fd.signature or d_fd.signature,
+                        "annotations": _merge_pool_entries(p_fd.annotations, d_fd.annotations),
+                        "item_groups": new_igs,
+                    }
+                )
+            )
+        else:
+            pruned_igs = _merge_item_group_lists(
+                p_fd.item_groups, (), excluded_ids, filter_removed=filter_removed
+            )
+            if pruned_igs == p_fd.item_groups:
+                merged.append(p_fd)
+            elif pruned_igs or _has_form_evidence(p_fd):
+                merged.append(p_fd.model_copy(update={"item_groups": pruned_igs}))
+
+    for d_fd in delta_forms:
+        key = (d_fd.form_oid, d_fd.form_repeat_key)
+        if key not in handled_keys:
+            merged.append(d_fd)
+
+    return tuple(merged)
+
+
+def _merge_study_event_lists(
+    prior_events: Sequence[OdmStudyEventData],
+    delta_events: Sequence[OdmStudyEventData],
+    excluded_ids: set[str],
+    *,
+    filter_removed: bool = False,
+) -> tuple[OdmStudyEventData, ...]:
+    """Merge ``OdmStudyEventData`` sequences by ``(study_event_oid, study_event_repeat_key)``."""
+    delta_by_key: dict[tuple[str, str | None], OdmStudyEventData] = {
+        (se.study_event_oid, se.study_event_repeat_key): se for se in delta_events
+    }
+    merged: list[OdmStudyEventData] = []
+    handled_keys: set[tuple[str, str | None]] = set()
+
+    for p_se in prior_events:
+        if filter_removed and p_se.transaction_type == "Remove":
+            continue
+        key = (p_se.study_event_oid, p_se.study_event_repeat_key)
+        d_se = delta_by_key.get(key)
+        if d_se is not None:
+            handled_keys.add(key)
+            new_forms = _merge_form_lists(
+                p_se.forms, d_se.forms, excluded_ids, filter_removed=filter_removed
+            )
+            merged.append(
+                p_se.model_copy(
+                    update={
+                        "transaction_type": p_se.transaction_type or d_se.transaction_type,
+                        "signature_id": p_se.signature_id or d_se.signature_id,
+                        "audit_record": p_se.audit_record or d_se.audit_record,
+                        "signature": p_se.signature or d_se.signature,
+                        "annotations": _merge_pool_entries(p_se.annotations, d_se.annotations),
+                        "forms": new_forms,
+                    }
+                )
+            )
+        else:
+            pruned_forms = _merge_form_lists(
+                p_se.forms, (), excluded_ids, filter_removed=filter_removed
+            )
+            if pruned_forms == p_se.forms:
+                merged.append(p_se)
+            elif pruned_forms or _has_event_evidence(p_se):
+                merged.append(p_se.model_copy(update={"forms": pruned_forms}))
+
+    for d_se in delta_events:
+        key = (d_se.study_event_oid, d_se.study_event_repeat_key)
+        if key not in handled_keys:
+            merged.append(d_se)
+
+    return tuple(merged)
+
+
+def _merge_subject_lists(
+    prior_subjects: Sequence[OdmSubjectData],
+    delta_subjects: Sequence[OdmSubjectData],
+    excluded_ids: set[str],
+    *,
+    filter_removed: bool = False,
+) -> tuple[OdmSubjectData, ...]:
+    """Merge ``OdmSubjectData`` sequences by ``subject_key``."""
+    delta_by_key: dict[str, OdmSubjectData] = {s.subject_key: s for s in delta_subjects}
+    merged: list[OdmSubjectData] = []
+    handled_keys: set[str] = set()
+
+    for p_subj in prior_subjects:
+        if filter_removed and p_subj.transaction_type == "Remove":
+            continue
+        d_subj = delta_by_key.get(p_subj.subject_key)
+        if d_subj is not None:
+            handled_keys.add(p_subj.subject_key)
+            new_events = _merge_study_event_lists(
+                p_subj.study_events,
+                d_subj.study_events,
+                excluded_ids,
+                filter_removed=filter_removed,
+            )
+            new_forms = _merge_form_lists(
+                p_subj.forms, d_subj.forms, excluded_ids, filter_removed=filter_removed
+            )
+            merged.append(
+                p_subj.model_copy(
+                    update={
+                        "transaction_type": p_subj.transaction_type or d_subj.transaction_type,
+                        "investigator_user_oid": (
+                            p_subj.investigator_user_oid or d_subj.investigator_user_oid
+                        ),
+                        "site_location_oid": p_subj.site_location_oid or d_subj.site_location_oid,
+                        "signature_id": p_subj.signature_id or d_subj.signature_id,
+                        "audit_record": p_subj.audit_record or d_subj.audit_record,
+                        "signature": p_subj.signature or d_subj.signature,
+                        "annotations": _merge_pool_entries(p_subj.annotations, d_subj.annotations),
+                        "study_events": new_events,
+                        "forms": new_forms,
+                    }
+                )
+            )
+        else:
+            pruned_events = _merge_study_event_lists(
+                p_subj.study_events, (), excluded_ids, filter_removed=filter_removed
+            )
+            pruned_forms = _merge_form_lists(
+                p_subj.forms, (), excluded_ids, filter_removed=filter_removed
+            )
+            if pruned_events == p_subj.study_events and pruned_forms == p_subj.forms:
+                merged.append(p_subj)
+            else:
+                merged.append(
+                    p_subj.model_copy(update={"study_events": pruned_events, "forms": pruned_forms})
+                )
+
+    for d_subj in delta_subjects:
+        if d_subj.subject_key not in handled_keys:
+            merged.append(d_subj)
+
+    return tuple(merged)
+
+
+def _merge_clinical_data(
+    prior_clinical: Sequence[OdmClinicalData],
+    delta_clinical: Sequence[OdmClinicalData],
+    excluded_ids: set[str],
+    *,
+    filter_removed: bool = False,
+) -> tuple[OdmClinicalData, ...]:
+    """Merge ``OdmClinicalData`` containers by ``(study_oid, metadata_version_oid)``."""
+    delta_by_key: dict[tuple[str, str], OdmClinicalData] = {
+        (cd.study_oid, cd.metadata_version_oid): cd for cd in delta_clinical
+    }
+    merged: list[OdmClinicalData] = []
+    handled_keys: set[tuple[str, str]] = set()
+
+    for p_cd in prior_clinical:
+        key = (p_cd.study_oid, p_cd.metadata_version_oid)
+        d_cd = delta_by_key.get(key)
+        if d_cd is not None:
+            handled_keys.add(key)
+            merged.append(
+                p_cd.model_copy(
+                    update={
+                        "subjects": _merge_subject_lists(
+                            p_cd.subjects,
+                            d_cd.subjects,
+                            excluded_ids,
+                            filter_removed=filter_removed,
+                        ),
+                        "audit_records": _merge_pool_entries(
+                            p_cd.audit_records, d_cd.audit_records
+                        ),
+                        "signatures": _merge_pool_entries(p_cd.signatures, d_cd.signatures),
+                        "annotations": _merge_pool_entries(p_cd.annotations, d_cd.annotations),
+                    }
+                )
+            )
+        else:
+            pruned_subjects = _merge_subject_lists(
+                p_cd.subjects, (), excluded_ids, filter_removed=filter_removed
+            )
+            if pruned_subjects == p_cd.subjects:
+                merged.append(p_cd)
+            else:
+                merged.append(p_cd.model_copy(update={"subjects": pruned_subjects}))
+
+    for d_cd in delta_clinical:
+        key = (d_cd.study_oid, d_cd.metadata_version_oid)
+        if key not in handled_keys:
+            merged.append(d_cd)
+
+    return tuple(merged)
+
+
+def _collect_form_item_group_oids(archive: OdmArchive) -> set[str]:
+    """Return all ``ItemGroupOID`` values corresponding to study forms in *archive*."""
+    oids: set[str] = set()
+    dds = [archive.data_dictionary, *(m.data_dictionary for m in archive.metadata_versions)]
+    for dd in dds:
+        for form in dd.forms:
+            if form.formKey:
+                oids.add(f"IG.{form.formKey}")
+                oids.add(f"IG_{form.formKey}")
+            preserved_ig = form.extraAttributes.get("itemGroupOID")
+            if isinstance(preserved_ig, str) and preserved_ig.strip():
+                oids.add(preserved_ig.strip())
+            for ig in form.itemGroups:
+                if ig.oid:
+                    oids.add(ig.oid)
+    return oids
+
+
+def _merge_reference_data(
+    prior_refs: Sequence[OdmReferenceData],
+    delta_refs: Sequence[OdmReferenceData],
+    excluded_ids: set[str],
+    *,
+    form_ig_oids: set[str],
+    filter_removed: bool = False,
+) -> tuple[OdmReferenceData, ...]:
+    """Merge ``OdmReferenceData`` containers by ``(study_oid, metadata_version_oid)``."""
+    delta_by_key: dict[tuple[str, str], OdmReferenceData] = {
+        (ref.study_oid, ref.metadata_version_oid): ref for ref in delta_refs
+    }
+    merged: list[OdmReferenceData] = []
+    handled_keys: set[tuple[str, str]] = set()
+
+    def _merge_ref_igs(
+        p_igs: Sequence[OdmItemGroupData],
+        d_igs: Sequence[OdmItemGroupData],
+    ) -> tuple[OdmItemGroupData, ...]:
+        kept: list[OdmItemGroupData] = []
+        for ig in p_igs:
+            if filter_removed and ig.transaction_type == "Remove":
+                continue
+            if ig.item_group_oid in form_ig_oids and _is_excluded_item_group(
+                ig, excluded_ids, filter_removed=filter_removed
+            ):
+                continue
+            kept.append(_prune_removed_items(ig, filter_removed=filter_removed))
+        idx_by_key: dict[tuple[str, str | None], int] = {
+            (ig.item_group_oid, ig.item_group_repeat_key): i for i, ig in enumerate(kept)
+        }
+        for d_ig in d_igs:
+            key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
+            if d_ig.item_group_repeat_key is not None and key in idx_by_key:
+                kept[idx_by_key[key]] = d_ig
+            elif d_ig.item_group_repeat_key is None and d_ig in kept:
+                continue
+            else:
+                idx_by_key[key] = len(kept)
+                kept.append(d_ig)
+        return tuple(kept)
+
+    for p_ref in prior_refs:
+        key = (p_ref.study_oid, p_ref.metadata_version_oid)
+        d_ref = delta_by_key.get(key)
+        if d_ref is not None:
+            handled_keys.add(key)
+            merged.append(
+                p_ref.model_copy(
+                    update={
+                        "item_groups": _merge_ref_igs(p_ref.item_groups, d_ref.item_groups),
+                        "audit_records": _merge_pool_entries(
+                            p_ref.audit_records, d_ref.audit_records
+                        ),
+                        "signatures": _merge_pool_entries(p_ref.signatures, d_ref.signatures),
+                        "annotations": _merge_pool_entries(p_ref.annotations, d_ref.annotations),
+                    }
+                )
+            )
+        else:
+            pruned_igs = _merge_ref_igs(p_ref.item_groups, ())
+            if pruned_igs == p_ref.item_groups:
+                merged.append(p_ref)
+            elif pruned_igs or p_ref.audit_records or p_ref.signatures or p_ref.annotations:
+                merged.append(p_ref.model_copy(update={"item_groups": pruned_igs}))
+
+    for d_ref in delta_refs:
+        key = (d_ref.study_oid, d_ref.metadata_version_oid)
+        if key not in handled_keys:
+            merged.append(d_ref)
+
+    return tuple(merged)
+
+
+def merge_odm_archives(
+    prior_archive: OdmArchive,
+    delta_archive: OdmArchive,
+    exclude_record_ids: Collection[str] = (),
+) -> OdmArchive:
+    """Immutably merge *delta_archive* into *prior_archive* at the typed model level.
+
+    Untouched clinical, administrative, reference, signature, measurement unit,
+    repeat key, and historical ``MetaDataVersion`` structures from *prior_archive*
+    are preserved verbatim while pruning any ``OdmItemGroupData`` whose
+    ``item_group_repeat_key`` matches *exclude_record_ids*.
+    """
+    excluded_ids = {str(rid).strip() for rid in exclude_record_ids if str(rid).strip()}
+    effective_file_type = delta_archive.file_type or prior_archive.file_type
+    filter_removed = effective_file_type == "Snapshot"
+
+    merged_dd, merged_mdvs, active_mdv_oid, active_mdv_name = _merge_metadata_versions(
+        prior_archive, delta_archive
+    )
+    merged_admin = _merge_admin_data(prior_archive.admin_data, delta_archive.admin_data)
+    merged_clinical = _merge_clinical_data(
+        prior_archive.clinical_data,
+        delta_archive.clinical_data,
+        excluded_ids,
+        filter_removed=filter_removed,
+    )
+    form_ig_oids = _collect_form_item_group_oids(prior_archive) | _collect_form_item_group_oids(
+        delta_archive
+    )
+    merged_ref = _merge_reference_data(
+        prior_archive.reference_data,
+        delta_archive.reference_data,
+        excluded_ids,
+        form_ig_oids=form_ig_oids,
+        filter_removed=filter_removed,
+    )
+
+    warnings_out: list[str] = list(prior_archive.validation_warnings)
+    for w in delta_archive.validation_warnings:
+        if w not in warnings_out:
+            warnings_out.append(w)
+
+    return prior_archive.model_copy(
+        update={
+            "file_oid": delta_archive.file_oid or prior_archive.file_oid,
+            "file_type": delta_archive.file_type or prior_archive.file_type,
+            "odm_version": delta_archive.odm_version or prior_archive.odm_version,
+            "creation_datetime": (
+                delta_archive.creation_datetime or prior_archive.creation_datetime
+            ),
+            "as_of_datetime": (
+                delta_archive.as_of_datetime
+                if delta_archive.as_of_datetime is not None
+                else prior_archive.as_of_datetime
+            ),
+            "originator": (
+                delta_archive.originator
+                if delta_archive.originator is not None
+                else prior_archive.originator
+            ),
+            "source_system": (
+                delta_archive.source_system
+                if delta_archive.source_system is not None
+                else prior_archive.source_system
+            ),
+            "source_system_version": (
+                delta_archive.source_system_version
+                if delta_archive.source_system_version is not None
+                else prior_archive.source_system_version
+            ),
+            "description": (
+                delta_archive.description
+                if delta_archive.description is not None
+                else prior_archive.description
+            ),
+            "metadata_version_oid": active_mdv_oid,
+            "metadata_version_name": active_mdv_name,
+            "data_dictionary": merged_dd,
+            "metadata_versions": merged_mdvs,
+            "admin_data": merged_admin,
+            "reference_data": merged_ref,
+            "clinical_data": merged_clinical,
+            "validation_warnings": tuple(warnings_out),
+        }
+    )
+
+
 def _infer_dataset_json_type_from_variable_type(var_type: str | None) -> DatasetJsonItemType:
     if var_type is None:
         return "string"
@@ -3060,6 +3935,7 @@ __all__ = [
     "map_queries_to_annotations",
     "map_revisions_to_audit_records",
     "map_sites_and_users_to_admin_data",
+    "merge_odm_archives",
     "normalize_odm_datetime",
     "to_dataset_json",
     "to_dataset_json_file",
