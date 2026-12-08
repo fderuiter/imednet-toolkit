@@ -276,8 +276,8 @@ semgrep-check = 'uvx --from "semgrep==1.185.0" semgrep scan --config p/security-
 audit = "python scripts/audit_dependencies.py"
 secrets = "python scripts/run_secret_scan.py {args:.}"  # pragma: allowlist secret
 vulture-check = "vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**"
-pylint-sim = "pylint --disable=all --enable=similarities --min-similarity-lines=20 --ignore-paths='.*/tests/.*,.*/docs/.*,.*/scripts/.*,.*/models/.*,tests/.*,docs/.*,scripts/.*,.*\\.json$' --ignore-patterns='.*monitor.*,.*integrations.*,.*sinks.*,.*testing.*' {args:packages}"
-symilar-check = "pylint --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}"
+pylint-sim = "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
+symilar-check = "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
 all = [
     "fmt",
     "ruff-check",
@@ -289,8 +289,7 @@ all = [
     "audit",
     "secrets",
     "vulture-check",
-    "pylint-sim",
-    "symilar-check"
+    "symilar-check",
 ]
 
 [tool.hatch.envs.lint.env-vars]
@@ -304,7 +303,7 @@ installer = "uv"
 dependencies = ["pylint==4.1.4"]
 
 [tool.hatch.envs.duplication.scripts]
-check = "pylint --disable=all --enable=duplicate-code {args:packages}"
+check = "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
 
 [tool.hatch.envs.quality]
 detached = true
@@ -312,7 +311,6 @@ detached = true
 [tool.hatch.envs.quality.scripts]
 all = [
     "hatch run lint:all",
-    "hatch run duplication:check {args:packages}"
 ]
 
 [tool.uv]

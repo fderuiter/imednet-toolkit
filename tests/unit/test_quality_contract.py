@@ -146,6 +146,13 @@ def _assert_guardrail_contract(
     detect_secrets_version = detect_secrets_pin.split("==", 1)[1]
     assert "detect-secrets" not in lint_deps
 
+    pylint_pin = next((d for d in lint_deps if d.startswith("pylint==")), None)
+    assert pylint_pin is not None
+    assert "pylint" not in lint_deps
+    dup_deps = project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
+    assert pylint_pin in dup_deps
+    assert "pylint" not in dup_deps
+
     extend_words = typos_cfg.get("default", {}).get("extend-words", {})
     assert extend_words.get("VAS") == "VAS"
     assert extend_words.get("SOID") == "SOID"
@@ -231,13 +238,22 @@ def _assert_guardrail_contract(
     for pkg_scoped_task in ("semgrep-check", "vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
+    expected_pylint_cmd = (
+        "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
+    )
+    assert lint_scripts["symilar-check"] == expected_pylint_cmd
+    assert "--fail-under" not in lint_scripts["symilar-check"]
+    assert "--enable=similarities" not in lint_scripts["symilar-check"]
+    assert lint_scripts["pylint-sim"] == expected_pylint_cmd
+    assert "symilar-check" in lint_scripts["all"]
+    assert "pylint-sim" not in lint_scripts["all"]
+
     dup_scripts = project["tool"]["hatch"]["envs"]["duplication"]["scripts"]
-    assert dup_scripts["check"] == "pylint --disable=all --enable=duplicate-code {args:packages}"
+    assert dup_scripts["check"] == expected_pylint_cmd
 
     quality_scripts = project["tool"]["hatch"]["envs"]["quality"]["scripts"]
     assert quality_scripts["all"] == [
         "hatch run lint:all",
-        "hatch run duplication:check {args:packages}",
     ]
 
     jobs = pipeline["jobs"]
@@ -294,6 +310,14 @@ def _assert_guardrail_contract(
     assert "scripts/audit_dependencies.py" in quality_joined
     assert f'"pip-audit=={pip_audit_version}"' in quality_joined
     assert f'"semgrep=={semgrep_version}"' in quality_joined
+    expected_ci_pylint = (
+        f'uvx --from "{pylint_pin}" pylint --rcfile=pyproject.toml '
+        "--disable=all --enable=duplicate-code packages"
+    )
+    assert expected_ci_pylint in quality_joined
+    assert quality_joined.count("--enable=duplicate-code") == 1
+    assert "--enable=similarities" not in quality_joined
+    assert "--fail-under" not in quality_joined
     assert "requirements-txt" not in quality_joined
     assert "--ignore-vuln" not in quality_joined
     assert "UV_NO_CONFIG" not in quality_joined
@@ -415,8 +439,10 @@ def test_ci_uses_canonical_full_verification():
     assert any(
         "semgrep scan" in r
         and "vulture" in r
-        and "--enable=similarities" in r
-        and "--enable=duplicate-code" in r
+        and "--rcfile=pyproject.toml --disable=all --enable=duplicate-code packages" in r
+        and "--enable=similarities" not in r
+        and "--fail-under" not in r
+        and r.count("--enable=duplicate-code") == 1
         for r in run_blocks
     )
     assert not any("pytest" in r for r in run_blocks)
@@ -1166,6 +1192,58 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
     pipeline["jobs"]["ci-gate"]["timeout-minutes"] = True
 
 
+def _mutate_symilar_check_fail_under(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["symilar-check"] = (
+        "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}"
+    )
+
+
+def _mutate_lint_all_reintroduces_pylint_sim(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].append("pylint-sim")
+
+
+def _mutate_quality_all_reintroduces_duplication_check(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["quality"]["scripts"]["all"].append(
+        "hatch run duplication:check {args:packages}"
+    )
+
+
+def _mutate_ci_quality_reintroduces_similarities(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    for step in pipeline["jobs"]["quality"]["steps"]:
+        if "run" in step and "--enable=duplicate-code" in step["run"]:
+            step["run"] = (
+                'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml '
+                "--disable=all --enable=similarities --min-similarity-lines=20 packages\n"
+                + step["run"]
+            )
+
+
+def _mutate_pylint_version_drift(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
+        "pylint==4.1.3" if d.startswith("pylint==") else d for d in lint_deps
+    ]
+
+
+def _mutate_duplication_pylint_version_drift(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    dup_deps = project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
+    project["tool"]["hatch"]["envs"]["duplication"]["dependencies"] = [
+        "pylint==4.1.3" if d.startswith("pylint==") else d for d in dup_deps
+    ]
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -1235,6 +1313,12 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_excessive_job_timeout,
         _mutate_string_job_timeout,
         _mutate_bool_job_timeout,
+        _mutate_symilar_check_fail_under,
+        _mutate_lint_all_reintroduces_pylint_sim,
+        _mutate_quality_all_reintroduces_duplication_check,
+        _mutate_ci_quality_reintroduces_similarities,
+        _mutate_pylint_version_drift,
+        _mutate_duplication_pylint_version_drift,
     ],
 )
 def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
@@ -1422,12 +1506,18 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
     pip_audit_pin = next(d for d in lint_deps if d.startswith("pip-audit=="))
+    pylint_pin = next(d for d in lint_deps if d.startswith("pylint=="))
+    assert pylint_pin in project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
     semgrep_pin_match = re.search(
         r'"(semgrep==\d+\.\d+\.\d+)"',
         project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"],
     )
     assert semgrep_pin_match is not None
     semgrep_pin = semgrep_pin_match.group(1)
+    expected_ci_pylint = (
+        f'uvx --from "{pylint_pin}" pylint --rcfile=pyproject.toml '
+        "--disable=all --enable=duplicate-code packages"
+    )
 
     for job_label, run_script in (
         ("main.yml:quality", quality_runs),
@@ -1436,6 +1526,10 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert "scripts/audit_dependencies.py" in run_script, job_label
         assert f'"{pip_audit_pin}"' in run_script, job_label
         assert f'"{semgrep_pin}"' in run_script, job_label
+        assert expected_ci_pylint in run_script, job_label
+        assert run_script.count("--enable=duplicate-code") == 1, job_label
+        assert "--enable=similarities" not in run_script, job_label
+        assert "--fail-under" not in run_script, job_label
         assert "requirements-txt" not in run_script, job_label
         assert "--ignore-vuln" not in run_script, job_label
         assert "UV_NO_CONFIG" not in run_script, job_label

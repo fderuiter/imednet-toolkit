@@ -85,14 +85,15 @@ the ``pre-commit`` job executes ``ruff-check``, ``ruff-format``, non-mutating
 ``typos --force-exclude``, ``detect-secrets``, and scoped
 ``imednet.models.engine --check`` once per workflow run; after ``plan``, ``quality``
 (``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
-``semgrep``, ``vulture``, ``pylint`` similarity/duplication, strict ``mypy``, and
+``semgrep``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``, strict ``mypy``, and
 non-mutating ``imednet.models.engine --check`` plus ``--typecheck``; skipped only on
 ``docs/``, ``.agents/``, or ``*.md`` diffs), ``build``, ``docs``, ``fuzzing``, and
 ``integration-sandbox`` run in parallel, followed by ``test`` package/Python matrix
 shards (covering all non-live ``pytest`` items at ``>=90%`` coverage) and
 ``validate-package-consumption``, with ``ci-gate`` summarizing upstream job results.
-The canonical ``lint:pylint-sim`` and ``duplication:check`` tasks retain their
-documented scopes and thresholds.
+``uvx hatch run quality:all`` runs the single strict ``lint:symilar-check``
+``duplicate-code`` gate (with ``lint:pylint-sim`` and ``duplication:check`` kept as
+standalone aliases targeting the same ``--rcfile=pyproject.toml`` command).
 
 Fuzzing and performance tracks require their pytest flags and write structured ``VerificationReport`` JSON files under gitignored ``reports/verification/`` (with mutable fuzz corpora and crash/timeout artifacts under ``.cache/verification/``): run ``pytest tests/core/test_performance.py -m performance`` (pass ``--update-perf-baseline`` when intentionally refreshing ``tests/core/baselines/performance_baseline.json``), ``pytest tests/core/test_fuzz.py -m fuzzing`` (controlled by ``IMEDNET_FUZZ_RUNS`` defaulting to ``25000``, ``IMEDNET_FUZZ_MAX_TOTAL_TIME`` defaulting to ``0``, ``IMEDNET_FUZZ_UNIT_TIMEOUT`` defaulting to ``10``, and ``IMEDNET_FUZZ_REPRODUCER`` to replay a downloaded crash or timeout file locally), and ``python scripts/aggregate_verification.py --report-dir reports/verification --expect-track <track>`` (which exits ``1`` on missing tracks, malformed files, or ``status: "failed"``). Container integration
 requires ``IMEDNET_TEST_CONTAINERS=1`` with ``docker compose up -d`` and

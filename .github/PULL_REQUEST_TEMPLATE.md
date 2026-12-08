@@ -30,7 +30,7 @@ Describe the tests added or updated. If tests were intentionally skipped, explai
 ### Formatting & linting
 - [ ] `hatch run ruff format --check .`
 - [ ] `hatch run ruff check .`
-- [ ] Similarity gates pass locally (`hatch run lint:pylint-sim packages/`)
+- [ ] Strict duplicate-code gate passes locally (`hatch run lint:symilar-check` or `uvx hatch run quality:all`)
 
 ### Type checking (run for each affected package)
 - [ ] `hatch run mypy packages/core/src/imednet`
