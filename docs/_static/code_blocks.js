@@ -134,7 +134,56 @@
         }
     }
 
+    function initHeroCopyButtons() {
+        const buttons = document.querySelectorAll(".hero-copy-btn[data-copy-target]");
+        buttons.forEach(function (btn) {
+            if (btn.dataset.copyWired === "true") {
+                return;
+            }
+            btn.dataset.copyWired = "true";
+            btn.addEventListener("click", function () {
+                const targetId = btn.getAttribute("data-copy-target");
+                const targetEl = targetId ? document.getElementById(targetId) : null;
+                const text = targetEl ? (targetEl.textContent || "").trim() : "";
+                if (!text) {
+                    return;
+                }
+                const container = btn.closest(".landing-hero-install");
+                const statusEl = container ? container.querySelector(".hero-copy-status") : null;
+                const announce = function (btnLabel, statusMsg) {
+                    btn.textContent = btnLabel;
+                    if (statusEl) {
+                        statusEl.textContent = statusMsg;
+                    }
+                    if (btn._copyResetTimer) {
+                        globalThis.clearTimeout(btn._copyResetTimer);
+                    }
+                    btn._copyResetTimer = globalThis.setTimeout(function () {
+                        btn.textContent = "Copy";
+                        if (statusEl) {
+                            statusEl.textContent = "";
+                        }
+                        btn._copyResetTimer = null;
+                    }, 2000);
+                };
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                    navigator.clipboard.writeText(text).then(
+                        function () {
+                            announce("Copied!", "Install commands copied to clipboard.");
+                        },
+                        function () {
+                            announce("Copy failed", "Clipboard unavailable; select and copy manually.");
+                        }
+                    );
+                } else {
+                    announce("Copy failed", "Clipboard unavailable; select and copy manually.");
+                }
+            });
+        });
+    }
+
     function initAccessibleCodeBlocks() {
+        initHeroCopyButtons();
         if (globalThis.__imednetCodeBlocksInitialized) {
             checkCodeBlocks();
             return;

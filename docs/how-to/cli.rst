@@ -10,10 +10,9 @@ positional ``STUDY`` argument or ``-s`` / ``--study-key STUDY`` (passing conflic
 values exits with status code ``2``). See :doc:`/reference/configuration` for the full
 list of environment variables and details on using an ``.env`` file.
 
-.. argparse::
-   :module: imednet.cli
-   :func: get_parser
-   :prog: imednet
+.. container:: cli-reference-callout
+
+   Need full option syntax for all 18 commands? Open :doc:`/reference/cli_reference` in Reference →
 
 Interactive terminal interface and data grid
 --------------------------------------------
