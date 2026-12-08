@@ -1460,7 +1460,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
             )
 
         steps = job.get("steps", [])
-        for step in steps:
+        for step_idx, step in enumerate(steps):
             step_label = f"{ctx}:{step.get('name', step.get('uses', 'unnamed'))}"
             if "uses" in step:
                 uses = str(step["uses"])
@@ -1472,17 +1472,34 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                     assert step.get("with", {}).get("persist-credentials") is False, (
                         f"{step_label} must set persist-credentials: false"
                     )
-                if uses.startswith("actions/cache/restore@") and ".venv" in str(
-                    step.get("with", {}).get("path", "")
-                ):
-                    key = str(step["with"]["key"])
-                    assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
-                    assert key.startswith("uv-venv-${{ runner.os }}-py"), (
-                        f"{step_label} unexpected venv cache key prefix: {key}"
+                if uses.startswith(("actions/cache/restore@", "actions/cache/save@")):
+                    cache_path = str(step.get("with", {}).get("path", "")).strip()
+                    assert ".venv" not in cache_path, (
+                        f"{step_label} must not archive .venv in cache path: {cache_path!r}"
                     )
-                    assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
-                        f"{step_label} unexpected venv cache key suffix: {key}"
-                    )
+                    if "~/.cache/uv" in cache_path:
+                        assert cache_path == "~/.cache/uv", (
+                            f"{step_label} must cache only ~/.cache/uv: {cache_path!r}"
+                        )
+                        key = str(step["with"]["key"])
+                        assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
+                        assert key.startswith("uv-cache-${{ runner.os }}-py"), (
+                            f"{step_label} unexpected uv cache key prefix: {key}"
+                        )
+                        assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
+                            f"{step_label} unexpected uv cache key suffix: {key}"
+                        )
+                        if uses.startswith("actions/cache/save@"):
+                            assert step_idx > 0, (
+                                f"{step_label} must be preceded by uv cache prune --ci"
+                            )
+                            prev_step = steps[step_idx - 1]
+                            assert "uv cache prune --ci" in str(prev_step.get("run", "")), (
+                                f"{step_label} must run uv cache prune --ci immediately before save"
+                            )
+                            assert prev_step.get("if") == step.get("if"), (
+                                f"{step_label} prune step must share the same if guard as save"
+                            )
                 if uses.startswith("actions/cache/save@"):
                     cond = str(step.get("if", ""))
                     if wf_name == "fuzzing-deep.yml":
@@ -1533,9 +1550,66 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert total_jobs == 26
 
     main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
-    test_step_names = [s.get("name", "") for s in main_wf["jobs"]["test"]["steps"]]
-    assert test_step_names.index("Save Python 3.13 Workspace Dependencies") < test_step_names.index(
-        "Install Built Wheels"
+    perf_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
+    )
+
+    pre_commit_steps = main_wf["jobs"]["pre-commit"]["steps"]
+    assert any(
+        s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == "~/.cache/uv"
+        and s.get("with", {}).get("key")
+        == "uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}"
+        for s in pre_commit_steps
+    )
+    assert not any(
+        s.get("uses", "").startswith("actions/cache/save@")
+        and s.get("with", {}).get("path") == "~/.cache/uv"
+        for s in pre_commit_steps
+    )
+
+    quality_steps = main_wf["jobs"]["quality"]["steps"]
+    quality_step_names = [s.get("name", "") for s in quality_steps]
+    assert quality_step_names.index("Restore Mypy Cache") < quality_step_names.index(
+        "Run Canonical Workspace Verification"
+    )
+    assert quality_step_names.index("Verify Model Type Stubs") < quality_step_names.index(
+        "Save Mypy Cache"
+    )
+    assert quality_step_names.index("Verify Model Type Stubs") < quality_step_names.index(
+        "Save Workspace Dependencies"
+    )
+    mypy_restore = next(s for s in quality_steps if s.get("name") == "Restore Mypy Cache")
+    mypy_save = next(s for s in quality_steps if s.get("name") == "Save Mypy Cache")
+    expected_mypy_key = "mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
+    assert mypy_restore["with"]["path"] == ".mypy_cache"
+    assert mypy_restore["with"]["key"] == expected_mypy_key
+    assert mypy_save["with"]["path"] == ".mypy_cache"
+    assert mypy_save["with"]["key"] == expected_mypy_key
+    assert f"steps.{mypy_restore['id']}.outputs.cache-hit != 'true'" in str(mypy_save.get("if", ""))
+
+    test_steps = main_wf["jobs"]["test"]["steps"]
+    test_step_names = [s.get("name", "") for s in test_steps]
+    assert test_step_names.index(
+        "Save Python 3.12 and 3.13 Workspace Dependencies"
+    ) < test_step_names.index("Install Built Wheels")
+    test_save = next(
+        s for s in test_steps if s.get("name") == "Save Python 3.12 and 3.13 Workspace Dependencies"
+    )
+    test_save_cond = " ".join(str(test_save.get("if", "")).split())
+    assert "matrix.package == fromJSON(needs.plan.outputs.matrix)[0]" in test_save_cond
+    assert "matrix.python-version == '3.12'" in test_save_cond
+    assert "matrix.python-version == '3.13'" in test_save_cond
+
+    assert not any(
+        s.get("uses", "").startswith("actions/cache/save@")
+        and s.get("with", {}).get("path") == "~/.cache/uv"
+        for s in main_wf["jobs"]["fuzzing"]["steps"]
+    )
+    assert not any(
+        s.get("uses", "").startswith("actions/cache/save@")
+        and s.get("with", {}).get("path") == "~/.cache/uv"
+        for s in perf_wf["jobs"]["benchmark"]["steps"]
     )
 
     docs_steps = main_wf["jobs"]["docs"]["steps"]

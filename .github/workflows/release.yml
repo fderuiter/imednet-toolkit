@@ -4,7 +4,13 @@ on:
   push:
     branches:
       - main
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Optional comma-separated workspace package directories to release on main (e.g., plugins-tui or core,plugins-sinks); leave empty for all five"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}
@@ -58,6 +64,8 @@ jobs:
 
       - name: Determine Impacted Release Packages
         id: determine-packages
+        env:
+          DISPATCH_PACKAGES: ${{ inputs.packages }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
@@ -85,6 +93,43 @@ jobs:
           elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]]; then
             echo "Processing release commit on main"
             PACKAGES=$(python3 scripts/release_plan.py --base-ref HEAD~1 --head-ref HEAD)
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            PACKAGES=$(python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          all_packages = [
+              "core",
+              "plugins-workflows",
+              "providers-airflow",
+              "plugins-sinks",
+              "plugins-tui",
+          ]
+          valid_packages = set(all_packages)
+          raw = os.environ.get("DISPATCH_PACKAGES", "").strip()
+          if not raw:
+              print(json.dumps(all_packages))
+              sys.exit(0)
+
+          selected: list[str] = []
+          seen: set[str] = set()
+          for part in raw.split(","):
+              pkg = part.strip()
+              if not pkg or pkg not in valid_packages:
+                  print(
+                      f"Invalid package in workflow_dispatch packages input: {part!r}. "
+                      f"Expected comma-separated values from: {', '.join(all_packages)}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if pkg not in seen:
+                  seen.add(pkg)
+                  selected.append(pkg)
+
+          print(json.dumps(selected))
+          PY
+            )
           else
             PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
           fi
@@ -466,6 +511,11 @@ jobs:
       matrix:
         package: ${{ fromJSON(needs.plan.outputs.packages) }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -480,7 +530,93 @@ jobs:
           cp raw-dist/SHA256SUMS checksums/SHA256SUMS
           cat checksums/SHA256SUMS
 
+      - name: Check PyPI Publication State
+        id: pypi-check
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          pkg = os.environ["PACKAGE"]
+          valid_packages = {
+              "core",
+              "plugins-workflows",
+              "providers-airflow",
+              "plugins-sinks",
+              "plugins-tui",
+          }
+          if pkg not in valid_packages:
+              print(f"Unexpected release package: {pkg}", file=sys.stderr)
+              sys.exit(1)
+
+          pyproject = Path("packages", pkg, "pyproject.toml")
+          data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+          name = data["project"]["name"]
+          version = data["project"]["version"]
+
+          base_url = os.environ.get("PYPI_BASE_URL", "https://pypi.org").rstrip("/")
+          url = (
+              f"{base_url}/pypi/"
+              f"{urllib.parse.quote(name, safe='')}/"
+              f"{urllib.parse.quote(version, safe='')}/json"
+          )
+          req = urllib.request.Request(
+              url,
+              headers={"Accept": "application/json", "User-Agent": "imednet-toolkit-release"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status = resp.status
+          except urllib.error.HTTPError as exc:
+              status = exc.code
+          except urllib.error.URLError as exc:
+              print(f"Failed to query PyPI metadata at {url}: {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          if status == 200:
+              already_published = "true"
+              print(
+                  f"{name}=={version} is already published on PyPI ({url}); "
+                  "skipping attestation and upload."
+              )
+          elif status == 404:
+              already_published = "false"
+              print(
+                  f"{name}=={version} is not yet published on PyPI ({url}); "
+                  "proceeding with publish."
+              )
+          else:
+              print(
+                  f"Unexpected HTTP status {status} from PyPI metadata endpoint {url}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"already_published={already_published}\n")
+          PY
+
+      - name: Attest Build Provenance
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+
+      - name: Publish to PyPI
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
       - name: Upload Checksum Artifact
+        if: steps.pypi-check.outputs.already_published != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums-${{ matrix.package }}
@@ -488,23 +624,18 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-      - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: 'dist/*'
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          skip-existing: true
-
   # ------------------------------------------------------------------
   # JOB 5: ATTACH CHECKSUM MANIFESTS TO GITHUB RELEASES
   # ------------------------------------------------------------------
   release-assets:
     name: Attach Checksums to GitHub Releases
     needs: [plan, publish]
-    if: needs.plan.outputs.packages != '[]'
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.packages != '[]' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -544,8 +675,8 @@ jobs:
             esac
             sum_file="checksums/checksums-$pkg/SHA256SUMS"
             if [[ ! -s "$sum_file" ]]; then
-              echo "Missing checksum manifest: $sum_file" >&2
-              exit 1
+              echo "Skipping $pkg: no checksum artifact was uploaded (already published or publish failed)."
+              continue
             fi
             release_tag=$(python3 - "$pkg" <<'PY'
           import sys, tomllib
@@ -555,9 +686,10 @@ jobs:
           print(f"{data['project']['name']}-v{data['project']['version']}")
           PY
             )
+            release_json=""
             release_ready=0
             for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-              if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if release_json=$(gh release view "$release_tag" --json assets --repo "$GITHUB_REPOSITORY" 2>/dev/null); then
                 release_ready=1
                 break
               fi
@@ -570,19 +702,42 @@ jobs:
               echo "Timed out waiting for GitHub Release $release_tag after $max_attempts attempts." >&2
               exit 1
             fi
-            gh release upload "$release_tag" "${sum_file}#SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
-            echo "Attached SHA256SUMS to GitHub Release $release_tag"
+            has_checksums=$(jq -r 'any(.assets[]?; .name == "SHA256SUMS")' <<< "$release_json")
+            if [[ "$has_checksums" == "true" ]]; then
+              echo "GitHub Release $release_tag already has SHA256SUMS; skipping upload."
+            else
+              gh release upload "$release_tag" "${sum_file}#SHA256SUMS" --repo "$GITHUB_REPOSITORY"
+              echo "Attached SHA256SUMS to GitHub Release $release_tag"
+            fi
           done
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ref_tag="${GITHUB_REF#refs/tags/}"
-            if gh release view "$ref_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              combined="$RUNNER_TEMP/SHA256SUMS"
-              : > "$combined"
-              for pkg in "${RELEASE_PACKAGES[@]}"; do
-                cat "checksums/checksums-$pkg/SHA256SUMS" >> "$combined"
-              done
-              gh release upload "$ref_tag" "${combined}#SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
-              echo "Attached combined SHA256SUMS to GitHub Release $ref_tag"
+            if ref_release_json=$(gh release view "$ref_tag" --json assets --repo "$GITHUB_REPOSITORY" 2>/dev/null); then
+              has_ref_checksums=$(jq -r 'any(.assets[]?; .name == "SHA256SUMS")' <<< "$ref_release_json")
+              if [[ "$has_ref_checksums" == "true" ]]; then
+                echo "GitHub Release $ref_tag already has SHA256SUMS; skipping combined upload."
+              else
+                combined="$RUNNER_TEMP/SHA256SUMS"
+                : > "$combined"
+                for pkg in "${RELEASE_PACKAGES[@]}"; do
+                  sum_file="checksums/checksums-$pkg/SHA256SUMS"
+                  if [[ -s "$sum_file" ]]; then
+                    cat "$sum_file" >> "$combined"
+                  fi
+                done
+                if [[ -s "$combined" ]]; then
+                  gh release upload "$ref_tag" "${combined}#SHA256SUMS" --repo "$GITHUB_REPOSITORY"
+                  echo "Attached combined SHA256SUMS to GitHub Release $ref_tag"
+                else
+                  echo "No checksum artifacts available for combined GitHub Release $ref_tag; skipping upload."
+                fi
+              fi
             fi
           fi
+
+      - name: Report Partial Publish Failure
+        if: needs.publish.result == 'failure'
+        run: |
+          echo "One or more publish matrix jobs failed; available SHA256SUMS assets were attached above." >&2
+          exit 1

@@ -1,12 +1,14 @@
 """Unit tests for release workflow trigger matching and package dispatch."""
 
 import base64
+import http.server
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -1194,8 +1196,14 @@ if args[:2] == ["release", "view"]:
     if os.environ.get("STUB_FAIL_TUI") == "1" and tag == {tui_tag!r}:
         sys.exit(1)
     if tag == {tui_tag!r}:
-        sys.exit(0 if counts[tag] >= 2 else 1)
-    sys.exit(0 if tag in {{{core_tag!r}, "v9.9.9"}} else 1)
+        if counts[tag] >= 2:
+            print(json.dumps({{"assets": []}}))
+            sys.exit(0)
+        sys.exit(1)
+    if tag in {{{core_tag!r}, "v9.9.9"}}:
+        print(json.dumps({{"assets": []}}))
+        sys.exit(0)
+    sys.exit(1)
 if args[:2] == ["release", "upload"]:
     with open({str(uploads_log)!r}, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(args) + "\\n")
@@ -1232,7 +1240,7 @@ sys.exit(1)
     ]
     uploaded_tags = [call[2] for call in logged_calls]
     assert uploaded_tags == [core_tag, tui_tag, "v9.9.9"]
-    assert all("--clobber" in call for call in logged_calls)
+    assert all("--clobber" not in call for call in logged_calls)
     view_counts = json.loads(view_counts_file.read_text(encoding="utf-8"))
     assert view_counts[tui_tag] == 2
 
@@ -1333,3 +1341,308 @@ def test_shared_build_constraints_pin_hatchling_across_main_and_release_workflow
         if s.get("name") == "Build Workspace Packages"
     )
     assert "--build-constraints ../../build-constraints.txt" in main_build_step["run"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_workflow_dispatch_scoped_packages_input_and_validation(
+    release_workflow: dict,
+    determine_packages_script: str,
+    tmp_path: Path,
+) -> None:
+    """Verify workflow_dispatch packages input scopes main recovery and fails fast on invalid names."""
+    dispatch_cfg = release_workflow["on"]["workflow_dispatch"]
+    packages_input = dispatch_cfg["inputs"]["packages"]
+    assert packages_input["required"] == "false"
+    assert packages_input["type"] == "string"
+
+    plan_steps = release_workflow["jobs"]["plan"]["steps"]
+    determine_step = next(s for s in plan_steps if s.get("id") == "determine-packages")
+    assert determine_step["env"] == {"DISPATCH_PACKAGES": "${{ inputs.packages }}"}
+
+    def run_dispatch(dispatch_packages: str) -> subprocess.CompletedProcess[str]:
+        out_file = tmp_path / "dispatch_output"
+        out_file.write_text("", encoding="utf-8")
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", determine_packages_script],
+            cwd=ROOT,
+            env={
+                **os.environ,
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "DISPATCH_PACKAGES": dispatch_packages,
+                "GITHUB_OUTPUT": str(out_file),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Single package scoped dispatch
+    res = run_dispatch("plugins-tui")
+    assert res.returncode == 0, res.stderr
+    outputs = dict(
+        line.split("=", 1)
+        for line in (tmp_path / "dispatch_output").read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(outputs["packages"]) == ["plugins-tui"]
+    assert json.loads(outputs["test_packages"]) == ["plugins-tui"]
+
+    # Comma-separated packages with whitespace, deduplication, and reverse-dep test expansion
+    res = run_dispatch(" plugins-workflows , plugins-sinks , plugins-workflows ")
+    assert res.returncode == 0, res.stderr
+    outputs = dict(
+        line.split("=", 1)
+        for line in (tmp_path / "dispatch_output").read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(outputs["packages"]) == ["plugins-workflows", "plugins-sinks"]
+    assert json.loads(outputs["test_packages"]) == [
+        "plugins-workflows",
+        "plugins-sinks",
+        "providers-airflow",
+    ]
+
+    # Blank / whitespace input falls back to all five active packages
+    res = run_dispatch("   ")
+    assert res.returncode == 0, res.stderr
+    outputs = dict(
+        line.split("=", 1)
+        for line in (tmp_path / "dispatch_output").read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(outputs["packages"]) == [
+        "core",
+        "plugins-workflows",
+        "providers-airflow",
+        "plugins-sinks",
+        "plugins-tui",
+    ]
+
+    # Invalid or empty segments fail fast in plan
+    for invalid_input in ("unknown-package", "core,not-a-package", ",", "core,"):
+        bad = run_dispatch(invalid_input)
+        assert bad.returncode != 0, f"Expected failure for invalid packages input {invalid_input!r}"
+        assert "Invalid package" in bad.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upload(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify publish checks PyPI JSON API and gates attestation, publish, and checksum upload on already_published."""
+    publish_job = release_workflow["jobs"]["publish"]
+    steps = publish_job["steps"]
+    step_names = [s.get("name") for s in steps]
+
+    checkout_step = next(s for s in steps if s.get("name") == "Checkout repository")
+    assert SHA_PINNED_ACTION_RE.match(checkout_step["uses"])
+    assert checkout_step["with"]["persist-credentials"] == "false"
+
+    check_idx = step_names.index("Check PyPI Publication State")
+    attest_idx = step_names.index("Attest Build Provenance")
+    publish_idx = step_names.index("Publish to PyPI")
+    upload_idx = step_names.index("Upload Checksum Artifact")
+    assert check_idx < attest_idx < publish_idx < upload_idx
+
+    expected_gate = "steps.pypi-check.outputs.already_published != 'true'"
+    assert steps[check_idx]["id"] == "pypi-check"
+    assert steps[check_idx]["env"] == {"PACKAGE": "${{ matrix.package }}"}
+    assert steps[attest_idx].get("if") == expected_gate
+    assert steps[publish_idx].get("if") == expected_gate
+    assert steps[upload_idx].get("if") == expected_gate
+
+    tui_data = tomllib.loads(
+        (ROOT / "packages" / "plugins-tui" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    expected_path = f"/pypi/{tui_data['project']['name']}/{tui_data['project']['version']}/json"
+
+    status_box = {"code": 200}
+    seen_paths: list[str] = []
+
+    class _PyPIHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_paths.append(self.path)
+            self.send_response(status_box["code"])
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PyPIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        pypi_script = steps[check_idx]["run"]
+        base_env = {
+            **os.environ,
+            "PACKAGE": "plugins-tui",
+            "PYPI_BASE_URL": f"http://127.0.0.1:{port}",
+        }
+
+        # HTTP 200 -> already_published=true
+        out_200 = tmp_path / "out_200"
+        out_200.write_text("", encoding="utf-8")
+        status_box["code"] = 200
+        res_200 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", pypi_script],
+            cwd=ROOT,
+            env={**base_env, "GITHUB_OUTPUT": str(out_200)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_200.returncode == 0
+        assert "already_published=true" in out_200.read_text(encoding="utf-8").splitlines()
+
+        # HTTP 404 -> already_published=false
+        out_404 = tmp_path / "out_404"
+        out_404.write_text("", encoding="utf-8")
+        status_box["code"] = 404
+        res_404 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", pypi_script],
+            cwd=ROOT,
+            env={**base_env, "GITHUB_OUTPUT": str(out_404)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_404.returncode == 0
+        assert "already_published=false" in out_404.read_text(encoding="utf-8").splitlines()
+
+        # HTTP 500 -> fails non-zero
+        out_500 = tmp_path / "out_500"
+        out_500.write_text("", encoding="utf-8")
+        status_box["code"] = 500
+        res_500 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", pypi_script],
+            cwd=ROOT,
+            env={**base_env, "GITHUB_OUTPUT": str(out_500)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_500.returncode != 0
+        assert "500" in res_500.stderr
+        assert out_500.read_text(encoding="utf-8") == ""
+
+        assert seen_paths == [expected_path, expected_path, expected_path]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are required for release-assets script verification",
+)
+def test_release_assets_skips_existing_checksums_and_recovers_partial_publish_failures(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify release-assets never clobbers SHA256SUMS, attaches available assets on partial failure, and fails afterward."""
+    raw_workflow = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "--clobber" not in raw_workflow
+
+    release_assets_job = release_workflow["jobs"]["release-assets"]
+    assert " ".join(str(release_assets_job["if"]).split()) == (
+        "always() && !cancelled() && needs.plan.result == 'success' && "
+        "needs.plan.outputs.packages != '[]' && "
+        "(needs.publish.result == 'success' || needs.publish.result == 'failure')"
+    )
+
+    steps = release_assets_job["steps"]
+    attach_step = next(s for s in steps if "gh release upload" in s.get("run", ""))
+    fail_step = next(s for s in steps if s.get("name") == "Report Partial Publish Failure")
+    assert fail_step.get("if") == "needs.publish.result == 'failure'"
+    fail_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", fail_step["run"]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_res.returncode != 0
+
+    # Set up workspace with checksums for core and plugins-sinks, but NOT plugins-tui
+    # (simulating plugins-tui failed in publish or was already_published on PyPI).
+    # core already has SHA256SUMS on GitHub Releases (must be skipped without clobbering);
+    # plugins-sinks does NOT have SHA256SUMS yet (must be uploaded).
+    asset_dir = tmp_path / "partial_assets_run"
+    for pkg_dir in ("core", "plugins-sinks", "plugins-tui"):
+        target = asset_dir / "packages" / pkg_dir / "pyproject.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", target)
+    for pkg_dir in ("core", "plugins-sinks"):
+        csum_dir = asset_dir / "checksums" / f"checksums-{pkg_dir}"
+        csum_dir.mkdir(parents=True, exist_ok=True)
+        (csum_dir / "SHA256SUMS").write_text(f"deadbeef  {pkg_dir}.whl\n", encoding="utf-8")
+
+    core_ver = tomllib.loads(
+        (ROOT / "packages" / "core" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    sinks_ver = tomllib.loads(
+        (ROOT / "packages" / "plugins-sinks" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    core_tag = f"imednet-v{core_ver}"
+    sinks_tag = f"imednet-plugins-sinks-v{sinks_ver}"
+
+    bin_dir = tmp_path / "stub_bin_partial"
+    bin_dir.mkdir()
+    uploads_log = tmp_path / "partial_uploads.jsonl"
+    stub_gh = bin_dir / "gh"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    if tag == {core_tag!r}:
+        print(json.dumps({{"assets": [{{"name": "SHA256SUMS"}}]}}))
+        sys.exit(0)
+    if tag == {sinks_tag!r}:
+        print(json.dumps({{"assets": []}}))
+        sys.exit(0)
+    if tag == "v9.9.9":
+        print(json.dumps({{"assets": [{{"name": "SHA256SUMS"}}]}}))
+        sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["release", "upload"]:
+    with open({str(uploads_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    runner_temp = tmp_path / "runner_temp_partial"
+    runner_temp.mkdir()
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
+        cwd=asset_dir,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "GH_TOKEN": "ephemeral-token",
+            "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+            "GITHUB_REF": "refs/tags/v9.9.9",
+            "RUNNER_TEMP": str(runner_temp),
+            "PACKAGES_JSON": '["core", "plugins-sinks", "plugins-tui"]',
+            "RELEASE_WAIT_ATTEMPTS": "2",
+            "RELEASE_WAIT_SECONDS": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Skipping plugins-tui" in res.stdout
+    assert f"GitHub Release {core_tag} already has SHA256SUMS; skipping upload." in res.stdout
+    assert "GitHub Release v9.9.9 already has SHA256SUMS; skipping combined upload." in res.stdout
+
+    logged_calls = [
+        json.loads(line) for line in uploads_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [call[2] for call in logged_calls] == [sinks_tag]
+    assert all("--clobber" not in call for call in logged_calls)
