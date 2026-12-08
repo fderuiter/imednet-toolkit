@@ -1,6 +1,9 @@
+from pathlib import Path
+
 from scripts.ci_plan import (
     is_ignored_path,
     is_quality_ignored_path,
+    load_workspace_packages,
     parse_dependency_name,
     plan_ci_impact,
 )
@@ -162,6 +165,11 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "test": ["core"],
         "quality": True,
     }
+    assert plan_ci_impact(["tests/unit/test_sinks_new.py"], packages) == {
+        "build": [],
+        "test": ["core"],
+        "quality": True,
+    }
     assert plan_ci_impact(
         [
             "tests/unit/cli/test_cli_forms.py",
@@ -186,7 +194,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
     }
     assert plan_ci_impact(["tests/unit/test_sink_phi_resolution_unification.py"], packages) == {
         "build": [],
-        "test": ["core", "plugins-sinks", "plugins-workflows"],
+        "test": ["core", "plugins-workflows"],
         "quality": True,
     }
     shared_test = plan_ci_impact(["tests/conftest.py"], packages)
@@ -214,3 +222,112 @@ def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_relea
             "build": list(packages.keys()),
             "quality": True,
         }
+
+
+def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks():
+    packages = {
+        "core": {
+            "name": "imednet",
+            "deps": [],
+            "optional_deps": ["imednet-workflows", "imednet-plugins-sinks", "imednet-tui"],
+        },
+        "plugins-sinks": {
+            "name": "imednet-plugins-sinks",
+            "deps": ["imednet"],
+            "optional_deps": [],
+        },
+        "plugins-tui": {"name": "imednet-tui", "deps": ["imednet"], "optional_deps": []},
+        "plugins-workflows": {
+            "name": "imednet-workflows",
+            "deps": ["imednet"],
+            "optional_deps": [],
+        },
+        "providers-airflow": {
+            "name": "apache-airflow-providers-imednet",
+            "deps": ["imednet", "imednet-workflows"],
+            "optional_deps": ["imednet-plugins-sinks"],
+        },
+    }
+
+    sinks_src_plan = plan_ci_impact(
+        ["packages/plugins-sinks/src/imednet_sinks/plugin.py"], packages
+    )
+    assert sinks_src_plan == {
+        "build": ["plugins-sinks"],
+        "test": ["core", "plugins-sinks", "providers-airflow"],
+        "quality": True,
+    }
+
+    sinks_test_plan = plan_ci_impact(["packages/plugins-sinks/tests/test_plugin.py"], packages)
+    assert sinks_test_plan == {
+        "build": [],
+        "test": ["plugins-sinks"],
+        "quality": True,
+    }
+
+    tui_src_plan = plan_ci_impact(["packages/plugins-tui/src/imednet_tui/app.py"], packages)
+    assert tui_src_plan == {
+        "build": ["plugins-tui"],
+        "test": ["core", "plugins-tui"],
+        "quality": True,
+    }
+
+
+def test_load_workspace_packages_parses_required_and_optional_dependencies(tmp_path: Path):
+    core_dir = tmp_path / "packages" / "core"
+    core_dir.mkdir(parents=True)
+    (core_dir / "pyproject.toml").write_text(
+        """
+[project]
+name = "imednet"
+dependencies = [
+    "httpx>=0.28.1,<0.29.0",
+    "pydantic[email]>=2.11.3",
+    "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+mongodb = ["imednet-plugins-sinks>=1.0.0", "pymongo>=4.0,<5.0"]
+neo4j = ["imednet-plugins-sinks", "neo4j>=6.2.0"]
+tui = ["imednet-tui; python_version >= '3.11'"]
+""".strip(),
+        encoding="utf-8",
+    )
+
+    sinks_dir = tmp_path / "packages" / "plugins-sinks"
+    sinks_dir.mkdir(parents=True)
+    (sinks_dir / "pyproject.toml").write_text(
+        """
+[project]
+name = "imednet-plugins-sinks"
+dependencies = ["imednet>=1.0.0,<2.0.0"]
+""".strip(),
+        encoding="utf-8",
+    )
+
+    loaded = load_workspace_packages(tmp_path)
+    assert loaded == {
+        "core": {
+            "name": "imednet",
+            "deps": ["httpx", "pydantic"],
+            "optional_deps": ["imednet-plugins-sinks", "pymongo", "neo4j", "imednet-tui"],
+        },
+        "plugins-sinks": {
+            "name": "imednet-plugins-sinks",
+            "deps": ["imednet"],
+            "optional_deps": [],
+        },
+    }
+
+    repo_root = Path(__file__).resolve().parents[2]
+    workspace_packages = load_workspace_packages(repo_root)
+    assert "imednet-plugins-sinks" in workspace_packages["core"]["optional_deps"]
+    assert "imednet-plugins-sinks" in workspace_packages["providers-airflow"]["optional_deps"]
+    assert plan_ci_impact(
+        ["packages/plugins-sinks/src/imednet_sinks/plugin.py"],
+        workspace_packages,
+    ) == {
+        "build": ["plugins-sinks"],
+        "test": ["core", "plugins-sinks", "providers-airflow"],
+        "quality": True,
+    }
