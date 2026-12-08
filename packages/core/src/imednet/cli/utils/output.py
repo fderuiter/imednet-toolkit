@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import errno
 import io
 import json
@@ -21,7 +22,11 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
-from .terminal import is_json_output_mode, supports_ansi_color, supports_live_status
+from .terminal import (
+    is_machine_output_mode,
+    supports_ansi_color,
+    supports_live_status,
+)
 
 if TYPE_CHECKING:
     from imednet.utils.job_poller import JobStatusEvent
@@ -435,7 +440,7 @@ class Status:
         if self._interactive and self._entered:
             self._render_frame()
             return
-        if is_json_output_mode():
+        if is_machine_output_mode():
             return
         stream = self.console.stream
         try:
@@ -513,14 +518,14 @@ class Status:
             self._thread = threading.Thread(target=self._run_spinner, daemon=True)
             self._thread.start()
         else:
-            is_json_mode = is_json_output_mode()
+            is_machine_mode = is_machine_output_mode()
 
             is_string_io = (
                 isinstance(stream, io.StringIO) or stream.__class__.__name__ == "StringIO"
             )
             is_test_captured = stream is sys.stderr and is_string_io
 
-            if self._announce_non_interactive and not is_json_mode and not is_test_captured:
+            if self._announce_non_interactive and not is_machine_mode and not is_test_captured:
                 try:
                     clean_msg = _ANSI_REGEX.sub("", self._msg)
                     print(clean_msg, file=stream, flush=True)
@@ -815,6 +820,81 @@ def _project_item_to_row(
     return {k: getattr(item, k, None) for k in field_keys}
 
 
+def _dump_csv_row(item: Any, fields: list[str] | None = None) -> dict[str, Any]:
+    """Convert an item to a flat dict row suitable for RFC 4180 CSV emission."""
+    from imednet.utils.serialization import flatten
+
+    if fields:
+        if isinstance(item, dict):
+            return {k: item.get(k) for k in fields}
+        return {k: getattr(item, k, None) for k in fields}
+    if isinstance(item, BaseModel):
+        try:
+            row: dict[str, Any] = item.model_dump(by_alias=True, warnings=False)
+        except TypeError:
+            row = item.model_dump(by_alias=True)
+    elif hasattr(item, "model_dump"):
+        try:
+            row = dict(item.model_dump(by_alias=True, warnings=False))
+        except TypeError:
+            row = dict(item.model_dump(by_alias=True))
+    elif isinstance(item, dict):
+        row = dict(item)
+    else:
+        return {"value": item}
+
+    for rec_key in ("recordData", "record_data"):
+        rec_val = row.get(rec_key)
+        if isinstance(rec_val, dict):
+            row.pop(rec_key)
+            flat_rec = flatten(rec_val)
+            for var_key, var_val in flat_rec.items():
+                target_key = f"recordData.{var_key}" if var_key in row else var_key
+                row[target_key] = var_val
+            break
+    return row
+
+
+def emit_csv(
+    items: Sequence[Any],
+    fields: list[str] | None = None,
+    *,
+    mask_phi: bool = True,
+) -> None:
+    """Emit PHI-masked, formula-sanitized RFC 4180 CSV rows to stdout."""
+    if not items:
+        return
+
+    from imednet.utils import sanitize_csv_formula
+    from imednet.utils.security import global_sensitivity_registry, mask_clinical_phi
+
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        row = _dump_csv_row(item, fields=fields)
+        if mask_phi:
+            row = mask_clinical_phi(row, registry=global_sensitivity_registry)
+        sanitized: dict[str, Any] = {}
+        for key, value in row.items():
+            if isinstance(value, (dict, list)):
+                serialized: Any = json.dumps(value, default=str)
+            elif isinstance(value, (datetime, date)):
+                serialized = value.isoformat()
+            elif isinstance(value, Enum):
+                serialized = value.value
+            else:
+                serialized = value
+            sanitized[key] = sanitize_csv_formula(serialized)
+        rows.append(sanitized)
+
+    fieldnames = list(fields) if fields else list(dict.fromkeys(k for row in rows for k in row))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    if write_stdout(buf.getvalue(), end=""):
+        flush_stdout()
+
+
 def display_list(
     items: Sequence[Any],
     label: str,
@@ -829,13 +909,17 @@ def display_list(
     on_load_all: Callable[[], Any] | None = None,
     entity_kind: str | None = None,
     drain_on_fallback: bool = True,
+    mask_phi: bool = True,
 ) -> None:
-    """Display a human table or one versioned JSON response without progress text."""
+    """Display a human table, RFC 4180 CSV, or one versioned JSON response without progress text."""
     from .args import resolve_output_format
 
-    resolved_format = resolve_output_format(output_format)
+    resolved_format = resolve_output_format(output_format, allow_csv=True)
     if resolved_format == "json":
         emit_json(items, label.replace(" ", "_"))
+        return
+    if resolved_format == "csv":
+        emit_csv(items, fields=fields, mask_phi=mask_phi)
         return
     if resolved_format != "table":
         raise ValueError("Unsupported output format")

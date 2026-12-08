@@ -1797,6 +1797,9 @@ os.environ["IMEDNET_API_KEY"] = "dummy_api_key"  # pragma: allowlist secret
 os.environ["IMEDNET_SECURITY_KEY"] = "dummy_security_key"  # pragma: allowlist secret
 os.environ["SNOWFLAKE_PASSWORD"] = "dummy_password"  # pragma: allowlist secret
 os.environ["IMEDNET_STUDY_KEY"] = "STUDY"
+os.environ.pop("IMEDNET_JOB_STUDY_KEY", None)
+os.environ.pop("IMEDNET_BATCH_ID", None)
+os.environ.pop("IMEDNET_CLI_OUTPUT_FORMAT", None)
 os.environ["AIRFLOW_CONN_IMEDNET_DEFAULT"] = "http://mock:mock@localhost"  # pragma: allowlist secret
 os.environ["AIRFLOW__CORE__UNIT_TEST_MODE"] = "True"
 

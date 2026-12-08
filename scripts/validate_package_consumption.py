@@ -1885,22 +1885,34 @@ def validate_scenario(
             raise
 
         for check in smoke_checks:
-            cmd = check["cmd"]
+            script = check.get("script")
+            cmd = check.get("cmd", script or "")
             expect_fail = check.get("expect_fail", False)
             contains = check.get("contains")
             not_contains = check.get("not_contains")
+            expect_empty_stderr = check.get("expect_empty_stderr", False)
+            extra_env = check.get("env")
+            run_kwargs: dict[str, Any] = {}
+            if extra_env is not None:
+                clean_env = {k: v for k, v in os.environ.items() if not k.startswith("IMEDNET_")}
+                clean_env.update(extra_env)
+                run_kwargs["env"] = clean_env
 
             try:
-                if cmd.startswith("import "):
+                if script:
+                    script_path = (ROOT / script).resolve()
+                    print(f"Running script: {script} (expect_fail={expect_fail})")
+                    res = run([str(python_bin), str(script_path)], **run_kwargs)
+                elif cmd.startswith("import "):
                     print(f"Checking import: {cmd} (expect_fail={expect_fail})")
-                    res = run([str(python_bin), "-c", cmd])
+                    res = run([str(python_bin), "-c", cmd], **run_kwargs)
                 elif cmd.startswith("imednet "):
                     print(f"Checking command: {cmd} (expect_fail={expect_fail})")
                     full_cmd = [str(imednet_bin), *cmd.split()[1:]]
-                    res = run(full_cmd)
+                    res = run(full_cmd, **run_kwargs)
                 else:
                     print(f"Running custom command: {cmd} (expect_fail={expect_fail})")
-                    res = run([str(python_bin), "-c", cmd])
+                    res = run([str(python_bin), "-c", cmd], **run_kwargs)
 
                 output = res.stdout + res.stderr
                 if expect_fail:
@@ -1908,6 +1920,12 @@ def validate_scenario(
                     print(output)
                     raise ConsumptionValidationError(
                         f"Command '{cmd}' succeeded in scenario '{name}' but was expected to fail."
+                    )
+
+                if expect_empty_stderr and res.stderr.strip():
+                    print(f"Command '{cmd}' emitted unexpected stderr:\n{res.stderr}")
+                    raise ConsumptionValidationError(
+                        f"Command '{cmd}' in scenario '{name}' emitted non-empty stderr."
                     )
 
                 if contains and contains not in output:
@@ -1995,6 +2013,18 @@ def build_scenarios() -> list[dict[str, Any]]:
                     "cmd": "imednet --help",
                     "expect_fail": False,
                     "contains": "pip install 'imednet[cli]'",
+                },
+                {
+                    "cmd": "python examples/quick_start.py",
+                    "script": "examples/quick_start.py",
+                    "env": {"IMEDNET_SIMULATION_MODE": "true"},
+                    "expect_empty_stderr": True,
+                },
+                {
+                    "cmd": "python examples/async_quick_start.py",
+                    "script": "examples/async_quick_start.py",
+                    "env": {"IMEDNET_SIMULATION_MODE": "true"},
+                    "expect_empty_stderr": True,
                 },
             ],
         },
