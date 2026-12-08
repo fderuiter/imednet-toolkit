@@ -2028,6 +2028,480 @@ def test_merge_odm_archives_preserves_evidence_pools_mdvs_and_is_immutable() -> 
     assert [s.id for s in merged.reference_data[0].signatures] == ["SIG.POOL.1"]
 
 
+def test_merge_odm_archives_prefers_delta_metadata_pools_and_admin_updates() -> None:
+    """merge_odm_archives applies delta metadata, pool replacements, and admin upserts while retaining omitted prior fields."""
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFlag,
+        OdmFormData,
+        OdmLocation,
+        OdmMetaDataVersionRef,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+        merge_odm_archives,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.DELTA"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[DdVariable(variableName="WEIGHT", label="Weight", variableType="Float")],
+            )
+        ],
+    )
+
+    sig_old = OdmSignature(
+        id="SIG.1",
+        userOID="USR.PI",
+        locationOID="LOC.S1",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-01T12:00:00Z",
+    )
+    sig_new = OdmSignature(
+        id="SIG.1",
+        userOID="USR.PI2",
+        locationOID="LOC.S2",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-05T12:00:00Z",
+    )
+    ar_old = OdmAuditRecord(
+        id="AR.1",
+        userOID="USR.PI",
+        locationOID="LOC.S1",
+        dateTimeStamp="2026-02-01T10:00:00Z",
+        reasonForChange="Initial entry",
+    )
+    ar_new = OdmAuditRecord(
+        id="AR.1",
+        userOID="USR.PI2",
+        locationOID="LOC.S2",
+        dateTimeStamp="2026-02-05T10:00:00Z",
+        reasonForChange="Verified after transfer",
+    )
+    ann_open = OdmAnnotation(
+        id="ANN_42_1",
+        seqNum=1,
+        comment="Weight out of range",
+        sponsorOrSite="Sponsor",
+        flags=(OdmFlag(flagValue="Open", flagValueCodeListOID="CL.IMEDNET_QUERY_STATUS"),),
+    )
+    ann_closed = OdmAnnotation(
+        id="ANN_42_1",
+        seqNum=1,
+        comment="Confirmed by source",
+        sponsorOrSite="Site",
+        flags=(OdmFlag(flagValue="Closed", flagValueCodeListOID="CL.IMEDNET_QUERY_STATUS"),),
+    )
+    ann_unidentified_a = OdmAnnotation(id=None, seqNum=2, comment="Unidentified note A")
+    ann_unidentified_b = OdmAnnotation(id=None, seqNum=3, comment="Unidentified note B")
+
+    prior_archive = OdmArchive(
+        fileOID="ODM.S.DELTA",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        metaDataVersionName="Protocol v1",
+        dataDictionary=dd,
+        adminData=(
+            OdmAdminData(
+                studyOID="S.DELTA",
+                users=(
+                    OdmUser(
+                        oid="USR.PI",
+                        loginName="pi_old",
+                        displayName="Dr. Old",
+                        email="old@example.org",
+                        organization="Hospital A",
+                        locationRefs=("LOC.S1",),
+                        extraAttributes={"role": "PI", "legacy": "keep"},
+                    ),
+                ),
+                locations=(
+                    OdmLocation(
+                        oid="LOC.S1",
+                        name="Old Site Name",
+                        locationType="Site",
+                        metaDataVersionRefs=(
+                            OdmMetaDataVersionRef(
+                                studyOID="S.DELTA",
+                                metaDataVersionOID="MDV.001",
+                                effectiveDate="2026-01-01",
+                            ),
+                            OdmMetaDataVersionRef(
+                                studyOID="S.DELTA",
+                                metaDataVersionOID="MDV.000",
+                                effectiveDate="2025-01-01",
+                            ),
+                        ),
+                        extraAttributes={"country": "US", "active": "true"},
+                    ),
+                ),
+                signatureDefs=(
+                    OdmSignatureDef(
+                        oid="SIGDEF.PI",
+                        meaning="Old Meaning",
+                        legalReason="Old Reason",
+                        methodology="Electronic",
+                        extraAttributes={"version": "1", "retained": "yes"},
+                    ),
+                    OdmSignatureDef(
+                        oid="SIGDEF.CRA",
+                        meaning="CRA Review",
+                        legalReason="Monitoring",
+                        methodology="Digital",
+                    ),
+                ),
+            ),
+        ),
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.DELTA",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(ar_old,),
+                signatures=(sig_old,),
+                annotations=(ann_open,),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.DELTA",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        transactionType="Insert",
+                        investigatorUserOID="USR.PI",
+                        siteLocationOID="LOC.S1",
+                        signatureID="SIG.OLD",
+                        auditRecord=ar_old,
+                        signature=sig_old,
+                        annotations=(ann_open, ann_unidentified_a),
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                studyEventRepeatKey="1",
+                                transactionType="Insert",
+                                signatureID="SIG.OLD",
+                                auditRecord=ar_old,
+                                signature=sig_old,
+                                annotations=(ann_open,),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="1",
+                                        transactionType="Insert",
+                                        signatureID="SIG.OLD",
+                                        auditRecord=ar_old,
+                                        signature=sig_old,
+                                        annotations=(ann_open,),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="10",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="70"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    OdmSubjectData(
+                        subjectKey="SUBJ-2",
+                        transactionType="Insert",
+                        investigatorUserOID="USR.PI",
+                        siteLocationOID="LOC.S1",
+                        signatureID="SIG.KEEP",
+                        auditRecord=ar_old,
+                        signature=sig_old,
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                studyEventRepeatKey="1",
+                                transactionType="Insert",
+                                signatureID="SIG.KEEP",
+                                auditRecord=ar_old,
+                                signature=sig_old,
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="1",
+                                        transactionType="Insert",
+                                        signatureID="SIG.KEEP",
+                                        auditRecord=ar_old,
+                                        signature=sig_old,
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="20",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="80"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                auditRecords=(ar_old,),
+                signatures=(sig_old,),
+                annotations=(ann_open, ann_unidentified_a),
+            ),
+        ),
+    )
+
+    delta_archive = OdmArchive(
+        fileOID="ODM.S.DELTA",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        metaDataVersionName="Protocol v1",
+        dataDictionary=dd,
+        adminData=(
+            OdmAdminData(
+                studyOID="S.DELTA",
+                users=(
+                    OdmUser(
+                        oid="USR.PI",
+                        displayName="Dr. Updated",
+                        email="updated@example.org",
+                        locationRefs=("LOC.S2",),
+                        extraAttributes={"role": "Lead PI"},
+                    ),
+                ),
+                locations=(
+                    OdmLocation(
+                        oid="LOC.S1",
+                        name="Renamed Site 1",
+                        locationType="Lab",
+                        metaDataVersionRefs=(
+                            OdmMetaDataVersionRef(
+                                studyOID="S.DELTA",
+                                metaDataVersionOID="MDV.001",
+                                effectiveDate="2026-02-01",
+                            ),
+                            OdmMetaDataVersionRef(
+                                studyOID="S.DELTA",
+                                metaDataVersionOID="MDV.002",
+                                effectiveDate="2026-02-05",
+                            ),
+                        ),
+                        extraAttributes={"active": "false", "region": "NA"},
+                    ),
+                ),
+                signatureDefs=(
+                    OdmSignatureDef(
+                        oid="SIGDEF.PI",
+                        meaning="Updated Meaning",
+                        legalReason="21 CFR Part 11 Updated",
+                        methodology="Digital",
+                        extraAttributes={"version": "2"},
+                    ),
+                    OdmSignatureDef(
+                        oid="SIGDEF.CRA",
+                        meaning="CRA Review v2",
+                        legalReason="Monitoring v2",
+                        methodology=None,
+                    ),
+                ),
+            ),
+        ),
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.DELTA",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(ar_new,),
+                signatures=(sig_new,),
+                annotations=(ann_closed,),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.DELTA",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        transactionType="Update",
+                        investigatorUserOID="USR.PI2",
+                        siteLocationOID="LOC.S2",
+                        signatureID="SIG.NEW",
+                        auditRecord=ar_new,
+                        signature=sig_new,
+                        annotations=(ann_closed, ann_unidentified_a, ann_unidentified_b),
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                studyEventRepeatKey="1",
+                                transactionType="Update",
+                                signatureID="SIG.NEW",
+                                auditRecord=ar_new,
+                                signature=sig_new,
+                                annotations=(ann_closed,),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="1",
+                                        transactionType="Update",
+                                        signatureID="SIG.NEW",
+                                        auditRecord=ar_new,
+                                        signature=sig_new,
+                                        annotations=(ann_closed,),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="10",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="71"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    # Omitted (None) metadata fields must preserve populated prior values
+                    OdmSubjectData(
+                        subjectKey="SUBJ-2",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                studyEventRepeatKey="1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="1",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG_VS",
+                                                itemGroupRepeatKey="20",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="81"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                auditRecords=(ar_new,),
+                signatures=(sig_new,),
+                annotations=(ann_closed, ann_unidentified_a, ann_unidentified_b),
+            ),
+        ),
+    )
+
+    prior_snapshot = prior_archive.model_dump()
+    delta_snapshot = delta_archive.model_dump()
+
+    merged = merge_odm_archives(prior_archive, delta_archive)
+
+    assert prior_archive.model_dump() == prior_snapshot
+    assert delta_archive.model_dump() == delta_snapshot
+
+    # Subject, StudyEvent, and Form metadata prefer non-null delta values
+    subj1 = merged.clinical_data[0].subjects[0]
+    assert subj1.transaction_type == "Update"
+    assert subj1.investigator_user_oid == "USR.PI2"
+    assert subj1.site_location_oid == "LOC.S2"
+    assert subj1.signature_id == "SIG.NEW"
+    assert subj1.audit_record == ar_new
+    assert subj1.signature == sig_new
+    assert subj1.annotations == (ann_closed, ann_unidentified_a, ann_unidentified_b)
+
+    ev1 = subj1.study_events[0]
+    assert ev1.transaction_type == "Update"
+    assert ev1.signature_id == "SIG.NEW"
+    assert ev1.audit_record == ar_new
+    assert ev1.signature == sig_new
+    assert ev1.annotations == (ann_closed,)
+
+    form1 = ev1.forms[0]
+    assert form1.transaction_type == "Update"
+    assert form1.signature_id == "SIG.NEW"
+    assert form1.audit_record == ar_new
+    assert form1.signature == sig_new
+    assert form1.annotations == (ann_closed,)
+    assert form1.item_groups[0].items[0].value == "71"
+
+    # Omitted (None) delta fields retain populated prior values
+    subj2 = merged.clinical_data[0].subjects[1]
+    assert subj2.transaction_type == "Insert"
+    assert subj2.investigator_user_oid == "USR.PI"
+    assert subj2.site_location_oid == "LOC.S1"
+    assert subj2.signature_id == "SIG.KEEP"
+    assert subj2.audit_record == ar_old
+    assert subj2.signature == sig_old
+
+    ev2 = subj2.study_events[0]
+    assert ev2.transaction_type == "Insert"
+    assert ev2.signature_id == "SIG.KEEP"
+    assert ev2.audit_record == ar_old
+    assert ev2.signature == sig_old
+
+    form2 = ev2.forms[0]
+    assert form2.transaction_type == "Insert"
+    assert form2.signature_id == "SIG.KEEP"
+    assert form2.audit_record == ar_old
+    assert form2.signature == sig_old
+    assert form2.item_groups[0].items[0].value == "81"
+
+    # Clinical & Reference pools replace colliding IDs in place while deduplicating id=None by value
+    assert merged.clinical_data[0].audit_records == (ar_new,)
+    assert merged.clinical_data[0].signatures == (sig_new,)
+    assert merged.clinical_data[0].annotations == (
+        ann_closed,
+        ann_unidentified_a,
+        ann_unidentified_b,
+    )
+    assert merged.reference_data[0].audit_records == (ar_new,)
+    assert merged.reference_data[0].signatures == (sig_new,)
+    assert merged.reference_data[0].annotations == (ann_closed,)
+
+    # AdminData upserts User, Location (including effective_date), and SignatureDef
+    admin = merged.admin_data[0]
+    user = admin.users[0]
+    assert user.oid == "USR.PI"
+    assert user.login_name == "pi_old"  # omitted in delta -> preserved
+    assert user.organization == "Hospital A"  # omitted in delta -> preserved
+    assert user.display_name == "Dr. Updated"
+    assert user.email == "updated@example.org"
+    assert user.location_refs == ("LOC.S1", "LOC.S2")
+    assert user.extra_attributes == {"role": "Lead PI", "legacy": "keep"}
+
+    loc = admin.locations[0]
+    assert loc.oid == "LOC.S1"
+    assert loc.name == "Renamed Site 1"
+    assert loc.location_type == "Lab"
+    assert loc.extra_attributes == {"country": "US", "active": "false", "region": "NA"}
+    assert [(r.metadata_version_oid, r.effective_date) for r in loc.metadata_version_refs] == [
+        ("MDV.001", "2026-02-01"),
+        ("MDV.000", "2025-01-01"),
+        ("MDV.002", "2026-02-05"),
+    ]
+
+    sig_def_pi = admin.signature_defs[0]
+    assert sig_def_pi.meaning == "Updated Meaning"
+    assert sig_def_pi.legal_reason == "21 CFR Part 11 Updated"
+    assert sig_def_pi.methodology == "Digital"
+    assert sig_def_pi.extra_attributes == {"version": "2", "retained": "yes"}
+
+    sig_def_cra = admin.signature_defs[1]
+    assert sig_def_cra.meaning == "CRA Review v2"
+    assert sig_def_cra.legal_reason == "Monitoring v2"
+    assert sig_def_cra.methodology == "Digital"  # omitted in delta -> preserved
+
+
 def test_incremental_export_to_odm_preserves_signatures_repeat_keys_units_and_multi_mdv(
     tmp_path: Path,
 ) -> None:
