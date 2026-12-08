@@ -9,10 +9,10 @@ This module provides the ImednetSDK class which:
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack
 from importlib.metadata import EntryPoint, entry_points
-from typing import TYPE_CHECKING, Any, Never, Self, cast
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Never, Self, TypeVar, cast
 
 from .auth.credentials import CredentialSource
 from .auth.strategy import AuthStrategy
@@ -56,6 +56,59 @@ if TYPE_CHECKING:
     from .endpoints.variables import AsyncVariablesEndpoint, VariablesEndpoint
     from .endpoints.visits import AsyncVisitsEndpoint, VisitsEndpoint
     from .spi.facade import AsyncImednetFacade, ImednetFacade
+
+
+_SDKType = TypeVar("_SDKType", bound="_BaseSDK")
+
+
+class _StudyContextManager(
+    AbstractContextManager[_SDKType],
+    AbstractAsyncContextManager[_SDKType],
+):
+    """Dual-protocol sync/async context manager for binding an SDK study context."""
+
+    def __init__(self, sdk: _SDKType, study_key: str) -> None:
+        self._sdk = sdk
+        self._study_key = study_key
+        self._stacks: list[ExitStack] = []
+
+    def __enter__(self) -> _SDKType:
+        from .core.context import sdk_governance_context
+
+        stack = ExitStack()
+        try:
+            stack.enter_context(sdk_governance_context(self._sdk))
+            stack.enter_context(study_context(self._study_key))
+            strict_val = getattr(getattr(self._sdk, "config", None), "strict_mode", None)
+            if isinstance(strict_val, bool):
+                stack.enter_context(strict_mode_context(strict_val))
+        except BaseException:
+            stack.close()
+            raise
+        self._stacks.append(stack)
+        return self._sdk
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        if not self._stacks:
+            return None
+        stack = self._stacks.pop()
+        return stack.__exit__(exc_type, exc_val, exc_tb)
+
+    async def __aenter__(self) -> _SDKType:
+        return self.__enter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        return self.__exit__(exc_type, exc_val, exc_tb)
 
 
 class WorkflowPluginProtocol(PluginProtocol):
@@ -347,18 +400,12 @@ class _BaseSDK:
                 "Failed to instantiate sinks from the discovered plugin entry point."
             ) from error
 
-    @contextmanager
-    def study_context(self, study_key: str) -> Iterator[Self]:
-        """Set a temporary default study key for the current thread/task context."""
-        from .core.context import sdk_governance_context
+    def study_context(self, study_key: str) -> _StudyContextManager[Self]:
+        """Set a temporary default study key for the current thread/task context.
 
-        strict_val = getattr(getattr(self, "config", None), "strict_mode", None)
-        with sdk_governance_context(self), study_context(study_key):
-            if isinstance(strict_val, bool):
-                with strict_mode_context(strict_val):
-                    yield self
-            else:
-                yield self
+        Supports both synchronous (``with``) and asynchronous (``async with``) usage.
+        """
+        return _StudyContextManager(self, study_key)
 
 
 class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):

@@ -122,6 +122,39 @@ def test_navigation_keyboard_css_and_controller_contracts() -> None:
     assert 'setAttribute("aria-atomic", "true")' in nav_js
     assert "data-search-a11y-upgraded" in nav_js
 
+    # 6. Page utility controls (.content-icon-container) region landmark, 24x24px sizing, & focus rules
+    assert "initPageUtilityLandmark" in nav_js
+    assert '".content-icon-container"' in nav_js
+    assert '"Page utilities"' in nav_js
+
+    utility_size_match = re.search(
+        r"\.content-icon-container\s+\.view-this-page\s+a,\s*"
+        r"\.content-icon-container\s+\.edit-this-page\s+a,\s*"
+        r"\.content-icon-container\s+\.theme-toggle\s*\{([^}]*)\}",
+        css_content,
+    )
+    assert utility_size_match is not None, (
+        "Missing 24x24px sizing rule for page utility controls in custom.css"
+    )
+    utility_size_body = utility_size_match.group(1)
+    for expected_util_decl in (
+        "display: inline-flex;",
+        "align-items: center;",
+        "justify-content: center;",
+        "min-width: 24px;",
+        "min-height: 24px;",
+    ):
+        assert expected_util_decl in utility_size_body
+
+    assert css_content.count(".content-icon-container .view-this-page a:focus-visible") >= 3, (
+        "Expected default, prefers-contrast, and forced-colors focus-visible rules for View link"
+    )
+    assert css_content.count(".content-icon-container .edit-this-page a:focus-visible") >= 3, (
+        "Expected default, prefers-contrast, and forced-colors focus-visible rules for Edit link"
+    )
+    assert ".content-icon-container .view-this-page a," in css_content
+    assert ".content-icon-container .edit-this-page a {" in css_content
+
 
 @pytest.mark.unit
 def test_search_page_heading_and_live_status_navigation_js() -> None:
@@ -391,3 +424,107 @@ def test_search_page_heading_and_live_status_navigation_js() -> None:
     assert non_search["childTags"] == []
     assert non_search["h1Texts"] == []
     assert non_search["observerCount"] == 0
+
+
+@pytest.mark.unit
+def test_page_utility_landmark_navigation_js() -> None:
+    """Verify navigation.js assigns role='region' and aria-label='Page utilities' idempotently."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available for navigation.js vm verification")
+
+    js_probe = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/navigation.js"))}, "utf8");
+
+    function createContainer(initialAttrs = {{}}) {{
+        const attrs = {{ ...initialAttrs }};
+        let setCount = 0;
+        return {{
+            tagName: "DIV",
+            attrs,
+            get setCount() {{ return setCount; }},
+            hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+            getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            setAttribute: (k, v) => {{
+                setCount += 1;
+                attrs[k] = String(v);
+            }}
+        }};
+    }}
+
+    function runLandmarkScenario({{ containers = [], runTwice = false }}) {{
+        const doc = {{
+            readyState: "complete",
+            getElementById: () => null,
+            querySelector: () => null,
+            querySelectorAll: (sel) => (sel === ".content-icon-container" ? containers : []),
+            addEventListener: () => {{}},
+            body: createContainer()
+        }};
+
+        const sandbox = {{
+            document: doc,
+            console
+        }};
+        sandbox.globalThis = sandbox;
+
+        vm.runInNewContext(source, sandbox);
+        if (runTwice) {{
+            vm.runInNewContext(source, sandbox);
+        }}
+
+        return containers.map((c) => ({{ attrs: c.attrs, setCount: c.setCount }}));
+    }}
+
+    const standard = runLandmarkScenario({{ containers: [createContainer()] }});
+    const idempotent = runLandmarkScenario({{ containers: [createContainer()], runTwice: true }});
+    const presetRole = runLandmarkScenario({{
+        containers: [createContainer({{ role: "navigation", "aria-label": "Custom nav" }})]
+    }});
+    const presetLabelOnly = runLandmarkScenario({{
+        containers: [createContainer({{ "aria-label": "Custom utilities" }})]
+    }});
+    const presetLabelledBy = runLandmarkScenario({{
+        containers: [createContainer({{ "aria-labelledby": "util-heading" }})]
+    }});
+    const multiple = runLandmarkScenario({{
+        containers: [createContainer(), createContainer({{ role: "complementary" }})]
+    }});
+    const empty = runLandmarkScenario({{ containers: [] }});
+
+    console.log(JSON.stringify({{
+        standard,
+        idempotent,
+        presetRole,
+        presetLabelOnly,
+        presetLabelledBy,
+        multiple,
+        empty
+    }}));
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+
+    assert payload["standard"] == [
+        {"attrs": {"role": "region", "aria-label": "Page utilities"}, "setCount": 2}
+    ]
+    assert payload["idempotent"] == [
+        {"attrs": {"role": "region", "aria-label": "Page utilities"}, "setCount": 2}
+    ]
+    assert payload["presetRole"] == [
+        {"attrs": {"role": "navigation", "aria-label": "Custom nav"}, "setCount": 0}
+    ]
+    assert payload["presetLabelOnly"] == [
+        {"attrs": {"aria-label": "Custom utilities", "role": "region"}, "setCount": 1}
+    ]
+    assert payload["presetLabelledBy"] == [
+        {"attrs": {"aria-labelledby": "util-heading", "role": "region"}, "setCount": 1}
+    ]
+    assert payload["multiple"] == [
+        {"attrs": {"role": "region", "aria-label": "Page utilities"}, "setCount": 2},
+        {"attrs": {"role": "complementary"}, "setCount": 0},
+    ]
+    assert payload["empty"] == []

@@ -173,7 +173,7 @@ Troubleshooting
 
 **Missing required environment variable(s)**
 
-If you see an error like ``Error: IMEDNET_API_KEY and IMEDNET_SECURITY_KEY environment variables must be set.`` (or ``Error: IMEDNET_SECURITY_KEY environment variable must be set`` / ``Error: IMEDNET_API_KEY environment variable must be set`` when only one key of the pair is configured) or an "Unauthorized" API error, ensure you have set these variables (or ``IMEDNET_OIDC_TOKEN``) in your shell or in a ``.env`` file in the directory where you run the script, or pass ``--simulation`` to run against offline synthetic data. See `Using a .env File`_ for details.
+If you see an error like ``Error: IMEDNET_API_KEY and IMEDNET_SECURITY_KEY environment variables must be set.`` (or ``Error: IMEDNET_SECURITY_KEY environment variable must be set`` / ``Error: IMEDNET_API_KEY environment variable must be set`` when only one key of the pair is configured) or an "Unauthorized" API error, ensure you have set these variables (or ``IMEDNET_OIDC_TOKEN``) in your shell or in a ``.env`` file in the directory where you run the script, or pass ``--simulation`` to run against offline synthetic data. See `Using a .env File`_ for details, or consult :doc:`/how-to/troubleshooting` for HTTP, rate-limit, validation, batch, and async lifecycle errors.
 
 Mapping-name validation
 ------------------------

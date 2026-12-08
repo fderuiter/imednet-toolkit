@@ -1971,6 +1971,7 @@ html_theme_options: dict[str, Any] = {
         "color-diagram-note-bg": "#fff8c5",
         "color-diagram-note-text": "#1f2328",
         "color-diagram-note-border": "#92400e",
+        "color-sidebar-search-placeholder": "#5a5c63",
     },
     "dark_css_variables": {
         "color-brand-primary": "#58a6ff",
@@ -1994,6 +1995,7 @@ html_theme_options: dict[str, Any] = {
         "color-diagram-note-bg": "#2d2611",
         "color-diagram-note-text": "#fef3c7",
         "color-diagram-note-border": "#fbbf24",
+        "color-sidebar-search-placeholder": "#9ca0a5",
     },
 }
 
@@ -2031,6 +2033,7 @@ high_contrast_css_variables: dict[str, dict[str, str]] = {
         "color-diagram-note-bg": "#fffbeb",
         "color-diagram-note-text": "#000000",
         "color-diagram-note-border": "#78350f",
+        "color-sidebar-search-placeholder": "#1f2328",
     },
     "dark": {
         "color-background-primary": "#0a0c10",
@@ -2063,6 +2066,7 @@ high_contrast_css_variables: dict[str, dict[str, str]] = {
         "color-diagram-note-bg": "#1c1908",
         "color-diagram-note-text": "#ffffff",
         "color-diagram-note-border": "#fde68a",
+        "color-sidebar-search-placeholder": "#e6edf3",
     },
 }
 

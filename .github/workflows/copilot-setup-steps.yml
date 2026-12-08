@@ -40,12 +40,10 @@ jobs:
       - name: Restore Workspace Dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cache/uv
-            .venv
-          key: uv-venv-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
           restore-keys: |
-            uv-venv-${{ runner.os }}-py3.11-
+            uv-cache-${{ runner.os }}-py3.11-
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
