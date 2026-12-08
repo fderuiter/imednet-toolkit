@@ -106,7 +106,7 @@ Coverage must stay ≥ 90% across all five workspace packages (`imednet`, `imedn
 To run the containerized integration tests for the MongoDB and Neo4j sinks locally using ephemeral Docker containers, run the following single command:
 
 ```bash
-(docker compose up -d && trap 'docker compose down -v' EXIT && sleep 15 && IMEDNET_TEST_CONTAINERS=1 uv run pytest -o addopts="" packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v)
+(trap 'docker compose down -v' EXIT && docker compose up -d --wait --wait-timeout 120 && IMEDNET_TEST_CONTAINERS=1 uv run pytest -o addopts="" packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v)
 ```
 
 This spins up the required database containers, waits for service initialization, enables the `IMEDNET_TEST_CONTAINERS=1` gate for `packages/plugins-sinks/tests/integration/test_containerized_sinks.py`, and tears the containers and volumes down afterwards (even if a test fails).

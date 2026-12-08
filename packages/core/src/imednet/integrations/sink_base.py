@@ -5660,7 +5660,7 @@ async def async_run_streaming_export(
                     inst._active_state_provider = provider  # type: ignore[attr-defined]
                     inst._active_stream_name = resolved_stream  # type: ignore[attr-defined]
                     inst._active_study_key = study_key  # type: ignore[attr-defined]
-                    inst._active_tx = tx  # type: ignore[attr-defined]
+                    inst._active_tx = tx
                 if tx is not None:
                     tx_meta = tx.setdefault("metadata", {})
                     bind_fn = getattr(inst, "bind_stream_metadata", None)

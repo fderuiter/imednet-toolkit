@@ -493,14 +493,16 @@ jobs:
           IMEDNET_API_KEY: dummy
           IMEDNET_SECURITY_KEY: dummy
         run: |
+          trap 'docker compose down -v' EXIT
           echo "Starting ephemeral containerized databases..."
-          docker compose up -d
-          echo "Waiting for databases to initialize..."
-          sleep 15
+          if ! docker compose up -d --wait --wait-timeout 120; then
+            echo "Containerized databases failed to become healthy:"
+            docker compose ps
+            docker compose logs
+            exit 1
+          fi
           echo "Running integration tests..."
-          IMEDNET_TEST_CONTAINERS=1 pytest packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v || { status=$?; docker compose down -v; exit $status; }
-          echo "Cleaning up containers..."
-          docker compose down -v
+          IMEDNET_TEST_CONTAINERS=1 pytest packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v
 
   # ------------------------------------------------------------------
   # JOB 3.6: SECURITY ROBUSTNESS (Fuzzing)
