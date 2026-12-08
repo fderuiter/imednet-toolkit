@@ -22,6 +22,7 @@ from imednet.models.sdtm import (
     _SdtmNormalizer,
     async_iter_subject_ordered_sdtm_records,
     build_form_sdtm_domain_map,
+    classify_dd_domain_fields,
     extract_record_form_ref,
     filter_forms_by_sdtm_domain,
     format_iso8601_dtc,
@@ -574,43 +575,6 @@ class VaccineSafetyProfile(StandardsProfile):
         )
 
 
-_LEGACY_DD_DEVICE_KEYS_LOWER: frozenset[str] = frozenset(
-    {
-        "ddterm",
-        "dd_term",
-        "ddserious",
-        "dd_serious",
-        "ddser",
-        "ddcategory",
-        "dd_category",
-        "ddcat",
-        "dddate",
-        "dd_date",
-        "ddstdtc",
-        "ddoccurred",
-        "dd_occurred",
-        "ddrelationship",
-        "dd_relationship",
-        "ddrel",
-        "ddactiontaken",
-        "dd_action_taken",
-        "ddacn",
-    }
-)
-_FINDINGS_DD_KEYS_LOWER: frozenset[str] = frozenset(
-    {
-        "ddtestcd",
-        "dd_test_cd",
-        "ddtest",
-        "dd_test",
-        "ddorres",
-        "dd_orres",
-        "ddresult",
-        "dd_result",
-        "dddtc",
-        "dd_dtc",
-    }
-)
 _LEGACY_DD_REQUIRED_FIELDS: list[str] = [
     "subjectKey",
     "ddTerm",
@@ -622,10 +586,7 @@ _LEGACY_DD_RECOMMENDED_FIELDS: list[str] = ["ddRelationship", "ddActionTaken"]
 
 
 def _is_legacy_dd_device_record(data: Mapping[str, Any]) -> bool:
-    lower_keys = {str(k).lower() for k in data}
-    return bool(lower_keys & _LEGACY_DD_DEVICE_KEYS_LOWER) and not bool(
-        lower_keys & _FINDINGS_DD_KEYS_LOWER
-    )
+    return classify_dd_domain_fields(data) == "legacy_device"
 
 
 class DeviceSafetyProfile(StandardsProfile):
@@ -1740,6 +1701,7 @@ __all__ = [
     "_iter_sorted_sdtm_frames",
     "async_iter_subject_ordered_sdtm_records",
     "build_form_sdtm_domain_map",
+    "classify_dd_domain_fields",
     "extract_record_form_ref",
     "filter_forms_by_sdtm_domain",
     "format_iso8601_dtc",

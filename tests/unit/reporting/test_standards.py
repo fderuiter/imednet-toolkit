@@ -75,24 +75,24 @@ def test_general_profile_only_warns_for_missing_recommended_ae_fields() -> None:
     }
 
 
-def test_device_profile_requires_boolean_dd_serious() -> None:
-    """Test that device profile requires boolean dd serious."""
+def test_device_profile_requires_boolean_de_serious() -> None:
+    """Test that device profile requires boolean de serious."""
     profile = DeviceSafetyProfile()
     violations = profile.validate(
-        domain="DD",
+        domain="DE",
         data={
             "subjectKey": "S002",
-            "ddTerm": "Battery failed",
-            "ddCategory": "HARDWARE",
-            "ddDate": "2024-03-15T12:30:00+00:00",
-            "ddSerious": "yes",
+            "deTerm": "Battery failed",
+            "deCategory": "HARDWARE",
+            "deDate": "2024-03-15T12:30:00+00:00",
+            "deSerious": "yes",
         },
     )
 
     assert {(violation.field, violation.severity) for violation in violations} == {
-        ("ddActionTaken", "WARNING"),
-        ("ddRelationship", "WARNING"),
-        ("ddSerious", "ERROR"),
+        ("deActionTaken", "WARNING"),
+        ("deRelationship", "WARNING"),
+        ("deSerious", "ERROR"),
     }
 
 
