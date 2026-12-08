@@ -6,6 +6,15 @@
   "use strict";
 
   const PYODIDE_CDN_URL = "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js";
+  const DEFAULT_INIT_TIMEOUT_MS = 60000;
+  const DEFAULT_FETCH_TIMEOUT_MS = 15000;
+  const RUNTIME_STATES = Object.freeze({
+    IDLE: "idle",
+    LOADING: "loading",
+    RECOVERING: "recovering",
+    READY: "ready",
+    FAILED: "failed",
+  });
 
   const EXCLUDED_WHEEL_PREFIXES = [
     "apache_airflow_providers_imednet-",
@@ -35,15 +44,54 @@
 
   let pyodideWorker = null;
   let activeWorkerUrl = null;
-  let pyodideReady = false;
-  let pyodideInitializing = false;
-  let pyodideFailed = false;
+  let runtimeState = RUNTIME_STATES.IDLE;
+  let runtimeAttemptId = 0;
+  let fallbackAttemptedForId = 0;
+  let activeInitTimer = null;
+  let activeFallbackScript = null;
+  let activeFetchAbortController = null;
   let pyodideFailureMessage = "";
   let mainThreadPyodide = null;
   let mainExecQueue = Promise.resolve();
   let executionId = 0;
   const pendingRequests = new Map();
   const installedMainWheels = new Set();
+
+  function isRuntimeReady() {
+    return runtimeState === RUNTIME_STATES.READY;
+  }
+
+  function isRuntimeBusy() {
+    return (
+      runtimeState === RUNTIME_STATES.LOADING ||
+      runtimeState === RUNTIME_STATES.RECOVERING
+    );
+  }
+
+  function isRuntimeFailed() {
+    return runtimeState === RUNTIME_STATES.FAILED;
+  }
+
+  function isMacPlatform() {
+    if (typeof navigator === "undefined") return false;
+    const platform =
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      navigator.userAgent ||
+      "";
+    return /mac|iphone|ipad|ipod/i.test(String(platform));
+  }
+
+  function getRunShortcutLabel() {
+    return isMacPlatform()
+      ? "Shift+Enter or Cmd+Enter"
+      : "Shift+Enter or Ctrl+Enter";
+  }
+
+  function parsePositiveTimeoutMs(rawValue, fallbackMs) {
+    const parsed = Number(rawValue);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackMs;
+  }
 
   function isAllowedBrowserWheel(wheelPath) {
     const filename = String(wheelPath || "").split("/").pop() || "";
@@ -71,10 +119,84 @@
     }
   }
 
-  async function fetchManifestWheels(config) {
+  async function fetchManifestWheels(config, externalSignal) {
     const manifestUrl = config && config.wheelManifestUrl;
     if (!manifestUrl || typeof fetch !== "function") return [];
-    const response = await fetch(manifestUrl);
+    const timeoutMs = parsePositiveTimeoutMs(
+      config && config.fetchTimeoutMs,
+      DEFAULT_FETCH_TIMEOUT_MS
+    );
+
+    const hasAbortController = typeof AbortController === "function";
+    const controller = hasAbortController ? new AbortController() : null;
+    let timedOut = false;
+    let fetchTimer = null;
+    let onExternalAbort = null;
+
+    if (controller && externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else if (typeof externalSignal.addEventListener === "function") {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const hasTimers =
+      typeof setTimeout === "function" && typeof clearTimeout === "function";
+
+    if (controller && hasTimers) {
+      fetchTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+
+    let response;
+    try {
+      const fetchPromise = controller
+        ? fetch(manifestUrl, { signal: controller.signal })
+        : fetch(manifestUrl);
+      if (!controller && hasTimers) {
+        response = await Promise.race([
+          fetchPromise,
+          new Promise((_, reject) => {
+            fetchTimer = setTimeout(() => {
+              timedOut = true;
+              reject(
+                new Error(
+                  `Timed out fetching wheel manifest ${manifestUrl} after ${timeoutMs}ms`
+                )
+              );
+            }, timeoutMs);
+          }),
+        ]);
+      } else {
+        response = await fetchPromise;
+      }
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(
+          `Timed out fetching wheel manifest ${manifestUrl} after ${timeoutMs}ms`
+        );
+      }
+      if (err && err.name === "AbortError") {
+        throw new Error(`Wheel manifest fetch aborted for ${manifestUrl}`);
+      }
+      throw err;
+    } finally {
+      if (fetchTimer !== null && typeof clearTimeout === "function") {
+        clearTimeout(fetchTimer);
+      }
+      if (
+        externalSignal &&
+        onExternalAbort &&
+        typeof externalSignal.removeEventListener === "function"
+      ) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+
     if (!response.ok) {
       throw new Error(
         `Failed to fetch wheel manifest ${manifestUrl}: HTTP ${response.status}`
@@ -188,6 +310,15 @@
       ? new URL(String(rawManifestUrl), docRootUrl).href
       : new URL("_static/wheels/manifest.json", docRootUrl).href;
 
+    const initTimeoutMs = parsePositiveTimeoutMs(
+      rawConfig && (rawConfig.initTimeoutMs ?? rawConfig.init_timeout_ms),
+      DEFAULT_INIT_TIMEOUT_MS
+    );
+    const fetchTimeoutMs = parsePositiveTimeoutMs(
+      rawConfig && (rawConfig.fetchTimeoutMs ?? rawConfig.fetch_timeout_ms),
+      DEFAULT_FETCH_TIMEOUT_MS
+    );
+
     const resolvedWheels = wheels.map((w) => resolveWheelUrl(w, docRootUrl));
 
     return {
@@ -199,29 +330,53 @@
       pyodidePackages: pyodidePackages,
       requirements: requirements,
       env: env,
+      initTimeoutMs: initTimeoutMs,
+      fetchTimeoutMs: fetchTimeoutMs,
     };
   }
 
   function getRunButtonStatus() {
-    if (pyodideReady) return "ready";
-    if (pyodideInitializing) return "loading";
-    if (pyodideFailed) return "failed";
+    if (isRuntimeReady()) return "ready";
+    if (isRuntimeBusy()) return "loading";
+    if (isRuntimeFailed()) return "failed";
     return "idle";
   }
 
   function getRunButtonTooltip() {
-    if (pyodideReady) return "Execute cell (Shift+Enter)";
-    if (pyodideInitializing) return "Runtime initializing, please wait...";
-    if (pyodideFailed) {
+    if (isRuntimeReady()) return `Execute cell (${getRunShortcutLabel()})`;
+    if (runtimeState === RUNTIME_STATES.RECOVERING) {
+      return "Runtime recovering in main-thread mode, please wait...";
+    }
+    if (runtimeState === RUNTIME_STATES.LOADING) {
+      return "Runtime initializing, please wait...";
+    }
+    if (isRuntimeFailed()) {
       return "Runtime initialization failed — click the Pyodide button to retry";
     }
     return "Activate Interactive Runtime above to execute cell";
   }
 
+  function getNotReadyStatusMessage() {
+    if (isRuntimeFailed()) {
+      return pyodideFailureMessage
+        ? `Runtime failed (${pyodideFailureMessage}). Click the Pyodide button above to retry.`
+        : "Runtime failed. Click the Pyodide button above to retry.";
+    }
+    if (runtimeState === RUNTIME_STATES.RECOVERING) {
+      return "Runtime is recovering in main-thread mode. Please wait before running this cell.";
+    }
+    if (runtimeState === RUNTIME_STATES.LOADING) {
+      return "Runtime is still loading. Please wait before running this cell.";
+    }
+    return "Runtime is not active yet. Click 'Activate Interactive Runtime' above to run this cell.";
+  }
+
   function setCellRunButtonsDisabled(disabled) {
     if (typeof document === "undefined") return;
     const runtimeStatus = disabled ? getRunButtonStatus() : "ready";
-    const tooltip = disabled ? getRunButtonTooltip() : "Execute cell (Shift+Enter)";
+    const tooltip = disabled
+      ? getRunButtonTooltip()
+      : `Execute cell (${getRunShortcutLabel()})`;
     document.querySelectorAll(".thebelab-run-button").forEach((btn) => {
       btn.disabled = disabled;
       if (btn.dataset) {
@@ -360,7 +515,56 @@
     async function fetchManifestWheels(config) {
       const manifestUrl = config && config.wheelManifestUrl;
       if (!manifestUrl || typeof fetch !== "function") return [];
-      const response = await fetch(manifestUrl);
+      const rawTimeout = Number(config && config.fetchTimeoutMs);
+      const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : ${DEFAULT_FETCH_TIMEOUT_MS};
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      let timedOut = false;
+      let fetchTimer = null;
+      const hasTimers =
+        typeof setTimeout === "function" && typeof clearTimeout === "function";
+      if (controller && hasTimers) {
+        fetchTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+      }
+      let response;
+      try {
+        const fetchPromise = controller
+          ? fetch(manifestUrl, { signal: controller.signal })
+          : fetch(manifestUrl);
+        if (!controller && hasTimers) {
+          response = await Promise.race([
+            fetchPromise,
+            new Promise((_, reject) => {
+              fetchTimer = setTimeout(() => {
+                timedOut = true;
+                reject(
+                  new Error(
+                    "Timed out fetching wheel manifest " + manifestUrl + " after " + timeoutMs + "ms"
+                  )
+                );
+              }, timeoutMs);
+            }),
+          ]);
+        } else {
+          response = await fetchPromise;
+        }
+      } catch (err) {
+        if (timedOut) {
+          throw new Error(
+            "Timed out fetching wheel manifest " + manifestUrl + " after " + timeoutMs + "ms"
+          );
+        }
+        if (err && err.name === "AbortError") {
+          throw new Error("Wheel manifest fetch aborted for " + manifestUrl);
+        }
+        throw err;
+      } finally {
+        if (fetchTimer !== null && typeof clearTimeout === "function") {
+          clearTimeout(fetchTimer);
+        }
+      }
       if (!response.ok) {
         throw new Error(
           "Failed to fetch wheel manifest " + manifestUrl + ": HTTP " + response.status
@@ -647,7 +851,55 @@ finally:
     };
   `;
 
-  function cleanupWorker() {
+  function clearInitTimeout() {
+    if (activeInitTimer !== null && typeof clearTimeout === "function") {
+      clearTimeout(activeInitTimer);
+    }
+    activeInitTimer = null;
+  }
+
+  function startInitTimeout(attemptId, timeoutMs, stageLabel, onTimeout) {
+    clearInitTimeout();
+    if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+    activeInitTimer = setTimeout(() => {
+      activeInitTimer = null;
+      if (attemptId !== runtimeAttemptId) return;
+      if (typeof onTimeout === "function") {
+        try {
+          onTimeout();
+        } catch (_timeoutCleanupErr) {
+          // Ignore timeout cleanup errors
+        }
+      }
+      handleRuntimeFailure(`${stageLabel} timed out after ${timeoutMs}ms`, attemptId);
+    }, timeoutMs);
+  }
+
+  function settlePendingRequests(errorMessage) {
+    if (pendingRequests.size === 0) return;
+    const message =
+      errorMessage ||
+      "Pyodide runtime stopped unexpectedly. Previous run was canceled so the cell is no longer stuck.";
+    const callbacks = Array.from(pendingRequests.values());
+    pendingRequests.clear();
+    callbacks.forEach((cb) => {
+      try {
+        cb({
+          stdout: "",
+          stderr: message,
+          logs: "",
+          errorStderr: message,
+          result: null,
+          error: true,
+        });
+      } catch (_cbErr) {
+        // Ignore callback error
+      }
+    });
+  }
+
+  function cleanupWorker(settlementReason) {
     if (pyodideWorker) {
       try {
         if (typeof pyodideWorker.terminate === "function") {
@@ -672,6 +924,12 @@ finally:
       }
     }
     activeWorkerUrl = null;
+    if (runtimeState === RUNTIME_STATES.READY) {
+      runtimeState = RUNTIME_STATES.FAILED;
+    }
+    if (pendingRequests.size > 0) {
+      settlePendingRequests(settlementReason);
+    }
   }
 
   function removeFallbackScript(scriptEl) {
@@ -722,34 +980,29 @@ finally:
     return text;
   }
 
-  function handleRuntimeFailure(rawReason) {
-    cleanupWorker();
-    mainThreadPyodide = null;
-    installedMainWheels.clear();
-    pyodideReady = false;
-    pyodideInitializing = false;
-    pyodideFailed = true;
+  function handleRuntimeFailure(rawReason, attemptId) {
+    if (attemptId !== undefined && attemptId !== runtimeAttemptId) return;
+    clearInitTimeout();
+    if (activeFetchAbortController) {
+      try {
+        activeFetchAbortController.abort();
+      } catch (_abortErr) {
+        // Ignore abort errors
+      }
+      activeFetchAbortController = null;
+    }
+    if (activeFallbackScript) {
+      removeFallbackScript(activeFallbackScript);
+      activeFallbackScript = null;
+    }
 
     const detail = formatFailureReason(rawReason);
     pyodideFailureMessage = detail;
+    runtimeState = RUNTIME_STATES.FAILED;
+    mainThreadPyodide = null;
+    installedMainWheels.clear();
 
-    if (pendingRequests.size > 0) {
-      pendingRequests.forEach((cb) => {
-        try {
-          cb({
-            stdout: "",
-            stderr: `Pyodide runtime failed to initialize: ${detail}`,
-            logs: "",
-            errorStderr: `Pyodide runtime failed to initialize: ${detail}`,
-            result: null,
-            error: true,
-          });
-        } catch (_cbErr) {
-          // Ignore callback error
-        }
-      });
-      pendingRequests.clear();
-    }
+    cleanupWorker(`Pyodide runtime failed to initialize: ${detail}`);
 
     setCellRunButtonsDisabled(true);
     const launchTitle = detail
@@ -776,9 +1029,23 @@ finally:
   }
 
   function initWorker() {
-    if (pyodideWorker || pyodideInitializing || pyodideReady) return;
-    pyodideInitializing = true;
-    pyodideFailed = false;
+    if (isRuntimeBusy() || isRuntimeReady()) return;
+    const attemptId = ++runtimeAttemptId;
+    clearInitTimeout();
+    if (activeFetchAbortController) {
+      try {
+        activeFetchAbortController.abort();
+      } catch (_abortErr) {
+        // Ignore abort errors
+      }
+      activeFetchAbortController = null;
+    }
+    if (activeFallbackScript) {
+      removeFallbackScript(activeFallbackScript);
+      activeFallbackScript = null;
+    }
+    cleanupWorker();
+    runtimeState = RUNTIME_STATES.LOADING;
     pyodideFailureMessage = "";
     clearRuntimeFailureStatuses("Initializing runtime...");
     setCellRunButtonsDisabled(true);
@@ -796,12 +1063,12 @@ finally:
       pyodideWorker = new Worker(activeWorkerUrl);
 
       pyodideWorker.onmessage = function (e) {
+        if (attemptId !== runtimeAttemptId) return;
         const data = e.data;
         if (data.type === "status") {
           if (data.status === "ready") {
-            pyodideReady = true;
-            pyodideInitializing = false;
-            pyodideFailed = false;
+            clearInitTimeout();
+            runtimeState = RUNTIME_STATES.READY;
             pyodideFailureMessage = "";
             clearRuntimeFailureStatuses("");
             setCellRunButtonsDisabled(false);
@@ -812,7 +1079,7 @@ finally:
             );
             trigger("status", { status: "ready", message: data.message });
           } else {
-            handleRuntimeFailure(data.message);
+            handleRuntimeFailure(data.message, attemptId);
           }
         } else if (data.type === "result") {
           const cb = pendingRequests.get(data.id);
@@ -824,21 +1091,49 @@ finally:
       };
 
       pyodideWorker.onerror = function (err) {
+        if (attemptId !== runtimeAttemptId) return;
+        const wasReady = runtimeState === RUNTIME_STATES.READY;
+        const errDetail =
+          (err && (err.message || (typeof err.toString === "function" ? err.toString() : ""))) ||
+          "Runtime worker crashed";
+        const cancelMessage = wasReady
+          ? "Pyodide runtime stopped unexpectedly. Previous run was canceled so the cell is no longer stuck."
+          : `Pyodide worker failed: ${errDetail}`;
         console.warn("[pyodide-cells] Worker error, falling back to main-thread Pyodide:", err);
-        cleanupWorker();
-        fallbackToMainThread();
+        clearInitTimeout();
+        cleanupWorker(cancelMessage);
+        if (fallbackAttemptedForId !== attemptId) {
+          fallbackToMainThread(attemptId, wasReady ? "Runtime worker crashed" : errDetail, wasReady);
+        } else {
+          handleRuntimeFailure(errDetail, attemptId);
+        }
       };
 
+      startInitTimeout(attemptId, config.initTimeoutMs, "Worker initialization");
       pyodideWorker.postMessage({ type: "init", config: config });
     } catch (e) {
+      if (attemptId !== runtimeAttemptId) return;
       console.warn("[pyodide-cells] Worker creation failed, falling back to main-thread Pyodide:", e);
+      clearInitTimeout();
       cleanupWorker();
-      fallbackToMainThread();
+      if (fallbackAttemptedForId !== attemptId) {
+        fallbackToMainThread(attemptId, e ? e.toString() : "Worker creation failed", false);
+      } else {
+        handleRuntimeFailure(e ? e.toString() : "Worker creation failed", attemptId);
+      }
     }
   }
 
-  async function initMainThreadRuntime(config) {
-    mainThreadPyodide = await window.loadPyodide();
+  async function initMainThreadRuntime(config, attemptId, abortSignal) {
+    if (attemptId !== runtimeAttemptId) return;
+    if (typeof window === "undefined" || typeof window.loadPyodide !== "function") {
+      throw new Error("window.loadPyodide is unavailable after loading Pyodide script");
+    }
+
+    const pyodideInstance = await window.loadPyodide();
+    if (attemptId !== runtimeAttemptId) return;
+    mainThreadPyodide = pyodideInstance;
+
     const pyodidePackages = config.pyodidePackages || [
       "micropip",
       "pydantic",
@@ -848,6 +1143,7 @@ finally:
       "sqlite3",
     ];
     await mainThreadPyodide.loadPackage(pyodidePackages);
+    if (attemptId !== runtimeAttemptId) return;
 
     const envProxy = mainThreadPyodide.toPy(config.env || {});
     mainThreadPyodide.globals.set("__pyodide_init_env__", envProxy);
@@ -858,6 +1154,7 @@ for _env_k, _env_v in __pyodide_init_env__.items():
 del __pyodide_init_env__
 `);
     envProxy.destroy();
+    if (attemptId !== runtimeAttemptId) return;
 
     if (config.requirements && config.requirements.length > 0) {
       const reqsProxy = mainThreadPyodide.toPy(config.requirements);
@@ -874,25 +1171,31 @@ await micropip.install(_reqs)
         console.warn("[pyodide-cells] main thread micropip requirements warning:", reqErr);
         throw reqErr;
       } finally {
-        mainThreadPyodide.globals.delete("__pyodide_init_reqs__");
+        if (mainThreadPyodide && mainThreadPyodide.globals) {
+          mainThreadPyodide.globals.delete("__pyodide_init_reqs__");
+        }
         reqsProxy.destroy();
       }
+      if (attemptId !== runtimeAttemptId) return;
     }
 
     let wheels = Array.isArray(config.wheels)
       ? config.wheels.filter(isAllowedBrowserWheel)
       : [];
     if (wheels.length === 0 && !config.hasInlineWheels) {
-      wheels = await fetchManifestWheels(config);
+      wheels = await fetchManifestWheels(config, abortSignal);
+      if (attemptId !== runtimeAttemptId) return;
     }
 
     for (const wheelUrl of wheels) {
+      if (attemptId !== runtimeAttemptId) return;
       if (!installedMainWheels.has(wheelUrl)) {
         try {
           await mainThreadPyodide.runPythonAsync(`
 import micropip
 await micropip.install("${wheelUrl}", deps=False)
 `);
+          if (attemptId !== runtimeAttemptId) return;
           installedMainWheels.add(wheelUrl);
         } catch (whlErr) {
           console.error("[pyodide-cells] main thread failed installing wheel:", wheelUrl, whlErr);
@@ -901,9 +1204,10 @@ await micropip.install("${wheelUrl}", deps=False)
       }
     }
 
-    pyodideReady = true;
-    pyodideInitializing = false;
-    pyodideFailed = false;
+    if (attemptId !== runtimeAttemptId) return;
+    clearInitTimeout();
+    activeFetchAbortController = null;
+    runtimeState = RUNTIME_STATES.READY;
     pyodideFailureMessage = "";
     clearRuntimeFailureStatuses("");
     setCellRunButtonsDisabled(false);
@@ -915,40 +1219,142 @@ await micropip.install("${wheelUrl}", deps=False)
     trigger("status", { status: "ready", message: "Pyodide runtime initialized (main thread)" });
   }
 
-  function fallbackToMainThread() {
-    if (pyodideReady) return;
-    pyodideInitializing = true;
-    pyodideFailed = false;
-    setCellRunButtonsDisabled(true);
-    const config = getConfig();
-
-    const script = document.createElement("script");
-    script.src = PYODIDE_CDN_URL;
-    if (script.dataset) {
-      script.dataset.pyodideFallback = "true";
-    } else if (typeof script.setAttribute === "function") {
-      script.setAttribute("data-pyodide-fallback", "true");
+  function fallbackToMainThread(attemptId, reason, fromCrash) {
+    const activeAttemptId =
+      attemptId !== undefined ? attemptId : runtimeAttemptId || ++runtimeAttemptId;
+    if (activeAttemptId !== runtimeAttemptId) return;
+    if (isRuntimeReady()) return;
+    if (fallbackAttemptedForId === activeAttemptId) {
+      handleRuntimeFailure(reason || "Main-thread fallback already attempted", activeAttemptId);
+      return;
     }
-    script.onload = async () => {
-      try {
-        await initMainThreadRuntime(config);
-      } catch (err) {
-        removeFallbackScript(script);
-        handleRuntimeFailure(err ? err.toString() : "Main-thread initialization failed");
+    fallbackAttemptedForId = activeAttemptId;
+
+    runtimeState = fromCrash ? RUNTIME_STATES.RECOVERING : RUNTIME_STATES.LOADING;
+    setCellRunButtonsDisabled(true);
+
+    if (fromCrash) {
+      updateLaunchButtons(
+        "recovering",
+        "Pyodide (WebAssembly): recovering",
+        "Runtime worker crashed. Loading main-thread fallback..."
+      );
+      if (typeof document !== "undefined") {
+        document.querySelectorAll(".thebelab-cell-status").forEach((statusEl) => {
+          statusEl.textContent =
+            "Runtime worker crashed. Loading main-thread fallback...";
+          if (statusEl.dataset) {
+            statusEl.dataset.runtimeFailure = "true";
+          }
+        });
       }
-    };
-    script.onerror = () => {
-      removeFallbackScript(script);
-      handleRuntimeFailure("CDN script load error");
-    };
-    document.head.appendChild(script);
+      trigger("status", {
+        status: "recovering",
+        message: reason || "Runtime worker crashed; switching to main-thread fallback",
+      });
+    }
+
+    const config = getConfig();
+    if (activeFetchAbortController) {
+      try {
+        activeFetchAbortController.abort();
+      } catch (_abortErr) {
+        // Ignore abort errors
+      }
+    }
+    activeFetchAbortController =
+      typeof AbortController === "function" ? new AbortController() : null;
+    const abortSignal = activeFetchAbortController ? activeFetchAbortController.signal : null;
+
+    if (activeFallbackScript) {
+      removeFallbackScript(activeFallbackScript);
+      activeFallbackScript = null;
+    }
+
+    let script = null;
+    try {
+      script = document.createElement("script");
+      activeFallbackScript = script;
+      script.src = PYODIDE_CDN_URL;
+      if (script.dataset) {
+        script.dataset.pyodideFallback = "true";
+      } else if (typeof script.setAttribute === "function") {
+        script.setAttribute("data-pyodide-fallback", "true");
+      }
+
+      startInitTimeout(
+        activeAttemptId,
+        config.initTimeoutMs,
+        "Main-thread Pyodide initialization",
+        () => {
+          if (activeFetchAbortController) {
+            try {
+              activeFetchAbortController.abort();
+            } catch (_abortErr) {
+              // Ignore abort errors
+            }
+            activeFetchAbortController = null;
+          }
+          removeFallbackScript(script);
+          if (activeFallbackScript === script) {
+            activeFallbackScript = null;
+          }
+        }
+      );
+
+      script.onload = async () => {
+        if (activeAttemptId !== runtimeAttemptId) {
+          removeFallbackScript(script);
+          return;
+        }
+        try {
+          await initMainThreadRuntime(config, activeAttemptId, abortSignal);
+        } catch (err) {
+          if (activeAttemptId !== runtimeAttemptId) return;
+          removeFallbackScript(script);
+          if (activeFallbackScript === script) {
+            activeFallbackScript = null;
+          }
+          handleRuntimeFailure(
+            err ? err.toString() : "Main-thread initialization failed",
+            activeAttemptId
+          );
+        }
+      };
+      script.onerror = () => {
+        if (activeAttemptId !== runtimeAttemptId) {
+          removeFallbackScript(script);
+          return;
+        }
+        removeFallbackScript(script);
+        if (activeFallbackScript === script) {
+          activeFallbackScript = null;
+        }
+        handleRuntimeFailure("CDN script load error", activeAttemptId);
+      };
+      document.head.appendChild(script);
+    } catch (err) {
+      if (script) {
+        removeFallbackScript(script);
+      }
+      if (activeFallbackScript === script) {
+        activeFallbackScript = null;
+      }
+      handleRuntimeFailure(
+        err ? err.toString() : "Main-thread fallback setup failed",
+        activeAttemptId
+      );
+    }
   }
 
   function executeCode(code, callback) {
-    if (!pyodideReady) {
+    if (!isRuntimeReady()) {
+      const msg = getNotReadyStatusMessage();
       callback({
         stdout: "",
-        stderr: "Pyodide runtime is still initializing. Please wait a moment...",
+        stderr: msg,
+        logs: "",
+        errorStderr: msg,
         result: null,
         error: true,
       });
@@ -960,7 +1366,21 @@ await micropip.install("${wheelUrl}", deps=False)
       pendingRequests.set(id, callback);
       pyodideWorker.postMessage({ id, code });
     } else if (mainThreadPyodide) {
+      const activeAttemptId = runtimeAttemptId;
       mainExecQueue = mainExecQueue.then(async () => {
+        if (!mainThreadPyodide || !isRuntimeReady() || activeAttemptId !== runtimeAttemptId) {
+          const unavailableMsg =
+            "Pyodide runtime stopped unexpectedly. Previous run was canceled so the cell is no longer stuck.";
+          callback({
+            stdout: "",
+            stderr: unavailableMsg,
+            logs: "",
+            errorStderr: unavailableMsg,
+            result: null,
+            error: true,
+          });
+          return;
+        }
         try {
           mainThreadPyodide.globals.set("__thebe_user_code__", code);
           const runnerScript = `
@@ -1130,12 +1550,27 @@ finally:
           });
         }
       });
+    } else {
+      const errMsg =
+        "Pyodide runtime is unavailable (no active worker or main-thread interpreter). Click the Pyodide button above to retry.";
+      handleRuntimeFailure(errMsg, runtimeAttemptId);
+      callback({
+        stdout: "",
+        stderr: errMsg,
+        logs: "",
+        errorStderr: errMsg,
+        result: null,
+        error: true,
+      });
     }
   }
 
   function getLaunchStatusAnnouncement(status, detailText) {
     if (status === "loading") {
       return "Pyodide runtime is loading. Please wait.";
+    }
+    if (status === "recovering") {
+      return detailText || "Runtime worker crashed. Loading main-thread fallback...";
     }
     if (status === "ready") {
       return "Pyodide runtime is ready. Interactive code cells can now be run.";
@@ -1218,11 +1653,15 @@ finally:
         btn.classList.remove(
           "thebe-status-loading",
           "thebe-status-building",
+          "thebe-status-recovering",
           "thebe-status-ready",
           "thebe-status-failed"
         );
         btn.classList.add(`thebe-status-${status}`);
-        btn.setAttribute("aria-busy", status === "loading" ? "true" : "false");
+        btn.setAttribute(
+          "aria-busy",
+          status === "loading" || status === "recovering" ? "true" : "false"
+        );
         btn.title = text;
 
         const target = btn.querySelector(".loading-text") || btn;
@@ -1378,7 +1817,7 @@ finally:
       runBtn.type = "button";
       runBtn.className = "thebelab-button thebelab-run-button";
       runBtn.innerHTML = '<span aria-hidden="true">&#9654;</span> Run';
-      runBtn.disabled = !pyodideReady;
+      runBtn.disabled = !isRuntimeReady();
       const initialRuntimeStatus = getRunButtonStatus();
       if (runBtn.dataset) {
         runBtn.dataset.runtimeStatus = initialRuntimeStatus;
@@ -1410,7 +1849,7 @@ finally:
       cellStatus.setAttribute("role", "status");
       cellStatus.setAttribute("aria-live", "polite");
       cellStatus.setAttribute("aria-atomic", "true");
-      if (pyodideFailed) {
+      if (isRuntimeFailed()) {
         cellStatus.textContent = pyodideFailureMessage
           ? `Runtime initialization failed: ${pyodideFailureMessage}. Click the Pyodide button above to retry.`
           : "Runtime initialization failed. Click the Pyodide button above to retry.";
@@ -1445,17 +1884,18 @@ finally:
 
       let initialEditorHeight = "";
       if (staticBlockHeight > 0 && textarea.style) {
-        const postBlockHeight = measureElementHeight(block);
         const currentEditorHeight = measureElementHeight(textarea);
-        const chromeHeight = Math.max(0, postBlockHeight - currentEditorHeight);
-        const targetEditorHeight = Math.max(84, Math.round(staticBlockHeight - chromeHeight));
+        const targetEditorHeight = Math.max(
+          84,
+          Math.round(Math.max(staticBlockHeight, currentEditorHeight))
+        );
         initialEditorHeight = `${targetEditorHeight}px`;
         textarea.style.height = initialEditorHeight;
       }
 
       // Execution handler
       function runCurrentCell() {
-        if (!pyodideReady) return;
+        if (!isRuntimeReady()) return;
         const code = textarea.value;
         runBtn.disabled = true;
         if (runBtn.dataset) {
@@ -1481,8 +1921,14 @@ finally:
           }
 
           outputContent.innerHTML = "";
+          const readyNow = isRuntimeReady();
+          runBtn.disabled = !readyNow;
+          runBtn.title = getRunButtonTooltip();
+          const currentRuntimeStatus = getRunButtonStatus();
           if (runBtn.dataset) {
-            runBtn.dataset.runtimeStatus = "ready";
+            runBtn.dataset.runtimeStatus = currentRuntimeStatus;
+          } else if (typeof runBtn.setAttribute === "function") {
+            runBtn.setAttribute("data-runtime-status", currentRuntimeStatus);
           }
 
           const classified = splitStderrOutput(res);
@@ -1609,12 +2055,14 @@ finally:
         void copyCurrentCell();
       });
 
-      // Shift+Enter / Ctrl+Enter shortcut
+      // Shift+Enter / Ctrl+Enter / Cmd+Enter shortcut
       textarea.addEventListener("keydown", (e) => {
-        if ((e.shiftKey || e.ctrlKey) && e.key === "Enter") {
+        if ((e.shiftKey || e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
-          if (pyodideReady) {
+          if (isRuntimeReady()) {
             runCurrentCell();
+          } else {
+            cellStatus.textContent = getNotReadyStatusMessage();
           }
         }
       });
@@ -1634,14 +2082,8 @@ finally:
       transformCodeCells: transformCodeCells,
       updateLaunchButtons: updateLaunchButtons,
       getConfig: getConfig,
-      status: () =>
-        pyodideReady
-          ? "ready"
-          : pyodideInitializing
-            ? "loading"
-            : pyodideFailed
-              ? "failed"
-              : "idle",
+      executeCode: executeCode,
+      status: () => runtimeState,
     };
     window.thebelab = window.pyodideRuntime;
 
