@@ -303,7 +303,7 @@ jobs:
               if [ -f "$package/pyproject.toml" ]; then
                 (
                   cd "$package"
-                  uv build --out-dir dist
+                  uv build --build-constraints ../../build-constraints.txt --out-dir dist
                   rm -f dist/.gitignore
                 )
               fi

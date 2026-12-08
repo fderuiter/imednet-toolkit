@@ -1847,3 +1847,24 @@ def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:
         "IMEDNET_TEST_CONTAINERS=1 pytest "
         "packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v"
     ) in run_script
+
+
+def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> None:
+    from scripts.ci_plan import load_workspace_packages, plan_ci_impact
+    from scripts.validate_package_consumption import BUILD_CONSTRAINTS_PATH
+
+    workspace_packages = load_workspace_packages(ROOT)
+    core_readme_plan = plan_ci_impact(["packages/core/README.md"], workspace_packages)
+    assert core_readme_plan["quality"] is True
+    assert "core" in core_readme_plan["build"]
+    assert "core" in core_readme_plan["test"]
+
+    changelog_plan = plan_ci_impact(["packages/core/CHANGELOG.md"], workspace_packages)
+    assert changelog_plan == {"build": [], "test": [], "quality": False}
+
+    assert BUILD_CONSTRAINTS_PATH == ROOT / "build-constraints.txt"
+    assert BUILD_CONSTRAINTS_PATH.read_text(encoding="utf-8").strip() == "hatchling==1.33.0"
+
+    for workflow_rel in (".github/workflows/main.yml", ".github/workflows/release.yml"):
+        workflow_text = (ROOT / workflow_rel).read_text(encoding="utf-8")
+        assert "--build-constraints ../../build-constraints.txt" in workflow_text

@@ -59,15 +59,31 @@ def _normalize_path(file_path: str) -> str:
     return normalized
 
 
+def _is_packaged_markdown_path(normalized: str) -> bool:
+    """Return True for Markdown files shipped inside a package distribution."""
+    if not normalized.endswith(".md") or not normalized.startswith("packages/"):
+        return False
+    parts = normalized.split("/")
+    if len(parts) < 3 or not parts[1]:
+        return False
+    if len(parts) == 3 and parts[2] == "README.md":
+        return True
+    return len(parts) >= 4 and parts[2] == "src"
+
+
 def is_quality_ignored_path(file_path: str) -> bool:
     """Return True when a changed path requires no workspace quality or typing run."""
     normalized = _normalize_path(file_path)
+    if _is_packaged_markdown_path(normalized):
+        return False
     return normalized.startswith(_QUALITY_IGNORED_PREFIXES) or normalized.endswith(".md")
 
 
 def is_ignored_path(file_path: str) -> bool:
     """Return True when a changed path requires no package build or test run."""
     normalized = _normalize_path(file_path)
+    if _is_packaged_markdown_path(normalized):
+        return False
     return normalized.startswith(_IGNORED_PREFIXES) or normalized.endswith(".md")
 
 

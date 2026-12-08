@@ -1308,6 +1308,41 @@ def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_
     assert '--releasing-packages "$RELEASING_PACKAGES"' in verify_step["run"]
 
 
+def test_shared_build_constraints_pin_hatchling_across_main_and_release_workflows(
+    release_workflow: dict,
+) -> None:
+    """Verify build-constraints.txt pins hatchling and is used by both release.yml and main.yml."""
+    constraints_path = ROOT / "build-constraints.txt"
+    assert constraints_path.is_file()
+    lines = [
+        line.strip()
+        for line in constraints_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lines == ["hatchling==1.33.0"]
+
+    release_build_step = next(
+        s
+        for s in release_workflow["jobs"]["build"]["steps"]
+        if s.get("name") == "Build Package Distribution and Checksums"
+    )
+    release_run = release_build_step["run"]
+    assert "--build-constraints ../../build-constraints.txt" in release_run
+    assert "printf 'hatchling==" not in release_run
+    assert "$RUNNER_TEMP/build-constraints.txt" not in release_run
+
+    main_workflow = yaml.load(
+        MAIN_WORKFLOW_PATH.read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    main_build_step = next(
+        s
+        for s in main_workflow["jobs"]["build"]["steps"]
+        if s.get("name") == "Build Workspace Packages"
+    )
+    assert "--build-constraints ../../build-constraints.txt" in main_build_step["run"]
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
 def test_workflow_dispatch_scoped_packages_input_and_validation(
     release_workflow: dict,

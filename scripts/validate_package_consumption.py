@@ -29,6 +29,7 @@ ROOT = Path(__file__).parent.parent.resolve()
 PACKAGES_DIR = ROOT / "packages"
 MANIFEST_PATH = ROOT / ".release-please-manifest.json"
 UV_LOCK_PATH = ROOT / "uv.lock"
+BUILD_CONSTRAINTS_PATH = ROOT / "build-constraints.txt"
 REQUIRED_PYTHON_CLASSIFIERS = (
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -1222,34 +1223,58 @@ def _find_sdist_for_package(sdist_dir: Path, pkg_name: str) -> Path | None:
     return max(matching) if matching else None
 
 
-def _build_single_wheel(uv_bin: str, pkg_path: Path, dist_dir: Path) -> None:
+def _build_single_wheel(
+    uv_bin: str,
+    pkg_path: Path,
+    dist_dir: Path,
+    *,
+    build_constraints_path: Path | None = BUILD_CONSTRAINTS_PATH,
+) -> None:
     print(f"Building wheel for {pkg_path.name}...")
     build_cmd = [
         uv_bin,
         "build",
         "--wheel",
         "--no-create-gitignore",
-        "--out-dir",
-        str(dist_dir),
-        str(pkg_path),
     ]
+    if build_constraints_path is not None:
+        build_cmd.extend(["--build-constraints", str(build_constraints_path.resolve())])
+    build_cmd.extend(
+        [
+            "--out-dir",
+            str(dist_dir),
+            str(pkg_path),
+        ]
+    )
     try:
         run([*build_cmd, "--offline"])
     except subprocess.CalledProcessError:
         run(build_cmd)
 
 
-def _build_single_sdist(uv_bin: str, pkg_path: Path, sdist_dir: Path) -> None:
+def _build_single_sdist(
+    uv_bin: str,
+    pkg_path: Path,
+    sdist_dir: Path,
+    *,
+    build_constraints_path: Path | None = BUILD_CONSTRAINTS_PATH,
+) -> None:
     print(f"Building sdist for {pkg_path.name}...")
     build_cmd = [
         uv_bin,
         "build",
         "--sdist",
         "--no-create-gitignore",
-        "--out-dir",
-        str(sdist_dir),
-        str(pkg_path),
     ]
+    if build_constraints_path is not None:
+        build_cmd.extend(["--build-constraints", str(build_constraints_path.resolve())])
+    build_cmd.extend(
+        [
+            "--out-dir",
+            str(sdist_dir),
+            str(pkg_path),
+        ]
+    )
     try:
         run([*build_cmd, "--offline"])
     except subprocess.CalledProcessError:
@@ -1558,6 +1583,7 @@ def verify_sdist_clean_room_rebuilds(
     *,
     packages_dir: Path = PACKAGES_DIR,
     uv_lock_path: Path = UV_LOCK_PATH,
+    build_constraints_path: Path | None = BUILD_CONSTRAINTS_PATH,
     consumer_source: str = _CONSUMER_TYPING_CHECK,
 ) -> None:
     """Rebuild wheels from sdists in a clean-room temp directory and validate typed installs."""
@@ -1588,10 +1614,16 @@ def verify_sdist_clean_room_rebuilds(
                 "--wheel",
                 "--no-config",
                 "--no-create-gitignore",
-                "--out-dir",
-                str(rebuilt_wheels),
-                str(sdist_copy),
             ]
+            if build_constraints_path is not None:
+                build_cmd.extend(["--build-constraints", str(build_constraints_path.resolve())])
+            build_cmd.extend(
+                [
+                    "--out-dir",
+                    str(rebuilt_wheels),
+                    str(sdist_copy),
+                ]
+            )
             try:
                 run([*build_cmd, "--offline"], cwd=tmpdir, env=clean_env)
             except subprocess.CalledProcessError:
@@ -1674,6 +1706,8 @@ def _install_into_venv(
     locked_constraints_file: Path | None,
     install_specs: Sequence[str],
     tmpdir: str,
+    *,
+    allow_unlocked_fallback: bool = False,
 ) -> None:
     base_cmd = [
         uv_bin,
@@ -1696,7 +1730,8 @@ def _install_into_venv(
                 run(locked_cmd, cwd=tmpdir)
                 return
             except subprocess.CalledProcessError:
-                pass
+                if not allow_unlocked_fallback:
+                    raise
 
     unlocked_cmd = [*base_cmd, *install_specs]
     try:

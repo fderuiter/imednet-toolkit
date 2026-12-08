@@ -29,6 +29,7 @@ def main():
         ".coverage",
         ".secrets.baseline",
         "LICENSE",
+        "build-constraints.txt",
         "typos.toml",
         "vulture_whitelist.py",
     }
