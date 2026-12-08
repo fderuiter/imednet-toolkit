@@ -96,7 +96,8 @@ pre:focus-visible,
 .explorer-table-wrapper:focus-visible,
 a.headerlink:focus-visible,
 .viewcode-source-link:focus-visible,
-a.viewcode-back:focus-visible {
+a.viewcode-back:focus-visible,
+.genindex-jumpbox a:focus-visible {
     outline: 2px solid var(--color-brand-primary);
     outline-offset: 2px;
 }
@@ -230,6 +231,28 @@ a.viewcode-back {
     min-height: 24px;
     text-indent: 0;
     border-radius: 2px;
+}
+
+.genindex-jumpbox {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+}
+
+.genindex-jumpbox a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 2px;
+}
+
+table.genindextable {
+    table-layout: fixed;
+    width: 100%;
+    overflow-wrap: anywhere;
 }
 
 /* Keyboard-accessible Furo sidebar submenu switches & responsive drawer guards */
@@ -2327,7 +2350,8 @@ img.toggler:focus-visible,
     .explorer-table-wrapper:focus-visible,
     a.headerlink:focus-visible,
     .viewcode-source-link:focus-visible,
-    a.viewcode-back:focus-visible {
+    a.viewcode-back:focus-visible,
+    .genindex-jumpbox a:focus-visible {
         outline: 2px solid var(--color-brand-primary);
     }
 
@@ -2669,7 +2693,8 @@ img.toggler:focus-visible,
     pre:focus-visible,
     a.headerlink:focus-visible,
     .viewcode-source-link:focus-visible,
-    a.viewcode-back:focus-visible {
+    a.viewcode-back:focus-visible,
+    .genindex-jumpbox a:focus-visible {
         outline: 2px solid Highlight !important;
         outline-offset: 2px !important;
     }

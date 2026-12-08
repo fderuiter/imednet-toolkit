@@ -590,3 +590,60 @@ def test_scroll_padding_reduced_motion_and_back_to_top_focus_transfer() -> None:
             "focusCalls": [{"preventScroll": True}],
         }
         assert payload["presetRes"]["startupTabindex"] == "0"
+
+
+@pytest.mark.unit
+def test_genindex_jumpbox_css_contracts() -> None:
+    """Verify custom.css enforces 24x24px target floors, flex wrapping, and 3-mode focus rings on .genindex-jumpbox."""
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+
+    jumpbox_container_match = re.search(
+        r"\.genindex-jumpbox\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert jumpbox_container_match is not None
+    jumpbox_container_body = jumpbox_container_match.group(1)
+    for expected_container_decl in (
+        "display: flex;",
+        "flex-wrap: wrap;",
+        "align-items: center;",
+        "gap: 0.25rem;",
+    ):
+        assert expected_container_decl in jumpbox_container_body
+
+    jumpbox_link_match = re.search(
+        r"\.genindex-jumpbox\s+a\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert jumpbox_link_match is not None
+    jumpbox_link_body = jumpbox_link_match.group(1)
+    for expected_link_decl in (
+        "display: inline-flex;",
+        "align-items: center;",
+        "justify-content: center;",
+        "min-width: 24px;",
+        "min-height: 24px;",
+        "border-radius: 2px;",
+    ):
+        assert expected_link_decl in jumpbox_link_body
+
+    # 2px :focus-visible outlines across default, prefers-contrast: more, and forced-colors: active
+    assert css_content.count(".genindex-jumpbox a:focus-visible") >= 3, (
+        "Expected .genindex-jumpbox a:focus-visible in base, prefers-contrast: more, and forced-colors: active blocks"
+    )
+
+    genindex_table_match = re.search(
+        r"table\.genindextable\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert genindex_table_match is not None
+    genindex_table_body = genindex_table_match.group(1)
+    for expected_table_decl in (
+        "table-layout: fixed;",
+        "width: 100%;",
+        "overflow-wrap: anywhere;",
+    ):
+        assert expected_table_decl in genindex_table_body
