@@ -896,6 +896,29 @@ def test_attribute_date_compilation_utc_and_visit_schedule() -> None:
         compile_raw_filter_expression("visitDate==2026-01-10T14:30:00Z", model=Visit)
 
 
+def test_parse_filter_expressions_rejects_mixed_or_status_filters() -> None:
+    """Requirement 4: parse_filter_expressions rejects OR expressions mixing client-side status and upstream fields."""
+    from imednet.models.queries import Query
+    from imednet.utils.filters import parse_filter_expressions
+
+    # Pure client-side OR status filter succeeds
+    pure_status = parse_filter_expressions(["status==OPEN,status==ANSWERED"], model=Query)
+    assert pure_status == {"filter": "status==OPEN,status==ANSWERED"}
+
+    # Conjunction (AND ';') combining status and upstream fields remains supported for split_query_filters
+    and_combined = parse_filter_expressions(["status==OPEN", "variable==V_AGE"], model=Query)
+    assert and_combined == {"status": ("==", "OPEN"), "variable": ("==", "V_AGE")}
+    and_semicolon = parse_filter_expressions(["status==OPEN;variable==V_AGE"], model=Query)
+    assert and_semicolon == {"status": ("==", "OPEN"), "variable": ("==", "V_AGE")}
+
+    # Disjunction (OR ',') mixing client-side status with upstream attributes fails during preflight
+    with pytest.raises(
+        ValueError,
+        match="Cannot combine client-side 'status' filter with upstream attributes in an OR",
+    ):
+        parse_filter_expressions(["status==OPEN,variable==V_AGE"], model=Query)
+
+
 def test_parse_revision_timestamp_utc_and_local_bounds_support_mm_dd_yyyy() -> None:
     """parse_revision_timestamp_utc and matches_revision_date_bounds normalize MM-DD-YYYY timestamps to UTC."""
     from imednet.models.record_revisions import RecordRevision

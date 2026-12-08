@@ -70,7 +70,13 @@ def test_model_instantiation_and_dump(model_cls: type[BaseModel]) -> None:
     model = model_cls.model_validate(sample)
     dumped = model.model_dump(by_alias=True)
     if not getattr(model_cls, "__pydantic_root_model__", False):
+        dumped_by_name = model.model_dump(by_alias=False)
         for name, field in model_cls.model_fields.items():
+            extra = field.json_schema_extra
+            if isinstance(extra, dict) and extra.get("wire") is False:
+                assert name not in dumped
+                assert name in dumped_by_name
+                continue
             alias = field.alias or name
             assert alias in dumped
     else:

@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         QueryComment,
         QueryStatus,
         calculate_legacy_status,
+        derive_query_status,
         is_valid_query_transition,
         validate_query_transition,
     )
@@ -207,6 +208,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "QueryComment",
         "QueryStatus",
         "calculate_legacy_status",
+        "derive_query_status",
         "is_valid_query_transition",
         "validate_query_transition",
     ),
@@ -460,6 +462,7 @@ __all__: list[str] = [
     "build_form_sdtm_domain_map",
     "calculate_legacy_status",
     "can_transition",
+    "derive_query_status",
     "extract_record_form_ref",
     "filter_forms_by_sdtm_domain",
     "format_iso8601_dtc",

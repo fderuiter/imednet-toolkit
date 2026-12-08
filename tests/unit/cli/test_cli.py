@@ -1074,7 +1074,7 @@ def test_queries_list_success(
     assert payload["resource"] == "queries"
     assert payload["count"] == 1
     assert payload["items"][0]["annotationId"] == 701
-    assert payload["items"][0]["status"] == "ANSWERED"
+    assert "status" not in payload["items"][0]
     assert payload["items"][0]["queryComments"][0]["comment"] == "Site answered"
 
 

@@ -1039,6 +1039,27 @@ def parse_filter_expressions(
             )
             for clause in or_clauses
         ]
+        local_or_keys: set[str] = set()
+        if local_attributes:
+            for attr in local_attributes:
+                local_or_keys.add(attr)
+                local_or_keys.add(_snake_to_camel(attr))
+        if model is not None and getattr(model, "__name__", None) == "Query":
+            local_or_keys.add("status")
+        if local_or_keys:
+            has_local_or = any(
+                pc[0] in local_or_keys or _snake_to_camel(pc[0]) in local_or_keys
+                for pc in parsed_or
+            )
+            has_upstream_or = any(
+                pc[0] not in local_or_keys and _snake_to_camel(pc[0]) not in local_or_keys
+                for pc in parsed_or
+            )
+            if has_local_or and has_upstream_or:
+                raise ValueError(
+                    "Cannot combine client-side 'status' filter with upstream attributes "
+                    "in an OR (',') expression; use ';' (AND) instead."
+                )
         formatted = ",".join(_format_clause(*pc, model=model) for pc in parsed_or)
         try:
             _validate_filter_expression(formatted, allow_regex=allow_regex)
@@ -1400,29 +1421,9 @@ def coerce_query_status(val: Any, *, param_name: str = "status") -> Any:
 
 def resolve_query_status(query: Any) -> Any:
     """Resolve ``QueryStatus`` from explicit model/dict status or ``queryComments``."""
-    from collections.abc import Mapping
+    from imednet.models.queries import derive_query_status
 
-    from imednet.models.queries import QueryStatus, calculate_legacy_status
-
-    if isinstance(query, Mapping):
-        raw_status = query.get("status")
-        comments = query.get("query_comments")
-        if comments is None:
-            comments = query.get("queryComments")
-    else:
-        raw_status = getattr(query, "status", None)
-        comments = getattr(query, "query_comments", None)
-        if comments is None:
-            comments = getattr(query, "queryComments", None)
-
-    if isinstance(raw_status, QueryStatus):
-        return raw_status
-    if isinstance(raw_status, str) and raw_status.strip():
-        try:
-            return QueryStatus(raw_status)
-        except ValueError:
-            pass
-    return calculate_legacy_status(comments)
+    return derive_query_status(query)
 
 
 def _eval_single_query_status(actual: Any, op: str, target: Any) -> bool:
