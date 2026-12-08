@@ -1923,6 +1923,91 @@ def _parse_rst_toctree_entries(rst_text: str) -> list[tuple[str | None, list[str
     return results
 
 
+_EXAMPLE_BARE_EXPORT_RE = re.compile(
+    r"^\s*(?:#\s*)?export\s+(IMEDNET_[A-Z0-9_]+)\s*$",
+    re.MULTILINE,
+)
+
+_EXAMPLE_IMPORT_PREREQ_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dotenv", ("imednet[cli]", "python-dotenv")),
+    ("imednet_workflows", ("imednet-workflows", "imednet[export]")),
+    (
+        "imednet_sinks",
+        ("imednet-plugins-sinks", "imednet[mongodb]", "imednet[neo4j]", "imednet[snowflake]"),
+    ),
+    ("apache_airflow_providers_imednet", ("apache-airflow-providers-imednet",)),
+    ("airflow", ("apache-airflow-providers-imednet",)),
+    ("duckdb", ("imednet[duckdb]", "imednet[export]", "duckdb")),
+    ("pandas", ("imednet[export]",)),
+    ("sqlalchemy", ("imednet[export]",)),
+    ("openpyxl", ("imednet[export]",)),
+    ("pyarrow", ("imednet[export]",)),
+)
+
+_EXPORT_INTEGRATION_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "export_to_long_sql",
+        "export_to_sql",
+        "export_to_parquet",
+        "export_to_excel",
+        "export_to_csv",
+        "export_to_json",
+    }
+)
+
+
+def _check_example_wrapper_hygiene(
+    wrapper_path: Path,
+    wrapper_text: str,
+    script_path: Path,
+) -> list[str]:
+    """Validate wrapper shell exports and AST-derived package/extra prerequisites."""
+    errors: list[str] = []
+    for match in _EXAMPLE_BARE_EXPORT_RE.finditer(wrapper_text):
+        var_name = match.group(1)
+        errors.append(
+            f"Error: Bare environment variable export 'export {var_name}' in {wrapper_path}; "
+            f'use \'export {var_name}="..."\'.'
+        )
+
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+    except SyntaxError as exc:
+        errors.append(f"Error: SyntaxError parsing example script {script_path}: {exc}")
+        return errors
+
+    imported_roots: set[str] = set()
+    requires_export_extra = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_roots.add(node.module.split(".")[0])
+            if node.module.startswith("imednet.integrations") and any(
+                alias.name in _EXPORT_INTEGRATION_SYMBOLS for alias in node.names
+            ):
+                requires_export_extra = True
+
+    wrapper_lower = wrapper_text.lower()
+    for import_root, prereq_tokens in _EXAMPLE_IMPORT_PREREQ_RULES:
+        if import_root in imported_roots and not any(
+            token.lower() in wrapper_lower for token in prereq_tokens
+        ):
+            errors.append(
+                f"Error: Example wrapper {wrapper_path} omits required prerequisite "
+                f"({' or '.join(prereq_tokens)}) for import '{import_root}' in {script_path.name}."
+            )
+
+    if requires_export_extra and "imednet[export]" not in wrapper_lower:
+        errors.append(
+            f"Error: Example wrapper {wrapper_path} omits required prerequisite "
+            f"'imednet[export]' for export integration imports in {script_path.name}."
+        )
+
+    return errors
+
+
 def check_examples_index_parity(repo_root: Path | None = None) -> bool:
     """Verify every examples/**/*.py script has an .rst wrapper indexed in docs/tutorials/examples/index.rst."""
     print("Checking examples/ parity with docs/tutorials/examples/index.rst...")
@@ -1983,6 +2068,10 @@ def check_examples_index_parity(repo_root: Path | None = None) -> bool:
                 wrapped_scripts.add(rel_script)
             except ValueError:
                 print(f"Error: literalinclude target {resolved} lies outside {root}.")
+                has_errors = True
+                continue
+            for hygiene_err in _check_example_wrapper_hygiene(wrapper_path, wrapper_text, resolved):
+                print(hygiene_err)
                 has_errors = True
 
     missing_scripts = sorted(example_scripts - wrapped_scripts)

@@ -27,13 +27,16 @@ Installation
 Basic Usage
 -----------
 
-Set your credentials by copying the environment template or exporting them directly:
+Export your credentials to your shell environment (or enable offline simulation mode):
 
 .. code-block:: bash
 
-   cp .env.example .env
    export IMEDNET_API_KEY="your_api_key"
    export IMEDNET_SECURITY_KEY="your_security_key"
+   # Optional: Custom base URL for the API endpoint
+   # export IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
+   # Or run offline without live API keys:
+   # export IMEDNET_SIMULATION_MODE="true"
 
 
 Synchronous Example
