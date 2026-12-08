@@ -424,11 +424,25 @@ def _build_sink_config_for_target(
     kwargs: dict[str, Any],
 ) -> SinkConfig:
     if config is not None:
+        if kwargs:
+            unexpected = ", ".join(repr(k) for k in sorted(kwargs))
+            raise TypeError(
+                f"Cannot pass extra keyword arguments for target {target!r} when "
+                f"'config' is provided: {unexpected}"
+            )
         return config
     config_class = _registry.get_config_class(target)
-    valid_fields = {f.name for f in dataclasses.fields(config_class)}
-    config_kwargs = {k: v for k, v in kwargs.items() if k in valid_fields}
-    return config_class(study_key=study_key, **config_kwargs)
+    valid_fields = {
+        f.name for f in dataclasses.fields(config_class) if f.init and f.name != "study_key"
+    }
+    unexpected_keys = sorted(k for k in kwargs if k not in valid_fields)
+    if unexpected_keys:
+        unexpected = ", ".join(repr(k) for k in unexpected_keys)
+        raise TypeError(
+            f"Unexpected keyword argument(s) for target {target!r} "
+            f"({config_class.__name__}): {unexpected}"
+        )
+    return config_class(study_key=study_key, **kwargs)
 
 
 def export(
@@ -445,7 +459,9 @@ def export(
     based on the target identifier.
 
     Raises:
-        TypeError: If ``sdk`` is an :class:`~imednet.sdk.AsyncImednetSDK`.
+        TypeError: If ``sdk`` is an :class:`~imednet.sdk.AsyncImednetSDK`, if
+            unrecognized sink keyword arguments are passed, or if extra
+            keyword arguments are passed alongside an explicit ``config``.
         ValueError: If the target type is not registered or unsupported.
     """
     if type(sdk).__name__ == "AsyncImednetSDK" or (
@@ -495,7 +511,9 @@ async def async_export(
     async-prefetched local tabular target.
 
     Raises:
-        TypeError: If ``sdk`` is a synchronous :class:`~imednet.sdk.ImednetSDK`.
+        TypeError: If ``sdk`` is a synchronous :class:`~imednet.sdk.ImednetSDK`,
+            if unrecognized sink keyword arguments are passed, or if extra
+            keyword arguments are passed alongside an explicit ``config``.
         ValueError: If the target type is not registered or unsupported.
     """
     if type(sdk).__name__ == "ImednetSDK" or (
