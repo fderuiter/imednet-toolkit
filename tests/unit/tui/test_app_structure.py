@@ -63,4 +63,6 @@ def test_dashboard_screen_structure(mock_sdk):
     screen._sync_compact_layout(80)
     assert "compact" in screen.classes
     screen._sync_compact_layout(100)
+    assert "compact" in screen.classes
+    screen._sync_compact_layout(120)
     assert "compact" not in screen.classes
