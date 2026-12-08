@@ -1505,9 +1505,9 @@ def test_deprecated_workspace_symbol_and_attribute_rejected(
 
 def test_docs_conf_doctest_setup_fails_on_deprecated_async_poll_job() -> None:
     """Verify docs/conf.py doctest_global_setup turns workspace DeprecationWarning into errors."""
-    import doctest
     import importlib.util
-    import warnings
+    import subprocess
+    import sys
 
     repo_root = Path(__file__).resolve().parents[2]
     conf_path = repo_root / "docs" / "conf.py"
@@ -1517,30 +1517,39 @@ def test_docs_conf_doctest_setup_fails_on_deprecated_async_poll_job() -> None:
     spec.loader.exec_module(conf_mod)
 
     setup_code: str = conf_mod.doctest_global_setup
-    cleanup_code: str = conf_mod.doctest_global_cleanup
     assert 'warnings.filterwarnings("ignore")\nwarnings.simplefilter("ignore")' not in setup_code
 
-    saved_filters = list(warnings.filters)
-    globs: dict[str, object] = {}
-    try:
-        exec(compile(setup_code, "<doctest setup>", "exec"), globs)
-        snippet = (
-            ">>> import asyncio\n"
-            ">>> from imednet import AsyncImednetSDK\n"
-            ">>> async def _run():\n"
-            "...     async with AsyncImednetSDK(simulation_mode=True) as sdk:\n"
-            "...         await sdk.async_poll_job('STUDY', 'BATCH', interval=0, timeout=1)\n"
-            ">>> asyncio.run(_run())\n"
-        )
-        parser = doctest.DocTestParser()
-        test = parser.get_doctest(snippet, globs, "deprecated_poll", "test.rst", 0)
-        runner = doctest.DocTestRunner()
-        out: list[str] = []
-        result = runner.run(test, out=out.append)
-        assert result.failed >= 1, "Expected doctest calling async_poll_job to fail"
-        combined = "".join(out)
-        assert "DeprecationWarning" in combined, combined
-    finally:
-        if "_doctest_tmpdir" in globs:
-            exec(compile(cleanup_code, "<doctest cleanup>", "exec"), globs)
-        warnings.filters[:] = saved_filters
+    probe = (
+        "import doctest, importlib.util, pathlib\n"
+        f"conf_path = pathlib.Path({str(conf_path)!r})\n"
+        "spec = importlib.util.spec_from_file_location('imednet_docs_conf_sub', conf_path)\n"
+        "conf_mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(conf_mod)\n"
+        "globs = {}\n"
+        "try:\n"
+        "    exec(compile(conf_mod.doctest_global_setup, '<doctest setup>', 'exec'), globs)\n"
+        "    snippet = (\n"
+        "        '>>> import asyncio\\n'\n"
+        "        '>>> from imednet import AsyncImednetSDK\\n'\n"
+        "        '>>> async def _run():\\n'\n"
+        "        '...     async with AsyncImednetSDK(simulation_mode=True) as sdk:\\n'\n"
+        "        \"...         await sdk.async_poll_job('STUDY', 'BATCH', interval=0, timeout=1)\\n\"\n"
+        "        '>>> asyncio.run(_run())\\n'\n"
+        "    )\n"
+        "    test = doctest.DocTestParser().get_doctest(snippet, globs, 'deprecated_poll', 'test.rst', 0)\n"
+        "    out = []\n"
+        "    result = doctest.DocTestRunner().run(test, out=out.append)\n"
+        "    assert result.failed >= 1, 'Expected doctest calling async_poll_job to fail'\n"
+        "    combined = ''.join(out)\n"
+        "    assert 'DeprecationWarning' in combined, combined\n"
+        "finally:\n"
+        "    if '_doctest_tmpdir' in globs:\n"
+        "        exec(compile(conf_mod.doctest_global_cleanup, '<doctest cleanup>', 'exec'), globs)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
