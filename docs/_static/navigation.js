@@ -13,6 +13,8 @@
  *   4. Search page (search.html) — top-level <h1>Search</h1> heading before #search-results
  *      and polite status live region (role="status", aria-live="polite", aria-atomic="true")
  *      on p.search-summary without flooding AT from h2 or ul.search.
+ *   5. Page utility controls (.content-icon-container) — named region landmark
+ *      (role="region", aria-label="Page utilities") outside <article role="main">.
  */
 (function () {
     "use strict";
@@ -921,8 +923,36 @@
         }
     }
 
+    function initPageUtilityLandmark() {
+        if (typeof document.querySelectorAll !== "function") {
+            return;
+        }
+        const containers = document.querySelectorAll(".content-icon-container");
+        Array.from(containers || []).forEach(function (container) {
+            if (!container || typeof container.setAttribute !== "function") {
+                return;
+            }
+            const existingRole =
+                typeof container.getAttribute === "function"
+                    ? container.getAttribute("role")
+                    : null;
+            if (existingRole && existingRole.trim() !== "") {
+                return;
+            }
+            container.setAttribute("role", "region");
+            const hasLabel =
+                typeof container.getAttribute === "function" &&
+                (Boolean(container.getAttribute("aria-label")) ||
+                    Boolean(container.getAttribute("aria-labelledby")));
+            if (!hasLabel) {
+                container.setAttribute("aria-label", "Page utilities");
+            }
+        });
+    }
+
     function initNavigation() {
         initMainContentFocus();
+        initPageUtilityLandmark();
         initSearchPageAccessibility();
         initToctreeSwitches();
         initResponsiveDrawers();
