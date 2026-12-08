@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import ItemsView, Iterator, KeysView, ValuesView
-from typing import Any, Literal
+from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
+from typing import Any, Literal, Self
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    model_validator,
+)
 
 from .models import DataDictionary
 
@@ -361,9 +369,15 @@ class DatasetJsonEnvelope(_FrozenExchangeModel):
     label: str
     columns: tuple[DatasetJsonColumn, ...] = ()
     rows: tuple[tuple[DatasetJsonScalar, ...], ...] = ()
+    _schema_validated: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
-    def _validate_records_and_arity(self) -> DatasetJsonEnvelope:  # noqa: N804
+    def _validate_records_and_arity(
+        self,  # noqa: N804
+        info: ValidationInfo,
+    ) -> DatasetJsonEnvelope:
+        if self._schema_validated:
+            return self
         if self.records != len(self.rows):
             raise ValueError(
                 f"Dataset-JSON dataset '{self.name}' records ({self.records}) "
@@ -376,15 +390,32 @@ class DatasetJsonEnvelope(_FrozenExchangeModel):
                     f"Dataset-JSON dataset '{self.name}' row {row_idx} length ({len(row)}) "
                     f"does not match columns count ({expected_cols})"
                 )
-        from .cdisc_builders import _validate_dataset_json_mapping
+        skip_schema = isinstance(info.context, Mapping) and bool(
+            info.context.get("skip_dataset_json_schema_validation")
+        )
+        if not skip_schema:
+            from .cdisc_builders import _validate_dataset_json_mapping
 
-        validation_errors = _validate_dataset_json_mapping(self.to_json_dict())
-        if validation_errors:
-            raise ValueError(
-                f"Invalid CDISC Dataset-JSON v1.1 envelope '{self.name}': "
-                f"{'; '.join(validation_errors)}"
-            )
+            validation_errors = _validate_dataset_json_mapping(self.to_json_dict())
+            if validation_errors:
+                raise ValueError(
+                    f"Invalid CDISC Dataset-JSON v1.1 envelope '{self.name}': "
+                    f"{'; '.join(validation_errors)}"
+                )
+        self._schema_validated = True
         return self
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Return a copy, clearing ``_schema_validated`` when field updates are applied."""
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            copied._schema_validated = False
+        return copied
 
     def to_json_dict(self) -> dict[str, Any]:
         """Serialize to a clean CDISC Dataset-JSON v1.1 dictionary omitting null optional keys."""

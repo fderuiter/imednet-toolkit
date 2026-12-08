@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -3626,10 +3628,12 @@ def build_dataset_json_envelope(
 
 def to_dataset_json(envelope: DatasetJsonEnvelope, *, indent: int = 2) -> str:
     """Serialize a validated :class:`DatasetJsonEnvelope` to deterministic UTF-8 JSON text."""
-    errors = validate_dataset_json(envelope)
-    if errors:
-        raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 envelope: {'; '.join(errors)}")
-    return json.dumps(envelope.to_json_dict(), indent=indent, ensure_ascii=False) + "\n"
+    payload = envelope.to_json_dict()
+    if not getattr(envelope, "_schema_validated", False):
+        errors = _validate_dataset_json_mapping(payload)
+        if errors:
+            raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 envelope: {'; '.join(errors)}")
+    return json.dumps(payload, indent=indent, ensure_ascii=False) + "\n"
 
 
 def to_dataset_json_file(
@@ -3664,12 +3668,31 @@ def load_dataset_json(source: str | Path | Mapping[str, Any]) -> DatasetJsonEnve
         raise ValueError("Dataset-JSON root must be a JSON object")
     if errors:
         raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 document: {'; '.join(errors)}")
-    return DatasetJsonEnvelope.model_validate(raw_obj)
+    return DatasetJsonEnvelope.model_validate(
+        raw_obj,
+        context={"skip_dataset_json_schema_validation": True},
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_dataset_json_schema() -> dict[str, Any]:
+    """Read and parse the bundled CDISC Dataset-JSON v1.1 JSON Schema once per process."""
+    return dict(json.loads(DATASET_JSON_110_SCHEMA_PATH.read_text(encoding="utf-8")))
+
+
+@lru_cache(maxsize=1)
+def _get_dataset_json_validator() -> Any:
+    """Return a cached Draft202012Validator for the bundled Dataset-JSON v1.1 schema."""
+    try:
+        import jsonschema
+    except ImportError:
+        return None
+    return jsonschema.Draft202012Validator(_load_dataset_json_schema())
 
 
 def get_dataset_json_schema() -> dict[str, Any]:
     """Load the bundled official CDISC Dataset-JSON v1.1 JSON Schema."""
-    return dict(json.loads(DATASET_JSON_110_SCHEMA_PATH.read_text(encoding="utf-8")))
+    return copy.deepcopy(_load_dataset_json_schema())
 
 
 def _is_valid_dataset_json_iso_datetime(val: str) -> bool:
@@ -3753,16 +3776,11 @@ def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
                     f"[columns.{c_idx}] Legacy v1.0 column keys ('OID'/'type') must use v1.1 'itemOID' and 'dataType'"
                 )
 
-    schema = get_dataset_json_schema()
-    try:
-        import jsonschema
-
-        validator = jsonschema.Draft202012Validator(schema)
+    validator = _get_dataset_json_validator()
+    if validator is not None:
         for err in validator.iter_errors(data):
             loc = ".".join(str(part) for part in err.absolute_path)
             errors.append(f"[{loc}] {err.message}" if loc else err.message)
-    except ImportError:
-        pass
 
     for dt_key in ("datasetJSONCreationDateTime", "dbLastModifiedDateTime"):
         dt_val = data.get(dt_key)
