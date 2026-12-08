@@ -266,6 +266,8 @@ class InteractiveDataGrid:
         self.side_panel_open: bool = False
         self.side_panel_scroll: int = 0
         self.help_overlay_open: bool = False
+        self.help_overlay_scroll: int = 0
+        self._help_overlay_max_scroll: int | None = None
 
         self.is_searching: bool = False
         self.search_query: str = ""
@@ -1277,6 +1279,45 @@ class InteractiveDataGrid:
                 curses.A_DIM,
             )
 
+    def _build_help_overlay_lines(self, content_w: int) -> list[tuple[str, int]]:
+        """Build wrapped shortcut lines for the read-only keyboard help overlay."""
+        shortcuts: list[tuple[str, str]] = [
+            ("Up/Down, k/j, PgUp/PgDn, Home/End", "Navigate rows (scrolls narrow modal)"),
+            ("Left/Right, h/l", "Scroll wide table columns"),
+            ("Enter / Space", "Toggle inspection panel or modal"),
+            ("[ / ]  { / }", "Scroll split panel by line or page"),
+            ("/", "Live search (Enter commits, Esc cancels)"),
+            ("a", "Load all remaining pages when truncated"),
+            ("?", "Toggle this shortcut overlay"),
+            ("Esc", "Dismiss overlay, close panel, or clear filter"),
+            ("q", "Quit"),
+        ]
+
+        wrapped_lines: list[tuple[str, int]] = []
+        for keys, desc in shortcuts:
+            wrapped_lines.extend(
+                self._wrap_panel_line(f"  {keys}: {desc}", content_w, cont_indent="    ")
+            )
+        return wrapped_lines
+
+    def _resolve_help_overlay_max_scroll(self, max_y: int, max_x: int) -> int:
+        """Return cached or freshly computed maximum scroll offset for the help overlay."""
+        if self._help_overlay_max_scroll is not None:
+            return self._help_overlay_max_scroll
+        if max_y < 5 or max_x < 24:
+            self._help_overlay_max_scroll = 0
+            return 0
+        content_w = max(10, max_x - 2)
+        wrapped_lines = self._build_help_overlay_lines(content_w)
+        full_slots = max(1, max_y - 3)
+        if len(wrapped_lines) <= full_slots:
+            max_scroll = 0
+        else:
+            visible_slots = max(1, max_y - 4)
+            max_scroll = max(0, len(wrapped_lines) - visible_slots)
+        self._help_overlay_max_scroll = max_scroll
+        return max_scroll
+
     def _draw_help_overlay(self, max_x: int, max_y: int) -> None:
         """Render a compact read-only keyboard shortcut overlay."""
         blank_row = " " * max_x
@@ -1296,30 +1337,46 @@ class InteractiveDataGrid:
             curses.A_BOLD,
         )
 
-        shortcuts: list[tuple[str, str]] = [
-            ("Up/Down, k/j, PgUp/PgDn, Home/End", "Navigate rows (scrolls narrow modal)"),
-            ("Left/Right, h/l", "Scroll wide table columns"),
-            ("Enter / Space", "Toggle inspection panel or modal"),
-            ("[ / ]  { / }", "Scroll split panel by line or page"),
-            ("/", "Live search (Enter commits, Esc cancels)"),
-            ("a", "Load all remaining pages when truncated"),
-            ("?", "Toggle this shortcut overlay"),
-            ("Esc", "Dismiss overlay, close panel, or clear filter"),
-            ("q", "Quit"),
-        ]
+        wrapped_lines = self._build_help_overlay_lines(content_w)
+        total_lines = len(wrapped_lines)
+        full_slots = max(1, max_y - 3)
+        overflows = total_lines > full_slots
+        visible_slots = max(1, max_y - 4) if overflows else full_slots
+        max_scroll = max(0, total_lines - visible_slots) if overflows else 0
+        self._help_overlay_max_scroll = max_scroll
+        self.help_overlay_scroll = max(0, min(self.help_overlay_scroll, max_scroll))
 
-        wrapped_lines: list[tuple[str, int]] = []
-        for keys, desc in shortcuts:
-            wrapped_lines.extend(
-                self._wrap_panel_line(f"  {keys}: {desc}", content_w, cont_indent="    ")
-            )
-
-        visible_slots = max(1, max_y - 3)
-        for idx, (text, attr) in enumerate(wrapped_lines[:visible_slots]):
+        for idx in range(visible_slots):
+            line_idx = self.help_overlay_scroll + idx
             y = 2 + idx
-            if y >= max_y - 1:
+            if line_idx >= total_lines or y >= max_y - 1:
                 break
+            text, attr = wrapped_lines[line_idx]
             safe_addstr(self.stdscr, y, content_x, _fit_display_width(text, content_w), attr)
+
+        if max_scroll > 0 and max_y - 2 > 1:
+            start_line = self.help_overlay_scroll + 1
+            end_line = min(total_lines, self.help_overlay_scroll + visible_slots)
+            up_cue = "▲ " if self.help_overlay_scroll > 0 else ""
+            down_cue = " ▼" if self.help_overlay_scroll < max_scroll else ""
+            range_cue = f"{up_cue}Lines {start_line}-{end_line} of {total_lines}{down_cue}"
+            cue_candidates = [
+                f"{range_cue} (↑/↓, PgUp/PgDn)",
+                f"{range_cue} (↑/↓)",
+                range_cue,
+            ]
+            cue_text = range_cue
+            for candidate in cue_candidates:
+                if _display_width(candidate) <= content_w:
+                    cue_text = candidate
+                    break
+            safe_addstr(
+                self.stdscr,
+                max_y - 2,
+                content_x,
+                _fit_display_width(cue_text, content_w),
+                curses.A_DIM,
+            )
 
     def _draw_detail_modal(self, max_x: int, max_y: int) -> None:
         """Render the full-width detail modal for narrow 24..49-column terminal panes."""
@@ -1420,16 +1477,59 @@ class InteractiveDataGrid:
                 return sanitized_cand
         return _sanitize_cell_text(header_candidates[0])
 
+    @staticmethod
+    def _slice_tail_display_width(text: str, max_width: int) -> str:
+        """Slice text from the right by grapheme cluster without exceeding max_width."""
+        if max_width <= 0 or not text:
+            return ""
+        tail_clusters: list[str] = []
+        used = 0
+        for cluster, width in reversed(list(_iter_graphemes(text))):
+            if used + width > max_width:
+                break
+            tail_clusters.append(cluster)
+            used += width
+        tail_clusters.reverse()
+        return "".join(tail_clusters)
+
+    def _format_search_bar(self, bar_width: int) -> tuple[str, int]:
+        """Format search prompt and cursor column so the typed tail stays visible."""
+        clean_query = _sanitize_cell_text(self.search_query)
+        query_w = _display_width(clean_query)
+        full_label = "Filter (type to search): "
+
+        if _display_width(full_label) + query_w + 1 <= bar_width or bar_width >= 50:
+            label = full_label
+        elif bar_width >= 17:
+            label = "Filter: "
+        elif bar_width >= 4:
+            label = "/"
+        else:
+            label = ""
+
+        avail_query_w = max(0, bar_width - _display_width(label) - 1)
+        if query_w <= avail_query_w:
+            visible_query = clean_query
+        elif avail_query_w <= 0:
+            visible_query = ""
+        else:
+            tail = self._slice_tail_display_width(clean_query, avail_query_w - 1)
+            visible_query = f"…{tail}"
+
+        prefix = f"{label}{visible_query}"
+        prompt = f"{prefix}_"
+        cursor_col = min(max(0, bar_width - 1), _display_width(prefix))
+        return prompt, cursor_col
+
     def _draw_status_bar(
         self, y: int, max_x: int, total_rows: int, max_col_offset: int = 0
     ) -> None:
         """Render the status or filter input bar at the bottom of the screen."""
         bar_width = max(1, max_x - 1)
         if self.is_searching:
-            prefix = _sanitize_cell_text(f"Filter (type to search): {self.search_query}")
-            prompt = f"{prefix}_"
+            prompt, cursor_col = self._format_search_bar(bar_width)
             safe_addstr(self.stdscr, y, 0, _fit_display_width(prompt, bar_width), curses.A_REVERSE)
-            cursor_col = min(max_x - 1, _display_width(prefix))
+            cursor_col = min(max(0, max_x - 1), cursor_col)
             with contextlib.suppress(curses.error):
                 curses.curs_set(1)
             with contextlib.suppress(curses.error):
@@ -1557,12 +1657,18 @@ class InteractiveDataGrid:
 
             if ch == curses.KEY_RESIZE:
                 self._side_panel_max_scroll = None
+                self._help_overlay_max_scroll = None
                 self._clamp_viewport()
                 with contextlib.suppress(*_CURSES_ERROR):
                     res_y, res_x = self.stdscr.getmaxyx()
                     if self.side_panel_open and res_y >= 5 and res_x >= 24:
                         max_scroll = self._resolve_side_panel_max_scroll(res_y, res_x)
                         self.side_panel_scroll = max(0, min(self.side_panel_scroll, max_scroll))
+                    if self.help_overlay_open and res_y >= 5 and res_x >= 24:
+                        help_max_scroll = self._resolve_help_overlay_max_scroll(res_y, res_x)
+                        self.help_overlay_scroll = max(
+                            0, min(self.help_overlay_scroll, help_max_scroll)
+                        )
                 self.col_offset = max(0, min(self.col_offset, self._max_col_offset()))
                 continue
 
@@ -1620,11 +1726,33 @@ class InteractiveDataGrid:
 
         if ch in (ord("?"), "?"):
             self.help_overlay_open = not self.help_overlay_open
+            self.help_overlay_scroll = 0
+            self._help_overlay_max_scroll = None
             return False
 
         if self.help_overlay_open:
             if ch in (27, "\x1b"):
                 self.help_overlay_open = False
+                self.help_overlay_scroll = 0
+                self._help_overlay_max_scroll = None
+                return False
+
+            max_scroll = self._resolve_help_overlay_max_scroll(max_y, max_x)
+            clamped = max(0, min(self.help_overlay_scroll, max_scroll))
+            page_step = max(1, max_y - 4)
+
+            if ch in (curses.KEY_UP, ord("k"), "k", ord("["), "["):
+                self.help_overlay_scroll = max(0, clamped - 1)
+            elif ch in (curses.KEY_DOWN, ord("j"), "j", ord("]"), "]"):
+                self.help_overlay_scroll = min(max_scroll, clamped + 1)
+            elif ch in (curses.KEY_PPAGE, ord("{"), "{"):
+                self.help_overlay_scroll = max(0, clamped - page_step)
+            elif ch in (curses.KEY_NPAGE, ord("}"), "}"):
+                self.help_overlay_scroll = min(max_scroll, clamped + page_step)
+            elif ch in (curses.KEY_HOME, 362):
+                self.help_overlay_scroll = 0
+            elif ch in (curses.KEY_END, 385):
+                self.help_overlay_scroll = max_scroll
             return False
 
         if ch in (ord(" "), " ", 10, 13, curses.KEY_ENTER, "\n", "\r"):
@@ -1641,6 +1769,11 @@ class InteractiveDataGrid:
                 self.side_panel_scroll = 0
                 self._side_panel_max_scroll = None
                 self.col_offset = max(0, min(self.col_offset, self._max_col_offset()))
+                return False
+
+            if ch in (ord("a"), ord("A"), "a", "A"):
+                self.action_load_all()
+                self._side_panel_max_scroll = None
                 return False
 
             max_scroll = self._resolve_side_panel_max_scroll(max_y, max_x)
