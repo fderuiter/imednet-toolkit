@@ -652,6 +652,95 @@ def test_genindex_jumpbox_css_contracts() -> None:
 
 
 @pytest.mark.unit
+def test_sidebar_search_placeholder_contrast_and_css_contracts() -> None:
+    """Verify sidebar search placeholder tokens meet WCAG AA/AAA contrast and custom.css contracts."""
+    from docs import conf as docs_conf
+
+    light_vars = html_theme_options.get("light_css_variables", {})
+    dark_vars = html_theme_options.get("dark_css_variables", {})
+    hc_vars = docs_conf.high_contrast_css_variables
+
+    light_placeholder = light_vars.get("color-sidebar-search-placeholder")
+    assert light_placeholder is not None, (
+        "color-sidebar-search-placeholder missing in light_css_variables"
+    )
+    for bg in ("#f8f9fb", "#ffffff"):
+        ratio = contrast_ratio(light_placeholder, bg)
+        assert ratio >= 4.5, (
+            f"Light sidebar search placeholder ({light_placeholder}) on {bg} is {ratio:.2f}:1 < 4.5:1"
+        )
+
+    dark_placeholder = dark_vars.get("color-sidebar-search-placeholder")
+    assert dark_placeholder is not None, (
+        "color-sidebar-search-placeholder missing in dark_css_variables"
+    )
+    for bg in ("#1a1c1e", "#131416"):
+        ratio = contrast_ratio(dark_placeholder, bg)
+        assert ratio >= 4.5, (
+            f"Dark sidebar search placeholder ({dark_placeholder}) on {bg} is {ratio:.2f}:1 < 4.5:1"
+        )
+
+    hc_light_placeholder = hc_vars["light"].get("color-sidebar-search-placeholder")
+    assert hc_light_placeholder is not None, (
+        "color-sidebar-search-placeholder missing in high_contrast_css_variables['light']"
+    )
+    for bg in ("#f4f6f8", "#ffffff"):
+        ratio = contrast_ratio(hc_light_placeholder, bg)
+        assert ratio >= 7.0, (
+            f"High-contrast light sidebar search placeholder ({hc_light_placeholder}) on {bg} "
+            f"is {ratio:.2f}:1 < 7.0:1"
+        )
+
+    hc_dark_placeholder = hc_vars["dark"].get("color-sidebar-search-placeholder")
+    assert hc_dark_placeholder is not None, (
+        "color-sidebar-search-placeholder missing in high_contrast_css_variables['dark']"
+    )
+    for bg in ("#11141a", "#0a0c10"):
+        ratio = contrast_ratio(hc_dark_placeholder, bg)
+        assert ratio >= 7.0, (
+            f"High-contrast dark sidebar search placeholder ({hc_dark_placeholder}) on {bg} "
+            f"is {ratio:.2f}:1 < 7.0:1"
+        )
+
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+
+    # Base .sidebar-search::placeholder rule with semantic token fallback and opacity: 1
+    base_match = re.search(
+        r"\.sidebar-search::placeholder\s*\{([^}]*)\}",
+        css_content,
+        re.DOTALL,
+    )
+    assert base_match is not None, "Missing base .sidebar-search::placeholder rule in custom.css"
+    base_body = base_match.group(1)
+    assert "var(--color-sidebar-search-placeholder, var(--color-foreground-secondary))" in base_body
+    assert "opacity: 1;" in base_body
+
+    # High-contrast token overrides in prefers-contrast: more blocks
+    hc_pos = css_content.index("@media (prefers-contrast: more)")
+    fc_pos = css_content.index("@media (forced-colors: active)")
+    hc_section = css_content[hc_pos:fc_pos]
+    assert f"--color-sidebar-search-placeholder: {hc_light_placeholder};" in hc_section
+    assert hc_section.count(f"--color-sidebar-search-placeholder: {hc_dark_placeholder};") >= 2, (
+        "Expected dark high-contrast --color-sidebar-search-placeholder override in both dark blocks"
+    )
+
+    # Forced-colors .sidebar-search::placeholder rule using CanvasText (not GrayText)
+    fc_section = css_content[fc_pos:]
+    fc_match = re.search(
+        r"\.sidebar-search::placeholder\s*\{([^}]*)\}",
+        fc_section,
+        re.DOTALL,
+    )
+    assert fc_match is not None, (
+        "Missing .sidebar-search::placeholder rule inside @media (forced-colors: active)"
+    )
+    fc_body = fc_match.group(1)
+    assert "color: CanvasText;" in fc_body
+    assert "opacity: 1;" in fc_body
+    assert "GrayText" not in fc_body
+
+
+@pytest.mark.unit
 def test_control_border_token_contrast_and_css_bindings() -> None:
     """Verify --color-control-border meets WCAG 2.2 SC 1.4.11 (>= 3:1 default, >= 7:1 HC) and CSS bindings."""
     from docs import conf as docs_conf

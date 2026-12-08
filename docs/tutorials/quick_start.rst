@@ -57,66 +57,21 @@ Asynchronous Example
    :end-before: # [end_async_quick_start]
 
 
-Custom retry logic can be provided via a ``RetryPolicy``:
+Offline Simulation Example
+--------------------------
+
+You can try the SDK without live API credentials by passing ``simulation_mode=True``:
 
 .. testcode::
 
-   from collections.abc import Iterator
-   import httpx
    from imednet import ImednetSDK
-   from imednet.core.retry import RetryConfig, RetryPolicy, RetryState
-   from imednet.errors import RateLimitError, ServerError
 
-   class ServerRetry(RetryPolicy):
-       def should_retry(self, state: RetryState) -> bool:
-           if isinstance(state.exception, (RateLimitError, ServerError, httpx.RequestError)):
-               return True
-           if isinstance(state.result, httpx.Response):
-               status = state.result.status_code
-               return status == 429 or 500 <= status < 600
-           return False
+   with ImednetSDK(simulation_mode=True) as sdk:
+       studies = list(sdk.studies.list())
+       assert len(studies) >= 1
+       for study in studies:
+           print(f"{study.study_name} ({study.study_key})")
 
-   attempts: list[int] = []
-   responses: Iterator[httpx.Response] = iter(
-       [
-           httpx.Response(429, json={"metadata": {"status": "TOO_MANY_REQUESTS"}}),
-           httpx.Response(500, json={"metadata": {"status": "SERVER_ERROR"}}),
-           httpx.Response(
-               200,
-               json={
-                   "metadata": {"status": "OK"},
-                   "pagination": {
-                       "currentPage": 0,
-                       "size": 25,
-                       "totalPages": 1,
-                       "totalElements": 1,
-                   },
-                   "data": [{"studyKey": "STUDY", "studyName": "Quick Start Study"}],
-               },
-           ),
-       ]
-   )
-
-   def responder(_request: httpx.Request) -> httpx.Response:
-       resp = next(responses)
-       attempts.append(resp.status_code)
-       return resp
-
-   retry_sdk = ImednetSDK(
-       api_key="mock",  # pragma: allowlist secret
-       security_key="mock",  # pragma: allowlist secret
-       retry_config=RetryConfig(retries=3, backoff_factor=0.01, retry_policy=ServerRetry()),
-       transport=httpx.MockTransport(responder),
-   )
-   retried_studies = list(retry_sdk.studies.list())
-   assert attempts == [429, 500, 200]
-   assert len(retried_studies) == 1
-
-   sdk = ImednetSDK(
-       api_key="mock",  # pragma: allowlist secret
-       security_key="mock",  # pragma: allowlist secret
-       retry_config=RetryConfig(retries=3, backoff_factor=0.01, retry_policy=ServerRetry()),
-   )
-
-See :doc:`/how-to/retry_policy` for more guidance on error handling and exponential
-backoff.
+See :doc:`/how-to/retry_policy` for custom ``RetryPolicy`` strategies, error handling,
+and exponential backoff, and :doc:`/how-to/troubleshooting` for diagnosing common API
+or configuration errors.
