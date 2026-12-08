@@ -26,7 +26,8 @@ jobs:
     # Keep default GITHUB_TOKEN read-only; all write operations use the
     # short-lived GitHub App installation token minted below so Release PR
     # updates automatically trigger pull_request checks and Release PR merges
-    # push package tags that trigger release.yml.
+    # create package tags and GitHub Releases while release.yml triggers once
+    # from merged main release commits.
     permissions:
       contents: read
     steps:

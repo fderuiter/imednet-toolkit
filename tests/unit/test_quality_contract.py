@@ -337,6 +337,19 @@ def _assert_guardrail_contract(
     assert "tests/core/corpora/**" in fuzz_patterns
     assert "tests/utils/verification_reporter.py" in fuzz_patterns
 
+    set_matrix_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "set-matrix")
+    set_matrix_env = set_matrix_step.get("env", {})
+    assert (
+        set_matrix_env.get("ALL_CHANGED_FILES")
+        == "${{ steps.changed-files.outputs.all_modified_files }}"
+    )
+    assert (
+        set_matrix_env.get("ALL_OLD_NEW_RENAMED_FILES")
+        == "${{ steps.changed-files.outputs.all_old_new_renamed_files }}"
+    )
+    assert "all_changed_files" not in str(set_matrix_env)
+    assert "ALL_OLD_NEW_RENAMED_FILES" in str(set_matrix_step.get("run", ""))
+
     ci_gate = jobs["ci-gate"]
     ci_gate_if = " ".join(str(ci_gate.get("if", "")).split())
     assert ci_gate_if == "always() && !cancelled()"
@@ -1204,6 +1217,26 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
     pipeline["jobs"]["ci-gate"]["timeout-minutes"] = True
 
 
+def _mutate_plan_all_changed_files(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    set_matrix_step = next(
+        s for s in pipeline["jobs"]["plan"]["steps"] if s.get("id") == "set-matrix"
+    )
+    set_matrix_step["env"]["ALL_CHANGED_FILES"] = (
+        "${{ steps.changed-files.outputs.all_changed_files }}"
+    )
+
+
+def _mutate_plan_missing_renamed_files(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    set_matrix_step = next(
+        s for s in pipeline["jobs"]["plan"]["steps"] if s.get("id") == "set-matrix"
+    )
+    set_matrix_step["env"].pop("ALL_OLD_NEW_RENAMED_FILES", None)
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -1278,6 +1311,8 @@ def _mutate_bool_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeli
         _mutate_excessive_job_timeout,
         _mutate_string_job_timeout,
         _mutate_bool_job_timeout,
+        _mutate_plan_all_changed_files,
+        _mutate_plan_missing_renamed_files,
     ],
 )
 def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
@@ -1513,21 +1548,44 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
     set_matrix_step = next(
         s for s in pipeline["jobs"]["plan"]["steps"] if s.get("id") == "set-matrix"
     )
-    for changed_csv, expected_quality, expected_build, expected_test in (
-        ("docs/index.rst,AGENTS.md", "false", "[]", "[]"),
-        ("examples/demo.py", "true", "[]", "[]"),
-        ("tests/unit/test_export_sinks_and_schema_caches.py", "true", "[]", '["core"]'),
+    all_packages_json = (
+        '["core","plugins-sinks","plugins-tui","plugins-workflows","providers-airflow"]'
+    )
+    for changed_csv, renamed_csv, expected_quality, expected_build, expected_test in (
+        ("docs/index.rst,AGENTS.md", None, "false", "[]", "[]"),
+        ("examples/demo.py", "", "true", "[]", "[]"),
+        ("tests/unit/test_export_sinks_and_schema_caches.py", "", "true", "[]", '["core"]'),
+        (
+            "packages/core/src/imednet/deleted_module.py,docs/index.rst",
+            "",
+            "true",
+            '["core"]',
+            all_packages_json,
+        ),
+        (
+            "docs/foo.md",
+            "packages/core/src/imednet/foo.py,docs/foo.md",
+            "true",
+            '["core"]',
+            all_packages_json,
+        ),
+        ("", "", "true", all_packages_json, all_packages_json),
     ):
         out_file = tmp_path / "github_output.txt"
         out_file.write_text("", encoding="utf-8")
+        env = {
+            **os.environ,
+            "ALL_CHANGED_FILES": changed_csv,
+            "GITHUB_OUTPUT": str(out_file),
+        }
+        if renamed_csv is None:
+            env.pop("ALL_OLD_NEW_RENAMED_FILES", None)
+        else:
+            env["ALL_OLD_NEW_RENAMED_FILES"] = renamed_csv
         subprocess.run(
             [shutil.which("bash"), "-euo", "pipefail", "-c", set_matrix_step["run"]],
             cwd=ROOT,
-            env={
-                **os.environ,
-                "ALL_CHANGED_FILES": changed_csv,
-                "GITHUB_OUTPUT": str(out_file),
-            },
+            env=env,
             check=True,
             capture_output=True,
             text=True,
