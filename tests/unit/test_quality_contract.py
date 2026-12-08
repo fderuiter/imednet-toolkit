@@ -455,8 +455,69 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert any("uv sync --locked --all-packages --all-extras" in r for r in run_blocks)
     assert sum("uv run python scripts/build_docs.py" == r.strip() for r in run_blocks) == 1
     assert any("scripts/verify_pyodide_tutorials.py" in r for r in run_blocks)
+    assert not any("playwright install --with-deps" in r for r in run_blocks)
     assert not any("pip install" in r for r in run_blocks)
     assert not any("hatch run" in r for r in run_blocks)
+
+    playwright_versions = set(re.findall(r'"playwright==([^"]+)"', "\n".join(run_blocks)))
+    assert len(playwright_versions) == 1, (
+        f"Expected single pinned playwright version: {playwright_versions}"
+    )
+    playwright_version = next(iter(playwright_versions))
+    expected_playwright_key = f"playwright-chromium-${{{{ runner.os }}}}-{playwright_version}"
+
+    restore_playwright_steps = [
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+    ]
+    assert len(restore_playwright_steps) == 1
+    restore_idx, restore_step = restore_playwright_steps[0]
+    restore_id = restore_step.get("id")
+    assert restore_id
+    assert restore_step.get("with", {}).get("key") == expected_playwright_key
+    assert "restore-keys" not in restore_step.get("with", {})
+
+    cache_miss_expr = f"steps.{restore_id}.outputs.cache-hit != 'true'"
+    install_bin_steps = [
+        (idx, s) for idx, s in enumerate(steps) if "playwright install chromium" in s.get("run", "")
+    ]
+    assert len(install_bin_steps) == 1
+    install_bin_idx, install_bin_step = install_bin_steps[0]
+    assert install_bin_step.get("if") == cache_miss_expr
+
+    save_playwright_steps = [
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if s.get("uses", "").startswith("actions/cache/save@")
+        and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+    ]
+    assert len(save_playwright_steps) == 1
+    save_idx, save_step = save_playwright_steps[0]
+    save_cond = str(save_step.get("if", ""))
+    assert "github.event_name == 'push'" in save_cond
+    assert "github.ref == 'refs/heads/main'" in save_cond
+    assert cache_miss_expr in save_cond
+    assert save_step.get("with", {}).get("key") == expected_playwright_key
+
+    install_deps_steps = [
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if "playwright install-deps chromium" in s.get("run", "")
+    ]
+    assert len(install_deps_steps) == 1
+    install_deps_idx, install_deps_step = install_deps_steps[0]
+    assert "if" not in install_deps_step
+
+    verify_tutorials_idx = next(
+        idx
+        for idx, s in enumerate(steps)
+        if "scripts/verify_pyodide_tutorials.py" in s.get("run", "")
+    )
+    assert restore_idx < install_bin_idx < save_idx < verify_tutorials_idx
+    assert restore_idx < install_deps_idx < verify_tutorials_idx
+
     assert any(
         "git diff --exit-code docs/" in r and "git status --porcelain" in r for r in run_blocks
     )
@@ -1315,9 +1376,39 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         "Install Built Wheels"
     )
 
-    docs_runs = "\n".join(s.get("run", "") for s in main_wf["jobs"]["docs"]["steps"] if "run" in s)
-    assert docs_runs.count('"playwright==') >= 2
+    docs_steps = main_wf["jobs"]["docs"]["steps"]
+    docs_runs = "\n".join(s.get("run", "") for s in docs_steps if "run" in s)
+    assert docs_runs.count('"playwright==') >= 4
     assert "--with playwright " not in docs_runs
+    docs_playwright_versions = set(re.findall(r'"playwright==([^"]+)"', docs_runs))
+    assert len(docs_playwright_versions) == 1
+    docs_playwright_version = next(iter(docs_playwright_versions))
+    expected_pw_key = f"playwright-chromium-${{{{ runner.os }}}}-{docs_playwright_version}"
+
+    pw_restore = next(
+        (
+            s
+            for s in docs_steps
+            if s.get("uses", "").startswith("actions/cache/restore@")
+            and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+        ),
+        None,
+    )
+    pw_save = next(
+        (
+            s
+            for s in docs_steps
+            if s.get("uses", "").startswith("actions/cache/save@")
+            and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+        ),
+        None,
+    )
+    assert pw_restore is not None
+    assert pw_save is not None
+    assert pw_restore.get("with", {}).get("key") == expected_pw_key
+    assert "restore-keys" not in pw_restore.get("with", {})
+    assert pw_save.get("with", {}).get("key") == expected_pw_key
+    assert f"steps.{pw_restore['id']}.outputs.cache-hit != 'true'" in str(pw_save.get("if", ""))
 
     quality_runs = "\n".join(
         s.get("run", "") for s in main_wf["jobs"]["quality"]["steps"] if "run" in s
