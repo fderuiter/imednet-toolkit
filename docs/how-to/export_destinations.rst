@@ -12,6 +12,54 @@ Installation
 
 .. include:: /_includes/install_extensions.rst
 
+Choosing a Python Record API
+----------------------------
+
+Use this two-tier rule of thumb when selecting between interactive DataFrame
+reads and production export pipelines:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 30 48
+
+   * - Tier & Use Case
+     - Recommended API
+     - Key guarantees
+   * - **Tier 1: Interactive exploration**
+     - ``sdk.records.to_dataframe(...)`` (sync and async)
+     - Materializes filtered ``Record`` rows into an in-memory ``pandas.DataFrame``
+       with ``mask_phi=True`` by default and optional ``flatten=True``.
+   * - **Tier 2: Multi-target pipelines**
+     - :func:`~imednet.integrations.dispatcher.export` /
+       :func:`~imednet.integrations.dispatcher.async_export`
+     - Unified streaming dispatcher across CSV, Excel, JSON, Parquet, DuckDB,
+       SQL, MongoDB, Neo4j, and Snowflake with ``mask_phi=True``, watermark
+       checkpointing, and voided-record reconciliation.
+   * - **Tier 2: Typed sink pipelines**
+     - ``sdk.sinks.export_to_mongodb`` / ``export_to_neo4j`` /
+       ``export_to_snowflake`` (sync and async)
+     - Typed ``SinkConfig`` objects with ``mask_phi=True`` by default,
+       ``quality_gate_enabled`` readiness checks, and idempotent upserts.
+
+For **writing** ``Record`` payloads back to iMednet, choose from the eight
+canonical write methods (all enforcing ``DataDictionary`` validation by default
+and polling chunked ``Job`` executions with ``resolve_results=True``):
+
+* **Endpoint / SDK single-Job writes**: ``sdk.records.create`` and
+  ``sdk.create_record`` submit one request payload and return a ``Job``.
+* **Endpoint / SDK chunked batch writes**: ``sdk.records.create_batch`` and
+  ``sdk.create_records_batch`` chunk payloads via ``BatchCoordinator`` and
+  poll ``Job`` completions with ``resolve_results=True``.
+* **Record update workflow**: ``sdk.workflows.record_update.create_or_update_records``
+  (strict single-``Job``) and ``sdk.workflows.record_update.create_or_update_records_batch``
+  (recommended bulk upsert with ``dry_run`` and ``resolve_results=True``).
+* **Subject enrollment workflow**: ``sdk.workflows.register_subjects.register_subjects``
+  (strict single-``Job``) and ``sdk.workflows.register_subjects.register_subjects_batch``
+  (recommended bulk enrollment with site/deduplication checks and ``resolve_results=True``).
+
+See :doc:`/explanation/architecture` for the full comparison matrix across all
+eight write methods.
+
 Destination decision matrix
 ---------------------------
 
