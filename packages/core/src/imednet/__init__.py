@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import logging
 from importlib import import_module
 from importlib import metadata as _metadata
 from typing import TYPE_CHECKING, Any
+
+_pkg_logger = logging.getLogger("imednet")
+if not any(isinstance(handler, logging.NullHandler) for handler in _pkg_logger.handlers):
+    _pkg_logger.addHandler(logging.NullHandler())
 
 if TYPE_CHECKING:
     from .config import Config, load_config

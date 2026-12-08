@@ -421,7 +421,8 @@ def test_interactive_records_list_2500_study_issues_single_http_request_and_show
             assert "truncated" in top_grid_pane.lower()
             assert "[a]" in top_grid_pane
             assert "--all" in top_grid_pane
-            assert "[[/]] Scroll" in win.lines[23]
+            assert "[[/]]" not in win.lines[23]
+            assert "[ ]/{ } Scroll" in win.lines[23]
             assert "[Esc] Close" in win.lines[23]
             assert "[a]" in win.lines[23]
             assert "--all" in win.lines[23]

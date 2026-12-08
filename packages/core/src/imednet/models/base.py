@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import (
     Any,
+    ClassVar,
     Generic,
     Self,
     TypeVar,
@@ -240,6 +241,8 @@ class ImednetBaseModel(BaseModel):
     str_strip_whitespace trims leading and trailing whitespace from string values.
     """
 
+    _drift_detection_enabled: ClassVar[bool] = True
+
     model_config = ConfigDict(
         extra="ignore",
         populate_by_name=True,
@@ -297,6 +300,8 @@ class ImednetBaseModel(BaseModel):
     @classmethod
     def _detect_drift(cls, data: Any, info: ValidationInfo) -> Any:
         """Compare incoming JSON data against the model definition to detect API drift."""
+        if not cls._drift_detection_enabled:
+            return data
         if type(data) is not dict and not isinstance(data, dict):
             return data
 

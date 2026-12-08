@@ -174,14 +174,32 @@ def is_json_output_mode() -> bool:
     return any(arg == "--format" and argv[idx + 1] == "json" for idx, arg in enumerate(argv[:-1]))
 
 
+def is_csv_output_mode() -> bool:
+    """Return True when structured CSV output mode is active on stdout."""
+    if os.environ.get(OUTPUT_FORMAT_ENV, "").strip().lower() == "csv":
+        return True
+    try:
+        argv = sys.argv
+    except Exception:
+        return False
+    if "--format=csv" in argv:
+        return True
+    return any(arg == "--format" and argv[idx + 1] == "csv" for idx, arg in enumerate(argv[:-1]))
+
+
+def is_machine_output_mode() -> bool:
+    """Return True when machine-readable (JSON or CSV) output mode is active on stdout."""
+    return is_json_output_mode() or is_csv_output_mode()
+
+
 def supports_fullscreen_ui(stdin: Any = None, stdout: Any = None) -> bool:
     """Return True when full-screen interactive UIs (such as curses grids) may run.
 
     Requires interactive TTYs on both ``stdin`` and ``stdout``, a valid non-dumb
     ``TERM`` setting backed by terminfo, and neither non-interactive mode nor
-    JSON output mode.
+    machine-readable (JSON/CSV) output mode.
     """
-    if is_non_interactive() or is_json_output_mode():
+    if is_non_interactive() or is_machine_output_mode():
         return False
     term = os.environ.get("TERM", "").strip()
     if not term or term.lower() == "dumb":
@@ -197,13 +215,13 @@ def supports_live_status(stream: Any = None) -> bool:
     """Return True when VT100 cursor/line controls and live spinners may run on ``stream``.
 
     Defaults to ``sys.stderr``. Suppressed on non-TTY streams and under
-    ``--format json``, ``--no-interactive``, ``IMEDNET_NON_INTERACTIVE=1``,
-    or ``TERM=dumb``.
+    ``--format json``, ``--format csv``, ``--no-interactive``,
+    ``IMEDNET_NON_INTERACTIVE=1``, or ``TERM=dumb``.
     """
     target = sys.stderr if stream is None else stream
     if not is_tty(target):
         return False
-    return not (is_non_interactive() or is_dumb_terminal() or is_json_output_mode())
+    return not (is_non_interactive() or is_dumb_terminal() or is_machine_output_mode())
 
 
 def supports_ansi_color(stream: Any = None) -> bool:
@@ -211,7 +229,7 @@ def supports_ansi_color(stream: Any = None) -> bool:
 
     Defaults to ``sys.stdout``. Suppressed on non-TTY streams, under
     ``TERM=dumb``, when ``NO_COLOR`` is set to a non-empty string, or on
-    ``sys.stdout`` when JSON output mode is active.
+    ``sys.stdout`` when JSON or CSV output mode is active.
     """
     target = sys.stdout if stream is None else stream
     if not is_tty(target):
@@ -220,7 +238,7 @@ def supports_ansi_color(stream: Any = None) -> bool:
         return False
     if os.environ.get(NO_COLOR_ENV, "") != "":
         return False
-    return not (target is sys.stdout and is_json_output_mode())
+    return not (target is sys.stdout and is_machine_output_mode())
 
 
 def supports_interactive_stdin(stdin: Any = None) -> bool:

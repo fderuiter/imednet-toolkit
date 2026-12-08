@@ -738,16 +738,25 @@ def _execute_show_state(
         validate_cli_path_segment(study_key, name="study_key")
 
     if interactive:
-        from .wizard import ensure_interactive_stdin, prompt_input
+        from imednet.spi.utils import PathTraversalValidationError, validate_path_segment
+
+        from .wizard import ensure_interactive_stdin, print_progress, prompt_input
 
         ensure_interactive_stdin(force_non_interactive=no_interactive)
-        study_input = prompt_input(
-            "Enter study key to filter (leave blank for all studies)",
-            default=study_key or "",
-        )
-        study_key = study_input if study_input else None
-        if study_key is not None:
-            validate_cli_path_segment(study_key, name="study_key")
+        while True:
+            study_input = prompt_input(
+                "Enter study key to filter (leave blank for all studies)",
+                default=study_key or "",
+            )
+            if not study_input:
+                study_key = None
+                break
+            try:
+                validate_path_segment(study_input, name="study_key")
+                study_key = study_input
+                break
+            except PathTraversalValidationError as exc:
+                print_progress(f"Validation Error: {exc}")
 
     ledger = _resolve_attr("get_state_provider")(ledger_path)
     try:
@@ -1315,9 +1324,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
     # UAT command integration
     uat_parser = sub.add_parser("uat", help="Manage and execute UAT acceptance test pipelines.")
     uat_sub = uat_parser.add_subparsers(dest="uat_command")
-    uat_parser.set_defaults(
-        func=lambda _args: uat_parser.error("the following arguments are required: uat_command")
-    )
+    uat_parser.set_defaults(func=lambda _args: uat_parser.print_help())
 
     uat_build_spec_parser = uat_sub.add_parser(
         "build-spec",
@@ -2403,9 +2410,13 @@ _WORKFLOW_QUERY_SUMMARY_FIELDS = [
 _WORKFLOW_TRIAGE_SUMMARY_FIELDS = [
     "item_id",
     "study_key",
+    "subject_key",
+    "record_id",
+    "variable",
     "status",
     "severity",
     "assignee",
+    "description",
 ]
 
 
@@ -2540,8 +2551,15 @@ def _mask_triage_items_for_cli(
             )
             for entry in item.history
         ]
+        new_desc = _scrub_note(item.description, item_sk) if item.description is not None else None
         scrubbed_items.append(
-            item.model_copy(update={"annotations": new_anns, "history": new_hist})
+            item.model_copy(
+                update={
+                    "description": new_desc,
+                    "annotations": new_anns,
+                    "history": new_hist,
+                }
+            )
         )
     return list(
         _spi_cli.mask_cli_models(
@@ -2638,7 +2656,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         help="Inspect study query discrepancy summaries and synchronize triage queues.",
     )
     queries_sub = queries_parser.add_subparsers(dest="queries_command")
-    queries_parser.set_defaults(func=lambda _args: (queries_parser.print_help(), sys.exit(2)))
+    queries_parser.set_defaults(func=lambda _args: queries_parser.print_help())
 
     q_list_parser = queries_sub.add_parser(
         "list",
@@ -2686,6 +2704,26 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         help="Additional query filter expressions (e.g., 'variable==V_AGE', 'status==OPEN').",
     )
     q_list_parser.add_argument(
+        "--sort",
+        dest="sort",
+        default=None,
+        help="Server sort specification (e.g., 'dateCreated,desc' or 'annotationId,asc').",
+    )
+    q_list_parser.add_argument(
+        "--limit",
+        dest="limit",
+        type=int,
+        default=None,
+        help="Maximum number of queries to fetch before stopping.",
+    )
+    q_list_parser.add_argument(
+        "--all",
+        dest="fetch_all",
+        action="store_true",
+        default=False,
+        help="Fetch all matching pages even in interactive TTY sessions.",
+    )
+    q_list_parser.add_argument(
         "--mask-phi",
         dest="mask_phi",
         action=argparse.BooleanOptionalAction,
@@ -2705,12 +2743,16 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         subject_key: str | None = None,
         site_key: str | None = None,
         parsed_filters: dict[str, Any] | None = None,
+        list_kwargs: dict[str, Any] | None = None,
+        effective_limit: int | None = None,
+        explicit_limit: int | None = None,
         mask_phi: bool = True,
         output_format: str | None = None,
         no_interactive: bool = False,
     ) -> None:
         resolved_format = resolve_output_format(output_format)
         workflow = _resolve_attr("QueryManagementWorkflow")(sdk)
+        extra_call_kwargs = dict(list_kwargs) if list_kwargs else {}
         if resolved_format == "json" or is_json_output_mode():
             queries = workflow.list_queries(
                 study_key,
@@ -2719,6 +2761,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
                 subject_key=subject_key,
                 site_key=site_key,
                 additional_filter=parsed_filters,
+                **extra_call_kwargs,
             )
         else:
             with fetching_status("queries", study_key):
@@ -2729,10 +2772,18 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
                     subject_key=subject_key,
                     site_key=site_key,
                     additional_filter=parsed_filters,
+                    **extra_call_kwargs,
                 )
-        items: list[Any] = list(queries)
+        items, truncated, load_remaining = collect_list_items_with_remainder(
+            queries,
+            effective_limit,
+        )
+        custom_phi = (
+            _resolve_workflow_phi_fields(study_key, sdk=sdk)
+            if mask_phi and (items or load_remaining is not None)
+            else None
+        )
         if mask_phi and items:
-            custom_phi = _resolve_workflow_phi_fields(study_key, sdk=sdk)
             items = list(
                 _spi_cli.mask_cli_models(
                     items,
@@ -2742,13 +2793,31 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
                     custom_phi_fields=custom_phi,
                 )
             )
+
+        def _load_more_queries() -> tuple[list[Any], list[Any]]:
+            more = load_remaining() if load_remaining is not None else []
+            if mask_phi and more:
+                more = list(
+                    _spi_cli.mask_cli_models(
+                        more,
+                        study_key=study_key,
+                        mask_phi=True,
+                        sdk=sdk,
+                        custom_phi_fields=custom_phi,
+                    )
+                )
+            return more, more
+
         display_list(
             items,
             "queries",
             fields=_WORKFLOW_QUERY_SUMMARY_FIELDS,
             output_format=resolved_format,
             details=items,
+            truncated=truncated,
             interactive=False if no_interactive else None,
+            on_load_all=_load_more_queries if load_remaining is not None else None,
+            drain_on_fallback=explicit_limit is None,
         )
 
     def _dispatch_queries_list(args: argparse.Namespace) -> None:
@@ -2757,13 +2826,24 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
             _validate_cli_query_scalar(args.subject_key, name="subject_key")
         if args.site_key is not None:
             _validate_cli_query_scalar(args.site_key, name="site_key")
-        parsed_filters = parse_filter_args(
-            args.filter_args,
+        req_kwargs, effective_limit = prepare_list_query(
+            filter_args=args.filter_args,
+            sort=getattr(args, "sort", None),
+            limit=getattr(args, "limit", None),
+            fetch_all=bool(getattr(args, "fetch_all", False)),
+            output_format=getattr(args, "output_format", None),
+            no_interactive=bool(getattr(args, "no_interactive", False)),
             model=Query,
             allowed_attributes=_query_cli_allowed_attributes(),
             disallow_study_key=True,
             multi_bound_attributes=frozenset({"status"}),
+            has_local_predicates=bool(args.query_status or args.unresolved_only or args.site_key),
         )
+        list_kwargs: dict[str, Any] = {}
+        for paging_key in ("sort", "size"):
+            if paging_key in req_kwargs:
+                list_kwargs[paging_key] = req_kwargs.pop(paging_key)
+        parsed_filters = req_kwargs or None
         with simulation_mode_context(bool(getattr(args, "simulation", False))):
             _queries_list_cmd(
                 study_key=study_key,
@@ -2772,6 +2852,9 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
                 subject_key=args.subject_key,
                 site_key=args.site_key,
                 parsed_filters=parsed_filters,
+                list_kwargs=list_kwargs or None,
+                effective_limit=effective_limit,
+                explicit_limit=getattr(args, "limit", None),
                 mask_phi=bool(getattr(args, "mask_phi", True)),
                 output_format=getattr(args, "output_format", None),
                 no_interactive=bool(getattr(args, "no_interactive", False)),
@@ -2813,7 +2896,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         ordered = {s.value: int(raw_counts.get(s.value, 0)) for s in QueryStatus}
         if resolved_format == "json":
             emit_json(
-                [{"study_key": study_key, **ordered, "total": sum(ordered.values())}],
+                [{"studyKey": study_key, **ordered, "total": sum(ordered.values())}],
                 "query_counts",
             )
             return
@@ -2927,7 +3010,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         help="Manage local SQLite query triage queues, reviewer assignments, and transition history.",
     )
     triage_sub = triage_parser.add_subparsers(dest="triage_command")
-    triage_parser.set_defaults(func=lambda _args: (triage_parser.print_help(), sys.exit(2)))
+    triage_parser.set_defaults(func=lambda _args: triage_parser.print_help())
 
     t_sync_parser = triage_sub.add_parser(
         "sync",
@@ -2974,24 +3057,26 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     )
     add_no_interactive(t_list_parser)
     add_output_format(t_list_parser)
+    add_simulation_arg(t_list_parser)
 
     def _dispatch_triage_list(args: argparse.Namespace) -> None:
         study_key = _resolve_validated_study_key(t_list_parser, args)
         resolved_format = resolve_output_format(getattr(args, "output_format", None))
-        store = _open_triage_store(getattr(args, "db_path", None))
-        status_enum = TriageStatus(args.triage_status) if args.triage_status else None
-        items = store.get_queue(study_key, status=status_enum)
-        if args.assignee is not None:
-            target_assignee = args.assignee.strip()
-            items = [item for item in items if item.assignee == target_assignee]
-        _render_triage_items(
-            items,
-            study_key=study_key,
-            mask_phi=bool(getattr(args, "mask_phi", True)),
-            resolved_format=resolved_format,
-            no_interactive=bool(getattr(args, "no_interactive", False)),
-            store=store,
-        )
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            store = _open_triage_store(getattr(args, "db_path", None))
+            status_enum = TriageStatus(args.triage_status) if args.triage_status else None
+            items = store.get_queue(study_key, status=status_enum)
+            if args.assignee is not None:
+                target_assignee = args.assignee.strip()
+                items = [item for item in items if item.assignee == target_assignee]
+            _render_triage_items(
+                items,
+                study_key=study_key,
+                mask_phi=bool(getattr(args, "mask_phi", True)),
+                resolved_format=resolved_format,
+                no_interactive=bool(getattr(args, "no_interactive", False)),
+                store=store,
+            )
 
     t_list_parser.set_defaults(func=_dispatch_triage_list)
 
@@ -3009,38 +3094,40 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     )
     add_no_interactive(t_counts_parser)
     add_output_format(t_counts_parser)
+    add_simulation_arg(t_counts_parser)
 
     def _dispatch_triage_counts(args: argparse.Namespace) -> None:
         study_key = _resolve_validated_study_key(t_counts_parser, args)
         resolved_format = resolve_output_format(getattr(args, "output_format", None))
-        store = _open_triage_store(getattr(args, "db_path", None))
-        if hasattr(store, "get_status_counts"):
-            raw_counts = store.get_status_counts(study_key)
-        else:
-            raw_counts = {s.value: 0 for s in TriageStatus}
-            for item in store.get_queue(study_key):
-                raw_counts[item.status.value] = raw_counts.get(item.status.value, 0) + 1
-        ordered = {s.value: int(raw_counts.get(s.value, 0)) for s in TriageStatus}
-        if resolved_format == "json":
-            emit_json(
-                [{"study_key": study_key, **ordered, "total": sum(ordered.values())}],
-                "triage_counts",
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            store = _open_triage_store(getattr(args, "db_path", None))
+            if hasattr(store, "get_status_counts"):
+                raw_counts = store.get_status_counts(study_key)
+            else:
+                raw_counts = {s.value: 0 for s in TriageStatus}
+                for item in store.get_queue(study_key):
+                    raw_counts[item.status.value] = raw_counts.get(item.status.value, 0) + 1
+            ordered = {s.value: int(raw_counts.get(s.value, 0)) for s in TriageStatus}
+            if resolved_format == "json":
+                emit_json(
+                    [{"studyKey": study_key, **ordered, "total": sum(ordered.values())}],
+                    "triage_counts",
+                )
+                return
+            rows = [{"status": k, "count": v} for k, v in ordered.items()]
+            display_list(
+                rows,
+                "triage counts",
+                fields=["status", "count"],
+                output_format=resolved_format,
+                interactive=False,
             )
-            return
-        rows = [{"status": k, "count": v} for k, v in ordered.items()]
-        display_list(
-            rows,
-            "triage counts",
-            fields=["status", "count"],
-            output_format=resolved_format,
-            interactive=False,
-        )
 
     t_counts_parser.set_defaults(func=_dispatch_triage_counts)
 
     t_assign_parser = triage_sub.add_parser(
         "assign",
-        help="Assign ownership of a triage item to a reviewer and optionally add a scrubbed note.",
+        help="Assign ownership of a triage item to a reviewer and optionally transition status or add a scrubbed note.",
     )
     t_assign_parser.add_argument(
         "--item-id",
@@ -3070,13 +3157,22 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         help="Reviewer user ID to assign ownership to.",
     )
     t_assign_parser.add_argument(
+        "--status",
+        dest="target_status",
+        type=_parse_workflow_triage_status,
+        choices=_WORKFLOW_TRIAGE_STATUS_CHOICES,
+        action=UniqueStoreAction,
+        default=None,
+        help="Optional target triage status transition (NEW, UNDER_REVIEW, RESOLVED).",
+    )
+    t_assign_parser.add_argument(
         "-u",
         "--user",
         "--user-id",
         dest="user_id",
         default=None,
         action=UniqueStoreAction,
-        help="Reviewer user ID recorded on optional --comment annotation (defaults to assignee).",
+        help="Reviewer user ID recorded on optional --comment/--status updates (defaults to assignee).",
     )
     t_assign_parser.add_argument(
         "-c",
@@ -3101,6 +3197,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     )
     add_no_interactive(t_assign_parser)
     add_output_format(t_assign_parser)
+    add_simulation_arg(t_assign_parser)
 
     def _dispatch_triage_assign(args: argparse.Namespace) -> None:
         flag_item = getattr(args, "item_id_flag", None)
@@ -3133,32 +3230,163 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
             sys.exit(1)
 
         resolved_format = resolve_output_format(getattr(args, "output_format", None))
-        store = _open_triage_store(getattr(args, "db_path", None))
-        try:
-            store.assign_item(resolved_item_id, cleaned_assignee)
-            if args.comment is not None:
+        raw_target = getattr(args, "target_status", None)
+        target_enum = TriageStatus(raw_target) if raw_target is not None else None
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            store = _open_triage_store(getattr(args, "db_path", None))
+            try:
                 actor = str(args.user_id).strip() if args.user_id is not None else cleaned_assignee
-                if not actor:
+                if (args.comment is not None or target_enum is not None) and not actor:
                     raise ValueError("Reviewer user_id must not be empty")
-                store.add_annotation(resolved_item_id, actor, args.comment)
-        except ValueError as exc:
-            _emit_line(f"Error: {exc}", err=True)
-            sys.exit(1)
+                if target_enum is not None:
+                    existing = store.get_triage_item(resolved_item_id)
+                    if existing is None:
+                        raise ValueError(f"Unknown triage item: {resolved_item_id}")
+                    existing.status.validate_transition_to(target_enum)
+                store.assign_item(resolved_item_id, cleaned_assignee)
+                if args.comment is not None:
+                    store.add_annotation(resolved_item_id, actor, args.comment)
+                if target_enum is not None:
+                    store.update_status(resolved_item_id, target_enum, actor, args.comment)
+            except ValueError as exc:
+                _emit_line(f"Error: {exc}", err=True)
+                sys.exit(1)
 
-        updated = store.get_triage_item(resolved_item_id)
-        if updated is None:
-            _emit_line(f"Error: Unknown triage item: {resolved_item_id}", err=True)
-            sys.exit(1)
-        _render_triage_items(
-            [updated],
-            study_key=updated.study_key,
-            mask_phi=bool(getattr(args, "mask_phi", True)),
-            resolved_format=resolved_format,
-            no_interactive=bool(getattr(args, "no_interactive", False)),
-            store=store,
-        )
+            updated = store.get_triage_item(resolved_item_id)
+            if updated is None:
+                _emit_line(f"Error: Unknown triage item: {resolved_item_id}", err=True)
+                sys.exit(1)
+            _render_triage_items(
+                [updated],
+                study_key=updated.study_key,
+                mask_phi=bool(getattr(args, "mask_phi", True)),
+                resolved_format=resolved_format,
+                no_interactive=bool(getattr(args, "no_interactive", False)),
+                store=store,
+            )
 
     t_assign_parser.set_defaults(func=_dispatch_triage_assign)
+
+    t_annotate_parser = triage_sub.add_parser(
+        "annotate",
+        help="Append a PHI-scrubbed reviewer note to a triage item without reassigning ownership.",
+    )
+    t_annotate_parser.add_argument(
+        "--item-id",
+        dest="item_id_flag",
+        default=None,
+        action=UniqueStoreAction,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_annotate_parser.add_argument(
+        "item_id",
+        nargs="?",
+        default=None,
+        help="Identifier of the triage item (e.g. 'DEMO-STUDY:701').",
+    )
+    t_annotate_parser.add_argument(
+        "-c",
+        "--comment",
+        dest="comment_flag",
+        default=None,
+        action=UniqueStoreAction,
+        help="Reviewer note scrubbed for PHI and appended to item annotations.",
+    )
+    t_annotate_parser.add_argument(
+        "comment",
+        nargs="?",
+        default=None,
+        help="Reviewer note scrubbed for PHI and appended to item annotations.",
+    )
+    t_annotate_parser.add_argument(
+        "-u",
+        "--user",
+        "--user-id",
+        dest="user_id",
+        default=None,
+        action=UniqueStoreAction,
+        help="Reviewer user ID recorded on the annotation (defaults to item assignee or 'cli').",
+    )
+    t_annotate_parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        action=UniqueStoreAction,
+        help="Optional SQLite triage database path.",
+    )
+    t_annotate_parser.add_argument(
+        "--mask-phi",
+        dest="mask_phi",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask clinical PHI fields with '***MASKED***' (default: enabled).",
+    )
+    add_no_interactive(t_annotate_parser)
+    add_output_format(t_annotate_parser)
+    add_simulation_arg(t_annotate_parser)
+
+    def _dispatch_triage_annotate(args: argparse.Namespace) -> None:
+        flag_item = getattr(args, "item_id_flag", None)
+        flag_comment = getattr(args, "comment_flag", None)
+        pos_first = getattr(args, "item_id", None)
+        pos_second = getattr(args, "comment", None)
+
+        if (
+            flag_item is not None
+            and pos_first is not None
+            and pos_second is None
+            and flag_comment is None
+        ):
+            resolved_item_id = flag_item
+            resolved_comment = pos_first
+        else:
+            resolved_item_id = _resolve_hybrid_item_id(t_annotate_parser, args)
+            if flag_comment is not None and pos_second is not None and flag_comment != pos_second:
+                t_annotate_parser.error(
+                    f"conflicting values provided for comment: '{flag_comment}' (flag) and '{pos_second}' (positional)"
+                )
+            resolved_comment = flag_comment if flag_comment is not None else pos_second
+
+        _validate_cli_query_scalar(resolved_item_id, name="item_id")
+        if resolved_comment is None:
+            t_annotate_parser.error("the following arguments are required: comment")
+
+        resolved_format = resolve_output_format(getattr(args, "output_format", None))
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            store = _open_triage_store(getattr(args, "db_path", None))
+            existing = store.get_triage_item(resolved_item_id)
+            if existing is None:
+                _emit_line(f"Error: Unknown triage item: {resolved_item_id}", err=True)
+                sys.exit(1)
+
+            if args.user_id is not None:
+                actor = str(args.user_id).strip()
+                if not actor:
+                    _emit_line("Error: user_id must not be empty.", err=True)
+                    sys.exit(1)
+            else:
+                actor = existing.assignee or "cli"
+
+            try:
+                store.add_annotation(resolved_item_id, actor, str(resolved_comment))
+            except ValueError as exc:
+                _emit_line(f"Error: {exc}", err=True)
+                sys.exit(1)
+
+            updated = store.get_triage_item(resolved_item_id)
+            if updated is None:
+                _emit_line(f"Error: Unknown triage item: {resolved_item_id}", err=True)
+                sys.exit(1)
+            _render_triage_items(
+                [updated],
+                study_key=updated.study_key,
+                mask_phi=bool(getattr(args, "mask_phi", True)),
+                resolved_format=resolved_format,
+                no_interactive=bool(getattr(args, "no_interactive", False)),
+                store=store,
+            )
+
+    t_annotate_parser.set_defaults(func=_dispatch_triage_annotate)
 
     t_resolve_parser = triage_sub.add_parser(
         "resolve",
@@ -3218,45 +3446,49 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     )
     add_no_interactive(t_resolve_parser)
     add_output_format(t_resolve_parser)
+    add_simulation_arg(t_resolve_parser)
 
     def _dispatch_triage_resolve(args: argparse.Namespace) -> None:
         item_id = _resolve_hybrid_item_id(t_resolve_parser, args)
         resolved_format = resolve_output_format(getattr(args, "output_format", None))
-        store = _open_triage_store(getattr(args, "db_path", None))
-        existing = store.get_triage_item(item_id)
-        if existing is None:
-            _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
-            sys.exit(1)
-
-        if args.user_id is not None:
-            actor = str(args.user_id).strip()
-            if not actor:
-                _emit_line("Error: user_id must not be empty.", err=True)
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            store = _open_triage_store(getattr(args, "db_path", None))
+            existing = store.get_triage_item(item_id)
+            if existing is None:
+                _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
                 sys.exit(1)
-        else:
-            actor = existing.assignee or "cli"
 
-        raw_target = getattr(args, "target_status", None)
-        target_enum = TriageStatus(raw_target) if raw_target is not None else TriageStatus.RESOLVED
-        try:
-            existing.status.validate_transition_to(target_enum)
-            store.update_status(item_id, target_enum, actor, args.comment)
-        except ValueError as exc:
-            _emit_line(f"Error: {exc}", err=True)
-            sys.exit(1)
+            if args.user_id is not None:
+                actor = str(args.user_id).strip()
+                if not actor:
+                    _emit_line("Error: user_id must not be empty.", err=True)
+                    sys.exit(1)
+            else:
+                actor = existing.assignee or "cli"
 
-        updated = store.get_triage_item(item_id)
-        if updated is None:
-            _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
-            sys.exit(1)
-        _render_triage_items(
-            [updated],
-            study_key=updated.study_key,
-            mask_phi=bool(getattr(args, "mask_phi", True)),
-            resolved_format=resolved_format,
-            no_interactive=bool(getattr(args, "no_interactive", False)),
-            store=store,
-        )
+            raw_target = getattr(args, "target_status", None)
+            target_enum = (
+                TriageStatus(raw_target) if raw_target is not None else TriageStatus.RESOLVED
+            )
+            try:
+                existing.status.validate_transition_to(target_enum)
+                store.update_status(item_id, target_enum, actor, args.comment)
+            except ValueError as exc:
+                _emit_line(f"Error: {exc}", err=True)
+                sys.exit(1)
+
+            updated = store.get_triage_item(item_id)
+            if updated is None:
+                _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
+                sys.exit(1)
+            _render_triage_items(
+                [updated],
+                study_key=updated.study_key,
+                mask_phi=bool(getattr(args, "mask_phi", True)),
+                resolved_format=resolved_format,
+                no_interactive=bool(getattr(args, "no_interactive", False)),
+                store=store,
+            )
 
     t_resolve_parser.set_defaults(func=_dispatch_triage_resolve)
 
@@ -3293,37 +3525,305 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     )
     add_no_interactive(t_history_parser)
     add_output_format(t_history_parser)
+    add_simulation_arg(t_history_parser)
 
     def _dispatch_triage_history(args: argparse.Namespace) -> None:
         item_id = _resolve_hybrid_item_id(t_history_parser, args)
         resolved_format = resolve_output_format(getattr(args, "output_format", None))
-        store = _open_triage_store(getattr(args, "db_path", None))
-        item = store.get_triage_item(item_id)
-        if item is None:
-            _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
-            sys.exit(1)
+        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+            store = _open_triage_store(getattr(args, "db_path", None))
+            item = store.get_triage_item(item_id)
+            if item is None:
+                _emit_line(f"Error: Unknown triage item: {item_id}", err=True)
+                sys.exit(1)
 
-        masked_item = _mask_triage_items_for_cli(
-            [item],
-            study_key=item.study_key,
-            mask_phi=bool(getattr(args, "mask_phi", True)),
-            store=store,
-        )[0]
-        history_entries = list(getattr(masked_item, "history", []))
-        if resolved_format == "json":
-            emit_json(history_entries, "triage_history")
-            return
-        display_list(
-            history_entries,
-            "triage history entries",
-            empty_msg=f"No transition history recorded for '{item_id}'.",
-            fields=["transition_id", "from_status", "to_status", "user_id", "comment", "timestamp"],
-            output_format=resolved_format,
-            details=history_entries,
-            interactive=False if getattr(args, "no_interactive", False) else None,
-        )
+            masked_item = _mask_triage_items_for_cli(
+                [item],
+                study_key=item.study_key,
+                mask_phi=bool(getattr(args, "mask_phi", True)),
+                store=store,
+            )[0]
+            history_entries = list(getattr(masked_item, "history", []))
+            if resolved_format == "json":
+                emit_json(history_entries, "triage_history")
+                return
+            display_list(
+                history_entries,
+                "triage history entries",
+                empty_msg=f"No transition history recorded for '{item_id}'.",
+                fields=[
+                    "transition_id",
+                    "from_status",
+                    "to_status",
+                    "user_id",
+                    "comment",
+                    "timestamp",
+                ],
+                output_format=resolved_format,
+                details=history_entries,
+                interactive=False if getattr(args, "no_interactive", False) else None,
+            )
 
     t_history_parser.set_defaults(func=_dispatch_triage_history)
+
+
+def _get_dossier_field(item: Any, *keys: str) -> Any:
+    """Safely read the first non-None field from a mapping or model object."""
+    if isinstance(item, Mapping):
+        for key in keys:
+            if key in item and item[key] is not None:
+                return item[key]
+        return None
+    for key in keys:
+        val = getattr(item, key, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_dossier_sequence(container: Any, *keys: str) -> list[Any]:
+    """Safely extract a list of Visit, Record, or Query items from a dossier object."""
+    raw = _get_dossier_field(container, *keys)
+    if raw is None or isinstance(raw, (str, bytes, Mapping)):
+        return []
+    try:
+        return list(raw)
+    except TypeError:
+        return []
+
+
+def _extract_record_variables(raw_data: Any) -> dict[str, Any]:
+    """Normalize a Record's variable mapping into a plain dict."""
+    if isinstance(raw_data, Mapping):
+        return {str(k): v for k, v in raw_data.items()}
+    root = getattr(raw_data, "root", None)
+    if isinstance(root, Mapping):
+        return {str(k): v for k, v in root.items()}
+    return {}
+
+
+def _format_record_variables_summary(variables: Mapping[str, Any]) -> str | None:
+    """Format non-empty Record variables into a concise inline summary string."""
+    pairs = [
+        f"{key}={val}" for key, val in sorted(variables.items()) if val is not None and val != ""
+    ]
+    return ", ".join(pairs) if pairs else None
+
+
+def _build_subject_dossier_views(
+    masked_data: Any,
+    subject_key: str,
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Build Subject, Visit, Record, and Query table rows and formatted interactive cards."""
+    subj: Any
+    if isinstance(masked_data, Mapping):
+        subj_obj = masked_data.get("subject_details", masked_data.get("subjectDetails"))
+        subj = subj_obj if isinstance(subj_obj, Mapping) else masked_data
+    else:
+        subj = getattr(masked_data, "subject_details", None)
+
+    visits = _extract_dossier_sequence(masked_data, "visits")
+    records = _extract_dossier_sequence(masked_data, "records")
+    queries = _extract_dossier_sequence(masked_data, "queries")
+
+    raw_keywords = _extract_dossier_sequence(subj, "keywords") if subj is not None else []
+    keywords_str = ", ".join(
+        str(_get_dossier_field(k, "keyword_name", "keywordName") or k) for k in raw_keywords
+    )
+
+    resolved_subject_key = (
+        _get_dossier_field(subj, "subject_key", "subjectKey") if subj is not None else None
+    ) or subject_key
+    subject_status = (
+        _get_dossier_field(subj, "subject_status", "subjectStatus") if subj is not None else None
+    )
+    site_name = _get_dossier_field(subj, "site_name", "siteName") if subj is not None else None
+    enrollment_date = (
+        _get_dossier_field(subj, "enrollment_start_date", "enrollmentStartDate")
+        if subj is not None
+        else None
+    )
+
+    summary_row: dict[str, Any] = {
+        "subject_key": resolved_subject_key,
+        "status": subject_status,
+        "site": site_name,
+        "enrollment_date": enrollment_date,
+        "visits": len(visits),
+        "records": len(records),
+        "queries": len(queries),
+        "keywords": keywords_str or None,
+    }
+
+    subject_card: dict[str, Any] = {
+        "section": "Subject",
+        "subject_key": resolved_subject_key,
+        "status": subject_status,
+        "site": site_name,
+        "enrollment_date": enrollment_date,
+        "keywords": keywords_str or None,
+        "visits": len(visits),
+        "records": len(records),
+        "queries": len(queries),
+    }
+
+    dossier_rows: list[dict[str, Any]] = [
+        {
+            "section": "Subject",
+            "key": resolved_subject_key,
+            "summary": site_name or "-",
+            "status": subject_status,
+            "date": enrollment_date,
+        }
+    ]
+    dossier_cards: list[dict[str, Any]] = [subject_card]
+
+    visit_rows: list[dict[str, Any]] = []
+    for visit in visits:
+        visit_id = _get_dossier_field(visit, "visit_id", "visitId")
+        interval = _get_dossier_field(visit, "interval_name", "intervalName")
+        visit_date = _get_dossier_field(visit, "visit_date", "visitDate")
+        start_date = _get_dossier_field(visit, "start_date", "startDate")
+        end_date = _get_dossier_field(visit, "end_date", "endDate")
+        due_date = _get_dossier_field(visit, "due_date", "dueDate")
+        visit_row = {
+            "visit_id": visit_id,
+            "interval": interval,
+            "visit_date": visit_date,
+            "start_date": start_date,
+            "end_date": end_date,
+            "due_date": due_date,
+        }
+        visit_rows.append(visit_row)
+        dossier_rows.append(
+            {
+                "section": "Visit",
+                "key": visit_id,
+                "summary": interval or "-",
+                "status": "Scheduled",
+                "date": visit_date or start_date,
+            }
+        )
+        dossier_cards.append({"section": "Visit", **visit_row})
+
+    record_rows: list[dict[str, Any]] = []
+    for record in records:
+        record_id = _get_dossier_field(record, "record_id", "recordId")
+        record_oid = _get_dossier_field(record, "record_oid", "recordOid")
+        form_key = _get_dossier_field(record, "form_key", "formKey")
+        rec_status = _get_dossier_field(record, "record_status", "recordStatus")
+        visit_id = _get_dossier_field(record, "visit_id", "visitId")
+        rec_type = _get_dossier_field(record, "record_type", "recordType")
+        date_created = _get_dossier_field(record, "date_created", "dateCreated")
+        date_modified = _get_dossier_field(record, "date_modified", "dateModified")
+        raw_vars = _get_dossier_field(record, "record_data", "recordData")
+        variables = _extract_record_variables(raw_vars)
+        record_rows.append(
+            {
+                "record_id": record_id,
+                "form_key": form_key,
+                "status": rec_status,
+                "visit_id": visit_id,
+                "date_created": date_created,
+                "variables": _format_record_variables_summary(variables),
+            }
+        )
+        dossier_rows.append(
+            {
+                "section": "Record",
+                "key": record_id,
+                "summary": form_key or "-",
+                "status": rec_status,
+                "date": date_created,
+            }
+        )
+        dossier_cards.append(
+            {
+                "section": "Record",
+                "record_id": record_id,
+                "record_oid": record_oid,
+                "form_key": form_key,
+                "record_status": rec_status,
+                "visit_id": visit_id,
+                "record_type": rec_type,
+                "date_created": date_created,
+                "date_modified": date_modified,
+                "record_data": variables,
+            }
+        )
+
+    query_rows: list[dict[str, Any]] = []
+    for query in queries:
+        query_id = _get_dossier_field(query, "annotation_id", "annotationId")
+        record_id = _get_dossier_field(query, "record_id", "recordId")
+        variable = _get_dossier_field(query, "variable")
+        query_type = _get_dossier_field(query, "type")
+        description = _get_dossier_field(query, "description")
+        raw_comments = _extract_dossier_sequence(query, "query_comments", "queryComments")
+        formatted_comments: list[dict[str, Any]] = []
+        for comment in raw_comments:
+            formatted_comments.append(
+                {
+                    "user": _get_dossier_field(comment, "user"),
+                    "date": _get_dossier_field(comment, "date"),
+                    "comment": _get_dossier_field(comment, "comment"),
+                    "closed": _get_dossier_field(comment, "closed"),
+                }
+            )
+        query_status = _get_dossier_field(query, "status")
+        if query_status is None and raw_comments:
+            last_comment = raw_comments[-1]
+            query_status = _get_dossier_field(last_comment, "annotation_status", "annotationStatus")
+            if query_status is None:
+                is_closed = _get_dossier_field(last_comment, "closed")
+                query_status = "Closed" if is_closed else "Open"
+        latest_comment = formatted_comments[-1]["comment"] if formatted_comments else None
+        latest_date = (
+            formatted_comments[-1]["date"]
+            if formatted_comments
+            else _get_dossier_field(query, "date_created", "dateCreated")
+        )
+        query_rows.append(
+            {
+                "query_id": query_id,
+                "record_id": record_id,
+                "variable": variable,
+                "type": query_type,
+                "status": query_status,
+                "description": description,
+                "latest_comment": latest_comment,
+            }
+        )
+        dossier_rows.append(
+            {
+                "section": "Query",
+                "key": query_id,
+                "summary": description or variable or "-",
+                "status": query_status,
+                "date": latest_date,
+            }
+        )
+        dossier_cards.append(
+            {
+                "section": "Query",
+                "query_id": query_id,
+                "record_id": record_id,
+                "variable": variable,
+                "type": query_type,
+                "status": query_status,
+                "description": description,
+                "comments": formatted_comments,
+            }
+        )
+
+    return summary_row, visit_rows, record_rows, query_rows, dossier_rows, dossier_cards
 
 
 def setup_subject_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
@@ -3396,51 +3896,53 @@ def setup_subject_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             emit_json([masked_data], "subject_data")
             return
 
-        if isinstance(masked_data, Mapping):
-            subj_dict = masked_data.get("subject_details", masked_data.get("subjectDetails"))
-            subj_map = subj_dict if isinstance(subj_dict, Mapping) else masked_data
-            raw_keywords = subj_map.get("keywords") or []
-            keywords_str = ", ".join(
-                str(
-                    k.get("keyword_name", k)
-                    if isinstance(k, Mapping)
-                    else getattr(k, "keyword_name", k)
-                )
-                for k in raw_keywords
+        (
+            summary_row,
+            visit_rows,
+            record_rows,
+            query_rows,
+            dossier_rows,
+            dossier_cards,
+        ) = _build_subject_dossier_views(masked_data, subject_key)
+
+        if not no_interactive and _spi_cli.is_interactive_terminal():
+            display_list(
+                dossier_rows,
+                "subject data",
+                details=dossier_cards,
+                interactive=True,
+                output_format=resolved_format,
             )
-            view_row = {
-                "subject_key": subj_map.get("subject_key", subj_map.get("subjectKey"))
-                or subject_key,
-                "status": subj_map.get("subject_status", subj_map.get("subjectStatus")),
-                "site": subj_map.get("site_name", subj_map.get("siteName")),
-                "enrollment_date": subj_map.get(
-                    "enrollment_start_date", subj_map.get("enrollmentStartDate")
-                ),
-                "visits": len(masked_data.get("visits") or []),
-                "records": len(masked_data.get("records") or []),
-                "queries": len(masked_data.get("queries") or []),
-                "keywords": keywords_str or None,
-            }
-        else:
-            subj = masked_data.subject_details
-            raw_keywords = getattr(subj, "keywords", None) or []
-            keywords_str = ", ".join(str(getattr(k, "keyword_name", k)) for k in raw_keywords)
-            view_row = {
-                "subject_key": getattr(subj, "subject_key", None) or subject_key,
-                "status": getattr(subj, "subject_status", None),
-                "site": getattr(subj, "site_name", None),
-                "enrollment_date": getattr(subj, "enrollment_start_date", None),
-                "visits": len(masked_data.visits),
-                "records": len(masked_data.records),
-                "queries": len(masked_data.queries),
-                "keywords": keywords_str or None,
-            }
+            return
 
         display_list(
-            [view_row],
+            [summary_row],
             "subject data",
-            details=[masked_data],
-            interactive=False if no_interactive else None,
+            interactive=False,
+            output_format=resolved_format,
+        )
+        write_stdout("")
+        display_list(
+            visit_rows,
+            "visits",
+            empty_msg="No Visits found.",
+            interactive=False,
+            output_format=resolved_format,
+        )
+        write_stdout("")
+        display_list(
+            record_rows,
+            "records",
+            empty_msg="No Records found.",
+            interactive=False,
+            output_format=resolved_format,
+        )
+        write_stdout("")
+        display_list(
+            query_rows,
+            "queries",
+            empty_msg="No Queries found.",
+            interactive=False,
             output_format=resolved_format,
         )
 

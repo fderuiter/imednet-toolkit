@@ -101,12 +101,12 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         filter_dest="record_filter",
         include_record_data_filter=True,
     )
-    add_output_format(list_parser)
+    add_output_format(list_parser, allow_csv=True)
     add_simulation_arg(list_parser)
 
     def _validate_records_output(output: str | None, output_format: str) -> None:
-        if output and output_format == "json":
-            print_error("Choose --format json for stdout or --output for a file.")
+        if output and output_format in {"json", "csv"}:
+            print_error(f"Choose --format {output_format} for stdout or --output for a file.")
             sys.exit(1)
         if output is not None and resolve_records_export_target(output, "records") is None:
             print_error(
@@ -135,7 +135,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         mask_phi: bool = True,
         _prepared_query: tuple[dict[str, Any], int | None] | None = None,
     ) -> None:
-        resolved_format = resolve_output_format(output_format)
+        resolved_format = resolve_output_format(output_format, allow_csv=True)
         if _prepared_query is None:
             _validate_records_output(output, resolved_format)
             req_kwargs, effective_limit = prepare_list_query(
@@ -183,8 +183,8 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             sdk=sdk,
             custom_phi_fields=custom_phi_fields,
         )
-        if resolved_format == "json":
-            display_list(records, "records", output_format="json")
+        if resolved_format in {"json", "csv"}:
+            display_list(records, "records", output_format=resolved_format, mask_phi=mask_phi)
         else:
             view_models = [_record_view_model(r) for r in records]
 
@@ -216,7 +216,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         assert study_key is not None
         validate_cli_path_segment(study_key, name="study_key")
         no_interactive = getattr(args, "no_interactive", False)
-        resolved_format = resolve_output_format(args.output_format)
+        resolved_format = resolve_output_format(args.output_format, allow_csv=True)
         _validate_records_output(args.output, resolved_format)
         prepared = prepare_list_query(
             filter_args=args.record_filter,

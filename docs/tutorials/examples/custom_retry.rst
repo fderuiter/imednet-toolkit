@@ -12,9 +12,8 @@ Environment variables
 
 .. code-block:: bash
 
-   export IMEDNET_API_KEY
-   export IMEDNET_SECURITY_KEY
-
+   export IMEDNET_API_KEY="your_api_key"
+   export IMEDNET_SECURITY_KEY="your_security_key"
 Description
 -----------
 
