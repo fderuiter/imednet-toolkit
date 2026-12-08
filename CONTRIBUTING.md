@@ -204,15 +204,19 @@ has an independent version and changelog:
 
 **PyPI publishing** — the `Release` workflow in `.github/workflows/release.yml` contains publish jobs
 (`publish`).
-Publishing is triggered either by package tags or by the release commit pushed to `main`
-(`chore: release main`). Jobs use `skip-existing` so repeated runs are idempotent.
+Automated publishing runs once from the merged release commit pushed to `main`
+(`chore: release main`), where `scripts/release_plan.py` resolves all version-bumped workspace
+packages for a single serialized run. Manual recovery is supported via `workflow_dispatch` on
+`main` or a release tag ref. Jobs use `skip-existing` so repeated runs are idempotent.
 
 ```
-imednet-v* tag or release commit                  → publish (core)              → uploads imednet to PyPI
-imednet-workflows-v* tag or release commit        → publish (plugins-workflows) → uploads imednet-workflows to PyPI
-apache-airflow-*-v* tag or release commit         → publish (providers-airflow) → uploads apache-airflow-providers-imednet to PyPI
-imednet-plugins-sinks-v* tag or release commit    → publish (plugins-sinks)     → uploads imednet-plugins-sinks to PyPI
-imednet-tui-v* tag or release commit              → publish (plugins-tui)       → uploads imednet-tui to PyPI
+chore: release main commit (or manual workflow_dispatch)
+  → scripts/release_plan.py resolves bumped packages:
+      core               → publish (core)              → uploads imednet to PyPI
+      plugins-workflows  → publish (plugins-workflows) → uploads imednet-workflows to PyPI
+      providers-airflow  → publish (providers-airflow) → uploads apache-airflow-providers-imednet to PyPI
+      plugins-sinks      → publish (plugins-sinks)     → uploads imednet-plugins-sinks to PyPI
+      plugins-tui        → publish (plugins-tui)       → uploads imednet-tui to PyPI
 ```
 
 Publishing uses PyPI Trusted Publishers (OIDC) via `pypa/gh-action-pypi-publish`. No API token
@@ -235,11 +239,11 @@ Changelogs and release notes per package are available on
 [GitHub Releases](https://github.com/fderuiter/imednet-toolkit/releases).
 
 Configuration requirements:
-- Automated Release PR creation, lockfile commits, and tag-triggered workflows in
+- Automated Release PR creation, lockfile commits, and GitHub Release creation in
   `.github/workflows/release-please.yml` require a repository-scoped GitHub App (granted
   `Contents`, `Issues`, and `Pull requests` read/write permissions on `imednet-toolkit`) with
   `RELEASE_PLEASE_APP_ID` and `RELEASE_PLEASE_PRIVATE_KEY` configured as repository secrets so
-  `pull_request` CI checks and package tag releases start automatically:
+  `pull_request` CI checks run automatically and package tags/GitHub Releases are created on merge:
   ```bash
   bash scripts/wizards/setup-release-please-app.sh
   ```
