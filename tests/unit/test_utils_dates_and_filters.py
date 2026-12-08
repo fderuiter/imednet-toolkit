@@ -894,3 +894,93 @@ def test_attribute_date_compilation_utc_and_visit_schedule() -> None:
         )
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         compile_raw_filter_expression("visitDate==2026-01-10T14:30:00Z", model=Visit)
+
+
+def test_parse_filter_expressions_rejects_mixed_or_status_filters() -> None:
+    """Requirement 4: parse_filter_expressions rejects OR expressions mixing client-side status and upstream fields."""
+    from imednet.models.queries import Query
+    from imednet.utils.filters import parse_filter_expressions
+
+    # Pure client-side OR status filter succeeds
+    pure_status = parse_filter_expressions(["status==OPEN,status==ANSWERED"], model=Query)
+    assert pure_status == {"filter": "status==OPEN,status==ANSWERED"}
+
+    # Conjunction (AND ';') combining status and upstream fields remains supported for split_query_filters
+    and_combined = parse_filter_expressions(["status==OPEN", "variable==V_AGE"], model=Query)
+    assert and_combined == {"status": ("==", "OPEN"), "variable": ("==", "V_AGE")}
+    and_semicolon = parse_filter_expressions(["status==OPEN;variable==V_AGE"], model=Query)
+    assert and_semicolon == {"status": ("==", "OPEN"), "variable": ("==", "V_AGE")}
+
+    # Disjunction (OR ',') mixing client-side status with upstream attributes fails during preflight
+    with pytest.raises(
+        ValueError,
+        match="Cannot combine client-side 'status' filter with upstream attributes in an OR",
+    ):
+        parse_filter_expressions(["status==OPEN,variable==V_AGE"], model=Query)
+
+
+def test_parse_revision_timestamp_utc_and_local_bounds_support_mm_dd_yyyy() -> None:
+    """parse_revision_timestamp_utc and matches_revision_date_bounds normalize MM-DD-YYYY timestamps to UTC."""
+    from imednet.models.record_revisions import RecordRevision
+    from imednet.spi.utils import matches_revision_date_bounds, parse_revision_timestamp_utc
+    from imednet.utils._revision_filters import split_revision_date_bounds
+
+    assert parse_revision_timestamp_utc("01-15-2026 18:10:00") == datetime(
+        2026, 1, 15, 18, 10, 0, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc("01-15-2026T08:30:00-06:00") == datetime(
+        2026, 1, 15, 14, 30, 0, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc("01/15/2026 9:05:12.250000-0600") == datetime(
+        2026, 1, 15, 15, 5, 12, 250000, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc("01-15-2026") == datetime(
+        2026, 1, 15, 0, 0, 0, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc("2026-01-15 9:05:12Z") == datetime(
+        2026, 1, 15, 9, 5, 12, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc("2026/01/15 9:05:12-0600") == datetime(
+        2026, 1, 15, 15, 5, 12, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc(datetime(2026, 1, 15, 10, 0, 0)) == datetime(
+        2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc
+    )
+    assert parse_revision_timestamp_utc(date(2026, 1, 15)) == datetime(
+        2026, 1, 15, 0, 0, 0, tzinfo=timezone.utc
+    )
+    for invalid_raw in (
+        "13-15-2026 10:00:00",
+        "02-30-2026 10:00:00",
+        "2026-01-15 25:00:00Z",
+        "2026/02/30 10:00:00",
+        "not-a-date",
+        "   ",
+        12345,
+        True,
+        False,
+        None,
+    ):
+        assert parse_revision_timestamp_utc(invalid_raw) is None
+
+    _, local_bounds = split_revision_date_bounds(
+        {},
+        start_date="2026-01-10",
+        end_date="2026-01-20",
+    )
+    in_window = RecordRevision(
+        studyKey="STUDY",
+        recordId=101,
+        recordRevision=1,
+        dataRevision=1,
+        dateCreated="01-15-2026 18:10:00",
+    )
+    out_of_window = RecordRevision(
+        studyKey="STUDY",
+        recordId=101,
+        recordRevision=2,
+        dataRevision=2,
+        dateCreated="01-25-2026 08:00:00",
+    )
+    assert matches_revision_date_bounds(in_window, local_bounds) is True
+    assert matches_revision_date_bounds(out_of_window, local_bounds) is False

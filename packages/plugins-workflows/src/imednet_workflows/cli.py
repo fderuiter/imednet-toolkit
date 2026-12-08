@@ -15,6 +15,7 @@ import io
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from importlib import import_module
@@ -2444,24 +2445,38 @@ def _resolve_validated_study_key(
     return study_key
 
 
+def _validate_cli_query_scalar(value: Any, *, name: str) -> None:
+    """Validate a non-path CLI scalar (e.g., item_id, subject_key, site_key) for non-blank and control-char safety."""
+    if value is None or isinstance(value, bool):
+        print_error(f"Error: Invalid {name}: value must not be empty.")
+        sys.exit(1)
+    raw = value if isinstance(value, str) else str(value)
+    if not raw or not raw.strip():
+        print_error(f"Error: Invalid {name}: value must not be empty.")
+        sys.exit(1)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cc" for ch in raw):
+        print_error(f"Error: Invalid {name}: control characters are not allowed.")
+        sys.exit(1)
+
+
 def _resolve_hybrid_item_id(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
 ) -> str:
-    """Resolve hybrid positional/flag ``item_id`` and validate path segment safety."""
+    """Resolve hybrid positional/flag ``item_id`` and validate non-blank scalar safety."""
     flag_val = getattr(args, "item_id_flag", None)
     pos_val = getattr(args, "item_id", None)
     for raw in (flag_val, pos_val):
         if isinstance(raw, str) and not raw.strip():
-            validate_cli_path_segment(raw, name="item_id")
+            _validate_cli_query_scalar(raw, name="item_id")
     if flag_val is not None and pos_val is not None and flag_val != pos_val:
         parser.error(
             f"conflicting values provided for item_id: '{flag_val}' (flag) and '{pos_val}' (positional)"
         )
     resolved = flag_val if flag_val is not None else pos_val
-    if not resolved:
+    if resolved is None:
         parser.error("the following arguments are required: item_id")
-    validate_cli_path_segment(resolved, name="item_id")
+    _validate_cli_query_scalar(resolved, name="item_id")
     return str(resolved)
 
 
@@ -2478,7 +2493,7 @@ def _open_triage_store(db_path: str | None, *, sdk: Any = None) -> Any:
     store_cls = _resolve_attr("TriageStore")
     try:
         if db_path is not None:
-            return store_cls(db_path)
+            return store_cls(db_path, sdk=sdk) if sdk is not None else store_cls(db_path)
         if sdk is not None:
             return store_cls(sdk=sdk)
         return store_cls()
@@ -2739,9 +2754,9 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
     def _dispatch_queries_list(args: argparse.Namespace) -> None:
         study_key = _resolve_validated_study_key(q_list_parser, args)
         if args.subject_key is not None:
-            validate_cli_path_segment(args.subject_key, name="subject_key")
+            _validate_cli_query_scalar(args.subject_key, name="subject_key")
         if args.site_key is not None:
-            validate_cli_path_segment(args.site_key, name="site_key")
+            _validate_cli_query_scalar(args.site_key, name="site_key")
         parsed_filters = parse_filter_args(
             args.filter_args,
             model=Query,
@@ -3109,7 +3124,7 @@ def _setup_query_and_triage_parsers(sub: argparse._SubParsersAction[Any]) -> Non
                 )
             resolved_assignee = flag_assignee if flag_assignee is not None else pos_second
 
-        validate_cli_path_segment(resolved_item_id, name="item_id")
+        _validate_cli_query_scalar(resolved_item_id, name="item_id")
         if resolved_assignee is None:
             t_assign_parser.error("the following arguments are required: assignee")
         cleaned_assignee = str(resolved_assignee).strip()
