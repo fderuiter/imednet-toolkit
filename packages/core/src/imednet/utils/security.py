@@ -106,6 +106,7 @@ class SensitivityRegistry:
         self._collapsed_sensitive = {k.replace("_", "") for k in self._sensitive_keys}
         self._collapsed_exempt = {k.replace("_", "") for k in self._exempt_keys}
         self._key_cache: dict[str, bool] = {}
+        self._exempt_cache: dict[str, bool] = {}
 
     def _sync_collapsed_sets(self) -> None:
         """Resynchronize collapsed key sets if underlying sets were mutated directly."""
@@ -117,6 +118,7 @@ class SensitivityRegistry:
             self._exempt_snapshot = frozenset(self._exempt_keys)
             self._collapsed_exempt = {k.replace("_", "") for k in self._exempt_keys}
             self._key_cache.clear()
+            self._exempt_cache.clear()
 
     def add_sensitive_key(self, key: Any) -> None:
         """Add a key to the sensitive list if it is not exempted."""
@@ -154,6 +156,7 @@ class SensitivityRegistry:
             self._collapsed_exempt.add(norm_key.replace("_", ""))
             self._exempt_snapshot = frozenset(self._exempt_keys)
             self._key_cache.clear()
+            self._exempt_cache.clear()
 
     def remove_exempt_key(self, key: Any) -> None:
         """Remove a key from the exemption list."""
@@ -168,14 +171,27 @@ class SensitivityRegistry:
         self._collapsed_exempt.discard(collapsed)
         self._exempt_snapshot = frozenset(self._exempt_keys)
         self._key_cache.clear()
+        self._exempt_cache.clear()
 
     def is_exempt(self, key: Any) -> bool:
         """Check if a key is explicitly exempted from PHI masking."""
         self._sync_collapsed_sets()
+        if key.__class__ is str:
+            cached = self._exempt_cache.get(key)
+            if cached is not None:
+                return cached
         norm_key = _normalize_key(key)
         if not norm_key:
-            return False
-        return norm_key in self._exempt_keys or norm_key.replace("_", "") in self._collapsed_exempt
+            res = False
+        else:
+            res = (
+                norm_key in self._exempt_keys or norm_key.replace("_", "") in self._collapsed_exempt
+            )
+        if key.__class__ is str:
+            if len(self._exempt_cache) >= 8192:
+                self._exempt_cache.clear()
+            self._exempt_cache[key] = res
+        return res
 
     def is_sensitive(self, key: Any) -> bool:
         """Check if a key is considered sensitive and not exempted."""

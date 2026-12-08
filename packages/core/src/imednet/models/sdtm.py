@@ -880,19 +880,26 @@ def _match_known_sdtm_domain(text: str | None) -> str:
     return ""
 
 
-def resolve_sdtm_domain(domain: str | None, *, fallback: str = "AE") -> str:
-    """Canonicalize an SDTM domain code or form/domain alias (e.g. 'PD' -> 'DV')."""
-    if not domain or not isinstance(domain, str) or not domain.strip():
-        return fallback
+@functools.lru_cache(maxsize=1024)
+def _resolve_sdtm_domain_str(domain: str) -> str:
+    if not domain.strip():
+        return ""
     known = _match_known_sdtm_domain(domain)
     if known:
         return known
     upper = domain.strip().upper()
     compact = _SDTM_DOMAIN_NON_ALNUM_RE.sub("", upper)
     if not compact:
+        return ""
+    return compact.lstrip("0123456789")
+
+
+def resolve_sdtm_domain(domain: str | None, *, fallback: str = "AE") -> str:
+    """Canonicalize an SDTM domain code or form/domain alias (e.g. 'PD' -> 'DV')."""
+    if not domain or not isinstance(domain, str):
         return fallback
-    sanitized = compact.lstrip("0123456789")
-    return sanitized if sanitized else fallback
+    resolved = _resolve_sdtm_domain_str(domain)
+    return resolved if resolved else fallback
 
 
 def _extract_study_config_form_domains(
