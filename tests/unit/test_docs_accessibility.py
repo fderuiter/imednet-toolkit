@@ -185,6 +185,46 @@ def test_code_block_keyboard_accessibility() -> None:
 
 
 @pytest.mark.unit
+def test_copy_helper_aria_label_and_css_parity() -> None:
+    """Verify shared copy helper exports, aria-label syncing, and CSS reduced-motion/high-contrast parity."""
+    css_content = (REPO_ROOT / "docs/_static/custom.css").read_text(encoding="utf-8")
+    code_blocks_js = (REPO_ROOT / "docs/_static/code_blocks.js").read_text(encoding="utf-8")
+    showcase_js = (REPO_ROOT / "docs/_static/showcase.js").read_text(encoding="utf-8")
+
+    # 1. Shared copy helper in code_blocks.js (globalThis purity, no window.) and delegation in showcase.js
+    assert "window." not in code_blocks_js
+    assert "globalThis.__imednetBindCopyButton = bindCopyButton;" in code_blocks_js
+    assert 'btn.setAttribute("aria-label", tempLabel + " - " + baselineAriaLabel)' in code_blocks_js
+    assert 'btn.setAttribute("aria-label", baselineAriaLabel)' in code_blocks_js
+    assert "globalThis.__imednetBindCopyButton" in showcase_js
+
+    # 2. Reduced-motion selector list includes .hero-copy-btn, .diataxis-card, and .diataxis-card:hover
+    rm_block = re.search(
+        r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([^}]*transition:\s*none\s*!important;[^}]*)\}",
+        css_content,
+    )
+    assert rm_block is not None
+    rm_text = rm_block.group(1)
+    assert ".hero-copy-btn" in rm_text
+    assert ".diataxis-card," in rm_text
+    assert ".diataxis-card:hover" in rm_text
+
+    # 3. prefers-contrast: more override block appears after .hero-copy-btn base rules
+    hero_base_pos = css_content.index(".hero-copy-btn {")
+    hero_hc_match = re.search(
+        r"@media\s*\(prefers-contrast:\s*more\)\s*\{\s*\.hero-copy-btn\s*\{[^}]*border:\s*2px\s+solid\s+currentColor;[^}]*\}\s*\.hero-copy-btn:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--color-brand-primary\);[^}]*\}\s*\}",
+        css_content[hero_base_pos:],
+    )
+    assert hero_hc_match is not None, (
+        "Expected @media (prefers-contrast: more) override for .hero-copy-btn after base rules"
+    )
+
+    # 4. Existing @media (forced-colors: active) rules for .hero-copy-btn and .diataxis-card remain intact
+    assert "border: 1px solid ButtonText !important;" in css_content
+    assert "outline: 2px solid Highlight !important;" in css_content
+
+
+@pytest.mark.unit
 def test_navigation_keyboard_css_and_controller_contracts() -> None:
     """Verify conf.py, custom.css, and navigation.js contracts for switches, drawers, and modindex."""
     from docs import conf as docs_conf
@@ -4399,6 +4439,34 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                             f"{badge_name} contrast {ratio_val:.2f}:1 < 7.0:1"
                         )
 
+                    idx_page.locator(".hero-copy-btn").focus()
+                    idx_page.keyboard.press("Shift")
+                    hero_hc = idx_page.evaluate(
+                        """() => {
+                            const btn = document.querySelector('.hero-copy-btn');
+                            const cs = getComputedStyle(btn);
+                            return {
+                                borderTopWidth: cs.borderTopWidth,
+                                borderRightWidth: cs.borderRightWidth,
+                                borderBottomWidth: cs.borderBottomWidth,
+                                borderLeftWidth: cs.borderLeftWidth,
+                                focusVisible: btn.matches(':focus-visible'),
+                                outlineWidth: cs.outlineWidth,
+                                outlineStyle: cs.outlineStyle
+                            };
+                        }"""
+                    )
+                    assert hero_hc["borderTopWidth"] == "2px", (
+                        f"Expected 2px borderTopWidth on .hero-copy-btn under prefers-contrast: more "
+                        f"(scheme={color_scheme}, theme={theme}), got {hero_hc}"
+                    )
+                    assert hero_hc["borderRightWidth"] == "2px"
+                    assert hero_hc["borderBottomWidth"] == "2px"
+                    assert hero_hc["borderLeftWidth"] == "2px"
+                    assert hero_hc["focusVisible"] is True
+                    assert hero_hc["outlineWidth"] == "2px"
+                    assert hero_hc["outlineStyle"] == "solid"
+
                 idx_page.emulate_media(contrast="no-preference", color_scheme="light")
                 idx_page.evaluate("document.body.setAttribute('data-theme', 'light')")
 
@@ -4427,15 +4495,19 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         roleCard: getComputedStyle(document.querySelector('.role-card')).transitionDuration,
                         personaTab: getComputedStyle(document.getElementById('tab-integration')).transitionDuration,
                         modePillBtn: getComputedStyle(document.getElementById('cdm-mode-sdk')).transitionDuration,
-                        copyBtn: getComputedStyle(document.getElementById('ie-copy-btn')).transitionDuration
+                        copyBtn: getComputedStyle(document.getElementById('ie-copy-btn')).transitionDuration,
+                        heroCopyBtn: getComputedStyle(document.querySelector('.hero-copy-btn')).transitionDuration,
+                        diataxisCards: Array.from(document.querySelectorAll('.diataxis-card')).map(
+                            (card) => getComputedStyle(card).transitionDuration
+                        )
                     })"""
                 )
-                assert rm_transitions == {
-                    "roleCard": "0s",
-                    "personaTab": "0s",
-                    "modePillBtn": "0s",
-                    "copyBtn": "0s",
-                }
+                assert rm_transitions["roleCard"] == "0s"
+                assert rm_transitions["personaTab"] == "0s"
+                assert rm_transitions["modePillBtn"] == "0s"
+                assert rm_transitions["copyBtn"] == "0s"
+                assert rm_transitions["heroCopyBtn"] == "0s"
+                assert rm_transitions["diataxisCards"] == ["0s", "0s", "0s", "0s"]
                 idx_page.evaluate("globalThis.scrollTo({ top: 0, behavior: 'auto' })")
                 cdm_launch_btn = idx_page.locator(
                     '.role-card-launch-btn[data-persona-target="panel-datamanager"]'
@@ -4822,6 +4894,249 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
                 assert "Copy JSON failed" in missing_clip_badge
                 assert "Clipboard unavailable" in missing_clip_badge
+
+                # 4e-2. WCAG 2.2 SC 2.5.3 Label in Name: synced aria-label across all 7 copy buttons
+                #       during success, failure (rejected & missing clipboard), rapid repeat clicks, and reset.
+                all_seven_copy_buttons = [
+                    (
+                        None,
+                        None,
+                        ".hero-copy-btn",
+                        ".hero-copy-status",
+                        "Copy",
+                        "Copy pip install commands",
+                        "Install commands copied to clipboard.",
+                        "Clipboard unavailable; select and copy manually.",
+                    ),
+                    (
+                        "#tab-integration",
+                        None,
+                        "#ie-snippet-copy-btn",
+                        "#ie-metric-badge",
+                        "Copy Code",
+                        "Copy Code — Copy scenario snippet",
+                        "Copy Code succeeded — Copied to clipboard.",
+                        "Copy Code failed — Clipboard unavailable",
+                    ),
+                    (
+                        "#tab-integration",
+                        "#ie-tab-json",
+                        "#ie-copy-btn",
+                        "#ie-metric-badge",
+                        "Copy JSON",
+                        "Copy JSON payload",
+                        "Copy JSON succeeded — Copied to clipboard.",
+                        "Copy JSON failed — Clipboard unavailable",
+                    ),
+                    (
+                        "#tab-datamanager",
+                        None,
+                        "#cdm-snippet-copy-btn",
+                        "#cdm-metric-badge",
+                        "Copy Code",
+                        "Copy Code — Copy Data Dictionary scenario snippet",
+                        "Copy Code succeeded — Copied to clipboard.",
+                        "Copy Code failed — Clipboard unavailable",
+                    ),
+                    (
+                        "#tab-datamanager",
+                        "#cdm-tab-json",
+                        "#cdm-copy-btn",
+                        "#cdm-metric-badge",
+                        "Copy JSON",
+                        "Copy JSON — Copy schema JSON",
+                        "Copy JSON succeeded — Copied to clipboard.",
+                        "Copy JSON failed — Clipboard unavailable",
+                    ),
+                    (
+                        "#tab-auditor",
+                        None,
+                        "#aud-snippet-copy-btn",
+                        "#aud-metric-badge",
+                        "Copy Code",
+                        "Copy Code — Copy compliance audit scenario snippet",
+                        "Copy Code succeeded — Copied to clipboard.",
+                        "Copy Code failed — Clipboard unavailable",
+                    ),
+                    (
+                        "#tab-auditor",
+                        "#aud-tab-json",
+                        "#aud-copy-btn",
+                        "#aud-metric-badge",
+                        "Copy JSON",
+                        "Copy JSON — Copy audit JSON",
+                        "Copy JSON succeeded — Copied to clipboard.",
+                        "Copy JSON failed — Clipboard unavailable",
+                    ),
+                ]
+
+                # Wait for #aud-copy-btn to finish resetting from the missing-clipboard test above
+                idx_page.wait_for_function(
+                    "() => document.getElementById('aud-copy-btn').textContent === 'Copy JSON'",
+                    timeout=3000,
+                )
+
+                # Test resolved clipboard across all 7 copy buttons (including rapid repeat click on hero button)
+                idx_page.evaluate(
+                    """() => {
+                        Object.defineProperty(navigator, 'clipboard', {
+                            configurable: true,
+                            value: { writeText: () => Promise.resolve() }
+                        });
+                    }"""
+                )
+                for (
+                    persona_sel,
+                    subtab_sel,
+                    btn_sel,
+                    status_sel,
+                    base_text,
+                    base_aria,
+                    expected_ok_status,
+                    _expected_fail_status,
+                ) in all_seven_copy_buttons:
+                    if persona_sel:
+                        idx_page.locator(persona_sel).click()
+                    if subtab_sel:
+                        idx_page.locator(subtab_sel).click()
+                    btn_loc = idx_page.locator(btn_sel)
+                    btn_loc.click()
+                    idx_page.wait_for_function(
+                        f"() => document.querySelector({btn_sel!r}).textContent === 'Copied!'"
+                    )
+                    if btn_sel == ".hero-copy-btn":
+                        # Rapid repeat click must not duplicate "Copied! - " prefix
+                        btn_loc.click()
+                        idx_page.wait_for_timeout(50)
+                    copied_state = idx_page.evaluate(
+                        f"""() => {{
+                            const btn = document.querySelector({btn_sel!r});
+                            const st = document.querySelector({status_sel!r});
+                            return {{
+                                text: btn.textContent,
+                                ariaLabel: btn.getAttribute('aria-label'),
+                                statusText: st ? st.textContent : ''
+                            }};
+                        }}"""
+                    )
+                    assert copied_state["text"] == "Copied!"
+                    assert copied_state["ariaLabel"] == f"Copied! - {base_aria}"
+                    assert expected_ok_status in copied_state["statusText"]
+
+                # Wait for all 7 buttons (max 2000ms hero timer) to restore baseline text and aria-label
+                for (
+                    _persona_sel,
+                    _subtab_sel,
+                    btn_sel,
+                    _status_sel,
+                    base_text,
+                    base_aria,
+                    _expected_ok_status,
+                    _expected_fail_status,
+                ) in all_seven_copy_buttons:
+                    idx_page.wait_for_function(
+                        f"""() => {{
+                            const btn = document.querySelector({btn_sel!r});
+                            return btn.textContent === {base_text!r} &&
+                                btn.getAttribute('aria-label') === {base_aria!r};
+                        }}""",
+                        timeout=3500,
+                    )
+
+                # Test rejected clipboard across all 7 copy buttons
+                idx_page.evaluate(
+                    """() => {
+                        Object.defineProperty(navigator, 'clipboard', {
+                            configurable: true,
+                            value: {
+                                writeText: () => Promise.reject(
+                                    new DOMException('Write permission denied.', 'NotAllowedError')
+                                )
+                            }
+                        });
+                    }"""
+                )
+                for (
+                    persona_sel,
+                    subtab_sel,
+                    btn_sel,
+                    status_sel,
+                    base_text,
+                    base_aria,
+                    _expected_ok_status,
+                    expected_fail_status,
+                ) in all_seven_copy_buttons:
+                    if persona_sel:
+                        idx_page.locator(persona_sel).click()
+                    if subtab_sel:
+                        idx_page.locator(subtab_sel).click()
+                    idx_page.locator(btn_sel).click()
+                    idx_page.wait_for_function(
+                        f"() => document.querySelector({btn_sel!r}).textContent === 'Copy failed'"
+                    )
+                    failed_state = idx_page.evaluate(
+                        f"""() => {{
+                            const btn = document.querySelector({btn_sel!r});
+                            const st = document.querySelector({status_sel!r});
+                            return {{
+                                text: btn.textContent,
+                                ariaLabel: btn.getAttribute('aria-label'),
+                                statusText: st ? st.textContent : ''
+                            }};
+                        }}"""
+                    )
+                    assert failed_state["text"] == "Copy failed"
+                    assert failed_state["ariaLabel"] == f"Copy failed - {base_aria}"
+                    assert expected_fail_status in failed_state["statusText"]
+
+                for (
+                    _persona_sel,
+                    _subtab_sel,
+                    btn_sel,
+                    _status_sel,
+                    base_text,
+                    base_aria,
+                    _expected_ok_status,
+                    _expected_fail_status,
+                ) in all_seven_copy_buttons:
+                    idx_page.wait_for_function(
+                        f"""() => {{
+                            const btn = document.querySelector({btn_sel!r});
+                            return btn.textContent === {base_text!r} &&
+                                btn.getAttribute('aria-label') === {base_aria!r};
+                        }}""",
+                        timeout=3500,
+                    )
+
+                # Test missing clipboard API on .hero-copy-btn
+                idx_page.evaluate(
+                    """() => {
+                        Object.defineProperty(navigator, 'clipboard', {
+                            configurable: true,
+                            value: undefined
+                        });
+                    }"""
+                )
+                idx_page.locator(".hero-copy-btn").click()
+                idx_page.wait_for_function(
+                    "() => document.querySelector('.hero-copy-btn').textContent === 'Copy failed'"
+                )
+                hero_missing = idx_page.evaluate(
+                    """() => ({
+                        ariaLabel: document.querySelector('.hero-copy-btn').getAttribute('aria-label'),
+                        statusText: document.querySelector('.hero-copy-status').textContent
+                    })"""
+                )
+                assert hero_missing["ariaLabel"] == "Copy failed - Copy pip install commands"
+                assert "Clipboard unavailable" in hero_missing["statusText"]
+                idx_page.wait_for_function(
+                    """() => {
+                        const btn = document.querySelector('.hero-copy-btn');
+                        return btn.textContent === 'Copy' &&
+                            btn.getAttribute('aria-label') === 'Copy pip install commands';
+                    }""",
+                    timeout=3500,
+                )
 
                 idx_page.wait_for_timeout(80)
                 unhandled = idx_page.evaluate("window.__unhandledRejections")

@@ -1157,18 +1157,6 @@
 
     function bindCopyButton(btn, getText, defaultLabel, statusBadge) {
         if (!btn) return;
-        let resetTimer = null;
-
-        function setTemporaryLabel(tempLabel) {
-            btn.textContent = tempLabel;
-            if (resetTimer) {
-                globalThis.clearTimeout(resetTimer);
-            }
-            resetTimer = globalThis.setTimeout(function () {
-                btn.textContent = defaultLabel;
-                resetTimer = null;
-            }, 1500);
-        }
 
         function announceCopyStatus(message, isDanger) {
             if (!statusBadge) {
@@ -1195,39 +1183,23 @@
             }, 1500);
         }
 
-        function handleCopySuccess() {
-            setTemporaryLabel("Copied!");
-            announceCopyStatus(defaultLabel + " succeeded — Copied to clipboard.", false);
+        if (typeof globalThis.__imednetBindCopyButton === "function") {
+            globalThis.__imednetBindCopyButton(btn, {
+                getText: getText,
+                defaultLabel: defaultLabel,
+                resetDelayMs: 1500,
+                onSuccess: function () {
+                    announceCopyStatus(defaultLabel + " succeeded — Copied to clipboard.", false);
+                },
+                onFailure: function () {
+                    announceCopyStatus(
+                        defaultLabel +
+                            " failed — Clipboard unavailable; select and copy text manually.",
+                        true
+                    );
+                }
+            });
         }
-
-        function handleCopyFailure() {
-            setTemporaryLabel("Copy failed");
-            announceCopyStatus(
-                defaultLabel + " failed — Clipboard unavailable; select and copy text manually.",
-                true
-            );
-        }
-
-        btn.addEventListener("click", function () {
-            const text = getText();
-            if (
-                typeof navigator === "undefined" ||
-                !navigator.clipboard ||
-                typeof navigator.clipboard.writeText !== "function"
-            ) {
-                handleCopyFailure();
-                return;
-            }
-            try {
-                Promise.resolve(navigator.clipboard.writeText(text))
-                    .then(handleCopySuccess)
-                    .catch(function () {
-                        handleCopyFailure();
-                    });
-            } catch (_err) {
-                handleCopyFailure();
-            }
-        });
     }
 
     // -------------------------------------------------------------------------
