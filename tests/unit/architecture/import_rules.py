@@ -74,7 +74,8 @@ def violations(path: Path, source_root: Path) -> list[str]:
         rule = None
         if within(module, "imednet"):
             if within(edge, "imednet.cli") and not any(
-                within(module, prefix) for prefix in ("imednet.cli", "imednet.spi")
+                within(module, prefix)
+                for prefix in ("imednet.cli", "imednet.spi", "imednet.__main__")
             ):
                 rule = "core cannot import CLI"
             elif any(

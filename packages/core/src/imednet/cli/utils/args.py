@@ -239,6 +239,20 @@ def positive_int(value: str) -> int:
 class UniqueStoreAction(argparse.Action):
     """Store action that rejects conflicting duplicate flag values."""
 
+    def __init__(
+        self,
+        option_strings: Sequence[str],
+        dest: str,
+        metavar: str | tuple[str, ...] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Initialize action and strip trailing ``_flag`` from default metavars."""
+        if metavar is None and dest.endswith("_flag"):
+            stripped = dest.removesuffix("_flag")
+            if stripped:
+                metavar = stripped.upper()
+        super().__init__(option_strings=option_strings, dest=dest, metavar=metavar, **kwargs)
+
     def __call__(
         self,
         parser: argparse.ArgumentParser,
@@ -284,6 +298,7 @@ def add_study_key_args(
         parser.add_argument(
             *available_flags,
             dest="study_key_flag",
+            metavar="STUDY_KEY",
             default=None,
             action=UniqueStoreAction,
             help=flag_help,
@@ -409,6 +424,19 @@ def resolve_hybrid_study_and_key(
     assert study_key is not None
     assert secondary_key is not None
     return study_key, secondary_key
+
+
+def add_high_contrast(parser: argparse.ArgumentParser, *, suppress_default: bool = True) -> None:
+    """Add ``--high-contrast`` option to enable high-contrast mode for accessibility."""
+    if "--high-contrast" in parser._option_string_actions:
+        return
+    kwargs: dict[str, Any] = {
+        "action": "store_true",
+        "help": "Enable high-contrast mode for accessibility.",
+    }
+    if suppress_default:
+        kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument("--high-contrast", **kwargs)
 
 
 def add_simulation_arg(parser: argparse.ArgumentParser, *, suppress_default: bool = True) -> None:
