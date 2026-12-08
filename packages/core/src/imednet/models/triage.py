@@ -108,8 +108,8 @@ can_transition = is_valid_transition
 class TriageAnnotation(ImednetBaseModel):
     """Reviewer note attached to a triage item."""
 
-    annotation_id: str = Field(..., min_length=1)
-    user_id: str = Field(..., min_length=1)
+    annotation_id: str = Field(..., min_length=1, alias="annotationId")
+    user_id: str = Field(..., min_length=1, alias="userId")
     comment: str = Field(..., min_length=1)
     timestamp: datetime
 
@@ -117,10 +117,10 @@ class TriageAnnotation(ImednetBaseModel):
 class TriageHistoryEntry(ImednetBaseModel):
     """Status transition audit entry for a triage item."""
 
-    transition_id: str = Field(..., min_length=1)
-    from_status: TriageStatus
-    to_status: TriageStatus
-    user_id: str = Field(..., min_length=1)
+    transition_id: str = Field(..., min_length=1, alias="transitionId")
+    from_status: TriageStatus = Field(..., alias="fromStatus")
+    to_status: TriageStatus = Field(..., alias="toStatus")
+    user_id: str = Field(..., min_length=1, alias="userId")
     comment: str | None = None
     timestamp: datetime
 
@@ -137,10 +137,15 @@ class TriageHistoryEntry(ImednetBaseModel):
 class TriageItem(ImednetBaseModel):
     """Core triage item used by queue and reviewer workflows."""
 
-    item_id: str = Field(..., min_length=1)
-    study_key: str = Field(..., min_length=1)
+    item_id: str = Field(..., min_length=1, alias="itemId")
+    study_key: str = Field(..., min_length=1, alias="studyKey")
     status: TriageStatus = TriageStatus.NEW
     assignee: str | None = None
     severity: str = Field(..., min_length=1)
-    annotations: list[TriageAnnotation] = Field(default_factory=list)
-    history: list[TriageHistoryEntry] = Field(default_factory=list)
+    subject_key: str | None = Field(default=None, alias="subjectKey")
+    record_id: int | None = Field(default=None, alias="recordId")
+    variable: str | None = None
+    query_type: str | None = Field(default=None, alias="queryType")
+    description: str | None = None
+    annotations: list[TriageAnnotation] = Field(default_factory=list[TriageAnnotation])
+    history: list[TriageHistoryEntry] = Field(default_factory=list[TriageHistoryEntry])

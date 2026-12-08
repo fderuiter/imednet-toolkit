@@ -236,7 +236,9 @@ def _populate_subparsers(
 
         def tui_stub(args: argparse.Namespace) -> None:
             print(
-                "The terminal interface plugin is not installed. To install it, run: pip install 'imednet[tui]'",
+                "The terminal interface plugin (imednet-tui) is not installed and is not yet "
+                "published on PyPI. Install it from a repository source checkout:\n"
+                '  pip install -e ./packages/plugins-tui -e "./packages/core[tui]"',
                 file=sys.stderr,
             )
             sys.exit(1)

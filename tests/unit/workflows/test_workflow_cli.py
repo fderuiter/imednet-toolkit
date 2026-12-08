@@ -566,13 +566,19 @@ def test_subject_data_interactive_grid_and_piped_table_views(
     sample = _make_sample_subject_data()
     mock_workflow.get_all_subject_data.return_value = sample
 
-    # Piped output renders aligned ASCII table without Python repr text
+    # Piped output renders four labeled ASCII tables without Python repr text
     piped = runner.invoke(cli.app, ["subject-data", "STUDY-1", "SUBJ-1"])
     assert piped.exit_code == 0
     assert "Found 1 subject data:" in piped.stdout
+    assert "Found 1 visits:" in piped.stdout
+    assert "Found 1 records:" in piped.stdout
+    assert "Found 1 queries:" in piped.stdout
     assert "SUBJ-1" in piped.stdout
     assert "Site Alpha" in piped.stdout
     assert "Enrolled" in piped.stdout
+    assert "Screening" in piped.stdout
+    assert "DEMO" in piped.stdout
+    assert "Confirm birth year" in piped.stdout
     assert "SubjectComprehensiveData(" not in piped.stdout
 
     # Explicit --format table overrides IMEDNET_CLI_OUTPUT_FORMAT=json
@@ -580,9 +586,12 @@ def test_subject_data_interactive_grid_and_piped_table_views(
     override = runner.invoke(cli.app, ["subject-data", "STUDY-1", "SUBJ-1", "--format", "table"])
     assert override.exit_code == 0
     assert "Found 1 subject data:" in override.stdout
+    assert "Found 1 visits:" in override.stdout
+    assert "Found 1 records:" in override.stdout
+    assert "Found 1 queries:" in override.stdout
     monkeypatch.delenv("IMEDNET_CLI_OUTPUT_FORMAT", raising=False)
 
-    # Interactive TTY launches InteractiveDataGrid unless --no-interactive is passed
+    # Interactive TTY launches InteractiveDataGrid with formatted dossier cards unless --no-interactive
     grid_spy = MagicMock(return_value=True)
     monkeypatch.setattr(grid_mod, "is_interactive_terminal", lambda: True)
     monkeypatch.setattr(grid_mod, "run_interactive_grid", grid_spy)
@@ -591,13 +600,120 @@ def test_subject_data_interactive_grid_and_piped_table_views(
     assert tty_res.exit_code == 0
     grid_spy.assert_called_once()
     assert grid_spy.call_args.kwargs["label"] == "subject data"
-    assert grid_spy.call_args.kwargs["details"] == [sample]
+    rows = grid_spy.call_args.kwargs["items"]
+    cards = grid_spy.call_args.kwargs["details"]
+    assert [row["section"] for row in rows] == ["Subject", "Visit", "Record", "Query"]
+    assert len(cards) == 4
+    forbidden_keys = {"study_key", "deleted", "interval_id", "site_id", "form_id"}
+    for card in cards:
+        assert forbidden_keys.isdisjoint(card.keys())
 
     grid_spy.reset_mock()
     no_int_res = runner.invoke(cli.app, ["subject-data", "STUDY-1", "SUBJ-1", "--no-interactive"])
     assert no_int_res.exit_code == 0
     grid_spy.assert_not_called()
     assert "Found 1 subject data:" in no_int_res.stdout
+    assert "Found 1 visits:" in no_int_res.stdout
+    assert "Found 1 records:" in no_int_res.stdout
+    assert "Found 1 queries:" in no_int_res.stdout
+
+
+def test_subject_data_simulation_four_tables_and_interactive_dossier_hides_internal_keys(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC 5-6 & Req 7-8: Simulation subject-data prints 4 masked tables and interactive cards hide internal keys."""
+    import curses
+    from unittest.mock import patch
+
+    import imednet.cli.utils.grid as grid_mod
+
+    # Non-interactive simulation prints Subject, Visit, Record, and Query tables with PHI masked
+    res = runner.invoke(
+        cli.app, ["subject-data", "DEMO-STUDY", "SUBJ-001", "--simulation", "--no-interactive"]
+    )
+    assert res.exit_code == 0
+    stdout_text = res.stdout or capsys.readouterr().out
+    assert "Found 1 subject data:" in stdout_text
+    assert "Found 2 visits:" in stdout_text
+    assert "Found 3 records:" in stdout_text
+    assert "Found 2 queries:" in stdout_text
+    assert "Baseline" in stdout_text
+    assert "F_DM" in stdout_text
+    assert "birthDate=***MASKED***" in stdout_text
+    assert "Please verify demographic details." in stdout_text
+
+    # Interactive simulation renders formatted dossier cards in InteractiveDataGrid without internal keys
+    captured: dict[str, Any] = {}
+
+    def _capture_grid(**kwargs: Any) -> bool:
+        captured.update(kwargs)
+        return True
+
+    monkeypatch.setattr(grid_mod, "is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(grid_mod, "run_interactive_grid", _capture_grid)
+
+    tty_res = runner.invoke(cli.app, ["subject-data", "DEMO-STUDY", "SUBJ-001", "--simulation"])
+    assert tty_res.exit_code == 0
+    assert captured["label"] == "subject data"
+
+    class _FakeWin:
+        def __init__(self, height: int = 30, width: int = 100) -> None:
+            self.height = height
+            self.width = width
+            self.strings: list[str] = []
+
+        def getmaxyx(self) -> tuple[int, int]:
+            return (self.height, self.width)
+
+        def erase(self) -> None:
+            self.strings.clear()
+
+        def refresh(self) -> None:
+            pass
+
+        def keypad(self, _flag: bool) -> None:
+            pass
+
+        def addstr(self, _y: int, _x: int, text: str, _attr: int = 0) -> None:
+            self.strings.append(text)
+
+    win = _FakeWin()
+    with (
+        patch("curses.has_colors", return_value=False),
+        patch("curses.curs_set"),
+        patch("curses.set_escdelay"),
+    ):
+        grid = grid_mod.InteractiveDataGrid(
+            win,
+            items=captured["items"],
+            fields=captured["fields"],
+            label=captured["label"],
+            details=captured["details"],
+        )
+        grid._handle_normal_input(10)  # Open inspection panel with Enter
+        forbidden_tokens = ("study_key", "deleted", "interval_id", "site_id", "form_id")
+        seen_sections: set[str] = set()
+        for idx in range(len(captured["items"])):
+            grid.selected_idx = idx
+            grid.side_panel_scroll = 0
+            grid.draw()
+            panel_output = "\n".join(win.strings)
+            seen_sections.add(str(captured["items"][idx]["section"]))
+            for token in forbidden_tokens:
+                assert token not in panel_output.lower(), (
+                    f"Raw internal key {token!r} leaked in section {captured['items'][idx]['section']}"
+                )
+        assert seen_sections == {"Subject", "Visit", "Record", "Query"}
+        # Record card displays masked PHI in FORM VARIABLES
+        record_idx = next(i for i, r in enumerate(captured["items"]) if r["section"] == "Record")
+        grid.selected_idx = record_idx
+        grid.draw()
+        rec_panel = "\n".join(win.strings)
+        assert "FORM VARIABLES" in rec_panel
+        assert "***MASKED***" in rec_panel
+        assert curses.KEY_ENTER is not None
 
 
 def test_extract_records_json_format_and_env_suppress_progress(

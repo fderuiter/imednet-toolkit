@@ -39,3 +39,28 @@ with four fields:
    )
    assert dossier.subject_details is not None
    assert dossier.subject_details.subject_key == "SUB1"
+
+CLI Dossier Views (``imednet subject-data``)
+--------------------------------------------
+
+The ``imednet subject-data`` CLI command renders the ``Subject`` dossier with
+PHI masking enabled by default (``--mask-phi``; pass ``--no-mask-phi`` to
+disable):
+
+* **Non-interactive / piped mode** (``--no-interactive``,
+  ``IMEDNET_NON_INTERACTIVE=1``, or piped ``stdout``): prints four labeled ASCII
+  tables for the ``Subject`` summary, ``Visit`` schedule, ``Record`` payloads
+  (with masked ``Variable`` summaries), and ``Query`` items.
+* **Interactive TTY mode**: opens ``InteractiveDataGrid`` with selectable
+  ``Subject``, ``Visit``, ``Record``, and ``Query`` rows and formatted detail
+  cards that hide internal API identifiers while displaying masked ``Form``
+  ``Variable`` values.
+* **Machine-readable JSON mode** (``--format json`` or
+  ``IMEDNET_CLI_OUTPUT_FORMAT=json``): emits a single ``schemaVersion: "1.0"``
+  envelope for ``resource: "subject_data"``.
+
+.. code-block:: bash
+
+   imednet subject-data DEMO-STUDY SUBJ-001 --simulation --no-interactive
+   imednet subject-data DEMO-STUDY SUBJ-001 --simulation --format json
+
