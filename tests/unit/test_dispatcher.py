@@ -1,11 +1,20 @@
 """Unit tests for the export dispatcher and registry."""
 
-from unittest.mock import MagicMock, patch
+import dataclasses
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from imednet.integrations.dispatcher import export, register_sink_target, register_tabular_target
-from imednet.integrations.sink_base import ExportSink
+from imednet.integrations.dispatcher import (
+    _build_sink_config_for_target,
+    async_export,
+    export,
+    register_async_sink_target,
+    register_config_target,
+    register_sink_target,
+    register_tabular_target,
+)
+from imednet.integrations.sink_base import AsyncExportSink, ExportSink, SinkConfig
 
 
 class DummySink(ExportSink):
@@ -63,7 +72,7 @@ def test_export_sink_routing(mock_quality_gate, mock_iter_batches):
     mock_quality_gate.return_value = [{"id": 1}, {"id": 2}]
     mock_iter_batches.return_value = [[{"id": 1}], [{"id": 2}]]
 
-    total = export("dummy_sink", sdk_mock, "STUDY2", extra_arg="test")
+    total = export("dummy_sink", sdk_mock, "STUDY2", batch_size=10)
 
     assert total == 2
     mock_quality_gate.assert_called_once()
@@ -212,3 +221,179 @@ def test_export_sink_routing_with_explicit_config(mock_quality_gate, mock_iter_b
     total = export("dummy_sink", sdk_mock, "STUDY_CFG", config=cfg)
 
     assert total == 1
+
+
+class DummyAsyncSink(AsyncExportSink):
+    """A dummy async sink for testing async routing and config validation."""
+
+    def __init__(self, config=None, **kwargs):
+        """Initialize the dummy async sink."""
+        super().__init__(config)
+        self.kwargs = kwargs
+
+    async def write_batch(self, records, *, batch_id):
+        """Mock async write_batch."""
+        _ = batch_id
+        return len(list(records))
+
+    async def flush(self):
+        """Mock async flush."""
+
+    async def close(self):
+        """Mock async close."""
+
+
+def test_export_sink_rejects_unknown_kwargs():
+    """Test that export raises TypeError for unrecognized sink keyword arguments."""
+    register_sink_target("dummy_sink_strict", DummySink)
+    sdk_mock = MagicMock()
+
+    with pytest.raises(
+        TypeError,
+        match=r"dummy_sink_strict.*SinkConfig.*'alpha', 'zebra'",
+    ):
+        export("dummy_sink_strict", sdk_mock, "STUDY1", zebra=1, alpha=2)
+
+
+@pytest.mark.asyncio
+async def test_async_export_sink_rejects_unknown_kwargs():
+    """Test that async_export raises TypeError for unrecognized sink keyword arguments."""
+    register_async_sink_target("dummy_async_sink_strict", DummyAsyncSink)
+    sdk_mock = MagicMock()
+
+    with pytest.raises(
+        TypeError,
+        match=r"dummy_async_sink_strict.*SinkConfig.*'bad_opt', 'other_opt'",
+    ):
+        await async_export(
+            "dummy_async_sink_strict",
+            sdk_mock,
+            "STUDY1",
+            other_opt="x",
+            bad_opt="y",
+        )
+
+
+def test_export_sink_rejects_extra_kwargs_with_explicit_config():
+    """Test that export raises TypeError when extra kwargs are passed with explicit config."""
+    register_sink_target("dummy_sink_cfg_strict", DummySink)
+    sdk_mock = MagicMock()
+    cfg = SinkConfig(study_key="STUDY_CFG")
+
+    with pytest.raises(
+        TypeError,
+        match=r"dummy_sink_cfg_strict.*'batch_size', 'mask_phi'",
+    ):
+        export(
+            "dummy_sink_cfg_strict", sdk_mock, "STUDY_CFG", config=cfg, mask_phi=False, batch_size=5
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_export_sink_rejects_extra_kwargs_with_explicit_config():
+    """Test that async_export raises TypeError when extra kwargs are passed with explicit config."""
+    register_async_sink_target("dummy_async_sink_cfg_strict", DummyAsyncSink)
+    sdk_mock = MagicMock()
+    cfg = SinkConfig(study_key="STUDY_CFG")
+
+    with pytest.raises(
+        TypeError,
+        match=r"dummy_async_sink_cfg_strict.*'batch_size'",
+    ):
+        await async_export(
+            "dummy_async_sink_cfg_strict",
+            sdk_mock,
+            "STUDY_CFG",
+            config=cfg,
+            batch_size=5,
+        )
+
+
+@patch("imednet.integrations.dispatcher.iter_batches")
+@patch("imednet.integrations.dispatcher.apply_quality_gate")
+def test_export_sink_accepts_valid_subclass_options_and_rejects_init_false(
+    mock_quality_gate, mock_iter_batches
+):
+    """Test that registered SinkConfig subclass options are validated strictly."""
+
+    @dataclasses.dataclass
+    class CustomSinkConfig(SinkConfig):
+        endpoint_url: str = "https://example.invalid"
+        derived_tag: str = dataclasses.field(default="internal", init=False)
+
+    captured_configs: list[SinkConfig] = []
+
+    class CapturingSink(DummySink):
+        def __init__(self, config=None, **kwargs):
+            super().__init__(config=config, **kwargs)
+            assert config is not None
+            captured_configs.append(config)
+
+    register_sink_target("custom_subclass_sink", CapturingSink)
+    register_config_target("custom_subclass_sink", CustomSinkConfig)
+
+    sdk_mock = MagicMock()
+    sdk_mock.records.list.return_value = [{"id": 1}]
+    mock_quality_gate.return_value = [{"id": 1}]
+    mock_iter_batches.return_value = [[{"id": 1}]]
+
+    total = export(
+        "custom_subclass_sink",
+        sdk_mock,
+        "STUDY_SUB",
+        batch_size=25,
+        endpoint_url="https://sink.example.com",
+    )
+    assert total == 1
+    assert len(captured_configs) == 1
+    assert isinstance(captured_configs[0], CustomSinkConfig)
+    assert captured_configs[0].batch_size == 25
+    assert captured_configs[0].endpoint_url == "https://sink.example.com"
+
+    with pytest.raises(
+        TypeError,
+        match=r"custom_subclass_sink.*CustomSinkConfig.*'derived_tag'",
+    ):
+        export("custom_subclass_sink", sdk_mock, "STUDY_SUB", derived_tag="override")
+
+    with pytest.raises(
+        TypeError,
+        match=r"custom_subclass_sink.*CustomSinkConfig.*'unknown_opt'",
+    ):
+        export("custom_subclass_sink", sdk_mock, "STUDY_SUB", unknown_opt=True)
+
+
+def test_build_sink_config_rejects_duplicate_study_key_in_kwargs():
+    """Test that passing study_key in kwargs to _build_sink_config_for_target raises TypeError."""
+    with pytest.raises(
+        TypeError,
+        match=r"dummy_direct.*SinkConfig.*'study_key'",
+    ):
+        _build_sink_config_for_target(
+            "dummy_direct",
+            "STUDY1",
+            None,
+            {"study_key": "STUDY2"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_export_sink_with_explicit_config_succeeds():
+    """Test that async_export succeeds when explicit config is passed with no extra kwargs."""
+    register_async_sink_target("dummy_async_sink_explicit_ok", DummyAsyncSink)
+    sdk_mock = MagicMock()
+    sdk_mock.records.list = AsyncMock(return_value=[])
+    cfg = SinkConfig(study_key="STUDY_ASYNC_CFG")
+
+    with patch(
+        "imednet.integrations.dispatcher.async_run_streaming_export",
+        new=AsyncMock(return_value=3),
+    ) as mock_run:
+        total = await async_export(
+            "dummy_async_sink_explicit_ok", sdk_mock, "STUDY_ASYNC_CFG", config=cfg
+        )
+
+    assert total == 3
+    assert mock_run.await_count == 1
+    assert mock_run.await_args is not None
+    assert mock_run.await_args.args[3] is cfg
