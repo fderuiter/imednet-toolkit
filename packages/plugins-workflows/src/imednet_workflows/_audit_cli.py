@@ -152,7 +152,11 @@ def setup_audit_parsers(
         output_format: str | None = None,
         no_interactive: bool = False,
     ) -> None:
-        from imednet.spi.models import RecordRevision, validate_record_revision_chain
+        from imednet.spi.models import (
+            RecordRevision,
+            sort_record_revision_chain,
+            validate_record_revision_chain,
+        )
 
         resolved_format = resolve_output_format(output_format)
         custom_phi = resolve_phi_fields(study_key, sdk=sdk)
@@ -207,7 +211,10 @@ def setup_audit_parsers(
                 else bool(start_date or end_date or parsed_filters)
             )
             try:
-                validate_record_revision_chain(revisions, allow_partial=effective_partial)
+                validate_record_revision_chain(
+                    sort_record_revision_chain(revisions),
+                    allow_partial=effective_partial,
+                )
             except ValueError as exc:
                 sanitized_err = redact_cli_secrets(
                     sanitize_diagnostic_text(
