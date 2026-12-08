@@ -3259,6 +3259,76 @@ def _resolve_sql_alter_column_type(
     return _LOGICAL_TO_ANSI_SQL.get(ltype or "string", "TEXT")
 
 
+_SDTM_DELETE_MAX_PARAMS = 500
+
+
+def _partition_sdtm_delete_keys(
+    sdtm_keys: Sequence[SdtmKeyTuple],
+) -> tuple[dict[tuple[str, str], list[str]], dict[tuple[str, str, str], dict[str, list[int]]]]:
+    """Deduplicate and partition SDTM keys into unsequenced and sequenced delete groups."""
+    unsequenced_seen: dict[tuple[str, str], set[str]] = {}
+    unsequenced: dict[tuple[str, str], list[str]] = {}
+    sequenced_seen: dict[tuple[str, str, str], dict[str, set[int]]] = {}
+    sequenced: dict[tuple[str, str, str], dict[str, list[int]]] = {}
+
+    for study_id, domain, usubjid, seq_col, seq_val in sdtm_keys:
+        if seq_col is None or domain == "DM":
+            u_group = (study_id, domain)
+            seen_subjects = unsequenced_seen.setdefault(u_group, set())
+            if usubjid not in seen_subjects:
+                seen_subjects.add(usubjid)
+                unsequenced.setdefault(u_group, []).append(usubjid)
+        elif seq_val is not None:
+            s_group = (study_id, domain, seq_col)
+            seen_by_subj = sequenced_seen.setdefault(s_group, {})
+            seen_seqs = seen_by_subj.setdefault(usubjid, set())
+            if seq_val not in seen_seqs:
+                seen_seqs.add(seq_val)
+                sequenced.setdefault(s_group, {}).setdefault(usubjid, []).append(seq_val)
+
+    return unsequenced, sequenced
+
+
+def _chunk_grouped_sdtm_entries(
+    grouped: Mapping[Any, list[Any]],
+    max_params: int = _SDTM_DELETE_MAX_PARAMS,
+) -> Iterator[list[tuple[Any, list[Any]]]]:
+    """Yield ``(primary_val, secondary_vals)`` chunks bounded by ``max_params``."""
+    # Reserve 2 parameters for STUDYID and DOMAIN.
+    max_body_params = max(2, max_params - 2)
+    max_secondary_per_entry = max(1, max_body_params - 1)
+    chunk: list[tuple[Any, list[Any]]] = []
+    used_params = 0
+
+    for primary_val, secondary_vals in grouped.items():
+        for start in range(0, len(secondary_vals), max_secondary_per_entry):
+            sub_vals = secondary_vals[start : start + max_secondary_per_entry]
+            entry_params = 1 + len(sub_vals)
+            if chunk and used_params + entry_params > max_body_params:
+                yield chunk
+                chunk = []
+                used_params = 0
+            chunk.append((primary_val, sub_vals))
+            used_params += entry_params
+
+    if chunk:
+        yield chunk
+
+
+def _plan_sequenced_sdtm_chunks(
+    by_usubjid: Mapping[str, list[int]],
+    max_params: int = _SDTM_DELETE_MAX_PARAMS,
+) -> tuple[bool, Iterator[list[tuple[Any, list[Any]]]]]:
+    """Select the lower-cardinality pivot (SEQ vs USUBJID) and yield bounded chunks."""
+    by_seq: dict[int, list[str]] = {}
+    for usubjid, seq_vals in by_usubjid.items():
+        for seq_val in seq_vals:
+            by_seq.setdefault(seq_val, []).append(usubjid)
+    if len(by_seq) < len(by_usubjid):
+        return True, _chunk_grouped_sdtm_entries(by_seq, max_params=max_params)
+    return False, _chunk_grouped_sdtm_entries(by_usubjid, max_params=max_params)
+
+
 def _execute_chunked_sql_id_delete(
     engine: Any,
     table_name: str,
@@ -3421,6 +3491,9 @@ class TabularSQLSink(ExportSink):
         """Delete existing rows matching composite SDTM keys across primary and split tables."""
         if not sdtm_keys or isinstance(self.engine, NonCallableMock):
             return 0
+        unsequenced, sequenced = _partition_sdtm_delete_keys(sdtm_keys)
+        if not unsequenced and not sequenced:
+            return 0
         from sqlalchemy import inspect as sa_inspect
         from sqlalchemy import text as sa_text
 
@@ -3433,6 +3506,13 @@ class TabularSQLSink(ExportSink):
         q_study = preparer.quote("STUDYID")
         q_domain = preparer.quote("DOMAIN")
         q_usubjid = preparer.quote("USUBJID")
+        unseq_chunk_size = max(1, _SDTM_DELETE_MAX_PARAMS - 2)
+
+        def _rowcount_or_fallback(res: Any, fallback: int) -> int:
+            rc = getattr(res, "rowcount", None)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0:
+                return rc
+            return fallback
 
         max_deleted = 0
         with self.engine.begin() as conn:
@@ -3442,40 +3522,59 @@ class TabularSQLSink(ExportSink):
                     continue
                 q_table = preparer.quote(t_name)
                 table_deleted = 0
-                for skey in sdtm_keys:
-                    study_id, domain, usubjid, seq_col, seq_val = skey
-                    if seq_col is None or domain == "DM":
-                        stmt = sa_text(
-                            f"DELETE FROM {q_table} "
-                            f"WHERE {q_study} = :study_id AND {q_domain} = :domain AND {q_usubjid} = :usubjid"
-                        )
-                        res = conn.execute(
-                            stmt,
-                            {"study_id": study_id, "domain": domain, "usubjid": usubjid},
-                        )
-                    elif seq_col in existing_cols and seq_val is not None:
-                        q_seq = preparer.quote(seq_col)
+
+                for (study_id, domain), usubjids in unsequenced.items():
+                    for start in range(0, len(usubjids), unseq_chunk_size):
+                        u_chunk = usubjids[start : start + unseq_chunk_size]
+                        params: dict[str, Any] = {"study_id": study_id, "domain": domain}
+                        placeholders: list[str] = []
+                        for idx, usubjid in enumerate(u_chunk):
+                            key = f"u_{idx}"
+                            params[key] = usubjid
+                            placeholders.append(f":{key}")
                         stmt = sa_text(
                             f"DELETE FROM {q_table} "
                             f"WHERE {q_study} = :study_id AND {q_domain} = :domain "
-                            f"AND {q_usubjid} = :usubjid AND {q_seq} = :seq_val"
+                            f"AND {q_usubjid} IN ({', '.join(placeholders)})"
                         )
-                        res = conn.execute(
-                            stmt,
-                            {
-                                "study_id": study_id,
-                                "domain": domain,
-                                "usubjid": usubjid,
-                                "seq_val": seq_val,
-                            },
-                        )
-                    else:
+                        res = conn.execute(stmt, params)
+                        table_deleted += _rowcount_or_fallback(res, len(u_chunk))
+
+                for (study_id, domain, seq_col), by_usubjid in sequenced.items():
+                    if seq_col not in existing_cols:
                         continue
-                    rc = getattr(res, "rowcount", None)
-                    if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0:
-                        table_deleted += rc
-                    else:
-                        table_deleted += 1
+                    q_seq = preparer.quote(seq_col)
+                    pivot_by_seq, chunks = _plan_sequenced_sdtm_chunks(by_usubjid)
+                    q_lhs, q_rhs = (q_seq, q_usubjid) if pivot_by_seq else (q_usubjid, q_seq)
+                    for entry_chunk in chunks:
+                        params = {"study_id": study_id, "domain": domain}
+                        clauses: list[str] = []
+                        chunk_key_count = 0
+                        for idx, (lhs_val, rhs_vals) in enumerate(entry_chunk):
+                            l_key = f"k_{idx}"
+                            params[l_key] = lhs_val
+                            chunk_key_count += len(rhs_vals)
+                            if len(rhs_vals) == 1:
+                                r_key = f"v_{idx}_0"
+                                params[r_key] = rhs_vals[0]
+                                clauses.append(f"({q_lhs} = :{l_key} AND {q_rhs} = :{r_key})")
+                            else:
+                                r_placeholders: list[str] = []
+                                for r_idx, rhs_val in enumerate(rhs_vals):
+                                    r_key = f"v_{idx}_{r_idx}"
+                                    params[r_key] = rhs_val
+                                    r_placeholders.append(f":{r_key}")
+                                clauses.append(
+                                    f"({q_lhs} = :{l_key} AND {q_rhs} IN ({', '.join(r_placeholders)}))"
+                                )
+                        stmt = sa_text(
+                            f"DELETE FROM {q_table} "
+                            f"WHERE {q_study} = :study_id AND {q_domain} = :domain "
+                            f"AND ({' OR '.join(clauses)})"
+                        )
+                        res = conn.execute(stmt, params)
+                        table_deleted += _rowcount_or_fallback(res, chunk_key_count)
+
                 max_deleted = max(max_deleted, table_deleted)
         return max_deleted
 
@@ -3934,6 +4033,9 @@ class TabularDuckDBSink(ExportSink):
     def _delete_sdtm_keys(self, sdtm_keys: Sequence[SdtmKeyTuple]) -> int:
         if not sdtm_keys or not self._table_exists():
             return 0
+        unsequenced, sequenced = _partition_sdtm_delete_keys(sdtm_keys)
+        if not unsequenced and not sequenced:
+            return 0
         conn = self._ensure_conn()
         cols = {
             row[1] for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
@@ -3941,22 +4043,9 @@ class TabularDuckDBSink(ExportSink):
         if not {"STUDYID", "DOMAIN", "USUBJID"} <= cols:
             return 0
         quoted_tbl = _quote_duckdb_identifier(self.table_name)
-        deleted = 0
-        for study_id, domain, usubjid, seq_col, seq_val in sdtm_keys:
-            if seq_col is None or domain == "DM":
-                res = conn.execute(
-                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? AND "USUBJID" = ?',
-                    [study_id, domain, usubjid],
-                )
-            elif seq_col in cols and seq_val is not None:
-                quoted_seq = _quote_duckdb_column(seq_col)
-                res = conn.execute(
-                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
-                    f'AND "USUBJID" = ? AND {quoted_seq} = ?',
-                    [study_id, domain, usubjid, seq_val],
-                )
-            else:
-                continue
+        unseq_chunk_size = max(1, _SDTM_DELETE_MAX_PARAMS - 2)
+
+        def _duckdb_deleted_count(res: Any, fallback: int) -> int:
             fetched = res.fetchone() if hasattr(res, "fetchone") else None
             if (
                 isinstance(fetched, tuple)
@@ -3964,9 +4053,51 @@ class TabularDuckDBSink(ExportSink):
                 and isinstance(fetched[0], int)
                 and not isinstance(fetched[0], bool)
             ):
-                deleted += max(0, int(fetched[0]))
-            else:
-                deleted += 1
+                return max(0, int(fetched[0]))
+            rc = getattr(res, "rowcount", None)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0:
+                return rc
+            return fallback
+
+        deleted = 0
+        for (study_id, domain), usubjids in unsequenced.items():
+            for start in range(0, len(usubjids), unseq_chunk_size):
+                u_chunk = usubjids[start : start + unseq_chunk_size]
+                placeholders = ", ".join(["?"] * len(u_chunk))
+                res = conn.execute(
+                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
+                    f'AND "USUBJID" IN ({placeholders})',
+                    [study_id, domain, *u_chunk],
+                )
+                deleted += _duckdb_deleted_count(res, len(u_chunk))
+
+        for (study_id, domain, seq_col), by_usubjid in sequenced.items():
+            if seq_col not in cols:
+                continue
+            quoted_seq = _quote_duckdb_column(seq_col)
+            pivot_by_seq, chunks = _plan_sequenced_sdtm_chunks(by_usubjid)
+            q_lhs, q_rhs = (quoted_seq, '"USUBJID"') if pivot_by_seq else ('"USUBJID"', quoted_seq)
+            for entry_chunk in chunks:
+                params: list[Any] = [study_id, domain]
+                clauses: list[str] = []
+                chunk_key_count = 0
+                for lhs_val, rhs_vals in entry_chunk:
+                    params.append(lhs_val)
+                    chunk_key_count += len(rhs_vals)
+                    if len(rhs_vals) == 1:
+                        params.append(rhs_vals[0])
+                        clauses.append(f"({q_lhs} = ? AND {q_rhs} = ?)")
+                    else:
+                        params.extend(rhs_vals)
+                        placeholders = ", ".join(["?"] * len(rhs_vals))
+                        clauses.append(f"({q_lhs} = ? AND {q_rhs} IN ({placeholders}))")
+                res = conn.execute(
+                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
+                    f"AND ({' OR '.join(clauses)})",
+                    params,
+                )
+                deleted += _duckdb_deleted_count(res, chunk_key_count)
+
         return deleted
 
     def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
