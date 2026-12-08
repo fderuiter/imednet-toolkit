@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 # Regex to validate MM-DD-YYYY with optional time and timezone
 MM_DD_YYYY_PATTERN = re.compile(
@@ -383,33 +384,128 @@ _SOFT_MAX_BOUND_ATTR_KEYS = (
 )
 
 
-def _lookup_first_non_empty_bound(extra_attrs: dict[str, Any], keys: tuple[str, ...]) -> str | None:
-    lower_map = {str(k).lower(): v for k, v in extra_attrs.items()}
+def _lookup_bound_attr_or_extra(source: Any, keys: tuple[str, ...]) -> Any:
+    """Look up the first non-empty attribute or extraAttributes/mapping entry matching ``keys``."""
+    if source is None:
+        return None
+    if isinstance(source, Mapping):
+        extra: Mapping[str, Any] = source
+        check_attrs = False
+    else:
+        extra = getattr(source, "extraAttributes", None) or {}
+        check_attrs = True
+    lower_extra = {str(k).lower(): v for k, v in extra.items()}
+    for key in keys:
+        if check_attrs and hasattr(source, key):
+            val = getattr(source, key)
+            if val is not None and val != "" and not callable(val):
+                return val
+        if key in extra and extra[key] is not None and extra[key] != "":
+            return extra[key]
+        low = key.lower()
+        if low in lower_extra and lower_extra[low] is not None and lower_extra[low] != "":
+            return lower_extra[low]
+    return None
+
+
+def _lookup_first_non_empty_bound(source: Any, keys: tuple[str, ...]) -> str | None:
+    if source is None:
+        return None
+    if isinstance(source, Mapping):
+        extra: Mapping[str, Any] = source
+        check_attrs = False
+    else:
+        extra = getattr(source, "extraAttributes", None) or {}
+        check_attrs = True
+    lower_extra = {str(k).lower(): v for k, v in extra.items()}
     for k in keys:
-        val = extra_attrs.get(k)
-        if val is None or not str(val).strip():
-            val = lower_map.get(k.lower())
-        if val is not None and not isinstance(val, bool) and str(val).strip():
-            return str(val).strip()
+        candidates: list[Any] = []
+        if check_attrs and hasattr(source, k):
+            val = getattr(source, k)
+            if not callable(val):
+                candidates.append(val)
+        if k in extra:
+            candidates.append(extra[k])
+        low = k.lower()
+        if low in lower_extra:
+            candidates.append(lower_extra[low])
+        for val in candidates:
+            if val is not None and not isinstance(val, bool) and str(val).strip():
+                return str(val).strip()
     return None
 
 
 def _resolve_bound_severity_override(
-    extra_attrs: dict[str, Any],
+    source: Any,
     specific_key: str,
-) -> str | None:
+) -> Literal["Soft", "Hard"] | None:
     for key in (specific_key, "boundSeverity", "softHard"):
-        raw = extra_attrs.get(key)
+        raw = _lookup_bound_attr_or_extra(source, (key,))
         if isinstance(raw, str):
             low = raw.strip().lower()
             if low == "hard":
                 return "Hard"
             if low == "soft":
                 return "Soft"
-    annotation = str(extra_attrs.get("fieldAnnotation") or "")
+    annotation = str(_lookup_bound_attr_or_extra(source, ("fieldAnnotation",)) or "")
     if "@HARD" in annotation.upper():
         return "Hard"
     return None
+
+
+def extract_explicit_variable_bounds(source: Any) -> list[dict[str, Any]]:
+    """Extract normalized explicit bound entries from a Variable or extraAttributes mapping.
+
+    Reads both direct object attributes and ``extraAttributes``, honors per-bound severity
+    overrides (``minBoundSeverity``, ``maxBoundSeverity``) ahead of ``boundSeverity``,
+    ``softHard``, and ``@HARD`` annotations, and retains both hard and soft bounds when both
+    are declared with distinct values.
+    """
+    if source is None:
+        return []
+
+    bounds: list[dict[str, Any]] = []
+    min_override = _resolve_bound_severity_override(source, "minBoundSeverity")
+    hard_min = _lookup_first_non_empty_bound(source, _HARD_MIN_BOUND_ATTR_KEYS)
+    soft_min = _lookup_first_non_empty_bound(source, _SOFT_MIN_BOUND_ATTR_KEYS)
+    if hard_min is not None:
+        bounds.append(
+            {"comparator": "GE", "softHard": min_override or "Hard", "checkValue": hard_min}
+        )
+    if soft_min is not None and (hard_min is None or soft_min != hard_min):
+        bounds.append(
+            {"comparator": "GE", "softHard": min_override or "Soft", "checkValue": soft_min}
+        )
+
+    max_override = _resolve_bound_severity_override(source, "maxBoundSeverity")
+    hard_max = _lookup_first_non_empty_bound(source, _HARD_MAX_BOUND_ATTR_KEYS)
+    soft_max = _lookup_first_non_empty_bound(source, _SOFT_MAX_BOUND_ATTR_KEYS)
+    if hard_max is not None:
+        bounds.append(
+            {"comparator": "LE", "softHard": max_override or "Hard", "checkValue": hard_max}
+        )
+    if soft_max is not None and (hard_max is None or soft_max != hard_max):
+        bounds.append(
+            {"comparator": "LE", "softHard": max_override or "Soft", "checkValue": soft_max}
+        )
+
+    return bounds
+
+
+def _range_check_dedup_key(entry: Mapping[str, Any]) -> tuple[str, tuple[str, ...], str] | None:
+    comp = str(entry.get("comparator") or "").strip().upper()
+    if not comp:
+        return None
+    if "checkValues" in entry and isinstance(entry["checkValues"], list):
+        vals = tuple(str(v).strip() for v in entry["checkValues"] if str(v).strip())
+    elif (cv := entry.get("checkValue")) is not None and str(cv).strip():
+        vals = (str(cv).strip(),)
+    else:
+        return None
+    if not vals:
+        return None
+    sh = str(entry.get("softHard") or "Soft").strip().lower() or "soft"
+    return (comp, vals, sh)
 
 
 def normalize_variable_bounds(extra_attrs: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -424,16 +520,19 @@ def normalize_variable_bounds(extra_attrs: dict[str, Any] | None) -> list[dict[s
     if not extra_attrs:
         return []
 
+    normalized_checks: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, tuple[str, ...], str]] = set()
+
     raw_checks = extra_attrs.get("rangeChecks")
     if isinstance(raw_checks, list) and raw_checks:
-        normalized_checks: list[dict[str, Any]] = []
         for rc in raw_checks:
             if not isinstance(rc, dict):
                 continue
             entry: dict[str, Any] = {
-                "softHard": str(rc.get("softHard") or "Soft").strip() or "Soft",
+                "softHard": str(rc.get("softHard") or rc.get("SoftHard") or "Soft").strip()
+                or "Soft",
             }
-            if comp := rc.get("comparator"):
+            if comp := rc.get("comparator") or rc.get("Comparator"):
                 entry["comparator"] = str(comp).strip()
             if "checkValues" in rc and isinstance(rc["checkValues"], list):
                 vals = [str(v).strip() for v in rc["checkValues"] if str(v).strip()]
@@ -449,36 +548,22 @@ def normalize_variable_bounds(extra_attrs: dict[str, Any] | None) -> list[dict[s
                 entry["measurementUnitOid"] = str(mu_oid).strip()
             if (err := rc.get("errorMessage")) is not None and str(err).strip():
                 entry["errorMessage"] = str(err).strip()
+            dedup_key = _range_check_dedup_key(entry)
+            if dedup_key is not None:
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
             normalized_checks.append(entry)
-        if normalized_checks:
-            return normalized_checks
 
-    bounds: list[dict[str, Any]] = []
-    min_override = _resolve_bound_severity_override(extra_attrs, "minBoundSeverity")
-    hard_min = _lookup_first_non_empty_bound(extra_attrs, _HARD_MIN_BOUND_ATTR_KEYS)
-    soft_min = _lookup_first_non_empty_bound(extra_attrs, _SOFT_MIN_BOUND_ATTR_KEYS)
-    if hard_min is not None:
-        bounds.append(
-            {"comparator": "GE", "softHard": min_override or "Hard", "checkValue": hard_min}
-        )
-    if soft_min is not None and (hard_min is None or soft_min != hard_min):
-        bounds.append(
-            {"comparator": "GE", "softHard": min_override or "Soft", "checkValue": soft_min}
-        )
+    for entry in extract_explicit_variable_bounds(extra_attrs):
+        dedup_key = _range_check_dedup_key(entry)
+        if dedup_key is not None and dedup_key in seen_keys:
+            continue
+        if dedup_key is not None:
+            seen_keys.add(dedup_key)
+        normalized_checks.append(entry)
 
-    max_override = _resolve_bound_severity_override(extra_attrs, "maxBoundSeverity")
-    hard_max = _lookup_first_non_empty_bound(extra_attrs, _HARD_MAX_BOUND_ATTR_KEYS)
-    soft_max = _lookup_first_non_empty_bound(extra_attrs, _SOFT_MAX_BOUND_ATTR_KEYS)
-    if hard_max is not None:
-        bounds.append(
-            {"comparator": "LE", "softHard": max_override or "Hard", "checkValue": hard_max}
-        )
-    if soft_max is not None and (hard_max is None or soft_max != hard_max):
-        bounds.append(
-            {"comparator": "LE", "softHard": max_override or "Soft", "checkValue": soft_max}
-        )
-
-    return bounds
+    return normalized_checks
 
 
 _CSV_INLINE_DELIMITERS = (",", "|", "\t", ";")
