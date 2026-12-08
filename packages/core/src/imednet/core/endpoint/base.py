@@ -138,7 +138,7 @@ class GenericEndpoint(EndpointABC[T]):
 class _GetEndpointBase(GenericEndpoint[T]):
     """Generic base for endpoints providing single-resource retrieval."""
 
-    @execute_operation  # type: ignore
+    @execute_operation
     def get(self, study_key: str | None, item_id: ItemId) -> PathGetOperation[T]:
         """Retrieve a single resource by its ID.
 

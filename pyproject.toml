@@ -73,10 +73,8 @@ classmethod-decorators = ["field_validator", "model_validator"]
 convention = "google"
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.11"
 strict = true
-warn_unused_ignores = false
-warn_redundant_casts = false
 plugins = []
 files = [
     "packages/core/src/imednet",
@@ -256,6 +254,7 @@ dependencies = [
     "detect-secrets==1.5.0",
     "pylint==4.1.4",
     "click>=8.3.3",
+    "numpy<2.5.0",
     "pandas>=2.2.3,<3.0.0",
     "pydantic",
     "imednet[cli,duckdb,export,mongodb,neo4j,snowflake,tui] @ {root:uri}/packages/core",
@@ -270,7 +269,7 @@ fmt = "ruff format --check {args:.}"
 ruff-check = "ruff check {args:.}"
 model-stubs = "python -m imednet.models.engine --check"
 model-typecheck = "python -m imednet.models.engine --typecheck"
-mypy-check = "mypy {args:packages}"
+mypy-check = "mypy {args:packages examples tests/typing/endpoint_contracts.py}"
 typos-check = "typos --force-exclude {args:.}"
 semgrep-check = 'uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error {args:packages}'
 audit = "python scripts/audit_dependencies.py"

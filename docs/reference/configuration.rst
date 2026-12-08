@@ -78,6 +78,12 @@ Environment Variables
    * - IMEDNET_NON_INTERACTIVE
      - Set to ``1`` / ``true`` to suppress interactive prompts and spinners in automated CI/CD shells.
      - ``false``
+   * - IMEDNET_NEO4J_PASSWORD
+     - Password for ``imednet export neo4j`` when ``--password-stdin`` is not used (preferred over passing the password as a positional CLI argument).
+     - None
+   * - IMEDNET_SNOWFLAKE_PASSWORD
+     - Password for ``imednet export snowflake`` when ``--password-stdin`` is not used (preferred over passing the password as a positional CLI argument).
+     - None
    * - IMEDNET_OPENAPI_PATH
      - Optional filesystem path to an OpenAPI contract JSON override loaded by ``ModelEngine``.
      - None
