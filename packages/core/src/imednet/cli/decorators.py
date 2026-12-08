@@ -11,10 +11,6 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
-from imednet.core.context import (
-    resolve_active_study_sensitivity_registry,
-    study_context,
-)
 from imednet.errors import (
     ApiError,
     AuthenticationError,
@@ -32,9 +28,7 @@ from imednet.errors import (
     UnauthorizedError,
     ValidationError,
 )
-from imednet.utils.job_poller import JobFailedError, JobTimeoutError
 from imednet.utils.security import sanitize_diagnostic_text
-from imednet.utils.url import validate_path_segment
 
 if TYPE_CHECKING:
     from ..sdk import ImednetSDK
@@ -88,6 +82,8 @@ def _redact_env_and_runtime_secrets(msg: str) -> str:
 
 def redact_cli_secrets(msg: str, *, sdk: Any = None) -> str:
     """Redact environment secrets, credentials, and inline clinical PHI from CLI messages."""
+    from imednet.core.context import resolve_active_study_sensitivity_registry
+
     redacted = _redact_env_and_runtime_secrets(msg)
     registry = resolve_active_study_sensitivity_registry(sdk=sdk)
     return sanitize_diagnostic_text(redacted, registry=registry)
@@ -127,6 +123,8 @@ def cli_execution_guard() -> Iterator[None]:
 
 def validate_cli_path_segment(value: Any, name: str = "segment") -> None:
     """Validate a CLI dynamic URL segment, printing a clean stderr error and exiting 1 on failure."""
+    from imednet.utils.url import validate_path_segment
+
     from .utils.output import print_error
 
     try:
@@ -182,11 +180,14 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
 
         mod_get_sdk = func.__globals__.get("get_sdk")
         raw_study_arg = bound.arguments.get("study_key")
-        cli_study_ctx = (
-            study_context(raw_study_arg)
-            if isinstance(raw_study_arg, str) and raw_study_arg.strip()
-            else nullcontext()
-        )
+        if isinstance(raw_study_arg, str) and raw_study_arg.strip():
+            from imednet.core.context import study_context
+
+            cli_study_ctx: Any = study_context(raw_study_arg)
+        else:
+            cli_study_ctx = nullcontext()
+        from imednet.utils.job_poller import JobFailedError, JobTimeoutError
+
         sdk: Any = None
         with cli_study_ctx:
             try:
@@ -252,6 +253,10 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                 sys.exit(1)
             except ExportError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)
+                if exc.__cause__ is not None:
+                    cause_msg = _redact_secrets(str(exc.__cause__), sdk=sdk)
+                    if cause_msg:
+                        msg = f"{msg} ({cause_msg})"
                 print_error(f"Export Error: {msg}")
                 sys.exit(1)
             except KeyboardInterrupt:

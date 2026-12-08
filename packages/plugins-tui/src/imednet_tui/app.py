@@ -813,15 +813,22 @@ class SiteList(ListView):
     class SiteSelected(Message):
         """Event emitted when a site is selected."""
 
-        def __init__(self, site_id: str, site_name: str) -> None:
+        def __init__(
+            self,
+            site_id: str,
+            site_name: str,
+            display_site_id: str | None = None,
+        ) -> None:
             """Initialize the site selected event.
 
             Args:
                 site_id: Identifier of the site.
                 site_name: Human-readable site name.
+                display_site_id: Optional masked display identifier for the site.
             """
             self.site_id = site_id
             self.site_name = site_name
+            self.display_site_id = display_site_id
             super().__init__()
 
     def __init__(
@@ -1059,7 +1066,10 @@ class SiteList(ListView):
             else:
                 site_id = event.item.id.removeprefix("site-")
                 site_name = _fallback_item_label(event.item, site_id)
-            self.post_message(self.SiteSelected(site_id, site_name))
+            display_site_id = self._site_display_ids.get(event.item.id)
+            self.post_message(
+                self.SiteSelected(site_id, site_name, display_site_id=display_site_id)
+            )
 
 
 class SubjectTable(DataTable[Text]):
@@ -3359,6 +3369,7 @@ class DashboardScreen(Screen[None]):
         self._pending_batch_ids = [] if self.initial_study_key else list(self.initial_batch_ids)
         self.selected_study_key: str | None = None
         self.selected_site_id: str | None = None
+        self.selected_site_display_id: str | None = None
         self.selected_site_name: str | None = None
         self._log_handler: TextualLogHandler | None = None
         self._previous_logger_settings: dict[str, tuple[int, bool]] = {}
@@ -3535,13 +3546,33 @@ class DashboardScreen(Screen[None]):
                     if getattr(dependent, "pane_state", "unselected") == "unselected":
                         self.sync_pane_placeholder(dependent)
 
+    def _format_display_site_id(
+        self,
+        site_id: str | None,
+        *,
+        display_site_id: str | None = None,
+        registry: SensitivityRegistry | None = None,
+    ) -> str | None:
+        """Format ``site_id`` for chrome and logs, honoring PHI masking and secret redaction."""
+        if site_id is None:
+            return None
+        reg = registry if registry is not None else self.active_phi_registry()
+        if self.mask_phi and not reg.is_exempt("site_id") and reg.is_sensitive("site_id"):
+            return "***MASKED***"
+        candidate = (
+            display_site_id
+            if display_site_id is not None and display_site_id != "***MASKED***"
+            else site_id
+        )
+        return _sanitize_text(candidate, registry=reg)
+
     def sync_container_chrome(self) -> None:
         """Coordinate container ``border_title`` filter badges and ``border_subtitle`` notices."""
         reg = self.active_phi_registry()
-        safe_site_id = (
-            _sanitize_text(self.selected_site_id, registry=reg)
-            if self.selected_site_id is not None
-            else None
+        safe_site_id = self._format_display_site_id(
+            self.selected_site_id,
+            display_site_id=self.selected_site_display_id,
+            registry=reg,
         )
         safe_site_name = (
             _sanitize_text(self.selected_site_name, registry=reg)
@@ -3628,6 +3659,7 @@ class DashboardScreen(Screen[None]):
             self.workers.cancel_group(self, "load-all")
         self.selected_study_key = study_key
         self.selected_site_id = None
+        self.selected_site_display_id = None
         self.selected_site_name = None
         self.log_viewer.write_line(f"Selected Study: {study_name} ({study_key})")
         with contextlib.suppress(Exception):
@@ -3831,8 +3863,12 @@ class DashboardScreen(Screen[None]):
         """Clear any active site filter and reload unfiltered study subjects."""
         if self.selected_site_id is None:
             return False
-        cleared_site = self.selected_site_id
+        cleared_site = self._format_display_site_id(
+            self.selected_site_id,
+            display_site_id=self.selected_site_display_id,
+        )
         self.selected_site_id = None
+        self.selected_site_display_id = None
         self.selected_site_name = None
         self.log_viewer.write_line(f"Cleared Site Filter (ID: {cleared_site})")
         with contextlib.suppress(Exception):
@@ -3871,8 +3907,13 @@ class DashboardScreen(Screen[None]):
         with contextlib.suppress(Exception):
             self.workers.cancel_group(self, "load-all")
         self.selected_site_id = message.site_id
+        self.selected_site_display_id = message.display_site_id
         self.selected_site_name = message.site_name
-        self.log_viewer.write_line(f"Selected Site: {message.site_name} (ID: {message.site_id})")
+        safe_site_id = self._format_display_site_id(
+            message.site_id,
+            display_site_id=message.display_site_id,
+        )
+        self.log_viewer.write_line(f"Selected Site: {message.site_name} (ID: {safe_site_id})")
         site_list = self.query_one(SiteList)
         site_list.set_active_site(message.site_id)
         self.sync_container_chrome()

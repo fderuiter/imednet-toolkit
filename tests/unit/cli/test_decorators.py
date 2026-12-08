@@ -243,3 +243,60 @@ def test_with_sdk_maps_network_and_config_errors_and_catches_custom_get_sdk(
     assert expected_label in err
     assert "Unexpected error:" not in err
     assert "ExportConfigurationError:" not in err
+
+
+def test_with_sdk_displays_redacted_export_error_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """@with_sdk appends a redacted __cause__ summary for ExportError when present."""
+    from imednet.cli.decorators import with_sdk
+    from imednet.errors import ExportBatchError
+
+    secret_val = "export_cause_secret_token_999"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", secret_val)
+    fake_sdk = MagicMock()
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
+
+    @with_sdk
+    def cmd(_sdk: object) -> None:
+        cause = PermissionError(13, f"Permission denied for {secret_val}")
+        raise ExportBatchError(
+            f"Batch 'b0' failed after 1 attempts with {secret_val}.",
+            batch_id="b0",
+        ) from cause
+
+    with pytest.raises(SystemExit) as exc_info:
+        cmd()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "Export Error:" in err
+    assert "Batch 'b0' failed after 1 attempts" in err
+    assert "Permission denied" in err
+    assert secret_val not in err
+    assert "********" in err
+
+
+def test_with_sdk_export_error_without_cause_omits_parentheses(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """@with_sdk prints plain ExportError message when __cause__ is None."""
+    from imednet.cli.decorators import with_sdk
+    from imednet.errors import ExportError
+
+    fake_sdk = MagicMock()
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
+
+    @with_sdk
+    def cmd(_sdk: object) -> None:
+        raise ExportError("Export aborted")
+
+    with pytest.raises(SystemExit) as exc_info:
+        cmd()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "Export Error: Export aborted" in err
+    assert "()" not in err

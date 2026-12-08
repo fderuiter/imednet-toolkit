@@ -1704,6 +1704,7 @@ class TabularCSVSink(ExportSink):
             if write_fresh:
                 csv_str = df_str_cols.to_csv(index=False, header=True, **self._cfg.pandas_kwargs)
                 checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
                 with open(self.path, mode="w", encoding="utf-8") as f:
                     f.write(csv_str)
                 self._csv_columns = batch_cols
@@ -1720,6 +1721,7 @@ class TabularCSVSink(ExportSink):
                         **self._cfg.pandas_kwargs,
                     )
                     checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
+                    Path(self.path).parent.mkdir(parents=True, exist_ok=True)
                     with open(self.path, mode="w", encoding="utf-8") as f:
                         f.write(csv_str)
                     self._csv_columns = batch_cols
@@ -2772,6 +2774,7 @@ class TabularParquetSink(ExportSink):
                     dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.delta.parquet"
                 )
             return self._delta_path
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         return self.path
 
     def _align_batch_table(self, pa: Any, df: pd.DataFrame) -> tuple[Any, bool]:
@@ -2931,6 +2934,7 @@ class TabularParquetSink(ExportSink):
         return max(len(cids), len(skeys))
 
     def _write_empty_parquet(self) -> None:
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         if self._contract_types:
             import pyarrow as pa
             import pyarrow.parquet as pq
@@ -5436,6 +5440,7 @@ def export_to_parquet(
     if df_mock is not None:
 
         def _write_parquet() -> int:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
             df_mock.to_parquet(path, index=False, **config.pandas_kwargs)
             return len(df_mock)
 
@@ -5536,6 +5541,7 @@ def export_to_excel(
     if df_mock is not None:
 
         def _write_excel() -> int:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
             df_mock.to_excel(path, index=False, **config.pandas_kwargs)
             return len(df_mock)
 
@@ -5641,6 +5647,7 @@ def export_to_excel(
             if dest_exists and "sheet_name" in excel_kwargs and has_native_to_excel:
                 _atomic_write_excel_sheet(target, preserve_siblings=True)
             else:
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
                 target.to_excel(path, index=False, **excel_kwargs)
             return
 

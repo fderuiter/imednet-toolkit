@@ -9,7 +9,9 @@ This module provides the ImednetSDK class which:
 from __future__ import annotations
 
 import inspect
+import os
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack
+from dataclasses import replace
 from importlib.metadata import EntryPoint, entry_points
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Never, Self, TypeVar, cast
@@ -249,10 +251,11 @@ class _BaseSDK:
         simulation_mode: bool | None,
         auth: AuthStrategy | None,
         credential_source: CredentialSource | None,
-        has_injected_client: bool,
+        injected_client: Client | AsyncClient | None = None,
         has_injected_transport: bool = False,
     ) -> Config:
         """Resolve SDK configuration once and initialize common SDK state."""
+        has_injected_client = injected_client is not None
         if has_injected_client and auth is not None:
             raise ValueError("An injected client already owns authentication")
         effective_source = credential_source if auth is None else None
@@ -285,7 +288,41 @@ class _BaseSDK:
                 has_transport=has_injected_transport,
             )
         from .constants import DEFAULT_BASE_URL
-        from .utils.url import sanitize_base_url
+        from .utils.url import _safe_optional_attr, sanitize_base_url
+
+        if injected_client is not None:
+            new_base_url = resolved.base_url
+            injected_url = _safe_optional_attr(injected_client, "base_url")
+            if (
+                not (isinstance(resolved.base_url, str) and resolved.base_url.strip())
+                and isinstance(injected_url, str)
+                and injected_url.strip()
+            ):
+                sanitized_injected_url = sanitize_base_url(injected_url.strip())
+                if sanitized_injected_url:
+                    new_base_url = sanitized_injected_url
+
+            new_strict_mode = resolved.strict_mode
+            if strict_mode is None and config is None and os.getenv("IMEDNET_STRICT_MODE") is None:
+                injected_strict = _safe_optional_attr(injected_client, "strict_mode")
+                if isinstance(injected_strict, bool):
+                    new_strict_mode = injected_strict
+
+            new_simulation_mode = resolved.simulation_mode or (
+                _safe_optional_attr(injected_client, "simulation_mode") is True
+            )
+
+            if (
+                new_base_url != resolved.base_url
+                or new_strict_mode != resolved.strict_mode
+                or new_simulation_mode != resolved.simulation_mode
+            ):
+                resolved = replace(
+                    resolved,
+                    base_url=new_base_url,
+                    strict_mode=new_strict_mode,
+                    simulation_mode=new_simulation_mode,
+                )
 
         self.config = resolved
         self._security_key = resolved.security_key
@@ -482,26 +519,12 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             simulation_mode=simulation_mode,
             auth=auth,
             credential_source=credential_source,
-            has_injected_client=client is not None,
+            injected_client=client,
             has_injected_transport=transport is not None,
         )
 
         if client is not None:
             self._client = client
-            injected_url = getattr(client, "base_url", None)
-            injected_sim = getattr(client, "simulation_mode", False) is True
-            if (
-                self.config.base_url is None
-                and isinstance(injected_url, str)
-                and injected_url.strip()
-            ) or (injected_sim and not self.config.simulation_mode):
-                from dataclasses import replace
-
-                self.config = replace(
-                    self.config,
-                    base_url=self.config.base_url or injected_url,
-                    simulation_mode=self.config.simulation_mode or injected_sim,
-                )
         else:
             retry_config = self._resolve_retry_config(
                 retry_config=retry_config,
@@ -662,26 +685,12 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             simulation_mode=simulation_mode,
             auth=auth,
             credential_source=credential_source,
-            has_injected_client=async_client is not None,
+            injected_client=async_client,
             has_injected_transport=transport is not None,
         )
 
         if async_client is not None:
             self._async_client = async_client
-            injected_url = getattr(async_client, "base_url", None)
-            injected_sim = getattr(async_client, "simulation_mode", False) is True
-            if (
-                self.config.base_url is None
-                and isinstance(injected_url, str)
-                and injected_url.strip()
-            ) or (injected_sim and not self.config.simulation_mode):
-                from dataclasses import replace
-
-                self.config = replace(
-                    self.config,
-                    base_url=self.config.base_url or injected_url,
-                    simulation_mode=self.config.simulation_mode or injected_sim,
-                )
         else:
             retry_config = self._resolve_retry_config(
                 retry_config=retry_config,

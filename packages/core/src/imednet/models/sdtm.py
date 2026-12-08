@@ -19,7 +19,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -3282,6 +3282,14 @@ _LEGACY_DD_DEVICE_KEYS_LOWER: frozenset[str] = frozenset(
         "dddate",
         "dd_date",
         "ddstdtc",
+        "ddoccurred",
+        "dd_occurred",
+        "ddrelationship",
+        "dd_relationship",
+        "ddrel",
+        "ddactiontaken",
+        "dd_action_taken",
+        "ddacn",
     }
 )
 _FINDINGS_DD_KEYS_LOWER: frozenset[str] = frozenset(
@@ -3299,6 +3307,25 @@ _FINDINGS_DD_KEYS_LOWER: frozenset[str] = frozenset(
         "dd_dtc",
     }
 )
+
+
+def classify_dd_domain_fields(
+    fields: Iterable[str],
+) -> Literal["findings", "legacy_device", "unknown"]:
+    """Classify field names under SDTM domain ``DD``.
+
+    Returns ``"findings"`` if any CDISC SDTMIG v3.3 Findings Death Details key
+    (e.g. ``DDTESTCD``, ``DDTEST``, ``DDORRES``, ``DDDTC``) is present,
+    ``"legacy_device"`` if legacy Device Deficiency keys (e.g. ``ddTerm``,
+    ``ddCategory``, ``ddSerious``, ``ddDate``) are present without Findings
+    keys, or ``"unknown"`` otherwise.
+    """
+    lower_keys = {str(k).lower() for k in fields}
+    if lower_keys & _FINDINGS_DD_KEYS_LOWER:
+        return "findings"
+    if lower_keys & _LEGACY_DD_DEVICE_KEYS_LOWER:
+        return "legacy_device"
+    return "unknown"
 
 
 def _resolve_dd_legacy_spec_if_needed(
@@ -3329,12 +3356,12 @@ def _resolve_dd_legacy_spec_if_needed(
             elif isinstance(rec, BaseModel):
                 payload = rec.__dict__
         if isinstance(payload, Mapping):
-            low_keys = {str(k).lower() for k in payload}
-            if low_keys & _FINDINGS_DD_KEYS_LOWER:
+            classification = classify_dd_domain_fields(payload)
+            if classification == "findings":
                 return None
-            if low_keys & _LEGACY_DD_DEVICE_KEYS_LOWER:
+            if classification == "legacy_device":
                 has_legacy_device = True
-            if low_keys & {"ddspid", "dd_spid", "spid"}:
+            if {str(k).lower() for k in payload} & {"ddspid", "dd_spid", "spid"}:
                 has_spid = True
     if not has_legacy_device:
         return None
@@ -3515,6 +3542,7 @@ __all__ = [
     "_iter_sorted_sdtm_frames",
     "async_iter_subject_ordered_sdtm_records",
     "build_form_sdtm_domain_map",
+    "classify_dd_domain_fields",
     "coalesce_sdtm_dm_row",
     "deduplicate_sdtm_rows",
     "extract_record_form_ref",
