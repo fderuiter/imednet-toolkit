@@ -282,6 +282,43 @@
             }
         }
 
+        function copyTextWithExecCommand(text) {
+            if (
+                typeof document === "undefined" ||
+                typeof document.createElement !== "function" ||
+                typeof document.execCommand !== "function" ||
+                !document.body ||
+                typeof document.body.appendChild !== "function"
+            ) {
+                return false;
+            }
+            const helper = document.createElement("textarea");
+            helper.value = text;
+            if (typeof helper.setAttribute === "function") {
+                helper.setAttribute("readonly", "");
+            }
+            if (helper.style) {
+                helper.style.position = "fixed";
+                helper.style.opacity = "0";
+                helper.style.pointerEvents = "none";
+            }
+            document.body.appendChild(helper);
+            try {
+                if (typeof helper.select === "function") {
+                    helper.select();
+                }
+                return Boolean(document.execCommand("copy"));
+            } catch (_execErr) {
+                return false;
+            } finally {
+                if (typeof helper.remove === "function") {
+                    helper.remove();
+                } else if (helper.parentNode && typeof helper.parentNode.removeChild === "function") {
+                    helper.parentNode.removeChild(helper);
+                }
+            }
+        }
+
         btn.addEventListener("click", function () {
             const text = getText();
             if (skipEmpty && !text) {
@@ -292,7 +329,11 @@
                 !navigator.clipboard ||
                 typeof navigator.clipboard.writeText !== "function"
             ) {
-                handleFailure();
+                if (copyTextWithExecCommand(text)) {
+                    handleSuccess();
+                } else {
+                    handleFailure();
+                }
                 return;
             }
             try {

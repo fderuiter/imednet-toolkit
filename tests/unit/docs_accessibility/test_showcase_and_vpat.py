@@ -1,6 +1,9 @@
 """Scenario explorer showcase, VPAT, diagram validator, and CLI contrast tests."""
 
+import json
 import re
+import shutil
+import subprocess
 
 import pytest
 from tests.unit.docs_accessibility._helpers import REPO_ROOT, contrast_ratio
@@ -424,3 +427,152 @@ def test_diagram_validator_skips_acc_directives_and_verifies_all_15_diagrams() -
         assert extract_acc_title(block_lines), (
             f"{rel_path}:{lineno} inline diagram missing accTitle"
         )
+
+
+@pytest.mark.unit
+def test_auditor_vpat_sdk_snippet_switching() -> None:
+    """Verify showcase.js defines SNIPPETS.sdk.vpat and switches between part11 and vpat in SDK and CLI modes."""
+    showcase_js = (REPO_ROOT / "docs/_static/showcase.js").read_text(encoding="utf-8")
+    assert "SNIPPETS.sdk.vpat" in showcase_js
+    assert "WCAG 2.1 Level AA" in showcase_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to execute showcase.js unit tests"
+
+    js_probe = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/showcase.js"))}, "utf8");
+
+    function makeEl(id, initialValue) {{
+        const handlers = {{}};
+        const attrs = {{}};
+        return {{
+            id,
+            value: initialValue || "",
+            textContent: "",
+            innerHTML: "",
+            className: "",
+            hidden: false,
+            classList: {{
+                add: () => {{}},
+                remove: () => {{}},
+                contains: () => false
+            }},
+            hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+            getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+            addEventListener: (ev, cb) => {{ handlers[ev] = cb; }},
+            trigger: (ev) => {{ if (handlers[ev]) handlers[ev]({{ preventDefault: () => {{}} }}); }}
+        }};
+    }}
+
+    const els = {{
+        "#aud-scenario-select": makeEl("aud-scenario-select", "part11"),
+        "#aud-mode-sdk": makeEl("aud-mode-sdk"),
+        "#aud-mode-cli": makeEl("aud-mode-cli"),
+        "#aud-snippet-title": makeEl("aud-snippet-title"),
+        "#aud-code-display": makeEl("aud-code-display"),
+        "#aud-snippet-copy-btn": makeEl("aud-snippet-copy-btn"),
+        "#aud-metric-badge": makeEl("aud-metric-badge"),
+        "#aud-tab-table": makeEl("aud-tab-table"),
+        "#aud-tab-json": makeEl("aud-tab-json"),
+        "#aud-view-table": makeEl("aud-view-table"),
+        "#aud-view-json": makeEl("aud-view-json"),
+        "#aud-json-pre code": makeEl("aud-json-pre-code"),
+        "#aud-copy-btn": makeEl("aud-copy-btn")
+    }};
+
+    const root = {{
+        querySelector: (sel) => els[sel] || null,
+        querySelectorAll: () => []
+    }};
+
+    const doc = {{
+        readyState: "complete",
+        getElementById: (id) => (id === "interactive-showcase-root" ? root : null),
+        querySelector: (sel) => (sel === ".interactive-showcase-container" ? root : null),
+        querySelectorAll: () => [],
+        addEventListener: () => {{}},
+        body: {{}}
+    }};
+
+    const sandbox = {{
+        document: doc,
+        navigator: {{}},
+        window: {{ location: {{ hash: "" }}, addEventListener: () => {{}} }},
+        console,
+        Set,
+        Object,
+        Promise,
+        setTimeout: () => 1,
+        clearTimeout: () => {{}}
+    }};
+    sandbox.globalThis = sandbox;
+    sandbox.addEventListener = () => {{}};
+
+    vm.runInNewContext(source, sandbox);
+
+    const part11Sdk = {{
+        title: els["#aud-snippet-title"].textContent,
+        code: els["#aud-code-display"].textContent,
+        lang: els["#aud-code-display"].className
+    }};
+
+    els["#aud-scenario-select"].value = "vpat";
+    els["#aud-scenario-select"].trigger("change");
+    const vpatSdk = {{
+        title: els["#aud-snippet-title"].textContent,
+        code: els["#aud-code-display"].textContent,
+        lang: els["#aud-code-display"].className
+    }};
+
+    els["#aud-mode-cli"].trigger("click");
+    const vpatCli = {{
+        title: els["#aud-snippet-title"].textContent,
+        code: els["#aud-code-display"].textContent,
+        lang: els["#aud-code-display"].className
+    }};
+
+    els["#aud-mode-sdk"].trigger("click");
+    const vpatBackToSdk = {{
+        title: els["#aud-snippet-title"].textContent,
+        code: els["#aud-code-display"].textContent,
+        lang: els["#aud-code-display"].className
+    }};
+
+    els["#aud-scenario-select"].value = "part11";
+    els["#aud-scenario-select"].trigger("change");
+    const part11BackToSdk = {{
+        title: els["#aud-snippet-title"].textContent,
+        code: els["#aud-code-display"].textContent,
+        lang: els["#aud-code-display"].className
+    }};
+
+    console.log(JSON.stringify({{
+        part11Sdk,
+        vpatSdk,
+        vpatCli,
+        vpatBackToSdk,
+        part11BackToSdk
+    }}));
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+
+    assert payload["part11Sdk"]["title"] == "Read-Only Scenario Snippet (STUDY / REC-601)"
+    assert payload["part11Sdk"]["lang"] == "language-python"
+    assert "RecordRevision.validate_chain" in payload["part11Sdk"]["code"]
+
+    assert payload["vpatSdk"]["title"] == "Read-Only Scenario Snippet (WCAG 2.1 AA / VPAT)"
+    assert payload["vpatSdk"]["lang"] == "language-python"
+    assert "VPAT.rst" in payload["vpatSdk"]["code"]
+    assert "WCAG 2.1 Level AA" in payload["vpatSdk"]["code"]
+    assert "RecordRevision.validate_chain" not in payload["vpatSdk"]["code"]
+
+    assert payload["vpatCli"]["lang"] == "language-bash"
+    assert "test_docs_accessibility.py" in payload["vpatCli"]["code"]
+
+    assert payload["vpatBackToSdk"] == payload["vpatSdk"]
+    assert payload["part11BackToSdk"] == payload["part11Sdk"]

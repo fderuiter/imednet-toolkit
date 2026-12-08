@@ -149,6 +149,11 @@ def test_showcase_js_sdk_snippets_execute_under_simulation_transport(
         assert namespace.get("issues") == []
         return
 
+    if scenario == "vpat":
+        principles = namespace.get("principles")
+        assert isinstance(principles, list) and len(principles) == 4
+        return
+
     expected_models: dict[str, type[object]] = {
         "records": Record,
         "studies": Study,

@@ -2006,6 +2006,7 @@ SHOWCASE_EXPECTED_SDK_SCENARIOS: tuple[str, ...] = (
     "queries",
     "datadict",
     "audit",
+    "vpat",
 )
 
 CONTEXT_REQUIRED_CANONICAL_TERMS: tuple[str, ...] = (
@@ -2748,6 +2749,15 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
             if not isinstance(issues_obj, list) or issues_obj:
                 errors.append(
                     f"{snippet_label}: Expected empty validation list 'issues', got {issues_obj!r}"
+                )
+            continue
+
+        if scenario == "vpat":
+            principles_obj = namespace.get("principles")
+            if not isinstance(principles_obj, list) or len(principles_obj) != 4:
+                errors.append(
+                    f"{snippet_label}: Expected 4 WCAG 2.1 Level AA principles in 'principles', "
+                    f"got {principles_obj!r}"
                 )
             continue
 

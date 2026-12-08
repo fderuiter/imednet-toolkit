@@ -1024,7 +1024,8 @@
             variables: `# List study variables and inspect metadata\nfrom imednet import ImednetSDK\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    variables = list(sdk.variables.list(study_key="STUDY"))\n    for v in variables[:5]:\n        print(f"{v.variable_name} ({v.variable_type}) on {v.form_key}")`,
             queries: `# Inspect open study queries by variable\nfrom imednet import ImednetSDK\nfrom imednet.models.queries import QueryStatus\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    queries = [\n        q for q in sdk.queries.list(study_key="STUDY")\n        if q.status == QueryStatus.OPEN\n    ]\n    print(f"Open queries: {len(queries)}")`,
             datadict: `# Extract and validate the canonical Study Data Dictionary\nfrom imednet import ImednetSDK\nfrom imednet.datadict import load_from_api, validate\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    datadict = load_from_api(sdk, "STUDY")\n    issues = validate(datadict)\n    form = next((f for f in datadict.forms if f.formKey == "F_VS"), None)\n    if form is not None:\n        print(f"{form.formKey}: {len(form.variables)} variables, {len(issues)} issues")`,
-            audit: `# Verify 21 CFR Part 11 RecordRevision chain integrity\nfrom imednet import ImednetSDK\nfrom imednet.models.record_revisions import RecordRevision\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    audit = list(sdk.record_revisions.list(study_key="STUDY", record_id=601))\n    validated_chain = RecordRevision.validate_chain(audit)\n    print(f"Verified {len(validated_chain)} revisions for REC-601")`
+            audit: `# Verify 21 CFR Part 11 RecordRevision chain integrity\nfrom imednet import ImednetSDK\nfrom imednet.models.record_revisions import RecordRevision\n\nwith ImednetSDK(simulation_mode=True) as sdk:\n    audit = list(sdk.record_revisions.list(study_key="STUDY", record_id=601))\n    validated_chain = RecordRevision.validate_chain(audit)\n    print(f"Verified {len(validated_chain)} revisions for REC-601")`,
+            vpat: `# Verify WCAG 2.1 Level AA conformance declarations in docs/reference/VPAT.rst\nfrom pathlib import Path\n\nvpat_text = Path("docs/reference/VPAT.rst").read_text(encoding="utf-8")\nprinciples = [\n    line.strip()\n    for line in vpat_text.splitlines()\n    if "Supports (WCAG 2.1 Level AA)" in line\n]\nassert len(principles) == 4\nprint(f"Verified {len(principles)} WCAG 2.1 Level AA principles in VPAT.rst")`
         },
         rest: {
             records: `GET /api/v1/edc/studies/STUDY/records?filter=formKey==F_VS&size=10 HTTP/1.1\nHost: edc.prod.imednetapi.com\nx-api-key: <API_KEY>\nx-imn-security-key: <SECURITY_KEY>\nAccept: application/json`,
@@ -1233,6 +1234,43 @@
             }, 1500);
         }
 
+        function copyTextWithExecCommand(text) {
+            if (
+                typeof document === "undefined" ||
+                typeof document.createElement !== "function" ||
+                typeof document.execCommand !== "function" ||
+                !document.body ||
+                typeof document.body.appendChild !== "function"
+            ) {
+                return false;
+            }
+            const helper = document.createElement("textarea");
+            helper.value = text;
+            if (typeof helper.setAttribute === "function") {
+                helper.setAttribute("readonly", "");
+            }
+            if (helper.style) {
+                helper.style.position = "fixed";
+                helper.style.opacity = "0";
+                helper.style.pointerEvents = "none";
+            }
+            document.body.appendChild(helper);
+            try {
+                if (typeof helper.select === "function") {
+                    helper.select();
+                }
+                return Boolean(document.execCommand("copy"));
+            } catch (_execErr) {
+                return false;
+            } finally {
+                if (typeof helper.remove === "function") {
+                    helper.remove();
+                } else if (helper.parentNode && typeof helper.parentNode.removeChild === "function") {
+                    helper.parentNode.removeChild(helper);
+                }
+            }
+        }
+
         btn.addEventListener("click", function () {
             const text = typeof getText === "function" ? getText() : "";
             if (
@@ -1240,8 +1278,13 @@
                 !navigator.clipboard ||
                 typeof navigator.clipboard.writeText !== "function"
             ) {
-                setFallbackState("Copy failed");
-                onFailure();
+                if (copyTextWithExecCommand(text)) {
+                    setFallbackState("Copied!");
+                    onSuccess();
+                } else {
+                    setFallbackState("Copy failed");
+                    onFailure();
+                }
                 return;
             }
             try {
@@ -1927,7 +1970,8 @@
             }
             if (!audCodeDisplay) return;
             if (currentAudMode === "sdk") {
-                audCodeDisplay.textContent = SNIPPETS.sdk.audit;
+                audCodeDisplay.textContent =
+                    scenario === "vpat" ? SNIPPETS.sdk.vpat : SNIPPETS.sdk.audit;
                 audCodeDisplay.className = "language-python";
             } else {
                 audCodeDisplay.textContent = SNIPPETS.cli[scenario] || SNIPPETS.cli.part11;

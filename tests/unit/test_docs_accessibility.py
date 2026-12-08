@@ -2551,13 +2551,40 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         timeout=3500,
                     )
 
-                # Test missing clipboard API on .hero-copy-btn
+                # Test missing clipboard API on .hero-copy-btn: execCommand fallback succeeds
                 idx_page.evaluate(
                     """() => {
                         Object.defineProperty(navigator, 'clipboard', {
                             configurable: true,
                             value: undefined
                         });
+                    }"""
+                )
+                idx_page.locator(".hero-copy-btn").click()
+                idx_page.wait_for_function(
+                    "() => document.querySelector('.hero-copy-btn').textContent === 'Copied!'"
+                )
+                hero_fallback_ok = idx_page.evaluate(
+                    """() => ({
+                        ariaLabel: document.querySelector('.hero-copy-btn').getAttribute('aria-label'),
+                        statusText: document.querySelector('.hero-copy-status').textContent
+                    })"""
+                )
+                assert hero_fallback_ok["ariaLabel"] == "Copied! - Copy pip install commands"
+                assert "Install commands copied to clipboard." in hero_fallback_ok["statusText"]
+                idx_page.wait_for_function(
+                    """() => {
+                        const btn = document.querySelector('.hero-copy-btn');
+                        return btn.textContent === 'Copy' &&
+                            btn.getAttribute('aria-label') === 'Copy pip install commands';
+                    }""",
+                    timeout=3500,
+                )
+
+                # Test missing clipboard API + failing execCommand on .hero-copy-btn
+                idx_page.evaluate(
+                    """() => {
+                        document.execCommand = () => false;
                     }"""
                 )
                 idx_page.locator(".hero-copy-btn").click()
