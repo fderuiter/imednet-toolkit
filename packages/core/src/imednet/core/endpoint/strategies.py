@@ -4,6 +4,7 @@ This module implements the ParamProcessor strategy pattern, allowing endpoints
 to customize how filters are processed and special parameters are extracted.
 """
 
+from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from imednet.core.protocols import ParamProcessor
@@ -63,6 +64,7 @@ class MappingParamProcessor(ParamProcessor):
         defaults: dict[str, Any] | None = None,
         *,
         include_common_params: bool = True,
+        param_types: Mapping[str, type] | None = None,
     ) -> None:
         """Initialize the processor with a mapping.
 
@@ -71,11 +73,39 @@ class MappingParamProcessor(ParamProcessor):
                      and values are the API parameter names to map them to.
             defaults: A dictionary of default values for keys not found in filters.
             include_common_params: Whether to include standard pagination, sort, and filter keys.
+            param_types: Optional mapping of canonical API parameter names to expected Python types
+                         (for example, ``{"includeInactive": bool}`` for strict boolean validation).
         """
         base_mapping = dict(COMMON_LIST_PARAM_MAPPING) if include_common_params else {}
         base_mapping.update(mapping)
         self.mapping = base_mapping
         self.defaults = defaults or {}
+        self.param_types: dict[str, type] = dict(param_types) if param_types else {}
+
+    def validate_param(self, api_key: str, value: Any) -> Any:
+        """Validate and serialize a query parameter value according to declared types.
+
+        Args:
+            api_key: Canonical API query parameter name.
+            value: Raw value provided by the caller.
+
+        Returns:
+            Serialized query parameter value.
+
+        Raises:
+            ConfigurationError: If ``api_key`` has a strict type contract that ``value`` violates.
+        """
+        expected_type = self.param_types.get(api_key)
+        if expected_type is bool:
+            if not isinstance(value, bool):
+                raise ConfigurationError(
+                    f"Query parameter '{api_key}' must be a boolean, "
+                    f"got {value!r} ({type(value).__name__})."
+                )
+            return "true" if value else "false"
+        if isinstance(value, bool) and api_key not in _RAW_PASSTHROUGH_API_KEYS:
+            return str(value).lower()
+        return value
 
     def process_filters(self, filters: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         """Process filters using the configured mapping.
@@ -90,23 +120,26 @@ class MappingParamProcessor(ParamProcessor):
         special_params: dict[str, Any] = {}
 
         for filter_key, api_key in self.mapping.items():
-            value = None
-            if filter_key in filters:
-                value = filters.pop(filter_key)
-            elif filter_key in self.defaults:
-                value = self.defaults[filter_key]
-
-            if value is not None:
-                formatted = (
-                    str(value).lower()
-                    if isinstance(value, bool) and api_key not in _RAW_PASSTHROUGH_API_KEYS
-                    else value
+            if filter_key not in filters:
+                continue
+            value = filters.pop(filter_key)
+            if value is None and api_key not in self.param_types:
+                continue
+            formatted = self.validate_param(api_key, value)
+            if api_key in special_params and special_params[api_key] != formatted:
+                raise ConfigurationError(
+                    f"Conflicting values provided for query parameter '{api_key}'."
                 )
-                if api_key in special_params and special_params[api_key] != formatted:
-                    raise ConfigurationError(
-                        f"Conflicting values provided for query parameter '{api_key}'."
-                    )
-                special_params[api_key] = formatted
+            special_params[api_key] = formatted
+
+        for default_key, default_val in self.defaults.items():
+            api_key = self.mapping.get(default_key, default_key)
+            if api_key in special_params or default_val is None:
+                continue
+            if isinstance(default_val, bool) and api_key not in _RAW_PASSTHROUGH_API_KEYS:
+                special_params[api_key] = "true" if default_val else "false"
+            else:
+                special_params[api_key] = default_val
 
         return filters, special_params
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar
 
 from imednet.constants import DEFAULT_PAGE_SIZE, LARGE_PAGE_SIZE
@@ -19,6 +19,7 @@ from imednet.core.endpoint.dispatch import (
 from imednet.core.endpoint.operations import FilterGetOperation, ListOperation
 from imednet.core.endpoint.operations.get import PathGetOperation
 from imednet.core.endpoint.strategies import (
+    COMMON_LIST_PARAM_MAPPING,
     DefaultParamProcessor,
     OptionalStudyKeyStrategy,
     PopStudyKeyStrategy,
@@ -174,6 +175,7 @@ class _ListEndpointBase(GenericEndpoint[T]):
     FILTER_ATTRIBUTES: frozenset[str] | None = None
     LOCAL_FILTER_ATTRIBUTES: frozenset[str] | None = None
     SORT_ATTRIBUTES: frozenset[str] | None = None
+    SUPPORTED_QUERY_PARAMS: frozenset[str] | None = None
     ALLOW_RECORD_DATA_SORT: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -184,6 +186,12 @@ class _ListEndpointBase(GenericEndpoint[T]):
                 model_cls,
                 local_attributes=cls.LOCAL_FILTER_ATTRIBUTES,
             )
+        if cls.SUPPORTED_QUERY_PARAMS is None and isinstance(model_cls, type):
+            supported = set(COMMON_LIST_PARAM_MAPPING.values())
+            mapping = getattr(cls.PARAM_PROCESSOR, "mapping", None)
+            if isinstance(mapping, Mapping):
+                supported.update(mapping.values())
+            cls.SUPPORTED_QUERY_PARAMS = frozenset(supported)
 
     @property
     def study_key_strategy(self) -> StudyKeyStrategy:
@@ -200,6 +208,16 @@ class _ListEndpointBase(GenericEndpoint[T]):
         if self.PARAM_PROCESSOR:
             return self.PARAM_PROCESSOR
         return self.PARAM_PROCESSOR_CLS()
+
+    def _get_supported_query_params(self) -> frozenset[str]:
+        """Return the canonical top-level query parameters supported by this endpoint."""
+        if self.SUPPORTED_QUERY_PARAMS is not None:
+            return self.SUPPORTED_QUERY_PARAMS
+        supported = set(COMMON_LIST_PARAM_MAPPING.values())
+        mapping = getattr(self.param_processor, "mapping", None)
+        if isinstance(mapping, Mapping):
+            supported.update(mapping.values())
+        return frozenset(supported)
 
     def _validate_filter_attributes(
         self,
@@ -247,14 +265,46 @@ class _ListEndpointBase(GenericEndpoint[T]):
         """
         explicit_study_key_filter = study_key is not None and "studyKey" in filters
         filters = self._auto_filter(filters.copy())
+        supported_query_params = self._get_supported_query_params()
+
+        resolved_extra: dict[str, Any] = extra_params.copy() if extra_params is not None else {}
+        if "recordDataFilter" in supported_query_params and "record_data_filter" in resolved_extra:
+            rdf_alias_val = resolved_extra.pop("record_data_filter")
+            if rdf_alias_val is not None:
+                if (
+                    "recordDataFilter" in resolved_extra
+                    and resolved_extra["recordDataFilter"] is not None
+                    and resolved_extra["recordDataFilter"] != rdf_alias_val
+                ):
+                    raise ConfigurationError(
+                        "Conflicting values provided for query parameter 'recordDataFilter'."
+                    )
+                resolved_extra["recordDataFilter"] = rdf_alias_val
 
         processed_filters, special_params = self.param_processor.process_filters(filters)
         if special_params:
-            if extra_params is None:  # noqa: SIM108
-                extra_params = {}
-            else:
-                extra_params = extra_params.copy()
-            extra_params.update(special_params)
+            for key, val in special_params.items():
+                if (
+                    key in resolved_extra
+                    and resolved_extra[key] is not None
+                    and resolved_extra[key] != val
+                ):
+                    raise ConfigurationError(
+                        f"Conflicting values provided for query parameter '{key}'."
+                    )
+                resolved_extra[key] = val
+
+        if resolved_extra:
+            unsupported_query = sorted(k for k in resolved_extra if k not in supported_query_params)
+            if unsupported_query:
+                allowed_query = ", ".join(sorted(supported_query_params))
+                raise ConfigurationError(
+                    f"Unsupported query parameter(s) for {self.__class__.__name__}: "
+                    f"{', '.join(unsupported_query)}. "
+                    f"Allowed query parameters: {allowed_query}."
+                )
+
+        extra_params = resolved_extra or None
 
         if study_key is not None:
             if not self.requires_study_key and "studyKey" in processed_filters:
@@ -333,23 +383,19 @@ class _ListEndpointBase(GenericEndpoint[T]):
                 endpoint_name=self.__class__.__name__,
             )
 
-        record_data_filter = params.get("recordDataFilter")
-        if record_data_filter is None:
-            record_data_filter = params.get("record_data_filter")
-        if record_data_filter is not None:
-            validate_record_filter(record_data_filter)
-            if isinstance(record_data_filter, str):
-                stripped_rdf = record_data_filter.strip()
-                if stripped_rdf.lower() == "none":
-                    normalized_rdf = stripped_rdf
-                elif stripped_rdf:
-                    normalized_rdf = normalize_filter_connectors(stripped_rdf)
-                else:
-                    normalized_rdf = record_data_filter
-                if "recordDataFilter" in params:
+        if "recordDataFilter" in supported_query_params:
+            record_data_filter = params.get("recordDataFilter")
+            if record_data_filter is not None:
+                validate_record_filter(record_data_filter)
+                if isinstance(record_data_filter, str):
+                    stripped_rdf = record_data_filter.strip()
+                    if stripped_rdf.lower() == "none":
+                        normalized_rdf = stripped_rdf
+                    elif stripped_rdf:
+                        normalized_rdf = normalize_filter_connectors(stripped_rdf)
+                    else:
+                        normalized_rdf = record_data_filter
                     params["recordDataFilter"] = normalized_rdf
-                elif "record_data_filter" in params:
-                    params["record_data_filter"] = normalized_rdf
 
         return ParamState(study=study, params=params, other_filters=other_filters)
 

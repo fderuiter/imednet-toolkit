@@ -313,3 +313,90 @@ async def test_async_to_dataframe_missing_dependency(
 
     mock_list.assert_not_called()
     assert captured["count"] == 0
+
+
+@pytest.mark.parametrize("param_name", ["includeInactive", "include_inactive"])
+@pytest.mark.parametrize("invalid_value", [None, "TRUE", "yes", "true", "false", 123, 0, 1])
+def test_list_rejects_non_boolean_include_inactive_sync(dummy_client, param_name, invalid_value):
+    """Sync UsersEndpoint rejects non-boolean values for includeInactive and include_inactive."""
+    ep = users.UsersEndpoint(dummy_client)
+
+    with pytest.raises(ConfigurationError, match="includeInactive"):
+        ep.list(study_key="S1", **{param_name: invalid_value})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("param_name", ["includeInactive", "include_inactive"])
+@pytest.mark.parametrize("invalid_value", [None, "TRUE", "yes", "true", "false", 123, 0, 1])
+async def test_list_rejects_non_boolean_include_inactive_async(
+    dummy_client, param_name, invalid_value
+):
+    """Async UsersEndpoint rejects non-boolean values for includeInactive and include_inactive."""
+    ep = users.AsyncUsersEndpoint(dummy_client)
+
+    with pytest.raises(ConfigurationError, match="includeInactive"):
+        ep.list(study_key="S1", **{param_name: invalid_value})
+
+
+@pytest.mark.asyncio
+async def test_list_rejects_conflicting_include_inactive_aliases_and_accepts_matching(
+    dummy_client, paginator_factory, async_paginator_factory
+):
+    """Sync and async UsersEndpoint reject conflicting aliases and accept matching bool aliases."""
+    sync_ep = users.UsersEndpoint(dummy_client)
+    async_ep = users.AsyncUsersEndpoint(dummy_client)
+
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        sync_ep.list(study_key="S1", includeInactive=True, include_inactive=False)
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        sync_ep.list(study_key="S1", includeInactive=False, include_inactive=True)
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        async_ep.list(study_key="S1", includeInactive=True, include_inactive=False)
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        async_ep.list(study_key="S1", includeInactive=False, include_inactive=True)
+
+    sync_capture = paginator_factory(users, [{"userId": 1}])
+    list(sync_ep.list(study_key="S1", includeInactive=True, include_inactive=True))
+    assert sync_capture["params"] == {"includeInactive": "true"}
+
+    async_capture = async_paginator_factory(users, [{"userId": 1}])
+    _ = [
+        item
+        async for item in async_ep.list(study_key="S1", includeInactive=True, include_inactive=True)
+    ]
+    assert async_capture["params"] == {"includeInactive": "true"}
+
+
+@pytest.mark.parametrize("endpoint_cls", [users.UsersEndpoint, users.AsyncUsersEndpoint])
+@pytest.mark.parametrize("invalid_value", [None, "TRUE", "yes", 123])
+def test_users_resolve_params_validates_extra_params_include_inactive(
+    dummy_client, endpoint_cls, invalid_value
+):
+    """UsersOperationDef._resolve_params validates includeInactive passed via extra_params."""
+    ep = endpoint_cls(dummy_client)
+
+    with pytest.raises(ConfigurationError, match="includeInactive"):
+        ep._resolve_params("S1", extra_params={"includeInactive": invalid_value}, filters={})
+
+
+@pytest.mark.parametrize("endpoint_cls", [users.UsersEndpoint, users.AsyncUsersEndpoint])
+def test_users_resolve_params_extra_params_bool_and_conflict(dummy_client, endpoint_cls):
+    """UsersOperationDef._resolve_params formats bool extra_params and detects conflicts."""
+    ep = endpoint_cls(dummy_client)
+
+    state = ep._resolve_params("S1", extra_params={"includeInactive": True}, filters={})
+    assert state.params == {"includeInactive": "true"}
+
+    state_false = ep._resolve_params("S1", extra_params={"includeInactive": False}, filters={})
+    assert state_false.params == {"includeInactive": "false"}
+
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        ep._resolve_params(
+            "S1",
+            extra_params={"includeInactive": True},
+            filters={"include_inactive": False},
+        )
+
+    for bad_key in ("recordDataFilter", "record_data_filter", "unsupportedParam"):
+        with pytest.raises(ConfigurationError, match=bad_key):
+            ep._resolve_params("S1", extra_params={bad_key: "x==1"}, filters={})

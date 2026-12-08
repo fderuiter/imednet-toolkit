@@ -198,7 +198,9 @@ class Query(ImednetBaseModel):
     query_comments: list[QueryComment] | None = Field(
         default_factory=list[QueryComment], alias="queryComments"
     )
-    status: QueryStatus = Field(default=QueryStatus.OPEN, alias="status")
+    status: QueryStatus = Field(
+        default=QueryStatus.OPEN, alias="status", json_schema_extra={"sdk_only": True}
+    )
 
     @model_validator(mode="before")
     @classmethod

@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 from imednet.core.context import get_study_context, sdk_governance_context
 from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEndpoint
+from imednet.core.endpoint.strategies import MappingParamProcessor
 from imednet.core.endpoint.structs import ParamState
-from imednet.core.protocols import ParamProcessor
+from imednet.errors.validation import ConfigurationError
 from imednet.models.users import User
 from imednet.utils.filters import compile_sort_parameter, derive_model_sort_attributes
 
@@ -15,47 +16,22 @@ if TYPE_CHECKING:
     import pandas as pd
 
 
-class UsersParamProcessor(ParamProcessor):
-    """Parameter processor for user listing operations."""
-
-    def process_filters(self, filters: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Extract supported parameters and leave any unsupported ones in filters."""
-        filters = filters.copy()
-        special_params: dict[str, Any] = {}
-
-        # Handle includeInactive / include_inactive
-        if "includeInactive" in filters:
-            val = filters.pop("includeInactive")
-            special_params["includeInactive"] = (
-                str(val).lower() if isinstance(val, bool) else str(val)
-            )
-            filters.pop("include_inactive", None)
-        elif "include_inactive" in filters:
-            val = filters.pop("include_inactive")
-            special_params["includeInactive"] = (
-                str(val).lower() if isinstance(val, bool) else str(val)
-            )
-        else:
-            special_params["includeInactive"] = "false"
-
-        # Handle page, size, limit, sort, and raw filter
-        for key in ("page", "size", "limit", "sort"):
-            if key in filters:
-                val = filters.pop(key)
-                if val is not None:
-                    special_params[key] = val
-        if "filter" in filters:
-            special_params["filter"] = filters.pop("filter")
-
-        return filters, special_params
-
-
 class UsersOperationDef:
     """Definition for User operations."""
 
     PATH = "users"
     MODEL = User
-    PARAM_PROCESSOR = UsersParamProcessor()
+    PARAM_PROCESSOR = MappingParamProcessor(
+        {
+            "includeInactive": "includeInactive",
+            "include_inactive": "includeInactive",
+        },
+        defaults={"includeInactive": "false"},
+        param_types={"includeInactive": bool},
+    )
+    SUPPORTED_QUERY_PARAMS: frozenset[str] = frozenset(
+        {"includeInactive", "page", "size", "limit", "sort"}
+    )
     FILTER_ATTRIBUTES: frozenset[str] = frozenset()
     SORT_ATTRIBUTES: frozenset[str] = derive_model_sort_attributes(User)
 
@@ -80,11 +56,28 @@ class UsersOperationDef:
         """
         explicit_study_key_filter = study_key is not None and "studyKey" in filters
         filters = self._auto_filter(filters.copy())  # type: ignore[attr-defined]
+        explicit_include_inactive = "includeInactive" in filters or "include_inactive" in filters
+
+        resolved_extra: dict[str, Any] = extra_params.copy() if extra_params is not None else {}
+        if "includeInactive" in resolved_extra:
+            processor = self.param_processor  # type: ignore[attr-defined]
+            if isinstance(processor, MappingParamProcessor):
+                resolved_extra["includeInactive"] = processor.validate_param(
+                    "includeInactive",
+                    resolved_extra["includeInactive"],
+                )
 
         processed_filters, special_params = self.param_processor.process_filters(filters)  # type: ignore[attr-defined]
         if special_params:
-            extra_params = {} if extra_params is None else extra_params.copy()
-            extra_params.update(special_params)
+            for key, val in special_params.items():
+                if key == "includeInactive" and "includeInactive" in resolved_extra:
+                    if not explicit_include_inactive:
+                        continue
+                    if resolved_extra["includeInactive"] != val:
+                        raise ConfigurationError(
+                            "Conflicting values provided for query parameter 'includeInactive'."
+                        )
+                resolved_extra[key] = val
 
         if study_key is not None:
             processed_filters["studyKey"] = study_key
@@ -96,25 +89,15 @@ class UsersOperationDef:
         unsupported = [k for k in processed_filters if k != "studyKey"]
         if explicit_study_key_filter:
             unsupported.append("studyKey")
-        if extra_params:
-            unsupported.extend(
-                [
-                    k
-                    for k in extra_params
-                    if k not in ("includeInactive", "page", "size", "limit", "sort")
-                ]
-            )
+        if resolved_extra:
+            unsupported.extend([k for k in resolved_extra if k not in self.SUPPORTED_QUERY_PARAMS])
         if unsupported:
-            from imednet.errors.validation import ConfigurationError
-
             raise ConfigurationError(
                 f"Endpoint '{self.__class__.__name__}' does not support query filtering. "
                 f"Unsupported parameter(s): {', '.join(sorted(set(unsupported)))}."
             )
 
-        params: dict[str, Any] = {}
-        if extra_params:
-            params.update(extra_params)
+        params: dict[str, Any] = dict(resolved_extra)
 
         if "size" in params and params["size"] is not None:
             from imednet.constants import LARGE_PAGE_SIZE

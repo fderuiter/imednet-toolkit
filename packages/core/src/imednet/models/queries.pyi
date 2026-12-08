@@ -80,7 +80,9 @@ class Query(ImednetBaseModel):
     query_comments: list[QueryComment] | None = Field(
         default_factory=list[QueryComment], alias="queryComments"
     )
-    status: QueryStatus = Field(default=QueryStatus.OPEN, alias="status")
+    status: QueryStatus = Field(
+        default=QueryStatus.OPEN, alias="status", json_schema_extra={"sdk_only": True}
+    )
     study_key: str | None = Field(default=None, alias="studyKey")
     subject_id: int | None = Field(default=None, alias="subjectId")
     annotation_id: int | None = Field(default=None, alias="annotationId")

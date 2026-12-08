@@ -503,3 +503,126 @@ def test_sdk_query_compilation_acceptance_criteria() -> None:
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         list(sdk.visits.list("STUDY", start_date=datetime(2026, 1, 10, 8, 15, tzinfo=UTC)))
     assert seen_urls == []
+
+
+@pytest.mark.asyncio
+async def test_variables_and_queries_exclude_sdk_only_sort_attributes(dummy_client) -> None:
+    """VariablesEndpoint and QueriesEndpoint exclude SDK-only fields from SORT_ATTRIBUTES."""
+    from imednet.cli.utils.args import resolve_endpoint_sort_metadata
+
+    assert "required" not in variables.VariablesEndpoint.SORT_ATTRIBUTES
+    assert "required" not in variables.AsyncVariablesEndpoint.SORT_ATTRIBUTES
+    assert "status" not in queries.QueriesEndpoint.SORT_ATTRIBUTES
+    assert "status" not in queries.AsyncQueriesEndpoint.SORT_ATTRIBUTES
+
+    # Models preserve SDK-only fields for deserialization and client-side workflows
+    var = Variable.model_validate({"variableId": 1, "required": True})
+    assert var.required is True
+
+    sync_vars = variables.VariablesEndpoint(dummy_client)
+    async_vars = variables.AsyncVariablesEndpoint(dummy_client)
+    with pytest.raises(ConfigurationError, match="required"):
+        list(sync_vars.list(study_key="S1", sort="required,asc"))
+    with pytest.raises(ConfigurationError, match="required"):
+        _ = [item async for item in async_vars.list(study_key="S1", sort="required,asc")]
+
+    sync_queries = queries.QueriesEndpoint(dummy_client)
+    async_queries = queries.AsyncQueriesEndpoint(dummy_client)
+    with pytest.raises(ConfigurationError, match="status"):
+        list(sync_queries.list(study_key="S1", sort="status,asc"))
+    with pytest.raises(ConfigurationError, match="status"):
+        _ = [item async for item in async_queries.list(study_key="S1", sort="status,asc")]
+
+    # CLI sort metadata resolution reflects declarative SDK-only exclusions
+    var_sort_attrs, _ = resolve_endpoint_sort_metadata(Variable)
+    query_sort_attrs, _ = resolve_endpoint_sort_metadata(Query)
+    assert var_sort_attrs is not None and "required" not in var_sort_attrs
+    assert query_sort_attrs is not None and "status" not in query_sort_attrs
+
+
+NON_RECORD_ENDPOINTS = [
+    (cls, needs_study)
+    for cls, _mod, needs_study, _attr in (*ALL_COLLECTION_SYNC, *ALL_COLLECTION_ASYNC)
+    if cls not in (records.RecordsEndpoint, records.AsyncRecordsEndpoint)
+]
+
+
+@pytest.mark.parametrize(("endpoint_cls", "needs_study"), NON_RECORD_ENDPOINTS)
+@pytest.mark.parametrize(
+    "bad_extra",
+    [
+        {"recordDataFilter": "age>10"},
+        {"record_data_filter": "age>10"},
+        {"unsupportedQueryParam": "value"},
+    ],
+)
+def test_non_record_endpoints_reject_unsupported_extra_params(
+    dummy_client, endpoint_cls, needs_study, bad_extra
+) -> None:
+    """All non-record sync and async list endpoints reject recordDataFilter and unknown extra_params."""
+    ep = endpoint_cls(dummy_client)
+    study_key = "S1" if needs_study else None
+    with pytest.raises(ConfigurationError):
+        ep._resolve_params(study_key, extra_params=bad_extra, filters={})
+
+
+@pytest.mark.parametrize(
+    "endpoint_cls",
+    [records.RecordsEndpoint, records.AsyncRecordsEndpoint],
+)
+def test_records_endpoints_accept_record_data_filter_and_reject_conflicts(
+    dummy_client, endpoint_cls
+) -> None:
+    """RecordsEndpoint and AsyncRecordsEndpoint accept recordDataFilter/record_data_filter and reject conflicts."""
+    ep = endpoint_cls(dummy_client)
+
+    assert "recordDataFilter" in ep.SUPPORTED_QUERY_PARAMS
+
+    state_camel = ep._resolve_params(
+        "S1",
+        extra_params={"recordDataFilter": "age>10"},
+        filters={},
+    )
+    assert state_camel.params == {"recordDataFilter": "age>10"}
+
+    state_snake = ep._resolve_params(
+        "S1",
+        extra_params={"record_data_filter": "age>10"},
+        filters={},
+    )
+    assert state_snake.params == {"recordDataFilter": "age>10"}
+
+    state_matching = ep._resolve_params(
+        "S1",
+        extra_params={"recordDataFilter": "age>10", "record_data_filter": "age>10"},
+        filters={},
+    )
+    assert state_matching.params == {"recordDataFilter": "age>10"}
+
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        ep._resolve_params(
+            "S1",
+            extra_params={"recordDataFilter": "age>10", "record_data_filter": "age>20"},
+            filters={},
+        )
+
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        ep._resolve_params(
+            "S1",
+            extra_params={"recordDataFilter": "age>10"},
+            filters={"record_data_filter": "age>20"},
+        )
+
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        ep._resolve_params(
+            "S1",
+            extra_params=None,
+            filters={"recordDataFilter": "age>10", "record_data_filter": "age>20"},
+        )
+
+    with pytest.raises(ConfigurationError, match="unsupportedParam"):
+        ep._resolve_params(
+            "S1",
+            extra_params={"unsupportedParam": "1"},
+            filters={},
+        )

@@ -894,3 +894,64 @@ def test_attribute_date_compilation_utc_and_visit_schedule() -> None:
         )
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         compile_raw_filter_expression("visitDate==2026-01-10T14:30:00Z", model=Visit)
+
+
+def test_derive_model_sort_attributes_uses_declarative_sdk_only_metadata() -> None:
+    """derive_model_sort_attributes skips fields marked sdk_only without hardcoded class checks."""
+    from pydantic import BaseModel, Field
+
+    from imednet.models.queries import Query
+    from imednet.models.variables import Variable
+    from imednet.utils.filters import derive_model_sort_attributes
+
+    class _SyntheticModel(BaseModel):
+        wire_field: str | None = Field(default=None, alias="wireField")
+        local_flag: bool | None = Field(
+            default=None,
+            alias="localFlag",
+            json_schema_extra={"sdk_only": True},
+        )
+
+    assert "required" not in derive_model_sort_attributes(Variable)
+    assert "variableName" in derive_model_sort_attributes(Variable)
+    assert "status" not in derive_model_sort_attributes(Query)
+    assert "annotationId" in derive_model_sort_attributes(Query)
+    assert derive_model_sort_attributes(_SyntheticModel) == frozenset({"wireField"})
+
+
+def test_mapping_param_processor_strict_boolean_validation_and_conflicts() -> None:
+    """MappingParamProcessor validates strict bool params, applies defaults cleanly, and rejects conflicts."""
+    from imednet.core.endpoint.strategies import MappingParamProcessor
+    from imednet.errors.validation import ConfigurationError
+
+    processor = MappingParamProcessor(
+        {
+            "includeInactive": "includeInactive",
+            "include_inactive": "includeInactive",
+        },
+        defaults={"includeInactive": "false"},
+        param_types={"includeInactive": bool},
+    )
+
+    assert processor.process_filters({}) == ({}, {"includeInactive": "false"})
+    assert processor.process_filters({"include_inactive": True}) == (
+        {},
+        {"includeInactive": "true"},
+    )
+    assert processor.process_filters({"includeInactive": False}) == (
+        {},
+        {"includeInactive": "false"},
+    )
+    assert processor.process_filters({"includeInactive": True, "include_inactive": True}) == (
+        {},
+        {"includeInactive": "true"},
+    )
+
+    for bad_value in (None, "TRUE", "yes", "false", 123, 0, 1):
+        with pytest.raises(ConfigurationError, match="includeInactive"):
+            processor.process_filters({"include_inactive": bad_value})
+        with pytest.raises(ConfigurationError, match="includeInactive"):
+            processor.process_filters({"includeInactive": bad_value})
+
+    with pytest.raises(ConfigurationError, match="Conflicting values"):
+        processor.process_filters({"includeInactive": True, "include_inactive": False})

@@ -368,6 +368,12 @@ def _is_collection_annotation(annotation: Any) -> bool:
     return False
 
 
+def _is_sdk_only_field(field_info: Any) -> bool:
+    """Return True if a Pydantic ``FieldInfo`` marks the field as SDK-only."""
+    extra = getattr(field_info, "json_schema_extra", None)
+    return isinstance(extra, Mapping) and bool(extra.get("sdk_only"))
+
+
 def derive_model_sort_attributes(
     model: type[Any],
     *,
@@ -390,13 +396,12 @@ def derive_model_sort_attributes(
         if local_attributes
         else frozenset()
     )
-    is_query_model = getattr(model, "__name__", None) == "Query"
 
     sortable: set[str] = set()
     for field_name, field_info in model_fields.items():
         if _is_collection_annotation(getattr(field_info, "annotation", Any)):
             continue
-        if is_query_model and field_name == "status":
+        if _is_sdk_only_field(field_info):
             continue
         alias = getattr(field_info, "alias", None)
         canonical = alias if isinstance(alias, str) and alias else _snake_to_camel(field_name)
