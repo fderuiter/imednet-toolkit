@@ -1658,3 +1658,85 @@ def test_unified_soft_and_hard_bounds_across_loaders_odm_roundtrip_and_readiness
     assert high_rep is not None and high_rep.is_valid is False
     assert len(high_rep.errors) == 1
     assert high_rep.warnings == []
+
+
+def test_formless_updates_schema_cache_and_masked_phi_parity() -> None:
+    """Formless updates enforce type, unknown-variable, and masked_phi checks across SchemaCache, DataDictionary, and RecordCreateOperation."""
+    from imednet.core.endpoint.operations.record_create import RecordCreateOperation
+    from imednet.utils.tabular import MASKED_SENTINEL
+
+    cache = SchemaCache()
+    cache.populate(
+        [
+            ApiVariable(
+                studyKey="STUDY",
+                variable_name="AGE",
+                variable_type="Integer",
+                form_id=10,
+                form_key="F_DM",
+            ),
+            ApiVariable(
+                studyKey="STUDY",
+                variable_name="PATIENT_NAME",
+                variable_type="Text",
+                form_id=10,
+                form_key="F_DM",
+            ),
+        ],
+        study_key="STUDY",
+    )
+    dd = _sample_data_dictionary()
+    empty_cache = SchemaCache()
+
+    # 1. SchemaCache fail-fast & collect_errors parity on invalid type and unknown variable
+    bad_type = {"recordId": 100, "data": {"AGE": "not-an-int"}}
+    unknown_var = {"recordId": 100, "data": {"NO_SUCH_VAR": 1}}
+
+    with pytest.raises(ValidationError, match="integer"):
+        validate_record_entry(cache, bad_type, study_key="STUDY", collect_errors=False)
+    bad_type_report = validate_record_entry(cache, bad_type, study_key="STUDY", collect_errors=True)
+    assert not bad_type_report.is_valid
+    assert [e.rule_id for e in bad_type_report.errors] == ["invalid_type"]
+
+    with pytest.raises(ValidationError, match="Unknown variable NO_SUCH_VAR"):
+        validate_record_entry(cache, unknown_var, study_key="STUDY", collect_errors=False)
+    unknown_report = validate_record_entry(
+        cache, unknown_var, study_key="STUDY", collect_errors=True
+    )
+    assert not unknown_report.is_valid
+    assert [e.rule_id for e in unknown_report.errors] == ["unknown_variable"]
+
+    # 2. RecordCreateOperation rejects invalid formless updates against SchemaCache
+    for invalid_payload in (
+        bad_type,
+        unknown_var,
+        {"recordId": 100, "data": {"PATIENT_NAME": MASKED_SENTINEL}},
+    ):
+        with pytest.raises(ValidationError):
+            RecordCreateOperation(
+                path="/api/v1/edc/studies/STUDY/records",
+                records_data=[invalid_payload],
+                schema=cache,
+                study_key="STUDY",
+            )
+
+    # 3. Masked PHI sentinel on regular variables in formless updates across DataDictionary, SchemaCache, and empty SchemaCache
+    dd_masked = {"recordId": 101, "data": {"SUBJID": MASKED_SENTINEL}}
+    cache_masked = {"recordId": 101, "data": {"PATIENT_NAME": MASKED_SENTINEL}}
+    empty_cache_masked = {"recordId": 101, "data": {"PATIENT_NAME": MASKED_SENTINEL}}
+    empty_cache_sensitive_ind = {"recordId": 101, "data": {"DateOfBirth___1985": MASKED_SENTINEL}}
+
+    for schema_obj, payload, study_arg, expected_var in (
+        (dd, dd_masked, None, "SUBJID"),
+        (cache, cache_masked, "STUDY", "PATIENT_NAME"),
+        (empty_cache, empty_cache_masked, "STUDY", "PATIENT_NAME"),
+        (empty_cache, empty_cache_sensitive_ind, "STUDY", f"DateOfBirth___{MASKED_SENTINEL}"),
+    ):
+        with pytest.raises(ValidationError, match="masked PHI sentinel"):
+            validate_record_entry(schema_obj, payload, study_key=study_arg, collect_errors=False)
+        rep = validate_record_entry(schema_obj, payload, study_key=study_arg, collect_errors=True)
+        assert not rep.is_valid
+        assert [e.rule_id for e in rep.errors] == ["masked_phi"]
+        assert rep.errors[0].variable_name == expected_var
+        if expected_var.startswith("DateOfBirth___"):
+            assert "1985" not in (rep.errors[0].message or "")
