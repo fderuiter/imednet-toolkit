@@ -27,12 +27,14 @@ class PyodideButtonNode(nodes.General, nodes.Element):
         self["text"] = text
 
     def to_html(self) -> str:
-        """Render an accessible button element for client-side Pyodide initialization."""
+        """Render an accessible button element and status live region for Pyodide initialization."""
         escaped_text = html.escape(str(self["text"]), quote=True)
         return (
             f'<button type="button" title="{escaped_text}" '
             f'class="thebe-launch-button pyodide-launch-button" '
             f'data-pyodide-launch="true">{escaped_text}</button>'
+            '<span class="pyodide-launch-status" role="status" '
+            'aria-live="polite" aria-atomic="true"></span>'
         )
 
 
