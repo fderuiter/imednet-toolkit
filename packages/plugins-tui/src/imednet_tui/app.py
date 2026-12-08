@@ -351,17 +351,19 @@ def _extract_subject_status(sub: object) -> str:
 
 def _format_subject_row(sub: object) -> tuple[Text, Text, Text, Text]:
     """Format a subject record into literal Rich ``Text`` cells for ``SubjectTable``."""
-    sub_id = (
-        _clean_scalar(getattr(sub, "subject_id", None))
-        or _clean_scalar(getattr(sub, "subject_key", None))
+    sub_label = (
+        _clean_scalar(_get_configured_attr(sub, "subject_key"))
+        or _clean_scalar(_get_configured_attr(sub, "subject_id"))
         or "-"
     )
-    raw_site_id = getattr(sub, "site_id", None)
-    cleaned_site_id = _clean_scalar(raw_site_id) if raw_site_id is not None else None
-    site_id_str = cleaned_site_id if cleaned_site_id is not None else "-"
+    site_label = (
+        _clean_scalar(_get_configured_attr(sub, "site_name"))
+        or _clean_scalar(_get_configured_attr(sub, "site_id"))
+        or "-"
+    )
     status_str = _extract_subject_status(sub)
-    created_str = _clean_scalar(getattr(sub, "date_created", None)) or "-"
-    return (Text(sub_id), Text(site_id_str), Text(status_str), Text(created_str))
+    created_str = _clean_scalar(_get_configured_attr(sub, "date_created")) or "-"
+    return (Text(sub_label), Text(site_label), Text(status_str), Text(created_str))
 
 
 async def _fetch_bounded_facade_items(
@@ -389,16 +391,35 @@ async def _fetch_bounded_facade_items(
     return items[:limit], truncated
 
 
+def _resolve_widget_phi_registry(widget: Any) -> SensitivityRegistry | None:
+    """Resolve the active study ``SensitivityRegistry`` when ``widget`` is on a dashboard."""
+    with contextlib.suppress(Exception):
+        screen: Any = widget.screen
+        if isinstance(screen, DashboardScreen):
+            return screen.active_phi_registry()
+    return None
+
+
+def _sync_pane_state(widget: Any) -> None:
+    """Synchronize the parent pane placeholder and missing-Study notice on ``DashboardScreen``."""
+    with contextlib.suppress(Exception):
+        screen: Any = widget.screen
+        if isinstance(screen, DashboardScreen):
+            screen.sync_pane_placeholder(widget)
+
+
 def _sync_widget_truncation(widget: Any, count: int, truncated: bool) -> None:
     """Update parent container subtitle and dashboard truncation banner."""
     with contextlib.suppress(Exception):
+        screen: Any = widget.screen
+        if isinstance(screen, DashboardScreen):
+            screen.sync_container_chrome()
+            screen.refresh_truncation_notice()
+            return
         if isinstance(widget.parent, Container):
             widget.parent.border_subtitle = (
                 f"First {count} shown (press 'a' for all)" if truncated else ""
             )
-        screen: Any = widget.screen
-        if isinstance(screen, DashboardScreen):
-            screen.refresh_truncation_notice()
 
 
 def _fallback_item_label(item: ListItem, default: str) -> str:
@@ -552,6 +573,9 @@ class StudyList(ListView):
         self.loaded = False
         self.truncated = False
         self.status_notice = ""
+        self.pane_state: str = "unselected"
+        self.error_message: str = ""
+        self.item_count: int = 0
         self._study_items: dict[str, tuple[str, str]] = {}
         self._request_id = 0
 
@@ -569,6 +593,10 @@ class StudyList(ListView):
 
     async def on_mount(self) -> None:
         """Load studies automatically upon mounting the widget."""
+        with contextlib.suppress(Exception):
+            screen_obj: Any = self.screen
+            if isinstance(screen_obj, DashboardScreen) and not screen_obj.has_log_handler:
+                return
         await self.load_studies()
 
     async def load_studies(self, *, load_all: bool = False) -> None:
@@ -582,6 +610,9 @@ class StudyList(ListView):
         was_loaded = self.loaded
         prev_index = self.index if was_loaded else None
         self.loading = True
+        self.pane_state = "loading"
+        self.error_message = ""
+        _sync_pane_state(self)
         limit = None if load_all else DEFAULT_FETCH_LIMIT
         try:
             studies, truncated = await _fetch_bounded_facade_items(
@@ -635,20 +666,37 @@ class StudyList(ListView):
                     return
                 self.index = target_index
             self.loaded = True
+            self.item_count = len(items)
+            self.pane_state = "ready" if items else "empty"
+            self.error_message = ""
             self.truncated = truncated
             self.status_notice = (
                 f"Showing first {len(items)} studies (truncated — press 'a' to load all)"
                 if truncated
                 else ""
             )
+            _sync_pane_state(self)
             _sync_widget_truncation(self, len(items), truncated)
         except Exception as e:
-            if request_id == self._request_id and hasattr(self.app, "notify"):
-                self.app.notify(
-                    f"Error loading studies: {_sanitize_text(e)}",
-                    severity="error",
-                    markup=False,
+            if request_id == self._request_id:
+                reg = _resolve_widget_phi_registry(self)
+                sanitized_err = _sanitize_text(e, registry=reg)
+                self.pane_state = "error"
+                self.error_message = f"Error loading Studies — Press 'r' to retry: {sanitized_err}"
+                self.truncated = False
+                self.status_notice = ""
+                logging.getLogger("imednet_tui").error(
+                    "Error loading Studies: %s",
+                    sanitized_err,
                 )
+                _sync_pane_state(self)
+                _sync_widget_truncation(self, self.item_count, False)
+                if hasattr(self.app, "notify"):
+                    self.app.notify(
+                        f"Error loading studies: {sanitized_err}",
+                        severity="error",
+                        markup=False,
+                    )
         finally:
             if request_id == self._request_id:
                 self.loading = False
@@ -696,10 +744,36 @@ class SiteList(ListView):
         super().__init__(**kwargs)
         self.sdk = sdk
         self.current_study_key: str | None = None
+        self.active_site_id: str | None = None
         self.truncated = False
         self.status_notice = ""
+        self.pane_state: str = "unselected"
+        self.error_message: str = ""
+        self.item_count: int = 0
+        self.study_not_found: bool = False
         self._site_items: dict[str, tuple[str, str]] = {}
         self._request_id = 0
+
+    def _format_site_label(self, site_id: str, site_name: str) -> str:
+        """Format a Site row label with an explicit marker when filtered."""
+        if self.active_site_id is not None and site_id == self.active_site_id:
+            return f"[Filter] {site_name} ({site_id})"
+        return f"{site_name} ({site_id})"
+
+    def set_active_site(self, site_id: str | None) -> None:
+        """Mark or clear the active Site filter badge across rendered Site items."""
+        self.active_site_id = site_id
+        for child in self.children:
+            if not isinstance(child, ListItem) or not child.id:
+                continue
+            mapped = self._site_items.get(child.id)
+            if mapped is None:
+                continue
+            item_site_id, item_site_name = mapped
+            is_active = site_id is not None and item_site_id == site_id
+            child.set_class(is_active, "active-site-filter")
+            with contextlib.suppress(Exception):
+                child.query_one(Label).update(self._format_site_label(item_site_id, item_site_name))
 
     async def load_sites(self, study_key: str, *, load_all: bool = False) -> None:
         """Fetch and populate site items for a given study key.
@@ -714,6 +788,10 @@ class SiteList(ListView):
         prev_index = self.index if same_study else None
         self.current_study_key = study_key
         self.loading = True
+        self.pane_state = "loading"
+        self.error_message = ""
+        self.study_not_found = False
+        _sync_pane_state(self)
         limit = None if load_all else DEFAULT_FETCH_LIMIT
         try:
             if not same_study:
@@ -742,7 +820,13 @@ class SiteList(ListView):
                 name = _clean_scalar(getattr(site, "site_name", None)) or "Unknown Site"
                 item_id = _sanitize_dom_id("site", site_id, used_ids)
                 site_map[item_id] = (site_id, name)
-                items.append(ListItem(Label(f"{name} ({site_id})", markup=False), id=item_id))
+                is_active = self.active_site_id is not None and site_id == self.active_site_id
+                item = ListItem(
+                    Label(self._format_site_label(site_id, name), markup=False),
+                    id=item_id,
+                    classes="active-site-filter" if is_active else "",
+                )
+                items.append(item)
 
             self._site_items = site_map
             if self.is_attached:
@@ -761,24 +845,49 @@ class SiteList(ListView):
                     return
                 if items:
                     self.index = target_index
+            self.item_count = len(items)
+            self.pane_state = "ready" if items else "empty"
+            self.error_message = ""
+            self.study_not_found = False
             self.truncated = truncated
             self.status_notice = (
                 f"Showing first {len(items)} sites (truncated — press 'a' to load all)"
                 if truncated
                 else ""
             )
+            _sync_pane_state(self)
             _sync_widget_truncation(self, len(items), truncated)
+            with contextlib.suppress(Exception):
+                screen_obj: Any = self.screen
+                if isinstance(screen_obj, DashboardScreen):
+                    screen_obj.sync_study_missing_state(study_key)
         except Exception as e:
-            if (
-                request_id == self._request_id
-                and self.current_study_key == study_key
-                and hasattr(self.app, "notify")
-            ):
-                self.app.notify(
-                    f"Error loading sites: {_sanitize_text(e)}",
-                    severity="error",
-                    markup=False,
+            if request_id == self._request_id and self.current_study_key == study_key:
+                reg = _resolve_widget_phi_registry(self)
+                sanitized_err = _sanitize_text(e, registry=reg)
+                safe_study = _sanitize_text(study_key, registry=reg)
+                self.pane_state = "error"
+                self.error_message = f"Error loading Sites — Press 'r' to retry: {sanitized_err}"
+                self.study_not_found = isinstance(e, NotFoundError)
+                self.truncated = False
+                self.status_notice = ""
+                logging.getLogger("imednet_tui").error(
+                    "Error loading Sites for Study '%s': %s",
+                    safe_study,
+                    sanitized_err,
                 )
+                _sync_pane_state(self)
+                _sync_widget_truncation(self, self.item_count, False)
+                with contextlib.suppress(Exception):
+                    screen_obj = self.screen
+                    if isinstance(screen_obj, DashboardScreen):
+                        screen_obj.sync_study_missing_state(study_key, detail=sanitized_err)
+                if hasattr(self.app, "notify"):
+                    self.app.notify(
+                        f"Error loading sites: {sanitized_err}",
+                        severity="error",
+                        markup=False,
+                    )
         finally:
             if request_id == self._request_id:
                 self.loading = False
@@ -816,12 +925,16 @@ class SubjectTable(DataTable[Text]):
         self.current_site_id: str | None = None
         self.truncated = False
         self.status_notice = ""
+        self.pane_state: str = "unselected"
+        self.error_message: str = ""
+        self.item_count: int = 0
+        self.study_not_found: bool = False
         self._request_id = 0
 
     def on_mount(self) -> None:
         """Initialize table columns when widget is mounted."""
         if not self.columns:
-            self.add_columns("Subject ID", "Site ID", "Status", "Created")
+            self.add_columns("Subject Key", "Site", "Status", "Created")
 
     async def load_subjects(
         self,
@@ -845,6 +958,10 @@ class SubjectTable(DataTable[Text]):
         if not same_scope and self.is_mounted:
             self.clear()
         self.loading = True
+        self.pane_state = "loading"
+        self.error_message = ""
+        self.study_not_found = False
+        _sync_pane_state(self)
         limit = None if load_all else DEFAULT_FETCH_LIMIT
         try:
             filters: dict[str, Any] = {}
@@ -868,25 +985,53 @@ class SubjectTable(DataTable[Text]):
             if self.is_mounted:
                 self.clear()
             self.add_rows(rows)
+            self.item_count = len(rows)
+            self.pane_state = "ready" if rows else "empty"
+            self.error_message = ""
+            self.study_not_found = False
             self.truncated = truncated
             self.status_notice = (
                 f"Showing first {len(rows)} subjects (truncated — press 'a' to load all)"
                 if truncated
                 else ""
             )
+            _sync_pane_state(self)
             _sync_widget_truncation(self, len(rows), truncated)
+            with contextlib.suppress(Exception):
+                screen_obj: Any = self.screen
+                if isinstance(screen_obj, DashboardScreen):
+                    screen_obj.sync_study_missing_state(study_key)
         except Exception as e:
             if (
                 request_id == self._request_id
                 and self.current_study_key == study_key
                 and self.current_site_id == site_id
-                and hasattr(self.app, "notify")
             ):
-                self.app.notify(
-                    f"Error loading subjects: {_sanitize_text(e)}",
-                    severity="error",
-                    markup=False,
+                reg = _resolve_widget_phi_registry(self)
+                sanitized_err = _sanitize_text(e, registry=reg)
+                safe_study = _sanitize_text(study_key, registry=reg)
+                self.pane_state = "error"
+                self.error_message = f"Error loading Subjects — Press 'r' to retry: {sanitized_err}"
+                self.study_not_found = isinstance(e, NotFoundError)
+                self.truncated = False
+                self.status_notice = ""
+                logging.getLogger("imednet_tui").error(
+                    "Error loading Subjects for Study '%s': %s",
+                    safe_study,
+                    sanitized_err,
                 )
+                _sync_pane_state(self)
+                _sync_widget_truncation(self, self.item_count, False)
+                with contextlib.suppress(Exception):
+                    screen_obj = self.screen
+                    if isinstance(screen_obj, DashboardScreen):
+                        screen_obj.sync_study_missing_state(study_key, detail=sanitized_err)
+                if hasattr(self.app, "notify"):
+                    self.app.notify(
+                        f"Error loading subjects: {sanitized_err}",
+                        severity="error",
+                        markup=False,
+                    )
         finally:
             if request_id == self._request_id:
                 self.loading = False
@@ -1351,6 +1496,7 @@ class JobMonitor(Container):
         self._polling_active = False
         self.current_study_key: str | None = None
         self._study_jobs: dict[str, dict[str, _TrackedJobEntry]] = {}
+        self._missing_studies: dict[str, str] = {}
         self._unassigned_job_ids: list[str] = []
         self._rendered_study_key: str | None = None
         self._inspected_job_id: str | None = None
@@ -1736,6 +1882,11 @@ class JobMonitor(Container):
             entry.warning = _sanitize_text(err, registry=reg)
         except Exception as err:
             sanitized_err = _sanitize_text(err, registry=reg)
+            logging.getLogger("imednet_tui").error(
+                "Error resolving Job result for %s: %s",
+                _sanitize_text(entry.job_id, registry=reg),
+                sanitized_err,
+            )
             entry.result_resolved = True
             entry.resolving_result = False
             if entry.last_job is not None and isinstance(entry.last_job, JobStatus):
@@ -1933,8 +2084,56 @@ class JobMonitor(Container):
             preserve_cursor=True,
         )
 
+    def _render_missing_study_jobs(self, study_key: str) -> None:
+        """Pause background polling and mark ``study_key`` as missing (not found)."""
+        self._pause_timer()
+        self._rendered_study_key = study_key
+        reg = self._active_registry(study_key)
+        safe_study = _sanitize_text(study_key, registry=reg)
+        detail = self._missing_studies.get(study_key, "")
+        detail_suffix = f" ({detail})" if detail else ""
+        missing_msg = (
+            f"Job Monitor: Study '{safe_study}' was not found (missing){detail_suffix}. "
+            "Press 'r' to retry or select an available Study."
+        )
+        err_style = _resolve_job_status_style("error", self._active_theme_mode())
+        self._update_ui(
+            summary=Text.assemble((missing_msg, err_style)),
+            notice_text=missing_msg,
+            rows=(),
+            preserve_cursor=False,
+        )
+
+    def mark_study_missing(self, study_key: str, *, detail: str = "") -> None:
+        """Mark ``study_key`` as missing when Study endpoints return ``NotFoundError``."""
+        reg = self._active_registry(study_key)
+        self._missing_studies[study_key] = _sanitize_text(detail, registry=reg) if detail else ""
+        if self.current_study_key != study_key:
+            return
+        entries = self._entries_for_study(study_key)
+        if not entries:
+            self._render_missing_study_jobs(study_key)
+        else:
+            self._render_study_entries(study_key, entries)
+
+    def clear_study_missing(self, study_key: str) -> None:
+        """Clear any missing-Study marker for ``study_key`` after a successful fetch."""
+        if study_key not in self._missing_studies:
+            return
+        del self._missing_studies[study_key]
+        if self.current_study_key != study_key:
+            return
+        entries = self._entries_for_study(study_key)
+        if not entries:
+            self._render_empty_study_jobs(study_key)
+        else:
+            self._render_study_entries(study_key, entries)
+
     def _render_empty_study_jobs(self, study_key: str) -> None:
         """Pause background polling and display the empty-study batch prompt."""
+        if study_key in self._missing_studies:
+            self._render_missing_study_jobs(study_key)
+            return
         self._pause_timer()
         self._rendered_study_key = study_key
         empty_msg = "No jobs tracked yet. Enter batch ID(s) above and press Enter."
@@ -2405,6 +2604,9 @@ class JobMonitor(Container):
         self._rendered_study_key = study_key
         polling_note = f"{active_count} active" if active_count else "polling paused (all terminal)"
         notice_text = f"Active & Recent Jobs ({len(rows)}) — {polling_note}"
+        if study_key in self._missing_studies:
+            safe_study = _sanitize_text(study_key, registry=reg)
+            notice_text = f"Study '{safe_study}' not found (missing) | {notice_text}"
         if warnings:
             notice_text = f"{notice_text} | Warning: {'; '.join(warnings)}"
         self._update_ui(
@@ -2466,8 +2668,15 @@ class JobMonitor(Container):
 
             self._render_study_entries(study_key, current_entries)
         except Exception as e:
+            reg = self._active_registry(study_key)
+            sanitized_err = _sanitize_text(e, registry=reg)
+            logging.getLogger("imednet_tui").error(
+                "Error fetching Jobs for Study '%s': %s",
+                _sanitize_text(study_key, registry=reg),
+                sanitized_err,
+            )
             if self.current_study_key == study_key or not self.is_mounted:
-                err_msg = f"Error fetching jobs: {_sanitize_text(e, registry=self._active_registry(study_key))}"
+                err_msg = f"Error fetching jobs: {sanitized_err} — Press 'r' to retry"
                 err_style = _resolve_job_status_style("error", self._active_theme_mode())
                 self._update_ui(
                     summary=Text.assemble((err_msg, err_style)),
@@ -2540,7 +2749,7 @@ class DashboardScreen(Screen[None]):
     #dashboard-grid {
         layout: grid;
         grid-size: 3 2;
-        grid-columns: 40 3fr 7fr;
+        grid-columns: 38 3fr 8fr;
         grid-rows: 1fr 1fr;
         height: 1fr;
     }
@@ -2616,10 +2825,57 @@ class DashboardScreen(Screen[None]):
         display: block;
     }
 
+    .pane-placeholder {
+        display: none;
+        height: auto;
+        max-height: 3;
+        padding: 0 1;
+        color: $text-muted;
+    }
+
+    .pane-placeholder.visible {
+        display: block;
+    }
+
+    .pane-placeholder.error {
+        background: $error 20%;
+        color: $text;
+        text-style: bold;
+    }
+
+    #sites-box ListItem.active-site-filter {
+        text-style: bold;
+    }
+
     /* High contrast mode styles */
     DashboardScreen.high-contrast {
         background: #000000;
         color: #FFFFFF;
+    }
+
+    DashboardScreen.high-contrast .pane-placeholder {
+        background: #000000;
+        color: #FFFFFF;
+    }
+
+    DashboardScreen.high-contrast .pane-placeholder.error {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+
+    DashboardScreen.high-contrast #sites-box ListItem.active-site-filter {
+        background: #000000;
+        color: #FFFFFF;
+        text-style: bold underline;
+    }
+
+    DashboardScreen.high-contrast #sites-box ListItem.active-site-filter:focus,
+    DashboardScreen.high-contrast #sites-box ListView > ListItem.active-site-filter.-highlight,
+    DashboardScreen.high-contrast #sites-box ListView:focus > ListItem.active-site-filter.-highlight {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold underline;
     }
 
     DashboardScreen.high-contrast #truncation-notice {
@@ -2888,13 +3144,32 @@ class DashboardScreen(Screen[None]):
         yield Header()
         yield Static("", id="truncation-notice", markup=False)
         studies_box = Container(
+            Static("", id="studies-placeholder", classes="pane-placeholder", markup=False),
             StudyList(self.sdk, preferred_study_key=self.initial_study_key, id="study_list"),
             id="studies-box",
         )
         studies_box.border_title = "Studies"
-        sites_box = Container(SiteList(self.sdk, id="site_list"), id="sites-box")
+        sites_box = Container(
+            Static(
+                "Press Enter on a Study to load Sites and Subjects",
+                id="sites-placeholder",
+                classes="pane-placeholder visible",
+                markup=False,
+            ),
+            SiteList(self.sdk, id="site_list"),
+            id="sites-box",
+        )
         sites_box.border_title = "Sites"
-        subjects_box = Container(SubjectTable(self.sdk, id="subject_table"), id="subjects-box")
+        subjects_box = Container(
+            Static(
+                "Press Enter on a Study to load Sites and Subjects",
+                id="subjects-placeholder",
+                classes="pane-placeholder visible",
+                markup=False,
+            ),
+            SubjectTable(self.sdk, id="subject_table"),
+            id="subjects-box",
+        )
         subjects_box.border_title = "Subjects"
 
         with Container(id="dashboard-grid"):
@@ -2909,37 +3184,143 @@ class DashboardScreen(Screen[None]):
                     yield self.log_viewer
         yield Footer(compact=True)
 
-    def _sync_site_filter_markers(self) -> None:
-        """Mark active Site filter on ``#sites-box`` and ``#subjects-box`` border titles."""
-        reg = self.active_phi_registry()
-        site_id = self.selected_site_id
-        site_name = self.selected_site_name
+    def sync_pane_placeholder(self, widget: Any) -> None:
+        """Render explicit unselected, loading, empty, or error placeholder text for a pane."""
+        if isinstance(widget, StudyList):
+            placeholder_id = "#studies-placeholder"
+            entity_label = "Studies"
+            unselected_text = "No Study selected."
+            empty_text = "No Studies found."
+        elif isinstance(widget, SiteList):
+            placeholder_id = "#sites-placeholder"
+            entity_label = "Sites"
+            unselected_text = "Press Enter on a Study to load Sites and Subjects"
+            empty_text = "No Sites found for this Study."
+        elif isinstance(widget, SubjectTable):
+            placeholder_id = "#subjects-placeholder"
+            entity_label = "Subjects"
+            unselected_text = "Press Enter on a Study to load Sites and Subjects"
+            empty_text = (
+                "No Subjects found matching the Site filter."
+                if widget.current_site_id is not None
+                else "No Subjects found matching the criteria."
+            )
+        else:
+            return
+
         with contextlib.suppress(Exception):
-            sites_box = self.query_one("#sites-box", Container)
-            subjects_box = self.query_one("#subjects-box", Container)
-            if site_id is not None:
-                safe_site_id = _sanitize_text(site_id, registry=reg)
-                safe_site_name = (
-                    _sanitize_text(site_name, registry=reg)
-                    if site_name and site_name.strip()
-                    else safe_site_id
+            placeholder = self.query_one(placeholder_id, Static)
+            state = getattr(widget, "pane_state", "unselected")
+            if state == "ready":
+                placeholder.update("")
+                placeholder.remove_class("visible")
+                placeholder.remove_class("error")
+            elif state == "error":
+                placeholder.update(
+                    getattr(widget, "error_message", "")
+                    or f"Error loading {entity_label} — Press 'r' to retry"
                 )
+                placeholder.add_class("visible")
+                placeholder.add_class("error")
+            elif state == "loading":
+                placeholder.update(f"Loading {entity_label}...")
+                placeholder.add_class("visible")
+                placeholder.remove_class("error")
+            elif state == "empty":
+                placeholder.update(empty_text)
+                placeholder.add_class("visible")
+                placeholder.remove_class("error")
+            else:
+                placeholder.update(unselected_text)
+                placeholder.add_class("visible")
+                placeholder.remove_class("error")
+
+    def sync_container_chrome(self) -> None:
+        """Coordinate container ``border_title`` filter badges and ``border_subtitle`` notices."""
+        reg = self.active_phi_registry()
+        safe_site_id = (
+            _sanitize_text(self.selected_site_id, registry=reg)
+            if self.selected_site_id is not None
+            else None
+        )
+        safe_site_name = (
+            _sanitize_text(self.selected_site_name, registry=reg)
+            if self.selected_site_name
+            else None
+        )
+
+        with contextlib.suppress(Exception):
+            study_list = self.query_one(StudyList)
+            studies_box = self.query_one("#studies-box", Container)
+            studies_box.border_title = "Studies"
+            studies_box.border_subtitle = (
+                f"First {study_list.item_count} shown (press 'a' for all)"
+                if study_list.truncated
+                else ""
+            )
+
+        with contextlib.suppress(Exception):
+            site_list = self.query_one(SiteList)
+            sites_box = self.query_one("#sites-box", Container)
+            if safe_site_id is not None:
                 sites_box.border_title = f"Sites [*{safe_site_id}]"
-                if safe_site_name != safe_site_id:
-                    subjects_box.border_title = (
-                        f"Subjects [Site: {safe_site_name} ({safe_site_id})]"
-                    )
-                else:
-                    subjects_box.border_title = f"Subjects [Site: {safe_site_id}]"
                 sites_box.add_class("filter-active")
-                subjects_box.add_class("filter-active")
+                subtitle_parts = ["Press Esc to clear filter"]
+                if site_list.truncated:
+                    subtitle_parts.append(f"First {site_list.item_count} shown (press 'a' for all)")
+                sites_box.border_subtitle = " | ".join(subtitle_parts)
             else:
                 sites_box.border_title = "Sites"
-                subjects_box.border_title = "Subjects"
                 sites_box.remove_class("filter-active")
+                sites_box.border_subtitle = (
+                    f"First {site_list.item_count} shown (press 'a' for all)"
+                    if site_list.truncated
+                    else ""
+                )
+
+        with contextlib.suppress(Exception):
+            subject_table = self.query_one(SubjectTable)
+            subjects_box = self.query_one("#subjects-box", Container)
+            if safe_site_id is not None:
+                site_badge = (
+                    f"{safe_site_name} ({safe_site_id})"
+                    if safe_site_name and safe_site_name != safe_site_id
+                    else safe_site_id
+                )
+                subjects_box.border_title = f"Subjects [Site: {site_badge}]"
+                subjects_box.add_class("filter-active")
+                subtitle_parts = [f"Site filter: {safe_site_id} (Esc to clear)"]
+                if subject_table.truncated:
+                    subtitle_parts.append(
+                        f"First {subject_table.item_count} shown (press 'a' for all)"
+                    )
+                subjects_box.border_subtitle = " | ".join(subtitle_parts)
+            else:
+                subjects_box.border_title = "Subjects"
                 subjects_box.remove_class("filter-active")
+                subjects_box.border_subtitle = (
+                    f"First {subject_table.item_count} shown (press 'a' for all)"
+                    if subject_table.truncated
+                    else ""
+                )
+
         with contextlib.suppress(Exception):
             self.app.refresh_bindings()
+
+    def sync_study_missing_state(self, study_key: str, *, detail: str = "") -> None:
+        """Synchronize missing-Study state in ``JobMonitor`` based on Study fetch outcomes."""
+        with contextlib.suppress(Exception):
+            site_list = self.query_one(SiteList)
+            subject_table = self.query_one(SubjectTable)
+            job_monitor = self.query_one(JobMonitor)
+            site_missing = site_list.current_study_key == study_key and site_list.study_not_found
+            subject_missing = (
+                subject_table.current_study_key == study_key and subject_table.study_not_found
+            )
+            if site_missing or subject_missing:
+                job_monitor.mark_study_missing(study_key, detail=detail)
+            else:
+                job_monitor.clear_study_missing(study_key)
 
     def _activate_study(self, study_key: str, study_name: str) -> None:
         """Activate ``study_key`` across sites, subjects, and job monitor panes."""
@@ -2948,11 +3329,12 @@ class DashboardScreen(Screen[None]):
         self.selected_study_key = study_key
         self.selected_site_id = None
         self.selected_site_name = None
-        self._sync_site_filter_markers()
         self.log_viewer.write_line(f"Selected Study: {study_name} ({study_key})")
         with contextlib.suppress(Exception):
             self.query_one(StudyList).sync_selected_study(study_key)
         site_list = self.query_one(SiteList)
+        site_list.set_active_site(None)
+        self.sync_container_chrome()
         self.run_worker(site_list.load_sites(study_key), exclusive=True, group="load-sites")
 
         subject_table = self.query_one(SubjectTable)
@@ -2984,13 +3366,15 @@ class DashboardScreen(Screen[None]):
         """
         self._sync_compact_layout(event.size.width)
 
-    def on_mount(self) -> None:
-        """Sync high-contrast mode, attach SDK log handler, and apply initial CLI options."""
-        if self.app.size.width > 0:
-            self._sync_compact_layout(self.app.size.width)
-        if getattr(self.app, "high_contrast_enabled", False) or "high-contrast" in self.app.classes:
-            self.add_class("high-contrast")
+    @property
+    def has_log_handler(self) -> bool:
+        """Return True once ``TextualLogHandler`` has been attached for this mount."""
+        return self._log_handler is not None
 
+    def ensure_log_handler_attached(self) -> None:
+        """Attach ``TextualLogHandler`` to SDK and TUI loggers once per mount lifecycle."""
+        if self._log_handler is not None:
+            return
         app_loop = getattr(self.app, "_loop", None)
         if not isinstance(app_loop, asyncio.AbstractEventLoop):
             with contextlib.suppress(RuntimeError):
@@ -2999,7 +3383,6 @@ class DashboardScreen(Screen[None]):
         if not isinstance(app_thread_id, int):
             app_thread_id = threading.get_ident()
         self._app_thread_id = app_thread_id
-
         handler = TextualLogHandler(
             self.log_viewer,
             registry_resolver=self.active_phi_registry,
@@ -3020,6 +3403,24 @@ class DashboardScreen(Screen[None]):
             target_logger.propagate = False
             target_logger.addHandler(handler)
         self._log_handler = handler
+
+    def on_mount(self) -> None:
+        """Sync high-contrast mode, attach SDK log handler, and apply initial CLI options."""
+        if self.app.size.width > 0:
+            self._sync_compact_layout(self.app.size.width)
+        if getattr(self.app, "high_contrast_enabled", False) or "high-contrast" in self.app.classes:
+            self.add_class("high-contrast")
+
+        self.ensure_log_handler_attached()
+
+        with contextlib.suppress(Exception):
+            study_list = self.query_one(StudyList)
+            if not study_list.loaded and study_list.pane_state == "unselected":
+                self.run_worker(
+                    study_list.load_studies(),
+                    exclusive=True,
+                    group="load-studies",
+                )
 
         if self.initial_batch_ids:
             with contextlib.suppress(Exception):
@@ -3131,11 +3532,12 @@ class DashboardScreen(Screen[None]):
         cleared_site = self.selected_site_id
         self.selected_site_id = None
         self.selected_site_name = None
-        self._sync_site_filter_markers()
         self.log_viewer.write_line(f"Cleared Site Filter (ID: {cleared_site})")
         with contextlib.suppress(Exception):
             self.workers.cancel_group(self, "load-all")
         site_list = self.query_one(SiteList)
+        site_list.set_active_site(None)
+        self.sync_container_chrome()
         study_key = self.selected_study_key or site_list.current_study_key
         if study_key:
             subject_table = self.query_one(SubjectTable)
@@ -3167,9 +3569,10 @@ class DashboardScreen(Screen[None]):
             self.workers.cancel_group(self, "load-all")
         self.selected_site_id = message.site_id
         self.selected_site_name = message.site_name
-        self._sync_site_filter_markers()
         self.log_viewer.write_line(f"Selected Site: {message.site_name} (ID: {message.site_id})")
         site_list = self.query_one(SiteList)
+        site_list.set_active_site(message.site_id)
+        self.sync_container_chrome()
         study_key = self.selected_study_key or site_list.current_study_key
         if study_key:
             subject_table = self.query_one(SubjectTable)

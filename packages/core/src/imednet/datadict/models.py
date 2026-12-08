@@ -728,6 +728,42 @@ class DataDictionary(DictCompatMixin, BaseModel):
             res_data["codeLists"] = data["codeLists"]
         return res_data
 
+    def _capability_flag(self, flag_name: str) -> bool:
+        """Resolve a schema capability flag from metadata without altering schemaVersion."""
+        meta = self.metadata
+        if meta is not None:
+            extra = meta.extraAttributes
+            if isinstance(extra, dict):
+                caps = extra.get("capabilities")
+                if isinstance(caps, dict):
+                    val = caps.get(flag_name)
+                    if isinstance(val, bool):
+                        return val
+            source = meta.source.strip().lower() if isinstance(meta.source, str) else ""
+            if source == "api":
+                return False
+        return True
+
+    @property
+    def enforces_required(self) -> bool:
+        """Return True when this dictionary authoritatively carries required policies."""
+        return self._capability_flag("enforces_required")
+
+    @property
+    def enforces_choices(self) -> bool:
+        """Return True when this dictionary authoritatively carries choice constraints."""
+        return self._capability_flag("enforces_choices")
+
+    @property
+    def enforces_bounds(self) -> bool:
+        """Return True when this dictionary authoritatively carries range/length bounds."""
+        return self._capability_flag("enforces_bounds")
+
+    @property
+    def enforces_rules(self) -> bool:
+        """Return True when this dictionary authoritatively carries business logic rules."""
+        return self._capability_flag("enforces_rules")
+
     @property
     def questions(self) -> list[Variable]:
         """Backward-compatible access to all variables as questions."""
