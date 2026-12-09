@@ -1,13 +1,26 @@
+import json
 from pathlib import Path
 
+import pytest
 from scripts.ci_plan import (
+    PACKAGE_COVERAGE_TARGETS,
+    discover_non_live_test_files,
     is_docs_impacting_path,
     is_ignored_path,
+    is_live_test_path,
     is_quality_ignored_path,
     load_workspace_packages,
     parse_dependency_name,
     plan_ci_impact,
+    plan_release_test_packages,
+    scan_test_file_packages,
+    select_package_tests,
 )
+from scripts.ci_plan import (
+    main as ci_plan_main,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_parse_dependency_name_simple():
@@ -135,7 +148,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         packages,
     ) == {
         "build": [],
-        "test": ["providers-airflow"],
+        "test": ["core", "plugins-workflows", "providers-airflow"],
         "quality": True,
         "docs": False,
     }
@@ -150,7 +163,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         packages,
     ) == {
         "build": [],
-        "test": ["plugins-workflows"],
+        "test": ["core", "plugins-workflows"],
         "quality": True,
         "docs": False,
     }
@@ -159,7 +172,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         packages,
     ) == {
         "build": [],
-        "test": ["plugins-tui"],
+        "test": ["core", "plugins-tui"],
         "quality": True,
         "docs": False,
     }
@@ -175,7 +188,13 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "quality": True,
         "docs": False,
     }
-    assert plan_ci_impact(["tests/unit/test_sinks_new.py"], packages) == {
+    assert plan_ci_impact(["tests/unit/test_airflow_state_provider.py"], packages) == {
+        "build": [],
+        "test": ["core", "plugins-workflows"],
+        "quality": True,
+        "docs": False,
+    }
+    assert plan_ci_impact(["tests/unit/test_job_poller.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
@@ -195,7 +214,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         packages,
     ) == {
         "build": [],
-        "test": ["core", "plugins-workflows"],
+        "test": ["core", "plugins-sinks", "plugins-workflows", "providers-airflow"],
         "quality": True,
         "docs": False,
     }
@@ -522,7 +541,7 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
 
     assert plan_ci_impact(["tests/unit/test_study_structure.py"], packages) == {
         "build": [],
-        "test": ["plugins-workflows"],
+        "test": ["core", "plugins-workflows"],
         "quality": True,
         "docs": False,
     }
@@ -532,3 +551,179 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
         "quality": True,
         "docs": True,
     }
+
+
+def test_ast_scanner_resolves_transitive_helpers_conftest_fixtures_and_fallbacks(tmp_path: Path):
+    (tmp_path / "tests" / "fixtures").mkdir(parents=True)
+    (tmp_path / "tests" / "utils").mkdir(parents=True)
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / "tests" / "live").mkdir(parents=True)
+
+    (tmp_path / "tests" / "fixtures" / "wf_helper.py").write_text(
+        "import imednet_workflows.data_extraction\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "utils" / "airflow_helper.py").write_text(
+        "from airflow.providers import imednet\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "conftest.py").write_text(
+        """
+import pytest
+from imednet_sinks.plugin import create_sinks
+
+@pytest.fixture
+def sink_fixture():
+    return create_sinks()
+""".strip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "unit" / "test_transitive.py").write_text(
+        """
+from tests.fixtures import wf_helper
+from tests.utils.airflow_helper import imednet
+
+def test_uses_sink(sink_fixture):
+    assert sink_fixture is not None
+""".strip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "unit" / "test_syntax_error.py").write_text(
+        "def broken(:\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "live" / "test_live_only.py").write_text(
+        "import imednet_tui\n", encoding="utf-8"
+    )
+
+    packages = {
+        "core": {"name": "imednet", "deps": [], "optional_deps": []},
+        "plugins-sinks": {
+            "name": "imednet-plugins-sinks",
+            "deps": ["imednet"],
+            "optional_deps": [],
+        },
+        "plugins-tui": {"name": "imednet-tui", "deps": ["imednet"], "optional_deps": []},
+        "plugins-workflows": {
+            "name": "imednet-workflows",
+            "deps": ["imednet"],
+            "optional_deps": [],
+        },
+        "providers-airflow": {
+            "name": "apache-airflow-providers-imednet",
+            "deps": ["imednet", "imednet-workflows"],
+            "optional_deps": [],
+        },
+    }
+
+    assert scan_test_file_packages("tests/unit/test_transitive.py", repo_root=tmp_path) == {
+        "plugins-workflows",
+        "providers-airflow",
+        "plugins-sinks",
+    }
+
+    # Deleted or unparseable test files fall back safely to all workspace packages.
+    deleted_plan = plan_ci_impact(["tests/unit/test_deleted_away.py"], packages, repo_root=tmp_path)
+    assert deleted_plan == {
+        "build": [],
+        "test": list(packages.keys()),
+        "quality": True,
+        "docs": False,
+    }
+    broken_plan = plan_ci_impact(["tests/unit/test_syntax_error.py"], packages, repo_root=tmp_path)
+    assert broken_plan == {
+        "build": [],
+        "test": list(packages.keys()),
+        "quality": True,
+        "docs": False,
+    }
+
+    # tests/live/ is excluded from discovery, test selection, and AST routing.
+    assert is_live_test_path("tests/live/test_live_only.py") is True
+    assert "tests/live/test_live_only.py" not in discover_non_live_test_files(tmp_path)
+    assert "tests/live/test_live_only.py" not in select_package_tests(
+        "plugins-tui", repo_root=tmp_path
+    )
+    assert plan_ci_impact(["tests/live/test_live_only.py"], packages, repo_root=tmp_path) == {
+        "build": [],
+        "test": [],
+        "quality": True,
+        "docs": False,
+    }
+
+
+def test_ci_plan_cli_select_tests_and_release_test_packages(capsys: pytest.CaptureFixture[str]):
+    assert ci_plan_main(["--repo-root", str(REPO_ROOT), "--select-tests", "providers-airflow"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["package"] == "providers-airflow"
+    assert payload["cov"] == "--cov=apache_airflow_providers_imednet"
+    assert payload["cov_target"] == "apache_airflow_providers_imednet"
+    assert payload["tests"] == sorted(payload["tests"])
+    assert len(payload["tests"]) == 19
+    assert "tests/unit/test_airflow_state_provider.py" not in payload["tests"]
+
+    assert (
+        ci_plan_main(
+            ["--repo-root", str(REPO_ROOT), "--release-test-packages", '["plugins-workflows"]']
+        )
+        == 0
+    )
+    release_tests = json.loads(capsys.readouterr().out)
+    assert release_tests == ["core", "plugins-sinks", "plugins-workflows", "providers-airflow"]
+
+    assert ci_plan_main(["--repo-root", str(REPO_ROOT), "--select-tests", "unknown"]) == 1
+    assert ci_plan_main(["--repo-root", str(REPO_ROOT), "--release-test-packages", "not-json"]) == 1
+
+
+def test_ast_routing_audit_zero_skipped_and_zero_wrong_package_routings():
+    workspace_packages = load_workspace_packages(REPO_ROOT)
+    all_non_live = discover_non_live_test_files(REPO_ROOT)
+    assert all(not is_live_test_path(path) for path in all_non_live)
+
+    selected_by_pkg = {
+        pkg: set(select_package_tests(pkg, repo_root=REPO_ROOT)) for pkg in PACKAGE_COVERAGE_TARGETS
+    }
+
+    # Verify zero accidental wrong-package executions for known regression files.
+    assert "tests/unit/test_job_poller.py" not in selected_by_pkg["plugins-workflows"]
+    assert "tests/unit/cli/test_tui_cli.py" not in selected_by_pkg["plugins-workflows"]
+    assert "tests/unit/test_airflow_state_provider.py" not in selected_by_pkg["providers-airflow"]
+    assert "tests/unit/test_airflow_state_provider.py" in selected_by_pkg["core"]
+    assert "tests/unit/test_airflow_state_provider.py" in selected_by_pkg["plugins-workflows"]
+
+    # Map every non-live test file to the workspace packages it imports.
+    imports_by_test = {
+        rel_path: scan_test_file_packages(rel_path, repo_root=REPO_ROOT)
+        for rel_path in all_non_live
+    }
+
+    # 1. Zero wrong-package routings: every routed file imports that package
+    #    (except unowned repo-level meta tests in core and local packages/<pkg>/tests/).
+    for pkg, selected in selected_by_pkg.items():
+        for rel_path in selected:
+            imported = imports_by_test[rel_path]
+            is_local_pkg_test = rel_path.startswith(f"packages/{pkg}/tests/")
+            is_unowned_meta_in_core = (
+                pkg == "core" and not imported and rel_path.startswith("tests/")
+            )
+            assert pkg in imported or is_local_pkg_test or is_unowned_meta_in_core, (
+                f"{rel_path} routed to {pkg} without importing it (imports={sorted(imported)})"
+            )
+
+    # 2. Zero skipped suites for every single-package PR and single-package release.
+    for pkg in workspace_packages:
+        importing_tests = {
+            rel_path for rel_path, imported in imports_by_test.items() if pkg in imported
+        }
+        pr_plan = plan_ci_impact(
+            [f"packages/{pkg}/src/dummy.py"], workspace_packages, repo_root=REPO_ROOT
+        )
+        pr_executed = set().union(*(selected_by_pkg[p] for p in pr_plan["test"]))
+        assert importing_tests <= pr_executed, (
+            f"Single-package PR for {pkg} skipped: {sorted(importing_tests - pr_executed)}"
+        )
+
+        release_test_pkgs = plan_release_test_packages(
+            [pkg], workspace_packages, repo_root=REPO_ROOT
+        )
+        release_executed = set().union(*(selected_by_pkg[p] for p in release_test_pkgs))
+        assert importing_tests <= release_executed, (
+            f"Single-package release for {pkg} skipped: {sorted(importing_tests - release_executed)}"
+        )

@@ -273,7 +273,7 @@ def test_tag_and_fallback_package_resolution(
     determine_packages_script: str, tmp_path: Path, github_ref: str, expected_packages: list[str]
 ) -> None:
     """Verify that tag resolution and fallback resolution output expected packages."""
-    packages = _run_determine_packages(determine_packages_script, github_ref, tmp_path)
+    packages = _run_determine_packages(determine_packages_script, github_ref, tmp_path, cwd=ROOT)
     assert packages == expected_packages
 
 
@@ -976,18 +976,19 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
     ]
     assert json.loads(outputs["test_packages"]) == [
         "core",
-        "plugins-workflows",
-        "providers-airflow",
         "plugins-sinks",
         "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
     ]
 
-    # Single-package workflows tag expands test_packages to include providers-airflow
+    # Single-package workflows tag expands test_packages via shared planner
+    # (required deps, optional deps, and reverse AST test imports).
     wf_out = tmp_path / "wf_output"
     wf_out.touch()
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", determine_packages_script],
-        cwd=tmp_path,
+        cwd=ROOT,
         env={
             **os.environ,
             "GITHUB_REF": "refs/tags/imednet-workflows-v1.2.0",
@@ -1001,7 +1002,12 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
         line.split("=", 1) for line in wf_out.read_text(encoding="utf-8").splitlines()
     )
     assert json.loads(wf_outputs["packages"]) == ["plugins-workflows"]
-    assert json.loads(wf_outputs["test_packages"]) == ["plugins-workflows", "providers-airflow"]
+    assert json.loads(wf_outputs["test_packages"]) == [
+        "core",
+        "plugins-sinks",
+        "plugins-workflows",
+        "providers-airflow",
+    ]
 
 
 @pytest.mark.skipif(
@@ -1413,7 +1419,7 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
         for line in (tmp_path / "dispatch_output").read_text(encoding="utf-8").splitlines()
     )
     assert json.loads(outputs["packages"]) == ["plugins-tui"]
-    assert json.loads(outputs["test_packages"]) == ["plugins-tui"]
+    assert json.loads(outputs["test_packages"]) == ["core", "plugins-tui"]
 
     # Comma-separated packages with whitespace, deduplication, and reverse-dep test expansion
     res = run_dispatch(" plugins-workflows , plugins-sinks , plugins-workflows ")
@@ -1424,8 +1430,9 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
     )
     assert json.loads(outputs["packages"]) == ["plugins-workflows", "plugins-sinks"]
     assert json.loads(outputs["test_packages"]) == [
-        "plugins-workflows",
+        "core",
         "plugins-sinks",
+        "plugins-workflows",
         "providers-airflow",
     ]
 
