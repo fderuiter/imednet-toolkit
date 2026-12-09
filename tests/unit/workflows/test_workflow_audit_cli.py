@@ -552,6 +552,112 @@ def test_ingest_revisions_memory_db_requires_output_file(
     assert exported[0]["change_type"] == "created"
 
 
+def test_ingest_revisions_export_orders_null_revisions_and_ties_first(
+    runner: _CliRunner,
+    sdk: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """`-o` JSON and CSV exports place null revisions and null data_revision ties first."""
+    pytest.importorskip("duckdb")
+    revs = [
+        _make_rev(
+            revision_id=603,
+            record_id=15,
+            record_revision=1,
+            data_revision=1,
+            record_status="Complete",
+            date_created="2026-01-12T08:00:00Z",
+        ),
+        RecordRevision.model_construct(
+            study_key="STUDY",
+            record_revision_id=601,
+            record_id=15,
+            record_oid="REC-15",
+            form_key="F_VS",
+            subject_key="SUBJ-15",
+            site_id=201,
+            interval_id=401,
+            record_revision=None,
+            data_revision=0,
+            record_status="Incomplete",
+            user="crc_user",
+            role="CRC",
+            reason_for_change="Initial draft",
+            deleted=False,
+            date_created="2026-01-10T08:00:00Z",
+            last_updated="2026-01-10T08:00:00Z",
+        ),
+        RecordRevision.model_construct(
+            study_key="STUDY",
+            record_revision_id=602,
+            record_id=15,
+            record_oid="REC-15",
+            form_key="F_VS",
+            subject_key="SUBJ-15",
+            site_id=201,
+            interval_id=401,
+            record_revision=1,
+            data_revision=None,
+            record_status="Incomplete",
+            user="crc_user",
+            role="CRC",
+            reason_for_change="Numbered without data_revision",
+            deleted=False,
+            date_created="2026-01-11T08:00:00Z",
+            last_updated="2026-01-11T08:00:00Z",
+        ),
+    ]
+    sdk.get_record_revisions.side_effect = [revs, revs]
+
+    out_json = tmp_path / "mixed_chain.json"
+    res_json = runner.invoke(
+        cli.app,
+        [
+            "workflows",
+            "ingest-revisions",
+            "STUDY",
+            "--db-path",
+            ":memory:",
+            "-o",
+            str(out_json),
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.stderr
+    json_rows = json.loads(out_json.read_text(encoding="utf-8"))
+    assert [r["record_revision_id"] for r in json_rows] == [601, 602, 603]
+    assert [r["record_revision"] for r in json_rows] == [None, 1, 1]
+    assert [r["data_revision"] for r in json_rows] == [0, None, 1]
+    assert [r["change_type"] for r in json_rows] == [
+        "created",
+        "metadata_updated",
+        "data_updated",
+    ]
+    assert [r["is_current"] for r in json_rows] == [False, False, True]
+    assert json_rows[0]["valid_to"] == json_rows[1]["valid_from"]
+    assert json_rows[1]["valid_to"] == json_rows[2]["valid_from"]
+    assert json_rows[2]["valid_to"] is None
+
+    out_csv = tmp_path / "mixed_chain.csv"
+    res_csv = runner.invoke(
+        cli.app,
+        [
+            "workflows",
+            "ingest-revisions",
+            "STUDY",
+            "--db-path",
+            ":memory:",
+            "-o",
+            str(out_csv),
+        ],
+    )
+    assert res_csv.exit_code == 0, res_csv.stderr
+    with out_csv.open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert [r["record_revision_id"] for r in csv_rows] == ["601", "602", "603"]
+    assert [r["record_revision"] for r in csv_rows] == ["", "1", "1"]
+    assert [r["is_current"] for r in csv_rows] == ["False", "False", "True"]
+
+
 def test_ingest_revisions_output_omits_deleted_by_default_and_keeps_with_flag(
     runner: _CliRunner,
     sdk: MagicMock,

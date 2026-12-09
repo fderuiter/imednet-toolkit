@@ -1191,3 +1191,191 @@ async def test_duckdb_late_record_oid_incremental_append_and_mm_dd_yyyy_sync_and
             )
             == 1
         )
+
+
+def test_silver_records_history_sorts_null_revisions_and_ties_first() -> None:
+    """Drafts (record_revision=None) and null data_revision ties sort before numbered revisions."""
+    sdk = MagicMock()
+    sdk.is_async = False
+    t0 = datetime(2026, 1, 10, 8, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 11, 8, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 12, 8, 0, tzinfo=timezone.utc)
+
+    revs = [
+        # Record 101: mixed draft (record_revision=None) + numbered revisions 1 and 2
+        RecordRevision.model_construct(
+            study_key="STUDY",
+            record_revision_id=1010,
+            record_id=101,
+            record_revision=None,
+            data_revision=0,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY",
+            record_revision_id=1011,
+            record_id=101,
+            record_revision=1,
+            data_revision=1,
+            record_status="Complete",
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        ),
+        RecordRevision(
+            study_key="STUDY",
+            record_revision_id=1012,
+            record_id=101,
+            record_revision=2,
+            data_revision=2,
+            record_status="Verified",
+            deleted=False,
+            date_created=t2,
+            last_updated=t2,
+        ),
+        # Record 102: draft followed by numbered revision and then voided (deleted=True)
+        RecordRevision.model_construct(
+            study_key="STUDY",
+            record_revision_id=1020,
+            record_id=102,
+            record_revision=None,
+            data_revision=0,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY",
+            record_revision_id=1021,
+            record_id=102,
+            record_revision=1,
+            data_revision=1,
+            record_status="Complete",
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        ),
+        RecordRevision(
+            study_key="STUDY",
+            record_revision_id=1022,
+            record_id=102,
+            record_revision=2,
+            data_revision=1,
+            record_status="Complete",
+            deleted=True,
+            date_created=t2,
+            last_updated=t2,
+        ),
+        # Record 103: same record_revision with null vs non-null data_revision tie
+        RecordRevision.model_construct(
+            study_key="STUDY",
+            record_revision_id=1030,
+            record_id=103,
+            record_revision=1,
+            data_revision=None,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY",
+            record_revision_id=1031,
+            record_id=103,
+            record_revision=1,
+            data_revision=1,
+            record_status="Complete",
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        ),
+        # Record 104: standalone draft-only record keeps created/valid_to=None/is_current=True
+        RecordRevision.model_construct(
+            study_key="STUDY",
+            record_revision_id=1040,
+            record_id=104,
+            record_revision=None,
+            data_revision=0,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+    ]
+    sdk.get_record_revisions.return_value = revs
+
+    with DuckDBIngestionWorkflow(sdk) as workflow:
+        assert workflow.ingest_revisions("STUDY") == 9
+        workflow.build_silver_view("STUDY", include_deleted=False)
+
+        t0_naive = t0.replace(tzinfo=None)
+        t1_naive = t1.replace(tzinfo=None)
+        t2_naive = t2.replace(tzinfo=None)
+
+        # 1. Mixed draft + numbered chain: draft is earliest, rev 2 is current
+        rec101_history = workflow._connection.execute(
+            "SELECT record_revision_id, record_revision, data_changed, change_type, "
+            "valid_from, valid_to, is_current "
+            "FROM silver_records_history WHERE study_key = 'STUDY' AND record_id = 101 "
+            "ORDER BY record_revision ASC NULLS FIRST, data_revision ASC NULLS FIRST"
+        ).fetchall()
+        assert rec101_history == [
+            (1010, None, False, "created", t0_naive, t1_naive, False),
+            (1011, 1, True, "data_updated", t1_naive, t2_naive, False),
+            (1012, 2, True, "data_updated", t2_naive, None, True),
+        ]
+
+        # 2. Voided record with draft: deleted rev 2 is current, draft is NOT resurrected
+        rec102_history = workflow._connection.execute(
+            "SELECT record_revision_id, record_revision, deleted, change_type, "
+            "valid_from, valid_to, is_current "
+            "FROM silver_records_history WHERE study_key = 'STUDY' AND record_id = 102 "
+            "ORDER BY record_revision ASC NULLS FIRST, data_revision ASC NULLS FIRST"
+        ).fetchall()
+        assert rec102_history == [
+            (1020, None, False, "created", t0_naive, t1_naive, False),
+            (1021, 1, False, "data_updated", t1_naive, t2_naive, False),
+            (1022, 2, True, "deleted", t2_naive, None, True),
+        ]
+
+        # 3. Null data_revision tie: null data_revision precedes numbered data_revision
+        rec103_history = workflow._connection.execute(
+            "SELECT record_revision_id, record_revision, data_revision, data_changed, "
+            "change_type, valid_from, valid_to, is_current "
+            "FROM silver_records_history WHERE study_key = 'STUDY' AND record_id = 103 "
+            "ORDER BY record_revision ASC NULLS FIRST, data_revision ASC NULLS FIRST"
+        ).fetchall()
+        assert rec103_history == [
+            (1030, 1, None, False, "created", t0_naive, t1_naive, False),
+            (1031, 1, 1, True, "data_updated", t1_naive, None, True),
+        ]
+
+        # 4. Standalone draft-only record keeps created, valid_to=None, is_current=True
+        rec104_history = workflow._connection.execute(
+            "SELECT record_revision_id, record_revision, data_changed, change_type, "
+            "valid_from, valid_to, is_current "
+            "FROM silver_records_history WHERE study_key = 'STUDY' AND record_id = 104"
+        ).fetchall()
+        assert rec104_history == [
+            (1040, None, False, "created", t0_naive, None, True),
+        ]
+
+        # 5. silver_current_state matches the is_current=True rows (excluding deleted rec 102)
+        current_ids = workflow._connection.execute(
+            "SELECT record_id, record_revision_id "
+            "FROM silver_current_state WHERE study_key = 'STUDY' "
+            "ORDER BY record_id ASC"
+        ).fetchall()
+        assert current_ids == [(101, 1012), (103, 1031), (104, 1040)]
+
+        history_active_current_ids = workflow._connection.execute(
+            "SELECT record_id, record_revision_id "
+            "FROM silver_records_history "
+            "WHERE study_key = 'STUDY' AND is_current AND NOT COALESCE(deleted, FALSE) "
+            "ORDER BY record_id ASC"
+        ).fetchall()
+        assert history_active_current_ids == current_ids
