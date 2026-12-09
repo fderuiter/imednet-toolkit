@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from unittest.mock import NonCallableMock
 
+from imednet.constants import LARGE_PAGE_SIZE
 from imednet.core.context import get_study_context, sdk_governance_context
 from imednet.core.endpoint.dispatch import execute_operation
 from imednet.core.endpoint.edc_mixin import EdcAsyncListGetEndpoint, EdcSyncListGetEndpoint
@@ -64,6 +65,7 @@ class RecordsOperationDef:
 
     PATH = "records"
     MODEL = Record
+    PAGE_SIZE = LARGE_PAGE_SIZE
     _id_param = "recordId"
     _lookup_key_hint = "recordOid"
     PARAM_PROCESSOR = MappingParamProcessor(

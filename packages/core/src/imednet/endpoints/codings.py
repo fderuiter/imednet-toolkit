@@ -1,5 +1,6 @@
 """Endpoint for managing codings (medical coding) in a study."""
 
+from imednet.constants import LARGE_PAGE_SIZE
 from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEndpoint
 from imednet.models.codings import Coding
 
@@ -9,6 +10,7 @@ class CodingsOperationDef:
 
     PATH = "codings"
     MODEL = Coding
+    PAGE_SIZE = LARGE_PAGE_SIZE
     FILTER_ATTRIBUTES = frozenset(
         {
             "codingId",

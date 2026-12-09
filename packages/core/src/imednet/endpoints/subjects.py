@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from imednet.constants import LARGE_PAGE_SIZE
 from imednet.core.endpoint.dispatch import Operation, execute_operation
 from imednet.core.endpoint.edc_mixin import EdcAsyncListGetEndpoint, EdcSyncListGetEndpoint
 from imednet.models.subjects import Subject
@@ -42,6 +43,7 @@ class SubjectsOperationDef:
 
     PATH = "subjects"
     MODEL = Subject
+    PAGE_SIZE = LARGE_PAGE_SIZE
     _id_param = "subjectId"
     _lookup_key_hint = "subjectKey"
     FILTER_ATTRIBUTES = frozenset(

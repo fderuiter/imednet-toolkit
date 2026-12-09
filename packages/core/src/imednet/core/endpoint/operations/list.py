@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, Generic, TypeVar
 
-from imednet.core.paginator import AsyncPaginator, Paginator
+from imednet.core.paginator import AsyncPaginator, Paginator, _parse_int_param
 from imednet.core.protocols import AsyncRequesterProtocol, RequesterProtocol
 
 T = TypeVar("T")
@@ -45,6 +45,11 @@ class _PaginatedIterator(Iterator[T]):
             self._iterator = iter(self._paginator)
         return self._parse_func(next(self._iterator))
 
+    def close(self) -> None:
+        """Close the underlying paginator iterator if started."""
+        if self._iterator is not None and hasattr(self._iterator, "close"):
+            self._iterator.close()
+
 
 class _AsyncPaginatedIterator(AsyncIterator[T]):
     """Asynchronous iterator over parsed items exposing pagination truncation state."""
@@ -77,6 +82,11 @@ class _AsyncPaginatedIterator(AsyncIterator[T]):
         item = await self._iterator.__anext__()
         return self._parse_func(item)
 
+    async def aclose(self) -> None:
+        """Close the underlying async paginator iterator if started."""
+        if self._iterator is not None and hasattr(self._iterator, "aclose"):
+            await self._iterator.aclose()
+
 
 class ListOperation(Generic[T]):
     """Operation for executing list requests.
@@ -91,6 +101,8 @@ class ListOperation(Generic[T]):
         params: dict[str, Any],
         page_size: int,
         parse_func: Callable[[Any], T],
+        *,
+        max_concurrency: int | None = None,
     ) -> None:
         """Initialize the list operation.
 
@@ -99,11 +111,21 @@ class ListOperation(Generic[T]):
             params: Query parameters for the request.
             page_size: The number of items per page.
             parse_func: A function to parse a raw JSON item into the model T.
+            max_concurrency: Optional concurrency limit for async page prefetching (>= 1).
         """
         self.path = path
         self.params = params
         self.page_size = page_size
         self.parse_func = parse_func
+        if max_concurrency is not None:
+            parsed_concurrency = _parse_int_param("max_concurrency", max_concurrency)
+            if parsed_concurrency < 1:
+                raise ValueError(
+                    f"Pagination 'max_concurrency' must be >= 1, got {parsed_concurrency}."
+                )
+            self.max_concurrency: int | None = parsed_concurrency
+        else:
+            self.max_concurrency = None
 
     def _process_item(self, item: Any) -> T:
         """Process a single raw item from the paginator."""
@@ -145,10 +167,15 @@ class ListOperation(Generic[T]):
         Returns:
             An async iterator of parsed items.
         """
+        paginator_kwargs: dict[str, Any] = {
+            "params": self.params,
+            "page_size": self.page_size,
+        }
+        if self.max_concurrency is not None:
+            paginator_kwargs["max_concurrency"] = self.max_concurrency
         paginator = paginator_cls(
             client,
             self.path,
-            params=self.params,
-            page_size=self.page_size,
+            **paginator_kwargs,
         )
         return _AsyncPaginatedIterator(paginator, self._process_item)
