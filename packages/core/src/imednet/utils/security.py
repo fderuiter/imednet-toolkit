@@ -111,6 +111,7 @@ class SensitivityRegistry:
         self._collapsed_exempt = {k.replace("_", "") for k in self._exempt_keys}
         self._key_cache: dict[str, bool] = {}
         self._exempt_cache: dict[str, bool] = {}
+        self._cdisc_cache: dict[tuple[tuple[str | None, ...], str | None], bool] = {}
 
     def _sync_collapsed_sets(self) -> None:
         """Resynchronize collapsed key sets if underlying sets were mutated directly."""
@@ -118,11 +119,13 @@ class SensitivityRegistry:
             self._sens_snapshot = frozenset(self._sensitive_keys)
             self._collapsed_sensitive = {k.replace("_", "") for k in self._sensitive_keys}
             self._key_cache.clear()
+            self._cdisc_cache.clear()
         if self._exempt_keys != self._exempt_snapshot:
             self._exempt_snapshot = frozenset(self._exempt_keys)
             self._collapsed_exempt = {k.replace("_", "") for k in self._exempt_keys}
             self._key_cache.clear()
             self._exempt_cache.clear()
+            self._cdisc_cache.clear()
 
     def add_sensitive_key(self, key: Any) -> None:
         """Add a key to the sensitive list if it is not exempted."""
@@ -136,6 +139,7 @@ class SensitivityRegistry:
             self._collapsed_sensitive.add(collapsed)
             self._sens_snapshot = frozenset(self._sensitive_keys)
             self._key_cache.clear()
+            self._cdisc_cache.clear()
 
     def remove_sensitive_key(self, key: Any) -> None:
         """Remove a key from the sensitive list."""
@@ -150,6 +154,7 @@ class SensitivityRegistry:
         self._collapsed_sensitive.discard(collapsed)
         self._sens_snapshot = frozenset(self._sensitive_keys)
         self._key_cache.clear()
+        self._cdisc_cache.clear()
 
     def add_exempt_key(self, key: Any) -> None:
         """Add a key to the exemption list."""
@@ -161,6 +166,7 @@ class SensitivityRegistry:
             self._exempt_snapshot = frozenset(self._exempt_keys)
             self._key_cache.clear()
             self._exempt_cache.clear()
+            self._cdisc_cache.clear()
 
     def remove_exempt_key(self, key: Any) -> None:
         """Remove a key from the exemption list."""
@@ -176,6 +182,7 @@ class SensitivityRegistry:
         self._exempt_snapshot = frozenset(self._exempt_keys)
         self._key_cache.clear()
         self._exempt_cache.clear()
+        self._cdisc_cache.clear()
 
     def is_exempt(self, key: Any) -> bool:
         """Check if a key is explicitly exempted from PHI masking."""
