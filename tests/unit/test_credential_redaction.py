@@ -156,3 +156,35 @@ def test_redact_sensitive_payload_preserves_clinical_equality_and_regex_filters(
         "quoted_regex": "'TOKEN'=~'pos'",
         "mixed": "TOKEN==1;TOKEN=~pos;token=***",
     }
+
+
+def test_is_sensitive_key_cache_hits_and_unhashable_fallback() -> None:
+    """Verify is_sensitive_key uses bounded LRU cache and safely falls back on unhashable inputs."""
+    from imednet.utils.secrets import _is_sensitive_key_uncached, is_sensitive_key
+
+    is_sensitive_key.cache_clear()
+    info_start = is_sensitive_key.cache_info()
+    assert info_start.hits == 0
+    assert info_start.misses == 0
+    assert info_start.maxsize == 4096
+
+    sample_keys = [
+        "api_key",
+        "x-imn-security-key",
+        "subject_key",
+        "SYS_BP",
+        "accessToken",
+        "token_count",
+        "patient_name",
+    ]
+    for _ in range(5):
+        for key in sample_keys:
+            assert is_sensitive_key(key) == _is_sensitive_key_uncached(key)
+
+    info_after = is_sensitive_key.cache_info()
+    assert info_after.misses == len(sample_keys)
+    assert info_after.hits == len(sample_keys) * 4
+
+    # Unhashable inputs must fall back cleanly without TypeError
+    for unhashable in (["api_key"], {"password": 1}, {"token"}):
+        assert is_sensitive_key(unhashable) == _is_sensitive_key_uncached(unhashable)

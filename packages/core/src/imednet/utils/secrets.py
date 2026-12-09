@@ -1,5 +1,6 @@
 """Secret redaction utilities."""
 
+import functools
 import re
 from typing import Any
 
@@ -171,7 +172,7 @@ def _tokenize_key(key: str) -> tuple[str, ...]:
     return tuple(part.lower() for part in _TOKEN_SPLIT_RE.split(separated) if part)
 
 
-def is_sensitive_key(key: Any) -> bool:
+def _is_sensitive_key_uncached(key: Any) -> bool:
     """Return True when a field, header, or variable name denotes a secret credential."""
     if not isinstance(key, str):
         key = str(key)
@@ -199,6 +200,26 @@ def is_sensitive_key(key: Any) -> bool:
         tokens[idx] in _SENSITIVE_KEY_MODIFIERS and tokens[idx + 1] in {"key", "keys"}
         for idx in range(len(tokens) - 1)
     )
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_sensitive_key_cached(key: Any) -> bool:
+    """LRU-cached sensitive key classification helper."""
+    return _is_sensitive_key_uncached(key)
+
+
+def is_sensitive_key(key: Any) -> bool:
+    """Return True when a field, header, or variable name denotes a secret credential."""
+    if key.__class__ is str:
+        return _is_sensitive_key_cached(key)
+    try:
+        return _is_sensitive_key_cached(key)
+    except TypeError:
+        return _is_sensitive_key_uncached(key)
+
+
+is_sensitive_key.cache_info = _is_sensitive_key_cached.cache_info  # type: ignore[attr-defined]
+is_sensitive_key.cache_clear = _is_sensitive_key_cached.cache_clear  # type: ignore[attr-defined]
 
 
 def _replace_quoted_match(match: re.Match[str]) -> str:
@@ -243,12 +264,22 @@ def redact_sensitive_payload(data: Any) -> Any:
         return tuple(redact_sensitive_payload(item) for item in data)
 
     if isinstance(data, str):
-        redacted_text = _QUOTED_SENSITIVE_PATTERN.sub(_replace_quoted_match, data)
-        redacted_text = _EQUALS_SENSITIVE_PATTERN.sub(_replace_unquoted_match, redacted_text)
-        redacted_text = _HEADER_COLON_SENSITIVE_PATTERN.sub(_replace_unquoted_match, redacted_text)
-        redacted_text = _STANDALONE_COLON_SENSITIVE_PATTERN.sub(
-            _replace_unquoted_match, redacted_text
-        )
-        return _BEARER_PATTERN.sub(_replace_bearer_match, redacted_text)
+        redacted_text = data if data.__class__ is str else str.__str__(data)
+        has_eq = "=" in redacted_text
+        has_colon = ":" in redacted_text
+        if (has_eq or has_colon) and ('"' in redacted_text or "'" in redacted_text):
+            redacted_text = _QUOTED_SENSITIVE_PATTERN.sub(_replace_quoted_match, redacted_text)
+        if has_eq:
+            redacted_text = _EQUALS_SENSITIVE_PATTERN.sub(_replace_unquoted_match, redacted_text)
+        if has_colon:
+            redacted_text = _HEADER_COLON_SENSITIVE_PATTERN.sub(
+                _replace_unquoted_match, redacted_text
+            )
+            redacted_text = _STANDALONE_COLON_SENSITIVE_PATTERN.sub(
+                _replace_unquoted_match, redacted_text
+            )
+        if "bearer" in redacted_text.lower():
+            redacted_text = _BEARER_PATTERN.sub(_replace_bearer_match, redacted_text)
+        return redacted_text
 
     return data

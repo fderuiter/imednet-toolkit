@@ -607,3 +607,116 @@ def test_sanitize_diagnostic_text_masks_url_plain_filters_and_multiline_address_
     assert sanitized_indirect["error"][0]["value"] == "***MASKED***"
     assert sanitized_indirect["error"][1]["value"] == "SUBJ-200"
     assert not global_sensitivity_registry.is_sensitive("medicalChartId")
+
+
+def test_single_pass_sanitize_diagnostic_payload_matches_edge_cases() -> None:
+    """Verify single-pass sanitizer and delimiter fast paths cover all edge cases identically."""
+    from enum import Enum
+
+    from imednet.utils.security import sanitize_diagnostic_payload
+
+    class StatusEnum(str, Enum):
+        OPEN = "OPEN"
+        LEAK = "email=enum@clinic.org"
+
+    custom_registry = SensitivityRegistry()
+    custom_registry.add_sensitive_key("api_key")  # Both secret and PHI -> PHI precedence
+
+    payload = {
+        "plain": "Normal clinical note without delimiters",
+        "empty": "",
+        "sentinel_masked": "***MASKED***",
+        "sentinel_secret": "***",
+        "sentinel_redacted": "[REDACTED]",
+        "enum_plain": StatusEnum.OPEN,
+        "enum_phi": StatusEnum.LEAK,
+        "api_key": "dual-secret-and-phi",  # pragma: allowlist secret
+        "password": "secret-password",  # pragma: allowlist secret
+        "patientName": "Alice Smith",
+        "bearer_mixed": "Header BeArEr tok-mixed-999 sent",
+        "conn_str": "postgresql://admin:dbpass123@db.internal:5432/edc",  # pragma: allowlist secret
+        "relative_url": "GET /api/v1/records?token=reltok&ssn=123-45-6789&subject_key=SUBJ-1",  # pragma: allowlist secret
+        "quoted_kv_case": "config password='quoted-pass' and ok='safe'",  # pragma: allowlist secret
+        "colon_kv_case": "x-api-key: hdr-val-999",  # pragma: allowlist secret
+        "inline_ops": "dob<1990-01-01;brthyr>1970;email:inline@clinic.org",
+        "json_block": 'body={"patientName": "Bob", "token": "json-tok", "safe": 1}',  # pragma: allowlist secret
+        "indirect_phi": {"variable": "dob", "value": "1980-02-03"},
+        "indirect_target": {"field": "access_token", "value": "tok-indirect"},
+        "indirect_safe": {"variable": "subject_key", "value": "SUBJ-77"},
+        "tuple_items": ({"ssn": "999-00-1111"}, "plain_str", 42, None, True),
+        123: "non-string-key-value",
+    }
+
+    result = sanitize_diagnostic_payload(payload, registry=custom_registry)
+
+    assert result["plain"] == "Normal clinical note without delimiters"
+    assert result["empty"] == ""
+    assert result["sentinel_masked"] == "***MASKED***"
+    assert result["sentinel_secret"] == "***"
+    assert result["sentinel_redacted"] == "[REDACTED]"
+    assert result["enum_plain"] == "OPEN"
+    assert type(result["enum_plain"]) is str
+    assert "enum@clinic.org" not in result["enum_phi"]
+    assert "***MASKED***" in result["enum_phi"]
+    # PHI takes precedence over secret when a key is in both registries
+    assert result["api_key"] == "***MASKED***"
+    assert result["password"] == "***"
+    assert result["patientName"] == "***MASKED***"
+    assert "tok-mixed-999" not in result["bearer_mixed"]
+    assert "***" in result["bearer_mixed"]
+    assert "dbpass123" not in result["conn_str"]
+    assert "postgresql://admin:***@db.internal:5432/edc" == result["conn_str"]
+    assert "reltok" not in result["relative_url"]
+    assert "123-45-6789" not in result["relative_url"]
+    assert "SUBJ-1" in result["relative_url"]
+    assert "quoted-pass" not in result["quoted_kv_case"]
+    assert "ok='safe'" in result["quoted_kv_case"]
+    assert "hdr-val-999" not in result["colon_kv_case"]
+    assert "1990-01-01" not in result["inline_ops"]
+    assert "1970" not in result["inline_ops"]
+    assert "inline@clinic.org" not in result["inline_ops"]
+    assert "Bob" not in result["json_block"]
+    assert "json-tok" not in result["json_block"]
+    assert result["indirect_phi"]["value"] == "***MASKED***"
+    assert result["indirect_target"]["value"] == "***"
+    assert result["indirect_safe"]["value"] == "SUBJ-77"
+    assert result["tuple_items"] == ({"ssn": "***MASKED***"}, "plain_str", 42, None, True)
+    assert result["123"] == "non-string-key-value"
+
+
+def test_sanitize_diagnostic_payload_calls_redact_once_per_non_sentinel_string_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify single-pass payload sanitization calls redact_sensitive_payload once per string leaf."""
+    from imednet.utils import security as security_module
+
+    orig_redact = security_module.redact_sensitive_payload
+    calls: list[str] = []
+
+    def _counting_redact(data: object) -> object:
+        if isinstance(data, str):
+            calls.append(data)
+        return orig_redact(data)
+
+    monkeypatch.setattr(security_module, "redact_sensitive_payload", _counting_redact)
+
+    payload = {
+        "study_key": "STUDY-1",
+        "subject_key": "SUBJ-1",
+        "patientName": "Alice",  # Masked by key, never passed to string redaction
+        "api_key": "secret-val",  # pragma: allowlist secret
+        "sentinel": "***MASKED***",
+        "empty": "",
+        "count": 10,
+        "record_data": {
+            "VISIT_NOTE": "Normal exam",
+            "COHORT": "Arm A",
+        },
+    }
+
+    result = security_module.sanitize_diagnostic_payload(payload)
+    assert result["patientName"] == "***MASKED***"
+    assert result["api_key"] == "***"
+    # Exactly 4 non-sentinel, non-empty string leaves: STUDY-1, SUBJ-1, Normal exam, Arm A
+    assert len(calls) == 4
+    assert sorted(calls) == ["Arm A", "Normal exam", "STUDY-1", "SUBJ-1"]

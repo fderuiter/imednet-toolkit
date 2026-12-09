@@ -39,25 +39,32 @@ def redact_sensitive_text(
     _depth: int = 0,
 ) -> str:
     """Scan and redact sensitive URIs, connection strings, and query parameters in text."""
-    if not isinstance(text, str):
+    text_str: str
+    if text.__class__ is str:
+        text_str = text
+    elif isinstance(text, str):
+        text_str = str.__str__(text)
+    else:
         try:
             text_str = str(text)
         except Exception:
             return "<unprintable object>"
-    else:
-        text_str = text
 
     # Redact passwords in connection strings: e.g., mongodb://user:password@host  # pragma: allowlist secret
-    text_str = _URI_AUTH_PASSWORD_RE.sub(r"\g<1>***\g<2>", text_str)
+    has_scheme = "://" in text_str
+    if has_scheme and "@" in text_str:
+        text_str = _URI_AUTH_PASSWORD_RE.sub(r"\g<1>***\g<2>", text_str)
 
     # Redact query parameters and PHI filter clauses in scheme or relative URLs
-    def replace_url(match: re.Match[str]) -> str:
-        """Redact query parameters in the matched URL string."""
-        return redact_url_query(match.group(0), registry=registry, _depth=_depth)
+    if has_scheme or ("/" in text_str and "?" in text_str):
 
-    text_str = _URL_IN_TEXT_RE.sub(replace_url, text_str)
+        def replace_url(match: re.Match[str]) -> str:
+            """Redact query parameters in the matched URL string."""
+            return redact_url_query(match.group(0), registry=registry, _depth=_depth)
 
-    return str(text_str)
+        text_str = _URL_IN_TEXT_RE.sub(replace_url, text_str)
+
+    return text_str
 
 
 def sanitize_base_url(url: str) -> str:
