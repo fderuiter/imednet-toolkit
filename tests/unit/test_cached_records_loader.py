@@ -1491,3 +1491,350 @@ def test_cached_records_loader_isolates_simulation_origin(
         assert not (sim_home / ".imednet" / "cache").exists()
         if os.name == "posix":
             assert stat.S_IMODE(expected_dir.stat().st_mode) == 0o700
+
+
+def test_materialized_columns_and_composite_indexes_query_plans(tmp_path: Path) -> None:
+    """Verify materialized columns, covering metadata index, and temp-B-tree-free subject sort."""
+    from imednet.models.records import RecordStatus
+
+    sdk = MagicMock()
+    loader = CachedRecordsLoader(sdk, cache_dir=tmp_path / "materialized-cache")
+
+    records = [
+        Record(
+            study_key="STUDY",
+            record_id=10,
+            form_id=1,
+            form_key="AE",
+            subject_key="SUBJ-03",
+            record_status=RecordStatus.COMPLETE,
+            date_modified="2025-05-01T10:00:00Z",
+            last_updated="2025-05-01T11:00:00Z",
+            record_data={"USUBJID": "SUBJ-01", "usubjid": "SUBJ-IGNORED"},
+        ),
+        Record(
+            study_key="STUDY",
+            record_id=20,
+            form_id=1,
+            form_key="AE",
+            subject_key="SUBJ-04",
+            record_status="Custom Status ",
+            date_modified="2025-05-02T10:00:00Z",
+            last_updated="2025-05-02T11:00:00Z",
+            record_data={"USUBJID": "   ", "usubjid": " SUBJ-02 "},
+        ),
+        Record(
+            study_key="STUDY",
+            record_id=30,
+            form_id=1,
+            form_key="AE",
+            subject_key=" SUBJ-01 ",
+            record_status=None,
+            date_modified=None,
+            last_updated=None,
+            record_data={},
+        ),
+        Record(
+            study_key="STUDY",
+            record_id=40,
+            form_id=1,
+            form_key="AE",
+            subject_key=None,
+            record_status=RecordStatus.PARTIAL,
+            date_modified="2025-05-03T10:00:00Z",
+            last_updated="",
+            record_data=None,
+        ),
+    ]
+
+    with get_sqlite_connection(loader.db_path) as conn:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(record_cache)").fetchall()}
+        assert {"record_status", "last_updated", "subject_sort_key"}.issubset(cols)
+
+        indexes = {
+            row["name"] for row in conn.execute("PRAGMA index_list(record_cache)").fetchall()
+        }
+        assert "idx_record_cache_origin_study_metadata" in indexes
+        assert "idx_record_cache_origin_study_subject" in indexes
+
+        with loader.lock, conn:
+            loader._upsert_records_unlocked(conn, records)
+
+        stored = {
+            row["record_id"]: (
+                row["record_status"],
+                row["last_updated"],
+                row["subject_sort_key"],
+            )
+            for row in conn.execute(
+                """
+                SELECT record_id, record_status, last_updated, subject_sort_key
+                FROM record_cache
+                WHERE base_url = ? AND study_key = ?
+                """,
+                (loader.base_url, "STUDY"),
+            ).fetchall()
+        }
+        assert stored == {
+            10: ("Complete", "2025-05-01T11:00:00Z", "SUBJ-01"),
+            20: ("Custom Status", "2025-05-02T11:00:00Z", "SUBJ-02"),
+            30: ("", None, "SUBJ-01"),
+            40: ("Partial", None, ""),
+        }
+
+        # Verify conflict update refreshes all three materialized columns
+        updated_r10 = Record(
+            study_key="STUDY",
+            record_id=10,
+            form_id=1,
+            form_key="AE",
+            subject_key="SUBJ-99",
+            record_status=RecordStatus.LOCKED,
+            date_modified="2025-05-04T10:00:00Z",
+            last_updated="2025-05-04T12:00:00Z",
+            record_data={"USUBJID": "SUBJ-00"},
+        )
+        with loader.lock, conn:
+            loader._upsert_records_unlocked(conn, [updated_r10])
+
+        meta = loader._get_local_record_metadata(conn, "STUDY")
+        assert meta[10].record_status == "Locked"
+        assert meta[10].last_updated == "2025-05-04T12:00:00Z"
+        assert meta[20].record_status == "Custom Status"
+        assert meta[20].last_updated == "2025-05-02T11:00:00Z"
+        assert meta[30].record_status == ""
+        assert meta[30].last_updated is None
+
+        # Verify EXPLAIN QUERY PLAN uses covering index for metadata query
+        meta_plan = [
+            str(row["detail"])
+            for row in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT record_id, date_modified, form_key, record_status, last_updated
+                FROM record_cache
+                WHERE base_url = ? AND study_key = ?
+                """,
+                (loader.base_url, "STUDY"),
+            ).fetchall()
+        ]
+        assert any(
+            "COVERING INDEX idx_record_cache_origin_study_metadata" in step for step in meta_plan
+        ), f"Expected covering index in plan: {meta_plan}"
+
+        # Verify EXPLAIN QUERY PLAN uses composite subject index without temp B-tree
+        subject_plan = [
+            str(row["detail"])
+            for row in conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT payload
+                FROM record_cache
+                WHERE base_url = ? AND study_key = ?
+                ORDER BY subject_sort_key ASC, record_id ASC
+                """,
+                (loader.base_url, "STUDY"),
+            ).fetchall()
+        ]
+        assert any(
+            "INDEX idx_record_cache_origin_study_subject" in step for step in subject_plan
+        ), f"Expected subject composite index in plan: {subject_plan}"
+        assert not any("TEMP B-TREE" in step.upper() for step in subject_plan), (
+            f"Unexpected temp B-tree in subject plan: {subject_plan}"
+        )
+
+    # Verify ordering: '' (40), 'SUBJ-00' (10), 'SUBJ-01' (30), 'SUBJ-02' (20)
+    ordered = list(loader.iter_cached_records("STUDY", order_by_subject=True))
+    assert [r.record_id for r in ordered] == [40, 10, 30, 20]
+
+
+def test_in_place_migration_backfills_materialized_columns_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    """Pre-materialization origin-partitioned cache tables backfill accurately and idempotently."""
+    import json
+
+    db_path = tmp_path / "records_cache.sqlite3"
+    conn = get_sqlite_connection(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE record_cache (
+                base_url TEXT NOT NULL,
+                study_key TEXT NOT NULL,
+                record_id INTEGER NOT NULL,
+                form_key TEXT NOT NULL,
+                date_modified TEXT,
+                payload TEXT NOT NULL,
+                upserted_epoch INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (base_url, study_key, record_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE study_sync_state (
+                base_url TEXT NOT NULL,
+                study_key TEXT NOT NULL,
+                sync_epoch INTEGER NOT NULL DEFAULT 0,
+                high_water_mark TEXT,
+                initial_sync_complete INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_synced_at TEXT,
+                error_message TEXT,
+                PRIMARY KEY (base_url, study_key)
+            )
+            """
+        )
+        rows = [
+            (
+                "https://edc.prod.imednetapi.com",
+                "STUDY",
+                1,
+                "AE",
+                "2025-05-01T10:00:00Z",
+                json.dumps(
+                    {
+                        "studyKey": "STUDY",
+                        "recordId": 1,
+                        "formKey": "AE",
+                        "subjectKey": "SUBJ-FALLBACK",
+                        "recordStatus": "Record Complete",
+                        "lastUpdated": "2025-05-01T11:00:00Z",
+                        "recordData": {"USUBJID": " SUBJ-A ", "usubjid": "SUBJ-LOWER"},
+                    }
+                ),
+                7,
+            ),
+            (
+                "https://edc.prod.imednetapi.com",
+                "STUDY",
+                2,
+                "AE",
+                "2025-05-02T10:00:00Z",
+                json.dumps(
+                    {
+                        "studyKey": "STUDY",
+                        "recordId": 2,
+                        "formKey": "AE",
+                        "subjectKey": "SUBJ-FALLBACK",
+                        "record_status": "  Verified ",
+                        "last_updated": "2025-05-02T12:00:00Z",
+                        "recordData": {"USUBJID": "", "usubjid": "SUBJ-B"},
+                    }
+                ),
+                7,
+            ),
+            (
+                "https://edc.prod.imednetapi.com",
+                "STUDY",
+                3,
+                "AE",
+                None,
+                json.dumps(
+                    {
+                        "studyKey": "STUDY",
+                        "recordId": 3,
+                        "formKey": "AE",
+                        "subject_key": "SUBJ-C",
+                        "recordData": {},
+                    }
+                ),
+                7,
+            ),
+            (
+                "https://edc.trn.imednetapi.com",
+                "STUDY",
+                4,
+                "AE",
+                None,
+                json.dumps(
+                    {
+                        "studyKey": "STUDY",
+                        "recordId": 4,
+                        "formKey": "AE",
+                        "recordStatus": "Locked",
+                        "lastUpdated": "   ",
+                        "recordData": None,
+                    }
+                ),
+                3,
+            ),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO record_cache (
+                base_url, study_key, record_id, form_key, date_modified, payload, upserted_epoch
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.execute(
+            """
+            INSERT INTO study_sync_state (
+                base_url, study_key, sync_epoch, high_water_mark, initial_sync_complete, status
+            )
+            VALUES (?, ?, ?, ?, 1, 'synced')
+            """,
+            ("https://edc.prod.imednetapi.com", "STUDY", 7, "2025-05-02T10:00:00Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    prod_sdk = MagicMock()
+    prod_sdk.base_url = "https://edc.prod.imednetapi.com"
+    loader1 = CachedRecordsLoader(prod_sdk, cache_dir=tmp_path)
+    # Re-initializing on the already-migrated DB must be idempotent
+    loader2 = CachedRecordsLoader(prod_sdk, cache_dir=tmp_path)
+
+    with get_sqlite_connection(db_path) as migrated:
+        backfilled = {
+            (row["base_url"], row["record_id"]): (
+                row["record_status"],
+                row["last_updated"],
+                row["subject_sort_key"],
+                row["upserted_epoch"],
+            )
+            for row in migrated.execute(
+                """
+                SELECT base_url, record_id, record_status, last_updated, subject_sort_key, upserted_epoch
+                FROM record_cache
+                """
+            ).fetchall()
+        }
+        assert backfilled == {
+            ("https://edc.prod.imednetapi.com", 1): (
+                "Record Complete",
+                "2025-05-01T11:00:00Z",
+                "SUBJ-A",
+                7,
+            ),
+            ("https://edc.prod.imednetapi.com", 2): (
+                "Verified",
+                "2025-05-02T12:00:00Z",
+                "SUBJ-B",
+                7,
+            ),
+            ("https://edc.prod.imednetapi.com", 3): ("", None, "SUBJ-C", 7),
+            ("https://edc.trn.imednetapi.com", 4): ("Locked", None, "", 3),
+        }
+
+        meta = loader2._get_local_record_metadata(migrated, "STUDY")
+        assert meta[1].record_status == "Record Complete"
+        assert meta[1].last_updated == "2025-05-01T11:00:00Z"
+        assert meta[2].record_status == "Verified"
+        assert meta[2].last_updated == "2025-05-02T12:00:00Z"
+        assert meta[3].record_status == ""
+        assert meta[3].last_updated is None
+
+    assert [r.record_id for r in loader1.iter_cached_records("STUDY", order_by_subject=True)] == [
+        1,
+        2,
+        3,
+    ]
+    state = loader2.get_study_sync_state("STUDY")
+    assert state.sync_epoch == 7
+    assert state.high_water_mark == "2025-05-02T10:00:00Z"
+    assert state.initial_sync_complete is True
