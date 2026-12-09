@@ -12,20 +12,31 @@ import dataclasses
 import inspect
 import threading
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from importlib.metadata import entry_points
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import NonCallableMock
 
+from imednet.integrations._record_timestamp_bounds import (
+    _RECORD_TIMESTAMP_FIELD_CANDIDATES,
+    _coerce_record_timestamp_clauses,
+    _extract_record_attribute_timestamp,
+    normalize_watermark_datetime,
+)
 from imednet.integrations.sink_base import (
     AsyncExportSink,
     ExportSink,
     SinkConfig,
+    StateProviderProtocol,
     _async_try_fetch_study_forms,
     apply_quality_gate,
     async_apply_quality_gate,
     async_iter_batches,
     async_iter_filtered_sdk_records,
     async_run_streaming_export,
+    filter_forms_by_sdtm_domain,
+    get_state_provider,
     is_record_deleted,
     iter_batches,
     run_streaming_export,
@@ -170,6 +181,24 @@ def register_config_target(target_type: str, config_class: type[SinkConfig]) -> 
     _registry.register_config(target_type, config_class)
 
 
+def _matches_timestamp_clauses(rec_ts: datetime, clauses: list[tuple[str, datetime]]) -> bool:
+    """Return True when ``rec_ts`` satisfies every ``(operator, utc_datetime)`` clause."""
+    for op, bound_dt in clauses:
+        if op == "==" and rec_ts != bound_dt:
+            return False
+        if op == "!=" and rec_ts == bound_dt:
+            return False
+        if op == ">" and not (rec_ts > bound_dt):
+            return False
+        if op == ">=" and not (rec_ts >= bound_dt):
+            return False
+        if op == "<" and not (rec_ts < bound_dt):
+            return False
+        if op == "<=" and not (rec_ts <= bound_dt):
+            return False
+    return True
+
+
 class _PrefetchedListEndpoint:
     """In-memory list endpoint adapter backed by pre-fetched async items."""
 
@@ -180,6 +209,13 @@ class _PrefetchedListEndpoint:
     def list(self, **_kwargs: Any) -> Iterator[Any]:
         exclude_deleted = _kwargs.get("deleted") is False
         allowed_form_id = _kwargs.get("formId", _kwargs.get("form_id"))
+        raw_date_modified = _kwargs.get("dateModified", _kwargs.get("date_modified"))
+        date_modified_clauses = (
+            _coerce_record_timestamp_clauses(raw_date_modified, attr_name="dateModified")
+            if raw_date_modified is not None
+            else None
+        )
+        attr_candidates = _RECORD_TIMESTAMP_FIELD_CANDIDATES["dateModified"]
         for item in self._items:
             if (self._filter_deleted or exclude_deleted) and is_record_deleted(item):
                 continue
@@ -190,6 +226,10 @@ class _PrefetchedListEndpoint:
                     else getattr(item, "form_id", getattr(item, "formId", None))
                 )
                 if item_fid is not None and item_fid != allowed_form_id:
+                    continue
+            if date_modified_clauses is not None:
+                rec_ts = _extract_record_attribute_timestamp(item, attr_candidates)
+                if rec_ts is None or not _matches_timestamp_clauses(rec_ts, date_modified_clauses):
                     continue
             yield item
 
@@ -260,9 +300,7 @@ class _PrefetchedSyncFacade:
 
     def get_records(self, study_key: str | None = None, **_filters: Any) -> list[Any]:
         _ = study_key
-        if _filters.get("deleted") is False:
-            return [r for r in self._records if not is_record_deleted(r)]
-        return list(self._records)
+        return list(self.records.list(**_filters))
 
     def get_intervals(self, study_key: str | None = None, **_filters: Any) -> list[Any]:
         _ = study_key
@@ -323,6 +361,138 @@ async def _try_prefetch_endpoint_items(
     return []
 
 
+_FUNC_TO_TABULAR_TARGET: dict[str, str] = {
+    "export_to_csv": "csv",
+    "export_to_dataset_json": "dataset_json",
+    "export_to_duckdb": "duckdb",
+    "export_to_duckdb_by_form": "duckdb_by_form",
+    "export_to_excel": "excel",
+    "export_to_hive_parquet": "hive_parquet",
+    "export_to_json": "json",
+    "export_to_long_sql": "long_sql",
+    "export_to_odm": "odm",
+    "export_to_parquet": "parquet",
+    "export_to_sql": "sql",
+    "export_to_sql_by_form": "sql_by_form",
+}
+
+_MULTI_FORM_STREAM_PREFIXES: dict[str, str] = {
+    "sql_by_form": "sql",
+    "duckdb_by_form": "duckdb",
+    "hive_parquet": "hive_parquet",
+}
+
+
+def _resolve_option(config: SinkConfig | None, kwargs: dict[str, Any], name: str) -> Any:
+    """Resolve an option from ``config`` first (ignoring mock placeholders), then ``kwargs``."""
+    if config is not None:
+        val = getattr(config, name, None)
+        if val is not None and not isinstance(val, NonCallableMock):
+            return val
+    return kwargs.get(name)
+
+
+def _extract_form_id_and_key(form: Any) -> tuple[Any, str | None]:
+    """Extract ``(form_id, form_key)`` from a Form model or mapping."""
+    if isinstance(form, dict):
+        fid = form.get("formId", form.get("form_id"))
+        fkey = form.get("formKey", form.get("form_key"))
+    else:
+        fid = getattr(form, "form_id", getattr(form, "formId", None))
+        fkey = getattr(form, "form_key", getattr(form, "formKey", None))
+    return fid, fkey if isinstance(fkey, str) and fkey else None
+
+
+def _resolve_tabular_stream_names(
+    target: str,
+    tabular_func: Callable[..., Any],
+    *,
+    study_key: str,
+    config: SinkConfig | None,
+    kwargs: dict[str, Any],
+    forms: list[Any],
+) -> tuple[list[str], bool]:
+    """Resolve effective ledger stream name(s) for a tabular target.
+
+    Returns ``(stream_names, is_multi_form)`` matching the exact ledger keys
+    used by the synchronous tabular exporters in ``export.py``, ``parquet.py``,
+    and ``cdisc_export.py``.
+    """
+    func_name = getattr(tabular_func, "__name__", "")
+    normalized_target = _FUNC_TO_TABULAR_TARGET.get(func_name) or target.replace("-", "_")
+    raw_stream = _resolve_option(config, kwargs, "stream_name")
+    custom_stream = raw_stream if isinstance(raw_stream, str) else None
+
+    if normalized_target in _MULTI_FORM_STREAM_PREFIXES:
+        prefix = (
+            custom_stream
+            if custom_stream is not None
+            else _MULTI_FORM_STREAM_PREFIXES[normalized_target]
+        )
+        as_sdtm = bool(
+            (getattr(config, "as_sdtm", False) is True if config is not None else False)
+            or kwargs.get("as_sdtm") is True
+        )
+        raw_domain = _resolve_option(config, kwargs, "sdtm_domain")
+        sdtm_domain = raw_domain if isinstance(raw_domain, str) and raw_domain.strip() else None
+        eligible_forms = list(forms)
+        if as_sdtm and sdtm_domain is not None and eligible_forms:
+            eligible_forms = filter_forms_by_sdtm_domain(
+                eligible_forms, sdtm_domain, study_key=study_key
+            )
+        form_whitelist = _resolve_option(config, kwargs, "form_whitelist")
+        stream_names: list[str] = []
+        for form in eligible_forms:
+            fid, fkey = _extract_form_id_and_key(form)
+            if fid is None or fkey is None:
+                continue
+            if form_whitelist is not None and fid not in form_whitelist:
+                continue
+            stream_names.append(f"{prefix}_{fkey}")
+        return stream_names, True
+
+    if custom_stream is not None and custom_stream.strip():
+        return [custom_stream], False
+
+    if normalized_target == "json":
+        default_stream = "json_hierarchical" if kwargs.get("hierarchical") else "json"
+    elif normalized_target == "sql":
+        table = kwargs.get("table")
+        default_stream = f"sql_{table}" if isinstance(table, str) and table else "sql"
+    elif normalized_target == "duckdb":
+        table_name = kwargs.get("table_name")
+        default_stream = (
+            f"duckdb_{table_name}" if isinstance(table_name, str) and table_name else "duckdb"
+        )
+    elif normalized_target == "long_sql":
+        table_name = kwargs.get("table_name")
+        default_stream = (
+            f"long_sql_{table_name}" if isinstance(table_name, str) and table_name else "long_sql"
+        )
+    else:
+        default_stream = normalized_target or "records"
+    return [default_stream], False
+
+
+def _read_provider_watermark(
+    provider: StateProviderProtocol | None,
+    study_key: str,
+    stream_name: str,
+    fallback: datetime | None,
+) -> datetime | None:
+    """Read and normalize a persisted watermark without opening a write transaction."""
+    if provider is not None and callable(getattr(provider, "get_last_timestamp", None)):
+        raw_last = provider.get_last_timestamp(study_key, stream_name)
+        persisted = (
+            normalize_watermark_datetime(raw_last)
+            if isinstance(raw_last, (datetime, str))
+            else None
+        )
+        if persisted is not None:
+            return persisted
+    return fallback
+
+
 async def _run_tabular_via_async_prefetch(
     tabular_func: Callable[..., Any],
     sdk: AsyncImednetFacade,
@@ -330,6 +500,7 @@ async def _run_tabular_via_async_prefetch(
     *,
     config: SinkConfig | None,
     kwargs: dict[str, Any],
+    target: str = "",
 ) -> Any:
     """Fetch study metadata and records asynchronously, then serialize locally off-loop."""
     forms = await _async_try_fetch_study_forms(sdk, study_key)
@@ -339,31 +510,65 @@ async def _run_tabular_via_async_prefetch(
         if not isinstance(raw_vars, NonCallableMock):
             variables = list(raw_vars)
 
-    watermark = (
-        getattr(config, "modified_since", None)
-        if config is not None
-        else kwargs.get("modified_since")
+    raw_modified_since = _resolve_option(config, kwargs, "modified_since")
+    fallback_watermark = (
+        normalize_watermark_datetime(raw_modified_since)
+        if isinstance(raw_modified_since, (datetime, str))
+        else None
     )
-    record_filter = (
-        getattr(config, "record_filter", None)
-        if config is not None
-        else kwargs.get("record_filter")
-    )
-    record_data_filter = (
-        getattr(config, "record_data_filter", None)
-        if config is not None
-        else kwargs.get("record_data_filter")
-    )
+    record_filter = _resolve_option(config, kwargs, "record_filter")
+    record_data_filter = _resolve_option(config, kwargs, "record_data_filter")
     include_deleted = bool(
-        getattr(config, "include_deleted", False)
-        if config is not None
-        else kwargs.get("include_deleted", False)
+        (getattr(config, "include_deleted", False) is True if config is not None else False)
+        or kwargs.get("include_deleted") is True
     )
-    is_inc = bool(
-        (getattr(config, "incremental", False) if config is not None else kwargs.get("incremental"))
-        or (getattr(config, "state_provider", None) is not None if config is not None else False)
-        or watermark is not None
+    incremental = bool(
+        (getattr(config, "incremental", False) is True if config is not None else False)
+        or kwargs.get("incremental") is True
     )
+    explicit_provider = _resolve_option(config, kwargs, "state_provider")
+    raw_ledger_path = _resolve_option(config, kwargs, "ledger_path")
+    ledger_path = raw_ledger_path if isinstance(raw_ledger_path, (str, Path)) else None
+
+    use_checkpoint = bool(incremental or explicit_provider is not None)
+    is_inc = bool(incremental or raw_modified_since is not None or explicit_provider is not None)
+
+    provider: StateProviderProtocol | None = None
+    if use_checkpoint:
+        provider = (
+            cast(StateProviderProtocol, explicit_provider)
+            if explicit_provider is not None
+            else get_state_provider(ledger_path=ledger_path)
+        )
+
+    stream_names, is_multi_form = _resolve_tabular_stream_names(
+        target,
+        tabular_func,
+        study_key=study_key,
+        config=config,
+        kwargs=kwargs,
+        forms=forms,
+    )
+    if is_multi_form:
+        if stream_names:
+            form_watermarks = [
+                _read_provider_watermark(provider, study_key, sname, fallback_watermark)
+                for sname in stream_names
+            ]
+            watermark: datetime | None = (
+                min(cast(datetime, wm) for wm in form_watermarks)
+                if all(wm is not None for wm in form_watermarks)
+                else None
+            )
+        else:
+            watermark = fallback_watermark
+    else:
+        watermark = _read_provider_watermark(
+            provider,
+            study_key,
+            stream_names[0],
+            fallback_watermark,
+        )
 
     records = [
         rec
@@ -558,6 +763,7 @@ async def async_export(
             study_key,
             config=config,
             kwargs=kwargs,
+            target=target,
         )
 
     raise ValueError(f"Unsupported export target: {target!r}")
