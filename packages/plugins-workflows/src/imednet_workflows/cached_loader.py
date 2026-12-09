@@ -45,7 +45,11 @@ from imednet.spi.utils import (
 )
 from imednet.spi.utils import get_sqlite_connection as _spi_get_sqlite_connection
 
-from ._filter_bounds import build_delta_watermark_filter, plan_missing_record_id_bound
+from ._filter_bounds import (
+    build_delta_watermark_filter,
+    plan_missing_record_id_batches,
+    plan_missing_record_id_bound,
+)
 from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT, is_simulation_mode_active
 from .chunked_pipeline import DEFAULT_CHUNK_SIZE
 
@@ -1206,12 +1210,27 @@ class CachedRecordsLoader:
         """Fetch full record payloads for upstream active IDs missing or stale in local cache."""
         if not missing_ids:
             return []
-        records = self._list_records(
-            study_key=study_key,
-            record_id=plan_missing_record_id_bound(missing_ids),
-            record_data_filter=None,
-        )
-        return [record for record in records if record.record_id in missing_ids]
+        batches = plan_missing_record_id_batches(missing_ids)
+        if batches is None:
+            records = self._list_records(
+                study_key=study_key,
+                record_id=plan_missing_record_id_bound(missing_ids),
+                record_data_filter=None,
+            )
+            return [record for record in records if record.record_id in missing_ids]
+
+        deduped: dict[int, Record] = {}
+        for batch in batches:
+            record_id_filter: int | list[int] = batch[0] if len(batch) == 1 else batch
+            batch_records = self._list_records(
+                study_key=study_key,
+                record_id=record_id_filter,
+                record_data_filter=None,
+            )
+            for record in batch_records:
+                if record.record_id in missing_ids and record.record_id not in deduped:
+                    deduped[record.record_id] = record
+        return list(deduped.values())
 
     def _execute_with_retry_ownership(
         self,

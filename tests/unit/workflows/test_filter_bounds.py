@@ -7,12 +7,22 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 import respx
 
 from imednet.models.queries import Query
 from imednet.models.records import Record
 from imednet.models.subjects import Subject
 from imednet.sdk import ImednetSDK
+from imednet.utils.filters import (
+    build_filter_string,
+    validate_connector_exclusivity,
+    validate_filter_syntax,
+)
+from imednet_workflows._filter_bounds import (
+    plan_missing_record_id_batches,
+    plan_record_criteria_pushdown,
+)
 from imednet_workflows.cached_loader import CachedRecordsLoader
 from imednet_workflows.query_management import QueryManagementWorkflow
 from imednet_workflows.record_mapper import RecordMapper
@@ -87,7 +97,7 @@ def test_delta_and_missing_record_queries_emit_whole_second_utc_and_single_attri
 
             multi_missing = loader._fetch_missing_records("STUDY", {3, 8})
             assert [r.record_id for r in multi_missing] == [3, 8]
-            assert seen_filters[-1] == "recordId>=3"
+            assert seen_filters[-1] == "recordId==3,recordId==8"
 
 
 def test_sync_records_preflight_and_multi_missing_backfill_uses_single_ge_bound(
@@ -132,6 +142,25 @@ def test_sync_records_preflight_and_multi_missing_backfill_uses_single_ge_bound(
         if filt.startswith("recordId>="):
             floor_id = int(filt.removeprefix("recordId>="))
             matched = [r for r in items if int(r["recordId"]) >= floor_id]
+            return httpx.Response(
+                200,
+                json={
+                    "data": matched,
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": size,
+                        "totalPages": 1,
+                        "totalElements": len(matched),
+                    },
+                },
+            )
+        if filt.startswith("recordId=="):
+            wanted_ids = {
+                int(part.removeprefix("recordId=="))
+                for part in filt.split(",")
+                if part.startswith("recordId==")
+            }
+            matched = [r for r in items if int(r["recordId"]) in wanted_ids]
             return httpx.Response(
                 200,
                 json={
@@ -209,7 +238,7 @@ def test_sync_records_preflight_and_multi_missing_backfill_uses_single_ge_bound(
             loader.sync_records("STUDY", reconcile=True)
             assert [r.record_id for r in loader.get_cached_records("STUDY")] == [1, 4, 9]
             assert "dateModified>=2024-01-01T00:00:00Z" in observed_filters
-            assert "recordId>=4" in observed_filters
+            assert "recordId==4,recordId==9" in observed_filters
 
 
 def test_workflow_site_query_and_variable_metadata_single_vs_multi_item_edge_cases() -> None:
@@ -295,3 +324,198 @@ def test_workflow_site_query_and_variable_metadata_single_vs_multi_item_edge_cas
             )
             assert "filter" not in var_route.calls.last.request.url.params
             assert var_keys == ["AGE", "WT"]
+
+
+def test_plan_missing_record_id_batches_caps_and_fallback() -> None:
+    """plan_missing_record_id_batches splits sorted IDs within clause, length, and batch caps."""
+    assert plan_missing_record_id_batches(set()) == []
+    assert plan_missing_record_id_batches({5}) == [[5]]
+    assert plan_missing_record_id_batches({50000, 10}) == [[10, 50000]]
+
+    # Clause count cap
+    assert plan_missing_record_id_batches({5, 1, 4, 2, 3}, max_clauses=2, max_batches=5) == [
+        [1, 2],
+        [3, 4],
+        [5],
+    ]
+
+    # Filter-string length cap: "recordId==10,recordId==20" is 25 chars
+    assert plan_missing_record_id_batches(
+        {10, 20, 30},
+        max_clauses=10,
+        max_filter_length=25,
+        max_batches=5,
+    ) == [[10, 20], [30]]
+
+    # Single clause larger than max_filter_length triggers fallback (None)
+    assert plan_missing_record_id_batches({100000}, max_filter_length=10) is None
+
+    # Exceeding max_batches triggers fallback (None)
+    assert plan_missing_record_id_batches({1, 2, 3, 4, 5}, max_clauses=2, max_batches=2) is None
+    assert plan_missing_record_id_batches({1, 2}, max_batches=0) is None
+
+    with pytest.raises(ValueError, match="max_clauses"):
+        plan_missing_record_id_batches({1}, max_clauses=0)
+    with pytest.raises(ValueError, match="max_filter_length"):
+        plan_missing_record_id_batches({1}, max_filter_length=0)
+
+
+def test_cached_loader_fetch_missing_records_sparse_or_batches_dedup_and_fallback(
+    tmp_path: Path,
+) -> None:
+    """_fetch_missing_records uses exact OR batches for sparse IDs, deduplicates, and falls back."""
+    seen_filters: list[str] = []
+    downloaded_count = 0
+
+    def _responder(request: httpx.Request) -> httpx.Response:
+        nonlocal downloaded_count
+        flt = request.url.params.get("filter", "")
+        seen_filters.append(flt)
+        validate_connector_exclusivity(flt)
+        validate_filter_syntax(flt)
+
+        if flt.startswith("recordId=="):
+            wanted = [
+                int(part.removeprefix("recordId=="))
+                for part in flt.split(",")
+                if part.startswith("recordId==")
+            ]
+            # Simulate duplicate row returned by upstream to verify deduplication
+            rows = [
+                {
+                    "studyKey": "STUDY",
+                    "recordId": rid,
+                    "formId": 10,
+                    "formKey": "FORM",
+                    "subjectKey": "S1",
+                    "recordData": {"v": rid},
+                }
+                for rid in wanted
+            ]
+            if wanted == [10, 50000]:
+                downloaded_count += len(rows)
+                return httpx.Response(200, json={"data": rows})
+            # Include a duplicate on multi-batch calls to exercise deduplication
+            if rows:
+                rows.append(dict(rows[0]))
+            return httpx.Response(200, json={"data": rows})
+
+        assert flt == "recordId>=1"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "studyKey": "STUDY",
+                        "recordId": 1,
+                        "formId": 10,
+                        "formKey": "FORM",
+                        "subjectKey": "S1",
+                        "recordData": {"v": 1},
+                    },
+                    {
+                        "studyKey": "STUDY",
+                        "recordId": 501,
+                        "formId": 10,
+                        "formKey": "FORM",
+                        "subjectKey": "S1",
+                        "recordData": {"v": 501},
+                    },
+                ]
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(side_effect=_responder)
+        with ImednetSDK(api_key="k", security_key="s", base_url="https://api.test") as sdk:
+            loader = CachedRecordsLoader(sdk, cache_dir=tmp_path / "sparse-or-cache")
+
+            # 1. Sparse {10, 50000} emits exact OR query and downloads only 2 records
+            sparse = loader._fetch_missing_records("STUDY", {10, 50000})
+            assert [r.record_id for r in sparse] == [10, 50000]
+            assert downloaded_count == 2
+            assert seen_filters == ["recordId==10,recordId==50000"]
+
+            # 2. 60 IDs split into 2 OR batches (50 + 10) and deduplicated
+            seen_filters.clear()
+            batch_ids = set(range(1, 61))
+            batched = loader._fetch_missing_records("STUDY", batch_ids)
+            assert len(seen_filters) == 2
+            assert len(batched) == 60
+            assert {r.record_id for r in batched} == batch_ids
+
+            # 3. Exceeding batch budget (501 IDs > 10 * 50) falls back to recordId>=1
+            seen_filters.clear()
+            overflow_ids = set(range(1, 502))
+            fallback = loader._fetch_missing_records("STUDY", overflow_ids)
+            assert seen_filters == ["recordId>=1"]
+            assert [r.record_id for r in fallback] == [1, 501]
+
+
+def test_plan_record_criteria_pushdown_rules_and_conflicts() -> None:
+    """plan_record_criteria_pushdown obeys single-value, OR-cap, and connector-exclusivity rules."""
+    # Single subject and single visit combine with existing AND filter
+    planned = plan_record_criteria_pushdown(
+        {"form_key": "AE", "size": 50},
+        matching_subject_keys={"S1"},
+        matching_visit_ids={10},
+    )
+    assert planned == {"form_key": "AE", "size": 50, "subject_key": "S1", "visit_id": 10}
+    flt = build_filter_string({k: v for k, v in planned.items() if k != "size"})
+    validate_filter_syntax(flt)
+
+    # Single subject + multi visit pushes only subject_key (no mixed ';' and ',')
+    planned_mixed = plan_record_criteria_pushdown(
+        {},
+        matching_subject_keys={"S1"},
+        matching_visit_ids={10, 20},
+    )
+    assert planned_mixed == {"subject_key": "S1"}
+
+    # Multi visit + multi subject with only non-filter params prefers visit_id OR list
+    planned_or = plan_record_criteria_pushdown(
+        {"size": 50, "sort": "recordId"},
+        matching_subject_keys={"S2", "S1"},
+        matching_visit_ids={20, 10},
+    )
+    assert planned_or == {"size": 50, "sort": "recordId", "visit_id": [10, 20]}
+
+    # When visit_id exceeds cap, falls back to subject_key OR list
+    planned_subj_fallback = plan_record_criteria_pushdown(
+        {},
+        matching_subject_keys={"S2", "S1"},
+        matching_visit_ids={1, 2, 3, 4},
+        max_or_items=2,
+    )
+    assert planned_subj_fallback == {"subject_key": ["S1", "S2"]}
+
+    # Combined record_filter + multi-subject avoids mixing ';' and ','
+    assert plan_record_criteria_pushdown(
+        {"form_key": "AE"},
+        matching_subject_keys={"S1", "S2"},
+    ) == {"form_key": "AE"}
+
+    # Caller OR list blocks single-subject pushdown
+    assert plan_record_criteria_pushdown(
+        {"form_key": ["AE", "CM"]},
+        matching_subject_keys={"S1"},
+    ) == {"form_key": ["AE", "CM"]}
+
+    # Caller raw OR filter or duplicate attribute in raw filter blocks pushdown
+    assert plan_record_criteria_pushdown(
+        {"filter": "formKey==AE,formKey==CM"},
+        matching_subject_keys={"S1"},
+    ) == {"filter": "formKey==AE,formKey==CM"}
+    assert plan_record_criteria_pushdown(
+        {"filter": "subjectKey==OTHER"},
+        matching_subject_keys={"S1"},
+        matching_visit_ids={10},
+    ) == {"filter": "subjectKey==OTHER", "visit_id": 10}
+    assert plan_record_criteria_pushdown(
+        {"extra_params": {"filter": "formKey==AE"}},
+        matching_subject_keys={"S1", "S2"},
+    ) == {"extra_params": {"filter": "formKey==AE"}}
+    assert plan_record_criteria_pushdown(
+        {"filter": 123},
+        matching_subject_keys={"S1"},
+    ) == {"filter": 123}

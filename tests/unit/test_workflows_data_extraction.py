@@ -35,8 +35,16 @@ def test_extract_records_by_criteria_filters_subject_and_visit() -> None:
     assert sdk.get_subjects.call_args.kwargs == {"status": "active"}
     sdk.get_visits.assert_called_once_with("STUDY", visit_id=1)
     assert sdk.get_visits.call_args.kwargs == {"visit_id": 1}
-    sdk.get_records.assert_called_once_with(study_key="STUDY", record_data_filter=None)
-    assert sdk.get_records.call_args.kwargs == {"study_key": "STUDY", "record_data_filter": None}
+    sdk.get_records.assert_called_once_with(
+        study_key="STUDY",
+        record_data_filter=None,
+        visit_id=[1, 2],
+    )
+    assert sdk.get_records.call_args.kwargs == {
+        "study_key": "STUDY",
+        "record_data_filter": None,
+        "visit_id": [1, 2],
+    }
 
     assert [r.record_id for r in result] == [1, 2]
 
@@ -566,3 +574,213 @@ def test_data_extraction_workflow_supports_keyword_only_endpoint_list_mocks() ->
         rev.record_revision_id
         for rev in wf.extract_audit_trail("S1", start_date="2026-01-01", end_date="2026-02-01")
     ] == [10]
+
+
+async def test_extract_and_iter_records_by_criteria_pushdown_http_contract() -> None:
+    """Single-value and bounded OR pushdown emit valid iMednet filters in async extract and sync iter."""
+    import httpx
+    import respx
+
+    from imednet.sdk import AsyncImednetSDK, ImednetSDK
+    from imednet.utils.filters import validate_connector_exclusivity, validate_filter_syntax
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    subjects_payload: list[dict[str, object]] = []
+    visits_payload: list[dict[str, object]] = []
+    all_records = [
+        {"recordId": 1, "subjectKey": "S1", "visitId": 10, "formKey": "AE", "deleted": False},
+        {"recordId": 2, "subjectKey": "S2", "visitId": 20, "formKey": "AE", "deleted": False},
+        {"recordId": 3, "subjectKey": "S3", "visitId": 30, "formKey": "CM", "deleted": False},
+    ]
+    seen_record_filters: list[str | None] = []
+
+    def _records_responder(request: httpx.Request) -> httpx.Response:
+        flt = request.url.params.get("filter")
+        seen_record_filters.append(flt)
+        if flt is not None:
+            validate_connector_exclusivity(flt)
+            validate_filter_syntax(flt)
+        return httpx.Response(
+            200,
+            json={
+                "data": all_records,
+                "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+            },
+        )
+
+    with respx.mock:
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+            side_effect=lambda _req: httpx.Response(
+                200,
+                json={
+                    "data": subjects_payload,
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/visits").mock(
+            side_effect=lambda _req: httpx.Response(
+                200,
+                json={
+                    "data": visits_payload,
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(
+            side_effect=_records_responder
+        )
+
+        with ImednetSDK(api_key="k", security_key="s", base_url="https://api.test") as sync_sdk:
+            sync_wf = DataExtractionWorkflow(sync_sdk)
+            async with AsyncImednetSDK(
+                api_key="k",
+                security_key="s",
+                base_url="https://api.test",
+            ) as async_sdk:
+                async_wf = AsyncDataExtractionWorkflow(async_sdk)
+
+                # 1. Single subject + single visit -> subjectKey==S1;visitId==10
+                subjects_payload[:] = [{"subjectId": 1, "subjectKey": "S1"}]
+                visits_payload[:] = [{"visitId": 10, "subjectKey": "S1"}]
+                seen_record_filters.clear()
+                async_res = await async_wf.extract_records_by_criteria(
+                    "STUDY",
+                    subject_filter={"site_name": "Site1"},
+                    visit_filter={"interval_name": "V1"},
+                )
+                iter_res = list(
+                    sync_wf.iter_records_by_criteria(
+                        "STUDY",
+                        subject_filter={"site_name": "Site1"},
+                        visit_filter={"interval_name": "V1"},
+                    )
+                )
+                assert [r.record_id for r in async_res] == [1]
+                assert [r.record_id for r in iter_res] == [1]
+                assert seen_record_filters == [
+                    "subjectKey==S1;visitId==10",
+                    "subjectKey==S1;visitId==10",
+                ]
+
+                # 2. Multi-subject without conflicting record_filter -> OR list
+                subjects_payload[:] = [
+                    {"subjectId": 1, "subjectKey": "S1"},
+                    {"subjectId": 2, "subjectKey": "S2"},
+                ]
+                seen_record_filters.clear()
+                async_multi_subj = await async_wf.extract_records_by_criteria(
+                    "STUDY",
+                    subject_filter={"site_name": "Site1"},
+                )
+                iter_multi_subj = list(
+                    sync_wf.iter_records_by_criteria(
+                        "STUDY",
+                        subject_filter={"site_name": "Site1"},
+                    )
+                )
+                assert [r.record_id for r in async_multi_subj] == [1, 2]
+                assert [r.record_id for r in iter_multi_subj] == [1, 2]
+                assert seen_record_filters == [
+                    "subjectKey==S1,subjectKey==S2",
+                    "subjectKey==S1,subjectKey==S2",
+                ]
+
+                # 3. Combined record_filter + multi-subject -> never mixes ';' and ','
+                seen_record_filters.clear()
+                async_combined = await async_wf.extract_records_by_criteria(
+                    "STUDY",
+                    record_filter={"form_key": "AE"},
+                    subject_filter={"site_name": "Site1"},
+                )
+                iter_combined = list(
+                    sync_wf.iter_records_by_criteria(
+                        "STUDY",
+                        record_filter={"form_key": "AE"},
+                        subject_filter={"site_name": "Site1"},
+                    )
+                )
+                assert [r.record_id for r in async_combined] == [1, 2]
+                assert [r.record_id for r in iter_combined] == [1, 2]
+                assert seen_record_filters == ["formKey==AE", "formKey==AE"]
+
+
+async def test_async_extract_records_by_criteria_runs_subject_and_visit_lookups_concurrently() -> (
+    None
+):
+    """AsyncDataExtractionWorkflow awaits get_subjects and get_visits concurrently via asyncio.gather."""
+    import asyncio
+
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    subjects_started = asyncio.Event()
+    visits_started = asyncio.Event()
+
+    class _ConcurrentAsyncSDK:
+        async def get_subjects(self, study_key: str, **_kwargs: object) -> list[Subject]:
+            subjects_started.set()
+            await asyncio.wait_for(visits_started.wait(), timeout=2.0)
+            return [Subject(subject_key="S1")]
+
+        async def get_visits(self, study_key: str, **_kwargs: object) -> list[Visit]:
+            visits_started.set()
+            await asyncio.wait_for(subjects_started.wait(), timeout=2.0)
+            return [Visit(visit_id=10, subject_key="S1")]
+
+        async def get_records(self, **_kwargs: object) -> list[Record]:
+            return [Record(record_id=1, subject_key="S1", visit_id=10)]
+
+    progress: list[str] = []
+    wf = AsyncDataExtractionWorkflow(_ConcurrentAsyncSDK())  # type: ignore[arg-type]
+    records = await wf.extract_records_by_criteria(
+        "STUDY",
+        subject_filter={"site_name": "North"},
+        visit_filter={"interval_name": "V1"},
+        on_progress=progress.append,
+    )
+    assert [r.record_id for r in records] == [1]
+    assert any("Querying subjects" in msg for msg in progress)
+    assert any("Querying visits" in msg for msg in progress)
+
+    # Empty subjects and empty visits on concurrent async path return [] cleanly
+    class _EmptyConcurrentAsyncSDK:
+        def __init__(self, subjects: list[Subject], visits: list[Visit]) -> None:
+            self._subjects = subjects
+            self._visits = visits
+
+        async def get_subjects(self, study_key: str, **_kwargs: object) -> list[Subject]:
+            return self._subjects
+
+        async def get_visits(self, study_key: str, **_kwargs: object) -> list[Visit]:
+            return self._visits
+
+        async def get_records(self, **_kwargs: object) -> list[Record]:
+            raise AssertionError("get_records should not be called when metadata is empty")
+
+    empty_subj_progress: list[str] = []
+    empty_subj_wf = AsyncDataExtractionWorkflow(_EmptyConcurrentAsyncSDK([], []))  # type: ignore[arg-type]
+    assert (
+        await empty_subj_wf.extract_records_by_criteria(
+            "STUDY",
+            subject_filter={"site_name": "Empty"},
+            visit_filter={"interval_name": "V1"},
+            on_progress=empty_subj_progress.append,
+        )
+        == []
+    )
+    assert any("No subjects matched" in msg for msg in empty_subj_progress)
+
+    empty_visit_progress: list[str] = []
+    empty_visit_wf = AsyncDataExtractionWorkflow(
+        _EmptyConcurrentAsyncSDK([Subject(subject_key="S1")], [])  # type: ignore[arg-type]
+    )
+    assert (
+        await empty_visit_wf.extract_records_by_criteria(
+            "STUDY",
+            subject_filter={"site_name": "North"},
+            visit_filter={"interval_name": "Empty"},
+            on_progress=empty_visit_progress.append,
+        )
+        == []
+    )
+    assert any("No visits matched" in msg for msg in empty_visit_progress)
