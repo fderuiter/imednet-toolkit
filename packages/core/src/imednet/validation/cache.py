@@ -28,8 +28,10 @@ from typing import (
 
 from imednet.core.context import get_study_context
 from imednet.datadict.logic import (
+    CompiledBusinessLogicRule,
     LogicTreeEvaluator,
     RangeCheckConstraint,
+    VariableConstraints,
     _is_dmy_variable,
     _is_retired_variable_flag,
     _parse_comparable_temporal,
@@ -58,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 _TClient = TypeVar("_TClient")
 _LOGIC_EVALUATOR = LogicTreeEvaluator()
+_PLAN_CACHE_LOCK = threading.RLock()
 _ExecutionOwner = tuple[int, int | None]
 _PrevalidatedScope = tuple[
     int,
@@ -431,6 +434,8 @@ class BaseSchemaCache(Generic[_TClient]):
         self._disabled_forms: set[tuple[str, str] | str] = set()
         self._refreshed_studies: set[str] = set()
         self._study_capabilities: dict[str, SchemaCapabilities] = {}
+        self._compiled_form_plans: dict[tuple[str, str], CompiledFormPlan] = {}
+        self._plan_version: int = 0
 
     def _study_capabilities_for(self, study_key: str | None = None) -> SchemaCapabilities:
         """Resolve capability flags for ``study_key`` or the active study context."""
@@ -557,6 +562,24 @@ class BaseSchemaCache(Generic[_TClient]):
         caps_map = getattr(self, "_study_capabilities", None)
         if caps_map is not None:
             caps_map.pop(study_key, None)
+        with _PLAN_CACHE_LOCK:
+            self._plan_version = getattr(self, "_plan_version", 0) + 1
+            compiled_plans: dict[tuple[str, str], CompiledFormPlan] | None = getattr(
+                self, "_compiled_form_plans", None
+            )
+            if compiled_plans:
+                for plan_key in [k for k in compiled_plans if k[0] == study_key]:
+                    del compiled_plans[plan_key]
+
+    def _invalidate_compiled_form_plan(self, sk: str, form_key: str) -> None:
+        """Clear any cached compiled form plan for ``(sk, form_key)``."""
+        with _PLAN_CACHE_LOCK:
+            self._plan_version = getattr(self, "_plan_version", 0) + 1
+            compiled_plans: dict[tuple[str, str], CompiledFormPlan] | None = getattr(
+                self, "_compiled_form_plans", None
+            )
+            if compiled_plans is not None:
+                compiled_plans.pop((sk, form_key), None)
 
     def _register_partition_form_meta(
         self,
@@ -582,6 +605,7 @@ class BaseSchemaCache(Generic[_TClient]):
             disabled_forms.add((sk, form_key))
         else:
             disabled_forms.discard((sk, form_key))
+        self._invalidate_compiled_form_plan(sk, form_key)
 
     def _register_partition_variable(self, sk: str, var: Variable) -> None:
         """Register ``var`` into active or retired form buckets while preserving form ID links."""
@@ -607,6 +631,7 @@ class BaseSchemaCache(Generic[_TClient]):
             else:
                 retired_bucket.pop(var.variable_name, None)
                 form_bucket[var.variable_name] = var
+        self._invalidate_compiled_form_plan(sk, var.form_key)
 
     def populate(
         self,
@@ -911,6 +936,109 @@ class BaseSchemaCache(Generic[_TClient]):
             only_sk = next(iter(known_studies))
             return (only_sk, form_key) in disabled_forms
         return False
+
+    def _resolve_form_partition_key(
+        self,
+        form_key: str,
+        study_key: str | None = None,
+    ) -> tuple[str, bool]:
+        """Resolve the effective ``(study_key, is_known)`` partition for ``form_key``."""
+        refreshed: set[str] = getattr(self, "_refreshed_studies", None) or set()
+        known_forms: set[tuple[str, str] | str] = getattr(self, "_known_forms", None) or set()
+        retired_store: Mapping[tuple[str, str] | str, dict[str, Variable]] = (
+            getattr(self, "_retired_form_variables", None) or {}
+        )
+        if study_key is not None:
+            if (
+                (study_key, form_key) in self._form_variables
+                or (study_key, form_key) in retired_store
+                or (study_key, form_key) in known_forms
+            ):
+                return study_key, True
+            if study_key not in refreshed and (
+                ("", form_key) in self._form_variables
+                or form_key in self._form_variables
+                or ("", form_key) in retired_store
+                or form_key in retired_store
+                or ("", form_key) in known_forms
+                or form_key in known_forms
+            ):
+                return "", True
+            return study_key, False
+
+        ctx_study = get_study_context()
+        if ctx_study:
+            if (
+                (ctx_study, form_key) in self._form_variables
+                or (ctx_study, form_key) in retired_store
+                or (ctx_study, form_key) in known_forms
+            ):
+                return ctx_study, True
+            if ctx_study in refreshed:
+                return ctx_study, False
+
+        if (
+            form_key in self._form_variables
+            or ("", form_key) in self._form_variables
+            or form_key in retired_store
+            or ("", form_key) in retired_store
+            or form_key in known_forms
+            or ("", form_key) in known_forms
+        ):
+            return "", True
+
+        known_studies = {
+            k[0]
+            for k in (*self._form_variables.keys(), *retired_store.keys(), *known_forms)
+            if isinstance(k, tuple) and k[0] != "" and k[1] == form_key
+        }
+        if len(known_studies) > 1:
+            studies = ", ".join(sorted(known_studies))
+            raise ValidationError(
+                f"Ambiguous form '{form_key}' cached across multiple studies ({studies}); "
+                "specify study_key."
+            )
+        if len(known_studies) == 1:
+            return next(iter(known_studies)), True
+        return "", False
+
+    def _get_compiled_form_plan(
+        self,
+        form_key: str,
+        study_key: str | None = None,
+    ) -> CompiledFormPlan:
+        """Return a cached immutable :class:`CompiledFormPlan` for ``(study_key, form_key)``."""
+        resolved_sk, is_known = self._resolve_form_partition_key(form_key, study_key=study_key)
+        if not is_known:
+            return _unknown_form_plan(form_key)
+
+        cache_key = (resolved_sk, form_key)
+        with _PLAN_CACHE_LOCK:
+            plans: dict[tuple[str, str], CompiledFormPlan] | None = getattr(
+                self, "_compiled_form_plans", None
+            )
+            if plans is None:
+                plans = {}
+                self._compiled_form_plans = plans
+            cached = plans.get(cache_key)
+            if cached is not None:
+                return cached
+            version = getattr(self, "_plan_version", 0)
+
+        active_vars = self.variables_for_form(form_key, study_key=study_key)
+        retired_vars = self._retired_variables_for_form(form_key, study_key=study_key)
+        is_disabled = self._is_disabled_form(form_key, study_key=study_key)
+        plan = _compile_form_plan(
+            form_key,
+            is_known=True,
+            is_disabled=is_disabled,
+            active_variables=active_vars,
+            retired_variables=retired_vars,
+        )
+        with _PLAN_CACHE_LOCK:
+            if getattr(self, "_plan_version", 0) == version:
+                plans[cache_key] = plan
+        return plan
 
     @staticmethod
     def _coerce_form_id_int(form_id: int | str) -> int | None:
@@ -1709,8 +1837,10 @@ def _validate_choice_membership(
     var_type: str | None,
     value: Any,
     choices: list[str],
+    *,
+    allowed_set: frozenset[str] | set[str] | None = None,
 ) -> None:
-    allowed = set(choices)
+    allowed = allowed_set if allowed_set is not None else set(choices)
     vtype_norm = _normalize_variable_type_key(var_type)
 
     if vtype_norm in _MULTI_CHOICE_TYPE_KEYS:
@@ -1971,6 +2101,210 @@ def _has_checked_multiselect_indicator(
     )
 
 
+@dataclass(frozen=True)
+class CompiledVariablePlan:
+    """Immutable precompiled validation metadata for a single form variable."""
+
+    name: str
+    variable: Any
+    effective_type: str | None
+    raw_type: str | None
+    normalized_type_key: str
+    is_multi_choice: bool
+    is_dmy: bool
+    is_retired: bool
+    constraints: VariableConstraints
+    choices_set: frozenset[str]
+
+
+@dataclass(frozen=True)
+class CompiledFormPlan:
+    """Immutable precompiled validation plan for a single form."""
+
+    form_key: str
+    is_known: bool
+    is_disabled: bool
+    active_variables: Mapping[str, CompiledVariablePlan]
+    retired_variables: Mapping[str, CompiledVariablePlan]
+    known_variables: Mapping[str, CompiledVariablePlan]
+    readiness_active_variables: Mapping[str, CompiledVariablePlan]
+    readiness_retired_variables: Mapping[str, CompiledVariablePlan]
+    required_variables: tuple[CompiledVariablePlan, ...]
+    multi_choice_variables: Mapping[str, CompiledVariablePlan]
+    compiled_rules: tuple[CompiledBusinessLogicRule, ...] = ()
+
+
+def _compile_variable_plan(name: str, var_obj: Any) -> CompiledVariablePlan:
+    """Extract and freeze validation metadata for a single variable."""
+    effective_type = _effective_variable_type(var_obj)
+    raw_type = getattr(var_obj, "variable_type", getattr(var_obj, "variableType", None))
+    normalized_type_key = _normalize_variable_type_key(effective_type)
+    constraints = extract_variable_constraints(var_obj)
+    return CompiledVariablePlan(
+        name=name,
+        variable=var_obj,
+        effective_type=effective_type,
+        raw_type=raw_type,
+        normalized_type_key=normalized_type_key,
+        is_multi_choice=normalized_type_key in _MULTI_CHOICE_TYPE_KEYS,
+        is_dmy=_is_dmy_variable(var_obj),
+        is_retired=_is_retired_variable(var_obj),
+        constraints=constraints,
+        choices_set=frozenset(constraints.choices) if constraints.choices else frozenset(),
+    )
+
+
+def _unknown_form_plan(form_key: str) -> CompiledFormPlan:
+    """Return an empty uncached plan representing an unknown form."""
+    empty: dict[str, CompiledVariablePlan] = {}
+    return CompiledFormPlan(
+        form_key=form_key,
+        is_known=False,
+        is_disabled=False,
+        active_variables=empty,
+        retired_variables=empty,
+        known_variables=empty,
+        readiness_active_variables=empty,
+        readiness_retired_variables=empty,
+        required_variables=(),
+        multi_choice_variables=empty,
+        compiled_rules=(),
+    )
+
+
+def _compile_form_plan(
+    form_key: str,
+    *,
+    is_known: bool,
+    is_disabled: bool,
+    active_variables: Mapping[str, Any],
+    retired_variables: Mapping[str, Any],
+    rules: Sequence[Any] = (),
+) -> CompiledFormPlan:
+    """Compile an immutable :class:`CompiledFormPlan` from raw form metadata."""
+    compiled_active: dict[str, CompiledVariablePlan] = {
+        name: _compile_variable_plan(name, var_obj) for name, var_obj in active_variables.items()
+    }
+    compiled_retired: dict[str, CompiledVariablePlan] = {
+        name: (
+            compiled_active[name]
+            if name in compiled_active and compiled_active[name].variable is var_obj
+            else _compile_variable_plan(name, var_obj)
+        )
+        for name, var_obj in retired_variables.items()
+    }
+    known_variables: dict[str, CompiledVariablePlan] = {**compiled_retired, **compiled_active}
+
+    has_retired_in_active = any(vp.is_retired for vp in compiled_active.values())
+    if has_retired_in_active:
+        readiness_active = {name: vp for name, vp in compiled_active.items() if not vp.is_retired}
+        readiness_retired = {
+            **compiled_retired,
+            **{name: vp for name, vp in compiled_active.items() if vp.is_retired},
+        }
+    else:
+        readiness_active = compiled_active
+        readiness_retired = compiled_retired
+
+    required_variables = tuple(
+        vp for vp in compiled_active.values() if vp.constraints.required_policy != "no"
+    )
+    multi_choice_variables = {
+        name: vp for name, vp in known_variables.items() if vp.is_multi_choice
+    }
+    compiled_rules = _LOGIC_EVALUATOR.compile_rules(rules, form_key=form_key) if rules else ()
+    return CompiledFormPlan(
+        form_key=form_key,
+        is_known=is_known,
+        is_disabled=is_disabled,
+        active_variables=compiled_active,
+        retired_variables=compiled_retired,
+        known_variables=known_variables,
+        readiness_active_variables=readiness_active,
+        readiness_retired_variables=readiness_retired,
+        required_variables=required_variables,
+        multi_choice_variables=multi_choice_variables,
+        compiled_rules=compiled_rules,
+    )
+
+
+def _get_datadict_compiled_form_plan(
+    schema: DataDictionary,
+    form_key: str,
+) -> CompiledFormPlan:
+    """Return a cached :class:`CompiledFormPlan` for ``form_key`` on ``DataDictionary``."""
+    form = schema.form_for_key(form_key)
+    if form is None:
+        return _unknown_form_plan(form_key)
+
+    sig = schema._form_plan_signature(form)
+    with _PLAN_CACHE_LOCK:
+        cached_entry = schema._compiled_form_plans.get(form_key)
+        if cached_entry is not None and cached_entry[0] == sig:
+            return cast("CompiledFormPlan", cached_entry[1])
+
+    active_vars = {var.variableName: var for var in form.variables if var.variableName}
+    rules = schema.rules_for_form(form_key)
+    plan = _compile_form_plan(
+        form_key,
+        is_known=True,
+        is_disabled=_is_disabled_form_item(form),
+        active_variables=active_vars,
+        retired_variables={},
+        rules=rules,
+    )
+    with _PLAN_CACHE_LOCK:
+        schema._compiled_form_plans[form_key] = (sig, plan)
+    return plan
+
+
+def _compile_custom_schema_form_plan(
+    schema: ValidationSchemaProtocol,
+    form_key: str,
+) -> CompiledFormPlan:
+    """Fallback compilation path for custom ``ValidationSchemaProtocol`` implementations."""
+    active_vars = schema.variables_for_form(form_key)
+    if not active_vars:
+        return _unknown_form_plan(form_key)
+    rules_getter = getattr(schema, "rules_for_form", None)
+    rules = list(rules_getter(form_key)) if callable(rules_getter) else []
+    return _compile_form_plan(
+        form_key,
+        is_known=True,
+        is_disabled=False,
+        active_variables=active_vars,
+        retired_variables={},
+        rules=rules,
+    )
+
+
+def _get_compiled_form_plan(
+    schema: ValidationSchemaProtocol,
+    form_key: str,
+    *,
+    study_key: str | None = None,
+) -> CompiledFormPlan:
+    """Resolve or compile a :class:`CompiledFormPlan` for ``schema`` and ``form_key``."""
+    if isinstance(schema, BaseSchemaCache):
+        return schema._get_compiled_form_plan(form_key, study_key=study_key)
+    if isinstance(schema, DataDictionary):
+        return _get_datadict_compiled_form_plan(schema, form_key)
+    return _compile_custom_schema_form_plan(schema, form_key)
+
+
+def _resolve_multiselect_indicator_from_plan(
+    key: str,
+    multi_choice_variables: Mapping[str, CompiledVariablePlan],
+) -> tuple[str, CompiledVariablePlan, str] | None:
+    """Resolve a REDCap ``var___<code>`` checkbox indicator against compiled multi-choice vars."""
+    if not multi_choice_variables or "___" not in key:
+        return None
+    for parent_name, _, suffix in (key.rpartition("___"), key.partition("___")):
+        if parent_name and parent_name in multi_choice_variables:
+            return parent_name, multi_choice_variables[parent_name], suffix
+    return None
+
+
 def _check_required_variables_only(
     variables: Mapping[str, Any],
     form_key: str,
@@ -1981,9 +2315,48 @@ def _check_required_variables_only(
     errors: list[RecordValidationIssue],
     warnings: list[RecordValidationIssue],
     resolved_indicators: Mapping[str, tuple[str, Any, str]] | None = None,
+    required_plans: Sequence[CompiledVariablePlan] | None = None,
 ) -> None:
     """Enforce ``required`` variable flags on API ``BaseSchemaCache`` schemas."""
     indicators = resolved_indicators or {}
+    if required_plans is not None:
+        for vp in required_plans:
+            name = vp.name
+            req_policy = vp.constraints.required_policy
+            if (name not in data or _is_empty_value(data[name])) and not (
+                indicators and _has_checked_multiselect_indicator(name, data, indicators)
+            ):
+                msg = f"Required variable '{name}' on form '{form_key}' is missing or empty"
+                if req_policy == "yes":
+                    if not collect_errors:
+                        raise ValidationError(msg)
+                    errors.append(
+                        RecordValidationIssue(
+                            record_index=record_index,
+                            form_key=form_key,
+                            variable_name=name,
+                            message=msg,
+                            rule_id="required",
+                        )
+                    )
+                elif req_policy == "auto_query":
+                    logger.warning(
+                        "Auto Query: variable '%s' on form '%s' is missing or empty.",
+                        name,
+                        form_key,
+                    )
+                    warnings.append(
+                        RecordValidationIssue(
+                            record_index=record_index,
+                            form_key=form_key,
+                            variable_name=name,
+                            message=msg,
+                            rule_id="required_auto_query",
+                            severity="warning",
+                        )
+                    )
+        return
+
     for name, var_obj in variables.items():
         constraints = extract_variable_constraints(var_obj)
         if constraints.required_policy == "no":
@@ -2155,41 +2528,25 @@ def _validate_record_data_impl(
             )
         )
 
-    variables = (
-        schema.variables_for_form(form_key, study_key=study_key)
-        if isinstance(schema, BaseSchemaCache)
-        else schema.variables_for_form(form_key)
-    )
-    retired_variables = (
-        schema._retired_variables_for_form(form_key, study_key=study_key)
-        if isinstance(schema, BaseSchemaCache)
-        else {}
-    )
-    known_variables = {**retired_variables, **variables}
-    if not known_variables:
-        unknown_form = True
-        if isinstance(schema, BaseSchemaCache):
-            if schema._has_form(form_key, study_key=study_key):
-                unknown_form = False
-        elif isinstance(schema, DataDictionary) and schema.form_for_key(form_key) is not None:
-            unknown_form = False
-        if unknown_form:
-            _record_error(f"Unknown form {form_key}", rule_id="unknown_form")
-            return _finish()
+    plan = _get_compiled_form_plan(schema, form_key, study_key=study_key)
+    known_variables = plan.known_variables
+    if not plan.is_known:
+        _record_error(f"Unknown form {form_key}", rule_id="unknown_form")
+        return _finish()
 
-    if not allow_disabled_form and _is_schema_form_disabled(schema, form_key, study_key=study_key):
+    if not allow_disabled_form and plan.is_disabled:
         _record_error(
             f"Form {form_key} is disabled and cannot accept new records",
             rule_id="disabled_form",
         )
         return _finish()
 
-    resolved_indicators: dict[str, tuple[str, Any, str]] = {}
+    resolved_indicators: dict[str, tuple[str, CompiledVariablePlan, str]] = {}
     unknown: list[str] = []
     for k in data:
         if k in known_variables:
             continue
-        resolved = _resolve_multiselect_indicator(k, known_variables)
+        resolved = _resolve_multiselect_indicator_from_plan(k, plan.multi_choice_variables)
         if resolved is not None:
             resolved_indicators[k] = resolved
         else:
@@ -2203,6 +2560,7 @@ def _validate_record_data_impl(
         if not collect_errors:
             return None
 
+    is_cache = isinstance(schema, BaseSchemaCache)
     type_failed_vars: set[str] = set()
     for name, value in data.items():
         if _contains_masked_sentinel(value):
@@ -2222,7 +2580,7 @@ def _validate_record_data_impl(
             )
             continue
         if name in resolved_indicators:
-            parent_name, parent_var, suffix = resolved_indicators[name]
+            parent_name, parent_plan, suffix = resolved_indicators[name]
             is_sens = global_sensitivity_registry.is_sensitive(
                 name
             ) or global_sensitivity_registry.is_sensitive(parent_name)
@@ -2235,31 +2593,28 @@ def _validate_record_data_impl(
                     _record_error(
                         exc.message, variable_name=shown_ind_name, rule_id="type", exc=exc
                     )
-            if not isinstance(schema, BaseSchemaCache):
-                parent_constraints = extract_variable_constraints(parent_var)
-                if not suffix or suffix not in set(parent_constraints.choices):
-                    shown_suffix = MASKED_SENTINEL if is_sens else suffix
-                    _record_error(
-                        f"Invalid choice '{shown_suffix}' for variable '{shown_ind_name}' on form '{form_key}'. "
-                        f"Allowed values: {parent_constraints.choices}",
-                        variable_name=shown_ind_name,
-                        rule_id="choice",
-                    )
+            if not is_cache and (not suffix or suffix not in parent_plan.choices_set):
+                shown_suffix = MASKED_SENTINEL if is_sens else suffix
+                _record_error(
+                    f"Invalid choice '{shown_suffix}' for variable '{shown_ind_name}' on form '{form_key}'. "
+                    f"Allowed values: {parent_plan.constraints.choices}",
+                    variable_name=shown_ind_name,
+                    rule_id="choice",
+                )
             continue
         if name not in known_variables:
             continue
-        var_obj = known_variables[name]
-        vtype = _effective_variable_type(var_obj)
+        var_plan = known_variables[name]
         try:
-            _check_type(vtype, value, name=name, form_key=form_key)
+            _check_type(var_plan.effective_type, value, name=name, form_key=form_key)
         except ValidationError as exc:
             type_failed_vars.add(name)
             _record_error(exc.message, variable_name=name, rule_id="type", exc=exc)
 
     # Fast path for API SchemaCache (enforce required flags when defined; skip codelists, bounds, and XML rules)
-    if isinstance(schema, BaseSchemaCache):
+    if is_cache:
         _check_required_variables_only(
-            variables,
+            plan.active_variables,
             form_key,
             data,
             collect_errors=collect_errors,
@@ -2267,13 +2622,14 @@ def _validate_record_data_impl(
             errors=errors,
             warnings=warnings,
             resolved_indicators=resolved_indicators,
+            required_plans=plan.required_variables,
         )
         return _finish()
 
-    for name, var_obj in variables.items():
+    for name, var_plan in plan.active_variables.items():
         if name in type_failed_vars:
             continue
-        constraints = extract_variable_constraints(var_obj)
+        constraints = var_plan.constraints
         is_missing = name not in data or _is_empty_value(data[name])
         if is_missing:
             if resolved_indicators and _has_checked_multiselect_indicator(
@@ -2306,11 +2662,16 @@ def _validate_record_data_impl(
             continue
 
         value = data[name]
-        vtype = getattr(var_obj, "variable_type", getattr(var_obj, "variableType", None))
-        allow_dmy = _is_dmy_variable(var_obj)
         if constraints.choices:
             try:
-                _validate_choice_membership(name, form_key, vtype, value, constraints.choices)
+                _validate_choice_membership(
+                    name,
+                    form_key,
+                    var_plan.raw_type,
+                    value,
+                    constraints.choices,
+                    allowed_set=var_plan.choices_set,
+                )
             except ValidationError as exc:
                 _record_error(exc.message, variable_name=name, rule_id="choice", exc=exc)
         if constraints.range_checks:
@@ -2319,6 +2680,7 @@ def _validate_record_data_impl(
             except ValidationError as exc:
                 _record_error(exc.message, variable_name=name, rule_id="range_check", exc=exc)
             else:
+                allow_dmy = var_plan.is_dmy
                 for rc in constraints.range_checks:
                     if not _evaluate_range_check(value, rc, allow_dmy=allow_dmy):
                         rc_msg = _format_range_check_message(name, form_key, value, rc)
@@ -2351,51 +2713,48 @@ def _validate_record_data_impl(
             except ValidationError as exc:
                 _record_error(exc.message, variable_name=name, rule_id="length", exc=exc)
 
-    rules_getter = getattr(schema, "rules_for_form", None)
-    if callable(rules_getter):
-        rules = rules_getter(form_key)
-        if rules:
-            report = _LOGIC_EVALUATOR.evaluate_rules(rules, data, form_key=form_key)
-            for warn in report.warnings:
-                logger.warning(
-                    "Query rule '%s' triggered on form '%s': %s",
-                    warn.rule_name,
-                    form_key,
-                    warn.message,
+    if plan.compiled_rules:
+        report = _LOGIC_EVALUATOR.evaluate_compiled_rules(plan.compiled_rules, data)
+        for warn in report.warnings:
+            logger.warning(
+                "Query rule '%s' triggered on form '%s': %s",
+                warn.rule_name,
+                form_key,
+                warn.message,
+            )
+            warnings.append(
+                RecordValidationIssue(
+                    record_index=record_index,
+                    form_key=form_key,
+                    variable_name=None,
+                    message=f"Query rule '{warn.rule_name}' triggered on form '{form_key}': {warn.message}",
+                    rule_id=str(warn.rule_id) if warn.rule_id is not None else warn.rule_name,
+                    severity="warning",
                 )
-                warnings.append(
+            )
+        if report.errors:
+            if not collect_errors:
+                first_err = report.errors[0]
+                raise ValidationError(
+                    f"Rule '{first_err.rule_name}' failed on form '{form_key}': {first_err.message}"
+                )
+            for rule_err in report.errors:
+                errors.append(
                     RecordValidationIssue(
                         record_index=record_index,
                         form_key=form_key,
                         variable_name=None,
-                        message=f"Query rule '{warn.rule_name}' triggered on form '{form_key}': {warn.message}",
-                        rule_id=str(warn.rule_id) if warn.rule_id is not None else warn.rule_name,
-                        severity="warning",
+                        message=(
+                            f"Rule '{rule_err.rule_name}' failed on form '{form_key}': "
+                            f"{rule_err.message}"
+                        ),
+                        rule_id=(
+                            str(rule_err.rule_id)
+                            if rule_err.rule_id is not None
+                            else rule_err.rule_name
+                        ),
                     )
                 )
-            if report.errors:
-                if not collect_errors:
-                    first_err = report.errors[0]
-                    raise ValidationError(
-                        f"Rule '{first_err.rule_name}' failed on form '{form_key}': {first_err.message}"
-                    )
-                for rule_err in report.errors:
-                    errors.append(
-                        RecordValidationIssue(
-                            record_index=record_index,
-                            form_key=form_key,
-                            variable_name=None,
-                            message=(
-                                f"Rule '{rule_err.rule_name}' failed on form '{form_key}': "
-                                f"{rule_err.message}"
-                            ),
-                            rule_id=(
-                                str(rule_err.rule_id)
-                                if rule_err.rule_id is not None
-                                else rule_err.rule_name
-                            ),
-                        )
-                    )
 
     return _finish()
 
@@ -2412,32 +2771,11 @@ def calculate_readiness_score(
     Returns:
         A tuple of (score, list of validation failure or warning reasons).
     """
-    raw_variables = (
-        schema.variables_for_form(form_key, study_key=study_key)
-        if isinstance(schema, BaseSchemaCache)
-        else schema.variables_for_form(form_key)
-    )
-    cache_retired = (
-        schema._retired_variables_for_form(form_key, study_key=study_key)
-        if isinstance(schema, BaseSchemaCache)
-        else {}
-    )
-    variables = {k: v for k, v in raw_variables.items() if not _is_retired_variable(v)}
-    retired_variables = {
-        **cache_retired,
-        **{k: v for k, v in raw_variables.items() if _is_retired_variable(v)},
-    }
+    plan = _get_compiled_form_plan(schema, form_key, study_key=study_key)
+    variables = plan.readiness_active_variables
+    retired_variables = plan.readiness_retired_variables
     if not variables and not retired_variables:
-        is_known = (
-            schema._has_form(form_key, study_key=study_key)
-            if isinstance(schema, BaseSchemaCache)
-            else (
-                schema.form_for_key(form_key) is not None
-                if isinstance(schema, DataDictionary)
-                else False
-            )
-        )
-        if not is_known:
+        if not plan.is_known:
             return 0.0, [f"Unknown form {form_key}"]
         if data:
             return 0.0, [f"Unknown variables: {', '.join(data)}"]
@@ -2446,7 +2784,7 @@ def calculate_readiness_score(
     data_map: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
     valid_count = 0
     reasons: list[str] = []
-    resolved_indicators: dict[str, tuple[str, Any, str]] = {}
+    resolved_indicators: dict[str, tuple[str, CompiledVariablePlan, str]] = {}
     enforces_required = schema_enforces_required(schema, study_key=study_key)
     has_unverified_omission = False
 
@@ -2457,8 +2795,8 @@ def calculate_readiness_score(
         for k in data_map:
             if k in retired_variables:
                 continue
-            resolved = _resolve_multiselect_indicator(k, retired_variables)
-            if resolved is not None:
+            resolved = _resolve_multiselect_indicator_from_plan(k, plan.multi_choice_variables)
+            if resolved is not None and resolved[0] in retired_variables:
                 resolved_indicators[k] = resolved
             else:
                 unknown_only.append(k)
@@ -2479,15 +2817,15 @@ def calculate_readiness_score(
             if unknown_only:
                 return 0.0, [f"Unknown variables: {', '.join(unknown_only)}"]
             return 100.0, []
-        eval_variables: dict[str, Any] = present_retired_only
+        eval_variables: Mapping[str, CompiledVariablePlan] = present_retired_only
         unknown = unknown_only
     else:
         if not data_map:
-            for name, var in variables.items():
-                constraints = extract_variable_constraints(var)
-                if constraints.required_policy == "yes":
+            for name, var_plan in variables.items():
+                req_policy = var_plan.constraints.required_policy
+                if req_policy == "yes":
                     reasons.append(f"Missing required variable: {name}")
-                elif constraints.required_policy == "auto_query":
+                elif req_policy == "auto_query":
                     reasons.append(f"Auto Query warning for variable {name}: variable is missing")
             if not reasons:
                 reasons.append("Empty record data")
@@ -2495,12 +2833,11 @@ def calculate_readiness_score(
                 reasons.append(_unverified_readiness_reason(form_key))
             return 0.0, reasons
 
-        known_for_indicators = {**retired_variables, **variables}
         unknown = []
         for k in data_map:
             if k in variables or k in retired_variables:
                 continue
-            resolved = _resolve_multiselect_indicator(k, known_for_indicators)
+            resolved = _resolve_multiselect_indicator_from_plan(k, plan.multi_choice_variables)
             if resolved is not None:
                 resolved_indicators[k] = resolved
             else:
@@ -2521,7 +2858,7 @@ def calculate_readiness_score(
             },
             **indicator_retired,
         }
-        eval_variables = {**variables, **present_retired}
+        eval_variables = {**variables, **present_retired} if present_retired else variables
 
     expected_count = len(eval_variables) + (len(unknown) if not variables else 0)
     if expected_count == 0:
@@ -2531,10 +2868,10 @@ def calculate_readiness_score(
         reasons.append(f"Unknown variables: {', '.join(unknown)}")
 
     is_cache = isinstance(schema, BaseSchemaCache)
-    indicators_by_parent: dict[str, list[tuple[str, Any, str]]] = {}
+    indicators_by_parent: dict[str, list[tuple[str, CompiledVariablePlan, str]]] = {}
     failed_indicator_parents: set[str] = set()
-    for ind_key, (parent_name, parent_var, suffix) in resolved_indicators.items():
-        indicators_by_parent.setdefault(parent_name, []).append((ind_key, parent_var, suffix))
+    for ind_key, (parent_name, parent_plan, suffix) in resolved_indicators.items():
+        indicators_by_parent.setdefault(parent_name, []).append((ind_key, parent_plan, suffix))
         ind_val = data_map[ind_key]
         is_sens = global_sensitivity_registry.is_sensitive(
             ind_key
@@ -2553,16 +2890,14 @@ def calculate_readiness_score(
             except ValidationError as exc:
                 failed_indicator_parents.add(parent_name)
                 reasons.append(f"Variable {shown_ind_name} invalid: {exc!s}")
-        if not is_cache:
-            parent_constraints = extract_variable_constraints(parent_var)
-            if not suffix or suffix not in set(parent_constraints.choices):
-                failed_indicator_parents.add(parent_name)
-                shown_suffix = MASKED_SENTINEL if is_sens else suffix
-                reasons.append(
-                    f"Variable {shown_ind_name} invalid: Invalid choice '{shown_suffix}' for "
-                    f"variable '{shown_ind_name}' on form '{form_key}'. "
-                    f"Allowed values: {parent_constraints.choices}"
-                )
+        if not is_cache and (not suffix or suffix not in parent_plan.choices_set):
+            failed_indicator_parents.add(parent_name)
+            shown_suffix = MASKED_SENTINEL if is_sens else suffix
+            reasons.append(
+                f"Variable {shown_ind_name} invalid: Invalid choice '{shown_suffix}' for "
+                f"variable '{shown_ind_name}' on form '{form_key}'. "
+                f"Allowed values: {parent_plan.constraints.choices}"
+            )
 
     has_clinical_data = any(
         k in eval_variables and not _is_empty_value(v) for k, v in data_map.items()
@@ -2571,7 +2906,8 @@ def calculate_readiness_score(
         for ind_k, (p_name, _, _) in resolved_indicators.items()
     )
 
-    for name, var in eval_variables.items():
+    for name, var_plan in eval_variables.items():
+        constraints = var_plan.constraints
         if name not in data_map:
             if name in failed_indicator_parents:
                 continue
@@ -2580,7 +2916,6 @@ def calculate_readiness_score(
             ):
                 valid_count += 1
                 continue
-            constraints = extract_variable_constraints(var)
             if constraints.required_policy == "yes":
                 reasons.append(f"Missing required variable: {name}")
             elif constraints.required_policy == "auto_query":
@@ -2598,12 +2933,8 @@ def calculate_readiness_score(
             continue
 
         value = data_map[name]
-        vtype = _effective_variable_type(var)
-        raw_vtype = getattr(var, "variable_type", getattr(var, "variableType", None))
-        allow_dmy = _is_dmy_variable(var)
         try:
-            _check_type(vtype, value, name=name, form_key=form_key)
-            constraints = extract_variable_constraints(var)
+            _check_type(var_plan.effective_type, value, name=name, form_key=form_key)
             if _is_empty_value(value):
                 if name in failed_indicator_parents:
                     continue
@@ -2624,10 +2955,16 @@ def calculate_readiness_score(
             elif not is_cache:
                 if constraints.choices:
                     _validate_choice_membership(
-                        name, form_key, raw_vtype, value, constraints.choices
+                        name,
+                        form_key,
+                        var_plan.raw_type,
+                        value,
+                        constraints.choices,
+                        allowed_set=var_plan.choices_set,
                     )
                 if constraints.range_checks:
                     _validate_numeric_bounds(name, form_key, value, None, None)
+                    allow_dmy = var_plan.is_dmy
                     for rc in constraints.range_checks:
                         if not _evaluate_range_check(value, rc, allow_dmy=allow_dmy):
                             rc_msg = _format_range_check_message(name, form_key, value, rc)
@@ -2648,26 +2985,26 @@ def calculate_readiness_score(
         except Exception as e:
             reasons.append(f"Variable {name} invalid: {e!s}")
 
-    if not is_cache:
-        rules_getter = getattr(schema, "rules_for_form", None)
-        if callable(rules_getter):
-            rule_data = dict(data_map)
+    if not is_cache and plan.compiled_rules:
+        if indicators_by_parent:
+            rule_data_mut = dict(data_map)
             for p_name, p_entries in indicators_by_parent.items():
-                if p_name not in rule_data or _is_empty_value(rule_data[p_name]):
+                if p_name not in rule_data_mut or _is_empty_value(rule_data_mut[p_name]):
                     checked_codes = [
                         suf
                         for ind_k, _, suf in p_entries
                         if suf and _is_checked_indicator_value(data_map.get(ind_k))
                     ]
                     if checked_codes:
-                        rule_data[p_name] = "`".join(checked_codes)
-            report = _LOGIC_EVALUATOR.evaluate_rules(
-                rules_getter(form_key), rule_data, form_key=form_key
-            )
-            for err in report.errors:
-                reasons.append(f"Rule {err.rule_name} failed: {err.message}")
-            for warn in report.warnings:
-                reasons.append(f"Rule {warn.rule_name} warning: {warn.message}")
+                        rule_data_mut[p_name] = "`".join(checked_codes)
+            rule_data: Mapping[str, Any] = rule_data_mut
+        else:
+            rule_data = data_map
+        report = _LOGIC_EVALUATOR.evaluate_compiled_rules(plan.compiled_rules, rule_data)
+        for err in report.errors:
+            reasons.append(f"Rule {err.rule_name} failed: {err.message}")
+        for warn in report.warnings:
+            reasons.append(f"Rule {warn.rule_name} warning: {warn.message}")
 
     if not enforces_required and has_unverified_omission:
         unverified_reason = _unverified_readiness_reason(form_key)
