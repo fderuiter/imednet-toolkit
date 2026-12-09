@@ -1,5 +1,6 @@
 """Provides workflows for extracting specific datasets from iMednet studies."""
 
+import asyncio
 from collections.abc import Callable, Collection, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from imednet.spi.utils import (
     split_revision_date_bounds,
 )
 
+from ._filter_bounds import plan_record_criteria_pushdown
 from ._workflow_helpers import ensure_sync_workflow_mode
 
 if TYPE_CHECKING:
@@ -95,11 +97,14 @@ class AsyncDataExtractionWorkflow:
             slice_plan = PostFilterSlicePlan()
 
         matching_subject_keys: set[str] | None = None
-        if subject_filter:
+        matching_visit_ids: set[int] | None = None
+        if subject_filter and visit_filter and not isinstance(self._sdk, SyncToAsyncFacadeAdapter):
             if on_progress:
                 on_progress("Querying subjects matching filter criteria...")
-            subjects = await call_async_facade_method(
-                self._sdk, "get_subjects", study_key, **subject_filter
+                on_progress("Querying visits matching filter criteria...")
+            subjects, visits_raw = await asyncio.gather(
+                call_async_facade_method(self._sdk, "get_subjects", study_key, **subject_filter),
+                call_async_facade_method(self._sdk, "get_visits", study_key, **visit_filter),
             )
             matching_subject_keys = {s.subject_key for s in subjects if s.subject_key is not None}
             if on_progress:
@@ -109,16 +114,7 @@ class AsyncDataExtractionWorkflow:
                     on_progress("No subjects matched criteria; returning 0 records.")
                 return []
 
-        matching_visit_ids: set[int] | None = None
-        if visit_filter:
-            if on_progress:
-                on_progress("Querying visits matching filter criteria...")
-            visits = list(
-                await call_async_facade_method(self._sdk, "get_visits", study_key, **visit_filter)
-            )
-            if matching_subject_keys is not None:
-                visits = [v for v in visits if v.subject_key in matching_subject_keys]
-
+            visits = [v for v in visits_raw if v.subject_key in matching_subject_keys]
             matching_visit_ids = {v.visit_id for v in visits if v.visit_id is not None}
             if on_progress:
                 on_progress(f"Retrieved {len(matching_visit_ids)} matching visits.")
@@ -126,20 +122,61 @@ class AsyncDataExtractionWorkflow:
                 if on_progress:
                     on_progress("No visits matched criteria; returning 0 records.")
                 return []
+        else:
+            if subject_filter:
+                if on_progress:
+                    on_progress("Querying subjects matching filter criteria...")
+                subjects = await call_async_facade_method(
+                    self._sdk, "get_subjects", study_key, **subject_filter
+                )
+                matching_subject_keys = {
+                    s.subject_key for s in subjects if s.subject_key is not None
+                }
+                if on_progress:
+                    on_progress(f"Retrieved {len(matching_subject_keys)} matching subjects.")
+                if not matching_subject_keys:
+                    if on_progress:
+                        on_progress("No subjects matched criteria; returning 0 records.")
+                    return []
+
+            if visit_filter:
+                if on_progress:
+                    on_progress("Querying visits matching filter criteria...")
+                visits = list(
+                    await call_async_facade_method(
+                        self._sdk, "get_visits", study_key, **visit_filter
+                    )
+                )
+                if matching_subject_keys is not None:
+                    visits = [v for v in visits if v.subject_key in matching_subject_keys]
+
+                matching_visit_ids = {v.visit_id for v in visits if v.visit_id is not None}
+                if on_progress:
+                    on_progress(f"Retrieved {len(matching_visit_ids)} matching visits.")
+                if not matching_visit_ids:
+                    if on_progress:
+                        on_progress("No visits matched criteria; returning 0 records.")
+                    return []
+
+        upstream_record_filters = plan_record_criteria_pushdown(
+            final_record_filter_dict,
+            matching_subject_keys=matching_subject_keys,
+            matching_visit_ids=matching_visit_ids,
+        )
 
         if on_progress:
             on_progress(f"Querying records for study '{study_key}'...")
 
         records_list_fn = resolve_endpoint_list_callable(self._sdk, "records", "get_records")
         if records_list_fn is not None:
-            list_kwargs = dict(final_record_filter_dict)
+            list_kwargs = dict(upstream_record_filters)
             if effective_rdf is not None:
                 list_kwargs["record_data_filter"] = effective_rdf
             raw_source: Any = records_list_fn(study_key=study_key, **list_kwargs)
         else:
             fallback_kwargs = filter_supported_fallback_kwargs(
                 getattr(self._sdk, "get_records", None),
-                final_record_filter_dict,
+                upstream_record_filters,
             )
             raw_source = await call_async_facade_method(
                 self._sdk,
@@ -384,19 +421,25 @@ class DataExtractionWorkflow:
                     explicit_page=slice_plan.page,
                 )
 
+        upstream_record_filters = plan_record_criteria_pushdown(
+            final_record_filter_dict,
+            matching_subject_keys=matching_subject_keys,
+            matching_visit_ids=matching_visit_ids,
+        )
+
         if on_progress:
             on_progress(f"Querying records for study '{study_key}'...")
 
         records_list_fn = resolve_endpoint_list_callable(self._sdk, "records", "get_records")
         if records_list_fn is not None:
-            list_kwargs = dict(final_record_filter_dict)
+            list_kwargs = dict(upstream_record_filters)
             if effective_rdf is not None:
                 list_kwargs["record_data_filter"] = effective_rdf
             raw_source: Iterable[Record] = records_list_fn(study_key=study_key, **list_kwargs)
         else:
             fallback_kwargs = filter_supported_fallback_kwargs(
                 getattr(self._sdk, "get_records", None),
-                final_record_filter_dict,
+                upstream_record_filters,
             )
             raw_source = self._sdk.get_records(
                 study_key=study_key,
