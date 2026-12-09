@@ -7,7 +7,11 @@ from collections.abc import Collection
 from typing import Any
 
 from imednet.errors import ClientError, PathTraversalValidationError
-from imednet.utils.secrets import is_sensitive_key, redact_sensitive_payload
+from imednet.utils.secrets import (
+    _has_sensitive_field_target,
+    is_sensitive_key,
+    redact_sensitive_payload,
+)
 
 _WINDOWS_ABSOLUTE_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _CAMEL_TO_SNAKE_RE1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -243,6 +247,7 @@ def build_study_sensitivity_registry(
 
 _FORMULA_PREFIX_CHARS = frozenset("=+-@")
 _CONTAINER_TYPES = (dict, list, tuple)
+_DIAGNOSTIC_SENTINELS = frozenset({"[REDACTED]", "***MASKED***", "***"})
 
 
 def _mask_clinical_phi_synced(
@@ -450,71 +455,85 @@ def sanitize_diagnostic_text(
         raw_text = str(value)
     elif isinstance(value, _CONTAINER_TYPES):
         return str(sanitize_diagnostic_payload(value, registry=active_registry))
-    elif isinstance(value, str):
+    elif value.__class__ is str:
         raw_text = value
+    elif isinstance(value, str):
+        raw_text = str.__str__(value)
     else:
         raw_text = str(value)
 
-    if not raw_text or raw_text in {"[REDACTED]", "***MASKED***", "***"}:
+    if not raw_text or raw_text in _DIAGNOSTIC_SENTINELS:
         return raw_text
 
-    sentinel = "\x00"
-    if sentinel in raw_text:
-        sentinel = "\x01\x02"
-        while sentinel in raw_text:
-            sentinel += "\x02"
+    placeholders: dict[str, str] | None = None
+    if "{" in raw_text or "[" in raw_text:
+        sentinel = "\x00"
+        if sentinel in raw_text:
+            sentinel = "\x01\x02"
+            while sentinel in raw_text:
+                sentinel += "\x02"
+        placeholders = {}
+        staged = _extract_and_sanitize_json_blocks(
+            raw_text,
+            active_registry=active_registry,
+            placeholders=placeholders,
+            sentinel=sentinel,
+        )
+    else:
+        staged = raw_text
 
-    placeholders: dict[str, str] = {}
-    staged = _extract_and_sanitize_json_blocks(
-        raw_text,
-        active_registry=active_registry,
-        placeholders=placeholders,
-        sentinel=sentinel,
-    )
     url_sanitized = redact_sensitive_text(staged, registry=active_registry, _depth=_depth)
     redacted = str(redact_sensitive_payload(url_sanitized))
 
-    def _mask_quoted(match: re.Match[str]) -> str:
-        key = match.group("key")
-        q1 = match.group("q1")
-        op = match.group("op")
-        q2 = match.group("q2")
-        val = match.group("val")
-        if active_registry.is_sensitive(key):
-            return f"{q1}{key}{q1}{op}{q2}***MASKED***{q2}"
-        if is_sensitive_key(key):
-            return f"{q1}{key}{q1}{op}{q2}***{q2}"
-        if val and _depth < 3 and val not in {"***MASKED***", "***", "[REDACTED]"}:
-            esc_seq = f"\\{q2}"
-            unescaped = val.replace(esc_seq, q2) if esc_seq in val else val
-            inner = sanitize_diagnostic_text(
-                unescaped,
-                registry=active_registry,
-                _depth=_depth + 1,
-            )
-            if inner != unescaped:
-                reescaped = inner.replace(q2, esc_seq) if esc_seq in val else inner
-                return f"{q1}{key}{q1}{op}{q2}{reescaped}{q2}"
-        return match.group(0)
+    if "=" in redacted or ":" in redacted or "<" in redacted or ">" in redacted:
 
-    def _mask_plain(match: re.Match[str]) -> str:
-        key = match.group("key")
-        is_phi = active_registry.is_sensitive(key)
-        is_sec = False if is_phi else is_sensitive_key(key)
-        if not is_phi and not is_sec:
+        def _mask_quoted(match: re.Match[str]) -> str:
+            key = match.group("key")
+            q1 = match.group("q1")
+            op = match.group("op")
+            q2 = match.group("q2")
+            val = match.group("val")
+            if active_registry.is_sensitive(key):
+                return f"{q1}{key}{q1}{op}{q2}***MASKED***{q2}"
+            if is_sensitive_key(key):
+                return f"{q1}{key}{q1}{op}{q2}***{q2}"
+            if val and _depth < 3 and val not in _DIAGNOSTIC_SENTINELS:
+                esc_seq = f"\\{q2}"
+                unescaped = val.replace(esc_seq, q2) if esc_seq in val else val
+                inner = sanitize_diagnostic_text(
+                    unescaped,
+                    registry=active_registry,
+                    _depth=_depth + 1,
+                )
+                if inner != unescaped:
+                    reescaped = inner.replace(q2, esc_seq) if esc_seq in val else inner
+                    return f"{q1}{key}{q1}{op}{q2}{reescaped}{q2}"
             return match.group(0)
-        raw_val = match.group("val")
-        stripped = raw_val.rstrip()
-        if not stripped or stripped in {"***MASKED***", "***", "[REDACTED]"}:
-            return match.group(0)
-        trailing = raw_val[len(stripped) :]
-        q1 = match.group("q1")
-        op = match.group("op")
-        replacement = "***MASKED***" if is_phi else "***"
-        return f"{q1}{key}{q1}{op}{replacement}{trailing}"
 
-    masked = _DIAGNOSTIC_QUOTED_KV_RE.sub(_mask_quoted, redacted)
-    masked = _DIAGNOSTIC_PLAIN_KV_RE.sub(_mask_plain, masked)
+        def _mask_plain(match: re.Match[str]) -> str:
+            key = match.group("key")
+            is_phi = active_registry.is_sensitive(key)
+            is_sec = False if is_phi else is_sensitive_key(key)
+            if not is_phi and not is_sec:
+                return match.group(0)
+            raw_val = match.group("val")
+            stripped = raw_val.rstrip()
+            if not stripped or stripped in _DIAGNOSTIC_SENTINELS:
+                return match.group(0)
+            trailing = raw_val[len(stripped) :]
+            q1 = match.group("q1")
+            op = match.group("op")
+            replacement = "***MASKED***" if is_phi else "***"
+            return f"{q1}{key}{q1}{op}{replacement}{trailing}"
+
+        masked = (
+            _DIAGNOSTIC_QUOTED_KV_RE.sub(_mask_quoted, redacted)
+            if ('"' in redacted or "'" in redacted)
+            else redacted
+        )
+        masked = _DIAGNOSTIC_PLAIN_KV_RE.sub(_mask_plain, masked)
+    else:
+        masked = redacted
 
     if placeholders:
         for tok, rendered in placeholders.items():
@@ -533,25 +552,49 @@ def _has_phi_field_target(data: dict[Any, Any], registry: SensitivityRegistry) -
     return False
 
 
-def _scrub_diagnostic_leaves(value: Any, *, registry: SensitivityRegistry) -> Any:
-    if isinstance(value, str):
-        if value in {"[REDACTED]", "***MASKED***", "***"}:
+def _sanitize_diagnostic_payload_synced(
+    value: Any,
+    active_registry: SensitivityRegistry,
+    cache_get: Any,
+) -> Any:
+    """Recursively redact secrets, mask PHI, and scrub string leaves in a single pass."""
+    vc = value.__class__
+    if vc is str:
+        if not value or value in _DIAGNOSTIC_SENTINELS:
             return value
-        return sanitize_diagnostic_text(value, registry=registry)
-    if isinstance(value, dict):
-        mask_target_value = _has_phi_field_target(value, registry)
-        return {
-            k: (
-                "***MASKED***"
-                if (mask_target_value and k == "value")
-                else _scrub_diagnostic_leaves(v, registry=registry)
-            )
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_scrub_diagnostic_leaves(v, registry=registry) for v in value]
-    if isinstance(value, tuple):
-        return tuple(_scrub_diagnostic_leaves(v, registry=registry) for v in value)
+        return sanitize_diagnostic_text(value, registry=active_registry)
+    if vc is int or vc is float or vc is bool or value is None:
+        return value
+    if vc is dict or isinstance(value, dict):
+        has_value_key = "value" in value
+        mask_phi_target = _has_phi_field_target(value, active_registry) if has_value_key else False
+        mask_secret_target = _has_sensitive_field_target(value) if has_value_key else False
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = k if k.__class__ is str else str(k)
+            is_phi = cache_get(key_str)
+            if is_phi is None:
+                is_phi = active_registry.is_sensitive(key_str)
+            if is_phi or (mask_phi_target and key_str == "value"):
+                out[key_str] = "***MASKED***"
+            elif (mask_secret_target and key_str == "value") or is_sensitive_key(key_str):
+                out[key_str] = "***"
+            else:
+                out[key_str] = _sanitize_diagnostic_payload_synced(v, active_registry, cache_get)
+        return out
+    if vc is list or isinstance(value, list):
+        return [
+            _sanitize_diagnostic_payload_synced(item, active_registry, cache_get) for item in value
+        ]
+    if vc is tuple or isinstance(value, tuple):
+        return tuple(
+            _sanitize_diagnostic_payload_synced(item, active_registry, cache_get) for item in value
+        )
+    if isinstance(value, str):
+        raw_str = str.__str__(value)
+        if not raw_str or raw_str in _DIAGNOSTIC_SENTINELS:
+            return raw_str
+        return sanitize_diagnostic_text(raw_str, registry=active_registry)
     return value
 
 
@@ -562,9 +605,12 @@ def sanitize_diagnostic_payload(
 ) -> Any:
     """Deep-sanitize structured payloads by redacting credentials and masking clinical PHI."""
     active_registry = global_sensitivity_registry if registry is None else registry
-    redacted = redact_sensitive_payload(value)
-    masked = mask_clinical_phi(redacted, registry=active_registry)
-    return _scrub_diagnostic_leaves(masked, registry=active_registry)
+    active_registry._sync_collapsed_sets()
+    return _sanitize_diagnostic_payload_synced(
+        value,
+        active_registry,
+        active_registry._key_cache.get,
+    )
 
 
 def sanitize_csv_formula(value: Any) -> Any:
