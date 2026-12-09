@@ -1912,7 +1912,6 @@ requires-dist = [
 name = "imednet-workspace"
 version = "0.1.0"
 source = { editable = "." }
-default-groups = ["dev", "docs"]
 dependencies = [
     { name = "apache-airflow-providers-imednet" },
     { name = "imednet" },
@@ -1929,6 +1928,7 @@ dev = [
     { name = "faker" },
     { name = "httpx", extra = ["socks"] },
     { name = "jsonschema" },
+    { name = "mypy" },
     { name = "neo4j" },
     { name = "openpyxl" },
     { name = "pandas" },
@@ -1948,7 +1948,6 @@ dev = [
 ]
 docs = [
     { name = "furo" },
-    { name = "mypy" },
     { name = "myst-parser" },
     { name = "sphinx" },
     { name = "sphinx-argparse" },
@@ -1973,6 +1972,7 @@ dev = [
     { name = "faker", specifier = ">=24.9.0,<41.0.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.28.1,<0.29.0" },
     { name = "jsonschema", specifier = ">=4.20.0" },
+    { name = "mypy", specifier = ">=1.15.0,<2.5.0" },
     { name = "neo4j", specifier = ">=6.2.0,<7.0.0" },
     { name = "openpyxl", specifier = ">=3.1,<4.0.0" },
     { name = "pandas", specifier = ">=2.2.3,<3.0.0" },
@@ -1992,7 +1992,6 @@ dev = [
 ]
 docs = [
     { name = "furo", specifier = "<2026.0.0" },
-    { name = "mypy", specifier = ">=1.15.0,<2.5.0" },
     { name = "myst-parser", specifier = ">=1.0.0" },
     { name = "sphinx", specifier = ">=6.2.0,<9.0.0" },
     { name = "sphinx-argparse", specifier = ">=0.5.0" },

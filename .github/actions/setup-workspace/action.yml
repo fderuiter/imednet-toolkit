@@ -1,0 +1,87 @@
+name: "Setup Workspace"
+description: "Set up Python, uv, optional uv cache restore/save, locked workspace sync, and GITHUB_PATH."
+
+inputs:
+  python-version:
+    description: "Python version to install via actions/setup-python."
+    required: false
+    default: "3.11"
+  use-cache:
+    description: "Whether to restore (and optionally save) ~/.cache/uv."
+    required: false
+    default: "true"
+  save-cache:
+    description: "Whether to prune and save ~/.cache/uv on cache miss (main branch only)."
+    required: false
+    default: "false"
+  sync:
+    description: "Whether to run uv sync --locked --all-packages --all-extras and export .venv/bin."
+    required: false
+    default: "true"
+  extra-groups:
+    description: "Optional space-separated dependency groups to pass via --group (e.g. 'docs')."
+    required: false
+    default: ""
+
+outputs:
+  cache-hit:
+    description: "Whether the uv cache restore produced an exact cache hit."
+    value: ${{ steps.cache-uv.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Restore Workspace Dependencies
+      id: cache-uv
+      if: inputs.use-cache == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/uv
+        key: uv-cache-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          uv-cache-${{ runner.os }}-py${{ inputs.python-version }}-
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: "false"
+
+    - name: Install Dependencies
+      if: inputs.sync == 'true'
+      shell: bash
+      env:
+        EXTRA_GROUPS: ${{ inputs.extra-groups }}
+      run: |
+        args=(--locked --all-packages --all-extras)
+        for group in $EXTRA_GROUPS; do
+          args+=(--group "$group")
+        done
+        uv sync "${args[@]}"
+        echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+    - name: Prune uv Cache
+      if: >-
+        inputs.use-cache == 'true' &&
+        inputs.save-cache == 'true' &&
+        steps.cache-uv.outputs.cache-hit != 'true' &&
+        github.ref == 'refs/heads/main' &&
+        github.event_name != 'pull_request'
+      shell: bash
+      run: uv cache prune --ci
+
+    - name: Save Workspace Dependencies
+      if: >-
+        inputs.use-cache == 'true' &&
+        inputs.save-cache == 'true' &&
+        steps.cache-uv.outputs.cache-hit != 'true' &&
+        github.ref == 'refs/heads/main' &&
+        github.event_name != 'pull_request'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/uv
+        key: uv-cache-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles('uv.lock') }}

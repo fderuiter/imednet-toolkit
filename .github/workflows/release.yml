@@ -177,15 +177,12 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
+          use-cache: "false"
+          sync: "false"
 
       - name: Tighten Internal Dependencies
         run: python scripts/tighten_dependencies.py --rewrite
@@ -259,39 +256,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
+          use-cache: "false"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Run pre-commit hooks
-        run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
-
-      - name: Install Dependencies
-        run: uv sync --locked --all-packages --all-extras
-
-      - name: Audit locked workspace dependencies
-        run: uv run python scripts/audit_dependencies.py --pip-audit-spec "pip-audit==2.10.1"
-
-      - name: Run Quality & Security Checks
-        run: |
-          uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
-          uvx --from "vulture==2.16" vulture packages vulture_whitelist.py --min-confidence 80 --exclude "**/tests/**,**/docs/**,**/scripts/**"
-          uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code packages
-
-      - name: Run Canonical Workspace Verification
-        run: |
-          uv run mypy packages examples tests/typing/endpoint_contracts.py
-
-      - name: Verify Model Type Stubs
-        run: |
-          uv run python -m imednet.models.engine --check
-          uv run python -m imednet.models.engine --typecheck
+      - name: Run Workspace Quality & Security Gates
+        run: python scripts/run_quality_gates.py --with-pre-commit
 
   # ------------------------------------------------------------------
   # JOB 3B: VERIFY WHEEL-MODE TEST MATRIX (Python 3.11–3.13, cache-free)
@@ -315,10 +287,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: ${{ matrix.python-version }}
+          use-cache: "false"
 
       - name: Download Built Artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -341,16 +314,6 @@ jobs:
             cp "$dir"/*.whl dist/
           done
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
       - name: Install Built Wheels
         run: |
           shopt -s nullglob
@@ -367,29 +330,7 @@ jobs:
           IMEDNET_API_KEY: dummy # pragma: allowlist secret
           IMEDNET_SECURITY_KEY: dummy # pragma: allowlist secret
           IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
-        run: |
-          if [ "$PACKAGE" = "core" ]; then
-            TEST_ARGS="--ignore-glob=*airflow* --ignore-glob=*workflows* --ignore-glob=*tui/* tests/"
-            COV_ARGS="--cov=imednet"
-          elif [ "$PACKAGE" = "plugins-workflows" ]; then
-            TEST_ARGS="tests/unit/test_workflows*.py tests/integration/test_workflows*.py tests/integration/test_sync_worker_integration.py tests/unit/workflows/ tests/workflows/ tests/unit/test_chunked_pipeline.py tests/unit/cli/ tests/unit/test_config_version_control.py tests/unit/test_duckdb_ingestion_workflow.py tests/unit/test_job_poller.py tests/unit/test_record_mapper.py tests/unit/test_record_mapper_hierarchy.py tests/unit/test_state_ledger.py tests/unit/test_state_ledger_providers.py tests/unit/test_study_structure.py tests/unit/test_sync_worker.py tests/unit/test_cached_records_loader.py tests/unit/test_batch_validation_and_polling.py tests/unit/test_keyed_upserts_and_watermark_recovery.py tests/unit/test_mode_safe_plugin_protocols.py tests/unit/test_tabular_import.py tests/unit/test_airflow_cas_and_wildcards.py tests/unit/test_idempotent_syncs_and_sdtm_lineage.py tests/unit/test_scoped_sdtm_enrichment_standards_contracts.py tests/unit/test_sink_phi_resolution_unification.py tests/unit/test_spi_streaming_checkpoints.py"
-            COV_ARGS="--cov=imednet_workflows"
-          elif [ "$PACKAGE" = "providers-airflow" ]; then
-            TEST_ARGS="tests/unit/test_airflow*.py tests/integration/test_airflow*.py"
-            COV_ARGS="--cov=apache_airflow_providers_imednet"
-          elif [ "$PACKAGE" = "plugins-sinks" ]; then
-            TEST_ARGS="packages/plugins-sinks/tests/"
-            COV_ARGS="--cov=imednet_sinks"
-          elif [ "$PACKAGE" = "plugins-tui" ]; then
-            TEST_ARGS="packages/plugins-tui/tests/ tests/unit/tui/ tests/unit/cli/test_tui_cli.py"
-            COV_ARGS="--cov=imednet_tui"
-          else
-            echo "Unexpected test package: $PACKAGE" >&2
-            exit 1
-          fi
-
-          export IMEDNET_TEST_WHEELS=1
-          .venv/bin/pytest -q $COV_ARGS --cov-report=xml --cov-fail-under=90 -m "not live" --ignore=tests/live/ $TEST_ARGS
+        run: python scripts/run_package_tests.py --require-wheels "$PACKAGE"
 
   # ------------------------------------------------------------------
   # JOB 3C: VERIFY ARTIFACT METADATA, SDISTS & CLEAN-ROOM CONSUMPTION
@@ -410,10 +351,11 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
+          use-cache: "false"
 
       - name: Download Built Artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -442,18 +384,8 @@ jobs:
             cp "$dir"/*.whl "$dir"/*.tar.gz dist/
           done
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
       - name: Validate Distribution Metadata with Twine
         run: uvx --from "twine==7.0.0" twine check --strict dist/*
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Validate Package Consumption and Clean-Room Sdist Rebuilds
         env:

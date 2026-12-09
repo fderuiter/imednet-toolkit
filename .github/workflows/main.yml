@@ -54,9 +54,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
+          sync: "false"
       - name: Restore pre-commit environments
         id: cache-pre-commit
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -65,17 +67,6 @@ jobs:
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: |
             pre-commit-${{ runner.os }}-
-      - name: Restore Workspace Dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.11-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
       - name: Run pre-commit hooks
         run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
       - name: Save pre-commit environments
@@ -194,33 +185,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
-
-      - name: Restore Workspace Dependencies
-        id: cache-uv
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.11-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-      - name: Install Dependencies
-        run: uv sync --locked --all-packages --all-extras
-
-      - name: Audit locked workspace dependencies
-        run: uv run python scripts/audit_dependencies.py --pip-audit-spec "pip-audit==2.10.1"
-
-      - name: Run Quality & Security Checks
-        run: |
-          uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
-          uvx --from "vulture==2.16" vulture packages vulture_whitelist.py --min-confidence 80 --exclude "**/tests/**,**/docs/**,**/scripts/**"
-          uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code packages
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Restore Mypy Cache
         id: cache-mypy
@@ -231,14 +200,8 @@ jobs:
           restore-keys: |
             mypy-${{ runner.os }}-py3.11-
 
-      - name: Run Canonical Workspace Verification
-        run: |
-          uv run mypy packages examples tests/typing/endpoint_contracts.py
-
-      - name: Verify Model Type Stubs
-        run: |
-          uv run python -m imednet.models.engine --check
-          uv run python -m imednet.models.engine --typecheck
+      - name: Run Workspace Quality & Security Gates
+        run: python scripts/run_quality_gates.py
 
       - name: Save Mypy Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-mypy.outputs.cache-hit != 'true'
@@ -246,17 +209,6 @@ jobs:
         with:
           path: .mypy_cache
           key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
-
-      - name: Prune uv Cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
-        run: uv cache prune --ci
-
-      - name: Save Workspace Dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
 
   # ------------------------------------------------------------------
   # JOB 2: BUILD ARTIFACT (Builds the library)
@@ -273,25 +225,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
-
-      - name: Restore Workspace Dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.11-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Tighten Internal Dependencies
         run: python scripts/tighten_dependencies.py --rewrite
@@ -388,18 +325,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Restore Workspace Dependencies
-        id: cache-uv
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py${{ matrix.python-version }}-
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.package == fromJSON(needs.plan.outputs.matrix)[0] && (matrix.python-version == '3.12' || matrix.python-version == '3.13') }}
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -408,37 +338,6 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Prune uv Cache
-        if: >-
-          github.event_name == 'push' &&
-          github.ref == 'refs/heads/main' &&
-          matrix.package == fromJSON(needs.plan.outputs.matrix)[0] &&
-          (matrix.python-version == '3.12' || matrix.python-version == '3.13') &&
-          steps.cache-uv.outputs.cache-hit != 'true'
-        run: uv cache prune --ci
-
-      - name: Save Python 3.12 and 3.13 Workspace Dependencies
-        if: >-
-          github.event_name == 'push' &&
-          github.ref == 'refs/heads/main' &&
-          matrix.package == fromJSON(needs.plan.outputs.matrix)[0] &&
-          (matrix.python-version == '3.12' || matrix.python-version == '3.13') &&
-          steps.cache-uv.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
 
       - name: Install Built Wheels
         if: needs.plan.outputs.build_matrix != '[]'
@@ -455,29 +354,7 @@ jobs:
           IMEDNET_API_KEY: dummy  # pragma: allowlist secret
           IMEDNET_SECURITY_KEY: dummy
           IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
-        run: |
-          if [ "$PACKAGE" = "core" ]; then
-            TEST_ARGS="--ignore-glob=*airflow* --ignore-glob=*workflows* --ignore-glob=*tui/* tests/"
-            COV_ARGS="--cov=imednet"
-          elif [ "$PACKAGE" = "plugins-workflows" ]; then
-            TEST_ARGS="tests/unit/test_workflows*.py tests/integration/test_workflows*.py tests/integration/test_sync_worker_integration.py tests/unit/workflows/ tests/workflows/ tests/unit/test_chunked_pipeline.py tests/unit/cli/ tests/unit/test_config_version_control.py tests/unit/test_duckdb_ingestion_workflow.py tests/unit/test_job_poller.py tests/unit/test_record_mapper.py tests/unit/test_record_mapper_hierarchy.py tests/unit/test_state_ledger.py tests/unit/test_state_ledger_providers.py tests/unit/test_study_structure.py tests/unit/test_sync_worker.py tests/unit/test_cached_records_loader.py tests/unit/test_batch_validation_and_polling.py tests/unit/test_keyed_upserts_and_watermark_recovery.py tests/unit/test_mode_safe_plugin_protocols.py tests/unit/test_tabular_import.py tests/unit/test_airflow_cas_and_wildcards.py tests/unit/test_idempotent_syncs_and_sdtm_lineage.py tests/unit/test_scoped_sdtm_enrichment_standards_contracts.py tests/unit/test_sink_phi_resolution_unification.py tests/unit/test_spi_streaming_checkpoints.py"
-            COV_ARGS="--cov=imednet_workflows"
-          elif [ "$PACKAGE" = "providers-airflow" ]; then
-            TEST_ARGS="tests/unit/test_airflow*.py tests/integration/test_airflow*.py"
-            COV_ARGS="--cov=apache_airflow_providers_imednet"
-          elif [ "$PACKAGE" = "plugins-sinks" ]; then
-            TEST_ARGS="packages/plugins-sinks/tests/"
-            COV_ARGS="--cov=imednet_sinks"
-          elif [ "$PACKAGE" = "plugins-tui" ]; then
-            TEST_ARGS="packages/plugins-tui/tests/ tests/unit/tui/ tests/unit/cli/test_tui_cli.py"
-            COV_ARGS="--cov=imednet_tui"
-          fi
-
-          if ls dist/*.whl 1> /dev/null 2>&1; then
-            export IMEDNET_TEST_WHEELS=1
-          fi
-
-          .venv/bin/pytest -q $COV_ARGS --cov-report=xml --cov-fail-under=90 -m "not live" --ignore=tests/live/ $TEST_ARGS
+        run: python scripts/run_package_tests.py "$PACKAGE"
 
   # ------------------------------------------------------------------
   # JOB 3.5: INTEGRATION SANDBOX (Hermetic testing for localizable sinks)
@@ -495,27 +372,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
-
-      - name: Restore Workspace Dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.11-
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run Hermetic Integration Sandbox
         env:
@@ -548,27 +408,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.12"
-
-      - name: Restore Workspace Dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.12-
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Restore Fuzzing Corpus Cache
         id: restore-fuzz-corpus
@@ -637,17 +480,10 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
-
-      - name: Restore Workspace Dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.11-
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -656,16 +492,6 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Validate Package Consumption
         run: python scripts/validate_package_consumption.py --wheel-dir dist
@@ -686,26 +512,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.11"
-
-      - name: Restore Workspace Dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.11-
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          extra-groups: "docs"
 
       - name: Restore Docs Mypy Cache
         id: cache-docs-mypy
@@ -721,9 +532,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            uv run python scripts/build_docs.py --skip-linkcheck --mypy-cache-dir .mypy_cache/docs
+            uv run --group docs python scripts/build_docs.py --skip-linkcheck --mypy-cache-dir .mypy_cache/docs
           else
-            uv run python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
+            uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
           fi
 
       - name: Save Docs Mypy Cache
