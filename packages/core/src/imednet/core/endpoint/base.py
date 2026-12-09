@@ -7,7 +7,12 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar
 
 from imednet.constants import DEFAULT_PAGE_SIZE, LARGE_PAGE_SIZE
-from imednet.core.context import strict_mode_context
+from imednet.core.context import (
+    is_strict_mode,
+    reset_strict_mode_context,
+    set_strict_mode_context,
+    strict_mode_context,
+)
 from imednet.core.endpoint.abc import EndpointABC
 from imednet.core.endpoint.dispatch import (
     AsyncEndpointContext,
@@ -119,14 +124,31 @@ class GenericEndpoint(EndpointABC[T]):
         """Parse a raw API item into a Pydantic model instance."""
         parse_func = get_model_parser(self.MODEL)
         strict_mode = self._effective_strict_mode()
-        if strict_mode is not None:
-            with strict_mode_context(strict_mode):
-                return parse_func(item)
-        return parse_func(item)
+        if strict_mode is None or is_strict_mode() is strict_mode:
+            return parse_func(item)
+        token = set_strict_mode_context(strict_mode)
+        try:
+            return parse_func(item)
+        finally:
+            reset_strict_mode_context(token)
 
     def _resolve_parse_func(self) -> Callable[[Any], T]:
         """Return the function used to parse items for this endpoint."""
-        return self._parse_item
+        parse_func = get_model_parser(self.MODEL)
+        strict_mode = self._effective_strict_mode()
+        if strict_mode is None:
+            return parse_func
+
+        def _parse_with_strict_mode(item: Any) -> T:
+            if is_strict_mode() is strict_mode:
+                return parse_func(item)
+            token = set_strict_mode_context(strict_mode)
+            try:
+                return parse_func(item)
+            finally:
+                reset_strict_mode_context(token)
+
+        return _parse_with_strict_mode
 
     @staticmethod
     def _require_item_id(item_id: ItemId) -> None:
@@ -459,6 +481,10 @@ class _ListEndpointBase(GenericEndpoint[T]):
             page_size=self.PAGE_SIZE,
             parse_func=self._resolve_parse_func(),
         )
+        strict_mode = self._effective_strict_mode()
+        if strict_mode is not None:
+            with strict_mode_context(strict_mode):
+                return list(op.execute_sync(self._require_sync_client(), self.PAGINATOR_CLS))
         return list(op.execute_sync(self._require_sync_client(), self.PAGINATOR_CLS))
 
     async def _list_async(self, *a: Any, **k: Any) -> builtins.list[T]:
@@ -472,10 +498,21 @@ class _ListEndpointBase(GenericEndpoint[T]):
             page_size=self.PAGE_SIZE,
             parse_func=self._resolve_parse_func(),
         )
-        res = []
-        async for item in op.execute_async(self._require_async_client(), self.ASYNC_PAGINATOR_CLS):
-            res.append(item)
-        return res
+        strict_mode = self._effective_strict_mode()
+        if strict_mode is not None:
+            with strict_mode_context(strict_mode):
+                return [
+                    item
+                    async for item in op.execute_async(
+                        self._require_async_client(), self.ASYNC_PAGINATOR_CLS
+                    )
+                ]
+        return [
+            item
+            async for item in op.execute_async(
+                self._require_async_client(), self.ASYNC_PAGINATOR_CLS
+            )
+        ]
 
 
 class _ListGetEndpointBase(_ListEndpointBase[T]):

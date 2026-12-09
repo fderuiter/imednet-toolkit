@@ -10,6 +10,7 @@ import re
 # Serialization only: this module never parses XML; defusedxml has no Element builder.
 import xml.etree.ElementTree as ET  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
@@ -1247,14 +1248,26 @@ def _allocate_unique_xml_id(raw_id: str, used_xml_ids: set[str]) -> str:
     return candidate
 
 
+@dataclass(slots=True)
+class _ContainerIdScope:
+    """Per-container XML ``xs:ID`` / ``xs:IDREF`` resolution scope."""
+
+    audit_id_remap: dict[str, str] = field(default_factory=dict)
+    sig_id_remap: dict[str, str] = field(default_factory=dict)
+    ann_id_remap: dict[str, str] = field(default_factory=dict)
+    pool_audit_ids: set[str] = field(default_factory=set)
+    pool_sig_ids: set[str] = field(default_factory=set)
+    pool_ann_ids: set[str] = field(default_factory=set)
+    sensitive_ann_ids: set[str] = field(default_factory=set)
+
+
 def _build_audit_record_elem(
     parent: ET.Element,
     audit: OdmAuditRecord,
     *,
     used_xml_ids: set[str],
     preallocated_id: str | None = None,
-    audit_id_remap: dict[str, str] | None = None,
-    pool_audit_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     mask_phi: bool,
     registry: SensitivityRegistry,
 ) -> ET.Element:
@@ -1269,8 +1282,10 @@ def _build_audit_record_elem(
     elif audit.id:
         resolved_id = _allocate_unique_xml_id(audit.id, used_xml_ids)
         attribs["ID"] = resolved_id
-        if audit_id_remap is not None and (not pool_audit_ids or audit.id not in pool_audit_ids):
-            audit_id_remap[audit.id] = resolved_id
+        if id_scope is not None and (
+            not id_scope.pool_audit_ids or audit.id not in id_scope.pool_audit_ids
+        ):
+            id_scope.audit_id_remap[audit.id] = resolved_id
 
     ar_elem = ET.SubElement(parent, f"{{{ODM_NS}}}AuditRecord", attribs)
     ET.SubElement(ar_elem, f"{{{ODM_NS}}}UserRef", {"UserOID": audit.user_oid})
@@ -1296,8 +1311,7 @@ def _build_signature_elem(
     *,
     used_xml_ids: set[str],
     preallocated_id: str | None = None,
-    sig_id_remap: dict[str, str] | None = None,
-    pool_sig_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
 ) -> ET.Element:
     attribs: dict[str, str] = {}
     if preallocated_id:
@@ -1306,8 +1320,10 @@ def _build_signature_elem(
     elif sig.id:
         resolved_id = _allocate_unique_xml_id(sig.id, used_xml_ids)
         attribs["ID"] = resolved_id
-        if sig_id_remap is not None and (not pool_sig_ids or sig.id not in pool_sig_ids):
-            sig_id_remap[sig.id] = resolved_id
+        if id_scope is not None and (
+            not id_scope.pool_sig_ids or sig.id not in id_scope.pool_sig_ids
+        ):
+            id_scope.sig_id_remap[sig.id] = resolved_id
 
     sig_elem = ET.SubElement(parent, f"{{{ODM_NS}}}Signature", attribs)
     ET.SubElement(sig_elem, f"{{{ODM_NS}}}UserRef", {"UserOID": sig.user_oid})
@@ -1327,15 +1343,16 @@ def _resolve_signature_id_attr(
     *,
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None,
-    sig_id_remap: dict[str, str] | None,
-    pool_sig_ids: set[str] | None,
+    id_scope: _ContainerIdScope | None = None,
 ) -> tuple[str | None, str | None]:
     """Pre-allocate inline Signature/@ID if needed and resolve @SignatureID IDREF."""
     inline_sig_id: str | None = None
     if inline_sig is not None and inline_sig.id:
         inline_sig_id = _allocate_unique_xml_id(inline_sig.id, used_xml_ids)
-        if sig_id_remap is not None and (not pool_sig_ids or inline_sig.id not in pool_sig_ids):
-            sig_id_remap[inline_sig.id] = inline_sig_id
+        if id_scope is not None and (
+            not id_scope.pool_sig_ids or inline_sig.id not in id_scope.pool_sig_ids
+        ):
+            id_scope.sig_id_remap[inline_sig.id] = inline_sig_id
 
     resolved_sig_ref: str | None = None
     if sig_id:
@@ -1344,8 +1361,8 @@ def _resolve_signature_id_attr(
         )
         if inline_sig is not None and inline_sig.id == sig_id and inline_sig_id:
             candidate = inline_sig_id
-        elif sig_id_remap is not None and sig_id in sig_id_remap:
-            candidate = sig_id_remap[sig_id]
+        elif id_scope is not None and sig_id in id_scope.sig_id_remap:
+            candidate = id_scope.sig_id_remap[sig_id]
         else:
             candidate = sig_id
         if candidate in valid_idrefs:
@@ -1359,8 +1376,7 @@ def _build_annotation_elem(
     *,
     used_xml_ids: set[str],
     preallocated_id: str | None = None,
-    ann_id_remap: dict[str, str] | None = None,
-    pool_ann_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     mask_comment: bool = False,
@@ -1378,8 +1394,10 @@ def _build_annotation_elem(
     elif ann.id:
         resolved_id = _allocate_unique_xml_id(ann.id, used_xml_ids)
         attribs["ID"] = resolved_id
-        if ann_id_remap is not None and (not pool_ann_ids or ann.id not in pool_ann_ids):
-            ann_id_remap[ann.id] = resolved_id
+        if id_scope is not None and (
+            not id_scope.pool_ann_ids or ann.id not in id_scope.pool_ann_ids
+        ):
+            id_scope.ann_id_remap[ann.id] = resolved_id
 
     ann_elem = ET.SubElement(parent, f"{{{ODM_NS}}}Annotation", attribs)
     if ann.comment is not None:
@@ -1418,13 +1436,7 @@ def _build_item_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    audit_id_remap: dict[str, str] | None = None,
-    sig_id_remap: dict[str, str] | None = None,
-    ann_id_remap: dict[str, str] | None = None,
-    pool_audit_ids: set[str] | None = None,
-    pool_sig_ids: set[str] | None = None,
-    pool_ann_ids: set[str] | None = None,
-    sensitive_ann_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1460,18 +1472,17 @@ def _build_item_data_elem(
     inline_ar_id: str | None = None
     if item.audit_record is not None and item.audit_record.id:
         inline_ar_id = _allocate_unique_xml_id(item.audit_record.id, used_xml_ids)
-        if audit_id_remap is not None and (
-            not pool_audit_ids or item.audit_record.id not in pool_audit_ids
+        if id_scope is not None and (
+            not id_scope.pool_audit_ids or item.audit_record.id not in id_scope.pool_audit_ids
         ):
-            audit_id_remap[item.audit_record.id] = inline_ar_id
+            id_scope.audit_id_remap[item.audit_record.id] = inline_ar_id
 
     inline_sig_id, resolved_sig_ref = _resolve_signature_id_attr(
         item.signature_id,
         item.signature,
         used_xml_ids=used_xml_ids,
         known_target_xml_ids=known_target_xml_ids,
-        sig_id_remap=sig_id_remap,
-        pool_sig_ids=pool_sig_ids,
+        id_scope=id_scope,
     )
 
     inline_ann_ids: list[str | None] = []
@@ -1481,8 +1492,10 @@ def _build_item_data_elem(
             res_ann_id = _allocate_unique_xml_id(ann.id, used_xml_ids)
             inline_ann_ids.append(res_ann_id)
             local_ann_map[ann.id] = res_ann_id
-            if ann_id_remap is not None and (not pool_ann_ids or ann.id not in pool_ann_ids):
-                ann_id_remap[ann.id] = res_ann_id
+            if id_scope is not None and (
+                not id_scope.pool_ann_ids or ann.id not in id_scope.pool_ann_ids
+            ):
+                id_scope.ann_id_remap[ann.id] = res_ann_id
         else:
             inline_ann_ids.append(None)
 
@@ -1496,8 +1509,8 @@ def _build_item_data_elem(
             and inline_ar_id
         ):
             resolved_ar_ref = inline_ar_id
-        elif audit_id_remap is not None and item.audit_record_id in audit_id_remap:
-            resolved_ar_ref = audit_id_remap[item.audit_record_id]
+        elif id_scope is not None and item.audit_record_id in id_scope.audit_id_remap:
+            resolved_ar_ref = id_scope.audit_id_remap[item.audit_record_id]
         else:
             resolved_ar_ref = item.audit_record_id
         if resolved_ar_ref in valid_idrefs:
@@ -1509,14 +1522,14 @@ def _build_item_data_elem(
     if item.annotation_id:
         if item.annotation_id in local_ann_map:
             resolved_ann_ref = local_ann_map[item.annotation_id]
-        elif ann_id_remap is not None and item.annotation_id in ann_id_remap:
-            resolved_ann_ref = ann_id_remap[item.annotation_id]
+        elif id_scope is not None and item.annotation_id in id_scope.ann_id_remap:
+            resolved_ann_ref = id_scope.ann_id_remap[item.annotation_id]
         else:
             resolved_ann_ref = item.annotation_id
         if resolved_ann_ref in valid_idrefs:
             attribs["AnnotationID"] = resolved_ann_ref
-            if is_sensitive_item and sensitive_ann_ids is not None:
-                sensitive_ann_ids.add(resolved_ann_ref)
+            if is_sensitive_item and id_scope is not None:
+                id_scope.sensitive_ann_ids.add(resolved_ann_ref)
 
     id_elem = ET.SubElement(parent, f"{{{ODM_NS}}}ItemData", attribs)
     if item.audit_record is not None:
@@ -1525,8 +1538,7 @@ def _build_item_data_elem(
             item.audit_record,
             used_xml_ids=used_xml_ids,
             preallocated_id=inline_ar_id,
-            audit_id_remap=audit_id_remap,
-            pool_audit_ids=pool_audit_ids,
+            id_scope=id_scope,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1536,8 +1548,7 @@ def _build_item_data_elem(
             item.signature,
             used_xml_ids=used_xml_ids,
             preallocated_id=inline_sig_id,
-            sig_id_remap=sig_id_remap,
-            pool_sig_ids=pool_sig_ids,
+            id_scope=id_scope,
         )
     if item.measurement_unit_oid:
         ET.SubElement(
@@ -1551,8 +1562,7 @@ def _build_item_data_elem(
             ann,
             used_xml_ids=used_xml_ids,
             preallocated_id=pre_ann_id,
-            ann_id_remap=ann_id_remap,
-            pool_ann_ids=pool_ann_ids,
+            id_scope=id_scope,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             mask_comment=is_sensitive_item,
@@ -1568,13 +1578,7 @@ def _build_item_group_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    audit_id_remap: dict[str, str] | None = None,
-    sig_id_remap: dict[str, str] | None = None,
-    ann_id_remap: dict[str, str] | None = None,
-    pool_audit_ids: set[str] | None = None,
-    pool_sig_ids: set[str] | None = None,
-    pool_ann_ids: set[str] | None = None,
-    sensitive_ann_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1593,8 +1597,7 @@ def _build_item_group_data_elem(
         ig.signature,
         used_xml_ids=used_xml_ids,
         known_target_xml_ids=known_target_xml_ids,
-        sig_id_remap=sig_id_remap,
-        pool_sig_ids=pool_sig_ids,
+        id_scope=id_scope,
     )
     if resolved_sig_ref:
         attribs["SignatureID"] = resolved_sig_ref
@@ -1604,8 +1607,7 @@ def _build_item_group_data_elem(
             ig_elem,
             ig.audit_record,
             used_xml_ids=used_xml_ids,
-            audit_id_remap=audit_id_remap,
-            pool_audit_ids=pool_audit_ids,
+            id_scope=id_scope,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1615,16 +1617,14 @@ def _build_item_group_data_elem(
             ig.signature,
             used_xml_ids=used_xml_ids,
             preallocated_id=inline_sig_id,
-            sig_id_remap=sig_id_remap,
-            pool_sig_ids=pool_sig_ids,
+            id_scope=id_scope,
         )
     for ann in ig.annotations:
         _build_annotation_elem(
             ig_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            ann_id_remap=ann_id_remap,
-            pool_ann_ids=pool_ann_ids,
+            id_scope=id_scope,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1636,13 +1636,7 @@ def _build_item_group_data_elem(
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            audit_id_remap=audit_id_remap,
-            sig_id_remap=sig_id_remap,
-            ann_id_remap=ann_id_remap,
-            pool_audit_ids=pool_audit_ids,
-            pool_sig_ids=pool_sig_ids,
-            pool_ann_ids=pool_ann_ids,
-            sensitive_ann_ids=sensitive_ann_ids,
+            id_scope=id_scope,
             sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
@@ -1658,13 +1652,7 @@ def _build_form_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    audit_id_remap: dict[str, str] | None = None,
-    sig_id_remap: dict[str, str] | None = None,
-    ann_id_remap: dict[str, str] | None = None,
-    pool_audit_ids: set[str] | None = None,
-    pool_sig_ids: set[str] | None = None,
-    pool_ann_ids: set[str] | None = None,
-    sensitive_ann_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1683,8 +1671,7 @@ def _build_form_data_elem(
         fd.signature,
         used_xml_ids=used_xml_ids,
         known_target_xml_ids=known_target_xml_ids,
-        sig_id_remap=sig_id_remap,
-        pool_sig_ids=pool_sig_ids,
+        id_scope=id_scope,
     )
     if resolved_sig_ref:
         attribs["SignatureID"] = resolved_sig_ref
@@ -1694,8 +1681,7 @@ def _build_form_data_elem(
             fd_elem,
             fd.audit_record,
             used_xml_ids=used_xml_ids,
-            audit_id_remap=audit_id_remap,
-            pool_audit_ids=pool_audit_ids,
+            id_scope=id_scope,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1705,16 +1691,14 @@ def _build_form_data_elem(
             fd.signature,
             used_xml_ids=used_xml_ids,
             preallocated_id=inline_sig_id,
-            sig_id_remap=sig_id_remap,
-            pool_sig_ids=pool_sig_ids,
+            id_scope=id_scope,
         )
     for ann in fd.annotations:
         _build_annotation_elem(
             fd_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            ann_id_remap=ann_id_remap,
-            pool_ann_ids=pool_ann_ids,
+            id_scope=id_scope,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1726,13 +1710,7 @@ def _build_form_data_elem(
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            audit_id_remap=audit_id_remap,
-            sig_id_remap=sig_id_remap,
-            ann_id_remap=ann_id_remap,
-            pool_audit_ids=pool_audit_ids,
-            pool_sig_ids=pool_sig_ids,
-            pool_ann_ids=pool_ann_ids,
-            sensitive_ann_ids=sensitive_ann_ids,
+            id_scope=id_scope,
             sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
@@ -1747,13 +1725,7 @@ def _build_subject_data_elem(
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
     known_target_xml_ids: set[str] | None = None,
-    audit_id_remap: dict[str, str] | None = None,
-    sig_id_remap: dict[str, str] | None = None,
-    ann_id_remap: dict[str, str] | None = None,
-    pool_audit_ids: set[str] | None = None,
-    pool_sig_ids: set[str] | None = None,
-    pool_ann_ids: set[str] | None = None,
-    sensitive_ann_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -1770,8 +1742,7 @@ def _build_subject_data_elem(
         subj.signature,
         used_xml_ids=used_xml_ids,
         known_target_xml_ids=known_target_xml_ids,
-        sig_id_remap=sig_id_remap,
-        pool_sig_ids=pool_sig_ids,
+        id_scope=id_scope,
     )
     if resolved_subj_sig_ref:
         attribs["SignatureID"] = resolved_subj_sig_ref
@@ -1781,8 +1752,7 @@ def _build_subject_data_elem(
             subj_elem,
             subj.audit_record,
             used_xml_ids=used_xml_ids,
-            audit_id_remap=audit_id_remap,
-            pool_audit_ids=pool_audit_ids,
+            id_scope=id_scope,
             mask_phi=mask_phi,
             registry=registry,
         )
@@ -1792,8 +1762,7 @@ def _build_subject_data_elem(
             subj.signature,
             used_xml_ids=used_xml_ids,
             preallocated_id=inline_subj_sig_id,
-            sig_id_remap=sig_id_remap,
-            pool_sig_ids=pool_sig_ids,
+            id_scope=id_scope,
         )
     if subj.investigator_user_oid:
         ET.SubElement(
@@ -1812,8 +1781,7 @@ def _build_subject_data_elem(
             subj_elem,
             ann,
             used_xml_ids=used_xml_ids,
-            ann_id_remap=ann_id_remap,
-            pool_ann_ids=pool_ann_ids,
+            id_scope=id_scope,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1833,8 +1801,7 @@ def _build_subject_data_elem(
             se.signature,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            sig_id_remap=sig_id_remap,
-            pool_sig_ids=pool_sig_ids,
+            id_scope=id_scope,
         )
         if resolved_se_sig_ref:
             se_attribs["SignatureID"] = resolved_se_sig_ref
@@ -1850,8 +1817,7 @@ def _build_subject_data_elem(
                 se_elem,
                 se.audit_record,
                 used_xml_ids=used_xml_ids,
-                audit_id_remap=audit_id_remap,
-                pool_audit_ids=pool_audit_ids,
+                id_scope=id_scope,
                 mask_phi=mask_phi,
                 registry=registry,
             )
@@ -1861,16 +1827,14 @@ def _build_subject_data_elem(
                 se.signature,
                 used_xml_ids=used_xml_ids,
                 preallocated_id=inline_se_sig_id,
-                sig_id_remap=sig_id_remap,
-                pool_sig_ids=pool_sig_ids,
+                id_scope=id_scope,
             )
         for ann in se.annotations:
             _build_annotation_elem(
                 se_elem,
                 ann,
                 used_xml_ids=used_xml_ids,
-                ann_id_remap=ann_id_remap,
-                pool_ann_ids=pool_ann_ids,
+                id_scope=id_scope,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1882,13 +1846,7 @@ def _build_subject_data_elem(
                 item_meta_by_oid=item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=known_target_xml_ids,
-                audit_id_remap=audit_id_remap,
-                sig_id_remap=sig_id_remap,
-                ann_id_remap=ann_id_remap,
-                pool_audit_ids=pool_audit_ids,
-                pool_sig_ids=pool_sig_ids,
-                pool_ann_ids=pool_ann_ids,
-                sensitive_ann_ids=sensitive_ann_ids,
+                id_scope=id_scope,
                 sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
@@ -1908,13 +1866,7 @@ def _build_subject_data_elem(
                 item_meta_by_oid=item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
                 known_target_xml_ids=known_target_xml_ids,
-                audit_id_remap=audit_id_remap,
-                sig_id_remap=sig_id_remap,
-                ann_id_remap=ann_id_remap,
-                pool_audit_ids=pool_audit_ids,
-                pool_sig_ids=pool_sig_ids,
-                pool_ann_ids=pool_ann_ids,
-                sensitive_ann_ids=sensitive_ann_ids,
+                id_scope=id_scope,
                 sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
@@ -2022,13 +1974,7 @@ def _build_reference_data_elem(
     preallocated_ar_ids: Sequence[str | None] = (),
     preallocated_sig_ids: Sequence[str | None] = (),
     preallocated_ann_ids: Sequence[str | None] = (),
-    audit_id_remap: dict[str, str] | None = None,
-    sig_id_remap: dict[str, str] | None = None,
-    ann_id_remap: dict[str, str] | None = None,
-    pool_audit_ids: set[str] | None = None,
-    pool_sig_ids: set[str] | None = None,
-    pool_ann_ids: set[str] | None = None,
-    sensitive_ann_ids: set[str] | None = None,
+    id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
@@ -2041,7 +1987,7 @@ def _build_reference_data_elem(
             "MetaDataVersionOID": ref.metadata_version_oid,
         },
     )
-    active_sensitive_ann_ids = sensitive_ann_ids if sensitive_ann_ids is not None else set()
+    active_scope = id_scope if id_scope is not None else _ContainerIdScope()
     for ig in ref.item_groups:
         _build_item_group_data_elem(
             ref_elem,
@@ -2049,13 +1995,7 @@ def _build_reference_data_elem(
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
             known_target_xml_ids=known_target_xml_ids,
-            audit_id_remap=audit_id_remap,
-            sig_id_remap=sig_id_remap,
-            ann_id_remap=ann_id_remap,
-            pool_audit_ids=pool_audit_ids,
-            pool_sig_ids=pool_sig_ids,
-            pool_ann_ids=pool_ann_ids,
-            sensitive_ann_ids=active_sensitive_ann_ids,
+            id_scope=active_scope,
             sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
@@ -2104,7 +2044,9 @@ def _build_reference_data_elem(
                 preallocated_id=pre_ann_id,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
-                mask_comment=bool(ann_lookup_id and ann_lookup_id in active_sensitive_ann_ids),
+                mask_comment=bool(
+                    ann_lookup_id and ann_lookup_id in active_scope.sensitive_ann_ids
+                ),
                 registry=registry,
             )
     return ref_elem
@@ -3264,21 +3206,19 @@ def write_odm_xml_stream(
     pool_ar_ids_by_clin: list[list[str | None]] = []
     pool_sig_ids_by_clin: list[list[str | None]] = []
     pool_ann_ids_by_clin: list[list[str | None]] = []
-    audit_id_remap: dict[str, str] = {}
-    sig_id_remap: dict[str, str] = {}
-    ann_id_remap: dict[str, str] = {}
-    pool_raw_ar_ids: set[str] = set()
-    pool_raw_sig_ids: set[str] = set()
-    pool_raw_ann_ids: set[str] = set()
+    ref_scopes: list[_ContainerIdScope] = []
+    clin_scopes: list[_ContainerIdScope] = []
+    ann_xml_id_to_scope: dict[str, _ContainerIdScope] = {}
 
     for ref_pre in ref_list:
+        ref_scope = _ContainerIdScope()
         ref_ar_resolved: list[str | None] = []
         for ar_pre in ref_pre.audit_records:
             if ar_pre.id:
                 res_id = _allocate_unique_xml_id(ar_pre.id, used_xml_ids)
                 ref_ar_resolved.append(res_id)
-                audit_id_remap[ar_pre.id] = res_id
-                pool_raw_ar_ids.add(ar_pre.id)
+                ref_scope.audit_id_remap[ar_pre.id] = res_id
+                ref_scope.pool_audit_ids.add(ar_pre.id)
             else:
                 ref_ar_resolved.append(None)
         pool_ar_ids_by_ref.append(ref_ar_resolved)
@@ -3288,8 +3228,8 @@ def write_odm_xml_stream(
             if sig_pre.id:
                 res_id = _allocate_unique_xml_id(sig_pre.id, used_xml_ids)
                 ref_sig_resolved.append(res_id)
-                sig_id_remap[sig_pre.id] = res_id
-                pool_raw_sig_ids.add(sig_pre.id)
+                ref_scope.sig_id_remap[sig_pre.id] = res_id
+                ref_scope.pool_sig_ids.add(sig_pre.id)
             else:
                 ref_sig_resolved.append(None)
         pool_sig_ids_by_ref.append(ref_sig_resolved)
@@ -3299,20 +3239,23 @@ def write_odm_xml_stream(
             if ann_pre.id:
                 res_id = _allocate_unique_xml_id(ann_pre.id, used_xml_ids)
                 ref_ann_resolved.append(res_id)
-                ann_id_remap[ann_pre.id] = res_id
-                pool_raw_ann_ids.add(ann_pre.id)
+                ref_scope.ann_id_remap[ann_pre.id] = res_id
+                ref_scope.pool_ann_ids.add(ann_pre.id)
+                ann_xml_id_to_scope[res_id] = ref_scope
             else:
                 ref_ann_resolved.append(None)
         pool_ann_ids_by_ref.append(ref_ann_resolved)
+        ref_scopes.append(ref_scope)
 
     for clin_pre in effective_clin_list:
+        clin_scope = _ContainerIdScope()
         clin_ar_resolved: list[str | None] = []
         for ar_pre in clin_pre.audit_records:
             if ar_pre.id:
                 res_id = _allocate_unique_xml_id(ar_pre.id, used_xml_ids)
                 clin_ar_resolved.append(res_id)
-                audit_id_remap[ar_pre.id] = res_id
-                pool_raw_ar_ids.add(ar_pre.id)
+                clin_scope.audit_id_remap[ar_pre.id] = res_id
+                clin_scope.pool_audit_ids.add(ar_pre.id)
             else:
                 clin_ar_resolved.append(None)
         pool_ar_ids_by_clin.append(clin_ar_resolved)
@@ -3322,8 +3265,8 @@ def write_odm_xml_stream(
             if sig_pre.id:
                 res_id = _allocate_unique_xml_id(sig_pre.id, used_xml_ids)
                 clin_sig_resolved.append(res_id)
-                sig_id_remap[sig_pre.id] = res_id
-                pool_raw_sig_ids.add(sig_pre.id)
+                clin_scope.sig_id_remap[sig_pre.id] = res_id
+                clin_scope.pool_sig_ids.add(sig_pre.id)
             else:
                 clin_sig_resolved.append(None)
         pool_sig_ids_by_clin.append(clin_sig_resolved)
@@ -3333,11 +3276,13 @@ def write_odm_xml_stream(
             if ann_pre.id:
                 res_id = _allocate_unique_xml_id(ann_pre.id, used_xml_ids)
                 clin_ann_resolved.append(res_id)
-                ann_id_remap[ann_pre.id] = res_id
-                pool_raw_ann_ids.add(ann_pre.id)
+                clin_scope.ann_id_remap[ann_pre.id] = res_id
+                clin_scope.pool_ann_ids.add(ann_pre.id)
+                ann_xml_id_to_scope[res_id] = clin_scope
             else:
                 clin_ann_resolved.append(None)
         pool_ann_ids_by_clin.append(clin_ann_resolved)
+        clin_scopes.append(clin_scope)
 
     reserved_pool_ids: set[str] = set(used_xml_ids)
     clin_for_scan = (
@@ -3394,32 +3339,35 @@ def write_odm_xml_stream(
         )
 
     def _emit_with_optional_subject_spool(handle: Any, is_binary: bool) -> None:
-        sensitive_ann_ids: set[str] = set()
         sensitive_oid_cache: dict[str, bool] = {}
+
+        def _propagate_sensitive_ann_ids(source_scope: _ContainerIdScope) -> None:
+            for ann_xml_id in source_scope.sensitive_ann_ids:
+                target_scope = ann_xml_id_to_scope.get(ann_xml_id)
+                if target_scope is not None and target_scope is not source_scope:
+                    target_scope.sensitive_ann_ids.add(ann_xml_id)
+
         # Build ReferenceData elements first to preserve document-order xs:ID allocation
-        ref_elems: list[ET.Element] = [
-            _build_reference_data_elem(
-                ref,
-                item_meta_by_oid=pre_item_meta_by_oid,
-                used_xml_ids=used_xml_ids,
-                known_target_xml_ids=reserved_pool_ids,
-                preallocated_ar_ids=pool_ar_ids_by_ref[r_idx],
-                preallocated_sig_ids=pool_sig_ids_by_ref[r_idx],
-                preallocated_ann_ids=pool_ann_ids_by_ref[r_idx],
-                audit_id_remap=audit_id_remap,
-                sig_id_remap=sig_id_remap,
-                ann_id_remap=ann_id_remap,
-                pool_audit_ids=pool_raw_ar_ids,
-                pool_sig_ids=pool_raw_sig_ids,
-                pool_ann_ids=pool_raw_ann_ids,
-                sensitive_ann_ids=sensitive_ann_ids,
-                sensitive_oid_cache=sensitive_oid_cache,
-                allow_remove=allow_remove,
-                mask_phi=mask_phi,
-                registry=registry,
+        ref_elems: list[ET.Element] = []
+        for r_idx, ref in enumerate(ref_list):
+            ref_scope = ref_scopes[r_idx]
+            ref_elems.append(
+                _build_reference_data_elem(
+                    ref,
+                    item_meta_by_oid=pre_item_meta_by_oid,
+                    used_xml_ids=used_xml_ids,
+                    known_target_xml_ids=reserved_pool_ids,
+                    preallocated_ar_ids=pool_ar_ids_by_ref[r_idx],
+                    preallocated_sig_ids=pool_sig_ids_by_ref[r_idx],
+                    preallocated_ann_ids=pool_ann_ids_by_ref[r_idx],
+                    id_scope=ref_scope,
+                    sensitive_oid_cache=sensitive_oid_cache,
+                    allow_remove=allow_remove,
+                    mask_phi=mask_phi,
+                    registry=registry,
+                )
             )
-            for r_idx, ref in enumerate(ref_list)
-        ]
+            _propagate_sensitive_ann_ids(ref_scope)
 
         with SpooledTemporaryFile(
             max_size=8 * 1024 * 1024,
@@ -3429,6 +3377,7 @@ def write_odm_xml_stream(
             spooled_subject_count = 0
             spooled_needs_imednet_ns = False
             if subject_stream is not None:
+                stream_scope = clin_scopes[0]
                 stream_target_mdv = (
                     effective_clin_list[0].metadata_version_oid
                     if effective_clin_list
@@ -3446,13 +3395,7 @@ def write_odm_xml_stream(
                         item_meta_by_oid=pre_item_meta_by_oid,
                         used_xml_ids=used_xml_ids,
                         known_target_xml_ids=reserved_pool_ids,
-                        audit_id_remap=audit_id_remap,
-                        sig_id_remap=sig_id_remap,
-                        ann_id_remap=ann_id_remap,
-                        pool_audit_ids=pool_raw_ar_ids,
-                        pool_sig_ids=pool_raw_sig_ids,
-                        pool_ann_ids=pool_raw_ann_ids,
-                        sensitive_ann_ids=sensitive_ann_ids,
+                        id_scope=stream_scope,
                         sensitive_oid_cache=sensitive_oid_cache,
                         allow_remove=allow_remove,
                         mask_phi=mask_phi,
@@ -3464,6 +3407,7 @@ def write_odm_xml_stream(
                         spooled_needs_imednet_ns = True
                     subj_spool.write(f"{indent * 2}{_strip_all_ns(subj_xml)}\n")
                     spooled_subject_count += 1
+                _propagate_sensitive_ann_ids(stream_scope)
                 subj_spool.seek(0)
 
             study_elem, item_meta_by_oid = _build_study_metadata_elem(
@@ -3545,6 +3489,7 @@ def write_odm_xml_stream(
                 )
 
             for c_idx, clin in enumerate(effective_clin_list):
+                clin_scope = clin_scopes[c_idx]
                 clin_study = _xml_escape_attr(clin.study_oid)
                 clin_mdv = _xml_escape_attr(clin.metadata_version_oid)
                 opened_clin = False
@@ -3576,13 +3521,7 @@ def write_odm_xml_stream(
                             item_meta_by_oid=item_meta_by_oid,
                             used_xml_ids=used_xml_ids,
                             known_target_xml_ids=reserved_pool_ids,
-                            audit_id_remap=audit_id_remap,
-                            sig_id_remap=sig_id_remap,
-                            ann_id_remap=ann_id_remap,
-                            pool_audit_ids=pool_raw_ar_ids,
-                            pool_sig_ids=pool_raw_sig_ids,
-                            pool_ann_ids=pool_raw_ann_ids,
-                            sensitive_ann_ids=sensitive_ann_ids,
+                            id_scope=clin_scope,
                             sensitive_oid_cache=sensitive_oid_cache,
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
@@ -3595,6 +3534,7 @@ def write_odm_xml_stream(
                             f"{_strip_redundant_ns(ET.tostring(subj_elem, encoding='unicode'))}\n",
                             is_binary,
                         )
+                    _propagate_sensitive_ann_ids(clin_scope)
 
                 if clin.audit_records:
                     _ensure_clin_open()
@@ -3658,7 +3598,9 @@ def write_odm_xml_stream(
                             preallocated_id=pre_ann_id,
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
-                            mask_comment=bool(ann_lookup_id and ann_lookup_id in sensitive_ann_ids),
+                            mask_comment=bool(
+                                ann_lookup_id and ann_lookup_id in clin_scope.sensitive_ann_ids
+                            ),
                             registry=registry,
                         )
                     ET.indent(anns_elem, space=indent, level=2)

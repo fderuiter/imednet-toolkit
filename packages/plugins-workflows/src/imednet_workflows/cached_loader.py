@@ -110,12 +110,32 @@ def _serialize_date_modified(value: Any) -> str | None:
     return serialized if serialized.strip() else None
 
 
+_PreparedUpsertRow = tuple[str, int, str, str | None, str, str, str | None, str]
+
+
 def _normalize_status_token(value: Any) -> str:
     """Extract normalized string representation for a Record status field."""
     if value is None:
         return ""
     raw = value.value if hasattr(value, "value") else value
     return str(raw).strip()
+
+
+def _resolve_subject_sort_key(record: Record) -> str:
+    """Compute canonical subject sort key matching USUBJID -> usubjid -> subjectKey precedence."""
+    record_data = record.record_data if isinstance(record.record_data, dict) else None
+    candidates = (
+        record_data.get("USUBJID") if record_data is not None else None,
+        record_data.get("usubjid") if record_data is not None else None,
+        record.subject_key,
+    )
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        text = str(candidate).strip()
+        if text:
+            return text
+    return ""
 
 
 def _is_projected_record_updated(projected: Record, local_meta: _LocalRecordMeta) -> bool:
@@ -600,15 +620,7 @@ class CachedRecordsLoader:
             SELECT payload
             FROM record_cache
             WHERE base_url = ? AND study_key = ?
-            ORDER BY
-                COALESCE(
-                    NULLIF(TRIM(CAST(json_extract(payload, '$.recordData.USUBJID') AS TEXT)), ''),
-                    NULLIF(TRIM(CAST(json_extract(payload, '$.recordData.usubjid') AS TEXT)), ''),
-                    NULLIF(TRIM(CAST(json_extract(payload, '$.subjectKey') AS TEXT)), ''),
-                    NULLIF(TRIM(CAST(json_extract(payload, '$.subject_key') AS TEXT)), ''),
-                    ''
-                ) ASC,
-                record_id ASC
+            ORDER BY subject_sort_key ASC, record_id ASC
             """
             if order_by_subject
             else """
@@ -726,6 +738,7 @@ class CachedRecordsLoader:
     def _migrate_or_create_record_cache(self, conn: sqlite3.Connection) -> None:
         """Create ``record_cache`` or migrate legacy schemas in place without data loss."""
         table_info = conn.execute("PRAGMA table_info(record_cache)").fetchall()
+        needs_materialized_backfill = False
         if not table_info:
             conn.execute(
                 """
@@ -737,6 +750,9 @@ class CachedRecordsLoader:
                     date_modified TEXT,
                     payload TEXT NOT NULL,
                     upserted_epoch INTEGER NOT NULL DEFAULT 0,
+                    record_status TEXT NOT NULL DEFAULT '',
+                    last_updated TEXT,
+                    subject_sort_key TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (base_url, study_key, record_id)
                 )
                 """
@@ -767,6 +783,9 @@ class CachedRecordsLoader:
                         date_modified TEXT,
                         payload TEXT NOT NULL,
                         upserted_epoch INTEGER NOT NULL DEFAULT 0,
+                        record_status TEXT NOT NULL DEFAULT '',
+                        last_updated TEXT,
+                        subject_sort_key TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (base_url, study_key, record_id)
                     )
                     """
@@ -845,6 +864,45 @@ class CachedRecordsLoader:
                     )
                 conn.execute("DROP TABLE record_cache")
                 conn.execute("ALTER TABLE record_cache_migrated RENAME TO record_cache")
+                needs_materialized_backfill = True
+            else:
+                if "record_status" not in columns:
+                    conn.execute(
+                        "ALTER TABLE record_cache ADD COLUMN record_status TEXT NOT NULL DEFAULT ''"
+                    )
+                    needs_materialized_backfill = True
+                if "last_updated" not in columns:
+                    conn.execute("ALTER TABLE record_cache ADD COLUMN last_updated TEXT")
+                    needs_materialized_backfill = True
+                if "subject_sort_key" not in columns:
+                    conn.execute(
+                        "ALTER TABLE record_cache ADD COLUMN subject_sort_key TEXT NOT NULL DEFAULT ''"
+                    )
+                    needs_materialized_backfill = True
+
+        if needs_materialized_backfill:
+            conn.execute(
+                """
+                UPDATE record_cache
+                SET
+                    record_status = TRIM(CAST(COALESCE(
+                        json_extract(payload, '$.recordStatus'),
+                        json_extract(payload, '$.record_status'),
+                        ''
+                    ) AS TEXT)),
+                    last_updated = NULLIF(TRIM(CAST(COALESCE(
+                        json_extract(payload, '$.lastUpdated'),
+                        json_extract(payload, '$.last_updated')
+                    ) AS TEXT)), ''),
+                    subject_sort_key = COALESCE(
+                        NULLIF(TRIM(CAST(json_extract(payload, '$.recordData.USUBJID') AS TEXT)), ''),
+                        NULLIF(TRIM(CAST(json_extract(payload, '$.recordData.usubjid') AS TEXT)), ''),
+                        NULLIF(TRIM(CAST(json_extract(payload, '$.subjectKey') AS TEXT)), ''),
+                        NULLIF(TRIM(CAST(json_extract(payload, '$.subject_key') AS TEXT)), ''),
+                        ''
+                    )
+                """
+            )
 
         conn.execute(
             """
@@ -856,6 +914,26 @@ class CachedRecordsLoader:
             """
             CREATE INDEX IF NOT EXISTS idx_record_cache_origin_study_epoch
             ON record_cache (base_url, study_key, upserted_epoch)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_record_cache_origin_study_metadata
+            ON record_cache (
+                base_url,
+                study_key,
+                record_id,
+                date_modified,
+                form_key,
+                record_status,
+                last_updated
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_record_cache_origin_study_subject
+            ON record_cache (base_url, study_key, subject_sort_key, record_id)
             """
         )
 
@@ -1084,14 +1162,8 @@ class CachedRecordsLoader:
                 record_id,
                 date_modified,
                 form_key,
-                COALESCE(
-                    json_extract(payload, '$.recordStatus'),
-                    json_extract(payload, '$.record_status')
-                ) AS record_status,
-                COALESCE(
-                    json_extract(payload, '$.lastUpdated'),
-                    json_extract(payload, '$.last_updated')
-                ) AS last_updated
+                record_status,
+                last_updated
             FROM record_cache
             WHERE base_url = ? AND study_key = ?
             """,
@@ -1284,9 +1356,9 @@ class CachedRecordsLoader:
         records: Iterable[Record],
         *,
         default_study_key: str | None = None,
-    ) -> list[tuple[str, int, str, str | None, str]]:
+    ) -> list[_PreparedUpsertRow]:
         """Serialize active records into SQLite row tuples outside any write lock."""
-        prepared: list[tuple[str, int, str, str | None, str]] = []
+        prepared: list[_PreparedUpsertRow] = []
         for record in records:
             if is_record_deleted(record):
                 continue
@@ -1300,6 +1372,9 @@ class CachedRecordsLoader:
                     record.form_key or "",
                     _serialize_date_modified(record.date_modified),
                     json.dumps(record.model_dump(mode="json", by_alias=True), sort_keys=True),
+                    _normalize_status_token(record.record_status),
+                    _serialize_date_modified(getattr(record, "last_updated", None)),
+                    _resolve_subject_sort_key(record),
                 )
             )
         return prepared
@@ -1318,7 +1393,7 @@ class CachedRecordsLoader:
     def _upsert_prepared_rows_unlocked(
         self,
         conn: sqlite3.Connection,
-        prepared: list[tuple[str, int, str, str | None, str]],
+        prepared: list[_PreparedUpsertRow],
     ) -> None:
         """Insert or update pre-serialized active records inside an active lock-held transaction."""
         if not prepared:
@@ -1352,8 +1427,20 @@ class CachedRecordsLoader:
                 date_modified,
                 payload,
                 epochs_by_study[study_key],
+                record_status,
+                last_updated,
+                subject_sort_key,
             )
-            for study_key, record_id, form_key, date_modified, payload in prepared
+            for (
+                study_key,
+                record_id,
+                form_key,
+                date_modified,
+                payload,
+                record_status,
+                last_updated,
+                subject_sort_key,
+            ) in prepared
         ]
         conn.executemany(
             """
@@ -1364,14 +1451,20 @@ class CachedRecordsLoader:
                 form_key,
                 date_modified,
                 payload,
-                upserted_epoch
+                upserted_epoch,
+                record_status,
+                last_updated,
+                subject_sort_key
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(base_url, study_key, record_id) DO UPDATE SET
                 form_key = excluded.form_key,
                 date_modified = excluded.date_modified,
                 payload = excluded.payload,
-                upserted_epoch = excluded.upserted_epoch
+                upserted_epoch = excluded.upserted_epoch,
+                record_status = excluded.record_status,
+                last_updated = excluded.last_updated,
+                subject_sort_key = excluded.subject_sort_key
             """,
             payloads,
         )

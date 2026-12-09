@@ -311,3 +311,246 @@ def test_injected_client_type_guards_reject_non_str_url_and_non_bool_strict_mode
     assert sdk_sanitized.config.base_url == TENANT_SANITIZED_URL
     assert sdk_sanitized._base_url == TENANT_SANITIZED_URL
     assert sdk_sanitized.config.strict_mode is True
+
+
+def _make_studies_response(items: list[dict[str, object]]) -> MagicMock:
+    response = MagicMock()
+    response.json.return_value = {
+        "data": items,
+        "pagination": {"totalPages": 1, "size": len(items), "page": 0},
+    }
+    return response
+
+
+def test_sync_list_hoists_parser_lookup_and_skips_matching_strict_mode_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync list() resolves get_model_parser once and skips set_strict_mode_context on match."""
+    import imednet.core.endpoint.base as endpoint_base
+
+    items = [{"studyKey": f"STUDY-{idx}", "studyName": f"Study {idx}"} for idx in range(5)]
+    client = Client(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=False,
+    )
+    monkeypatch.setattr(client, "get", MagicMock(return_value=_make_studies_response(items)))
+    sdk = ImednetSDK(client=client)
+
+    parser_spy = MagicMock(wraps=endpoint_base.get_model_parser)
+    set_strict_spy = MagicMock(wraps=endpoint_base.set_strict_mode_context)
+    monkeypatch.setattr(endpoint_base, "get_model_parser", parser_spy)
+    monkeypatch.setattr(endpoint_base, "set_strict_mode_context", set_strict_spy)
+
+    try:
+        results = list(sdk.studies.list())
+        assert len(results) == 5
+        assert parser_spy.call_count == 1
+        assert set_strict_spy.call_count == 0
+        assert is_strict_mode() is False
+    finally:
+        client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_list_hoists_parser_lookup_and_skips_matching_strict_mode_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async list() resolves get_model_parser once and skips set_strict_mode_context on match."""
+    import imednet.core.endpoint.base as endpoint_base
+
+    items = [{"studyKey": f"STUDY-{idx}", "studyName": f"Study {idx}"} for idx in range(5)]
+    async_client = AsyncClient(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=True,
+    )
+    monkeypatch.setattr(async_client, "get", AsyncMock(return_value=_make_studies_response(items)))
+    sdk = AsyncImednetSDK(async_client=async_client)
+
+    parser_spy = MagicMock(wraps=endpoint_base.get_model_parser)
+    set_strict_spy = MagicMock(wraps=endpoint_base.set_strict_mode_context)
+    monkeypatch.setattr(endpoint_base, "get_model_parser", parser_spy)
+    monkeypatch.setattr(endpoint_base, "set_strict_mode_context", set_strict_spy)
+
+    async with sdk:
+        assert is_strict_mode() is True
+        results = [item async for item in sdk.studies.list()]
+        assert len(results) == 5
+        assert parser_spy.call_count == 1
+        assert set_strict_spy.call_count == 0
+
+    assert is_strict_mode() is False
+
+
+def test_strict_mode_env_override_validation_error_and_early_break_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict mode mismatch enforces endpoint config and restores prior state on exit/error."""
+    # Case 1: IMEDNET_STRICT_MODE=true with endpoint strict_mode=False parses extra fields
+    # and restores ambient strict mode after iteration and early break.
+    monkeypatch.setenv("IMEDNET_STRICT_MODE", "true")
+    assert is_strict_mode() is True
+
+    items = [{**STUDY_PAYLOAD_WITH_EXTRA, "studyKey": f"STUDY-{idx}"} for idx in range(3)]
+    lenient_client = Client(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=False,
+    )
+    monkeypatch.setattr(
+        lenient_client, "get", MagicMock(return_value=_make_studies_response(items))
+    )
+    lenient_sdk = ImednetSDK(client=lenient_client, strict_mode=False)
+    try:
+        parsed_first = None
+        for study in lenient_sdk.studies.list():
+            parsed_first = study
+            assert is_strict_mode() is True
+            break
+        assert parsed_first is not None
+        assert parsed_first.study_key == "STUDY-0"
+        assert is_strict_mode() is True
+    finally:
+        lenient_client.close()
+
+    # Case 2: IMEDNET_STRICT_MODE unset with endpoint strict_mode=True raises ValidationError
+    # and restores ambient strict_mode=False in finally.
+    monkeypatch.delenv("IMEDNET_STRICT_MODE", raising=False)
+    assert is_strict_mode() is False
+
+    strict_client = Client(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=True,
+    )
+    monkeypatch.setattr(
+        strict_client,
+        "get",
+        MagicMock(return_value=_make_studies_response([STUDY_PAYLOAD_WITH_EXTRA])),
+    )
+    strict_sdk = ImednetSDK(client=strict_client, strict_mode=True)
+    try:
+        with pytest.raises(ValidationError):
+            list(strict_sdk.studies.list())
+        assert is_strict_mode() is False
+
+        with pytest.raises(ValidationError):
+            strict_sdk.studies._parse_item(STUDY_PAYLOAD_WITH_EXTRA)
+        assert is_strict_mode() is False
+    finally:
+        strict_client.close()
+
+
+@pytest.mark.asyncio
+async def test_interleaved_async_iterators_and_early_break_preserve_strict_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interleaving async iterators with different strict_mode settings does not leak or error."""
+    valid_item = {"studyKey": "STUDY-OK", "studyName": "Valid Study"}
+    strict_client = AsyncClient(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=True,
+    )
+    lenient_client = AsyncClient(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=False,
+    )
+    monkeypatch.setattr(
+        strict_client,
+        "get",
+        AsyncMock(return_value=_make_studies_response([valid_item, STUDY_PAYLOAD_WITH_EXTRA])),
+    )
+    monkeypatch.setattr(
+        lenient_client,
+        "get",
+        AsyncMock(
+            return_value=_make_studies_response(
+                [STUDY_PAYLOAD_WITH_EXTRA, {**STUDY_PAYLOAD_WITH_EXTRA, "studyKey": "STUDY-02"}]
+            )
+        ),
+    )
+
+    strict_sdk = AsyncImednetSDK(async_client=strict_client, strict_mode=True)
+    lenient_sdk = AsyncImednetSDK(async_client=lenient_client, strict_mode=False)
+    try:
+        strict_iter = strict_sdk.studies.list()
+        lenient_iter = lenient_sdk.studies.list()
+
+        first_strict = await anext(strict_iter)
+        assert first_strict.study_key == "STUDY-OK"
+        assert is_strict_mode() is False
+
+        first_lenient = await anext(lenient_iter)
+        assert first_lenient.study_key == "STUDY-01"
+        assert is_strict_mode() is False
+
+        with pytest.raises(ValidationError):
+            await anext(strict_iter)
+        assert is_strict_mode() is False
+
+        # Early exit on lenient_iter after aclose leaves context clean
+        await lenient_iter.aclose()
+        assert is_strict_mode() is False
+    finally:
+        await strict_sdk.aclose()
+        await lenient_sdk.aclose()
+
+
+@pytest.mark.asyncio
+async def test_eager_list_sync_and_async_hoist_strict_mode_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager _list_sync and _list_async set strict_mode_context once instead of per item."""
+    import imednet.core.context as core_context
+    import imednet.core.endpoint.base as endpoint_base
+
+    items = [{"studyKey": f"STUDY-{idx}", "studyName": f"Study {idx}"} for idx in range(5)]
+
+    sync_client = Client(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=True,
+    )
+    monkeypatch.setattr(sync_client, "get", MagicMock(return_value=_make_studies_response(items)))
+    sync_sdk = ImednetSDK(client=sync_client, strict_mode=True)
+
+    async_client = AsyncClient(
+        api_key=_TEST_API_KEY,
+        security_key=_TEST_SECURITY_KEY,
+        base_url=TENANT_RAW_URL,
+        strict_mode=True,
+    )
+    monkeypatch.setattr(async_client, "get", AsyncMock(return_value=_make_studies_response(items)))
+    async_sdk = AsyncImednetSDK(async_client=async_client, strict_mode=True)
+
+    set_strict_base_spy = MagicMock(wraps=endpoint_base.set_strict_mode_context)
+    set_strict_ctx_spy = MagicMock(wraps=core_context.set_strict_mode_context)
+    monkeypatch.setattr(endpoint_base, "set_strict_mode_context", set_strict_base_spy)
+    monkeypatch.setattr(core_context, "set_strict_mode_context", set_strict_ctx_spy)
+
+    try:
+        sync_results = sync_sdk.studies._list_sync()
+        assert len(sync_results) == 5
+        assert set_strict_ctx_spy.call_count == 1
+        assert set_strict_base_spy.call_count == 0
+        assert is_strict_mode() is False
+
+        set_strict_ctx_spy.reset_mock()
+        async_results = await async_sdk.studies._list_async()
+        assert len(async_results) == 5
+        assert set_strict_ctx_spy.call_count == 1
+        assert set_strict_base_spy.call_count == 0
+        assert is_strict_mode() is False
+    finally:
+        sync_client.close()
+        await async_sdk.aclose()

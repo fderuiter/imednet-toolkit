@@ -557,6 +557,272 @@ def test_export_to_odm_and_export_to_dataset_json_mask_identifier_variables(
     assert sdtm_row["USUBJID"] == "SUBJ-001"
 
 
+def test_odm_multi_mdv_phi_masking_with_colliding_pool_annotation_ids() -> None:
+    """Colliding ANN.1 pool IDs across ClinicalData containers mask only PHI-linked annotations."""
+    from imednet.datadict import (
+        OdmArchive,
+        OdmClinicalData,
+        OdmFormData,
+        OdmMetaDataVersion,
+        OdmStudyEventData,
+        OdmSubjectData,
+    )
+
+    dd = _sample_identifier_datadict()
+    clin1 = OdmClinicalData(
+        studyOID="PHI_STUDY",
+        metaDataVersionOID="MDV.001",
+        subjects=[
+            OdmSubjectData(
+                subjectKey="SUBJ-001",
+                studyEvents=[
+                    OdmStudyEventData(
+                        studyEventOID="SE.BASE",
+                        forms=[
+                            OdmFormData(
+                                formOID="FORM.DM",
+                                itemGroups=[
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.DM",
+                                        items=[
+                                            OdmItemData(
+                                                itemOID="IT.DM.CHART_NUM",
+                                                value="CHART-111222",
+                                                annotationID="ANN.1",
+                                            )
+                                        ],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+        annotations=[
+            OdmAnnotation(
+                id="ANN.1",
+                seqNum=1,
+                comment="Confirm chart CHART-111222 at site",
+                sponsorOrSite="Sponsor",
+            )
+        ],
+    )
+    clin2 = OdmClinicalData(
+        studyOID="PHI_STUDY",
+        metaDataVersionOID="MDV.002",
+        subjects=[
+            OdmSubjectData(
+                subjectKey="SUBJ-002",
+                studyEvents=[
+                    OdmStudyEventData(
+                        studyEventOID="SE.BASE",
+                        forms=[
+                            OdmFormData(
+                                formOID="FORM.DM",
+                                itemGroups=[
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.DM",
+                                        items=[
+                                            OdmItemData(
+                                                itemOID="AGE",
+                                                value="42",
+                                                annotationID="ANN.1",
+                                            )
+                                        ],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+        annotations=[
+            OdmAnnotation(
+                id="ANN.1",
+                seqNum=1,
+                comment="Routine age verification passed",
+                sponsorOrSite="Site",
+            )
+        ],
+    )
+    archive = OdmArchive(
+        dataDictionary=dd,
+        metadata_versions=[
+            OdmMetaDataVersion(oid="MDV.001", name="Version 1", dataDictionary=dd),
+            OdmMetaDataVersion(oid="MDV.002", name="Version 2", dataDictionary=dd),
+        ],
+        clinicalData=[clin1, clin2],
+    )
+
+    def _assert_masked_multi_mdv(xml_text: str) -> None:
+        assert "CHART-111222" not in xml_text
+        assert validate_odm_xml(xml_text) == []
+        root = DefusedET.fromstring(xml_text)
+        ns = {"odm": ODM_NS}
+        clins = root.findall("odm:ClinicalData", ns)
+        assert len(clins) == 2
+
+        mdv1_item = clins[0].find(".//odm:ItemData[@ItemOID='IT.DM.CHART_NUM']", ns)
+        assert mdv1_item is not None
+        assert mdv1_item.attrib.get("Value") == MASKED_SENTINEL
+        assert mdv1_item.attrib.get("AnnotationID") == "ANN.1"
+        mdv1_ann = clins[0].find("odm:Annotations/odm:Annotation", ns)
+        assert mdv1_ann is not None and mdv1_ann.attrib.get("ID") == "ANN.1"
+        mdv1_comment = mdv1_ann.find("odm:Comment", ns)
+        assert mdv1_comment is not None and mdv1_comment.text == MASKED_SENTINEL
+
+        mdv2_item = clins[1].find(".//odm:ItemData[@ItemOID='AGE']", ns)
+        assert mdv2_item is not None
+        assert mdv2_item.attrib.get("Value") == "42"
+        assert mdv2_item.attrib.get("AnnotationID") == "ANN.1_2"
+        mdv2_ann = clins[1].find("odm:Annotations/odm:Annotation", ns)
+        assert mdv2_ann is not None and mdv2_ann.attrib.get("ID") == "ANN.1_2"
+        mdv2_comment = mdv2_ann.find("odm:Comment", ns)
+        assert mdv2_comment is not None and mdv2_comment.text == "Routine age verification passed"
+
+    _assert_masked_multi_mdv(to_odm_xml(archive, mask_phi=True, validate_xsd=True))
+
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(
+        archive,
+        stream_buf,
+        subject_stream=iter(archive.clinical_data[0].subjects),
+        mask_phi=True,
+        validate_xsd=True,
+    )
+    _assert_masked_multi_mdv(stream_buf.getvalue())
+
+
+def test_odm_reference_and_clinical_phi_masking_colliding_and_cross_container_ann_ids() -> None:
+    """ReferenceData and ClinicalData mask exact colliding and cross-container sensitive annotations."""
+    from imednet.datadict import (
+        OdmArchive,
+        OdmClinicalData,
+        OdmFormData,
+        OdmMetaDataVersion,
+        OdmStudyEventData,
+        OdmSubjectData,
+    )
+
+    dd = _sample_identifier_datadict()
+    ref = OdmReferenceData(
+        studyOID="PHI_STUDY",
+        metaDataVersionOID="MDV.001",
+        itemGroups=[
+            OdmItemGroupData(
+                itemGroupOID="IG.REF",
+                items=[
+                    OdmItemData(
+                        itemOID="IT.DM.CHART_NUM",
+                        value="CHART-REF-999",
+                        annotationID="ANN.1",
+                    ),
+                    OdmItemData(
+                        itemOID="IT.DM.CHART_NUM",
+                        value="CHART-CROSS-777",
+                        annotationID="ANN.CROSS",
+                    ),
+                ],
+            )
+        ],
+        annotations=[
+            OdmAnnotation(
+                id="ANN.1",
+                seqNum=1,
+                comment="Reference chart CHART-REF-999",
+                sponsorOrSite="Sponsor",
+            )
+        ],
+    )
+    clin1 = OdmClinicalData(
+        studyOID="PHI_STUDY",
+        metaDataVersionOID="MDV.001",
+        subjects=[
+            OdmSubjectData(
+                subjectKey="SUBJ-001",
+                studyEvents=[
+                    OdmStudyEventData(
+                        studyEventOID="SE.BASE",
+                        forms=[
+                            OdmFormData(
+                                formOID="FORM.DM",
+                                itemGroups=[
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.DM",
+                                        items=[
+                                            OdmItemData(
+                                                itemOID="AGE",
+                                                value="55",
+                                                annotationID="ANN.1",
+                                            )
+                                        ],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+        annotations=[
+            OdmAnnotation(
+                id="ANN.1",
+                seqNum=1,
+                comment="Benign clinical age comment",
+                sponsorOrSite="Site",
+            )
+        ],
+    )
+    clin2 = OdmClinicalData(
+        studyOID="PHI_STUDY",
+        metaDataVersionOID="MDV.002",
+        annotations=[
+            OdmAnnotation(
+                id="ANN.CROSS",
+                seqNum=1,
+                comment="Cross-container sensitive CHART-CROSS-777",
+                sponsorOrSite="Sponsor",
+            )
+        ],
+    )
+    archive = OdmArchive(
+        dataDictionary=dd,
+        metadata_versions=[
+            OdmMetaDataVersion(oid="MDV.001", name="Version 1", dataDictionary=dd),
+            OdmMetaDataVersion(oid="MDV.002", name="Version 2", dataDictionary=dd),
+        ],
+        referenceData=[ref],
+        clinicalData=[clin1, clin2],
+    )
+
+    xml_text = to_odm_xml(archive, mask_phi=True, validate_xsd=True)
+    assert "CHART-REF-999" not in xml_text
+    assert "CHART-CROSS-777" not in xml_text
+    assert validate_odm_xml(xml_text) == []
+
+    root = DefusedET.fromstring(xml_text)
+    ns = {"odm": ODM_NS}
+
+    ref_ann = root.find("odm:ReferenceData/odm:Annotations/odm:Annotation", ns)
+    assert ref_ann is not None and ref_ann.attrib.get("ID") == "ANN.1"
+    ref_comment = ref_ann.find("odm:Comment", ns)
+    assert ref_comment is not None and ref_comment.text == MASKED_SENTINEL
+
+    clins = root.findall("odm:ClinicalData", ns)
+    assert len(clins) == 2
+    c1_ann = clins[0].find("odm:Annotations/odm:Annotation", ns)
+    assert c1_ann is not None and c1_ann.attrib.get("ID") == "ANN.1_2"
+    c1_comment = c1_ann.find("odm:Comment", ns)
+    assert c1_comment is not None and c1_comment.text == "Benign clinical age comment"
+
+    c2_ann = clins[1].find("odm:Annotations/odm:Annotation", ns)
+    assert c2_ann is not None and c2_ann.attrib.get("ID") == "ANN.CROSS"
+    c2_comment = c2_ann.find("odm:Comment", ns)
+    assert c2_comment is not None and c2_comment.text == MASKED_SENTINEL
+
+
 def test_iter_cdisc_identifier_tokens_is_lru_cached_and_returns_tuple() -> None:
     _iter_cdisc_identifier_tokens.cache_clear()
     first = _iter_cdisc_identifier_tokens("IT.DM.PATNAME", "PATNAME")

@@ -1373,6 +1373,7 @@ class _SnowflakeSinkCoreMixin:
     _synced_sdtm_session_id: int | None
     _ensured_tables: set[str]
     _table_columns_cache: dict[str, set[str]]
+    _table_schema_cache: dict[str, dict[str, tuple[str, str | None]]]
     _seeded_target_domains: set[str]
     _stale_dm_delete_entries: list[dict[str, Any]]
     _conn: Any
@@ -1393,6 +1394,7 @@ class _SnowflakeSinkCoreMixin:
         self._synced_sdtm_session_id = None
         self._ensured_tables = set()
         self._table_columns_cache = {}
+        self._table_schema_cache = {}
         self._seeded_target_domains = set()
         self._stale_dm_delete_entries = []
         self._conn = None
@@ -1502,6 +1504,12 @@ class _SnowflakeSinkCoreMixin:
         )
         return False
 
+    def _invalidate_table_schema_cache(self, target_table: str) -> None:
+        """Evict cached DDL and column schema metadata for *target_table*."""
+        self._table_schema_cache.pop(target_table, None)
+        self._table_columns_cache.pop(target_table, None)
+        self._ensured_tables.discard(target_table)
+
     def _ensure_table_schema(
         self,
         cur: Any,
@@ -1512,42 +1520,47 @@ class _SnowflakeSinkCoreMixin:
         """Create missing Snowflake destination table or evolve variable columns and types."""
         cfg = self._cfg
         col_types = _resolve_column_types(arrow_table, columns)
-        info_schema_cols = f"{_quote_identifier(cfg.database)}.INFORMATION_SCHEMA.COLUMNS"
-        cur.execute(
-            f"SELECT COLUMN_NAME, DATA_TYPE FROM {info_schema_cols} "  # noqa: S608
-            f"WHERE TABLE_SCHEMA = '{cfg.schema}' "
-            f"AND TABLE_NAME = '{cfg.table}'"
-        )  # nosem
+        cached_schema = self._table_schema_cache.get(target_table)
+        fetched: Any = None
+        if cached_schema is not None:
+            existing_cols: dict[str, tuple[str, str | None]] = dict(cached_schema)
+        else:
+            info_schema_cols = f"{_quote_identifier(cfg.database)}.INFORMATION_SCHEMA.COLUMNS"
+            cur.execute(
+                f"SELECT COLUMN_NAME, DATA_TYPE FROM {info_schema_cols} "  # noqa: S608
+                f"WHERE TABLE_SCHEMA = '{cfg.schema}' "
+                f"AND TABLE_NAME = '{cfg.table}'"
+            )  # nosem
 
-        fetched = cur.fetchall()
-        existing_cols: dict[str, tuple[str, str | None]] = {}
-        if hasattr(fetched, "__iter__"):
-            for item in fetched:
-                raw_name: Any = None
-                raw_dtype: Any = None
-                if isinstance(item, Mapping):
-                    if "COLUMN_NAME" in item:
-                        raw_name = item["COLUMN_NAME"]
-                    elif "column_name" in item:
-                        raw_name = item["column_name"]
-                    if "DATA_TYPE" in item:
-                        raw_dtype = item["DATA_TYPE"]
-                    elif "data_type" in item:
-                        raw_dtype = item["data_type"]
-                elif isinstance(item, (tuple, list)) and item:
-                    raw_name = item[0]
-                    if len(item) >= 2:
-                        raw_dtype = item[1]
-                elif isinstance(item, str):
-                    raw_name = item
-                if raw_name is not None:
-                    name_str = str(raw_name)
-                    dtype_str = (
-                        str(raw_dtype).strip().upper()
-                        if isinstance(raw_dtype, str) and raw_dtype.strip()
-                        else None
-                    )
-                    existing_cols[name_str.lower()] = (name_str, dtype_str)
+            fetched = cur.fetchall()
+            existing_cols = {}
+            if hasattr(fetched, "__iter__"):
+                for item in fetched:
+                    raw_name: Any = None
+                    raw_dtype: Any = None
+                    if isinstance(item, Mapping):
+                        if "COLUMN_NAME" in item:
+                            raw_name = item["COLUMN_NAME"]
+                        elif "column_name" in item:
+                            raw_name = item["column_name"]
+                        if "DATA_TYPE" in item:
+                            raw_dtype = item["DATA_TYPE"]
+                        elif "data_type" in item:
+                            raw_dtype = item["data_type"]
+                    elif isinstance(item, (tuple, list)) and item:
+                        raw_name = item[0]
+                        if len(item) >= 2:
+                            raw_dtype = item[1]
+                    elif isinstance(item, str):
+                        raw_name = item
+                    if raw_name is not None:
+                        name_str = str(raw_name)
+                        dtype_str = (
+                            str(raw_dtype).strip().upper()
+                            if isinstance(raw_dtype, str) and raw_dtype.strip()
+                            else None
+                        )
+                        existing_cols[name_str.lower()] = (name_str, dtype_str)
 
         unique_cols: list[str] = []
         effective_col_types: dict[str, str] = {}
@@ -1565,55 +1578,74 @@ class _SnowflakeSinkCoreMixin:
                 ) != _canonical_snowflake_type(col_types[col]):
                     effective_col_types[first_col] = "VARCHAR"
 
-        if not existing_cols:
-            col_defs = ", ".join(
-                f"{_quote_identifier(col.upper())} {effective_col_types[col]}"
-                for col in unique_cols
-            )
-            cur.execute(f"CREATE TABLE IF NOT EXISTS {target_table} ({col_defs})")  # nosem
-            self._ensured_tables.add(target_table)
-            if not isinstance(fetched, NonCallableMock):
-                self._table_columns_cache[target_table] = {c.upper() for c in unique_cols}
-            return
-
-        for col in unique_cols:
-            col_lower = col.lower()
-            if col_lower not in existing_cols:
-                continue
-            actual_name, existing_dtype = existing_cols[col_lower]
-            if _should_widen_to_varchar(
-                existing_dtype,
-                effective_col_types[col],
-                is_null_col=_is_null_arrow_column(arrow_table, col),
-            ):
-                safe_existing = (
-                    actual_name if _IDENTIFIER_PATTERN.match(actual_name) else col.upper()
+        try:
+            if not existing_cols:
+                col_defs = ", ".join(
+                    f"{_quote_identifier(col.upper())} {effective_col_types[col]}"
+                    for col in unique_cols
                 )
-                quoted_existing = _quote_identifier(safe_existing)
-                quoted_target = _quote_identifier(col.upper())
-                quoted_swap = _quote_identifier(f"{col.upper()}__IMEDNET_TMP")
-                cur.execute(f"ALTER TABLE {target_table} ADD COLUMN {quoted_swap} VARCHAR")  # nosem
-                cur.execute(
-                    f"UPDATE {target_table} SET {quoted_swap} = TO_VARCHAR({quoted_existing})"  # noqa: S608
-                )  # nosem
-                cur.execute(f"ALTER TABLE {target_table} DROP COLUMN {quoted_existing}")  # nosem
-                cur.execute(
-                    f"ALTER TABLE {target_table} RENAME COLUMN {quoted_swap} TO {quoted_target}"
-                )  # nosem
+                cur.execute(f"CREATE TABLE IF NOT EXISTS {target_table} ({col_defs})")  # nosem
+                self._ensured_tables.add(target_table)
+                if not isinstance(fetched, NonCallableMock):
+                    self._table_columns_cache[target_table] = {c.upper() for c in unique_cols}
+                    self._table_schema_cache[target_table] = {
+                        c.lower(): (c.upper(), effective_col_types[c].strip().upper())
+                        for c in unique_cols
+                    }
+                return
 
-        missing_cols = [col for col in unique_cols if col.lower() not in existing_cols]
-        if missing_cols:
-            add_defs = ", ".join(
-                f"{_quote_identifier(col.upper())} {effective_col_types[col]}"
-                for col in missing_cols
-            )
-            cur.execute(f"ALTER TABLE {target_table} ADD COLUMN {add_defs}")  # nosem
+            for col in unique_cols:
+                col_lower = col.lower()
+                if col_lower not in existing_cols:
+                    continue
+                actual_name, existing_dtype = existing_cols[col_lower]
+                if _should_widen_to_varchar(
+                    existing_dtype,
+                    effective_col_types[col],
+                    is_null_col=_is_null_arrow_column(arrow_table, col),
+                ):
+                    safe_existing = (
+                        actual_name if _IDENTIFIER_PATTERN.match(actual_name) else col.upper()
+                    )
+                    quoted_existing = _quote_identifier(safe_existing)
+                    quoted_target = _quote_identifier(col.upper())
+                    quoted_swap = _quote_identifier(f"{col.upper()}__IMEDNET_TMP")
+                    cur.execute(
+                        f"ALTER TABLE {target_table} ADD COLUMN {quoted_swap} VARCHAR"
+                    )  # nosem
+                    cur.execute(
+                        f"UPDATE {target_table} SET {quoted_swap} = TO_VARCHAR({quoted_existing})"  # noqa: S608
+                    )  # nosem
+                    cur.execute(
+                        f"ALTER TABLE {target_table} DROP COLUMN {quoted_existing}"
+                    )  # nosem
+                    cur.execute(
+                        f"ALTER TABLE {target_table} RENAME COLUMN {quoted_swap} TO {quoted_target}"
+                    )  # nosem
+                    existing_cols[col_lower] = (col.upper(), "VARCHAR")
+
+            missing_cols = [col for col in unique_cols if col.lower() not in existing_cols]
+            if missing_cols:
+                add_defs = ", ".join(
+                    f"{_quote_identifier(col.upper())} {effective_col_types[col]}"
+                    for col in missing_cols
+                )
+                cur.execute(f"ALTER TABLE {target_table} ADD COLUMN {add_defs}")  # nosem
+                for col in missing_cols:
+                    existing_cols[col.lower()] = (
+                        col.upper(),
+                        effective_col_types[col].strip().upper(),
+                    )
+        except Exception:
+            self._invalidate_table_schema_cache(target_table)
+            raise
+
         self._ensured_tables.add(target_table)
         if not isinstance(fetched, NonCallableMock):
-            merged_upper = {name.upper() for name, _ in existing_cols.values()} | {
-                c.upper() for c in unique_cols
+            self._table_schema_cache[target_table] = dict(existing_cols)
+            self._table_columns_cache[target_table] = {
+                name.upper() for name, _ in existing_cols.values()
             }
-            self._table_columns_cache[target_table] = merged_upper
 
     def _get_mapper(
         self,
@@ -1937,139 +1969,145 @@ class _SnowflakeSinkCoreMixin:
                 f"{_quote_identifier(cfg.schema)}."
                 f"{_quote_identifier(cfg.table)}"
             )
-            self._ensure_table_schema(cur, target_table, arrow_table, merge_columns)
+            try:
+                self._ensure_table_schema(cur, target_table, arrow_table, merge_columns)
 
-            if self.config.idempotent:
-                staging_table = (
-                    f"{_quote_identifier(cfg.database)}."
-                    f"{_quote_identifier(cfg.schema)}."
-                    f"{_quote_identifier(f'{cfg.table}__imednet_stage')}"
-                )
-                cur.execute(
-                    f"CREATE OR REPLACE TEMPORARY TABLE {staging_table} LIKE {target_table}"
-                )  # nosem
-                cur.execute(
-                    f"COPY INTO {staging_table} "
-                    f"FROM '{stage_path}' "
-                    f"FILE_FORMAT = (TYPE = PARQUET) "
-                    f"MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE "
-                    f"FORCE = TRUE"
-                )  # nosem
-                insert_cols = ", ".join(_quote_identifier(col.upper()) for col in merge_columns)
-                insert_vals = ", ".join(
-                    f"source.{_quote_identifier(col.upper())}" for col in merge_columns
-                )
-                deleted_col = next(
-                    (c for c in ("deleted", "DELETED") if c in merge_columns),
-                    None,
-                )
-                merge_partitions = (
-                    _resolve_sdtm_domain_merge_partitions(
-                        arrow_table,
-                        merge_columns,
-                        sdtm_domain=cfg.sdtm_domain,
+                if self.config.idempotent:
+                    staging_table = (
+                        f"{_quote_identifier(cfg.database)}."
+                        f"{_quote_identifier(cfg.schema)}."
+                        f"{_quote_identifier(f'{cfg.table}__imednet_stage')}"
                     )
-                    if cfg.as_sdtm
-                    else [
-                        (
-                            None,
-                            _resolve_merge_keys(
-                                merge_columns,
-                                as_sdtm=False,
-                                naming_convention=cfg.naming_convention,
-                            ),
+                    cur.execute(
+                        f"CREATE OR REPLACE TEMPORARY TABLE {staging_table} LIKE {target_table}"
+                    )  # nosem
+                    cur.execute(
+                        f"COPY INTO {staging_table} "
+                        f"FROM '{stage_path}' "
+                        f"FILE_FORMAT = (TYPE = PARQUET) "
+                        f"MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE "
+                        f"FORCE = TRUE"
+                    )  # nosem
+                    insert_cols = ", ".join(_quote_identifier(col.upper()) for col in merge_columns)
+                    insert_vals = ", ".join(
+                        f"source.{_quote_identifier(col.upper())}" for col in merge_columns
+                    )
+                    deleted_col = next(
+                        (c for c in ("deleted", "DELETED") if c in merge_columns),
+                        None,
+                    )
+                    merge_partitions = (
+                        _resolve_sdtm_domain_merge_partitions(
+                            arrow_table,
+                            merge_columns,
+                            sdtm_domain=cfg.sdtm_domain,
                         )
-                    ]
-                )
-                for domain_filter, merge_keys in merge_partitions:
-                    non_key_cols = [col for col in merge_columns if col not in merge_keys]
-                    if non_key_cols:
-                        update_clause = ", ".join(
-                            f"target.{_quote_identifier(col.upper())} = "
-                            f"source.{_quote_identifier(col.upper())}"
-                            for col in non_key_cols
-                        )
-                    else:
-                        first_key = _quote_identifier(merge_keys[0].upper())
-                        update_clause = f"target.{first_key} = source.{first_key}"
-
-                    if not cfg.as_sdtm and cfg.naming_convention in (None, "snake_case"):
-                        partition_expr = "study_key, record_id"
-                        order_expr = (
-                            "ORDER BY date_modified DESC NULLS LAST"
-                            if "date_modified" in merge_columns
-                            else "ORDER BY record_id"
-                        )
-                        on_expr = (
-                            "target.study_key = source.study_key "
-                            "AND target.record_id = source.record_id"
-                        )
-                    else:
-                        partition_expr = ", ".join(_quote_identifier(k.upper()) for k in merge_keys)
-                        modified_col = next(
+                        if cfg.as_sdtm
+                        else [
                             (
-                                c
-                                for c in ("date_modified", "dateModified", "DATE_MODIFIED")
-                                if c in merge_columns
-                            ),
-                            None,
-                        )
-                        order_expr = (
-                            f"ORDER BY {_quote_identifier(modified_col.upper())} DESC NULLS LAST"
-                            if modified_col is not None
-                            else f"ORDER BY {_quote_identifier(merge_keys[-1].upper())}"
-                        )
-                        on_expr = " AND ".join(
-                            f"target.{_quote_identifier(k.upper())} = "
-                            f"source.{_quote_identifier(k.upper())}"
-                            for k in merge_keys
-                        )
-                    if cfg.hard_delete and deleted_col is not None:
-                        quoted_del = _quote_identifier(deleted_col.upper())
-                        matched_clause = (
-                            f"WHEN MATCHED AND COALESCE(source.{quoted_del}, FALSE) = TRUE THEN DELETE "  # noqa: S608
-                            f"WHEN MATCHED THEN UPDATE SET {update_clause} "
-                            f"WHEN NOT MATCHED AND COALESCE(source.{quoted_del}, FALSE) = FALSE "
-                            f"THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
-                        )
-                    else:
-                        matched_clause = (
-                            f"WHEN MATCHED THEN UPDATE SET {update_clause} "  # noqa: S608
-                            f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
-                        )
-                    if domain_filter is None:
-                        cur.execute(
-                            f"MERGE INTO {target_table} AS target "  # noqa: S608
-                            f"USING ("
-                            f"SELECT * FROM {staging_table} "
-                            f"QUALIFY ROW_NUMBER() OVER ("
-                            f"PARTITION BY {partition_expr} {order_expr}"
-                            f") = 1"
-                            f") AS source "
-                            f"ON {on_expr} "
-                            f"{matched_clause}"
-                        )  # nosem
-                    else:
-                        cur.execute(
-                            f"MERGE INTO {target_table} AS target "  # noqa: S608
-                            f"USING ("
-                            f'SELECT * FROM {staging_table} WHERE "DOMAIN" = %s '
-                            f"QUALIFY ROW_NUMBER() OVER ("
-                            f"PARTITION BY {partition_expr} {order_expr}"
-                            f") = 1"
-                            f") AS source "
-                            f"ON {on_expr} "
-                            f"{matched_clause}",
-                            [domain_filter],
-                        )  # nosem
-            else:
-                cur.execute(
-                    f"COPY INTO {target_table} "
-                    f"FROM '{stage_path}' "
-                    f"FILE_FORMAT = (TYPE = PARQUET) "
-                    f"MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE "
-                    f"FORCE = TRUE"
-                )  # nosem
+                                None,
+                                _resolve_merge_keys(
+                                    merge_columns,
+                                    as_sdtm=False,
+                                    naming_convention=cfg.naming_convention,
+                                ),
+                            )
+                        ]
+                    )
+                    for domain_filter, merge_keys in merge_partitions:
+                        non_key_cols = [col for col in merge_columns if col not in merge_keys]
+                        if non_key_cols:
+                            update_clause = ", ".join(
+                                f"target.{_quote_identifier(col.upper())} = "
+                                f"source.{_quote_identifier(col.upper())}"
+                                for col in non_key_cols
+                            )
+                        else:
+                            first_key = _quote_identifier(merge_keys[0].upper())
+                            update_clause = f"target.{first_key} = source.{first_key}"
+
+                        if not cfg.as_sdtm and cfg.naming_convention in (None, "snake_case"):
+                            partition_expr = "study_key, record_id"
+                            order_expr = (
+                                "ORDER BY date_modified DESC NULLS LAST"
+                                if "date_modified" in merge_columns
+                                else "ORDER BY record_id"
+                            )
+                            on_expr = (
+                                "target.study_key = source.study_key "
+                                "AND target.record_id = source.record_id"
+                            )
+                        else:
+                            partition_expr = ", ".join(
+                                _quote_identifier(k.upper()) for k in merge_keys
+                            )
+                            modified_col = next(
+                                (
+                                    c
+                                    for c in ("date_modified", "dateModified", "DATE_MODIFIED")
+                                    if c in merge_columns
+                                ),
+                                None,
+                            )
+                            order_expr = (
+                                f"ORDER BY {_quote_identifier(modified_col.upper())} DESC NULLS LAST"
+                                if modified_col is not None
+                                else f"ORDER BY {_quote_identifier(merge_keys[-1].upper())}"
+                            )
+                            on_expr = " AND ".join(
+                                f"target.{_quote_identifier(k.upper())} = "
+                                f"source.{_quote_identifier(k.upper())}"
+                                for k in merge_keys
+                            )
+                        if cfg.hard_delete and deleted_col is not None:
+                            quoted_del = _quote_identifier(deleted_col.upper())
+                            matched_clause = (
+                                f"WHEN MATCHED AND COALESCE(source.{quoted_del}, FALSE) = TRUE THEN DELETE "  # noqa: S608
+                                f"WHEN MATCHED THEN UPDATE SET {update_clause} "
+                                f"WHEN NOT MATCHED AND COALESCE(source.{quoted_del}, FALSE) = FALSE "
+                                f"THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
+                            )
+                        else:
+                            matched_clause = (
+                                f"WHEN MATCHED THEN UPDATE SET {update_clause} "  # noqa: S608
+                                f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
+                            )
+                        if domain_filter is None:
+                            cur.execute(
+                                f"MERGE INTO {target_table} AS target "  # noqa: S608
+                                f"USING ("
+                                f"SELECT * FROM {staging_table} "
+                                f"QUALIFY ROW_NUMBER() OVER ("
+                                f"PARTITION BY {partition_expr} {order_expr}"
+                                f") = 1"
+                                f") AS source "
+                                f"ON {on_expr} "
+                                f"{matched_clause}"
+                            )  # nosem
+                        else:
+                            cur.execute(
+                                f"MERGE INTO {target_table} AS target "  # noqa: S608
+                                f"USING ("
+                                f'SELECT * FROM {staging_table} WHERE "DOMAIN" = %s '
+                                f"QUALIFY ROW_NUMBER() OVER ("
+                                f"PARTITION BY {partition_expr} {order_expr}"
+                                f") = 1"
+                                f") AS source "
+                                f"ON {on_expr} "
+                                f"{matched_clause}",
+                                [domain_filter],
+                            )  # nosem
+                else:
+                    cur.execute(
+                        f"COPY INTO {target_table} "
+                        f"FROM '{stage_path}' "
+                        f"FILE_FORMAT = (TYPE = PARQUET) "
+                        f"MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE "
+                        f"FORCE = TRUE"
+                    )  # nosem
+            except Exception:
+                self._invalidate_table_schema_cache(target_table)
+                raise
             rows_loaded = getattr(arrow_table, "num_rows", active_record_count)
             if not isinstance(rows_loaded, int):
                 rows_loaded = active_record_count
@@ -2459,6 +2497,9 @@ class _SnowflakeSinkCoreMixin:
 
     def _close_sync(self) -> None:
         """Close the Snowflake connection and clean up temporary staging files."""
+        self._table_schema_cache.clear()
+        self._table_columns_cache.clear()
+        self._ensured_tables.clear()
         if self._conn is not None:
             try:
                 self._conn.close()

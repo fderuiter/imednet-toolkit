@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from typing import Any
 
 import pytest
 from defusedxml.common import DefusedXmlException
@@ -2737,3 +2738,441 @@ def test_dataset_json_dmy_invalid_dates_and_masked_values_widen_to_string() -> N
     assert rows_by_subj["SUBJ-02"][col_idx["BAD_DATE_DMY"]] == "05-03-2026"
     assert rows_by_subj["SUBJ-02"][col_idx["BAD_DTM_DMY"]] == "05-15-2026 10:00:00"
     assert rows_by_subj["SUBJ-02"][col_idx["BRTHDAT"]] == MASKED_SENTINEL
+
+
+def _build_multi_container_odm_helpers() -> tuple[DataDictionary, Any, Any, Any, Any]:
+    """Return shared DataDictionary and AdminData/Audit/Signature/Annotation factories."""
+    from imednet.datadict import (
+        OdmAdminData,
+        OdmAnnotation,
+        OdmAuditRecord,
+        OdmLocation,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmUser,
+    )
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="STUDY.SCOPE"),
+        forms=[
+            DictForm(
+                formId=1,
+                formKey="DM",
+                formName="Demographics",
+                formType="Subject",
+                variables=[
+                    DictVar(
+                        variableName="AGE",
+                        variableType="Integer",
+                        label="Age",
+                        sequence=1,
+                        extraAttributes={"itemOID": "IT.DM.AGE"},
+                    ),
+                    DictVar(
+                        variableName="SEX",
+                        variableType="Text",
+                        label="Sex",
+                        sequence=2,
+                        extraAttributes={"itemOID": "IT.DM.SEX"},
+                    ),
+                ],
+            )
+        ],
+    )
+    admin = OdmAdminData(
+        studyOID="STUDY.SCOPE",
+        users=[OdmUser(oid="USR.PI", loginName="pi")],
+        locations=[OdmLocation(oid="LOC.01", name="Site 01")],
+        signatureDefs=[
+            OdmSignatureDef(
+                oid="SIGDEF.1",
+                methodology="Electronic",
+                meaning="Approval",
+                legalReason="21 CFR Part 11 attestation",
+            )
+        ],
+    )
+
+    def make_ar(ar_id: str, reason: str) -> OdmAuditRecord:
+        return OdmAuditRecord(
+            id=ar_id,
+            userOID="USR.PI",
+            locationOID="LOC.01",
+            dateTimeStamp="2026-01-10T08:00:00Z",
+            reasonForChange=reason,
+        )
+
+    def make_sig(sig_id: str, ts: str = "2026-01-10T08:05:00Z") -> OdmSignature:
+        return OdmSignature(
+            id=sig_id,
+            userOID="USR.PI",
+            locationOID="LOC.01",
+            signatureOID="SIGDEF.1",
+            dateTimeStamp=ts,
+        )
+
+    def make_ann(ann_id: str, comment: str, seq_num: int = 1) -> OdmAnnotation:
+        return OdmAnnotation(id=ann_id, seqNum=seq_num, comment=comment)
+
+    return dd, admin, make_ar, make_sig, make_ann
+
+
+def test_odm_multi_mdv_colliding_pool_ids_resolve_per_container_and_stream() -> None:
+    """Multi-MDV ClinicalData containers with colliding pool IDs resolve locally in batch and stream modes."""
+    from defusedxml import ElementTree as DefusedET
+
+    from imednet.datadict import (
+        OdmClinicalData,
+        OdmFormData,
+        OdmMetaDataVersion,
+        OdmStudyEventData,
+        OdmSubjectData,
+    )
+    from imednet.datadict.emit import ODM_NS
+
+    dd, admin, make_ar, make_sig, make_ann = _build_multi_container_odm_helpers()
+
+    def _make_clin(mdv_oid: str, subj_key: str, age_val: str, label: str) -> OdmClinicalData:
+        return OdmClinicalData(
+            studyOID="STUDY.SCOPE",
+            metaDataVersionOID=mdv_oid,
+            subjects=[
+                OdmSubjectData(
+                    subjectKey=subj_key,
+                    signatureID="SIG.1",
+                    studyEvents=[
+                        OdmStudyEventData(
+                            studyEventOID="SE.BASE",
+                            signatureID="SIG.1",
+                            forms=[
+                                OdmFormData(
+                                    formOID="FORM.DM",
+                                    signatureID="SIG.1",
+                                    itemGroups=[
+                                        OdmItemGroupData(
+                                            itemGroupOID="IG.DM",
+                                            signatureID="SIG.1",
+                                            items=[
+                                                OdmItemData(
+                                                    itemOID="IT.DM.AGE",
+                                                    value=age_val,
+                                                    auditRecordID="AR.1",
+                                                    signatureID="SIG.1",
+                                                    annotationID="ANN.1",
+                                                )
+                                            ],
+                                        )
+                                    ],
+                                )
+                            ],
+                        )
+                    ],
+                )
+            ],
+            auditRecords=[make_ar("AR.1", f"Audit {label}")],
+            signatures=[make_sig("SIG.1")],
+            annotations=[make_ann("ANN.1", f"Comment {label}")],
+        )
+
+    archive = OdmArchive(
+        dataDictionary=dd,
+        metadata_versions=[
+            OdmMetaDataVersion(oid="MDV.001", name="Version 1", dataDictionary=dd),
+            OdmMetaDataVersion(oid="MDV.002", name="Version 2", dataDictionary=dd),
+        ],
+        adminData=[admin],
+        clinicalData=[
+            _make_clin("MDV.001", "SUBJ-1", "30", "MDV1"),
+            _make_clin("MDV.002", "SUBJ-2", "40", "MDV2"),
+        ],
+    )
+
+    def _assert_scoped_xml(xml_text: str) -> None:
+        assert validate_odm_xml(xml_text) == []
+        root = DefusedET.fromstring(xml_text)
+        ns = {"odm": ODM_NS}
+        clins = root.findall("odm:ClinicalData", ns)
+        assert len(clins) == 2
+
+        for clin_el, expected_ar, expected_sig, expected_ann in [
+            (clins[0], "AR.1", "SIG.1", "ANN.1"),
+            (clins[1], "AR.1_2", "SIG.1_2", "ANN.1_2"),
+        ]:
+            subj_el = clin_el.find("odm:SubjectData", ns)
+            assert subj_el is not None
+            assert subj_el.attrib.get("SignatureID") == expected_sig
+            se_el = subj_el.find("odm:StudyEventData", ns)
+            assert se_el is not None
+            assert se_el.attrib.get("SignatureID") == expected_sig
+            form_el = se_el.find("odm:FormData", ns)
+            assert form_el is not None
+            assert form_el.attrib.get("SignatureID") == expected_sig
+            ig_el = form_el.find("odm:ItemGroupData", ns)
+            assert ig_el is not None
+            assert ig_el.attrib.get("SignatureID") == expected_sig
+            item_el = ig_el.find("odm:ItemData", ns)
+            assert item_el is not None
+            assert item_el.attrib.get("AuditRecordID") == expected_ar
+            assert item_el.attrib.get("SignatureID") == expected_sig
+            assert item_el.attrib.get("AnnotationID") == expected_ann
+
+            pool_ar = clin_el.find("odm:AuditRecords/odm:AuditRecord", ns)
+            pool_sig = clin_el.find("odm:Signatures/odm:Signature", ns)
+            pool_ann = clin_el.find("odm:Annotations/odm:Annotation", ns)
+            assert pool_ar is not None and pool_ar.attrib.get("ID") == expected_ar
+            assert pool_sig is not None and pool_sig.attrib.get("ID") == expected_sig
+            assert pool_ann is not None and pool_ann.attrib.get("ID") == expected_ann
+
+    batch_xml = to_odm_xml(archive, validate_xsd=True)
+    _assert_scoped_xml(batch_xml)
+
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(
+        archive,
+        stream_buf,
+        subject_stream=iter(archive.clinical_data[0].subjects),
+        validate_xsd=True,
+    )
+    _assert_scoped_xml(stream_buf.getvalue())
+
+
+def test_odm_combined_reference_and_clinical_colliding_pool_ids() -> None:
+    """Combined ReferenceData and ClinicalData with colliding pool IDs resolve strictly to own pools."""
+    from defusedxml import ElementTree as DefusedET
+
+    from imednet.datadict import (
+        OdmClinicalData,
+        OdmFormData,
+        OdmStudyEventData,
+        OdmSubjectData,
+    )
+    from imednet.datadict.emit import ODM_NS
+
+    dd, admin, make_ar, make_sig, make_ann = _build_multi_container_odm_helpers()
+
+    ref = OdmReferenceData(
+        studyOID="STUDY.SCOPE",
+        metaDataVersionOID="MDV.001",
+        itemGroups=[
+            OdmItemGroupData(
+                itemGroupOID="IG.REF",
+                signatureID="SIG.1",
+                items=[
+                    OdmItemData(
+                        itemOID="IT.DM.AGE",
+                        value="25",
+                        auditRecordID="AR.1",
+                        signatureID="SIG.1",
+                        annotationID="ANN.1",
+                    )
+                ],
+            )
+        ],
+        auditRecords=[make_ar("AR.1", "Ref audit")],
+        signatures=[make_sig("SIG.1")],
+        annotations=[make_ann("ANN.1", "Ref comment")],
+    )
+    clin = OdmClinicalData(
+        studyOID="STUDY.SCOPE",
+        metaDataVersionOID="MDV.001",
+        subjects=[
+            OdmSubjectData(
+                subjectKey="SUBJ-1",
+                signatureID="SIG.1",
+                studyEvents=[
+                    OdmStudyEventData(
+                        studyEventOID="SE.BASE",
+                        forms=[
+                            OdmFormData(
+                                formOID="FORM.DM",
+                                itemGroups=[
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.DM",
+                                        items=[
+                                            OdmItemData(
+                                                itemOID="IT.DM.AGE",
+                                                value="31",
+                                                auditRecordID="AR.1",
+                                                signatureID="SIG.1",
+                                                annotationID="ANN.1",
+                                            )
+                                        ],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+        auditRecords=[make_ar("AR.1", "Clin audit")],
+        signatures=[make_sig("SIG.1")],
+        annotations=[make_ann("ANN.1", "Clin comment")],
+    )
+
+    archive = OdmArchive(
+        dataDictionary=dd,
+        adminData=[admin],
+        referenceData=[ref],
+        clinicalData=[clin],
+    )
+    xml_text = to_odm_xml(archive, validate_xsd=True)
+    assert validate_odm_xml(xml_text) == []
+
+    root = DefusedET.fromstring(xml_text)
+    ns = {"odm": ODM_NS}
+
+    ref_el = root.find("odm:ReferenceData", ns)
+    assert ref_el is not None
+    ref_ig = ref_el.find("odm:ItemGroupData", ns)
+    assert ref_ig is not None and ref_ig.attrib.get("SignatureID") == "SIG.1"
+    ref_item = ref_ig.find("odm:ItemData", ns)
+    assert ref_item is not None
+    assert ref_item.attrib.get("AuditRecordID") == "AR.1"
+    assert ref_item.attrib.get("SignatureID") == "SIG.1"
+    assert ref_item.attrib.get("AnnotationID") == "ANN.1"
+
+    clin_el = root.find("odm:ClinicalData", ns)
+    assert clin_el is not None
+    clin_subj = clin_el.find("odm:SubjectData", ns)
+    assert clin_subj is not None and clin_subj.attrib.get("SignatureID") == "SIG.1_2"
+    clin_item = clin_el.find(".//odm:ItemData", ns)
+    assert clin_item is not None
+    assert clin_item.attrib.get("AuditRecordID") == "AR.1_2"
+    assert clin_item.attrib.get("SignatureID") == "SIG.1_2"
+    assert clin_item.attrib.get("AnnotationID") == "ANN.1_2"
+
+
+def test_odm_inline_id_collisions_and_unambiguous_cross_container_idref() -> None:
+    """Inline IDs resolve local-first per container while valid cross-container raw IDREFs still work."""
+    from defusedxml import ElementTree as DefusedET
+
+    from imednet.datadict import (
+        OdmClinicalData,
+        OdmFormData,
+        OdmMetaDataVersion,
+        OdmStudyEventData,
+        OdmSubjectData,
+    )
+    from imednet.datadict.emit import ODM_NS
+
+    dd, admin, make_ar, make_sig, make_ann = _build_multi_container_odm_helpers()
+
+    clin1 = OdmClinicalData(
+        studyOID="STUDY.SCOPE",
+        metaDataVersionOID="MDV.001",
+        subjects=[
+            OdmSubjectData(
+                subjectKey="SUBJ-1",
+                studyEvents=[
+                    OdmStudyEventData(
+                        studyEventOID="SE.BASE",
+                        forms=[
+                            OdmFormData(
+                                formOID="FORM.DM",
+                                auditRecord=make_ar("AR.INL", "Inline AR 1"),
+                                signature=make_sig("SIG.INL"),
+                                annotations=[make_ann("ANN.INL", "Inline Ann 1")],
+                                itemGroups=[
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.DM",
+                                        items=[
+                                            OdmItemData(
+                                                itemOID="IT.DM.AGE",
+                                                value="30",
+                                                auditRecordID="AR.INL",
+                                                signature=make_sig("SIG.POOL"),
+                                                signatureID="SIG.POOL",
+                                                annotationID="ANN.INL",
+                                            ),
+                                            OdmItemData(
+                                                itemOID="IT.DM.SEX",
+                                                value="F",
+                                                signatureID="SIG.POOL",
+                                            ),
+                                        ],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+        auditRecords=[make_ar("AR.SHARED", "Shared pool audit")],
+        signatures=[make_sig("SIG.POOL")],
+    )
+    clin2 = OdmClinicalData(
+        studyOID="STUDY.SCOPE",
+        metaDataVersionOID="MDV.002",
+        subjects=[
+            OdmSubjectData(
+                subjectKey="SUBJ-2",
+                studyEvents=[
+                    OdmStudyEventData(
+                        studyEventOID="SE.BASE",
+                        forms=[
+                            OdmFormData(
+                                formOID="FORM.DM",
+                                auditRecord=make_ar("AR.INL", "Inline AR 2"),
+                                signature=make_sig("SIG.INL"),
+                                annotations=[make_ann("ANN.INL", "Inline Ann 2")],
+                                itemGroups=[
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.DM",
+                                        items=[
+                                            OdmItemData(
+                                                itemOID="IT.DM.AGE",
+                                                value="41",
+                                                auditRecordID="AR.INL",
+                                                signatureID="SIG.INL",
+                                                annotationID="ANN.INL",
+                                            ),
+                                            OdmItemData(
+                                                itemOID="IT.DM.SEX",
+                                                value="M",
+                                                auditRecordID="AR.SHARED",
+                                            ),
+                                        ],
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+
+    archive = OdmArchive(
+        dataDictionary=dd,
+        metadata_versions=[
+            OdmMetaDataVersion(oid="MDV.001", name="Version 1", dataDictionary=dd),
+            OdmMetaDataVersion(oid="MDV.002", name="Version 2", dataDictionary=dd),
+        ],
+        adminData=[admin],
+        clinicalData=[clin1, clin2],
+    )
+    xml_text = to_odm_xml(archive, validate_xsd=True)
+    assert validate_odm_xml(xml_text) == []
+
+    root = DefusedET.fromstring(xml_text)
+    ns = {"odm": ODM_NS}
+    clins = root.findall("odm:ClinicalData", ns)
+    assert len(clins) == 2
+
+    c1_items = clins[0].findall(".//odm:ItemData", ns)
+    assert c1_items[0].attrib.get("AuditRecordID") == "AR.INL"
+    # Inline Signature on ItemData collides with pool SIG.POOL -> local-first resolves to SIG.POOL_2
+    assert c1_items[0].attrib.get("SignatureID") == "SIG.POOL_2"
+    assert c1_items[0].attrib.get("AnnotationID") == "ANN.INL"
+    # Sibling ItemData still resolves SIG.POOL to the container pool SIG.POOL
+    assert c1_items[1].attrib.get("SignatureID") == "SIG.POOL"
+
+    c2_items = clins[1].findall(".//odm:ItemData", ns)
+    # Colliding inline IDs in MDV.002 resolve to MDV.002's own _2 inline elements
+    assert c2_items[0].attrib.get("AuditRecordID") == "AR.INL_2"
+    assert c2_items[0].attrib.get("SignatureID") == "SIG.INL_2"
+    assert c2_items[0].attrib.get("AnnotationID") == "ANN.INL_2"
+    # Unambiguous cross-container reference resolves to MDV.001's AR.SHARED pool element
+    assert c2_items[1].attrib.get("AuditRecordID") == "AR.SHARED"
