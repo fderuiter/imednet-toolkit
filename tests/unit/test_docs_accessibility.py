@@ -2321,7 +2321,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                     timeout=3000,
                 )
 
-                # Missing navigator.clipboard API fallback check
+                # Missing navigator.clipboard API fallback check: execCommand fallback succeeds
                 idx_page.evaluate(
                     """() => {
                         Object.defineProperty(navigator, 'clipboard', {
@@ -2332,11 +2332,39 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
                 idx_page.locator("#tab-auditor").click()
                 idx_page.locator("#aud-copy-btn").click()
-                missing_clip_badge = idx_page.evaluate(
+                missing_clip_fallback_badge = idx_page.evaluate(
                     "document.getElementById('aud-metric-badge').textContent"
                 )
-                assert "Copy JSON failed" in missing_clip_badge
-                assert "Clipboard unavailable" in missing_clip_badge
+                assert "Copy JSON succeeded" in missing_clip_fallback_badge
+                assert "Copied to clipboard" in missing_clip_fallback_badge
+                idx_page.wait_for_function(
+                    "() => document.getElementById('aud-copy-btn').textContent === 'Copy JSON'",
+                    timeout=3500,
+                )
+
+                # Missing navigator.clipboard API + failing execCommand check
+                idx_page.evaluate(
+                    """() => {
+                        window.__origExecCommand = document.execCommand;
+                        document.execCommand = () => false;
+                    }"""
+                )
+                try:
+                    idx_page.locator("#aud-copy-btn").click()
+                    missing_clip_badge = idx_page.evaluate(
+                        "document.getElementById('aud-metric-badge').textContent"
+                    )
+                    assert "Copy JSON failed" in missing_clip_badge
+                    assert "Clipboard unavailable" in missing_clip_badge
+                finally:
+                    idx_page.evaluate(
+                        """() => {
+                            if (window.__origExecCommand !== undefined) {
+                                document.execCommand = window.__origExecCommand;
+                                delete window.__origExecCommand;
+                            }
+                        }"""
+                    )
 
                 # 4e-2. WCAG 2.2 SC 2.5.3 Label in Name: synced aria-label across all 7 copy buttons
                 #       during success, failure (rejected & missing clipboard), rapid repeat clicks, and reset.

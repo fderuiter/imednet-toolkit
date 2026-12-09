@@ -1,9 +1,12 @@
 name: Release
 
 on:
-  push:
-    branches:
-      - main
+  workflow_call:
+    inputs:
+      paths_released:
+        description: "JSON array of workspace paths released by release-please (e.g., [\"packages/core\"])"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       packages:
@@ -27,9 +30,9 @@ jobs:
     if: |
       (github.repository == 'fderuiter/imednet-toolkit' || !github.event.repository.fork) && (
         (
-          github.event_name == 'push' &&
+          github.event_name != 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' &&
-          startsWith(github.event.head_commit.message, 'chore: release main')
+          inputs.paths_released != ''
         ) ||
         (
           github.event_name == 'workflow_dispatch' && (
@@ -54,7 +57,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Python
@@ -66,6 +68,7 @@ jobs:
         id: determine-packages
         env:
           DISPATCH_PACKAGES: ${{ inputs.packages }}
+          PATHS_RELEASED: ${{ inputs.paths_released }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
@@ -91,8 +94,8 @@ jobs:
                 ;;
             esac
           elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]]; then
-            echo "Processing release commit on main"
-            PACKAGES=$(python3 scripts/release_plan.py --base-ref HEAD~1 --head-ref HEAD)
+            echo "Processing release-please workflow_call paths_released"
+            PACKAGES=$(python3 scripts/release_plan.py --paths-released "${PATHS_RELEASED:-}")
           elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
             PACKAGES=$(python3 - <<'PY'
           import json
@@ -153,6 +156,41 @@ jobs:
           echo "Test packages: $TEST_PACKAGES"
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
           echo "test_packages=$TEST_PACKAGES" >> "$GITHUB_OUTPUT"
+
+      - name: Verify GitHub Releases Exist
+        id: verify-releases
+        if: steps.determine-packages.outputs.packages != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES_JSON: ${{ steps.determine-packages.outputs.packages }}
+        run: |
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          if (( ${#RELEASE_PACKAGES[@]} == 0 )); then
+            echo "No release packages resolved from plan output." >&2
+            exit 1
+          fi
+          for pkg in "${RELEASE_PACKAGES[@]}"; do
+            case "$pkg" in
+              core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
+              *)
+                echo "Unexpected release package: $pkg" >&2
+                exit 1
+                ;;
+            esac
+            release_tag=$(python3 - "$pkg" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          pkg = sys.argv[1]
+          data = tomllib.loads(Path("packages", pkg, "pyproject.toml").read_text(encoding="utf-8"))
+          print(f"{data['project']['name']}-v{data['project']['version']}")
+          PY
+            )
+            if ! gh release view "$release_tag" --json tagName --repo "$GITHUB_REPOSITORY" > /dev/null; then
+              echo "Expected GitHub Release $release_tag to exist before publishing." >&2
+              exit 1
+            fi
+            echo "Confirmed GitHub Release exists: $release_tag"
+          done
 
   # ------------------------------------------------------------------
   # JOB 2: BUILD PACKAGES (Clean environment without cache)
@@ -595,8 +633,6 @@ jobs:
             echo "No release packages resolved from plan output." >&2
             exit 1
           fi
-          max_attempts="${RELEASE_WAIT_ATTEMPTS:-12}"
-          poll_interval="${RELEASE_WAIT_SECONDS:-10}"
           for pkg in "${RELEASE_PACKAGES[@]}"; do
             case "$pkg" in
               core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
@@ -618,20 +654,8 @@ jobs:
           print(f"{data['project']['name']}-v{data['project']['version']}")
           PY
             )
-            release_json=""
-            release_ready=0
-            for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-              if release_json=$(gh release view "$release_tag" --json assets --repo "$GITHUB_REPOSITORY" 2>/dev/null); then
-                release_ready=1
-                break
-              fi
-              if (( attempt < max_attempts )); then
-                echo "Waiting for GitHub Release $release_tag (attempt $attempt/$max_attempts)..."
-                sleep "$poll_interval"
-              fi
-            done
-            if (( release_ready == 0 )); then
-              echo "Timed out waiting for GitHub Release $release_tag after $max_attempts attempts." >&2
+            if ! release_json=$(gh release view "$release_tag" --json assets --repo "$GITHUB_REPOSITORY"); then
+              echo "Expected GitHub Release $release_tag to exist." >&2
               exit 1
             fi
             has_checksums=$(jq -r 'any(.assets[]?; .name == "SHA256SUMS")' <<< "$release_json")

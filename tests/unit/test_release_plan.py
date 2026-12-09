@@ -12,7 +12,9 @@ from scripts.release_plan import (
     load_manifest_at_ref,
     main,
     plan_release_packages,
+    plan_release_packages_from_paths,
     resolve_release_packages_from_git,
+    resolve_release_packages_from_paths,
     validate_git_ref,
 )
 
@@ -476,3 +478,97 @@ def test_cli_root_commit_shallow_failure_and_malformed_json(
     )
     with pytest.raises(RuntimeError, match="fetch-depth >= 2"):
         resolve_release_packages_from_git(shallow_dir)
+
+
+@pytest.mark.parametrize(
+    "paths_released,expected",
+    [
+        ([], []),
+        (["packages/core"], ["core"]),
+        (
+            ["packages/providers-airflow", "./packages/core/", r"packages\plugins-tui"],
+            ["core", "plugins-tui", "providers-airflow"],
+        ),
+        (
+            ["packages/plugins-workflows", "packages/plugins-workflows"],
+            ["plugins-workflows"],
+        ),
+        (
+            [
+                "packages/plugins-tui",
+                "packages/plugins-sinks",
+                "packages/plugins-workflows",
+                "packages/providers-airflow",
+                "packages/core",
+            ],
+            ACTIVE_WORKSPACE_PACKAGES,
+        ),
+    ],
+)
+def test_plan_release_packages_from_paths_resolves_deterministically(
+    paths_released: list[str],
+    expected: list[str],
+) -> None:
+    assert plan_release_packages_from_paths(paths_released, ACTIVE_WORKSPACE_PACKAGES) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_paths",
+    [
+        ["packages/unknown"],
+        ["packages/plugins-streamlit"],
+        ["."],
+        [""],
+        ["packages/core/subdir"],
+        ["../packages/core"],
+        ["packages/.."],
+        ["core"],
+    ],
+)
+def test_plan_release_packages_from_paths_rejects_invalid_or_unknown_paths(
+    bad_paths: list[str],
+) -> None:
+    with pytest.raises(ValueError, match="Invalid or unknown released package path"):
+        plan_release_packages_from_paths(bad_paths, ACTIVE_WORKSPACE_PACKAGES)
+
+
+def test_resolve_release_packages_from_paths_and_cli(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert resolve_release_packages_from_paths(
+        '["packages/plugins-tui","packages/core"]', ROOT
+    ) == [
+        "core",
+        "plugins-tui",
+    ]
+    assert resolve_release_packages_from_paths("[]", ROOT) == []
+
+    for bad_json, match in (
+        ("", "JSON array"),
+        ("   ", "JSON array"),
+        ("{not-json", "Invalid JSON"),
+        ('{"packages/core": "1.0.0"}', "Expected JSON array"),
+        ("[123]", "must be strings"),
+        ('["packages/does-not-exist"]', "Invalid or unknown released package path"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            resolve_release_packages_from_paths(bad_json, ROOT)
+
+    rc = main(["--repo-root", str(ROOT), "--paths-released", '["packages/plugins-sinks"]'])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out.strip()) == ["plugins-sinks"]
+
+    cli_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "release_plan.py"),
+            "--repo-root",
+            str(ROOT),
+            "--paths-released",
+            '["packages/providers-airflow", "packages/core"]',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(cli_proc.stdout.strip()) == ["core", "providers-airflow"]

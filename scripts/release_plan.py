@@ -211,10 +211,60 @@ def resolve_release_packages_from_git(
     return plan_release_packages(base_manifest, head_manifest, active_packages)
 
 
+def plan_release_packages_from_paths(
+    paths_released: Sequence[str],
+    active_packages: Sequence[str],
+) -> list[str]:
+    """Map released workspace paths (e.g. 'packages/core') to active workspace packages."""
+    active_set = set(active_packages)
+    selected: set[str] = set()
+    for raw_path in paths_released:
+        if not isinstance(raw_path, str):
+            raise ValueError("paths_released entries must be strings.")
+        normalized = _normalize_manifest_key(raw_path)
+        if not normalized or "\x00" in normalized or ".." in normalized.split("/"):
+            raise ValueError(f"Invalid or unknown released package path: {raw_path!r}")
+        pkg_dir = _extract_package_dir(normalized)
+        if pkg_dir is None or pkg_dir not in active_set:
+            raise ValueError(f"Invalid or unknown released package path: {raw_path!r}")
+        selected.add(pkg_dir)
+
+    return [pkg for pkg in active_packages if pkg in selected]
+
+
+def resolve_release_packages_from_paths(
+    paths_released_json: str,
+    repo_root: Path,
+) -> list[str]:
+    """Parse a release-please paths_released JSON array and resolve active workspace packages."""
+    cleaned = paths_released_json.strip()
+    if not cleaned:
+        raise ValueError("paths_released must be a JSON array of workspace package paths.")
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in paths_released: {exc}") from exc
+
+    if not isinstance(parsed, list):
+        raise ValueError(f"Expected JSON array in paths_released, got {type(parsed).__name__}.")
+
+    active_packages = discover_active_packages(repo_root)
+    return plan_release_packages_from_paths(parsed, active_packages)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint printing a JSON array of version-bumped workspace packages."""
+    """CLI entrypoint printing a JSON array of release-impacted workspace packages."""
     parser = argparse.ArgumentParser(
-        description="Select workspace packages with bumped versions in .release-please-manifest.json."
+        description=(
+            "Select workspace packages from release-please paths_released "
+            "or .release-please-manifest.json diffs."
+        )
+    )
+    parser.add_argument(
+        "--paths-released",
+        default=None,
+        help="JSON array of released workspace paths from release-please (e.g. '[\"packages/core\"]').",
     )
     parser.add_argument(
         "--base-ref",
@@ -239,12 +289,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    packages = resolve_release_packages_from_git(
-        repo_root=args.repo_root.resolve(),
-        base_ref=args.base_ref,
-        head_ref=args.head_ref,
-        manifest_path=args.manifest_path,
-    )
+    repo_root = args.repo_root.resolve()
+    if args.paths_released is not None:
+        packages = resolve_release_packages_from_paths(
+            paths_released_json=args.paths_released,
+            repo_root=repo_root,
+        )
+    else:
+        packages = resolve_release_packages_from_git(
+            repo_root=repo_root,
+            base_ref=args.base_ref,
+            head_ref=args.head_ref,
+            manifest_path=args.manifest_path,
+        )
     print(json.dumps(packages))
     return 0
 

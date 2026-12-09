@@ -1598,7 +1598,20 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
             f"{ctx} missing explicit job name"
         )
         assert isinstance(job.get("permissions"), dict), f"{ctx} missing job permissions"
-        _assert_job_timeout_minutes(ctx, job, min_minutes=1, max_minutes=60)
+        if "uses" in job:
+            uses = str(job["uses"])
+            assert uses.startswith("./.github/workflows/") or sha_action_re.match(uses), (
+                f"{ctx} reusable workflow must be local or SHA-pinned: {uses}"
+            )
+            assert "timeout-minutes" not in job, (
+                f"{ctx} reusable workflow caller job must not set timeout-minutes"
+            )
+            if uses.startswith("./.github/workflows/"):
+                assert (ROOT / uses.removeprefix("./")).is_file(), (
+                    f"{ctx} references missing local workflow: {uses}"
+                )
+        else:
+            _assert_job_timeout_minutes(ctx, job, min_minutes=1, max_minutes=60)
         if wf_name == "main.yml" and job_id == "scorecard":
             assert job.get("if") == "github.event_name != 'pull_request'"
         job_if = " ".join(str(job.get("if", "")).split())
@@ -1702,6 +1715,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 max_minutes=45,
             )
             for job_id, job in wf["jobs"].items()
+            if "uses" not in job
         }
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)

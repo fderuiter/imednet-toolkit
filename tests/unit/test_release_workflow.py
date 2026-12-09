@@ -51,10 +51,13 @@ def determine_packages_script(release_workflow: dict) -> str:
 
 
 def test_release_workflow_triggers_and_concurrency(release_workflow: dict) -> None:
-    """Verify release.yml triggers only on main pushes plus workflow_dispatch with workflow-wide concurrency."""
+    """Verify release.yml triggers only on workflow_call and workflow_dispatch with workflow-wide concurrency."""
     on_cfg = release_workflow["on"]
-    assert on_cfg["push"]["branches"] == ["main"]
-    assert "tags" not in on_cfg["push"]
+    assert "push" not in on_cfg
+    assert "workflow_call" in on_cfg
+    paths_input = on_cfg["workflow_call"]["inputs"]["paths_released"]
+    assert paths_input["required"] == "true"
+    assert paths_input["type"] == "string"
     assert "workflow_dispatch" in on_cfg
 
     concurrency = release_workflow.get("concurrency")
@@ -93,17 +96,19 @@ def _eval_release_plan_if(
     repository: str = "fderuiter/imednet-toolkit",
     is_fork: bool = False,
     ref: str = "refs/heads/main",
-    event_name: str = "push",
-    head_commit_message: str = "",
+    event_name: str = "workflow_call",
+    paths_released: str = '["packages/core"]',
 ) -> bool:
     """Evaluate the boolean guard in release.yml jobs.plan.if against simulated event contexts."""
     repo_ok = repository == "fderuiter/imednet-toolkit" or not is_fork
     assert "github.repository == 'fderuiter/imednet-toolkit'" in expr
     assert "!github.event.repository.fork" in expr
-    assert "github.event_name == 'push'" in expr
+    assert "github.event_name != 'workflow_dispatch'" in expr
     assert "github.event_name == 'workflow_dispatch'" in expr
     assert "github.ref == 'refs/heads/main'" in expr
-    assert "startsWith(github.event.head_commit.message, 'chore: release main')" in expr
+    assert "inputs.paths_released != ''" in expr
+    assert "chore: release main" not in expr
+    assert "head_commit.message" not in expr
     tag_prefixes = (
         "refs/tags/imednet-v",
         "refs/tags/imednet-workflows-v",
@@ -116,43 +121,71 @@ def _eval_release_plan_if(
         assert f"startsWith(github.ref, '{prefix}')" in expr
 
     is_release_tag = any(ref.startswith(prefix) for prefix in tag_prefixes)
-    is_allowed_push = (
-        event_name == "push"
-        and ref == "refs/heads/main"
-        and head_commit_message.startswith("chore: release main")
+    is_allowed_workflow_call = (
+        event_name != "workflow_dispatch" and ref == "refs/heads/main" and paths_released != ""
     )
     is_allowed_dispatch = event_name == "workflow_dispatch" and (
         ref == "refs/heads/main" or is_release_tag
     )
-    return repo_ok and (is_allowed_push or is_allowed_dispatch)
+    return repo_ok and (is_allowed_workflow_call or is_allowed_dispatch)
 
 
-def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflow: dict) -> None:
-    """Verify plan.if allows main release pushes and workflow_dispatch on main/release tags only."""
+def test_release_plan_guard_restricts_workflow_call_and_workflow_dispatch(
+    release_workflow: dict,
+) -> None:
+    """Verify plan.if allows workflow_call on main with paths_released and workflow_dispatch on main/release tags."""
     plan_if = " ".join(str(release_workflow["jobs"]["plan"]["if"]).split())
+    # In GitHub Actions, workflow_call from release-please.yml inherits caller event_name ('push')
     assert _eval_release_plan_if(
-        plan_if, ref="refs/heads/main", event_name="push", head_commit_message="chore: release main"
+        plan_if,
+        ref="refs/heads/main",
+        event_name="push",
+        paths_released='["packages/core"]',
+    )
+    assert _eval_release_plan_if(
+        plan_if,
+        ref="refs/heads/main",
+        event_name="workflow_call",
+        paths_released='["packages/core","packages/plugins-tui"]',
     )
     assert not _eval_release_plan_if(
-        plan_if, ref="refs/heads/main", event_name="push", head_commit_message="feat: add endpoint"
-    )
-    assert not _eval_release_plan_if(plan_if, ref="refs/tags/imednet-tui-v1.0.0", event_name="push")
-    assert not _eval_release_plan_if(plan_if, ref="refs/tags/v1.2.0", event_name="push")
-    assert _eval_release_plan_if(
-        plan_if, ref="refs/heads/main", event_name="workflow_dispatch", head_commit_message=""
-    )
-    assert _eval_release_plan_if(
-        plan_if, ref="refs/tags/imednet-v1.2.0", event_name="workflow_dispatch"
-    )
-    assert _eval_release_plan_if(
-        plan_if, ref="refs/tags/imednet-tui-v1.0.0", event_name="workflow_dispatch"
-    )
-    assert _eval_release_plan_if(plan_if, ref="refs/tags/v1.2.0", event_name="workflow_dispatch")
-    assert not _eval_release_plan_if(
-        plan_if, ref="refs/heads/feature-branch", event_name="workflow_dispatch"
+        plan_if,
+        ref="refs/heads/main",
+        event_name="push",
+        paths_released="",
     )
     assert not _eval_release_plan_if(
-        plan_if, ref="refs/tags/not-a-release", event_name="workflow_dispatch"
+        plan_if,
+        ref="refs/tags/imednet-tui-v1.0.0",
+        event_name="push",
+        paths_released='["packages/plugins-tui"]',
+    )
+    assert not _eval_release_plan_if(
+        plan_if,
+        ref="refs/tags/v1.2.0",
+        event_name="workflow_call",
+        paths_released='["packages/core"]',
+    )
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/heads/main", event_name="workflow_dispatch", paths_released=""
+    )
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/tags/imednet-v1.2.0", event_name="workflow_dispatch", paths_released=""
+    )
+    assert _eval_release_plan_if(
+        plan_if,
+        ref="refs/tags/imednet-tui-v1.0.0",
+        event_name="workflow_dispatch",
+        paths_released="",
+    )
+    assert _eval_release_plan_if(
+        plan_if, ref="refs/tags/v1.2.0", event_name="workflow_dispatch", paths_released=""
+    )
+    assert not _eval_release_plan_if(
+        plan_if, ref="refs/heads/feature-branch", event_name="workflow_dispatch", paths_released=""
+    )
+    assert not _eval_release_plan_if(
+        plan_if, ref="refs/tags/not-a-release", event_name="workflow_dispatch", paths_released=""
     )
     assert not _eval_release_plan_if(
         plan_if,
@@ -160,91 +193,16 @@ def test_release_plan_guard_restricts_push_and_workflow_dispatch(release_workflo
         is_fork=True,
         ref="refs/tags/imednet-v1.2.0",
         event_name="workflow_dispatch",
+        paths_released="",
     )
     assert not _eval_release_plan_if(
         plan_if,
         repository="fork-owner/imednet-toolkit",
         is_fork=True,
         ref="refs/heads/main",
-        event_name="push",
-        head_commit_message="chore: release main",
+        event_name="workflow_call",
+        paths_released='["packages/core"]',
     )
-
-
-def _create_release_commit_repo(
-    tmp_path: Path,
-    base_manifest: dict[str, str],
-    head_manifest: dict[str, str],
-    *,
-    base_lockfile: str = "version = 1\n",
-    head_lockfile: str = "version = 2\n",
-    extra_head_files: dict[str, str] | None = None,
-    active_packages: tuple[str, ...] = (
-        "core",
-        "plugins-sinks",
-        "plugins-tui",
-        "plugins-workflows",
-        "providers-airflow",
-    ),
-) -> Path:
-    repo_dir = tmp_path / "release_repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    real_git = shutil.which("git") or "/usr/bin/git"
-
-    scripts_dir = repo_dir / "scripts"
-    scripts_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "scripts" / "release_plan.py", scripts_dir / "release_plan.py")
-
-    for pkg_dir in active_packages:
-        pkg_toml = repo_dir / "packages" / pkg_dir / "pyproject.toml"
-        pkg_toml.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", pkg_toml)
-
-    subprocess.run([real_git, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(
-        [real_git, "config", "user.email", "release-test@example.com"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [real_git, "config", "user.name", "release-test"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-
-    (repo_dir / ".release-please-manifest.json").write_text(
-        json.dumps(base_manifest, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (repo_dir / "uv.lock").write_text(base_lockfile, encoding="utf-8")
-    subprocess.run([real_git, "add", "."], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(
-        [real_git, "commit", "-m", "chore: baseline before release"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-
-    (repo_dir / ".release-please-manifest.json").write_text(
-        json.dumps(head_manifest, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (repo_dir / "uv.lock").write_text(head_lockfile, encoding="utf-8")
-    for rel_path, file_content in (extra_head_files or {}).items():
-        target = repo_dir / rel_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(file_content, encoding="utf-8")
-
-    subprocess.run([real_git, "add", "."], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(
-        [real_git, "commit", "--allow-empty", "-m", "chore: release main"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-    return repo_dir
 
 
 def _run_determine_packages(
@@ -252,6 +210,9 @@ def _run_determine_packages(
     github_ref: str,
     tmp_path: Path,
     cwd: Path | None = None,
+    *,
+    paths_released: str | None = None,
+    event_name: str | None = None,
 ) -> list[str]:
     output_file = tmp_path / "github_output"
     output_file.write_text("", encoding="utf-8")
@@ -263,6 +224,10 @@ def _run_determine_packages(
         "GITHUB_REF": github_ref,
         "GITHUB_OUTPUT": str(output_file),
     }
+    if paths_released is not None:
+        env["PATHS_RELEASED"] = paths_released
+    if event_name is not None:
+        env["GITHUB_EVENT_NAME"] = event_name
 
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script],
@@ -313,166 +278,195 @@ def test_tag_and_fallback_package_resolution(
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
-@pytest.mark.parametrize(
-    "head_lockfile,extra_head_files",
-    [
-        ("version = 2\n", None),
-        ("version = 2\n", {"docs/index.md": "# Docs\n"}),
-        ("version = 2\n", {"README.md": "# Readme\n"}),
-        ("version = 1\n", {"packages/core/src/imednet/client.py": "# unbumped edit\n"}),
-    ],
-)
-def test_main_branch_empty_manifest_diff_emits_empty_array(
+def test_main_branch_empty_paths_released_emits_empty_array(
     determine_packages_script: str,
     tmp_path: Path,
-    head_lockfile: str,
-    extra_head_files: dict[str, str] | None,
 ) -> None:
-    """Verify refs/heads/main emits [] when zero manifest versions change instead of 5-package fallback."""
-    baseline_manifest = {
-        "packages/core": "1.2.0",
-        "packages/providers-airflow": "1.2.0",
-        "packages/plugins-workflows": "1.2.0",
-        "packages/plugins-sinks": "1.1.0",
-        "packages/plugins-tui": "1.0.0",
-    }
-    repo_dir = _create_release_commit_repo(
-        tmp_path,
-        base_manifest=baseline_manifest,
-        head_manifest=dict(baseline_manifest),
-        head_lockfile=head_lockfile,
-        extra_head_files=extra_head_files,
-    )
+    """Verify refs/heads/main emits [] when paths_released is an empty JSON array."""
     packages = _run_determine_packages(
         determine_packages_script,
         "refs/heads/main",
         tmp_path,
-        cwd=repo_dir,
+        cwd=ROOT,
+        paths_released="[]",
+        event_name="push",
     )
     assert packages == []
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
 @pytest.mark.parametrize(
-    "base_manifest,head_manifest,expected_packages",
+    "paths_released,expected_packages",
     [
+        ('["packages/core"]', ["core"]),
+        ('["packages/plugins-tui"]', ["plugins-tui"]),
         (
-            {
-                "packages/core": "0.10.0",
-                "packages/providers-airflow": "0.7.0",
-                "packages/plugins-workflows": "0.7.0",
-                "packages/plugins-sinks": "0.2.0",
-            },
-            {
-                "packages/core": "0.10.1",
-                "packages/providers-airflow": "0.7.0",
-                "packages/plugins-workflows": "0.7.0",
-                "packages/plugins-sinks": "0.2.0",
-            },
-            ["core"],
-        ),
-        (
-            {
-                "packages/core": "1.2.0",
-                "packages/providers-airflow": "1.2.0",
-                "packages/plugins-workflows": "1.2.0",
-                "packages/plugins-sinks": "1.1.0",
-                "packages/plugins-tui": "1.0.0",
-            },
-            {
-                "packages/core": "1.2.0",
-                "packages/providers-airflow": "1.2.0",
-                "packages/plugins-workflows": "1.2.0",
-                "packages/plugins-sinks": "1.1.0",
-                "packages/plugins-tui": "1.0.1",
-            },
-            ["plugins-tui"],
-        ),
-        (
-            {
-                "packages/core": "0.10.1",
-                "packages/providers-airflow": "0.7.0",
-                "packages/plugins-workflows": "0.7.0",
-                "packages/plugins-sinks": "0.2.0",
-            },
-            {
-                "packages/core": "0.11.0",
-                "packages/providers-airflow": "0.8.0",
-                "packages/plugins-workflows": "0.8.0",
-                "packages/plugins-sinks": "0.2.0",
-            },
+            '["packages/providers-airflow", "packages/core", "packages/plugins-workflows"]',
             ["core", "plugins-workflows", "providers-airflow"],
         ),
         (
-            {
-                "packages/core": "1.1.0",
-                "packages/providers-airflow": "1.1.0",
-                "packages/plugins-workflows": "1.1.0",
-                "packages/plugins-sinks": "1.0.1",
-            },
-            {
-                "packages/core": "1.2.0",
-                "packages/providers-airflow": "1.2.0",
-                "packages/plugins-workflows": "1.2.0",
-                "packages/plugins-sinks": "1.1.0",
-                "packages/plugins-tui": "0.1.0",
-            },
+            '["packages/plugins-tui", "packages/plugins-sinks", "packages/plugins-workflows", '
+            '"packages/providers-airflow", "packages/core"]',
             ["core", "plugins-sinks", "plugins-tui", "plugins-workflows", "providers-airflow"],
-        ),
-        (
-            {
-                "packages/core": "0.9.0",
-                "packages/providers-airflow": "0.7.0",
-                "packages/plugins-workflows": "0.7.0",
-                "packages/plugins-sinks": "0.2.0",
-                "packages/plugins-streamlit": "0.3.0",
-            },
-            {
-                "packages/core": "0.9.1",
-                "packages/providers-airflow": "0.7.0",
-                "packages/plugins-workflows": "0.7.0",
-                "packages/plugins-sinks": "0.2.0",
-                "packages/plugins-streamlit": "0.3.1",
-            },
-            ["core"],
         ),
     ],
 )
-def test_main_branch_manifest_diff_selects_only_bumped_active_packages(
+def test_main_branch_workflow_call_maps_paths_released_to_active_packages(
     determine_packages_script: str,
     tmp_path: Path,
-    base_manifest: dict[str, str],
-    head_manifest: dict[str, str],
+    paths_released: str,
     expected_packages: list[str],
 ) -> None:
-    """Verify refs/heads/main selects only bumped active packages across .release-please-manifest.json and uv.lock commits."""
-    repo_dir = _create_release_commit_repo(
-        tmp_path,
-        base_manifest=base_manifest,
-        head_manifest=head_manifest,
-        base_lockfile="version = 1\nrevision = 1\n",
-        head_lockfile="version = 1\nrevision = 2\n",
-    )
+    """Verify refs/heads/main maps workflow_call paths_released directly to active workspace packages."""
     packages = _run_determine_packages(
         determine_packages_script,
         "refs/heads/main",
         tmp_path,
-        cwd=repo_dir,
+        cwd=ROOT,
+        paths_released=paths_released,
+        event_name="push",
     )
     assert packages == expected_packages
 
 
-def test_release_workflow_checkout_depth_and_skip_conditions(release_workflow: dict) -> None:
-    """Verify plan checkout keeps fetch-depth: 2 and build/publish skip when packages == '[]'."""
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+@pytest.mark.parametrize(
+    "invalid_paths_released",
+    [
+        "",
+        "{invalid-json",
+        '["packages/unknown"]',
+        '["packages/plugins-streamlit"]',
+        '["."]',
+    ],
+)
+def test_main_branch_workflow_call_rejects_invalid_paths_released(
+    determine_packages_script: str,
+    tmp_path: Path,
+    invalid_paths_released: str,
+) -> None:
+    """Verify invalid or unknown paths_released values fail closed in plan."""
+    output_file = tmp_path / "github_output"
+    output_file.write_text("", encoding="utf-8")
+    python_bin_dir = str(Path(sys.executable).resolve().parent)
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", determine_packages_script],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{python_bin_dir}:{os.environ.get('PATH', '')}",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "push",
+            "PATHS_RELEASED": invalid_paths_released,
+            "GITHUB_OUTPUT": str(output_file),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+
+
+def test_release_workflow_checkout_and_skip_conditions(release_workflow: dict) -> None:
+    """Verify plan checkout uses persist-credentials: false, has verify-releases gate, and build/publish skip on []."""
     plan_steps = release_workflow["jobs"]["plan"]["steps"]
     checkout_step = next(
         s for s in plan_steps if str(s.get("uses", "")).startswith("actions/checkout@")
     )
-    assert checkout_step["with"]["fetch-depth"] == "2"
     assert checkout_step["with"]["persist-credentials"] == "false"
+    assert "fetch-depth" not in checkout_step["with"]
+
+    step_ids = [s.get("id") for s in plan_steps]
+    assert step_ids.index("determine-packages") < step_ids.index("verify-releases")
+    verify_step = next(s for s in plan_steps if s.get("id") == "verify-releases")
+    assert verify_step["if"] == "steps.determine-packages.outputs.packages != '[]'"
+    assert verify_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PACKAGES_JSON": "${{ steps.determine-packages.outputs.packages }}",
+    }
 
     assert release_workflow["jobs"]["build"]["if"] == "needs.plan.outputs.packages != '[]'"
     assert release_workflow["jobs"]["publish"]["if"] == "needs.plan.outputs.packages != '[]'"
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are required for pre-publish release existence verification",
+)
+def test_plan_verify_github_releases_exist_blocks_publish_when_missing(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify plan checks all planned GitHub Releases exist before downstream build/publish can start."""
+    plan_steps = release_workflow["jobs"]["plan"]["steps"]
+    verify_step = next(s for s in plan_steps if s.get("id") == "verify-releases")
+
+    core_ver = tomllib.loads(
+        (ROOT / "packages" / "core" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    tui_ver = tomllib.loads(
+        (ROOT / "packages" / "plugins-tui" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    core_tag = f"imednet-v{core_ver}"
+    tui_tag = f"imednet-tui-v{tui_ver}"
+
+    bin_dir = tmp_path / "gh_bin"
+    bin_dir.mkdir()
+    checked_tags_file = tmp_path / "checked_tags.jsonl"
+    stub_gh = bin_dir / "gh"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    with open({str(checked_tags_file)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(tag) + "\\n")
+    if os.environ.get("MISSING_TAG") == tag:
+        sys.exit(1)
+    if tag in {{{core_tag!r}, {tui_tag!r}}}:
+        print(json.dumps({{"tagName": tag}}))
+        sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GH_TOKEN": "ephemeral-token",
+        "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+        "PACKAGES_JSON": '["core", "plugins-tui"]',
+    }
+
+    ok = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_step["run"]],
+        cwd=ROOT,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"Confirmed GitHub Release exists: {core_tag}" in ok.stdout
+    assert f"Confirmed GitHub Release exists: {tui_tag}" in ok.stdout
+    checked = [
+        json.loads(line) for line in checked_tags_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert checked == [core_tag, tui_tag]
+
+    # Missing release fails plan immediately so publish cannot start
+    missing = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_step["run"]],
+        cwd=ROOT,
+        env={**base_env, "MISSING_TAG": tui_tag},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode != 0
+    assert tui_tag in missing.stderr
 
 
 def test_fallback_package_list_matches_workspace() -> None:
@@ -546,6 +540,27 @@ def test_release_please_permissions_and_app_token_scoping(
     assert checkout_step["with"]["persist-credentials"] == "false"
     assert checkout_step["with"]["fetch-depth"] == "0"
     assert checkout_step["with"]["ref"] == "release-please--branches--main"
+
+    assert job["outputs"] == {
+        "releases_created": "${{ steps.release.outputs.releases_created }}",
+        "paths_released": "${{ steps.release.outputs.paths_released }}",
+    }
+
+    release_job = release_please_workflow["jobs"]["release"]
+    assert release_job["needs"] == "release-please"
+    assert release_job["if"] == "${{ needs.release-please.outputs.releases_created == 'true' }}"
+    assert release_job["uses"] == "./.github/workflows/release.yml"
+    assert release_job["with"] == {
+        "paths_released": "${{ needs.release-please.outputs.paths_released }}"
+    }
+    assert release_job["permissions"] == {
+        "contents": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    assert "secrets" not in release_job
+    assert "app-token" not in str(job["outputs"])
+    assert "app-token" not in str(release_job)
 
 
 def test_release_please_setup_uv_matches_main_workflow(
@@ -1170,10 +1185,13 @@ def test_release_checksum_persistence_retentions_and_github_release_upload(
     )
     assert tampered.returncode != 0
 
-    # Verify post-publish release-assets polls for GitHub Releases and uploads SHA256SUMS
+    # Verify post-publish release-assets checks GitHub Releases directly (no polling loop) and uploads SHA256SUMS
     attach_step = next(
         s for s in jobs["release-assets"]["steps"] if "gh release upload" in s.get("run", "")
     )
+    assert "RELEASE_WAIT_ATTEMPTS" not in attach_step["run"]
+    assert "RELEASE_WAIT_SECONDS" not in attach_step["run"]
+    assert "sleep " not in attach_step["run"]
     asset_dir = tmp_path / "assets_run"
     for pkg_dir in ("core", "plugins-tui"):
         target = asset_dir / "packages" / pkg_dir / "pyproject.toml"
@@ -1209,12 +1227,7 @@ if args[:2] == ["release", "view"]:
     counts_path.write_text(json.dumps(counts), encoding="utf-8")
     if os.environ.get("STUB_FAIL_TUI") == "1" and tag == {tui_tag!r}:
         sys.exit(1)
-    if tag == {tui_tag!r}:
-        if counts[tag] >= 2:
-            print(json.dumps({{"assets": []}}))
-            sys.exit(0)
-        sys.exit(1)
-    if tag in {{{core_tag!r}, "v9.9.9"}}:
+    if tag in {{{core_tag!r}, {tui_tag!r}, "v9.9.9"}}:
         print(json.dumps({{"assets": []}}))
         sys.exit(0)
     sys.exit(1)
@@ -1238,8 +1251,6 @@ sys.exit(1)
         "GITHUB_REF": "refs/tags/v9.9.9",
         "RUNNER_TEMP": str(runner_temp),
         "PACKAGES_JSON": '["core", "plugins-tui"]',
-        "RELEASE_WAIT_ATTEMPTS": "3",
-        "RELEASE_WAIT_SECONDS": "0",
     }
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
@@ -1256,16 +1267,16 @@ sys.exit(1)
     assert uploaded_tags == [core_tag, tui_tag, "v9.9.9"]
     assert all("--clobber" not in call for call in logged_calls)
     view_counts = json.loads(view_counts_file.read_text(encoding="utf-8"))
-    assert view_counts[tui_tag] == 2
+    assert view_counts[core_tag] == 1
+    assert view_counts[tui_tag] == 1
 
-    # Missing GitHub Release after bounded retry window must fail non-zero instead of skipping
+    # Missing GitHub Release must fail immediately on first check without polling
     view_counts_file.unlink()
     missing_res = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
         cwd=asset_dir,
         env={
             **base_asset_env,
-            "RELEASE_WAIT_ATTEMPTS": "2",
             "STUB_FAIL_TUI": "1",
         },
         capture_output=True,
@@ -1275,7 +1286,7 @@ sys.exit(1)
     assert missing_res.returncode != 0
     assert tui_tag in missing_res.stderr
     failed_view_counts = json.loads(view_counts_file.read_text(encoding="utf-8"))
-    assert failed_view_counts[tui_tag] == 2
+    assert failed_view_counts[tui_tag] == 1
 
 
 def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_upload(
@@ -1371,7 +1382,10 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
 
     plan_steps = release_workflow["jobs"]["plan"]["steps"]
     determine_step = next(s for s in plan_steps if s.get("id") == "determine-packages")
-    assert determine_step["env"] == {"DISPATCH_PACKAGES": "${{ inputs.packages }}"}
+    assert determine_step["env"] == {
+        "DISPATCH_PACKAGES": "${{ inputs.packages }}",
+        "PATHS_RELEASED": "${{ inputs.paths_released }}",
+    }
 
     def run_dispatch(dispatch_packages: str) -> subprocess.CompletedProcess[str]:
         out_file = tmp_path / "dispatch_output"
