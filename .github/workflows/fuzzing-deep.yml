@@ -24,40 +24,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.12"
-
-      - name: Restore Workspace Dependencies
-        id: cache-uv
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-cache-${{ runner.os }}-py3.12-
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: "false"
-
-      - name: Install Dependencies
-        run: |
-          uv sync --locked --all-packages --all-extras
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Prune uv Cache
-        if: github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
-        run: uv cache prune --ci
-
-      - name: Save Workspace Dependencies
-        if: github.ref == 'refs/heads/main' && steps.cache-uv.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-cache-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Restore Fuzzing Corpus Cache
         id: restore-fuzz-corpus

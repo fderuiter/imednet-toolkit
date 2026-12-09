@@ -308,7 +308,7 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     fuzz_steps = fuzz_job["steps"]
     fuzz_runs = [s.get("run", "") for s in fuzz_steps if "run" in s]
     assert not any("pip install" in r for r in fuzz_runs)
-    assert any("uv sync --locked --all-packages --all-extras" in r for r in fuzz_runs)
+    assert any(s.get("uses") == "./.github/actions/setup-workspace" for s in fuzz_steps)
     assert any("25,000 iterations" in s.get("name", "") for s in fuzz_steps)
 
     deep = yaml.safe_load(deep_raw)
@@ -317,19 +317,21 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     deep_job = deep["jobs"]["deep-fuzzing"]
     assert deep_job["permissions"] == {"contents": "read"}
     deep_steps = deep_job["steps"]
-    deep_setup_uv = next(
-        s for s in deep_steps if str(s.get("uses", "")).startswith("astral-sh/setup-uv@")
+    assert any(s.get("uses") == "./.github/actions/setup-workspace" for s in deep_steps)
+
+    action = yaml.safe_load(
+        (ROOT / ".github/actions/setup-workspace/action.yml").read_text(encoding="utf-8")
     )
-    fuzz_setup_uv = next(
-        s for s in fuzz_steps if str(s.get("uses", "")).startswith("astral-sh/setup-uv@")
+    action_steps = action["runs"]["steps"]
+    action_setup_uv = next(
+        s for s in action_steps if str(s.get("uses", "")).startswith("astral-sh/setup-uv@")
     )
-    assert fuzz_setup_uv["uses"] == deep_setup_uv["uses"]
-    assert len(fuzz_setup_uv["uses"].split("@", 1)[1]) == 40
-    assert fuzz_setup_uv["with"]["enable-cache"] == "false"
+    assert len(action_setup_uv["uses"].split("@", 1)[1]) == 40
+    assert action_setup_uv["with"]["enable-cache"] == "false"
 
     for steps in (fuzz_steps, deep_steps):
         for step in steps:
-            if "uses" in step:
+            if "uses" in step and not str(step["uses"]).startswith("./.github/actions/"):
                 assert len(step["uses"].split("@", 1)[1]) == 40
 
         aggregate_step = next(s for s in steps if s.get("name") == "Aggregate Verification Report")
