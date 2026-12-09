@@ -13,7 +13,10 @@ import itertools
 import logging
 import types
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
-from typing import TYPE_CHECKING, Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError, create_model
@@ -272,7 +275,485 @@ def transform_records_to_dataset_json_bundle(
     )
 
 
-class RecordMapper:
+@dataclass
+class _MapperExecutionContext:
+    """Isolated per-call execution state for record mapping operations."""
+
+    active_study_key: str | None = None
+    last_variables: list[VariableModel] = field(default_factory=list)
+
+
+class _RecordMapperBase:
+    """Shared pure transformation, validation, SDTM mapping, and lookup cache helpers."""
+
+    def __init__(
+        self,
+        *,
+        loader: CachedRecordsLoader | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        mask_phi: bool = True,
+        include_deleted: bool = False,
+    ) -> None:
+        """Initialize shared mapper configuration, caches, and per-call execution state."""
+        self._loader = loader
+        self._pipeline = ChunkedRecordPipeline(chunk_size=chunk_size)
+        self.mask_phi = mask_phi
+        self._include_deleted = include_deleted
+        self._latest_context = _MapperExecutionContext()
+        self._active_context: ContextVar[_MapperExecutionContext | None] = ContextVar(
+            f"record_mapper_context_{id(self)}",
+            default=None,
+        )
+        self._enrichment_cache: dict[str, EnrichmentPipeline | None] = {}
+        self._site_map_cache: dict[str, dict[int, str]] = {}
+        self._interval_map_cache: dict[str, dict[int, str]] = {}
+        self._visit_interval_map_cache: dict[str, dict[int, tuple[int | None, str | None]]] = {}
+        self._form_key_map_cache: dict[str, dict[int, str]] = {}
+
+    def _current_context(self) -> _MapperExecutionContext:
+        """Return the active per-call context when mapping, else the latest context."""
+        active = self._active_context.get()
+        return active if active is not None else self._latest_context
+
+    @contextmanager
+    def _execution_context(self, study_key: str | None = None) -> Iterator[_MapperExecutionContext]:
+        """Scope mutable per-call mapper state to the current execution context."""
+        ctx = _MapperExecutionContext(active_study_key=study_key)
+        token = self._active_context.set(ctx)
+        try:
+            yield ctx
+        finally:
+            self._latest_context = ctx
+            self._active_context.reset(token)
+
+    @property
+    def _active_study_key(self) -> str | None:
+        return self._current_context().active_study_key
+
+    @_active_study_key.setter
+    def _active_study_key(self, value: str | None) -> None:
+        self._current_context().active_study_key = value
+
+    @property
+    def _last_variables(self) -> list[VariableModel]:
+        return self._current_context().last_variables
+
+    @_last_variables.setter
+    def _last_variables(self, value: list[VariableModel]) -> None:
+        self._current_context().last_variables = value
+
+    def _governance_sdk(self) -> Any:
+        return getattr(self, "sdk", None)
+
+    def _get_enrichment_pipeline(self, study_key: str | None = None) -> EnrichmentPipeline | None:
+        """Resolve and cache committed StudyConfiguration rules for *study_key*."""
+        sk = study_key if isinstance(study_key, str) and study_key else self._active_study_key
+        if not sk:
+            return None
+        if sk not in self._enrichment_cache:
+            with sdk_governance_context(self._governance_sdk()):
+                self._enrichment_cache[sk] = resolve_enrichment_pipeline(sk)
+        return self._enrichment_cache[sk]
+
+    def _build_record_model(
+        self, variable_keys: list[str], label_map: dict[str, str]
+    ) -> type[BaseModel]:
+        """Create a dynamic model for the record data payload."""
+        fields: dict[str, tuple[Any | None, Any]] = {}
+        for key in variable_keys:
+            fields[key] = (
+                Any | None,
+                Field(None, alias=key, description=label_map.get(key, key)),
+            )
+        return create_model("RecordData", __base__=BaseModel, **fields)  # type: ignore
+
+    @staticmethod
+    def _coerce_form_id_scalar(value: Any) -> int:
+        """Validate and coerce a scalar formId filter item to an integer."""
+        if isinstance(value, bool) or value is None:
+            raise ValueError(f"Invalid formId filter value: {value!r}")
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped and (
+                stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())
+            ):
+                return int(stripped)
+        raise ValueError(f"Invalid formId filter value: {value!r}")
+
+    @classmethod
+    def _extract_form_ids(
+        cls,
+        filters: dict[str, Any | tuple[str, Any] | list[Any]],
+    ) -> tuple[list[int] | None, dict[str, Any | tuple[str, Any] | list[Any]], list[int] | None]:
+        """Extract and coerce formId filters while preserving raw list arity for validation."""
+        cleaned = dict(filters)
+        cleaned.pop("variableNames", None)
+        cleaned.pop("variableName", None)
+
+        has_camel = "formId" in cleaned
+        has_snake = "form_id" in cleaned
+        if has_camel and has_snake:
+            raise ValueError("Duplicate filter attribute 'formId' in AND clause")
+        if not has_camel and not has_snake:
+            return None, cleaned, None
+
+        key = "formId" if has_camel else "form_id"
+        raw_form_id = cleaned[key]
+        if isinstance(raw_form_id, (list, set)):
+            items = list(raw_form_id)
+            if not items:
+                cleaned.pop(key)
+                return [], cleaned, []
+            if any(isinstance(item, tuple) for item in items):
+                if not all(isinstance(item, tuple) for item in items):
+                    raise ValueError(
+                        f"Filter list for '{key}' cannot mix operator tuples and scalar values"
+                    )
+                coerced_tuples: list[tuple[str, int]] = []
+                for item in items:
+                    if len(item) != 2:
+                        raise ValueError(
+                            f"Filter tuple for '{key}' must have exactly 2 elements (operator, value), got {len(item)}"
+                        )
+                    coerced_tuples.append((item[0], cls._coerce_form_id_scalar(item[1])))
+                cleaned[key] = coerced_tuples
+                return None, cleaned, None
+            coerced_all = [cls._coerce_form_id_scalar(item) for item in items]
+            cleaned.pop(key)
+            return list(dict.fromkeys(coerced_all)), cleaned, coerced_all
+
+        if isinstance(raw_form_id, tuple):
+            if len(raw_form_id) != 2:
+                raise ValueError(
+                    f"Filter tuple for '{key}' must have exactly 2 elements (operator, value), got {len(raw_form_id)}"
+                )
+            cleaned[key] = (raw_form_id[0], cls._coerce_form_id_scalar(raw_form_id[1]))
+            return None, cleaned, None
+
+        coerced_single = cls._coerce_form_id_scalar(raw_form_id)
+        cleaned.pop(key)
+        return [coerced_single], cleaned, [coerced_single]
+
+    @staticmethod
+    def _merge_form_record_streams(
+        fetch_fn: Any,
+        *,
+        study_key: str,
+        form_id_list: list[Any],
+        record_data_filter: str | None,
+        filters: dict[str, Any],
+        include_deleted: bool,
+    ) -> Iterator[RecordModel]:
+        """Merge per-form SDK record streams by (USUBJID, recordId) so Subjects stay grouped."""
+
+        def _iter_keyed_form(
+            form_idx: int, fid: Any
+        ) -> Iterator[tuple[str, tuple[int, int, str], int, int, RecordModel]]:
+            raw_stream = fetch_fn(
+                study_key=study_key,
+                record_data_filter=record_data_filter,
+                **filters,
+                formId=fid,
+            )
+            if isinstance(raw_stream, (list, tuple)):
+                filtered = [r for r in raw_stream if include_deleted or not is_record_deleted(r)]
+                keyed = [
+                    (*_extract_stream_usubjid_and_id(r), form_idx, seq_idx, r)
+                    for seq_idx, r in enumerate(filtered)
+                ]
+                keyed.sort(key=lambda entry: entry[:4])
+                yield from keyed
+                return
+
+            seq_idx = 0
+            for rec in raw_stream:
+                if not include_deleted and is_record_deleted(rec):
+                    continue
+                usubjid, rec_id_key = _extract_stream_usubjid_and_id(rec)
+                yield (usubjid, rec_id_key, form_idx, seq_idx, rec)
+                seq_idx += 1
+
+        merged = heapq.merge(
+            *(_iter_keyed_form(idx, fid) for idx, fid in enumerate(form_id_list)),
+            key=lambda entry: entry[:4],
+        )
+        for _, _, _, _, rec in merged:
+            yield rec
+
+    @staticmethod
+    def _resolve_loader_iter_callable(loader: Any) -> tuple[Any | None, bool]:
+        """Return (bound_iter_callable, supports_order_by_subject) for *loader*."""
+        from unittest.mock import NonCallableMock
+
+        bound_iter: Any = None
+        if isinstance(loader, NonCallableMock):
+            mock_children = getattr(loader, "_mock_children", {})
+            mock_vars = vars(loader)
+            if "iter_cached_records" in mock_children or "iter_cached_records" in mock_vars:
+                bound_iter = loader.iter_cached_records
+        else:
+            inst_vars = vars(loader) if hasattr(loader, "__dict__") else {}
+            if "iter_cached_records" in inst_vars and callable(inst_vars["iter_cached_records"]):
+                bound_iter = inst_vars["iter_cached_records"]
+            elif callable(getattr(type(loader), "iter_cached_records", None)):
+                bound_iter = loader.iter_cached_records
+
+        if not callable(bound_iter):
+            return None, False
+
+        supports_subject_order = False
+        try:
+            sig = inspect.signature(bound_iter)
+            supports_subject_order = "order_by_subject" in sig.parameters
+        except (TypeError, ValueError):
+            supports_subject_order = False
+        return bound_iter, supports_subject_order
+
+    def _filter_records(
+        self,
+        records: Iterable[RecordModel],
+        *,
+        visit_key: str | None,
+        form_ids: set[Any] | None,
+        include_deleted: bool | None = None,
+        predicate: CompiledRecordPredicate | None = None,
+    ) -> Iterator[RecordModel]:
+        """Apply visit, form, metadata, recordData, and deleted filters to cached records."""
+        effective_include_deleted = (
+            self._include_deleted if include_deleted is None else include_deleted
+        )
+        visit_id: int | None = None
+        if visit_key is not None:
+            try:
+                visit_id = int(visit_key)
+            except ValueError:
+                logger.warning(
+                    "Invalid visit_key '%s'. Should be convertible to int. Fetching all records.",
+                    visit_key,
+                )
+
+        normalized_form_ids: set[int] | None = (
+            {self._coerce_form_id_scalar(fid) for fid in form_ids} if form_ids is not None else None
+        )
+
+        for record in records:
+            if not effective_include_deleted and is_record_deleted(record):
+                continue
+            if visit_id is not None and record.visit_id != visit_id:
+                continue
+            if normalized_form_ids is not None and record.form_id not in normalized_form_ids:
+                continue
+            emitted: RecordModel = record
+            if predicate is not None:
+                matched = predicate.apply(record)
+                if matched is None:
+                    continue
+                emitted = matched
+            yield emitted
+
+    def transform_to_sdtm(
+        self,
+        records: Iterable[Any],
+        domain: str,
+        study_key: str,
+        *,
+        mask_phi: bool | None = None,
+        include_deleted: bool | None = None,
+        seq_counters: dict[str, int] | None = None,
+        record_seqs: dict[str, int] | None = None,
+        preserve_record_id: bool = False,
+    ) -> pd.DataFrame:
+        """Transform an iterable of records into a normalized SDTM domain DataFrame."""
+        effective_include_deleted = (
+            self._include_deleted if include_deleted is None else include_deleted
+        )
+        should_mask = self.mask_phi if mask_phi is None else mask_phi
+        pipeline = self._get_enrichment_pipeline(study_key)
+        return transform_records_to_sdtm(
+            records,
+            domain=domain,
+            study_key=study_key,
+            include_deleted=effective_include_deleted,
+            mask_phi=should_mask,
+            enrichment_pipeline=pipeline,
+            seq_counters=seq_counters,
+            record_seqs=record_seqs,
+            preserve_record_id=preserve_record_id,
+        )
+
+    def _combine_sdtm_frames(
+        self,
+        frames: list[pd.DataFrame],
+        *,
+        domain: str,
+        study_key: str,
+        should_mask: bool,
+        naming_convention: str | None = None,
+        preserve_record_id: bool = False,
+    ) -> pd.DataFrame:
+        canonical_conv = normalize_naming_convention(naming_convention)
+        if not frames:
+            empty_df = transform_records_to_sdtm(
+                [],
+                domain=domain,
+                study_key=study_key,
+                mask_phi=should_mask,
+                enrichment_pipeline=self._get_enrichment_pipeline(study_key),
+                preserve_record_id=preserve_record_id,
+            )
+            return self._apply_sdtm_df_naming_convention(
+                empty_df, domain=domain, naming_convention=canonical_conv
+            )
+        combined = pd.concat(frames, ignore_index=True)
+        dom_clean = resolve_sdtm_domain(domain)
+        combined = self._apply_sdtm_df_naming_convention(
+            combined, domain=domain, naming_convention=canonical_conv
+        )
+        if not combined.empty and dom_clean == "DM":
+            deduped_rows = deduplicate_sdtm_rows(combined.to_dict(orient="records"))
+            combined = pd.DataFrame(deduped_rows, columns=combined.columns)
+        combined.attrs["imednet_sdtm_redacted"] = bool(should_mask)
+        return combined
+
+    @staticmethod
+    def _apply_sdtm_df_naming_convention(
+        df: pd.DataFrame,
+        *,
+        domain: str,
+        naming_convention: str | None,
+    ) -> pd.DataFrame:
+        from imednet.spi.cdisc import normalize_sdtm_dataframe_columns
+
+        return normalize_sdtm_dataframe_columns(
+            df,
+            domain=domain,
+            naming_convention=naming_convention,
+        )
+
+    @staticmethod
+    def _project_record_whitelist(
+        records: Iterable[Any],
+        allowed_vars: set[str],
+    ) -> Iterator[Any]:
+        """Lazily project ``record_data`` dictionaries down to ``allowed_vars``."""
+        keep_visit = bool(allowed_vars & {"VISITNUM", "visit_id", "visitId", "VISIT_ID"})
+        for rec in records:
+            rec_data = getattr(rec, "record_data", None)
+            if hasattr(rec, "model_copy") and isinstance(rec_data, dict):
+                updates: dict[str, Any] = {
+                    "record_data": {k: v for k, v in rec_data.items() if k in allowed_vars}
+                }
+                if not keep_visit and hasattr(rec, "visit_id"):
+                    updates["visit_id"] = None
+                yield rec.model_copy(update=updates)
+            elif isinstance(rec, dict):
+                copied = dict(rec)
+                if isinstance(copied.get("record_data"), dict):
+                    copied["record_data"] = {
+                        k: v for k, v in copied["record_data"].items() if k in allowed_vars
+                    }
+                if not keep_visit:
+                    copied.pop("visit_id", None)
+                    copied.pop("visitId", None)
+                    copied.pop("VISITNUM", None)
+                yield copied
+            else:
+                yield rec
+
+    @staticmethod
+    def _peek_mock_sdtm_stream_order(
+        records: Iterable[Any],
+        normalizer: _SdtmNormalizer,
+        *,
+        chunk_size: int,
+    ) -> tuple[Iterable[Any], bool]:
+        """Peek up to the first chunk boundary on mock SDK streams to detect Subject order."""
+        rec_iter = iter(records)
+        peeked: list[Any] = []
+        last_usubjid: str | None = None
+        current_subj_rows = 0
+        completed_rows = 0
+
+        for idx, rec in enumerate(rec_iter):
+            peeked.append(rec)
+            prepared = normalizer.prepare_record(rec, idx)
+            if prepared is None:
+                continue
+            cur_usubjid = prepared.usubjid or ""
+            if last_usubjid is None:
+                last_usubjid = cur_usubjid
+                current_subj_rows = 1
+                continue
+            if cur_usubjid == last_usubjid:
+                current_subj_rows += 1
+                continue
+            if cur_usubjid < last_usubjid:
+                return itertools.chain(peeked, rec_iter), False
+            completed_rows += current_subj_rows
+            last_usubjid = cur_usubjid
+            current_subj_rows = 1
+            if completed_rows >= chunk_size:
+                break
+
+        return itertools.chain(peeked, rec_iter), True
+
+    @staticmethod
+    def _filter_records_by_matched_forms(
+        records: Iterable[Any],
+        matched_ids: set[int] | None,
+        matched_keys: set[str] | None,
+    ) -> Iterator[Any]:
+        """Yield records whose ``form_id`` or ``form_key`` matches the domain-filtered forms."""
+        for rec in records:
+            fid, fk = extract_record_form_ref(rec)
+            if fid is not None and matched_ids is not None:
+                if fid in matched_ids:
+                    yield rec
+                continue
+            if fk is not None and matched_keys:
+                if fk in matched_keys:
+                    yield rec
+                continue
+            if fid is None and fk is None:
+                yield rec
+
+    @staticmethod
+    def _combine_tabular_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
+        if not frames:
+            return pd.DataFrame()
+        combined = pd.concat(frames, ignore_index=True)
+        first_stamp = get_tabular_batch_stamp(frames[0])
+        if (
+            first_stamp is not None
+            and all(
+                (st := get_tabular_batch_stamp(f)) is not None
+                and st.mask_phi == first_stamp.mask_phi
+                and st.registry_snapshot == first_stamp.registry_snapshot
+                for f in frames[1:]
+            )
+            and (
+                not first_stamp.mask_phi
+                or first_stamp.registry_snapshot == global_sensitivity_registry.snapshot()
+            )
+        ):
+            common_phi = first_stamp.phi_keys.intersection(
+                *(get_tabular_batch_stamp(f).phi_keys for f in frames[1:])  # type: ignore[union-attr]
+            )
+            stamp_tabular_batch(
+                combined,
+                mask_phi=first_stamp.mask_phi,
+                phi_keys=common_phi,
+                sanitized=all(
+                    bool(get_tabular_batch_stamp(f).sanitized)  # type: ignore[union-attr]
+                    for f in frames
+                ),
+            )
+        return combined
+
+
+class RecordMapper(_RecordMapperBase):
     """Maps EDC records for a study into a pandas DataFrame.
 
     Features:
@@ -311,18 +792,13 @@ class RecordMapper:
         ``include_deleted`` controls whether voided (``deleted=True``) records
         are retained (defaults to ``False``).
         """
-        self.sdk = sdk
-        self._loader = loader
-        self._pipeline = ChunkedRecordPipeline(chunk_size=chunk_size)
-        self.mask_phi = mask_phi
-        self._include_deleted = include_deleted
-        self._last_variables: list[VariableModel] = []
-        self._active_study_key: str | None = None
-        self._enrichment_cache: dict[str, EnrichmentPipeline | None] = {}
-        self._site_map_cache: dict[str, dict[int, str]] = {}
-        self._interval_map_cache: dict[str, dict[int, str]] = {}
-        self._visit_interval_map_cache: dict[str, dict[int, tuple[int | None, str | None]]] = {}
-        self._form_key_map_cache: dict[str, dict[int, str]] = {}
+        super().__init__(
+            loader=loader,
+            chunk_size=chunk_size,
+            mask_phi=mask_phi,
+            include_deleted=include_deleted,
+        )
+        self.sdk: ImednetFacade = sdk
 
     def _iter_sdk_lookup_items(
         self,
@@ -488,16 +964,6 @@ class RecordMapper:
             self._form_key_map_cache[study_key] = mapping
         return self._form_key_map_cache[study_key].get(form_id)
 
-    def _get_enrichment_pipeline(self, study_key: str | None = None) -> EnrichmentPipeline | None:
-        """Resolve and cache committed StudyConfiguration rules for *study_key*."""
-        sk = study_key if isinstance(study_key, str) and study_key else self._active_study_key
-        if not sk:
-            return None
-        if sk not in self._enrichment_cache:
-            with sdk_governance_context(self.sdk):
-                self._enrichment_cache[sk] = resolve_enrichment_pipeline(sk)
-        return self._enrichment_cache[sk]
-
     # ------------------------------------------------------------------
     # Helper methods
     # ------------------------------------------------------------------
@@ -554,87 +1020,6 @@ class RecordMapper:
         label_map = {v.variable_name: v.label for v in variables}
         return variable_keys, label_map  # type: ignore
 
-    def _build_record_model(
-        self, variable_keys: list[str], label_map: dict[str, str]
-    ) -> type[BaseModel]:
-        """Create a dynamic model for the record data payload."""
-        fields: dict[str, tuple[Any | None, Any]] = {}
-        for key in variable_keys:
-            fields[key] = (
-                Any | None,
-                Field(None, alias=key, description=label_map.get(key, key)),
-            )
-        return create_model("RecordData", __base__=BaseModel, **fields)  # type: ignore
-
-    @staticmethod
-    def _coerce_form_id_scalar(value: Any) -> int:
-        """Validate and coerce a scalar formId filter item to an integer."""
-        if isinstance(value, bool) or value is None:
-            raise ValueError(f"Invalid formId filter value: {value!r}")
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str):
-            stripped = value.strip()
-            if stripped and (
-                stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())
-            ):
-                return int(stripped)
-        raise ValueError(f"Invalid formId filter value: {value!r}")
-
-    @classmethod
-    def _extract_form_ids(
-        cls,
-        filters: dict[str, Any | tuple[str, Any] | list[Any]],
-    ) -> tuple[list[int] | None, dict[str, Any | tuple[str, Any] | list[Any]], list[int] | None]:
-        """Extract and coerce formId filters while preserving raw list arity for validation."""
-        cleaned = dict(filters)
-        cleaned.pop("variableNames", None)
-        cleaned.pop("variableName", None)
-
-        has_camel = "formId" in cleaned
-        has_snake = "form_id" in cleaned
-        if has_camel and has_snake:
-            raise ValueError("Duplicate filter attribute 'formId' in AND clause")
-        if not has_camel and not has_snake:
-            return None, cleaned, None
-
-        key = "formId" if has_camel else "form_id"
-        raw_form_id = cleaned[key]
-        if isinstance(raw_form_id, (list, set)):
-            items = list(raw_form_id)
-            if not items:
-                cleaned.pop(key)
-                return [], cleaned, []
-            if any(isinstance(item, tuple) for item in items):
-                if not all(isinstance(item, tuple) for item in items):
-                    raise ValueError(
-                        f"Filter list for '{key}' cannot mix operator tuples and scalar values"
-                    )
-                coerced_tuples: list[tuple[str, int]] = []
-                for item in items:
-                    if len(item) != 2:
-                        raise ValueError(
-                            f"Filter tuple for '{key}' must have exactly 2 elements (operator, value), got {len(item)}"
-                        )
-                    coerced_tuples.append((item[0], cls._coerce_form_id_scalar(item[1])))
-                cleaned[key] = coerced_tuples
-                return None, cleaned, None
-            coerced_all = [cls._coerce_form_id_scalar(item) for item in items]
-            cleaned.pop(key)
-            return list(dict.fromkeys(coerced_all)), cleaned, coerced_all
-
-        if isinstance(raw_form_id, tuple):
-            if len(raw_form_id) != 2:
-                raise ValueError(
-                    f"Filter tuple for '{key}' must have exactly 2 elements (operator, value), got {len(raw_form_id)}"
-                )
-            cleaned[key] = (raw_form_id[0], cls._coerce_form_id_scalar(raw_form_id[1]))
-            return None, cleaned, None
-
-        coerced_single = cls._coerce_form_id_scalar(raw_form_id)
-        cleaned.pop(key)
-        return [coerced_single], cleaned, [coerced_single]
-
     def _is_mock_sdk_or_callable(self, fn: Any = None) -> bool:
         """Return True when ``self.sdk`` or *fn* is a unittest mock object."""
         from unittest.mock import NonCallableMock
@@ -654,52 +1039,6 @@ class RecordMapper:
 
         records_ep = getattr(self.sdk, "records", None)
         return records_ep is not None and callable(getattr(records_ep, "list", None))
-
-    @staticmethod
-    def _merge_form_record_streams(
-        fetch_fn: Any,
-        *,
-        study_key: str,
-        form_id_list: list[Any],
-        record_data_filter: str | None,
-        filters: dict[str, Any],
-        include_deleted: bool,
-    ) -> Iterator[RecordModel]:
-        """Merge per-form SDK record streams by (USUBJID, recordId) so Subjects stay grouped."""
-
-        def _iter_keyed_form(
-            form_idx: int, fid: Any
-        ) -> Iterator[tuple[str, tuple[int, int, str], int, int, RecordModel]]:
-            raw_stream = fetch_fn(
-                study_key=study_key,
-                record_data_filter=record_data_filter,
-                **filters,
-                formId=fid,
-            )
-            if isinstance(raw_stream, (list, tuple)):
-                filtered = [r for r in raw_stream if include_deleted or not is_record_deleted(r)]
-                keyed = [
-                    (*_extract_stream_usubjid_and_id(r), form_idx, seq_idx, r)
-                    for seq_idx, r in enumerate(filtered)
-                ]
-                keyed.sort(key=lambda entry: entry[:4])
-                yield from keyed
-                return
-
-            seq_idx = 0
-            for rec in raw_stream:
-                if not include_deleted and is_record_deleted(rec):
-                    continue
-                usubjid, rec_id_key = _extract_stream_usubjid_and_id(rec)
-                yield (usubjid, rec_id_key, form_idx, seq_idx, rec)
-                seq_idx += 1
-
-        merged = heapq.merge(
-            *(_iter_keyed_form(idx, fid) for idx, fid in enumerate(form_id_list)),
-            key=lambda entry: entry[:4],
-        )
-        for _, _, _, _, rec in merged:
-            yield rec
 
     def _stream_sdk_records(
         self,
@@ -845,35 +1184,6 @@ class RecordMapper:
             )
         )
 
-    @staticmethod
-    def _resolve_loader_iter_callable(loader: Any) -> tuple[Any | None, bool]:
-        """Return (bound_iter_callable, supports_order_by_subject) for *loader*."""
-        from unittest.mock import NonCallableMock
-
-        bound_iter: Any = None
-        if isinstance(loader, NonCallableMock):
-            mock_children = getattr(loader, "_mock_children", {})
-            mock_vars = vars(loader)
-            if "iter_cached_records" in mock_children or "iter_cached_records" in mock_vars:
-                bound_iter = loader.iter_cached_records
-        else:
-            inst_vars = vars(loader) if hasattr(loader, "__dict__") else {}
-            if "iter_cached_records" in inst_vars and callable(inst_vars["iter_cached_records"]):
-                bound_iter = inst_vars["iter_cached_records"]
-            elif callable(getattr(type(loader), "iter_cached_records", None)):
-                bound_iter = loader.iter_cached_records
-
-        if not callable(bound_iter):
-            return None, False
-
-        supports_subject_order = False
-        try:
-            sig = inspect.signature(bound_iter)
-            supports_subject_order = "order_by_subject" in sig.parameters
-        except (TypeError, ValueError):
-            supports_subject_order = False
-        return bound_iter, supports_subject_order
-
     def _iter_records(
         self,
         study_key: str,
@@ -964,48 +1274,6 @@ class RecordMapper:
             sort=sort,
             group_by_subject=group_by_subject,
         )
-
-    def _filter_records(
-        self,
-        records: Iterable[RecordModel],
-        *,
-        visit_key: str | None,
-        form_ids: set[Any] | None,
-        include_deleted: bool | None = None,
-        predicate: CompiledRecordPredicate | None = None,
-    ) -> Iterator[RecordModel]:
-        """Apply visit, form, metadata, recordData, and deleted filters to cached records."""
-        effective_include_deleted = (
-            self._include_deleted if include_deleted is None else include_deleted
-        )
-        visit_id: int | None = None
-        if visit_key is not None:
-            try:
-                visit_id = int(visit_key)
-            except ValueError:
-                logger.warning(
-                    "Invalid visit_key '%s'. Should be convertible to int. Fetching all records.",
-                    visit_key,
-                )
-
-        normalized_form_ids: set[int] | None = (
-            {self._coerce_form_id_scalar(fid) for fid in form_ids} if form_ids is not None else None
-        )
-
-        for record in records:
-            if not effective_include_deleted and is_record_deleted(record):
-                continue
-            if visit_id is not None and record.visit_id != visit_id:
-                continue
-            if normalized_form_ids is not None and record.form_id not in normalized_form_ids:
-                continue
-            emitted: RecordModel = record
-            if predicate is not None:
-                matched = predicate.apply(record)
-                if matched is None:
-                    continue
-                emitted = matched
-            yield emitted
 
     def _parse_record(
         self,
@@ -1458,54 +1726,55 @@ class RecordMapper:
             )
             return
 
-        variable_keys, label_map = self._fetch_variable_metadata(
-            study_key,
-            variable_whitelist=variable_whitelist,
-            form_whitelist=form_whitelist,
-        )
-        if not variable_keys:
-            return
-
-        record_model = self._build_record_model(variable_keys, label_map)
-        extra_filters: dict[str, Any] = {}
-        if form_whitelist is not None:
-            extra_filters["formId"] = form_whitelist
-
-        errors = 0
-        yielded = False
-        for rows, chunk_errors in self._iter_parsed_rows(
-            self._iter_records(
+        with self._execution_context(study_key):
+            variable_keys, label_map = self._fetch_variable_metadata(
                 study_key,
-                visit_key,
-                extra_filters=extra_filters or None,
-                include_deleted=include_deleted,
-            ),
-            record_model,
-            mask_phi=mask_phi,
-        ):
-            errors += chunk_errors
-            df = self._build_dataframe(
-                rows,
-                variable_keys,
-                label_map,
-                use_labels_as_columns,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+            )
+            if not variable_keys:
+                return
+
+            record_model = self._build_record_model(variable_keys, label_map)
+            extra_filters: dict[str, Any] = {}
+            if form_whitelist is not None:
+                extra_filters["formId"] = form_whitelist
+
+            errors = 0
+            yielded = False
+            for rows, chunk_errors in self._iter_parsed_rows(
+                self._iter_records(
+                    study_key,
+                    visit_key,
+                    extra_filters=extra_filters or None,
+                    include_deleted=include_deleted,
+                ),
+                record_model,
                 mask_phi=mask_phi,
-                study_key=study_key,
-                naming_convention=canonical_conv,
-                domain=domain,
-            )
-            if df.empty:
-                continue
-            yielded = True
-            yield df
+            ):
+                errors += chunk_errors
+                df = self._build_dataframe(
+                    rows,
+                    variable_keys,
+                    label_map,
+                    use_labels_as_columns,
+                    mask_phi=mask_phi,
+                    study_key=study_key,
+                    naming_convention=canonical_conv,
+                    domain=domain,
+                )
+                if df.empty:
+                    continue
+                yielded = True
+                yield df
 
-        if errors:
-            logger.warning("Encountered %s errors while parsing record data.", errors)
-        if not yielded:
-            logger.info(
-                "No records processed successfully for study '%s' with the given filters.",
-                study_key,
-            )
+            if errors:
+                logger.warning("Encountered %s errors while parsing record data.", errors)
+            if not yielded:
+                logger.info(
+                    "No records processed successfully for study '%s' with the given filters.",
+                    study_key,
+                )
 
     def build_hierarchy(
         self,
@@ -1522,10 +1791,37 @@ class RecordMapper:
         records: Iterable[RecordModel] | None = None,
     ) -> list[dict[str, Any]]:
         """Generate a nested JSON tree structure up to three levels deep."""
+        with self._execution_context(study_key):
+            return self._build_hierarchy_impl(
+                study_key,
+                visit_key=visit_key,
+                use_labels_as_keys=use_labels_as_keys,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+                naming_convention=naming_convention,
+                domain=domain,
+                mask_phi=mask_phi,
+                include_deleted=include_deleted,
+                records=records,
+            )
+
+    def _build_hierarchy_impl(
+        self,
+        study_key: str,
+        visit_key: str | None = None,
+        use_labels_as_keys: bool = False,
+        variable_whitelist: list[str] | None = None,
+        form_whitelist: list[int] | None = None,
+        *,
+        naming_convention: str | None = None,
+        domain: str | None = None,
+        mask_phi: bool | None = None,
+        include_deleted: bool | None = None,
+        records: Iterable[RecordModel] | None = None,
+    ) -> list[dict[str, Any]]:
         from imednet_workflows.study_structure import get_study_structure
 
         canonical_conv = normalize_naming_convention(naming_convention)
-        self._active_study_key = study_key
         should_mask = self.mask_phi if mask_phi is None else mask_phi
         pipeline = self._get_enrichment_pipeline(study_key)
         pipeline_phi_keys: set[str] = set(pipeline.phi_keys) if pipeline is not None else set()
@@ -1791,85 +2087,6 @@ class RecordMapper:
 
         return result
 
-    def transform_to_sdtm(
-        self,
-        records: Iterable[Any],
-        domain: str,
-        study_key: str,
-        *,
-        mask_phi: bool | None = None,
-        include_deleted: bool | None = None,
-        seq_counters: dict[str, int] | None = None,
-        record_seqs: dict[str, int] | None = None,
-        preserve_record_id: bool = False,
-    ) -> pd.DataFrame:
-        """Transform an iterable of records into a normalized SDTM domain DataFrame."""
-        effective_include_deleted = (
-            self._include_deleted if include_deleted is None else include_deleted
-        )
-        should_mask = self.mask_phi if mask_phi is None else mask_phi
-        pipeline = self._get_enrichment_pipeline(study_key)
-        return transform_records_to_sdtm(
-            records,
-            domain=domain,
-            study_key=study_key,
-            include_deleted=effective_include_deleted,
-            mask_phi=should_mask,
-            enrichment_pipeline=pipeline,
-            seq_counters=seq_counters,
-            record_seqs=record_seqs,
-            preserve_record_id=preserve_record_id,
-        )
-
-    def _combine_sdtm_frames(
-        self,
-        frames: list[pd.DataFrame],
-        *,
-        domain: str,
-        study_key: str,
-        should_mask: bool,
-        naming_convention: str | None = None,
-        preserve_record_id: bool = False,
-    ) -> pd.DataFrame:
-        canonical_conv = normalize_naming_convention(naming_convention)
-        if not frames:
-            empty_df = transform_records_to_sdtm(
-                [],
-                domain=domain,
-                study_key=study_key,
-                mask_phi=should_mask,
-                enrichment_pipeline=self._get_enrichment_pipeline(study_key),
-                preserve_record_id=preserve_record_id,
-            )
-            return self._apply_sdtm_df_naming_convention(
-                empty_df, domain=domain, naming_convention=canonical_conv
-            )
-        combined = pd.concat(frames, ignore_index=True)
-        dom_clean = resolve_sdtm_domain(domain)
-        combined = self._apply_sdtm_df_naming_convention(
-            combined, domain=domain, naming_convention=canonical_conv
-        )
-        if not combined.empty and dom_clean == "DM":
-            deduped_rows = deduplicate_sdtm_rows(combined.to_dict(orient="records"))
-            combined = pd.DataFrame(deduped_rows, columns=combined.columns)
-        combined.attrs["imednet_sdtm_redacted"] = bool(should_mask)
-        return combined
-
-    @staticmethod
-    def _apply_sdtm_df_naming_convention(
-        df: pd.DataFrame,
-        *,
-        domain: str,
-        naming_convention: str | None,
-    ) -> pd.DataFrame:
-        from imednet.spi.cdisc import normalize_sdtm_dataframe_columns
-
-        return normalize_sdtm_dataframe_columns(
-            df,
-            domain=domain,
-            naming_convention=naming_convention,
-        )
-
     def sdtm_dataframe(
         self,
         study_key: str,
@@ -1906,36 +2123,6 @@ class RecordMapper:
             naming_convention=canonical_conv,
             preserve_record_id=preserve_record_id,
         )
-
-    @staticmethod
-    def _project_record_whitelist(
-        records: Iterable[Any],
-        allowed_vars: set[str],
-    ) -> Iterator[Any]:
-        """Lazily project ``record_data`` dictionaries down to ``allowed_vars``."""
-        keep_visit = bool(allowed_vars & {"VISITNUM", "visit_id", "visitId", "VISIT_ID"})
-        for rec in records:
-            rec_data = getattr(rec, "record_data", None)
-            if hasattr(rec, "model_copy") and isinstance(rec_data, dict):
-                updates: dict[str, Any] = {
-                    "record_data": {k: v for k, v in rec_data.items() if k in allowed_vars}
-                }
-                if not keep_visit and hasattr(rec, "visit_id"):
-                    updates["visit_id"] = None
-                yield rec.model_copy(update=updates)
-            elif isinstance(rec, dict):
-                copied = dict(rec)
-                if isinstance(copied.get("record_data"), dict):
-                    copied["record_data"] = {
-                        k: v for k, v in copied["record_data"].items() if k in allowed_vars
-                    }
-                if not keep_visit:
-                    copied.pop("visit_id", None)
-                    copied.pop("visitId", None)
-                    copied.pop("VISITNUM", None)
-                yield copied
-            else:
-                yield rec
 
     def iter_sdtm_dataframes(
         self,
@@ -2105,43 +2292,6 @@ class RecordMapper:
                     naming_convention=canonical_conv,
                 )
 
-    @staticmethod
-    def _peek_mock_sdtm_stream_order(
-        records: Iterable[Any],
-        normalizer: _SdtmNormalizer,
-        *,
-        chunk_size: int,
-    ) -> tuple[Iterable[Any], bool]:
-        """Peek up to the first chunk boundary on mock SDK streams to detect Subject order."""
-        rec_iter = iter(records)
-        peeked: list[Any] = []
-        last_usubjid: str | None = None
-        current_subj_rows = 0
-        completed_rows = 0
-
-        for idx, rec in enumerate(rec_iter):
-            peeked.append(rec)
-            prepared = normalizer.prepare_record(rec, idx)
-            if prepared is None:
-                continue
-            cur_usubjid = prepared.usubjid or ""
-            if last_usubjid is None:
-                last_usubjid = cur_usubjid
-                current_subj_rows = 1
-                continue
-            if cur_usubjid == last_usubjid:
-                current_subj_rows += 1
-                continue
-            if cur_usubjid < last_usubjid:
-                return itertools.chain(peeked, rec_iter), False
-            completed_rows += current_subj_rows
-            last_usubjid = cur_usubjid
-            current_subj_rows = 1
-            if completed_rows >= chunk_size:
-                break
-
-        return itertools.chain(peeked, rec_iter), True
-
     def _try_fetch_study_forms_for_sdtm(self, study_key: str) -> list[Any]:
         """Return concrete Study Forms when ``self.sdk.forms.list`` yields non-mock Form entries."""
         from unittest.mock import NonCallableMock
@@ -2175,59 +2325,6 @@ class RecordMapper:
             ):
                 concrete.append(f)
         return concrete
-
-    @staticmethod
-    def _filter_records_by_matched_forms(
-        records: Iterable[Any],
-        matched_ids: set[int] | None,
-        matched_keys: set[str] | None,
-    ) -> Iterator[Any]:
-        """Yield records whose ``form_id`` or ``form_key`` matches the domain-filtered forms."""
-        for rec in records:
-            fid, fk = extract_record_form_ref(rec)
-            if fid is not None and matched_ids is not None:
-                if fid in matched_ids:
-                    yield rec
-                continue
-            if fk is not None and matched_keys:
-                if fk in matched_keys:
-                    yield rec
-                continue
-            if fid is None and fk is None:
-                yield rec
-
-    @staticmethod
-    def _combine_tabular_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
-        if not frames:
-            return pd.DataFrame()
-        combined = pd.concat(frames, ignore_index=True)
-        first_stamp = get_tabular_batch_stamp(frames[0])
-        if (
-            first_stamp is not None
-            and all(
-                (st := get_tabular_batch_stamp(f)) is not None
-                and st.mask_phi == first_stamp.mask_phi
-                and st.registry_snapshot == first_stamp.registry_snapshot
-                for f in frames[1:]
-            )
-            and (
-                not first_stamp.mask_phi
-                or first_stamp.registry_snapshot == global_sensitivity_registry.snapshot()
-            )
-        ):
-            common_phi = first_stamp.phi_keys.intersection(
-                *(get_tabular_batch_stamp(f).phi_keys for f in frames[1:])  # type: ignore[union-attr]
-            )
-            stamp_tabular_batch(
-                combined,
-                mask_phi=first_stamp.mask_phi,
-                phi_keys=common_phi,
-                sanitized=all(
-                    bool(get_tabular_batch_stamp(f).sanitized)  # type: ignore[union-attr]
-                    for f in frames
-                ),
-            )
-        return combined
 
     def dataframe(
         self,
@@ -2298,12 +2395,11 @@ class RecordMapper:
         """Emit a CDISC Dataset-JSON v1.1 envelope for CDASH Forms or SDTM domains."""
         canonical_conv = normalize_naming_convention(naming_convention)
         effective_sdtm = bool(domain) if as_sdtm is None else bool(as_sdtm)
-        self._active_study_key = study_key
         should_mask = self.mask_phi if mask_phi is None else mask_phi
         effective_include_deleted = (
             self._include_deleted if include_deleted is None else include_deleted
         )
-        with sdk_governance_context(self.sdk):
+        with self._execution_context(study_key), sdk_governance_context(self.sdk):
             pipeline = self._get_enrichment_pipeline(study_key)
             pipeline_phi_keys = set(pipeline.phi_keys) if pipeline is not None else set()
 
@@ -2379,12 +2475,11 @@ class RecordMapper:
         """Emit a ``DatasetJsonBundle`` mapping each Form or SDTM domain to a flat v1.1 envelope."""
         canonical_conv = normalize_naming_convention(naming_convention)
         effective_sdtm = bool(domain) if as_sdtm is None else bool(as_sdtm)
-        self._active_study_key = study_key
         should_mask = self.mask_phi if mask_phi is None else mask_phi
         effective_include_deleted = (
             self._include_deleted if include_deleted is None else include_deleted
         )
-        with sdk_governance_context(self.sdk):
+        with self._execution_context(study_key), sdk_governance_context(self.sdk):
             pipeline = self._get_enrichment_pipeline(study_key)
             pipeline_phi_keys = set(pipeline.phi_keys) if pipeline is not None else set()
 
@@ -2516,11 +2611,10 @@ class _AsyncMapperSdkShim:
         return list(self._records)
 
 
-class AsyncRecordMapper(RecordMapper):
+class AsyncRecordMapper(_RecordMapperBase):
     """Asynchronous EDC record-to-DataFrame and SDTM mapping workflow."""
 
     supports_async = True
-    sdk: AsyncImednetFacade  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -2533,11 +2627,21 @@ class AsyncRecordMapper(RecordMapper):
     ) -> None:
         """Initialize with an :class:`AsyncImednetSDK` or :class:`AsyncImednetFacade`."""
         super().__init__(
-            sdk,  # type: ignore[arg-type]
             loader=loader,
             chunk_size=chunk_size,
             mask_phi=mask_phi,
             include_deleted=include_deleted,
+        )
+        self.sdk: AsyncImednetFacade = sdk
+
+    def _build_ephemeral_mapper(self, shim: _AsyncMapperSdkShim) -> RecordMapper:
+        """Build an isolated per-call synchronous mapper backed by preloaded data."""
+        return RecordMapper(
+            cast("ImednetFacade", shim),
+            loader=self._loader,
+            chunk_size=self._pipeline.chunk_size,
+            mask_phi=self.mask_phi,
+            include_deleted=self._include_deleted,
         )
 
     @staticmethod
@@ -2679,7 +2783,7 @@ class AsyncRecordMapper(RecordMapper):
             delegate_sdk=self.sdk,
         )
 
-    async def iter_dataframes(  # type: ignore[override]
+    async def iter_dataframes(
         self,
         study_key: str,
         visit_key: str | None = None,
@@ -2715,25 +2819,21 @@ class AsyncRecordMapper(RecordMapper):
             form_whitelist=form_whitelist,
             need_variables=True,
         )
-        orig = self.sdk
-        try:
-            self.sdk = shim  # type: ignore[assignment]
-            with sdk_governance_context(orig):
-                frames = list(
-                    super().iter_dataframes(
-                        study_key=study_key,
-                        visit_key=visit_key,
-                        use_labels_as_columns=use_labels_as_columns,
-                        variable_whitelist=variable_whitelist,
-                        form_whitelist=form_whitelist,
-                        domain=domain,
-                        naming_convention=canonical_conv,
-                        mask_phi=mask_phi,
-                        include_deleted=include_deleted,
-                    )
+        mapper = self._build_ephemeral_mapper(shim)
+        with sdk_governance_context(self.sdk):
+            frames = list(
+                mapper.iter_dataframes(
+                    study_key=study_key,
+                    visit_key=visit_key,
+                    use_labels_as_columns=use_labels_as_columns,
+                    variable_whitelist=variable_whitelist,
+                    form_whitelist=form_whitelist,
+                    domain=domain,
+                    naming_convention=canonical_conv,
+                    mask_phi=mask_phi,
+                    include_deleted=include_deleted,
                 )
-        finally:
-            self.sdk = orig
+            )
         for df in frames:
             yield df
 
@@ -2782,7 +2882,7 @@ class AsyncRecordMapper(RecordMapper):
         ]
         return self._combine_tabular_frames(frames)
 
-    async def build_hierarchy(  # type: ignore[override]
+    async def build_hierarchy(
         self,
         study_key: str,
         visit_key: str | None = None,
@@ -2811,26 +2911,22 @@ class AsyncRecordMapper(RecordMapper):
             need_variables=True,
             pre_records=mat_records,
         )
-        orig = self.sdk
-        try:
-            self.sdk = shim  # type: ignore[assignment]
-            with sdk_governance_context(orig):
-                return super().build_hierarchy(
-                    study_key=study_key,
-                    visit_key=visit_key,
-                    use_labels_as_keys=use_labels_as_keys,
-                    variable_whitelist=variable_whitelist,
-                    form_whitelist=form_whitelist,
-                    naming_convention=canonical_conv,
-                    domain=domain,
-                    mask_phi=mask_phi,
-                    include_deleted=include_deleted,
-                    records=mat_records,
-                )
-        finally:
-            self.sdk = orig
+        mapper = self._build_ephemeral_mapper(shim)
+        with sdk_governance_context(self.sdk):
+            return mapper.build_hierarchy(
+                study_key=study_key,
+                visit_key=visit_key,
+                use_labels_as_keys=use_labels_as_keys,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+                naming_convention=canonical_conv,
+                domain=domain,
+                mask_phi=mask_phi,
+                include_deleted=include_deleted,
+                records=mat_records,
+            )
 
-    async def iter_sdtm_dataframes(  # type: ignore[override]
+    async def iter_sdtm_dataframes(
         self,
         study_key: str,
         domain: str,
@@ -2852,25 +2948,21 @@ class AsyncRecordMapper(RecordMapper):
             form_whitelist=form_whitelist,
             need_variables=False,
         )
-        orig = self.sdk
-        try:
-            self.sdk = shim  # type: ignore[assignment]
-            with sdk_governance_context(orig):
-                frames = list(
-                    super().iter_sdtm_dataframes(
-                        study_key=study_key,
-                        domain=domain,
-                        visit_key=visit_key,
-                        variable_whitelist=variable_whitelist,
-                        form_whitelist=form_whitelist,
-                        naming_convention=canonical_conv,
-                        preserve_record_id=preserve_record_id,
-                        mask_phi=mask_phi,
-                        include_deleted=include_deleted,
-                    )
+        mapper = self._build_ephemeral_mapper(shim)
+        with sdk_governance_context(self.sdk):
+            frames = list(
+                mapper.iter_sdtm_dataframes(
+                    study_key=study_key,
+                    domain=domain,
+                    visit_key=visit_key,
+                    variable_whitelist=variable_whitelist,
+                    form_whitelist=form_whitelist,
+                    naming_convention=canonical_conv,
+                    preserve_record_id=preserve_record_id,
+                    mask_phi=mask_phi,
+                    include_deleted=include_deleted,
                 )
-        finally:
-            self.sdk = orig
+            )
         for df in frames:
             yield df
 
@@ -2912,7 +3004,7 @@ class AsyncRecordMapper(RecordMapper):
             preserve_record_id=preserve_record_id,
         )
 
-    async def to_dataset_json(  # type: ignore[override]
+    async def to_dataset_json(
         self,
         study_key: str,
         visit_key: str | None = None,
@@ -2948,32 +3040,28 @@ class AsyncRecordMapper(RecordMapper):
             need_variables=not effective_sdtm,
             pre_records=mat_records,
         )
-        orig = self.sdk
-        try:
-            self.sdk = shim  # type: ignore[assignment]
-            with sdk_governance_context(orig):
-                return super().to_dataset_json(
-                    study_key=study_key,
-                    visit_key=visit_key,
-                    use_labels_as_columns=use_labels_as_columns,
-                    variable_whitelist=variable_whitelist,
-                    form_whitelist=form_whitelist,
-                    as_sdtm=effective_sdtm,
-                    domain=domain,
-                    naming_convention=canonical_conv,
-                    preserve_record_id=preserve_record_id,
-                    mask_phi=mask_phi,
-                    include_deleted=include_deleted,
-                    metadata_version_oid=metadata_version_oid,
-                    file_oid=file_oid,
-                    creation_datetime=creation_datetime,
-                    records=mat_records,
-                    **({"form_key": form_key} if form_key is not None else {}),
-                )
-        finally:
-            self.sdk = orig
+        mapper = self._build_ephemeral_mapper(shim)
+        with sdk_governance_context(self.sdk):
+            return mapper.to_dataset_json(
+                study_key=study_key,
+                visit_key=visit_key,
+                use_labels_as_columns=use_labels_as_columns,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+                as_sdtm=effective_sdtm,
+                domain=domain,
+                naming_convention=canonical_conv,
+                preserve_record_id=preserve_record_id,
+                mask_phi=mask_phi,
+                include_deleted=include_deleted,
+                metadata_version_oid=metadata_version_oid,
+                file_oid=file_oid,
+                creation_datetime=creation_datetime,
+                records=mat_records,
+                **({"form_key": form_key} if form_key is not None else {}),
+            )
 
-    async def to_dataset_json_bundle(  # type: ignore[override]
+    async def to_dataset_json_bundle(
         self,
         study_key: str,
         visit_key: str | None = None,
@@ -3009,32 +3097,28 @@ class AsyncRecordMapper(RecordMapper):
             need_variables=not effective_sdtm,
             pre_records=mat_records,
         )
-        orig = self.sdk
-        try:
-            self.sdk = shim  # type: ignore[assignment]
-            with sdk_governance_context(orig):
-                return super().to_dataset_json_bundle(
-                    study_key=study_key,
-                    visit_key=visit_key,
-                    use_labels_as_columns=use_labels_as_columns,
-                    variable_whitelist=variable_whitelist,
-                    form_whitelist=form_whitelist,
-                    as_sdtm=effective_sdtm,
-                    domain=domain,
-                    naming_convention=canonical_conv,
-                    preserve_record_id=preserve_record_id,
-                    mask_phi=mask_phi,
-                    include_deleted=include_deleted,
-                    metadata_version_oid=metadata_version_oid,
-                    file_oid=file_oid,
-                    creation_datetime=creation_datetime,
-                    records=mat_records,
-                    **({"form_key": form_key} if form_key is not None else {}),
-                )
-        finally:
-            self.sdk = orig
+        mapper = self._build_ephemeral_mapper(shim)
+        with sdk_governance_context(self.sdk):
+            return mapper.to_dataset_json_bundle(
+                study_key=study_key,
+                visit_key=visit_key,
+                use_labels_as_columns=use_labels_as_columns,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+                as_sdtm=effective_sdtm,
+                domain=domain,
+                naming_convention=canonical_conv,
+                preserve_record_id=preserve_record_id,
+                mask_phi=mask_phi,
+                include_deleted=include_deleted,
+                metadata_version_oid=metadata_version_oid,
+                file_oid=file_oid,
+                creation_datetime=creation_datetime,
+                records=mat_records,
+                **({"form_key": form_key} if form_key is not None else {}),
+            )
 
-    async def sdtm_dataset_json(  # type: ignore[override]
+    async def sdtm_dataset_json(
         self,
         study_key: str,
         domain: str,
