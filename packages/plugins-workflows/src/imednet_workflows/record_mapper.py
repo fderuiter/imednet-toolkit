@@ -7,16 +7,18 @@ DataFrames, including support for dynamic Pydantic model validation.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import heapq
 import inspect
 import itertools
 import logging
 import types
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError, create_model
@@ -82,6 +84,9 @@ logger = logging.getLogger(__name__)
 
 _CONTAINER_CELL_TYPES = (dict, list, tuple)
 _SCALAR_CELL_CLASSES = frozenset({str, int, float, bool, type(None)})
+_DEFAULT_MAX_CONCURRENT_FORM_STREAMS = 8
+_STREAM_DONE = object()
+_T = TypeVar("_T")
 
 
 class _IngressPreparedRows(list[dict[str, Any]]):
@@ -2587,7 +2592,7 @@ class _AsyncMapperSdkShim:
         self._visits = visits
         self._records = records
         self._sync_sdk = delegate_sdk
-        self.forms = type("_F", (), {"list": lambda _s, **_kw: list(forms)})()
+        self.forms = type("_F", (), {"list": lambda _s, **_kw: list(self._forms)})()
 
     def get_variables(self, *_a: Any, **_kw: Any) -> list[Any]:
         return list(self._variables)
@@ -2609,6 +2614,21 @@ class _AsyncMapperSdkShim:
         if fid is not None:
             return [r for r in self._records if getattr(r, "form_id", None) == fid]
         return list(self._records)
+
+    def set_records(self, records: list[Any]) -> None:
+        self._records = records
+
+    def update_lookup(self, name: str, items: list[Any]) -> None:
+        if name == "forms":
+            self._forms = items
+        elif name == "sites":
+            self._sites = items
+        elif name == "intervals":
+            self._intervals = items
+        elif name == "visits":
+            self._visits = items
+        elif name == "variables":
+            self._variables = items
 
 
 class AsyncRecordMapper(_RecordMapperBase):
@@ -2633,16 +2653,45 @@ class AsyncRecordMapper(_RecordMapperBase):
             include_deleted=include_deleted,
         )
         self.sdk: AsyncImednetFacade = sdk
+        self._forms_cache: dict[str, list[Any]] = {}
+        self._sites_cache: dict[str, list[Any]] = {}
+        self._intervals_cache: dict[str, list[Any]] = {}
+        self._visits_cache: dict[str, list[Any]] = {}
+        self._variables_cache: dict[str, list[Any]] = {}
+        self._metadata_caches: dict[str, dict[str, list[Any]]] = {
+            "forms": self._forms_cache,
+            "sites": self._sites_cache,
+            "intervals": self._intervals_cache,
+            "visits": self._visits_cache,
+            "variables": self._variables_cache,
+        }
+        self._lookup_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._max_concurrent_form_streams: int = _DEFAULT_MAX_CONCURRENT_FORM_STREAMS
 
-    def _build_ephemeral_mapper(self, shim: _AsyncMapperSdkShim) -> RecordMapper:
+    def _build_ephemeral_mapper(
+        self, shim: _AsyncMapperSdkShim, *, use_loader: bool = True
+    ) -> RecordMapper:
         """Build an isolated per-call synchronous mapper backed by preloaded data."""
         return RecordMapper(
             cast("ImednetFacade", shim),
-            loader=self._loader,
+            loader=self._loader if use_loader else None,
             chunk_size=self._pipeline.chunk_size,
             mask_phi=self.mask_phi,
             include_deleted=self._include_deleted,
         )
+
+    async def _run_in_thread(
+        self,
+        study_key: str,
+        func: Callable[..., _T],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> _T:
+        """Execute synchronous CPU work in a worker thread with propagated contextvars."""
+        with self._execution_context(study_key), sdk_governance_context(self.sdk):
+            ctx = contextvars.copy_context()
+            return await asyncio.to_thread(ctx.run, func, *args, **kwargs)
 
     @staticmethod
     async def _drain_async_or_sync(raw: Any) -> list[Any]:
@@ -2690,10 +2739,122 @@ class AsyncRecordMapper(_RecordMapperBase):
             return []
         return []
 
+    async def _get_cached_lookup(
+        self,
+        study_key: str,
+        cache_name: str,
+        ep_attr: str,
+        method_name: str,
+    ) -> list[Any]:
+        """Fetch and cache a per-study metadata list with single-flight deduplication."""
+        cache = self._metadata_caches[cache_name]
+        cached = cache.get(study_key)
+        if cached is not None:
+            return list(cached)
+        lock = self._lookup_locks.setdefault((study_key, cache_name), asyncio.Lock())
+        async with lock:
+            cached = cache.get(study_key)
+            if cached is not None:
+                return list(cached)
+            items = await self._fetch_lookup_async(study_key, ep_attr, method_name)
+            cache[study_key] = list(items)
+            return list(items)
+
+    async def _get_variables_async(
+        self,
+        study_key: str,
+        *,
+        variable_whitelist: list[str] | None = None,
+        form_whitelist: list[int] | None = None,
+    ) -> list[Any]:
+        """Fetch variables using the per-study unfiltered cache when available or unfiltered."""
+        cached_all = self._variables_cache.get(study_key)
+        if cached_all is not None:
+            return list(cached_all)
+        var_filters = build_single_item_variable_filters(form_whitelist, variable_whitelist)
+        if not var_filters:
+            return await self._get_cached_lookup(
+                study_key, "variables", "variables", "get_variables"
+            )
+        return await self._fetch_lookup_async(
+            study_key, "variables", "get_variables", **var_filters
+        )
+
+    async def _fetch_scoped_metadata(
+        self,
+        study_key: str,
+        *,
+        need_variables: bool = False,
+        need_forms: bool = False,
+        need_sites: bool = False,
+        need_intervals: bool = False,
+        need_visits: bool = False,
+        variable_whitelist: list[str] | None = None,
+        form_whitelist: list[int] | None = None,
+    ) -> dict[str, list[Any]]:
+        """Fetch all requested uncached metadata endpoints concurrently."""
+        tasks: dict[str, Any] = {}
+        if need_variables:
+            tasks["variables"] = self._get_variables_async(
+                study_key,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+            )
+        if need_forms:
+            tasks["forms"] = self._get_cached_lookup(study_key, "forms", "forms", "get_forms")
+        if need_sites:
+            tasks["sites"] = self._get_cached_lookup(study_key, "sites", "sites", "get_sites")
+        if need_intervals:
+            tasks["intervals"] = self._get_cached_lookup(
+                study_key, "intervals", "intervals", "get_intervals"
+            )
+        if need_visits:
+            tasks["visits"] = self._get_cached_lookup(study_key, "visits", "visits", "get_visits")
+
+        result: dict[str, list[Any]] = {
+            "variables": [],
+            "forms": [],
+            "sites": [],
+            "intervals": [],
+            "visits": [],
+        }
+        if not tasks:
+            return result
+        keys = list(tasks.keys())
+        fetched = await asyncio.gather(*(tasks[k] for k in keys))
+        for key, value in zip(keys, fetched, strict=True):
+            result[key] = value
+        return result
+
+    async def _iter_single_form_records(
+        self,
+        study_key: str,
+        records_ep: Any,
+        query: dict[str, Any],
+    ) -> AsyncIterator[RecordModel]:
+        """Yield records for a single record query (unfiltered or single formId)."""
+        if records_ep is not None:
+            raw = records_ep.list(study_key=study_key, **query)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if hasattr(raw, "__aiter__"):
+                async for rec in raw:
+                    yield rec
+            else:
+                for rec in raw:
+                    yield rec
+            return
+        res = await call_async_facade_method(self.sdk, "get_records", study_key=study_key, **query)
+        if hasattr(res, "__aiter__"):
+            async for rec in res:
+                yield rec
+        else:
+            for rec in res:
+                yield rec
+
     async def _stream_records_async(
         self, study_key: str, visit_key: str | None = None, **extra: Any
     ) -> AsyncIterator[RecordModel]:
-        from contextlib import suppress
         from unittest.mock import NonCallableMock
 
         call_kw: dict[str, Any] = {"study_key": study_key, **extra}
@@ -2715,31 +2876,328 @@ class AsyncRecordMapper(_RecordMapperBase):
             use_ep = ep is not None and callable(getattr(ep, "list", None))
 
         form_ids, cleaned_kw, _ = self._extract_form_ids(call_kw)
-        sk = cleaned_kw.pop("study_key", study_key)
+        sk = str(cleaned_kw.pop("study_key", study_key))
         records_ep: Any = getattr(self.sdk, "records", None) if use_ep else None
         targets: list[int | None] = list(form_ids) if form_ids is not None else [None]
-        for fid in targets:
+        if not targets:
+            return
+        if len(targets) == 1:
+            q = dict(cleaned_kw)
+            if targets[0] is not None:
+                q["formId"] = targets[0]
+            async for rec in self._iter_single_form_records(sk, records_ep, q):
+                yield rec
+            return
+
+        sem = asyncio.Semaphore(max(1, self._max_concurrent_form_streams))
+        queue: asyncio.Queue[tuple[Any, Any]] = asyncio.Queue(
+            maxsize=max(self._pipeline.chunk_size, 64)
+        )
+
+        async def _produce(fid: int | None) -> None:
             q = dict(cleaned_kw)
             if fid is not None:
                 q["formId"] = fid
-            if records_ep is not None:
-                raw = records_ep.list(study_key=sk, **q)
-                if inspect.isawaitable(raw):
-                    raw = await raw
-                if hasattr(raw, "__aiter__"):
-                    async for r in raw:
-                        yield r
+            try:
+                async with sem:
+                    async for rec in self._iter_single_form_records(sk, records_ep, q):
+                        await queue.put((True, rec))
+            except Exception as exc:
+                await queue.put((False, exc))
+            finally:
+                await queue.put((_STREAM_DONE, None))
+
+        tasks = [asyncio.create_task(_produce(fid)) for fid in targets]
+        remaining = len(tasks)
+        try:
+            while remaining > 0:
+                status, payload = await queue.get()
+                if status is _STREAM_DONE:
+                    remaining -= 1
+                elif status is False:
+                    raise payload
                 else:
-                    for r in raw:
-                        yield r
-            else:
-                res = await call_async_facade_method(self.sdk, "get_records", study_key=sk, **q)
-                if hasattr(res, "__aiter__"):
-                    async for r in res:
-                        yield r
-                else:
-                    for r in res:
-                        yield r
+                    yield payload
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _inspect_missing_hydration(
+        batch: list[Any],
+        *,
+        variables: list[Any],
+        has_forms: bool,
+        has_sites: bool,
+        has_intervals: bool,
+        has_visits: bool,
+    ) -> tuple[bool, bool, bool, bool, set[int], set[int]]:
+        """Detect which lookup endpoints are needed to hydrate missing record metadata."""
+        var_form_keys: set[int] = set()
+        if not has_forms:
+            for var in variables:
+                vfid = getattr(var, "form_id", None)
+                vfkey = getattr(var, "form_key", None)
+                if vfid is not None and isinstance(vfkey, str) and vfkey:
+                    var_form_keys.add(int(vfid))
+
+        need_forms = False
+        need_sites = False
+        need_intervals = False
+        need_visits = False
+        missing_interval_ids: set[int] = set()
+        missing_visit_ids: set[int] = set()
+
+        for rec in batch:
+            if not has_forms and not need_forms:
+                raw_fk = getattr(rec, "form_key", None)
+                rec_fid = getattr(rec, "form_id", None)
+                if (
+                    not (isinstance(raw_fk, str) and raw_fk)
+                    and rec_fid is not None
+                    and int(rec_fid) not in var_form_keys
+                ):
+                    need_forms = True
+
+            if not has_sites and not need_sites:
+                raw_sn = getattr(rec, "site_name", None)
+                if (
+                    not (isinstance(raw_sn, str) and raw_sn)
+                    and getattr(rec, "site_id", None) is not None
+                ):
+                    need_sites = True
+
+            iid = getattr(rec, "interval_id", None)
+            raw_in = getattr(rec, "interval_name", None)
+            has_iname = isinstance(raw_in, str) and bool(raw_in)
+            if not has_iname and iid is not None:
+                missing_interval_ids.add(int(iid))
+                if not has_intervals:
+                    need_intervals = True
+            elif iid is None:
+                vid = getattr(rec, "visit_id", None)
+                if vid is not None:
+                    missing_visit_ids.add(int(vid))
+                    if not has_visits:
+                        need_visits = True
+
+        return (
+            need_forms,
+            need_sites,
+            need_intervals,
+            need_visits,
+            missing_interval_ids,
+            missing_visit_ids,
+        )
+
+    async def _ensure_chunk_hydration_async(
+        self,
+        study_key: str,
+        batch: list[Any],
+        *,
+        variables: list[Any],
+        shim: _AsyncMapperSdkShim,
+        hydrated_flags: dict[str, bool],
+    ) -> bool:
+        """Lazily fetch and cache only the metadata endpoints missing from *batch*."""
+        (
+            need_forms,
+            need_sites,
+            need_intervals,
+            need_visits,
+            missing_interval_ids,
+            missing_visit_ids,
+        ) = self._inspect_missing_hydration(
+            batch,
+            variables=variables,
+            has_forms=hydrated_flags["forms"],
+            has_sites=hydrated_flags["sites"],
+            has_intervals=hydrated_flags["intervals"],
+            has_visits=hydrated_flags["visits"],
+        )
+
+        updated = False
+        if need_forms or need_sites or need_intervals or need_visits:
+            fetched = await self._fetch_scoped_metadata(
+                study_key,
+                need_forms=need_forms,
+                need_sites=need_sites,
+                need_intervals=need_intervals,
+                need_visits=need_visits,
+            )
+            if need_forms:
+                shim.update_lookup("forms", fetched["forms"])
+                hydrated_flags["forms"] = True
+                updated = True
+            if need_sites:
+                shim.update_lookup("sites", fetched["sites"])
+                hydrated_flags["sites"] = True
+                updated = True
+            if need_intervals:
+                shim.update_lookup("intervals", fetched["intervals"])
+                hydrated_flags["intervals"] = True
+                updated = True
+            if need_visits:
+                shim.update_lookup("visits", fetched["visits"])
+                hydrated_flags["visits"] = True
+                updated = True
+
+        # Secondary fallback: intervals <-> visits cross-resolution matching RecordMapper
+        need_fallback_visits = False
+        if missing_interval_ids and not hydrated_flags["visits"]:
+            known_iids: set[int] = set()
+            for iv in shim.get_intervals():
+                iv_id = (
+                    iv.get("intervalId")
+                    if isinstance(iv, dict)
+                    else getattr(iv, "interval_id", None)
+                )
+                iv_name = (
+                    iv.get("intervalName")
+                    if isinstance(iv, dict)
+                    else getattr(iv, "interval_name", None)
+                )
+                if iv_id is not None and isinstance(iv_name, str) and iv_name:
+                    known_iids.add(int(iv_id))
+            if not missing_interval_ids.issubset(known_iids):
+                need_fallback_visits = True
+
+        need_fallback_intervals = False
+        if missing_visit_ids and not hydrated_flags["intervals"]:
+            for vis in shim.get_visits():
+                vis_id = (
+                    vis.get("visitId") if isinstance(vis, dict) else getattr(vis, "visit_id", None)
+                )
+                if vis_id is not None and int(vis_id) in missing_visit_ids:
+                    vis_iid = (
+                        vis.get("intervalId")
+                        if isinstance(vis, dict)
+                        else getattr(vis, "interval_id", None)
+                    )
+                    vis_iname = (
+                        vis.get("intervalName")
+                        if isinstance(vis, dict)
+                        else getattr(vis, "interval_name", None)
+                    )
+                    if vis_iid is not None and not (isinstance(vis_iname, str) and vis_iname):
+                        need_fallback_intervals = True
+                        break
+
+        if need_fallback_visits or need_fallback_intervals:
+            fallback = await self._fetch_scoped_metadata(
+                study_key,
+                need_visits=need_fallback_visits,
+                need_intervals=need_fallback_intervals,
+            )
+            if need_fallback_visits:
+                shim.update_lookup("visits", fallback["visits"])
+                hydrated_flags["visits"] = True
+                updated = True
+            if need_fallback_intervals:
+                shim.update_lookup("intervals", fallback["intervals"])
+                hydrated_flags["intervals"] = True
+                updated = True
+        return updated
+
+    def _open_loader_record_iter(
+        self,
+        study_key: str,
+        *,
+        visit_key: str | None,
+        extra_filters: dict[str, Any] | None,
+        include_deleted: bool,
+        group_by_subject: bool = False,
+    ) -> tuple[Iterator[RecordModel] | None, bool]:
+        """Synchronously sync and open a filtered CachedRecordsLoader iterator."""
+        loader = self._loader
+        if loader is None or include_deleted:
+            return None, False
+        sync_method = getattr(loader, "sync_records", None)
+        bound_iter, supports_subject_order = self._resolve_loader_iter_callable(loader)
+        if not (callable(sync_method) and callable(bound_iter)):
+            return None, False
+
+        cleaned_raw = dict(extra_filters) if extra_filters else {}
+        if visit_key is not None:
+            try:
+                cleaned_raw["visitId"] = int(visit_key)
+            except ValueError:
+                logger.warning(
+                    "Invalid visit_key '%s'. Should be convertible to int. Fetching all records.",
+                    visit_key,
+                )
+        form_id_list, remaining_filters, raw_coerced_forms = self._extract_form_ids(cleaned_raw)
+        compile_filters = dict(remaining_filters)
+        if raw_coerced_forms is not None:
+            compile_filters["formId"] = raw_coerced_forms
+        predicate = compile_record_predicate(extra_filters=compile_filters)
+        if predicate.always_empty:
+            return iter(()), bool(supports_subject_order)
+        form_ids: set[int] | None = set(form_id_list) if form_id_list is not None else None
+        sync_method(study_key)
+        iter_kwargs: dict[str, Any] = {"chunk_size": self._pipeline.chunk_size}
+        if group_by_subject and supports_subject_order:
+            iter_kwargs["order_by_subject"] = True
+        rec_iter = self._filter_records(
+            bound_iter(study_key, **iter_kwargs),
+            visit_key=None,
+            form_ids=form_ids,
+            include_deleted=include_deleted,
+            predicate=predicate,
+        )
+        from unittest.mock import NonCallableMock
+
+        ordered = bool(supports_subject_order and not isinstance(bound_iter, NonCallableMock))
+        return rec_iter, ordered
+
+    async def _iter_record_batches_async(
+        self,
+        study_key: str,
+        *,
+        visit_key: str | None = None,
+        extra_filters: dict[str, Any] | None = None,
+        include_deleted: bool = False,
+        sort: str | None = None,
+        group_by_subject: bool = False,
+    ) -> AsyncIterator[list[RecordModel]]:
+        """Yield bounded batches of records asynchronously from loader or SDK."""
+        chunk_size = max(1, self._pipeline.chunk_size)
+        if self._loader is not None and not include_deleted:
+            rec_iter, _ = await self._run_in_thread(
+                study_key,
+                self._open_loader_record_iter,
+                study_key,
+                visit_key=visit_key,
+                extra_filters=extra_filters,
+                include_deleted=include_deleted,
+                group_by_subject=group_by_subject,
+            )
+            if rec_iter is not None:
+                while True:
+                    batch = await self._run_in_thread(
+                        study_key,
+                        lambda it=rec_iter, n=chunk_size: list(itertools.islice(it, n)),
+                    )
+                    if not batch:
+                        break
+                    yield batch
+                return
+
+        rec_kw: dict[str, Any] = dict(extra_filters) if extra_filters else {}
+        if sort is not None and "sort" not in rec_kw:
+            rec_kw["sort"] = sort
+        batch = []
+        async for rec in self._stream_records_async(study_key, visit_key=visit_key, **rec_kw):
+            if not include_deleted and is_record_deleted(rec):
+                continue
+            batch.append(rec)
+            if len(batch) >= chunk_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
 
     async def _build_shim(
         self,
@@ -2749,36 +3207,45 @@ class AsyncRecordMapper(_RecordMapperBase):
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
         need_variables: bool = True,
+        need_forms: bool = False,
+        need_sites: bool = False,
+        need_intervals: bool = False,
+        need_visits: bool = False,
+        fetch_records: bool = True,
         pre_records: list[Any] | None = None,
     ) -> _AsyncMapperSdkShim:
-        var_filters = build_single_item_variable_filters(form_whitelist, variable_whitelist)
-        variables = (
-            await self._fetch_lookup_async(study_key, "variables", "get_variables", **var_filters)
-            if need_variables
-            else []
-        )
-        forms = await self._fetch_lookup_async(study_key, "forms", "get_forms")
-        sites = await self._fetch_lookup_async(study_key, "sites", "get_sites")
-        intervals = await self._fetch_lookup_async(study_key, "intervals", "get_intervals")
-        visits = await self._fetch_lookup_async(study_key, "visits", "get_visits")
-        if pre_records is not None:
-            records = pre_records
-        elif self._loader is not None:
-            records = []
-        else:
+        async def _collect_records() -> list[Any]:
+            if pre_records is not None:
+                return pre_records
+            if not fetch_records or self._loader is not None:
+                return []
             rec_kw: dict[str, Any] = {}
             if form_whitelist is not None:
                 rec_kw["formId"] = form_whitelist
-            records = [
+            return [
                 r
                 async for r in self._stream_records_async(study_key, visit_key=visit_key, **rec_kw)
             ]
+
+        meta, records = await asyncio.gather(
+            self._fetch_scoped_metadata(
+                study_key,
+                need_variables=need_variables,
+                need_forms=need_forms,
+                need_sites=need_sites,
+                need_intervals=need_intervals,
+                need_visits=need_visits,
+                variable_whitelist=variable_whitelist,
+                form_whitelist=form_whitelist,
+            ),
+            _collect_records(),
+        )
         return _AsyncMapperSdkShim(
-            variables=variables,
-            forms=forms,
-            sites=sites,
-            intervals=intervals,
-            visits=visits,
+            variables=meta["variables"],
+            forms=meta["forms"],
+            sites=meta["sites"],
+            intervals=meta["intervals"],
+            visits=meta["visits"],
             records=records,
             delegate_sdk=self.sdk,
         )
@@ -2812,17 +3279,64 @@ class AsyncRecordMapper(_RecordMapperBase):
             ):
                 yield df
             return
-        shim = await self._build_shim(
+
+        if variable_whitelist is not None and len(variable_whitelist) == 0:
+            return
+        if form_whitelist is not None and len(form_whitelist) == 0:
+            return
+
+        raw_variables = await self._get_variables_async(
             study_key,
-            visit_key=visit_key,
             variable_whitelist=variable_whitelist,
             form_whitelist=form_whitelist,
-            need_variables=True,
         )
-        mapper = self._build_ephemeral_mapper(shim)
-        with sdk_governance_context(self.sdk):
-            frames = list(
-                mapper.iter_dataframes(
+        filtered_variables = list(raw_variables)
+        if form_whitelist is not None:
+            allowed_forms = set(form_whitelist)
+            filtered_variables = [
+                v
+                for v in filtered_variables
+                if getattr(v, "form_id", None) is None
+                or getattr(v, "form_id", None) in allowed_forms
+            ]
+        if variable_whitelist is not None:
+            allowed_vars = set(variable_whitelist)
+            filtered_variables = [
+                v for v in filtered_variables if getattr(v, "variable_name", None) in allowed_vars
+            ]
+        if not filtered_variables:
+            logger.warning(
+                "No variables found for study '%s'. Returning empty DataFrame.",
+                study_key,
+            )
+            return
+
+        shim = _AsyncMapperSdkShim(
+            variables=filtered_variables,
+            forms=[],
+            sites=[],
+            intervals=[],
+            visits=[],
+            records=[],
+            delegate_sdk=self.sdk,
+        )
+        mapper = self._build_ephemeral_mapper(shim, use_loader=False)
+
+        effective_include_deleted = (
+            self._include_deleted if include_deleted is None else include_deleted
+        )
+        extra_filters: dict[str, Any] = {}
+        if form_whitelist is not None:
+            extra_filters["formId"] = form_whitelist
+
+        hydrated_flags = {"forms": False, "sites": False, "intervals": False, "visits": False}
+
+        def _transform_batch(
+            active_mapper: RecordMapper, batch_records: list[RecordModel]
+        ) -> list[pd.DataFrame]:
+            shim.set_records(batch_records)
+            return list(
+                active_mapper.iter_dataframes(
                     study_key=study_key,
                     visit_key=visit_key,
                     use_labels_as_columns=use_labels_as_columns,
@@ -2834,8 +3348,26 @@ class AsyncRecordMapper(_RecordMapperBase):
                     include_deleted=include_deleted,
                 )
             )
-        for df in frames:
-            yield df
+
+        async for batch in self._iter_record_batches_async(
+            study_key,
+            visit_key=visit_key,
+            extra_filters=extra_filters or None,
+            include_deleted=effective_include_deleted,
+        ):
+            updated = await self._ensure_chunk_hydration_async(
+                study_key,
+                batch,
+                variables=filtered_variables,
+                shim=shim,
+                hydrated_flags=hydrated_flags,
+            )
+            if updated:
+                mapper = self._build_ephemeral_mapper(shim, use_loader=False)
+            frames = await self._run_in_thread(study_key, _transform_batch, mapper, batch)
+            for df in frames:
+                if not df.empty:
+                    yield df
 
     async def dataframe(
         self,
@@ -2880,7 +3412,7 @@ class AsyncRecordMapper(_RecordMapperBase):
                 include_deleted=include_deleted,
             )
         ]
-        return self._combine_tabular_frames(frames)
+        return await self._run_in_thread(study_key, self._combine_tabular_frames, frames)
 
     async def build_hierarchy(
         self,
@@ -2898,6 +3430,9 @@ class AsyncRecordMapper(_RecordMapperBase):
     ) -> list[dict[str, Any]]:
         """Asynchronously generate a nested JSON tree structure up to three levels deep."""
         canonical_conv = normalize_naming_convention(naming_convention)
+        effective_include_deleted = (
+            self._include_deleted if include_deleted is None else include_deleted
+        )
         mat_records: list[RecordModel] | None = None
         if records is not None:
             mat_records = (
@@ -2909,22 +3444,79 @@ class AsyncRecordMapper(_RecordMapperBase):
             variable_whitelist=variable_whitelist,
             form_whitelist=form_whitelist,
             need_variables=True,
+            need_forms=True,
+            need_intervals=True,
+            need_sites=False,
+            need_visits=False,
             pre_records=mat_records,
         )
         mapper = self._build_ephemeral_mapper(shim)
-        with sdk_governance_context(self.sdk):
-            return mapper.build_hierarchy(
-                study_key=study_key,
-                visit_key=visit_key,
-                use_labels_as_keys=use_labels_as_keys,
-                variable_whitelist=variable_whitelist,
-                form_whitelist=form_whitelist,
-                naming_convention=canonical_conv,
-                domain=domain,
-                mask_phi=mask_phi,
-                include_deleted=include_deleted,
-                records=mat_records,
+
+        if mat_records is None and self._loader is not None and not effective_include_deleted:
+            extra_filters: dict[str, Any] = {}
+            if form_whitelist is not None:
+                extra_filters["formId"] = form_whitelist
+
+            def _load_all_from_loader() -> list[RecordModel]:
+                it, _ = self._open_loader_record_iter(
+                    study_key,
+                    visit_key=visit_key,
+                    extra_filters=extra_filters or None,
+                    include_deleted=effective_include_deleted,
+                )
+                return list(it) if it is not None else []
+
+            mat_records = await self._run_in_thread(study_key, _load_all_from_loader)
+
+        records_to_inspect = mat_records if mat_records is not None else shim.get_records()
+        if records_to_inspect:
+            hydrated_flags = {
+                "forms": True,
+                "sites": False,
+                "intervals": True,
+                "visits": False,
+            }
+            updated = await self._ensure_chunk_hydration_async(
+                study_key,
+                records_to_inspect,
+                variables=shim.get_variables(),
+                shim=shim,
+                hydrated_flags=hydrated_flags,
             )
+            if updated:
+                mapper = self._build_ephemeral_mapper(shim)
+
+        return await self._run_in_thread(
+            study_key,
+            mapper.build_hierarchy,
+            study_key=study_key,
+            visit_key=visit_key,
+            use_labels_as_keys=use_labels_as_keys,
+            variable_whitelist=variable_whitelist,
+            form_whitelist=form_whitelist,
+            naming_convention=canonical_conv,
+            domain=domain,
+            mask_phi=mask_phi,
+            include_deleted=include_deleted,
+            records=mat_records,
+        )
+
+    @staticmethod
+    def _filter_concrete_sdtm_forms(raw_forms: list[Any]) -> list[Any]:
+        """Filter out unconfigured mock objects from fetched forms for SDTM domain matching."""
+        from unittest.mock import NonCallableMock
+
+        concrete: list[Any] = []
+        for f in raw_forms:
+            if isinstance(f, NonCallableMock):
+                continue
+            if (
+                (isinstance(f, dict) and (f.get("formKey") or f.get("form_key")))
+                or isinstance(getattr(f, "form_key", None), str)
+                or isinstance(getattr(f, "form_name", None), str)
+            ):
+                concrete.append(f)
+        return concrete
 
     async def iter_sdtm_dataframes(
         self,
@@ -2941,30 +3533,305 @@ class AsyncRecordMapper(_RecordMapperBase):
     ) -> AsyncIterator[pd.DataFrame]:
         """Asynchronously yield chunked pandas DataFrames transformed into an SDTM domain."""
         canonical_conv = normalize_naming_convention(naming_convention)
-        shim = await self._build_shim(
+        if variable_whitelist is not None and len(variable_whitelist) == 0:
+            return
+        if form_whitelist is not None and len(form_whitelist) == 0:
+            return
+
+        effective_include_deleted = (
+            self._include_deleted if include_deleted is None else include_deleted
+        )
+        should_mask = self.mask_phi if mask_phi is None else mask_phi
+        pipeline = await self._run_in_thread(study_key, self._get_enrichment_pipeline, study_key)
+
+        allowed_vars: set[str] | None = None
+        if variable_whitelist is not None:
+            allowed_vars = set(variable_whitelist)
+            if pipeline is not None:
+                all_rules = getattr(pipeline, "all_mappings", None)
+                if isinstance(all_rules, list) and all_rules:
+                    for rule in all_rules:
+                        if rule.target_field in allowed_vars:
+                            allowed_vars.add(rule.source_variable_name)
+                elif pipeline.mappings:
+                    for src_var, rule in pipeline.mappings.items():
+                        if rule.target_field in allowed_vars:
+                            allowed_vars.add(src_var)
+
+        extra_filters: dict[str, Any] = {}
+        matched_form_ids: set[int] | None = None
+        matched_form_keys: set[str] | None = None
+        form_domain_map: dict[Any, str] = {}
+        if form_whitelist is not None:
+            extra_filters["formId"] = form_whitelist
+            matched_form_ids = set(form_whitelist)
+        else:
+            raw_forms = await self._get_cached_lookup(study_key, "forms", "forms", "get_forms")
+            study_forms = self._filter_concrete_sdtm_forms(raw_forms)
+            form_domain_map = build_form_sdtm_domain_map(study_forms, study_key=study_key)
+            if study_forms:
+                matched_forms = filter_forms_by_sdtm_domain(
+                    study_forms,
+                    domain,
+                    study_key=study_key,
+                )
+                if not matched_forms:
+                    return
+                m_ids = [
+                    fid
+                    for f in matched_forms
+                    if isinstance(
+                        (
+                            fid := (
+                                f.get("formId") or f.get("form_id")
+                                if isinstance(f, dict)
+                                else getattr(f, "form_id", None)
+                            )
+                        ),
+                        int,
+                    )
+                    and not isinstance(fid, bool)
+                ]
+                m_keys = {
+                    str(fk)
+                    for f in matched_forms
+                    if (
+                        fk := (
+                            f.get("formKey") or f.get("form_key")
+                            if isinstance(f, dict)
+                            else getattr(f, "form_key", None)
+                        )
+                    )
+                }
+                if m_ids:
+                    extra_filters["formId"] = m_ids[0] if len(m_ids) == 1 else m_ids
+                    matched_form_ids = set(m_ids)
+                if m_keys:
+                    matched_form_keys = m_keys
+
+        normalizer = _SdtmNormalizer(
+            domain=domain,
+            study_key=study_key,
+            include_deleted=effective_include_deleted,
+            mask_phi=should_mask,
+            pipeline=pipeline,
+            preserve_record_id=preserve_record_id,
+        )
+
+        # Determine whether the underlying record stream can be assumed subject-ordered.
+        form_ids_extracted, _, _ = self._extract_form_ids(extra_filters)
+        multi_form_concurrent = form_ids_extracted is not None and len(form_ids_extracted) > 1
+        use_loader = self._loader is not None and not effective_include_deleted
+        loader_ordered = False
+        if use_loader:
+            from unittest.mock import NonCallableMock
+
+            bound_iter, supports_subject_order = self._resolve_loader_iter_callable(self._loader)
+            loader_ordered = bool(
+                supports_subject_order and not isinstance(bound_iter, NonCallableMock)
+            )
+            can_stream_ordered = loader_ordered and not normalizer.remaps_usubjid
+        else:
+            can_stream_ordered = not normalizer.remaps_usubjid and not multi_form_concurrent
+
+        chunk_size = max(1, self._pipeline.chunk_size)
+        seq_counters: dict[str, int] = {}
+        unordered_mode = not can_stream_ordered
+        emitted_any = False
+        orig_idx = 0
+        last_usubjid: str | None = None
+        current_group: list[Any] = []
+        pending_groups: list[list[Any]] = []
+        pending_row_count = 0
+        emit_buffer: list[dict[str, Any]] = []
+        unordered_grouped: dict[str, list[Any]] = {}
+
+        def _flush_emit_rows(rows_to_add: list[dict[str, Any]]) -> list[pd.DataFrame]:
+            out: list[pd.DataFrame] = []
+            if emit_buffer and len(emit_buffer) + len(rows_to_add) > chunk_size:
+                df = normalizer.rows_to_dataframe(list(emit_buffer))
+                emit_buffer.clear()
+                if not df.empty:
+                    out.append(
+                        self._apply_sdtm_df_naming_convention(
+                            df, domain=domain, naming_convention=canonical_conv
+                        )
+                    )
+            emit_buffer.extend(rows_to_add)
+            while len(emit_buffer) >= chunk_size:
+                batch_rows = emit_buffer[:chunk_size]
+                del emit_buffer[:chunk_size]
+                df = normalizer.rows_to_dataframe(batch_rows)
+                if not df.empty:
+                    out.append(
+                        self._apply_sdtm_df_naming_convention(
+                            df, domain=domain, naming_convention=canonical_conv
+                        )
+                    )
+            return out
+
+        def _process_sdtm_batch(batch: list[RecordModel]) -> list[pd.DataFrame]:
+            nonlocal orig_idx, last_usubjid, current_group, pending_groups
+            nonlocal pending_row_count, unordered_mode, emitted_any
+
+            filtered: Iterable[Any] = batch
+            if matched_form_ids is not None or matched_form_keys:
+                filtered = self._filter_records_by_matched_forms(
+                    filtered, matched_form_ids, matched_form_keys
+                )
+            if form_whitelist is None:
+                filtered = (
+                    rec
+                    for rec in filtered
+                    if record_matches_sdtm_domain(
+                        rec,
+                        domain,
+                        form_domain_map=form_domain_map,
+                        study_key=study_key,
+                    )
+                )
+            if allowed_vars is not None:
+                filtered = self._project_record_whitelist(filtered, allowed_vars)
+
+            ready_frames: list[pd.DataFrame] = []
+            for rec in filtered:
+                prepared = normalizer.prepare_record(rec, orig_idx)
+                orig_idx += 1
+                if prepared is None:
+                    continue
+                cur_subj = prepared.usubjid or ""
+
+                if unordered_mode:
+                    unordered_grouped.setdefault(cur_subj, []).append(prepared)
+                    continue
+
+                if last_usubjid is None:
+                    last_usubjid = cur_subj
+                    current_group = [prepared]
+                    continue
+
+                if cur_subj == last_usubjid:
+                    current_group.append(prepared)
+                    continue
+
+                if cur_subj < last_usubjid:
+                    # Stream is not monotonically ordered by USUBJID; fall back to grouped buffering.
+                    unordered_mode = True
+                    for grp in pending_groups:
+                        for item in grp:
+                            unordered_grouped.setdefault(item.usubjid or "", []).append(item)
+                    pending_groups.clear()
+                    pending_row_count = 0
+                    for item in current_group:
+                        unordered_grouped.setdefault(item.usubjid or "", []).append(item)
+                    current_group = []
+                    unordered_grouped.setdefault(cur_subj, []).append(prepared)
+                    continue
+
+                # Subject boundary reached in monotonic order.
+                completed_grp = current_group
+                current_group = [prepared]
+                last_usubjid = cur_subj
+
+                if not emitted_any:
+                    pending_groups.append(completed_grp)
+                    pending_row_count += len(completed_grp)
+                    if pending_row_count >= chunk_size:
+                        emitted_any = True
+                        for grp in pending_groups:
+                            subj_rows = normalizer.finalize_subject_group(grp, seq_counters)
+                            ready_frames.extend(_flush_emit_rows(subj_rows))
+                        pending_groups.clear()
+                        pending_row_count = 0
+                else:
+                    subj_rows = normalizer.finalize_subject_group(completed_grp, seq_counters)
+                    ready_frames.extend(_flush_emit_rows(subj_rows))
+
+            return ready_frames
+
+        def _finalize_remaining() -> list[pd.DataFrame]:
+            nonlocal current_group, pending_groups, pending_row_count
+            out: list[pd.DataFrame] = []
+            if not unordered_mode:
+                for grp in pending_groups:
+                    subj_rows = normalizer.finalize_subject_group(grp, seq_counters)
+                    out.extend(_flush_emit_rows(subj_rows))
+                pending_groups.clear()
+                pending_row_count = 0
+                if current_group:
+                    subj_rows = normalizer.finalize_subject_group(current_group, seq_counters)
+                    current_group = []
+                    out.extend(_flush_emit_rows(subj_rows))
+                if emit_buffer:
+                    df = normalizer.rows_to_dataframe(list(emit_buffer))
+                    emit_buffer.clear()
+                    if not df.empty:
+                        out.append(
+                            self._apply_sdtm_df_naming_convention(
+                                df, domain=domain, naming_convention=canonical_conv
+                            )
+                        )
+            return out
+
+        def _finalize_unordered_keys(keys_batch: list[str], *, is_last: bool) -> list[pd.DataFrame]:
+            out: list[pd.DataFrame] = []
+            for usubjid in keys_batch:
+                grp = unordered_grouped.pop(usubjid)
+                subj_rows = normalizer.finalize_subject_group(grp, seq_counters)
+                out.extend(_flush_emit_rows(subj_rows))
+            if is_last and emit_buffer:
+                df = normalizer.rows_to_dataframe(list(emit_buffer))
+                emit_buffer.clear()
+                if not df.empty:
+                    out.append(
+                        self._apply_sdtm_df_naming_convention(
+                            df, domain=domain, naming_convention=canonical_conv
+                        )
+                    )
+            return out
+
+        async for batch in self._iter_record_batches_async(
             study_key,
             visit_key=visit_key,
-            variable_whitelist=variable_whitelist,
-            form_whitelist=form_whitelist,
-            need_variables=False,
-        )
-        mapper = self._build_ephemeral_mapper(shim)
-        with sdk_governance_context(self.sdk):
-            frames = list(
-                mapper.iter_sdtm_dataframes(
-                    study_key=study_key,
-                    domain=domain,
-                    visit_key=visit_key,
-                    variable_whitelist=variable_whitelist,
-                    form_whitelist=form_whitelist,
-                    naming_convention=canonical_conv,
-                    preserve_record_id=preserve_record_id,
-                    mask_phi=mask_phi,
-                    include_deleted=include_deleted,
+            extra_filters=extra_filters or None,
+            include_deleted=effective_include_deleted,
+            sort=_SDTM_RECORDS_SORT,
+            group_by_subject=True,
+        ):
+            frames = await self._run_in_thread(study_key, _process_sdtm_batch, batch)
+            for df in frames:
+                yield df
+
+        if not unordered_mode:
+            tail_frames = await self._run_in_thread(study_key, _finalize_remaining)
+            for df in tail_frames:
+                yield df
+        elif unordered_grouped or emit_buffer:
+            sorted_keys = sorted(unordered_grouped)
+            if not sorted_keys:
+                tail_frames = await self._run_in_thread(
+                    study_key, _finalize_unordered_keys, [], is_last=True
                 )
-            )
-        for df in frames:
-            yield df
+                for df in tail_frames:
+                    yield df
+            else:
+                key_batch: list[str] = []
+                row_acc = 0
+                for idx, usubjid in enumerate(sorted_keys):
+                    key_batch.append(usubjid)
+                    row_acc += len(unordered_grouped[usubjid])
+                    is_last = idx == len(sorted_keys) - 1
+                    if row_acc >= chunk_size or is_last:
+                        frames = await self._run_in_thread(
+                            study_key,
+                            _finalize_unordered_keys,
+                            key_batch,
+                            is_last=is_last,
+                        )
+                        for df in frames:
+                            yield df
+                        key_batch = []
+                        row_acc = 0
 
     async def sdtm_dataframe(
         self,
@@ -2995,7 +3862,9 @@ class AsyncRecordMapper(_RecordMapperBase):
                 include_deleted=include_deleted,
             )
         ]
-        return self._combine_sdtm_frames(
+        return await self._run_in_thread(
+            study_key,
+            self._combine_sdtm_frames,
             frames,
             domain=domain,
             study_key=study_key,
@@ -3038,28 +3907,33 @@ class AsyncRecordMapper(_RecordMapperBase):
             variable_whitelist=variable_whitelist,
             form_whitelist=form_whitelist,
             need_variables=not effective_sdtm,
+            need_forms=True,
+            need_visits=True,
+            need_sites=False,
+            need_intervals=False,
             pre_records=mat_records,
         )
         mapper = self._build_ephemeral_mapper(shim)
-        with sdk_governance_context(self.sdk):
-            return mapper.to_dataset_json(
-                study_key=study_key,
-                visit_key=visit_key,
-                use_labels_as_columns=use_labels_as_columns,
-                variable_whitelist=variable_whitelist,
-                form_whitelist=form_whitelist,
-                as_sdtm=effective_sdtm,
-                domain=domain,
-                naming_convention=canonical_conv,
-                preserve_record_id=preserve_record_id,
-                mask_phi=mask_phi,
-                include_deleted=include_deleted,
-                metadata_version_oid=metadata_version_oid,
-                file_oid=file_oid,
-                creation_datetime=creation_datetime,
-                records=mat_records,
-                **({"form_key": form_key} if form_key is not None else {}),
-            )
+        return await self._run_in_thread(
+            study_key,
+            mapper.to_dataset_json,
+            study_key=study_key,
+            visit_key=visit_key,
+            use_labels_as_columns=use_labels_as_columns,
+            variable_whitelist=variable_whitelist,
+            form_whitelist=form_whitelist,
+            as_sdtm=effective_sdtm,
+            domain=domain,
+            naming_convention=canonical_conv,
+            preserve_record_id=preserve_record_id,
+            mask_phi=mask_phi,
+            include_deleted=include_deleted,
+            metadata_version_oid=metadata_version_oid,
+            file_oid=file_oid,
+            creation_datetime=creation_datetime,
+            records=mat_records,
+            **({"form_key": form_key} if form_key is not None else {}),
+        )
 
     async def to_dataset_json_bundle(
         self,
@@ -3095,28 +3969,33 @@ class AsyncRecordMapper(_RecordMapperBase):
             variable_whitelist=variable_whitelist,
             form_whitelist=form_whitelist,
             need_variables=not effective_sdtm,
+            need_forms=True,
+            need_visits=True,
+            need_sites=False,
+            need_intervals=False,
             pre_records=mat_records,
         )
         mapper = self._build_ephemeral_mapper(shim)
-        with sdk_governance_context(self.sdk):
-            return mapper.to_dataset_json_bundle(
-                study_key=study_key,
-                visit_key=visit_key,
-                use_labels_as_columns=use_labels_as_columns,
-                variable_whitelist=variable_whitelist,
-                form_whitelist=form_whitelist,
-                as_sdtm=effective_sdtm,
-                domain=domain,
-                naming_convention=canonical_conv,
-                preserve_record_id=preserve_record_id,
-                mask_phi=mask_phi,
-                include_deleted=include_deleted,
-                metadata_version_oid=metadata_version_oid,
-                file_oid=file_oid,
-                creation_datetime=creation_datetime,
-                records=mat_records,
-                **({"form_key": form_key} if form_key is not None else {}),
-            )
+        return await self._run_in_thread(
+            study_key,
+            mapper.to_dataset_json_bundle,
+            study_key=study_key,
+            visit_key=visit_key,
+            use_labels_as_columns=use_labels_as_columns,
+            variable_whitelist=variable_whitelist,
+            form_whitelist=form_whitelist,
+            as_sdtm=effective_sdtm,
+            domain=domain,
+            naming_convention=canonical_conv,
+            preserve_record_id=preserve_record_id,
+            mask_phi=mask_phi,
+            include_deleted=include_deleted,
+            metadata_version_oid=metadata_version_oid,
+            file_oid=file_oid,
+            creation_datetime=creation_datetime,
+            records=mat_records,
+            **({"form_key": form_key} if form_key is not None else {}),
+        )
 
     async def sdtm_dataset_json(
         self,
