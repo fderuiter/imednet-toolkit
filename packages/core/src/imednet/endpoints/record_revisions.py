@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 from typing import Any
 
+from imednet.constants import LARGE_PAGE_SIZE
 from imednet.core.endpoint.dispatch import execute_list
 from imednet.core.endpoint.edc_mixin import EdcAsyncListGetEndpoint, EdcSyncListGetEndpoint
 from imednet.core.endpoint.operations.list import ListOperation
@@ -19,6 +20,7 @@ class RecordRevisionsOperationDef:
 
     PATH = "recordRevisions"
     MODEL = RecordRevision
+    PAGE_SIZE = LARGE_PAGE_SIZE
     _id_param = "recordRevisionId"
     _lookup_key_hint = "recordOid"
     FILTER_ATTRIBUTES = frozenset(
@@ -51,7 +53,7 @@ class RecordRevisionsOperationDef:
     ) -> ListOperation[RecordRevision]:
         """Build a standard or locally bounded revision list operation."""
         upstream_filters, local_bounds = split_revision_date_bounds(raw_filters)
-        default_page_size: int = self.PAGE_SIZE  # type: ignore[attr-defined]
+        default_page_size: int = self.PAGE_SIZE
         if not local_bounds:
             state = self._prepare_list_request(study_key, None, upstream_filters)  # type: ignore[attr-defined]
             return ListOperation[RecordRevision](

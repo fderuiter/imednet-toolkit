@@ -5,6 +5,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from imednet.spi.cdisc import OdmAuditRecord, map_revisions_to_audit_records
+from imednet.spi.constants import LARGE_PAGE_SIZE
 from imednet.spi.models import Record, RecordRevision
 from imednet.spi.sink_base import is_record_deleted
 from imednet.spi.utils import (
@@ -54,7 +55,7 @@ def _prepare_record_criteria_filters(
     return final_record_filter_dict, effective_rdf
 
 
-_DEFAULT_RECORD_PAGE_SIZE = 100
+_DEFAULT_RECORD_PAGE_SIZE = LARGE_PAGE_SIZE
 
 
 class AsyncDataExtractionWorkflow:

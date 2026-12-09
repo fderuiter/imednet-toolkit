@@ -415,6 +415,7 @@ async def test_nested_multi_page_iterators_and_list_operation_has_more() -> None
         "size_param",
         "data_key",
         "metadata_key",
+        "max_concurrency",
     ]
     assert list(inspect.signature(CircuitBreaker.__init__).parameters) == [
         "self",

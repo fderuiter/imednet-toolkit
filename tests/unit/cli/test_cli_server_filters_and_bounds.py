@@ -575,7 +575,7 @@ def test_non_interactive_json_fetches_all_pages_and_emits_v1_envelope(
     def _page_handler(request: httpx.Request) -> httpx.Response:
         page = int(request.url.params["page"])
         size = int(request.url.params["size"])
-        assert size == 100
+        assert size == 500
         start = page * 100
         count = 100 if page < 2 else 50
         items = [
@@ -725,7 +725,7 @@ def test_interactive_all_flag_fetches_every_page_without_truncation_notice(
     def _responder(request: httpx.Request) -> httpx.Response:
         page = int(request.url.params["page"])
         size = int(request.url.params["size"])
-        assert size == 100
+        assert size == 500
         count = 100 if page < 2 else 35
         start = page * 100
         items = [
@@ -1404,10 +1404,10 @@ def test_cli_local_predicates_preserve_endpoint_page_size_for_queries_revisions_
     )
     rev_out = json.loads(capfd.readouterr().out)
     assert rev_route.call_count == 1
-    assert rev_route.calls[0].request.url.params["size"] == "100"
+    assert rev_route.calls[0].request.url.params["size"] == "500"
     assert [row["recordRevisionId"] for row in rev_out["items"]] == [11, 12, 13, 14, 15]
 
-    # 3. workflows extract-records with --subject-filter and --limit 5 fetches records at PAGE_SIZE=100
+    # 3. workflows extract-records with --subject-filter and --limit 5 fetches records at PAGE_SIZE=500
     respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
         return_value=httpx.Response(
             200,
@@ -1452,7 +1452,7 @@ def test_cli_local_predicates_preserve_endpoint_page_size_for_queries_revisions_
     )
     wf_out = json.loads(capfd.readouterr().out)
     assert rec_route.call_count == 1
-    assert rec_route.calls[0].request.url.params["size"] == "100"
+    assert rec_route.calls[0].request.url.params["size"] == "500"
     assert [row["recordId"] for row in wf_out["items"]] == [11, 12, 13, 14, 15]
 
 
