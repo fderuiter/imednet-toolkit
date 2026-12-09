@@ -4,87 +4,19 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    from scripts.ci_plan import PACKAGE_COVERAGE_TARGETS, select_package_tests
+except ModuleNotFoundError:
+    from ci_plan import PACKAGE_COVERAGE_TARGETS, select_package_tests  # type: ignore[no-redef]
+
 CommandRunner = Callable[[Sequence[str], Path, Mapping[str, str]], int]
-
-
-@dataclass(frozen=True)
-class PackageTestSpec:
-    """Pytest target routing and coverage module for a workspace package."""
-
-    cov_target: str
-    test_args: tuple[str, ...]
-
-
-PACKAGE_TEST_SPECS: dict[str, PackageTestSpec] = {
-    "core": PackageTestSpec(
-        cov_target="imednet",
-        test_args=(
-            "--ignore-glob=*airflow*",
-            "--ignore-glob=*workflows*",
-            "--ignore-glob=*tui/*",
-            "tests/",
-        ),
-    ),
-    "plugins-workflows": PackageTestSpec(
-        cov_target="imednet_workflows",
-        test_args=(
-            "tests/unit/test_workflows*.py",
-            "tests/integration/test_workflows*.py",
-            "tests/integration/test_sync_worker_integration.py",
-            "tests/unit/workflows/",
-            "tests/workflows/",
-            "tests/unit/test_chunked_pipeline.py",
-            "tests/unit/cli/",
-            "tests/unit/test_config_version_control.py",
-            "tests/unit/test_duckdb_ingestion_workflow.py",
-            "tests/unit/test_job_poller.py",
-            "tests/unit/test_record_mapper.py",
-            "tests/unit/test_record_mapper_hierarchy.py",
-            "tests/unit/test_state_ledger.py",
-            "tests/unit/test_state_ledger_providers.py",
-            "tests/unit/test_study_structure.py",
-            "tests/unit/test_sync_worker.py",
-            "tests/unit/test_cached_records_loader.py",
-            "tests/unit/test_batch_validation_and_polling.py",
-            "tests/unit/test_keyed_upserts_and_watermark_recovery.py",
-            "tests/unit/test_mode_safe_plugin_protocols.py",
-            "tests/unit/test_tabular_import.py",
-            "tests/unit/test_airflow_cas_and_wildcards.py",
-            "tests/unit/test_idempotent_syncs_and_sdtm_lineage.py",
-            "tests/unit/test_scoped_sdtm_enrichment_standards_contracts.py",
-            "tests/unit/test_sink_phi_resolution_unification.py",
-            "tests/unit/test_spi_streaming_checkpoints.py",
-        ),
-    ),
-    "providers-airflow": PackageTestSpec(
-        cov_target="apache_airflow_providers_imednet",
-        test_args=(
-            "tests/unit/test_airflow*.py",
-            "tests/integration/test_airflow*.py",
-        ),
-    ),
-    "plugins-sinks": PackageTestSpec(
-        cov_target="imednet_sinks",
-        test_args=("packages/plugins-sinks/tests/",),
-    ),
-    "plugins-tui": PackageTestSpec(
-        cov_target="imednet_tui",
-        test_args=(
-            "packages/plugins-tui/tests/",
-            "tests/unit/tui/",
-            "tests/unit/cli/test_tui_cli.py",
-        ),
-    ),
-}
 
 
 def resolve_pytest_command(cwd: Path) -> list[str]:
@@ -99,21 +31,6 @@ def resolve_pytest_command(cwd: Path) -> list[str]:
     return [sys.executable, "-m", "pytest"]
 
 
-def expand_test_args(test_args: Sequence[str], cwd: Path) -> list[str]:
-    """Expand positional glob patterns relative to ``cwd`` while leaving options untouched."""
-    expanded: list[str] = []
-    for arg in test_args:
-        if not arg.startswith("-") and any(ch in arg for ch in "*?["):
-            matches = sorted(glob.glob(arg, root_dir=cwd))
-            if matches:
-                expanded.extend(matches)
-            else:
-                expanded.append(arg)
-        else:
-            expanded.append(arg)
-    return expanded
-
-
 def has_built_wheels(wheel_dir: Path) -> bool:
     """Return True when ``wheel_dir`` contains at least one built ``.whl`` file."""
     return wheel_dir.is_dir() and any(wheel_dir.glob("*.whl"))
@@ -125,18 +42,19 @@ def build_pytest_command(
     cwd: Path,
     cov_fail_under: int = 90,
 ) -> list[str]:
-    """Build the canonical pytest command for ``package``."""
-    spec = PACKAGE_TEST_SPECS[package]
+    """Build the canonical AST-routed pytest command for ``package``."""
+    cov_target = PACKAGE_COVERAGE_TARGETS[package]
+    selected_tests = select_package_tests(package, repo_root=cwd)
     return [
         *resolve_pytest_command(cwd),
         "-q",
-        f"--cov={spec.cov_target}",
+        f"--cov={cov_target}",
         "--cov-report=xml",
         f"--cov-fail-under={cov_fail_under}",
         "-m",
         "not live",
         "--ignore=tests/live/",
-        *expand_test_args(spec.test_args, cwd),
+        *selected_tests,
     ]
 
 
@@ -147,7 +65,7 @@ def _default_runner(cmd: Sequence[str], cwd: Path, env: Mapping[str, str]) -> in
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run routed pytest and coverage checks for a single workspace package."
+        description="Run AST-routed pytest and coverage checks for a single workspace package."
     )
     parser.add_argument(
         "package",
@@ -155,7 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Workspace package directory name "
-            f"({', '.join(PACKAGE_TEST_SPECS)}); defaults to $PACKAGE."
+            f"({', '.join(PACKAGE_COVERAGE_TARGETS)}); defaults to $PACKAGE."
         ),
     )
     parser.add_argument(
@@ -192,8 +110,8 @@ def main(
     execute = runner or _default_runner
 
     package = (args.package if args.package is not None else env.get("PACKAGE", "")).strip()
-    if package not in PACKAGE_TEST_SPECS:
-        valid = ", ".join(PACKAGE_TEST_SPECS)
+    if package not in PACKAGE_COVERAGE_TARGETS:
+        valid = ", ".join(PACKAGE_COVERAGE_TARGETS)
         print(
             f"Unexpected test package: {package!r}. Expected one of: {valid}",
             file=sys.stderr,

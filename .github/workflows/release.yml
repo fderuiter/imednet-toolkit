@@ -137,20 +137,7 @@ jobs:
             PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
           fi
 
-          case "$PACKAGES" in
-            *'"core"'*)
-              TEST_PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
-              ;;
-            *'"plugins-workflows"'*)
-              case "$PACKAGES" in
-                *'"providers-airflow"'*) TEST_PACKAGES="$PACKAGES" ;;
-                *) TEST_PACKAGES="${PACKAGES%]}, \"providers-airflow\"]" ;;
-              esac
-              ;;
-            *)
-              TEST_PACKAGES="$PACKAGES"
-              ;;
-          esac
+          TEST_PACKAGES=$(python3 scripts/ci_plan.py --release-test-packages "$PACKAGES")
 
           echo "Release packages: $PACKAGES"
           echo "Test packages: $TEST_PACKAGES"

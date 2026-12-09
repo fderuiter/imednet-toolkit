@@ -82,17 +82,40 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    ("package", "expected_cov", "expected_fragment"),
+    ("package", "expected_cov", "expected_test_path", "forbidden_test_path"),
     [
-        ("core", "--cov=imednet", "--ignore-glob=*workflows*"),
-        ("plugins-workflows", "--cov=imednet_workflows", "tests/unit/workflows/"),
-        ("providers-airflow", "--cov=apache_airflow_providers_imednet", "test_airflow"),
-        ("plugins-sinks", "--cov=imednet_sinks", "packages/plugins-sinks/tests/"),
-        ("plugins-tui", "--cov=imednet_tui", "packages/plugins-tui/tests/"),
+        ("core", "--cov=imednet", "tests/unit/test_job_poller.py", None),
+        (
+            "plugins-workflows",
+            "--cov=imednet_workflows",
+            "tests/unit/test_airflow_state_provider.py",
+            "tests/unit/test_job_poller.py",
+        ),
+        (
+            "providers-airflow",
+            "--cov=apache_airflow_providers_imednet",
+            "tests/unit/test_airflow_operators.py",
+            "tests/unit/test_airflow_state_provider.py",
+        ),
+        (
+            "plugins-sinks",
+            "--cov=imednet_sinks",
+            "packages/plugins-sinks/tests/unit/test_sinks.py",
+            None,
+        ),
+        (
+            "plugins-tui",
+            "--cov=imednet_tui",
+            "packages/plugins-tui/tests/test_tui_plugin.py",
+            None,
+        ),
     ],
 )
-def test_package_tests_routes_all_five_packages_and_expands_globs(
-    package: str, expected_cov: str, expected_fragment: str
+def test_package_tests_routes_all_five_packages_via_ast(
+    package: str,
+    expected_cov: str,
+    expected_test_path: str,
+    forbidden_test_path: str | None,
 ) -> None:
     captured: list[tuple[list[str], dict[str, str]]] = []
 
@@ -107,9 +130,11 @@ def test_package_tests_routes_all_five_packages_and_expands_globs(
     assert expected_cov in cmd
     assert "--cov-fail-under=90" in cmd
     assert "--ignore=tests/live/" in cmd
-    assert any(expected_fragment in part for part in cmd)
+    assert expected_test_path in cmd
+    if forbidden_test_path is not None:
+        assert forbidden_test_path not in cmd
     assert not any(not part.startswith("-") and "*" in part for part in cmd), (
-        f"Expected positional globs to expand in real repo: {cmd}"
+        f"Expected concrete AST-routed test paths without globs: {cmd}"
     )
     assert "IMEDNET_TEST_WHEELS" not in env
 

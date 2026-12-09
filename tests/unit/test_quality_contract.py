@@ -867,7 +867,13 @@ def test_ci_build_scopes_to_build_matrix_and_run_tests_propagates_exit_code_5(tm
     )
     scripts_dir = tmp_path / "scripts"
     scripts_dir.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "ci_plan.py", scripts_dir / "ci_plan.py")
     shutil.copy2(ROOT / "scripts" / "run_package_tests.py", scripts_dir / "run_package_tests.py")
+
+    for workflow_rel in (".github/workflows/main.yml", ".github/workflows/release.yml"):
+        wf_text = (ROOT / workflow_rel).read_text(encoding="utf-8")
+        assert "TEST_ARGS=" not in wf_text
+        assert 'case "$PACKAGES" in' not in wf_text
     venv_bin = tmp_path / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
     dist_dir = tmp_path / "dist"
