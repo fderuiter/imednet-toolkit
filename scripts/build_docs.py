@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import json
 import os
@@ -54,59 +55,6 @@ def generate_adr_index(adr_dir: Path | None = None) -> None:
     print(f"Generated ADR catalog at {index_file} ({len(records)} records).")
 
 
-def build_and_stage_wheels(
-    repo_root: Path | None = None, wheels_dir: Path | None = None
-) -> list[Path]:
-    """Build pure Python wheels for workspace packages and stage into docs/_static/wheels/."""
-    if repo_root is None:
-        repo_root = Path(__file__).resolve().parent.parent
-
-    if wheels_dir is None:
-        wheels_dir = repo_root / "docs" / "_static" / "wheels"
-
-    wheels_dir.mkdir(parents=True, exist_ok=True)
-
-    # Clean existing staged wheels
-    for whl in wheels_dir.glob("*.whl"):
-        with contextlib.suppress(OSError):
-            whl.unlink()
-
-    uv_bin = shutil.which("uv") or "uv"
-    build_cmd = [
-        uv_bin,
-        "build",
-        "--all-packages",
-        "--wheel",
-        "--out-dir",
-        str(wheels_dir),
-    ]
-
-    print(f"Building pure Python workspace wheels into {wheels_dir}...")
-    try:
-        # Attempt offline build first to respect offline constraint
-        subprocess.run(build_cmd + ["--offline"], check=True, cwd=str(repo_root))
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        try:
-            subprocess.run(build_cmd, check=True, cwd=str(repo_root))
-        except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-            print(f"Warning: Failed to build wheels with uv: {exc}")
-
-    # Remove non-browser wheels (workspace root placeholder, Airflow server provider, CLI TUI)
-    excluded_patterns = (
-        "imednet_workspace-*.whl",
-        "apache_airflow_providers_imednet-*.whl",
-        "imednet_tui-*.whl",
-    )
-    for pattern in excluded_patterns:
-        for excluded_whl in wheels_dir.glob(pattern):
-            with contextlib.suppress(OSError):
-                excluded_whl.unlink()
-
-    staged = sorted(wheels_dir.glob("*.whl"))
-    print(f"Staged {len(staged)} wheel artifact(s) in {wheels_dir}: {[w.name for w in staged]}")
-    return staged
-
-
 BROWSER_WHEEL_SPECS: tuple[tuple[str, str], ...] = (
     ("imednet", "core"),
     ("imednet_workflows", "plugins-workflows"),
@@ -121,6 +69,56 @@ EXCLUDED_BROWSER_WHEEL_PREFIXES: tuple[str, ...] = (
     "imednet_tui-",
     "imednet-tui-",
 )
+
+
+def build_and_stage_wheels(
+    repo_root: Path | None = None, wheels_dir: Path | None = None
+) -> list[Path]:
+    """Build pure Python browser wheels defined in BROWSER_WHEEL_SPECS into docs/_static/wheels/."""
+    if repo_root is None:
+        repo_root = Path(__file__).resolve().parent.parent
+
+    if wheels_dir is None:
+        wheels_dir = repo_root / "docs" / "_static" / "wheels"
+
+    wheels_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clean existing staged wheels
+    for whl in wheels_dir.glob("*.whl"):
+        with contextlib.suppress(OSError):
+            whl.unlink()
+
+    uv_bin = shutil.which("uv") or "uv"
+    build_constraints = repo_root / "build-constraints.txt"
+
+    print(f"Building pure Python browser workspace wheels into {wheels_dir}...")
+    for _dist_prefix, pkg_dir_name in BROWSER_WHEEL_SPECS:
+        pkg_path = repo_root / "packages" / pkg_dir_name
+        if not pkg_path.is_dir():
+            print(f"Warning: Browser wheel package directory not found: {pkg_path}")
+            continue
+        build_cmd = [
+            uv_bin,
+            "build",
+            "--wheel",
+            "--out-dir",
+            str(wheels_dir),
+        ]
+        if build_constraints.is_file():
+            build_cmd.extend(["--build-constraints", str(build_constraints)])
+        build_cmd.append(str(pkg_path))
+        try:
+            # Attempt offline build first to respect offline constraint
+            subprocess.run([*build_cmd, "--offline"], check=True, cwd=str(repo_root))
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            try:
+                subprocess.run(build_cmd, check=True, cwd=str(repo_root))
+            except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+                print(f"Warning: Failed to build wheel for {pkg_dir_name} with uv: {exc}")
+
+    staged = sorted(wheels_dir.glob("*.whl"))
+    print(f"Staged {len(staged)} wheel artifact(s) in {wheels_dir}: {[w.name for w in staged]}")
+    return staged
 
 
 def write_wheel_manifest(
@@ -307,7 +305,27 @@ def generate_api_reference(api_dir: Path | None = None) -> None:
             raise
 
 
-def main() -> None:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for the documentation build entrypoint."""
+    parser = argparse.ArgumentParser(
+        description="Build and validate Sphinx documentation and interactive Pyodide wheels."
+    )
+    parser.add_argument(
+        "--skip-linkcheck",
+        action="store_true",
+        help="Skip live-network Sphinx linkcheck validation (used on pull requests).",
+    )
+    parser.add_argument(
+        "--mypy-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional persistent mypy cache directory forwarded to scripts/typecheck_docs.py.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
     require_sphinx_tools("sphinx-apidoc", "sphinx-build")
     generate_api_reference()
 
@@ -327,25 +345,31 @@ def main() -> None:
     run_command([sys.executable, "scripts/validate_showcases.py"])
 
     print("Type-checking documentation snippets...")
-    run_command([sys.executable, "scripts/typecheck_docs.py"])
+    typecheck_cmd = [sys.executable, "scripts/typecheck_docs.py"]
+    if args.mypy_cache_dir is not None:
+        typecheck_cmd.extend(["--mypy-cache-dir", str(args.mypy_cache_dir)])
+    run_command(typecheck_cmd)
 
     print("Running doctests...")
     run_command(
         ["sphinx-build", "-b", "doctest", "-W", "--keep-going", "docs", "docs/_build/doctest"]
     )
 
-    print("Checking hyperlinks...")
-    run_command(
-        [
-            "sphinx-build",
-            "-b",
-            "linkcheck",
-            "-W",
-            "--keep-going",
-            "docs",
-            "docs/_build/linkcheck",
-        ]
-    )
+    if args.skip_linkcheck:
+        print("Skipping live-network hyperlink check (--skip-linkcheck).")
+    else:
+        print("Checking hyperlinks...")
+        run_command(
+            [
+                "sphinx-build",
+                "-b",
+                "linkcheck",
+                "-W",
+                "--keep-going",
+                "docs",
+                "docs/_build/linkcheck",
+            ]
+        )
 
     print("Building HTML...")
     run_command(["sphinx-build", "-b", "html", "-W", "--keep-going", "docs", "docs/_build/html"])

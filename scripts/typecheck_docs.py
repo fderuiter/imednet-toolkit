@@ -534,7 +534,26 @@ def collect_snippets(repo_root: Path) -> list[ExtractedSnippet]:
     return snippets
 
 
-def typecheck_documentation(repo_root: Path) -> tuple[int, list[str]]:
+DEFAULT_MYPY_CACHE_DIR = Path(".mypy_cache") / "docs"
+
+
+def _resolve_mypy_cache_dir(repo_root: Path, mypy_cache_dir: Path | None) -> Path:
+    """Resolve and ensure the persistent mypy cache directory exists."""
+    if mypy_cache_dir is None:
+        cache_dir = repo_root / DEFAULT_MYPY_CACHE_DIR
+    elif mypy_cache_dir.is_absolute():
+        cache_dir = mypy_cache_dir
+    else:
+        cache_dir = repo_root / mypy_cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def typecheck_documentation(
+    repo_root: Path,
+    *,
+    mypy_cache_dir: Path | None = None,
+) -> tuple[int, list[str]]:
     """Extract documentation snippets to a TemporaryDirectory and run mypy on them.
 
     Returns:
@@ -553,6 +572,8 @@ def typecheck_documentation(repo_root: Path) -> tuple[int, list[str]]:
             resolved_src = str(src_dir.resolve())
             if resolved_src not in src_paths:
                 src_paths.append(resolved_src)
+
+    cache_dir = _resolve_mypy_cache_dir(repo_root, mypy_cache_dir)
 
     with tempfile.TemporaryDirectory(prefix="imednet_doc_snippets_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
@@ -582,6 +603,8 @@ def typecheck_documentation(repo_root: Path) -> tuple[int, list[str]]:
                 sys.executable,
                 "-m",
                 "mypy",
+                "--cache-dir",
+                str(cache_dir),
                 "--follow-imports=silent",
                 "--ignore-missing-imports",
                 "--no-strict-optional",
@@ -619,13 +642,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=Path("."),
         help="Repository root directory (default: current directory).",
     )
+    parser.add_argument(
+        "--mypy-cache-dir",
+        type=Path,
+        default=None,
+        help="Persistent mypy cache directory (default: <root-dir>/.mypy_cache/docs).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for documentation type-checking."""
     args = parse_args(argv)
-    count, errors = typecheck_documentation(args.root_dir)
+    count, errors = typecheck_documentation(args.root_dir, mypy_cache_dir=args.mypy_cache_dir)
     print(f"Extracted and checked {count} documentation Python snippet unit(s).")
 
     if errors:

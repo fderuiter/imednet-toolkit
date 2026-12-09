@@ -14,6 +14,17 @@ from typing import Any
 
 _QUALITY_IGNORED_PREFIXES = ("docs/", ".agents/")
 _IGNORED_PREFIXES = (*_QUALITY_IGNORED_PREFIXES, "examples/")
+_DOCS_IMPACTING_FILES = frozenset(
+    {
+        "scripts/build_docs.py",
+        "scripts/typecheck_docs.py",
+        "scripts/validate_docs.py",
+        "scripts/verify_pyodide_tutorials.py",
+        "pyproject.toml",
+        "uv.lock",
+        ".github/workflows/main.yml",
+    }
+)
 _WORKFLOW_UNIT_TESTS = frozenset(
     {
         "tests/integration/test_sync_worker_integration.py",
@@ -85,6 +96,17 @@ def is_ignored_path(file_path: str) -> bool:
     if _is_packaged_markdown_path(normalized):
         return False
     return normalized.startswith(_IGNORED_PREFIXES) or normalized.endswith(".md")
+
+
+def is_docs_impacting_path(file_path: str) -> bool:
+    """Return True when a changed path requires running the documentation validation job."""
+    normalized = _normalize_path(file_path)
+    if normalized.startswith("docs/") or normalized in _DOCS_IMPACTING_FILES:
+        return True
+    if normalized.startswith("packages/"):
+        parts = normalized.split("/")
+        return len(parts) >= 4 and bool(parts[1]) and parts[2] == "src"
+    return False
 
 
 def parse_dependency_name(dep_str: str) -> str:
@@ -179,17 +201,18 @@ def plan_ci_impact(
     """Determine which monorepo packages and workspace gates must run for changed paths."""
     cleaned_files = [line.strip() for line in changed_files if line.strip()]
 
-    def fallback() -> dict[str, Any]:
+    def fallback(*, run_docs: bool = True) -> dict[str, Any]:
         all_pkgs = list(packages.keys())
-        return {"test": all_pkgs, "build": list(all_pkgs), "quality": True}
+        return {"test": all_pkgs, "build": list(all_pkgs), "quality": True, "docs": run_docs}
 
     if not cleaned_files:
-        return fallback()
+        return fallback(run_docs=True)
 
     run_quality = not all(is_quality_ignored_path(path) for path in cleaned_files)
+    run_docs = any(is_docs_impacting_path(path) for path in cleaned_files)
 
     if all(is_ignored_path(path) for path in cleaned_files):
-        return {"test": [], "build": [], "quality": run_quality}
+        return {"test": [], "build": [], "quality": run_quality, "docs": run_docs}
 
     name_to_dir = {
         str(info["name"]): dir_name for dir_name, info in packages.items() if info.get("name")
@@ -219,7 +242,7 @@ def plan_ci_impact(
                 test_only_impacted.update(owners)
                 continue
 
-        return fallback()
+        return fallback(run_docs=run_docs)
 
     behavior_changed = set(build_impacted)
     added = True
@@ -248,7 +271,7 @@ def plan_ci_impact(
     test_impacted = behavior_changed.union(test_only_impacted, optional_test_impacted)
     ordered_build = [pkg for pkg in packages if pkg in build_impacted]
     ordered_test = [pkg for pkg in packages if pkg in test_impacted]
-    return {"build": ordered_build, "test": ordered_test, "quality": run_quality}
+    return {"build": ordered_build, "test": ordered_test, "quality": run_quality, "docs": run_docs}
 
 
 def _deduplicate_dependencies(raw_deps: Sequence[str]) -> list[str]:

@@ -130,3 +130,26 @@ def test_typecheck_docs_catches_literalinclude_showcase_js_and_untyped_defs(
     assert count == 2
     assert any("sliced_tutorial.py:" in err and "nonexistent_method" in err for err in errors)
     assert any("showcase.js:" in err and "Sized" in err for err in errors)
+
+
+def test_typecheck_docs_uses_persistent_mypy_cache_dir(tmp_path: Path) -> None:
+    """Verify --mypy-cache-dir persists mypy cache files across runs."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "guide.rst").write_text(
+        "Guide\n=====\n\n.. code-block:: python\n\n   x: int = 1\n",
+        encoding="utf-8",
+    )
+
+    custom_cache = tmp_path / "custom_mypy_cache"
+    assert main(["--root-dir", str(tmp_path), "--mypy-cache-dir", str(custom_cache)]) == 0
+    assert custom_cache.is_dir()
+    assert any(custom_cache.rglob("*.meta.json"))
+
+    # Default cache location under <root-dir>/.mypy_cache/docs is also created and populated
+    count, errors = typecheck_documentation(tmp_path)
+    assert count == 1
+    assert not errors
+    default_cache = tmp_path / ".mypy_cache" / "docs"
+    assert default_cache.is_dir()
+    assert any(default_cache.rglob("*.meta.json"))
