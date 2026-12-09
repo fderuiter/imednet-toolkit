@@ -1045,3 +1045,116 @@ def test_parse_revision_timestamp_utc_and_local_bounds_support_mm_dd_yyyy() -> N
     )
     assert matches_revision_date_bounds(in_window, local_bounds) is True
     assert matches_revision_date_bounds(out_of_window, local_bounds) is False
+
+
+def test_normalize_utc_timestamp_bound_for_operator_and_canonical_filters() -> None:
+    """Operator-aware UTC bound expansion maps <= and > to T23:59:59Z and <, >=, ==, != to T00:00:00Z."""
+    from imednet.utils.dates import normalize_utc_timestamp_bound_for_operator
+    from imednet.utils.filters import (
+        CANONICAL_UTC_ATTRIBUTES,
+        compile_raw_filter_expression,
+    )
+
+    for op, expected in (
+        ("<", "2026-01-10T00:00:00Z"),
+        ("<=", "2026-01-10T23:59:59Z"),
+        (">", "2026-01-10T23:59:59Z"),
+        (">=", "2026-01-10T00:00:00Z"),
+        ("==", "2026-01-10T00:00:00Z"),
+        ("!=", "2026-01-10T00:00:00Z"),
+    ):
+        assert normalize_utc_timestamp_bound_for_operator("2026-01-10", op=op) == expected
+        assert (
+            normalize_utc_timestamp_bound_for_operator("2026-01-10T14:30:00+02:00", op=op)
+            == "2026-01-10T12:30:00Z"
+        )
+
+    for attr in sorted(CANONICAL_UTC_ATTRIBUTES):
+        assert build_filter_string({attr: ("<", "2026-01-10")}) == f"{attr}<2026-01-10T00:00:00Z"
+        assert build_filter_string({attr: (">", "2026-01-10")}) == f"{attr}>2026-01-10T23:59:59Z"
+        assert build_filter_string({attr: ("<=", "2026-01-10")}) == f"{attr}<=2026-01-10T23:59:59Z"
+        assert build_filter_string({attr: (">=", "2026-01-10")}) == f"{attr}>=2026-01-10T00:00:00Z"
+        assert compile_raw_filter_expression(f"{attr}<2026-01-10") == f"{attr}<2026-01-10T00:00:00Z"
+        assert compile_raw_filter_expression(f"{attr}>2026-01-10") == f"{attr}>2026-01-10T23:59:59Z"
+        assert parse_filter_expression(f"{attr}<2026-01-10") == (
+            attr,
+            ("<", "2026-01-10T00:00:00Z"),
+        )
+        assert parse_filter_expression(f"{attr}>2026-01-10") == (
+            attr,
+            (">", "2026-01-10T23:59:59Z"),
+        )
+
+
+def test_revision_date_bounds_partition_half_open_ranges_without_overlap() -> None:
+    """Revision date bounds partition consecutive half-open ranges cleanly and reject empty [d, d)."""
+    from imednet.models.record_revisions import RecordRevision
+    from imednet.utils._revision_filters import (
+        matches_revision_date_bound,
+        matches_revision_date_bounds,
+        split_revision_date_bounds,
+    )
+    from imednet.utils.dates import parse_revision_timestamp_utc
+
+    revisions = [
+        RecordRevision(
+            studyKey="STUDY",
+            recordId=idx,
+            recordRevision=1,
+            dataRevision=1,
+            dateCreated=ts,
+        )
+        for idx, ts in enumerate(
+            (
+                "2026-01-08T23:59:59Z",
+                "2026-01-09T00:00:00Z",
+                "2026-01-09T12:00:00Z",
+                "2026-01-09T23:59:59Z",
+                "2026-01-10T00:00:00Z",
+                "2026-01-10T15:30:00Z",
+                "2026-01-10T23:59:59Z",
+                "2026-01-11T00:00:00Z",
+            ),
+            start=1,
+        )
+    ]
+
+    up_1, bounds_1 = split_revision_date_bounds(
+        {"filter": "dateCreated>=2026-01-09;dateCreated<2026-01-10"}
+    )
+    up_2, bounds_2 = split_revision_date_bounds(
+        {"filter": "dateCreated>=2026-01-10;dateCreated<2026-01-11"}
+    )
+    _, bounds_empty = split_revision_date_bounds(
+        {"filter": "dateCreated>=2026-01-10;dateCreated<2026-01-10"}
+    )
+
+    assert up_1 == {"filter": "dateCreated>=2026-01-09T00:00:00Z"}
+    assert bounds_1 == [
+        ("date_created", ">=", "2026-01-09T00:00:00Z"),
+        ("date_created", "<", "2026-01-10T00:00:00Z"),
+    ]
+    assert up_2 == {"filter": "dateCreated>=2026-01-10T00:00:00Z"}
+    assert bounds_2 == [
+        ("date_created", ">=", "2026-01-10T00:00:00Z"),
+        ("date_created", "<", "2026-01-11T00:00:00Z"),
+    ]
+
+    ids_1 = [r.record_id for r in revisions if matches_revision_date_bounds(r, bounds_1)]
+    ids_2 = [r.record_id for r in revisions if matches_revision_date_bounds(r, bounds_2)]
+    ids_empty = [r.record_id for r in revisions if matches_revision_date_bounds(r, bounds_empty)]
+
+    assert ids_1 == [2, 3, 4]
+    assert ids_2 == [5, 6, 7]
+    assert set(ids_1).isdisjoint(ids_2)
+    assert ids_empty == []
+
+    # Complementary pairs on the same date: (<, >=) and (<=, >) partition all timestamps
+    for rev in revisions:
+        rev_dt = parse_revision_timestamp_utc(rev.date_created)
+        assert matches_revision_date_bound(rev_dt, "<", "2026-01-10") != (
+            matches_revision_date_bound(rev_dt, ">=", "2026-01-10")
+        )
+        assert matches_revision_date_bound(rev_dt, "<=", "2026-01-10") != (
+            matches_revision_date_bound(rev_dt, ">", "2026-01-10")
+        )

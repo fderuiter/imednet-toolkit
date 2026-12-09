@@ -18,6 +18,7 @@ from imednet import cli
 from imednet.endpoints.visits import VisitsEndpoint
 from imednet.errors import ExportConfigurationError
 from imednet.integrations._record_timestamp_bounds import (
+    _coerce_record_timestamp_clauses,
     _combine_branch_with_watermark,
     _merge_and_condition,
     normalize_watermark_datetime,
@@ -132,7 +133,7 @@ def test_record_export_normalizes_date_created_modified_and_last_updated_with_an
     assert branch_dict == {
         "dateModified": (">=", "2026-06-01T08:15:30Z"),
         "dateCreated": (">=", "2026-05-01T00:00:00Z"),
-        "lastUpdated": (">", "2026-05-02T00:00:00Z"),
+        "lastUpdated": (">", "2026-05-02T23:59:59Z"),
     }
     assert post_pred is not None
     assert (
@@ -171,6 +172,16 @@ def test_record_export_normalizes_date_created_modified_and_last_updated_with_an
                 "dateCreated": "2026-05-05T00:00:00Z",
                 "lastUpdated": "2026-05-05T00:00:00Z",
                 "dateModified": "2026-06-10T00:00:00Z",
+            }
+        )
+        is False
+    )
+    assert (
+        post_pred(
+            {
+                "dateCreated": "2026-05-05T00:00:00Z",
+                "lastUpdated": "2026-05-06T00:00:00Z",
+                "dateModified": "2026-06-20T00:00:00Z",
             }
         )
         is False
@@ -453,3 +464,58 @@ def test_list_commands_accept_primary_ids_in_camel_and_snake_case(
         assert route.call_count == 1
         assert dict(route.calls[0].request.url.params)["filter"] == expected_filter
         assert json.loads(out) != []
+
+
+def test_coerce_and_combine_strict_bounds_complementary_pairs_and_empty_half_open() -> None:
+    """Strict '<' and '>' date-only bounds exclude the boundary day and yield empty [d, d) ranges."""
+    assert _coerce_record_timestamp_clauses(("<", "2026-01-10"), attr_name="dateModified") == [
+        ("<", datetime(2026, 1, 10, 0, 0, 0, tzinfo=UTC))
+    ]
+    assert _coerce_record_timestamp_clauses((">", "2026-01-10"), attr_name="dateModified") == [
+        (">", datetime(2026, 1, 10, 23, 59, 59, tzinfo=UTC))
+    ]
+    assert _coerce_record_timestamp_clauses(("<", date(2026, 1, 10)), attr_name="lastUpdated") == [
+        ("<", datetime(2026, 1, 10, 0, 0, 0, tzinfo=UTC))
+    ]
+    assert _coerce_record_timestamp_clauses((">", date(2026, 1, 10)), attr_name="lastUpdated") == [
+        (">", datetime(2026, 1, 10, 23, 59, 59, tzinfo=UTC))
+    ]
+
+    assert _combine_branch_with_watermark({"dateModified": ("<", "2026-01-10")}, None) == (
+        {"dateModified": ("<", "2026-01-10T00:00:00Z")},
+        None,
+    )
+    assert _combine_branch_with_watermark({"dateModified": (">", "2026-01-10")}, None) == (
+        {"dateModified": (">", "2026-01-10T23:59:59Z")},
+        None,
+    )
+
+    # Empty half-open range [2026-01-10, 2026-01-10) is unsatisfiable
+    assert (
+        _combine_branch_with_watermark(
+            {"dateModified": [(">=", "2026-01-10"), ("<", "2026-01-10")]},
+            None,
+        )
+        is None
+    )
+
+    # Complementary half-open slices [2026-01-09, 2026-01-10) and [2026-01-10, 2026-01-11)
+    first_slice = _combine_branch_with_watermark(
+        {"dateModified": [(">=", "2026-01-09"), ("<", "2026-01-10")]},
+        None,
+    )
+    second_slice = _combine_branch_with_watermark(
+        {"dateModified": [(">=", "2026-01-10"), ("<", "2026-01-11")]},
+        None,
+    )
+    assert first_slice is not None and first_slice[1] is not None
+    assert second_slice is not None and second_slice[1] is not None
+    assert first_slice[0] == {"dateModified": (">=", "2026-01-09T00:00:00Z")}
+    assert second_slice[0] == {"dateModified": (">=", "2026-01-10T00:00:00Z")}
+
+    # Boundary day timestamp is excluded from first slice and included in second slice
+    assert first_slice[1]({"dateModified": "2026-01-09T23:59:59Z"}) is True
+    assert first_slice[1]({"dateModified": "2026-01-10T00:00:00Z"}) is False
+    assert second_slice[1]({"dateModified": "2026-01-10T00:00:00Z"}) is True
+    assert second_slice[1]({"dateModified": "2026-01-10T23:59:59Z"}) is True
+    assert second_slice[1]({"dateModified": "2026-01-11T00:00:00Z"}) is False

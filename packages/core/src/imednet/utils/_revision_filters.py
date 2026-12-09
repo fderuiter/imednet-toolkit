@@ -9,6 +9,7 @@ from typing import Any
 from .dates import (
     format_iso_datetime,
     normalize_utc_timestamp_bound,
+    normalize_utc_timestamp_bound_for_operator,
     parse_revision_timestamp_utc,
 )
 from .filters import (
@@ -46,7 +47,7 @@ def matches_revision_date_bound(
     elif isinstance(bound_val, (str, date)):
         bound_str = bound_val if isinstance(bound_val, str) else bound_val.isoformat()
         try:
-            norm_str = normalize_utc_timestamp_bound(bound_str, is_end=op in ("<=", "<"))
+            norm_str = normalize_utc_timestamp_bound_for_operator(bound_str, op=op)
             bound_dt = parse_revision_timestamp_utc(norm_str)
         except ValueError:
             bound_dt = parse_revision_timestamp_utc(bound_val)
@@ -270,9 +271,9 @@ def split_revision_date_bounds(
                     unquoted_rhs, _ = _unquote_filter_scalar(raw_rhs, clause)
                     if not unquoted_rhs:
                         raise ValueError(f"Invalid filter format: '{clause}'. Empty filter value.")
-                    compiled_rhs = normalize_utc_timestamp_bound(
+                    compiled_rhs = normalize_utc_timestamp_bound_for_operator(
                         unquoted_rhs,
-                        is_end=op in ("<", "<="),
+                        op=op,
                     )
                     norm_clause = f"{camel_attr}{op}{compiled_rhs}"
                     raw_date_entries[camel_attr].append(("raw", norm_clause, op, compiled_rhs))

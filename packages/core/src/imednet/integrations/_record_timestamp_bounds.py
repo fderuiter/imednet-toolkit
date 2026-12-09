@@ -9,6 +9,7 @@ from typing import Any
 from imednet.utils.dates import (
     format_iso_datetime,
     normalize_utc_timestamp_bound,
+    normalize_utc_timestamp_bound_for_operator,
     parse_iso_datetime,
 )
 from imednet.utils.filters import _snake_to_camel, validate_filter_operator
@@ -128,17 +129,18 @@ def _coerce_record_timestamp_clauses(
     parsed: list[tuple[str, datetime]] = []
     for op, val in raw_items:
         validate_filter_operator(op, allow_regex=False)
-        is_end = op in ("<", "<=")
         if isinstance(val, bool) or val is None:
             raise ValueError(f"Invalid {attr_name} filter value: {val!r}")
         if isinstance(val, datetime):
             dt = parse_iso_datetime(format_iso_datetime(val))
         elif isinstance(val, date):
-            dt = parse_iso_datetime(normalize_utc_timestamp_bound(val.isoformat(), is_end=is_end))
+            dt = parse_iso_datetime(
+                normalize_utc_timestamp_bound_for_operator(val.isoformat(), op=op)
+            )
         elif isinstance(val, str):
             if not val.strip():
                 raise ValueError(f"Invalid {attr_name} filter value: {val!r}")
-            dt = parse_iso_datetime(normalize_utc_timestamp_bound(val, is_end=is_end))
+            dt = parse_iso_datetime(normalize_utc_timestamp_bound_for_operator(val, op=op))
         else:
             raise ValueError(f"Invalid {attr_name} filter value: {val!r}")
         parsed.append((op, dt))

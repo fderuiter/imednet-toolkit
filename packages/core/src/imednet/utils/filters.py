@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
 
 from imednet.utils.dates import (
     format_iso_datetime,
-    normalize_utc_timestamp_bound,
+    normalize_utc_timestamp_bound_for_operator,
     parse_iso_datetime,
 )
 
@@ -594,11 +594,10 @@ def _compile_utc_timestamp_value(
             f"UTC timestamp attribute '{attr_name}' requires a date or ISO-8601 timestamp, "
             f"got {val!r}."
         )
-    is_end = op in ("<", "<=")
     if isinstance(val, datetime):
         return format_iso_datetime(val)
     if isinstance(val, date):
-        return normalize_utc_timestamp_bound(val.isoformat(), is_end=is_end)
+        return normalize_utc_timestamp_bound_for_operator(val.isoformat(), op=op)
     if isinstance(val, str):
         stripped = val.strip()
         if not stripped:
@@ -615,7 +614,7 @@ def _compile_utc_timestamp_value(
         ):
             parse_iso_datetime(stripped)
             return stripped
-        return normalize_utc_timestamp_bound(stripped, is_end=is_end)
+        return normalize_utc_timestamp_bound_for_operator(stripped, op=op)
     raise ValueError(
         f"UTC timestamp attribute '{attr_name}' requires a date or ISO-8601 timestamp, got {val!r}."
     )
