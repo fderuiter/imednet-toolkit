@@ -151,7 +151,12 @@ class ListOperation(Generic[T]):
             params=self.params,
             page_size=self.page_size,
         )
-        return _PaginatedIterator(paginator, self._process_item)
+        parse_func = (
+            self.parse_func
+            if type(self)._process_item is ListOperation._process_item
+            else self._process_item
+        )
+        return _PaginatedIterator(paginator, parse_func)
 
     def execute_async(
         self,
@@ -178,4 +183,9 @@ class ListOperation(Generic[T]):
             self.path,
             **paginator_kwargs,
         )
-        return _AsyncPaginatedIterator(paginator, self._process_item)
+        parse_func = (
+            self.parse_func
+            if type(self)._process_item is ListOperation._process_item
+            else self._process_item
+        )
+        return _AsyncPaginatedIterator(paginator, parse_func)
