@@ -28,33 +28,63 @@ PUBLIC_MODULES_WITH_ALL = [
     "imednet.models",
     "imednet.orchestration",
     "imednet.pagination",
+    "imednet.testing",
     "imednet.utils",
     "imednet.validation",
-]
-
-# The testing module requires optional faker; checked separately below.
-OPTIONAL_MODULES_WITH_ALL = [
-    "imednet.testing",
 ]
 
 
 @pytest.mark.parametrize("module_name", PUBLIC_MODULES_WITH_ALL)
 def test_module_has_all(module_name: str) -> None:
-    """Every public module must declare __all__."""
+    """Every public module must declare __all__ and resolve all exported symbols."""
     mod = importlib.import_module(module_name)
     assert hasattr(mod, "__all__"), (
         f"{module_name} must define __all__ to declare its public surface"
     )
     assert isinstance(mod.__all__, (list, tuple)), f"{module_name}.__all__ must be a list or tuple"
+    missing: list[str] = []
+    for symbol in mod.__all__:
+        try:
+            getattr(mod, symbol)
+        except AttributeError:
+            missing.append(symbol)
+    assert not missing, f"{module_name}.__all__ lists unresolvable symbols: {missing}"
 
 
-@pytest.mark.parametrize("module_name", OPTIONAL_MODULES_WITH_ALL)
-def test_optional_module_has_all(module_name: str) -> None:
-    """Optional modules (extra dependencies) must also declare __all__ when available."""
-    mod = pytest.importorskip(module_name)
-    assert hasattr(mod, "__all__"), (
-        f"{module_name} must define __all__ to declare its public surface"
-    )
+def test_testing_module_reexports_helpers() -> None:
+    """All 17 exports in imednet.testing.__all__ match fake_data and typed_values callables."""
+    import imednet.testing as testing_mod
+    import imednet.testing.fake_data as fake_data_mod
+    import imednet.testing.typed_values as typed_values_mod
+
+    expected_exports = {
+        "canonical_type": typed_values_mod.canonical_type,
+        "fake_coding": fake_data_mod.fake_coding,
+        "fake_form": fake_data_mod.fake_form,
+        "fake_forms_for_cache": fake_data_mod.fake_forms_for_cache,
+        "fake_interval": fake_data_mod.fake_interval,
+        "fake_job": fake_data_mod.fake_job,
+        "fake_query": fake_data_mod.fake_query,
+        "fake_record": fake_data_mod.fake_record,
+        "fake_record_revision": fake_data_mod.fake_record_revision,
+        "fake_site": fake_data_mod.fake_site,
+        "fake_study": fake_data_mod.fake_study,
+        "fake_subject": fake_data_mod.fake_subject,
+        "fake_user": fake_data_mod.fake_user,
+        "fake_variable": fake_data_mod.fake_variable,
+        "fake_variables_for_cache": fake_data_mod.fake_variables_for_cache,
+        "fake_visit": fake_data_mod.fake_visit,
+        "value_for": typed_values_mod.value_for,
+    }
+
+    assert len(expected_exports) == 17
+    assert sorted(testing_mod.__all__) == sorted(expected_exports)
+    for name, expected_callable in expected_exports.items():
+        exported = getattr(testing_mod, name)
+        assert callable(exported), f"imednet.testing.{name} must be callable"
+        assert exported is expected_callable, (
+            f"imednet.testing.{name} must re-export {expected_callable!r}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -88,10 +118,6 @@ def _is_any(tp: object) -> bool:
     from typing import Any
 
     return tp is Any
-
-    if hasattr(method, "func"):
-        return get_type_hints(method.func)  # type: ignore[arg-type]
-    return get_type_hints(method)  # type: ignore[arg-type]
 
 
 def _get_type_hints_safe(method: object) -> dict[str, object]:
