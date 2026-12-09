@@ -58,6 +58,18 @@ def coerce_status(
     return str(value)
 
 
+_STATUS_VALUE_MAPS: dict[type[Enum], dict[str, Any]] = {}
+
+
+def _get_status_value_map(enum_cls: type[StatusEnumT]) -> dict[str, StatusEnumT]:
+    """Return a cached mapping of exact enum ``.value`` strings to enum members."""
+    value_map: dict[str, StatusEnumT] | None = _STATUS_VALUE_MAPS.get(enum_cls)
+    if value_map is None:
+        value_map = {member.value: member for member in enum_cls if isinstance(member.value, str)}
+        _STATUS_VALUE_MAPS[enum_cls] = value_map
+    return value_map
+
+
 def coerce_field_status(
     enum_cls: type[StatusEnumT],
     value: object,
@@ -66,11 +78,23 @@ def coerce_field_status(
     """Validate status field preserving verbatim strings unless matching an enum .value."""
     if value is None or isinstance(value, enum_cls):
         return cast("StatusEnumT | None", handler(value))
-    text = value if isinstance(value, str) else str(value)
-    stripped = text.strip()
-    for member in enum_cls:
-        if member.value == stripped:
-            return member
+    value_map: dict[str, StatusEnumT] | None = _STATUS_VALUE_MAPS.get(enum_cls)
+    if value_map is None:
+        value_map = _get_status_value_map(enum_cls)
+    if type(value) is str:
+        matched = value_map.get(value)
+        if matched is not None:
+            return matched
+        stripped = value.strip()
+        if stripped is not value:
+            matched = value_map.get(stripped)
+            if matched is not None:
+                return matched
+        return stripped
+    stripped = str(value).strip()
+    matched = value_map.get(stripped)
+    if matched is not None:
+        return matched
     return stripped
 
 

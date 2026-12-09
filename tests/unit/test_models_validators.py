@@ -519,3 +519,155 @@ def test_record_batch_validation_call_counts_and_subclass_validator_order(monkey
     )
     assert report.score == 0.0
     assert report.domain_scores == {"DM": 95.5, "AE": 0.0}
+
+
+def test_clean_record_validation_skips_normalise_and_enum_iteration():
+    """Verify clean Record payloads bypass _normalise and EnumType.__iter__ via Rust schemas and cached enum maps."""
+    import cProfile
+    import pstats
+
+    from imednet.models.records import Record, RecordStatus
+    from imednet.testing.fake_data import fake_record
+    from imednet.validation.cache import SchemaCache
+
+    cache = SchemaCache()
+    payloads = [fake_record(cache) for _ in range(200)]
+
+    # Warm enum cache once
+    warmed = Record.model_validate(payloads[0])
+    assert isinstance(warmed.record_status, (RecordStatus, str)) or warmed.record_status is None
+
+    profiler = cProfile.Profile()
+    profiler.enable()
+    for payload in payloads:
+        Record.model_validate(payload)
+        Record.from_json(payload)
+    profiler.disable()
+
+    stats = pstats.Stats(profiler).stats
+    called_funcs = {func_name: nc for (_file, _line, func_name), (_cc, nc, *_rest) in stats.items()}
+    assert called_funcs.get("_normalise", 0) == 0
+    assert called_funcs.get("_optional_str", 0) == 0
+    assert called_funcs.get("_optional_int", 0) == 0
+    assert called_funcs.get("_optional_bool", 0) == 0
+    assert called_funcs.get("_optional_dict", 0) == 0
+    assert called_funcs.get("__iter__", 0) == 0
+
+
+def test_cached_status_lookup_preserves_verbatim_unknown_across_all_models():
+    """Verify cached coerce_field_status resolves exact enum values and preserves verbatim custom strings across all callers."""
+    from imednet.models._lifecycle import _STATUS_VALUE_MAPS
+    from imednet.models.record_revisions import RecordRevision
+    from imednet.models.records import BaseRecordRequest, Record, RecordStatus
+    from imednet.models.sites import Site, SiteEnrollmentStatus
+    from imednet.models.subjects import Subject, SubjectStatus
+
+    # Exact enum values (including surrounding whitespace) resolve to enum members
+    assert Record.from_json({"recordId": 1, "recordStatus": "Record Complete"}).record_status is (
+        RecordStatus.RECORD_COMPLETE
+    )
+    assert Record.from_json({"recordId": 1, "recordStatus": "  Locked  "}).record_status is (
+        RecordStatus.LOCKED
+    )
+    assert (
+        BaseRecordRequest.model_validate(
+            {"recordId": 1, "recordStatus": "Record Incomplete"}
+        ).record_status
+        is RecordStatus.RECORD_INCOMPLETE
+    )
+    assert (
+        RecordRevision.from_json({"recordRevision": 1, "recordStatus": "Verified"}).record_status
+        is RecordStatus.VERIFIED
+    )
+    assert (
+        Site.from_json(
+            {"siteId": 1, "siteEnrollmentStatus": "Enrollment Open"}
+        ).site_enrollment_status
+        is SiteEnrollmentStatus.ENROLLMENT_OPEN
+    )
+    assert (
+        Subject.from_json({"subjectId": 1, "subjectStatus": "Enrolled"}).subject_status
+        is SubjectStatus.ENROLLED
+    )
+
+    # Custom / unknown strings are preserved verbatim (stripped) across all callers
+    assert Record.from_json(
+        {"recordId": 2, "recordStatus": "  Custom_Study_Status  "}
+    ).record_status == ("Custom_Study_Status")
+    assert (
+        BaseRecordRequest.model_validate(
+            {"recordId": 2, "recordStatus": "Custom_Req_Status"}
+        ).record_status
+        == "Custom_Req_Status"
+    )
+    assert (
+        RecordRevision.from_json(
+            {"recordRevision": 1, "recordStatus": "Custom_Rev_Status"}
+        ).record_status
+        == "Custom_Rev_Status"
+    )
+    assert (
+        Site.from_json(
+            {"siteId": 2, "siteEnrollmentStatus": "Custom_Site_Status"}
+        ).site_enrollment_status
+        == "Custom_Site_Status"
+    )
+    assert (
+        Subject.from_json({"subjectId": 2, "subjectStatus": "Custom_Subject_Status"}).subject_status
+        == "Custom_Subject_Status"
+    )
+
+    # All three status enum classes are cached in _STATUS_VALUE_MAPS
+    assert RecordStatus in _STATUS_VALUE_MAPS
+    assert SiteEnrollmentStatus in _STATUS_VALUE_MAPS
+    assert SubjectStatus in _STATUS_VALUE_MAPS
+
+
+def test_fast_path_preserves_json_schema_and_dynamic_drift_controls(monkeypatch, caplog):
+    """Verify fast-path union schemas preserve clean JSON schema and respect runtime strict/drift toggles."""
+    import logging
+
+    from pydantic import Field, ValidationError
+
+    from imednet.core.context import strict_mode_context
+    from imednet.models.base import ImednetBaseModel, _drift_reported
+
+    class FastPathSample(ImednetBaseModel):
+        label: str | None = Field(default=None, alias="label")
+        count: int | None = Field(default=None, alias="count")
+
+    json_schema = FastPathSample.model_json_schema()
+    assert json_schema["properties"]["label"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    assert json_schema["properties"]["count"]["anyOf"] == [{"type": "integer"}, {"type": "null"}]
+
+    # Blank string still normalizes to None on optional str via fallback
+    assert FastPathSample.model_validate({"label": "   ", "count": ""}).label is None
+    assert FastPathSample.model_validate({"label": "   ", "count": ""}).count is None
+
+    # Dynamic strict_mode_context toggles drift & coercion without recompiling the model
+    monkeypatch.setenv("IMEDNET_STRICT_MODE", "0")
+    assert FastPathSample.from_json({"label": "ok", "unexpectedKey": 1}).label == "ok"
+    with strict_mode_context(True):
+        with pytest.raises(ValidationError, match="unexpectedKey"):
+            FastPathSample.from_json({"label": "ok", "unexpectedKey": 1})
+
+    # Dynamic _drift_detection_enabled toggle works immediately
+    try:
+        FastPathSample._drift_detection_enabled = False
+        with strict_mode_context(True):
+            assert FastPathSample.from_json({"label": "ok", "unexpectedKey": 1}).label == "ok"
+    finally:
+        FastPathSample._drift_detection_enabled = True
+
+    # Dynamic imednet.drift DEBUG logging toggle works immediately
+    drift_logger = logging.getLogger("imednet.drift")
+    orig_level = drift_logger.level
+    try:
+        _drift_reported.clear()
+        caplog.clear()
+        drift_logger.setLevel(logging.DEBUG)
+        with caplog.at_level(logging.DEBUG, logger="imednet.drift"):
+            FastPathSample.model_validate({"label": "ok", "dynamicDriftField": 1})
+        assert "dynamicDriftField" in caplog.text
+    finally:
+        drift_logger.setLevel(orig_level)

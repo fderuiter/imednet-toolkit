@@ -18,7 +18,15 @@ from typing import (
     get_origin,
 )
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    ValidationInfo,
+    model_validator,
+)
+from pydantic_core import core_schema
 
 from imednet.core.context import is_strict_mode
 from imednet.utils.validators import (
@@ -182,7 +190,225 @@ def _get_normalizer(cls: type[BaseModel], field_name: str) -> Callable[[Any], An
 _drift_reported: set[str] = set()
 _FIELD_METADATA_CACHE: dict[type, tuple[set[str], list[tuple[str, str | None]]]] = {}
 _WIRE_FIELD_METADATA_CACHE: dict[type, tuple[set[str], list[tuple[str, str | None]]]] = {}
+_DRIFT_GATE_CACHE: dict[type, tuple[bool, bool]] = {}
+_WIRE_NON_WIRE_KEYS_CACHE: dict[type, frozenset[str]] = {}
 _HAS_VALIDATE_BY_ALIAS: bool = "by_alias" in inspect.signature(BaseModel.model_validate).parameters
+
+_OPTIONAL_SCHEMA_TYPES: dict[Callable[[Any], Any], str] = {
+    _optional_int: "int",
+    _optional_bool: "bool",
+    _optional_datetime: "datetime",
+    _optional_list: "list",
+    _optional_dict: "dict",
+}
+
+_REQUIRED_SCHEMA_TYPES: dict[Callable[[Any], Any], str] = {
+    parse_str_or_default: "str",
+    _required_int: "int",
+    parse_bool: "bool",
+    parse_datetime: "datetime",
+    parse_list_or_default: "list",
+    parse_dict_or_default: "dict",
+}
+
+_WRAPPER_FIELD_SCHEMA_TYPES: frozenset[str] = frozenset(
+    {"default", "function-before", "function-wrap", "function-after"}
+)
+
+
+def _find_model_fields_schema(
+    schema: Any,
+    target_cls: type[Any],
+) -> dict[str, Any] | None:
+    """Locate the ``model-fields`` core-schema node belonging to *target_cls*."""
+    node: Any = schema
+    while isinstance(node, dict):
+        node_type = node.get("type")
+        if node_type == "model-fields":
+            return node
+        if node_type == "model":
+            if node.get("cls") is not target_cls:
+                return None
+            node = node.get("schema")
+        elif node_type in {
+            "definitions",
+            "function-after",
+            "function-before",
+            "function-wrap",
+            "default",
+        }:
+            node = node.get("schema")
+        else:
+            return None
+    return None
+
+
+_CONSTRAINED_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {"min_length", "max_length", "pattern", "gt", "ge", "lt", "le", "multiple_of"}
+)
+
+
+def _has_schema_constraints(schema: dict[str, Any]) -> bool:
+    """Return True if *schema* carries Pydantic field constraints beyond its base type."""
+    return not _CONSTRAINED_SCHEMA_KEYS.isdisjoint(schema)
+
+
+def _build_fast_path_field_schema(
+    cls: type[BaseModel],
+    inner_schema: dict[str, Any],
+    normalizer: Callable[[Any], Any],
+) -> core_schema.CoreSchema:
+    """Wrap *inner_schema* so clean native values validate in Rust before Python fallback."""
+    fallback = core_schema.no_info_before_validator_function(
+        normalizer,
+        inner_schema,
+    )
+
+    def _js_preserve(
+        _cs: core_schema.CoreSchema,
+        js_handler: Any,
+        _orig: dict[str, Any] = inner_schema,
+    ) -> Any:
+        return js_handler(_orig)
+
+    js_meta: dict[str, Any] = {"pydantic_js_functions": [_js_preserve]}
+    schema_type = inner_schema.get("type")
+
+    if normalizer is _optional_str:
+        if (
+            cls.model_config.get("str_strip_whitespace", False)
+            and schema_type == "nullable"
+            and isinstance(inner_schema.get("schema"), dict)
+            and inner_schema["schema"].get("type") == "str"
+        ):
+            inner_str = inner_schema["schema"]
+            if _has_schema_constraints(inner_str):
+                fast_unconstrained_str = core_schema.str_schema(
+                    strict=True,
+                    strip_whitespace=True,
+                    min_length=1,
+                )
+                return core_schema.chain_schema(
+                    [
+                        core_schema.union_schema(
+                            [
+                                core_schema.none_schema(),
+                                fast_unconstrained_str,
+                                core_schema.no_info_plain_validator_function(normalizer),
+                            ],
+                            mode="left_to_right",
+                        ),
+                        inner_schema,
+                    ],
+                    metadata=js_meta,
+                    serialization=inner_schema,  # type: ignore[arg-type]
+                )
+            fast_str: dict[str, Any] = {
+                **inner_str,
+                "strict": True,
+                "strip_whitespace": True,
+                "min_length": 1,
+            }
+            return core_schema.union_schema(
+                [core_schema.none_schema(), fast_str, fallback],
+                mode="left_to_right",
+                metadata=js_meta,
+                serialization=inner_schema,  # type: ignore[arg-type]
+            )
+        return fallback
+
+    opt_expected = _OPTIONAL_SCHEMA_TYPES.get(normalizer)
+    if opt_expected is not None:
+        if (
+            schema_type == "nullable"
+            and isinstance(inner_schema.get("schema"), dict)
+            and inner_schema["schema"].get("type") == opt_expected
+        ):
+            inner_opt = inner_schema["schema"]
+            if _has_schema_constraints(inner_opt):
+                return core_schema.chain_schema(
+                    [
+                        core_schema.union_schema(
+                            [
+                                core_schema.none_schema(),
+                                {"type": opt_expected, "strict": True},
+                                core_schema.no_info_plain_validator_function(normalizer),
+                            ],
+                            mode="left_to_right",
+                        ),
+                        inner_schema,
+                    ],
+                    metadata=js_meta,
+                    serialization=inner_schema,  # type: ignore[arg-type]
+                )
+            fast_inner: dict[str, Any] = {**inner_opt, "strict": True}
+            return core_schema.union_schema(
+                [core_schema.none_schema(), fast_inner, fallback],
+                mode="left_to_right",
+                metadata=js_meta,
+                serialization=inner_schema,  # type: ignore[arg-type]
+            )
+        return fallback
+
+    req_expected = _REQUIRED_SCHEMA_TYPES.get(normalizer)
+    if req_expected is not None:
+        if schema_type == req_expected:
+            if _has_schema_constraints(inner_schema):
+                return core_schema.chain_schema(
+                    [
+                        core_schema.union_schema(
+                            [
+                                {"type": req_expected, "strict": True},
+                                core_schema.no_info_plain_validator_function(normalizer),
+                            ],
+                            mode="left_to_right",
+                        ),
+                        inner_schema,
+                    ],
+                    metadata=js_meta,
+                    serialization=inner_schema,  # type: ignore[arg-type]
+                )
+            fast_req: dict[str, Any] = {**inner_schema, "strict": True}
+            return core_schema.union_schema(
+                [fast_req, fallback],
+                mode="left_to_right",
+                metadata=js_meta,
+                serialization=inner_schema,  # type: ignore[arg-type]
+            )
+        return fallback
+
+    if normalizer is _extract_single_item:
+        return core_schema.union_schema(
+            [inner_schema, fallback],
+            mode="left_to_right",
+            metadata=js_meta,
+            serialization=inner_schema,  # type: ignore[arg-type]
+        )
+
+    return fallback
+
+
+def _get_drift_gate(cls: type[BaseModel]) -> tuple[bool, bool]:
+    """Return cached ``(warn_extra, has_required_fields)`` drift-gate flags for *cls*."""
+    gate = _DRIFT_GATE_CACHE.get(cls)
+    if gate is not None:
+        return gate
+    warn_extra = cls.model_config.get("extra") != "ignore"
+    has_required = any(field.is_required() for field in cls.model_fields.values())
+    gate = (warn_extra, has_required)
+    _DRIFT_GATE_CACHE[cls] = gate
+    return gate
+
+
+def _get_wire_non_wire_keys(cls: type[BaseModel]) -> frozenset[str]:
+    """Return cached model field names that are not valid wire keys for *cls*."""
+    non_wire = _WIRE_NON_WIRE_KEYS_CACHE.get(cls)
+    if non_wire is not None:
+        return non_wire
+    defined_fields, _ = _get_wire_metadata(cls)
+    non_wire = frozenset(cls.model_fields.keys() - defined_fields)
+    _WIRE_NON_WIRE_KEYS_CACHE[cls] = non_wire
+    return non_wire
 
 
 def _get_field_metadata(cls: type[BaseModel]) -> tuple[set[str], list[tuple[str, str | None]]]:
@@ -257,10 +483,46 @@ class ImednetBaseModel(BaseModel):
         _NORMALIZERS.pop(cls, None)
         _FIELD_METADATA_CACHE.pop(cls, None)
         _WIRE_FIELD_METADATA_CACHE.pop(cls, None)
+        _DRIFT_GATE_CACHE.pop(cls, None)
+        _WIRE_NON_WIRE_KEYS_CACHE.pop(cls, None)
         if getattr(cls, "__pydantic_complete__", False):
             _NORMALIZERS[cls] = {
                 field_name: _get_normalizer(cls, field_name) for field_name in cls.model_fields
             }
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        source: Any,
+        handler: GetCoreSchemaHandler,
+    ) -> core_schema.CoreSchema:
+        """Attach Rust fast-path field schemas with Python normalization fallbacks."""
+        schema = handler(source)
+        _DRIFT_GATE_CACHE.pop(cls, None)
+        _WIRE_NON_WIRE_KEYS_CACHE.pop(cls, None)
+        model_fields_schema = _find_model_fields_schema(schema, cls)
+        if model_fields_schema is None:
+            return schema
+        fields_map = model_fields_schema.get("fields")
+        if not isinstance(fields_map, dict):
+            return schema
+
+        for field_name, field_def in fields_map.items():
+            if field_name not in cls.model_fields or not isinstance(field_def, dict):
+                continue
+            normalizer = _get_normalizer(cls, field_name)
+            if normalizer is _identity:
+                continue
+            parent: dict[str, Any] = field_def
+            key = "schema"
+            current = parent.get(key)
+            while isinstance(current, dict) and current.get("type") in _WRAPPER_FIELD_SCHEMA_TYPES:
+                parent = current
+                key = "schema"
+                current = parent.get(key)
+            if isinstance(current, dict):
+                parent[key] = _build_fast_path_field_schema(cls, current, normalizer)
+        return schema
 
     @classmethod
     def from_json(cls, data: Any) -> Self:
@@ -305,8 +567,28 @@ class ImednetBaseModel(BaseModel):
         if type(data) is not dict and not isinstance(data, dict):
             return data
 
+        gate = _DRIFT_GATE_CACHE.get(cls)
+        if gate is None:
+            gate = _get_drift_gate(cls)
+        warn_extra, has_required = gate
+
+        is_strict = is_strict_mode()
+        debug_drift = _drift_logger.isEnabledFor(logging.DEBUG)
+        check_additive = is_strict or warn_extra or debug_drift
+
         ctx = info.context
         is_wire = type(ctx) is dict and bool(ctx.get("wire"))
+
+        if not check_additive and not has_required:
+            if not is_wire:
+                return data
+            non_wire_keys = _WIRE_NON_WIRE_KEYS_CACHE.get(cls)
+            if non_wire_keys is None:
+                non_wire_keys = _get_wire_non_wire_keys(cls)
+            if non_wire_keys and not non_wire_keys.isdisjoint(data):
+                return {k: v for k, v in data.items() if k not in non_wire_keys}
+            return data
+
         if is_wire:
             try:
                 defined_fields, required_fields = _WIRE_FIELD_METADATA_CACHE[cls]
@@ -318,11 +600,7 @@ class ImednetBaseModel(BaseModel):
             except KeyError:
                 defined_fields, required_fields = _get_field_metadata(cls)
 
-        is_strict = is_strict_mode()
-        warn_extra = cls.model_config.get("extra") != "ignore"
-        debug_drift = _drift_logger.isEnabledFor(logging.DEBUG)
-
-        if is_strict or warn_extra or debug_drift:
+        if check_additive:
             unexpected_fields = data.keys() - defined_fields
             if unexpected_fields:
                 msg = f"Drift detected (additive): {cls.__name__} received unexpected fields: {', '.join(sorted(unexpected_fields))}"
@@ -355,22 +633,24 @@ class ImednetBaseModel(BaseModel):
                     _drift_reported.add(msg)
                     _drift_logger.warning(msg)
 
-        if is_wire and data.keys() & (cls.model_fields.keys() - defined_fields):
-            return {
-                k: v for k, v in data.items() if k not in cls.model_fields or k in defined_fields
-            }
+        if is_wire:
+            non_wire_keys = _WIRE_NON_WIRE_KEYS_CACHE.get(cls)
+            if non_wire_keys is None:
+                non_wire_keys = _get_wire_non_wire_keys(cls)
+            if non_wire_keys and not non_wire_keys.isdisjoint(data):
+                return {k: v for k, v in data.items() if k not in non_wire_keys}
 
         return data
 
-    @field_validator("*", check_fields=False, mode="before")
+    @classmethod
     def _normalise(cls, v: Any, info: Any) -> Any:
         """Normalize common primitive types before validation."""
         try:
-            return _NORMALIZERS[cls][info.field_name](v)  # type: ignore[index]
+            return _NORMALIZERS[cls][info.field_name](v)
         except KeyError:
             if not info.field_name:
                 return v
-            return _get_normalizer(cls, info.field_name)(v)  # type: ignore[arg-type]
+            return _get_normalizer(cls, info.field_name)(v)
 
 
 class SortField(ImednetBaseModel):
