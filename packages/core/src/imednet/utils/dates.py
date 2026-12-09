@@ -290,10 +290,34 @@ def normalize_utc_timestamp_bound(value: str, *, is_end: bool = False) -> str:
     return format_iso_datetime(dt)
 
 
+def normalize_utc_timestamp_bound_for_operator(value: str, *, op: str) -> str:
+    """Normalize a date or timestamp string to a UTC bound for a comparison operator.
+
+    For date-only inputs, ``<=`` and ``>`` expand to end-of-day (``T23:59:59Z``)
+    so that ``<= YYYY-MM-DD`` includes the boundary day and ``> YYYY-MM-DD``
+    excludes it. All other comparison operators (``<``, ``>=``, ``==``, ``!=``)
+    expand to start-of-day (``T00:00:00Z``) so that ``< YYYY-MM-DD`` excludes
+    the boundary day and ``>= YYYY-MM-DD`` includes it. Full timestamps are
+    converted to whole-second UTC ending with ``Z``.
+
+    Args:
+        value: Date or ISO 8601 datetime string.
+        op: Comparison operator (e.g. ``"<"``, ``"<="``, ``">"``, ``">="``, ``"=="``, ``"!="``).
+
+    Returns:
+        Canonical ISO 8601 UTC timestamp string ending with ``Z``.
+
+    Raises:
+        ValueError: If ``value`` is empty or cannot be parsed as a valid date or datetime.
+    """
+    return normalize_utc_timestamp_bound(value, is_end=op in ("<=", ">"))
+
+
 __all__ = [
     "format_iso_datetime",
     "normalize_iso_date",
     "normalize_utc_timestamp_bound",
+    "normalize_utc_timestamp_bound_for_operator",
     "parse_iso_datetime",
     "parse_revision_timestamp_utc",
 ]
