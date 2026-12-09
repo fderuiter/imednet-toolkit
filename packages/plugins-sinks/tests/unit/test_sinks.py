@@ -2945,6 +2945,262 @@ class TestSnowflakeSchemaEvolutionAndTabularMerge:
         assert table_data[("study_case", 3)]["lab_value"] == "below_detection_limit"
         assert table_data[("study_case", 4)]["lab_value"] == "99"
 
+    def test_snowflake_schema_cache_reuses_metadata_evolves_and_clears_on_close(
+        self, monkeypatch, tmp_path
+    ):
+        """Multi-batch SnowflakeExportSink queries INFORMATION_SCHEMA once, evolves from cache, and clears on close."""
+        import re
+
+        import imednet_sinks.warehouse as wh_mod
+        from imednet.models.records import Record
+        from imednet_sinks.warehouse import SnowflakeExportSink, SnowflakeSinkConfig
+
+        sf, _conn, cursor = _fake_snowflake_module()
+        orig_require = wh_mod._require_optional_dep
+        monkeypatch.setattr(
+            wh_mod,
+            "_require_optional_dep",
+            lambda pkg, extras: sf if pkg == "snowflake.connector" else orig_require(pkg, extras),
+        )
+
+        table_cols: dict[str, str] = {}
+        executed_sqls: list[str] = []
+
+        def fake_execute(sql: str) -> None:
+            executed_sqls.append(sql)
+            if "INFORMATION_SCHEMA.COLUMNS" in sql:
+                cursor.fetchall.return_value = [
+                    {"COLUMN_NAME": c_name, "DATA_TYPE": c_type}
+                    for c_name, c_type in table_cols.items()
+                ]
+            elif sql.startswith("CREATE TABLE IF NOT EXISTS"):
+                for c_name, c_type in re.findall(
+                    r'"([A-Za-z0-9_$]+)"\s+(NUMBER\(38,\s*\d+\)|[A-Z_]+)',
+                    sql.split("(", 1)[1],
+                ):
+                    table_cols[c_name] = c_type
+                cursor.fetchall.return_value = []
+            elif sql.startswith("ALTER TABLE") and "ADD COLUMN" in sql:
+                for c_name, c_type in re.findall(
+                    r'"([A-Za-z0-9_$]+)"\s+(NUMBER\(38,\s*\d+\)|[A-Z_]+)',
+                    sql.split("ADD COLUMN", 1)[1],
+                ):
+                    table_cols[c_name] = c_type
+                cursor.fetchall.return_value = []
+            elif sql.startswith("ALTER TABLE") and "DROP COLUMN" in sql:
+                m_drop = re.search(r'DROP COLUMN "([^"]+)"', sql)
+                assert m_drop is not None
+                table_cols.pop(m_drop.group(1), None)
+                cursor.fetchall.return_value = []
+            elif sql.startswith("ALTER TABLE") and "RENAME COLUMN" in sql:
+                m_ren = re.search(r'RENAME COLUMN "([^"]+)" TO "([^"]+)"', sql)
+                assert m_ren is not None
+                table_cols[m_ren.group(2)] = table_cols.pop(m_ren.group(1))
+                cursor.fetchall.return_value = []
+            else:
+                cursor.fetchall.return_value = []
+
+        cursor.execute.side_effect = fake_execute
+
+        cfg = SnowflakeSinkConfig(
+            study_key="STUDY_CACHE",
+            account="acct",
+            user="loader",
+            password="secret",  # pragma: allowlist secret
+            database="CLINICAL_DB",
+            schema="RAW",
+            warehouse="COMPUTE_WH",
+            stage="MY_STAGE",
+            table="RECORDS_CACHE",
+            local_staging_dir=str(tmp_path),
+        )
+
+        with SnowflakeExportSink(config=cfg) as sink:
+            sink.write_batch(
+                [
+                    Record(
+                        record_id=1,
+                        form_id=1,
+                        subject_key="S1",
+                        record_data={"lab_value": 42, "note": "init"},
+                    )
+                ],
+                batch_id="b1",
+            )
+            info_queries = [s for s in executed_sqls if "INFORMATION_SCHEMA.COLUMNS" in s]
+            assert len(info_queries) == 1
+
+            # Batch 2: evolve new column + widen existing numeric column using cached schema
+            b2_start = len(executed_sqls)
+            sink.write_batch(
+                [
+                    Record(
+                        record_id=2,
+                        form_id=1,
+                        subject_key="S2",
+                        record_data={
+                            "lab_value": "below_limit",
+                            "note": "second",
+                            "extra_flag": True,
+                        },
+                    )
+                ],
+                batch_id="b2",
+            )
+            b2_sqls = executed_sqls[b2_start:]
+            assert not any("INFORMATION_SCHEMA.COLUMNS" in s for s in b2_sqls)
+            assert any(
+                'SET "LAB_VALUE__IMEDNET_TMP" = TO_VARCHAR("LAB_VALUE")' in s for s in b2_sqls
+            )
+            assert any('ADD COLUMN "EXTRA_FLAG" BOOLEAN' in s for s in b2_sqls)
+            assert table_cols["LAB_VALUE"] == "VARCHAR"
+            assert table_cols["EXTRA_FLAG"] == "BOOLEAN"
+
+            # Batch 3: narrower numeric value into widened VARCHAR column requires no DDL or metadata query
+            b3_start = len(executed_sqls)
+            sink.write_batch(
+                [
+                    Record(
+                        record_id=3,
+                        form_id=1,
+                        subject_key="S3",
+                        record_data={"lab_value": 99, "note": "third", "extra_flag": False},
+                    )
+                ],
+                batch_id="b3",
+            )
+            b3_sqls = executed_sqls[b3_start:]
+            assert not any("INFORMATION_SCHEMA.COLUMNS" in s for s in b3_sqls)
+            assert not any("ALTER TABLE" in s for s in b3_sqls)
+
+        assert sink._table_schema_cache == {}
+        assert sink._table_columns_cache == {}
+        assert sink._ensured_tables == set()
+
+    def test_snowflake_schema_cache_invalidates_and_refreshes_on_ddl_and_load_retry(
+        self, monkeypatch, tmp_path
+    ):
+        """DDL or staged load failures evict cached table schema so retry re-queries INFORMATION_SCHEMA."""
+        import re
+
+        import imednet_sinks.warehouse as wh_mod
+        from imednet.models.records import Record
+        from imednet_sinks.warehouse import SnowflakeExportSink, SnowflakeSinkConfig
+
+        sf, _conn, cursor = _fake_snowflake_module()
+        orig_require = wh_mod._require_optional_dep
+        monkeypatch.setattr(
+            wh_mod,
+            "_require_optional_dep",
+            lambda pkg, extras: sf if pkg == "snowflake.connector" else orig_require(pkg, extras),
+        )
+
+        table_cols: dict[str, str] = {}
+        executed_sqls: list[str] = []
+        fail_next_merge = False
+        fail_next_alter = False
+
+        def fake_execute(sql: str) -> None:
+            nonlocal fail_next_merge, fail_next_alter
+            executed_sqls.append(sql)
+            if "INFORMATION_SCHEMA.COLUMNS" in sql:
+                cursor.fetchall.return_value = [
+                    {"COLUMN_NAME": c_name, "DATA_TYPE": c_type}
+                    for c_name, c_type in table_cols.items()
+                ]
+            elif sql.startswith("CREATE TABLE IF NOT EXISTS"):
+                for c_name, c_type in re.findall(
+                    r'"([A-Za-z0-9_$]+)"\s+(NUMBER\(38,\s*\d+\)|[A-Z_]+)',
+                    sql.split("(", 1)[1],
+                ):
+                    table_cols[c_name] = c_type
+                cursor.fetchall.return_value = []
+            elif sql.startswith("ALTER TABLE") and "ADD COLUMN" in sql:
+                if fail_next_alter:
+                    fail_next_alter = False
+                    raise RuntimeError("External DDL drift on ALTER TABLE")
+                for c_name, c_type in re.findall(
+                    r'"([A-Za-z0-9_$]+)"\s+(NUMBER\(38,\s*\d+\)|[A-Z_]+)',
+                    sql.split("ADD COLUMN", 1)[1],
+                ):
+                    table_cols[c_name] = c_type
+                cursor.fetchall.return_value = []
+            elif sql.startswith("MERGE INTO"):
+                if fail_next_merge:
+                    fail_next_merge = False
+                    table_cols.clear()
+                    raise RuntimeError("SQL compilation error: Object does not exist")
+                cursor.fetchall.return_value = []
+            else:
+                cursor.fetchall.return_value = []
+
+        cursor.execute.side_effect = fake_execute
+
+        cfg = SnowflakeSinkConfig(
+            study_key="STUDY_DRIFT",
+            account="acct",
+            user="loader",
+            password="secret",  # pragma: allowlist secret
+            database="CLINICAL_DB",
+            schema="RAW",
+            warehouse="COMPUTE_WH",
+            stage="MY_STAGE",
+            table="RECORDS_DRIFT",
+            local_staging_dir=str(tmp_path),
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+
+        with SnowflakeExportSink(config=cfg) as sink:
+            sink.write_batch(
+                [
+                    Record(
+                        record_id=1,
+                        form_id=1,
+                        subject_key="S1",
+                        record_data={"score": 10},
+                    )
+                ],
+                batch_id="b1",
+            )
+            assert sum("INFORMATION_SCHEMA.COLUMNS" in s for s in executed_sqls) == 1
+
+            # Simulate external table drop surfacing during MERGE INTO; retry must re-query and recreate
+            fail_next_merge = True
+            b2_start = len(executed_sqls)
+            sink.write_batch(
+                [
+                    Record(
+                        record_id=2,
+                        form_id=1,
+                        subject_key="S2",
+                        record_data={"score": 20},
+                    )
+                ],
+                batch_id="b2",
+            )
+            b2_sqls = executed_sqls[b2_start:]
+            assert sum("INFORMATION_SCHEMA.COLUMNS" in s for s in b2_sqls) == 1
+            assert any(s.startswith("CREATE TABLE IF NOT EXISTS") for s in b2_sqls)
+
+            # Simulate external DDL drift surfacing during ALTER TABLE ADD COLUMN; retry must refresh
+            fail_next_alter = True
+            b3_start = len(executed_sqls)
+            sink.write_batch(
+                [
+                    Record(
+                        record_id=3,
+                        form_id=1,
+                        subject_key="S3",
+                        record_data={"score": 30, "drift_col": "recovered"},
+                    )
+                ],
+                batch_id="b3",
+            )
+            b3_sqls = executed_sqls[b3_start:]
+            assert sum("INFORMATION_SCHEMA.COLUMNS" in s for s in b3_sqls) == 1
+            assert table_cols["DRIFT_COL"] == "VARCHAR"
+
     def test_export_to_snowflake_run_scoped_batches_and_soft_vs_hard_delete(
         self, monkeypatch, tmp_path
     ):

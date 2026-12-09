@@ -556,3 +556,143 @@ async def test_async_sinks_namespace_properties_deprecated_args_and_snowflake_br
         bad_ns = AsyncSinksNamespace(sync_sdk)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="AsyncImednetSDK"):
             await bad_ns.export_to_mongodb("STUDY", "mongodb://localhost:27017", "db", "col")
+
+
+@pytest.mark.asyncio
+async def test_async_snowflake_schema_cache_reuses_evolves_and_refreshes_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """AsyncSnowflakeExportSink caches schema across batches, evolves from cache, and refreshes on load retry."""
+    import re
+
+    import imednet_sinks.warehouse as wh_mod
+
+    sf = ModuleType("snowflake.connector")
+    conn = MagicMock()
+    cursor = MagicMock()
+    conn.cursor.return_value = cursor
+    sf.connect = MagicMock(return_value=conn)  # type: ignore[attr-defined]
+
+    orig_require = wh_mod._require_optional_dep
+    monkeypatch.setattr(
+        wh_mod,
+        "_require_optional_dep",
+        lambda name, extras: sf if name == "snowflake.connector" else orig_require(name, extras),
+    )
+
+    catalog: dict[str, str] = {}
+    executed_sqls: list[str] = []
+    fail_next_copy = False
+
+    def _exec(sql: str) -> None:
+        nonlocal fail_next_copy
+        executed_sqls.append(sql)
+        if "INFORMATION_SCHEMA.COLUMNS" in sql:
+            cursor.fetchall.return_value = [(c_name, c_type) for c_name, c_type in catalog.items()]
+        elif sql.startswith("CREATE TABLE IF NOT EXISTS"):
+            for c_name, c_type in re.findall(
+                r'"([A-Za-z0-9_$]+)"\s+(NUMBER\(38,\s*\d+\)|[A-Z_]+)',
+                sql.split("(", 1)[1],
+            ):
+                catalog[c_name] = c_type
+            cursor.fetchall.return_value = []
+        elif sql.startswith("ALTER TABLE") and "ADD COLUMN" in sql:
+            for c_name, c_type in re.findall(
+                r'"([A-Za-z0-9_$]+)"\s+(NUMBER\(38,\s*\d+\)|[A-Z_]+)',
+                sql.split("ADD COLUMN", 1)[1],
+            ):
+                catalog[c_name] = c_type
+            cursor.fetchall.return_value = []
+        elif sql.startswith("ALTER TABLE") and "DROP COLUMN" in sql:
+            m_drop = re.search(r'DROP COLUMN "([^"]+)"', sql)
+            assert m_drop is not None
+            catalog.pop(m_drop.group(1), None)
+            cursor.fetchall.return_value = []
+        elif sql.startswith("ALTER TABLE") and "RENAME COLUMN" in sql:
+            m_ren = re.search(r'RENAME COLUMN "([^"]+)" TO "([^"]+)"', sql)
+            assert m_ren is not None
+            catalog[m_ren.group(2)] = catalog.pop(m_ren.group(1))
+            cursor.fetchall.return_value = []
+        elif sql.startswith("COPY INTO"):
+            if fail_next_copy:
+                fail_next_copy = False
+                catalog.clear()
+                raise RuntimeError("External table drop before COPY INTO")
+            cursor.fetchall.return_value = []
+        else:
+            cursor.fetchall.return_value = []
+
+    cursor.execute.side_effect = _exec
+
+    cfg = SnowflakeSinkConfig(
+        study_key="STUDY_ASYNC_CACHE",
+        account="acct",
+        user="svc",
+        password="secret",  # pragma: allowlist secret
+        database="CLINICAL",
+        schema="RAW",
+        warehouse="WH",
+        stage="STG",
+        table="ASYNC_RECORDS",
+        idempotent=False,
+        local_staging_dir=str(tmp_path),
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+
+    async with AsyncSnowflakeExportSink(cfg) as sink:
+        await sink.write_batch(
+            [
+                Record(
+                    record_id=1,
+                    form_id=1,
+                    subject_key="S1",
+                    record_data={"score": 10},
+                )
+            ],
+            batch_id="async_b1",
+        )
+        assert sum("INFORMATION_SCHEMA.COLUMNS" in s for s in executed_sqls) == 1
+
+        # Batch 2: widen score and add comment using cached schema only
+        b2_start = len(executed_sqls)
+        await sink.write_batch(
+            [
+                Record(
+                    record_id=2,
+                    form_id=1,
+                    subject_key="S2",
+                    record_data={"score": "n/a", "comment": "widened"},
+                )
+            ],
+            batch_id="async_b2",
+        )
+        b2_sqls = executed_sqls[b2_start:]
+        assert not any("INFORMATION_SCHEMA.COLUMNS" in s for s in b2_sqls)
+        assert any('SET "SCORE__IMEDNET_TMP" = TO_VARCHAR("SCORE")' in s for s in b2_sqls)
+        assert any('ADD COLUMN "COMMENT" VARCHAR' in s for s in b2_sqls)
+        assert catalog["SCORE"] == "VARCHAR"
+        assert catalog["COMMENT"] == "VARCHAR"
+
+        # Batch 3: COPY INTO failure evicts cache and retry refreshes schema
+        fail_next_copy = True
+        b3_start = len(executed_sqls)
+        await sink.write_batch(
+            [
+                Record(
+                    record_id=3,
+                    form_id=1,
+                    subject_key="S3",
+                    record_data={"score": 30, "comment": "after_retry"},
+                )
+            ],
+            batch_id="async_b3",
+        )
+        b3_sqls = executed_sqls[b3_start:]
+        assert sum("INFORMATION_SCHEMA.COLUMNS" in s for s in b3_sqls) == 1
+        assert any(s.startswith("CREATE TABLE IF NOT EXISTS") for s in b3_sqls)
+
+    assert sink._table_schema_cache == {}
+    assert sink._table_columns_cache == {}
+    assert sink._ensured_tables == set()
