@@ -1,5 +1,6 @@
 """Endpoint for managing visits (interval instances) in a study."""
 
+from imednet.constants import LARGE_PAGE_SIZE
 from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEndpoint
 from imednet.models.visits import Visit
 
@@ -9,6 +10,7 @@ class VisitsOperationDef:
 
     PATH = "visits"
     MODEL = Visit
+    PAGE_SIZE = LARGE_PAGE_SIZE
     FILTER_ATTRIBUTES = frozenset(
         {
             "visitId",
