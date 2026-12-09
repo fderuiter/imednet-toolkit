@@ -345,14 +345,27 @@ def _mask_scalar_if_sensitive(
     mask_phi: bool = True,
     registry: SensitivityRegistry | None = None,
     as_sdtm: bool = False,
+    is_birth_sdtm: bool | None = None,
+    is_sensitive: bool | None = None,
 ) -> Any:
     """Apply ``SensitivityRegistry`` masking to a clinical variable value when ``mask_phi=True``."""
     if not mask_phi or value is None:
         return value
     active_reg = global_sensitivity_registry if registry is None else registry
-    if as_sdtm and _is_birth_variable(var_name) and not active_reg.is_exempt(var_name):
-        return format_iso8601_dtc(value, mask_phi=True)
-    if _is_cdisc_identifier_sensitive(active_reg, var_name, item_oid, label=label):
+    if as_sdtm:
+        birth_flag = (
+            (_is_birth_variable(var_name) and not active_reg.is_exempt(var_name))
+            if is_birth_sdtm is None
+            else is_birth_sdtm
+        )
+        if birth_flag:
+            return format_iso8601_dtc(value, mask_phi=True)
+    sens_flag = (
+        _is_cdisc_identifier_sensitive(active_reg, var_name, item_oid, label=label)
+        if is_sensitive is None
+        else is_sensitive
+    )
+    if sens_flag:
         return MASKED_SENTINEL
     if isinstance(value, (dict, list, tuple)):
         return mask_clinical_phi(value, registry=active_reg)
@@ -1308,6 +1321,8 @@ def build_odm_archive(
         roid_v = str(_attr_or_key(r, "record_oid", "recordOid") or "")
         return (0 if sk_opt is not None else 1, sk_opt or "", se_v, fk_v, rid_int, roid_v)
 
+    sensitive_var_cache: dict[tuple[str, str], bool] = {}
+
     for rec in sorted(records_list, key=_rec_sort_key):
         subj_key = _resolve_clean_subject_key(rec)
         vid = _attr_or_key(rec, "visit_id", "visitId")
@@ -1380,16 +1395,26 @@ def build_odm_archive(
             raw_val = rec_data_map.get(var_name)
             if mask_phi and raw_val is not None and var_name in inherited_sens_vars:
                 masked_val: Any = MASKED_SENTINEL
-            else:
+            elif mask_phi and raw_val is not None:
+                sens_key = (form_oid, var_name)
+                is_sens = sensitive_var_cache.get(sens_key)
+                if is_sens is None:
+                    is_sens = _is_cdisc_identifier_sensitive(
+                        reg, var_name, item_oid, label=var_label
+                    )
+                    sensitive_var_cache[sens_key] = is_sens
                 masked_val = _mask_scalar_if_sensitive(
                     raw_val,
                     var_name=var_name,
                     item_oid=item_oid,
                     label=var_label,
-                    mask_phi=mask_phi,
+                    mask_phi=True,
                     registry=reg,
                     as_sdtm=False,
+                    is_sensitive=is_sens,
                 )
+            else:
+                masked_val = raw_val
             val_str, is_null = _format_odm_item_value(masked_val)
             raw_var_anns = (
                 ann_by_rec_var.get((rid_int, var_name), ()) if rid_int is not None else ()
@@ -3273,6 +3298,18 @@ def build_dataset_json_bundle(
                         existing_out = target_upper
                     source_cols_by_out[existing_out].append(raw_col)
 
+            col_is_birth: dict[str, bool] = {}
+            col_is_sensitive: dict[str, bool] = {}
+            if mask_phi:
+                for col in columns:
+                    is_birth = _is_birth_variable(col) and not reg.is_exempt(col)
+                    col_is_birth[col] = is_birth
+                    col_is_sensitive[col] = (
+                        False
+                        if is_birth
+                        else _is_cdisc_identifier_sensitive(reg, col, f"IT.{dom}.{col}")
+                    )
+
             processed_rows: list[dict[str, Any]] = []
             for r_dict in sdtm_rows:
                 clean_row: dict[str, Any] = {}
@@ -3285,10 +3322,11 @@ def build_dataset_json_bundle(
                     clean_row[col] = _mask_scalar_if_sensitive(
                         val,
                         var_name=col,
-                        item_oid=f"IT.{dom}.{col}",
                         mask_phi=mask_phi,
                         registry=reg,
                         as_sdtm=True,
+                        is_birth_sdtm=col_is_birth.get(col),
+                        is_sensitive=col_is_sensitive.get(col),
                     )
                 processed_rows.append(clean_row)
             processed_rows = deduplicate_sdtm_rows(processed_rows, prefer_record_id=True)
@@ -3561,6 +3599,20 @@ def build_dataset_json_bundle(
                     used_lower=used_col_lower,
                 )
 
+            var_is_sensitive: dict[str, bool] = {}
+            if mask_phi:
+                for vn in discovered_vars:
+                    if vn in inherited_sens_targets:
+                        var_is_sensitive[vn] = True
+                    else:
+                        v_info = form_vmeta.get(vn) or global_var_meta.get(vn)
+                        lbl = v_info[0] if v_info else vn
+                        pres_oid = v_info[3] if v_info else None
+                        cand_item_oid = pres_oid or f"IT.{fk_s}.{make_oid_slug(vn)}"
+                        var_is_sensitive[vn] = _is_cdisc_identifier_sensitive(
+                            reg, vn, cand_item_oid, label=lbl
+                        )
+
             for rec, rdata in enriched_form_recs:
                 row_map: dict[str, Any] = {
                     meta_defs[0][0]: _attr_or_key(rec, "study_key", "studyKey") or study_key,
@@ -3570,23 +3622,15 @@ def build_dataset_json_bundle(
                     meta_defs[4][0]: fk_s,
                 }
                 for vn in discovered_vars:
-                    v_info = form_vmeta.get(vn) or global_var_meta.get(vn)
-                    lbl = v_info[0] if v_info else vn
-                    pres_oid = v_info[3] if v_info else None
-                    cand_item_oid = pres_oid or f"IT.{fk_s}.{make_oid_slug(vn)}"
                     target_col = col_name_for_var[vn]
                     raw_val = rdata.get(vn)
-                    if mask_phi and raw_val is not None and vn in inherited_sens_targets:
-                        row_map[target_col] = MASKED_SENTINEL
-                    else:
-                        row_map[target_col] = _mask_scalar_if_sensitive(
-                            raw_val,
-                            var_name=vn,
-                            item_oid=cand_item_oid,
-                            label=lbl,
-                            mask_phi=mask_phi,
-                            registry=reg,
-                        )
+                    row_map[target_col] = _mask_scalar_if_sensitive(
+                        raw_val,
+                        var_name=vn,
+                        mask_phi=mask_phi,
+                        registry=reg,
+                        is_sensitive=var_is_sensitive.get(vn),
+                    )
                 row_dicts.append(row_map)
 
             items_out: list[DatasetJsonColumn] = []

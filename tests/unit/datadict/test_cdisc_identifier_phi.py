@@ -6,10 +6,12 @@ import io
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from defusedxml import ElementTree as DefusedET
 
+import imednet.datadict.cdisc_builders as cdisc_builders_mod
+import imednet.datadict.emit as emit_mod
 from imednet.datadict import (
     DataDictionary,
     ItemGroup,
@@ -26,7 +28,12 @@ from imednet.datadict import (
     validate_odm_xml,
     write_odm_xml_stream,
 )
-from imednet.datadict.emit import ODM_NS, _collect_cdisc_identifier_phi_keys
+from imednet.datadict.emit import (
+    ODM_NS,
+    _collect_cdisc_identifier_phi_keys,
+    _is_cdisc_identifier_sensitive,
+    _iter_cdisc_identifier_tokens,
+)
 from imednet.datadict.models import Form as DictForm
 from imednet.datadict.models import Metadata
 from imednet.datadict.models import Variable as DictVar
@@ -39,6 +46,7 @@ from imednet.models.sites import Site
 from imednet.models.studies import Study
 from imednet.models.study_config import MappingRule, StudyConfiguration
 from imednet.models.subjects import Subject
+from imednet.utils.security import SensitivityRegistry
 from imednet.utils.tabular import MASKED_SENTINEL
 
 
@@ -547,3 +555,255 @@ def test_export_to_odm_and_export_to_dataset_json_mask_identifier_variables(
     sdtm_row = dict(zip([c.name for c in sdtm_env.columns], sdtm_env.rows[0], strict=True))
     assert sdtm_row["CHART_NUM"] == MASKED_SENTINEL
     assert sdtm_row["USUBJID"] == "SUBJ-001"
+
+
+def test_iter_cdisc_identifier_tokens_is_lru_cached_and_returns_tuple() -> None:
+    _iter_cdisc_identifier_tokens.cache_clear()
+    first = _iter_cdisc_identifier_tokens("IT.DM.PATNAME", "PATNAME")
+    second = _iter_cdisc_identifier_tokens("IT.DM.PATNAME", "PATNAME")
+    assert isinstance(first, tuple)
+    assert first == ("IT.DM.PATNAME", "DM.PATNAME", "PATNAME")
+    assert second is first
+    info = _iter_cdisc_identifier_tokens.cache_info()
+    assert info.misses == 1
+    assert info.hits == 1
+
+
+def test_cdisc_sensitivity_cache_invalidation_across_all_registry_mutations() -> None:
+    reg = SensitivityRegistry()
+
+    # Populate cache for a custom key (initially not sensitive)
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.CHART_NUM", "CHART_NUM") is False
+    assert (("IT.DM.CHART_NUM", "CHART_NUM"), None) in reg._cdisc_cache
+
+    # add_sensitive_key clears cache and reflects new sensitivity
+    reg.add_sensitive_key("CHART_NUM")
+    assert reg._cdisc_cache == {}
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.CHART_NUM", "CHART_NUM") is True
+
+    # add_exempt_key clears cache and exempts the key
+    reg.add_exempt_key("CHART_NUM")
+    assert reg._cdisc_cache == {}
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.CHART_NUM", "CHART_NUM") is False
+
+    # remove_exempt_key clears cache and restores sensitivity
+    reg.remove_exempt_key("CHART_NUM")
+    assert reg._cdisc_cache == {}
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.CHART_NUM", "CHART_NUM") is True
+
+    # remove_sensitive_key clears cache and removes sensitivity
+    reg.remove_sensitive_key("CHART_NUM")
+    assert reg._cdisc_cache == {}
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.CHART_NUM", "CHART_NUM") is False
+
+    # Direct mutation of _sensitive_keys is detected via _sync_collapsed_sets
+    reg._sensitive_keys.add("direct_secret")
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.DIRECT_SECRET", "DIRECT_SECRET") is True
+    reg._sensitive_keys.discard("direct_secret")
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.DIRECT_SECRET", "DIRECT_SECRET") is False
+
+    # Direct mutation of _exempt_keys is detected via _sync_collapsed_sets
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.PATNAME", "PATNAME") is True
+    reg._exempt_keys.add("patname")
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.PATNAME", "PATNAME") is False
+    reg._exempt_keys.discard("patname")
+    assert _is_cdisc_identifier_sensitive(reg, "IT.DM.PATNAME", "PATNAME") is True
+
+
+def test_cdisc_sensitivity_tolerates_custom_registry_without_cdisc_cache_and_bounds_size() -> None:
+    class _MinimalRegistry(SensitivityRegistry):
+        def __init__(self) -> None:
+            super().__init__()
+            del self._cdisc_cache
+
+    custom_reg = _MinimalRegistry()
+    assert not hasattr(custom_reg, "_cdisc_cache")
+    assert _is_cdisc_identifier_sensitive(custom_reg, "IT.DM.PATNAME", "PATNAME") is True
+    assert _is_cdisc_identifier_sensitive(custom_reg, "IT.DM.AGE", "AGE") is False
+
+    bounded_reg = SensitivityRegistry()
+    for i in range(8192):
+        bounded_reg._cdisc_cache[((f"VAR_{i}",), None)] = False
+    assert len(bounded_reg._cdisc_cache) == 8192
+    assert _is_cdisc_identifier_sensitive(bounded_reg, "IT.DM.PATNAME", "PATNAME") is True
+    assert len(bounded_reg._cdisc_cache) == 1
+
+
+def _multi_record_dataset(count: int = 20) -> tuple[DataDictionary, list[Record]]:
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="PHI_STUDY"),
+        forms=[
+            DictForm(
+                formId=101,
+                formKey="DM",
+                formName="Demographics",
+                formType="Subject",
+                variables=[
+                    DictVar(
+                        variableName="SUBJID",
+                        variableType="Text",
+                        label="Subject Identifier",
+                        sequence=1,
+                        extraAttributes={"identifier": "y", "itemOID": "IT.DM.SUBJID"},
+                    ),
+                    DictVar(
+                        variableName="CHART_NUM",
+                        variableType="Text",
+                        label="Hospital Chart Number",
+                        sequence=2,
+                        extraAttributes={"identifier": "y", "itemOID": "IT.DM.CHART_NUM"},
+                    ),
+                    DictVar(
+                        variableName="BRTHDTC",
+                        variableType="Date",
+                        label="Birth Date",
+                        sequence=3,
+                    ),
+                    DictVar(
+                        variableName="AGE",
+                        variableType="Integer",
+                        label="Age",
+                        sequence=4,
+                    ),
+                    DictVar(
+                        variableName="META_NOTE",
+                        variableType="Text",
+                        label="Metadata Note",
+                        sequence=5,
+                    ),
+                ],
+            )
+        ],
+    )
+    records = [
+        Record(
+            study_key="PHI_STUDY",
+            record_id=2000 + idx,
+            record_oid=f"REC-{2000 + idx}",
+            subject_key=f"SUBJ-{idx:03d}",
+            form_id=101,
+            form_key="DM",
+            record_data={
+                "SUBJID": f"SUBJ-{idx:03d}",
+                "CHART_NUM": f"CHART-{idx:04d}",
+                "BRTHDTC": "1980-05-14",
+                "AGE": 30 + idx,
+                "META_NOTE": {"email": f"subj{idx}@example.com", "tag": "ok"},
+            },
+        )
+        for idx in range(count)
+    ]
+    return dd, records
+
+
+def test_dataset_json_exports_resolve_phi_sensitivity_per_variable_not_per_cell() -> None:
+    row_count = 20
+    dd, records = _multi_record_dataset(row_count)
+
+    # Native / CDASH Dataset-JSON export: O(V) calls instead of O(R x V)
+    with patch.object(
+        cdisc_builders_mod,
+        "_is_cdisc_identifier_sensitive",
+        wraps=cdisc_builders_mod._is_cdisc_identifier_sensitive,
+    ) as spy_native:
+        cdash_bundle = build_dataset_json_bundle(
+            "PHI_STUDY",
+            records=records,
+            data_dictionary=dd,
+            as_sdtm=False,
+            mask_phi=True,
+        )
+    cdash_env = next(iter(cdash_bundle.datasets.values()))
+    assert len(cdash_env.rows) == row_count
+    # 5 discovered variables -> 5 calls (not 20 * 5 = 100)
+    assert spy_native.call_count == 5
+    cdash_cols = [c.name for c in cdash_env.columns]
+    first_cdash = dict(zip(cdash_cols, cdash_env.rows[0], strict=True))
+    assert first_cdash["CHART_NUM"] == MASKED_SENTINEL
+    assert first_cdash["SUBJID"] == "SUBJ-000"
+    assert first_cdash["AGE"] == 30
+    assert "subj0@example.com" not in str(first_cdash["META_NOTE"])
+
+    # SDTM Dataset-JSON export: O(V) calls and preserves SDTM birth-date masking precedence
+    with patch.object(
+        cdisc_builders_mod,
+        "_is_cdisc_identifier_sensitive",
+        wraps=cdisc_builders_mod._is_cdisc_identifier_sensitive,
+    ) as spy_sdtm:
+        sdtm_bundle = build_dataset_json_bundle(
+            "PHI_STUDY",
+            records=records,
+            data_dictionary=dd,
+            as_sdtm=True,
+            sdtm_domain="DM",
+            mask_phi=True,
+        )
+    sdtm_env = next(iter(sdtm_bundle.datasets.values()))
+    assert len(sdtm_env.rows) == row_count
+    # Bounded by number of columns (<< row_count * num_columns)
+    assert spy_sdtm.call_count <= len(sdtm_env.columns)
+    sdtm_cols = [c.name for c in sdtm_env.columns]
+    first_sdtm = dict(zip(sdtm_cols, sdtm_env.rows[0], strict=True))
+    assert first_sdtm["CHART_NUM"] == MASKED_SENTINEL
+    assert first_sdtm["BRTHDTC"] == "1980"
+    assert first_sdtm["USUBJID"] == "SUBJ-000"
+
+
+def test_odm_archive_and_xml_stream_resolve_phi_sensitivity_once_per_variable() -> None:
+    row_count = 20
+    dd, records = _multi_record_dataset(row_count)
+
+    with patch.object(
+        cdisc_builders_mod,
+        "_is_cdisc_identifier_sensitive",
+        wraps=cdisc_builders_mod._is_cdisc_identifier_sensitive,
+    ) as spy_archive:
+        archive = build_odm_archive(
+            "PHI_STUDY",
+            data_dictionary=dd,
+            records=records,
+            mask_phi=True,
+        )
+    # 5 variables on 1 form -> 5 calls (not 20 * 5 = 100)
+    assert spy_archive.call_count == 5
+
+    first_items = {
+        item.item_oid: item
+        for item in archive.clinical_data[0]
+        .subjects[0]
+        .study_events[0]
+        .forms[0]
+        .item_groups[0]
+        .items
+    }
+    assert first_items["IT.DM.CHART_NUM"].value == MASKED_SENTINEL
+    assert first_items["IT.DM.SUBJID"].value == "SUBJ-000"
+    assert "subj0@example.com" not in (first_items["META_NOTE"].value or "")
+
+    # XML streaming via to_odm_xml resolves each distinct ItemOID once
+    with patch.object(
+        emit_mod,
+        "_is_cdisc_identifier_sensitive",
+        wraps=emit_mod._is_cdisc_identifier_sensitive,
+    ) as spy_emit:
+        xml_text = to_odm_xml(archive, mask_phi=True, validate_xsd=True)
+    assert spy_emit.call_count == 5
+    assert "CHART-0000" not in xml_text
+    assert validate_odm_xml(xml_text) == []
+
+    # Streaming subject_stream mode also resolves each distinct ItemOID once
+    stream_buf = io.StringIO()
+    with patch.object(
+        emit_mod,
+        "_is_cdisc_identifier_sensitive",
+        wraps=emit_mod._is_cdisc_identifier_sensitive,
+    ) as spy_stream:
+        write_odm_xml_stream(
+            archive,
+            stream_buf,
+            subject_stream=iter(archive.clinical_data[0].subjects),
+            mask_phi=True,
+            validate_xsd=True,
+        )
+    assert spy_stream.call_count == 5
+    assert "CHART-0000" not in stream_buf.getvalue()

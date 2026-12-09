@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import re
 
@@ -1057,32 +1058,42 @@ _FREE_TEXT_PROSE_PERSON_RE = re.compile(
 )
 
 
-def _iter_cdisc_identifier_tokens(*identifiers: str | None) -> list[str]:
+_CDISC_CACHE_MAXSIZE = 8192
+
+
+@functools.lru_cache(maxsize=4096)
+def _iter_cdisc_identifier_tokens(*identifiers: str | None) -> tuple[str, ...]:
     """Expand prefixed CDISC OIDs (e.g. ``IT.DM.PATNAME``) and raw variable names."""
     tokens: list[str] = []
     seen: set[str] = set()
-
-    def _add(val: str) -> None:
-        cleaned = val.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            tokens.append(cleaned)
-
     for raw in identifiers:
         if not raw or not isinstance(raw, str):
             continue
-        _add(raw)
         stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped not in seen:
+            seen.add(stripped)
+            tokens.append(stripped)
         if stripped.startswith(("IT.", "IG.", "CL.")):
             rest = stripped[3:]
-            _add(rest)
+            rest_clean = rest.strip()
+            if rest_clean and rest_clean not in seen:
+                seen.add(rest_clean)
+                tokens.append(rest_clean)
             if "." in rest:
-                _add(rest.split(".", 1)[1])
-                _add(rest.rsplit(".", 1)[-1])
+                for part in (rest.split(".", 1)[1], rest.rsplit(".", 1)[-1]):
+                    part_clean = part.strip()
+                    if part_clean and part_clean not in seen:
+                        seen.add(part_clean)
+                        tokens.append(part_clean)
         elif "." in stripped:
-            _add(stripped.split(".", 1)[1])
-            _add(stripped.rsplit(".", 1)[-1])
-    return tokens
+            for part in (stripped.split(".", 1)[1], stripped.rsplit(".", 1)[-1]):
+                part_clean = part.strip()
+                if part_clean and part_clean not in seen:
+                    seen.add(part_clean)
+                    tokens.append(part_clean)
+    return tuple(tokens)
 
 
 _TRUTHY_IDENTIFIER_TOKENS: frozenset[str] = frozenset({"y", "yes", "true", "1"})
@@ -1162,12 +1173,33 @@ def _is_cdisc_identifier_sensitive(
     label: str | None = None,
 ) -> bool:
     """Return True when any prefixed OID, unwrapped variable name, or label is PHI-sensitive."""
+    sync = getattr(registry, "_sync_collapsed_sets", None)
+    if callable(sync):
+        sync()
+    raw_cache = getattr(registry, "_cdisc_cache", None)
+    cdisc_cache: dict[tuple[tuple[str | None, ...], str | None], bool] | None = (
+        raw_cache if isinstance(raw_cache, dict) else None
+    )
+    cache_key: tuple[tuple[str | None, ...], str | None] | None = None
+    if cdisc_cache is not None:
+        cache_key = (identifiers, label)
+        cached = cdisc_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     tokens = _iter_cdisc_identifier_tokens(*identifiers)
     if any(registry.is_exempt(tok) for tok in tokens):
-        return False
-    if any(registry.is_sensitive(tok) for tok in tokens):
-        return True
-    return bool(label and label.strip() and registry.is_sensitive(label))
+        result = False
+    elif any(registry.is_sensitive(tok) for tok in tokens):
+        result = True
+    else:
+        result = bool(label and label.strip() and registry.is_sensitive(label))
+
+    if cdisc_cache is not None and cache_key is not None:
+        if len(cdisc_cache) >= _CDISC_CACHE_MAXSIZE:
+            cdisc_cache.clear()
+        cdisc_cache[cache_key] = result
+    return result
 
 
 def _scrub_clinical_free_text(text: str, *, registry: SensitivityRegistry) -> str:
@@ -1393,6 +1425,7 @@ def _build_item_data_elem(
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     sensitive_ann_ids: set[str] | None = None,
+    sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1404,11 +1437,17 @@ def _build_item_data_elem(
     ):
         attribs["TransactionType"] = item.transaction_type
 
-    var_name, var_label = item_meta_by_oid.get(item.item_oid, (item.item_oid, None))
-    is_sensitive_item = bool(
-        mask_phi
-        and _is_cdisc_identifier_sensitive(registry, item.item_oid, var_name, label=var_label)
-    )
+    if not mask_phi:
+        is_sensitive_item = False
+    elif sensitive_oid_cache is not None and item.item_oid in sensitive_oid_cache:
+        is_sensitive_item = sensitive_oid_cache[item.item_oid]
+    else:
+        var_name, var_label = item_meta_by_oid.get(item.item_oid, (item.item_oid, None))
+        is_sensitive_item = _is_cdisc_identifier_sensitive(
+            registry, item.item_oid, var_name, label=var_label
+        )
+        if sensitive_oid_cache is not None:
+            sensitive_oid_cache[item.item_oid] = is_sensitive_item
     raw_val = item.value
     if is_sensitive_item and raw_val is not None and not item.is_null:
         raw_val = MASKED_SENTINEL
@@ -1536,6 +1575,7 @@ def _build_item_group_data_elem(
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     sensitive_ann_ids: set[str] | None = None,
+    sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1603,6 +1643,7 @@ def _build_item_group_data_elem(
             pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
             sensitive_ann_ids=sensitive_ann_ids,
+            sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1624,6 +1665,7 @@ def _build_form_data_elem(
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     sensitive_ann_ids: set[str] | None = None,
+    sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1691,6 +1733,7 @@ def _build_form_data_elem(
             pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
             sensitive_ann_ids=sensitive_ann_ids,
+            sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -1711,6 +1754,7 @@ def _build_subject_data_elem(
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     sensitive_ann_ids: set[str] | None = None,
+    sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -1845,6 +1889,7 @@ def _build_subject_data_elem(
                 pool_sig_ids=pool_sig_ids,
                 pool_ann_ids=pool_ann_ids,
                 sensitive_ann_ids=sensitive_ann_ids,
+                sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1870,6 +1915,7 @@ def _build_subject_data_elem(
                 pool_sig_ids=pool_sig_ids,
                 pool_ann_ids=pool_ann_ids,
                 sensitive_ann_ids=sensitive_ann_ids,
+                sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -1983,6 +2029,7 @@ def _build_reference_data_elem(
     pool_sig_ids: set[str] | None = None,
     pool_ann_ids: set[str] | None = None,
     sensitive_ann_ids: set[str] | None = None,
+    sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
@@ -2009,6 +2056,7 @@ def _build_reference_data_elem(
             pool_sig_ids=pool_sig_ids,
             pool_ann_ids=pool_ann_ids,
             sensitive_ann_ids=active_sensitive_ann_ids,
+            sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
             mask_phi=mask_phi,
             registry=registry,
@@ -3347,6 +3395,7 @@ def write_odm_xml_stream(
 
     def _emit_with_optional_subject_spool(handle: Any, is_binary: bool) -> None:
         sensitive_ann_ids: set[str] = set()
+        sensitive_oid_cache: dict[str, bool] = {}
         # Build ReferenceData elements first to preserve document-order xs:ID allocation
         ref_elems: list[ET.Element] = [
             _build_reference_data_elem(
@@ -3364,6 +3413,7 @@ def write_odm_xml_stream(
                 pool_sig_ids=pool_raw_sig_ids,
                 pool_ann_ids=pool_raw_ann_ids,
                 sensitive_ann_ids=sensitive_ann_ids,
+                sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 registry=registry,
@@ -3403,6 +3453,7 @@ def write_odm_xml_stream(
                         pool_sig_ids=pool_raw_sig_ids,
                         pool_ann_ids=pool_raw_ann_ids,
                         sensitive_ann_ids=sensitive_ann_ids,
+                        sensitive_oid_cache=sensitive_oid_cache,
                         allow_remove=allow_remove,
                         mask_phi=mask_phi,
                         registry=registry,
@@ -3532,6 +3583,7 @@ def write_odm_xml_stream(
                             pool_sig_ids=pool_raw_sig_ids,
                             pool_ann_ids=pool_raw_ann_ids,
                             sensitive_ann_ids=sensitive_ann_ids,
+                            sensitive_oid_cache=sensitive_oid_cache,
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
                             registry=registry,
