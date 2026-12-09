@@ -3774,10 +3774,14 @@ def build_dataset_json_envelope(
         dom_code = resolve_sdtm_domain(sdtm_domain) or sdtm_domain.strip().upper()
         if dom_code in bundle:
             selected = bundle[dom_code]
-            return selected.model_copy(update={"file_oid": file_oid}) if file_oid else selected
+            if file_oid and selected.file_oid != file_oid:
+                return selected.model_copy(update={"file_oid": file_oid})
+            return selected
     if form_key and form_key.strip() and form_key.strip() in bundle:
         selected = bundle[form_key.strip()]
-        return selected.model_copy(update={"file_oid": file_oid}) if file_oid else selected
+        if file_oid and selected.file_oid != file_oid:
+            return selected.model_copy(update={"file_oid": file_oid})
+        return selected
 
     if len(bundle.datasets) != 1:
         ds_names = ", ".join(sorted(bundle.datasets.keys()))
@@ -3797,8 +3801,14 @@ def build_dataset_json_envelope(
 def to_dataset_json(envelope: DatasetJsonEnvelope, *, indent: int = 2) -> str:
     """Serialize a validated :class:`DatasetJsonEnvelope` to deterministic UTF-8 JSON text."""
     payload = envelope.to_json_dict()
-    if not getattr(envelope, "_schema_validated", False):
+    rows_validated = bool(getattr(envelope, "_rows_validated", False))
+    metadata_validated = bool(getattr(envelope, "_metadata_validated", False))
+    if not rows_validated:
         errors = _validate_dataset_json_mapping(payload)
+        if errors:
+            raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 envelope: {'; '.join(errors)}")
+    elif not metadata_validated:
+        errors = _validate_dataset_json_metadata_mapping(payload)
         if errors:
             raise ValueError(f"Invalid CDISC Dataset-JSON v1.1 envelope: {'; '.join(errors)}")
     return json.dumps(payload, indent=indent, ensure_ascii=False) + "\n"
@@ -3927,8 +3937,8 @@ def _cell_matches_dataset_json_type(val: Any, item_type: str) -> bool:
     return False
 
 
-def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
-    """Run JSON Schema, timestamp, arity, duplicate column, and cell type checks in one pass."""
+def _validate_dataset_json_metadata_mapping(data: Mapping[str, Any]) -> list[str]:
+    """Validate Dataset-JSON v1.1 envelope metadata and ``columns`` without scanning ``rows``."""
     errors: list[str] = []
 
     if "clinicalData" in data or "referenceData" in data:
@@ -3937,8 +3947,13 @@ def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
         )
 
     raw_cols = data.get("columns")
-    if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes)):
-        for c_idx, raw_col in enumerate(raw_cols):
+    cols_seq: Sequence[Any] | None = (
+        raw_cols
+        if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes))
+        else None
+    )
+    if cols_seq is not None:
+        for c_idx, raw_col in enumerate(cols_seq):
             if isinstance(raw_col, Mapping) and ("OID" in raw_col or "type" in raw_col):
                 errors.append(
                     f"[columns.{c_idx}] Legacy v1.0 column keys ('OID'/'type') must use v1.1 'itemOID' and 'dataType'"
@@ -3946,7 +3961,8 @@ def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
 
     validator = _get_dataset_json_validator()
     if validator is not None:
-        for err in validator.iter_errors(data):
+        schema_data: Mapping[str, Any] = {**data, "rows": []} if "rows" in data else data
+        for err in validator.iter_errors(schema_data):
             loc = ".".join(str(part) for part in err.absolute_path)
             errors.append(f"[{loc}] {err.message}" if loc else err.message)
 
@@ -3961,37 +3977,10 @@ def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
                 f"[{dt_key}] Invalid ISO-8601 datetime {dt_val!r}; expected YYYY-MM-DDTHH:MM:SS"
             )
 
-    raw_rows = data.get("rows")
-    raw_records = data.get("records")
-    ds_name = str(data.get("name") or "<unnamed>")
-    if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)):
-        if (
-            isinstance(raw_records, int)
-            and not isinstance(raw_records, bool)
-            and raw_records >= 0
-            and raw_records != len(raw_rows)
-        ):
-            errors.append(
-                f"[records] Dataset-JSON dataset '{ds_name}' records ({raw_records}) "
-                f"does not match rows length ({len(raw_rows)})"
-            )
-        if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes)):
-            expected_cols = len(raw_cols)
-            for r_idx, row in enumerate(raw_rows):
-                if (
-                    isinstance(row, Sequence)
-                    and not isinstance(row, (str, bytes))
-                    and len(row) != expected_cols
-                ):
-                    errors.append(
-                        f"[rows.{r_idx}] Dataset-JSON dataset '{ds_name}' row {r_idx} "
-                        f"length ({len(row)}) does not match columns count ({expected_cols})"
-                    )
-
-    if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes)):
+    if cols_seq is not None:
         seen_col_names: set[str] = set()
         seen_item_oids: set[str] = set()
-        for c_idx, raw_col in enumerate(raw_cols):
+        for c_idx, raw_col in enumerate(cols_seq):
             if not isinstance(raw_col, Mapping):
                 continue
             c_name = raw_col.get("name")
@@ -4005,23 +3994,82 @@ def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
                     errors.append(f"[columns.{c_idx}.itemOID] Duplicate itemOID '{c_oid}'")
                 seen_item_oids.add(c_oid)
 
-        if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)):
-            for r_idx, row in enumerate(raw_rows):
-                if not isinstance(row, Sequence) or isinstance(row, (str, bytes)):
-                    continue
-                for c_idx, (raw_col, cell) in enumerate(zip(raw_cols, row, strict=False)):
-                    if not isinstance(raw_col, Mapping):
-                        continue
-                    c_dt = raw_col.get("dataType")
-                    if (
-                        isinstance(c_dt, str)
-                        and c_dt in _VALID_DATASET_JSON_DATA_TYPES
-                        and not _cell_matches_dataset_json_type(cell, c_dt)
-                    ):
-                        errors.append(
-                            f"[rows.{r_idx}.{c_idx}] "
-                            f"Value {cell!r} does not match declared dataType '{c_dt}'"
-                        )
+    return errors
+
+
+def _validate_dataset_json_mapping(data: Mapping[str, Any]) -> list[str]:
+    """Run metadata JSON Schema, timestamp, duplicate column, and fused row/cell checks."""
+    errors = _validate_dataset_json_metadata_mapping(data)
+
+    if "rows" not in data:
+        return errors
+
+    raw_rows = data["rows"]
+    if not isinstance(raw_rows, list):
+        errors.append(f"[rows] {raw_rows!r} is not of type 'array'")
+        return errors
+
+    raw_records = data.get("records")
+    ds_name = str(data.get("name") or "<unnamed>")
+    if (
+        isinstance(raw_records, int)
+        and not isinstance(raw_records, bool)
+        and raw_records >= 0
+        and raw_records != len(raw_rows)
+    ):
+        errors.append(
+            f"[records] Dataset-JSON dataset '{ds_name}' records ({raw_records}) "
+            f"does not match rows length ({len(raw_rows)})"
+        )
+
+    raw_cols = data.get("columns")
+    cols_seq: Sequence[Any] | None = (
+        raw_cols
+        if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes))
+        else None
+    )
+    expected_cols = len(cols_seq) if cols_seq is not None else None
+    col_types: tuple[str | None, ...] = (
+        tuple(
+            c_dt
+            if (
+                isinstance(raw_col, Mapping)
+                and isinstance((c_dt := raw_col.get("dataType")), str)
+                and c_dt in _VALID_DATASET_JSON_DATA_TYPES
+            )
+            else None
+            for raw_col in cols_seq
+        )
+        if cols_seq is not None
+        else ()
+    )
+    n_types = len(col_types)
+
+    for r_idx, row in enumerate(raw_rows):
+        if not isinstance(row, list):
+            errors.append(f"[rows.{r_idx}] {row!r} is not of type 'array'")
+            continue
+        if expected_cols is not None and len(row) != expected_cols:
+            errors.append(
+                f"[rows.{r_idx}] Dataset-JSON dataset '{ds_name}' row {r_idx} "
+                f"length ({len(row)}) does not match columns count ({expected_cols})"
+            )
+        for c_idx, cell in enumerate(row):
+            if cell is None:
+                continue
+            if not isinstance(cell, (str, int, float, bool)):
+                errors.append(
+                    f"[rows.{r_idx}.{c_idx}] {cell!r} is not of type "
+                    "'string', 'number', 'integer', 'boolean', 'null'"
+                )
+                continue
+            if c_idx < n_types:
+                c_dt = col_types[c_idx]
+                if c_dt is not None and not _cell_matches_dataset_json_type(cell, c_dt):
+                    errors.append(
+                        f"[rows.{r_idx}.{c_idx}] "
+                        f"Value {cell!r} does not match declared dataType '{c_dt}'"
+                    )
 
     return errors
 

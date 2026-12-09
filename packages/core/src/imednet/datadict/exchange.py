@@ -343,6 +343,9 @@ class DatasetJsonColumn(_FrozenExchangeModel):
 DatasetJsonItem = DatasetJsonColumn
 
 
+_DATASET_JSON_ROW_VALIDATION_FIELDS: frozenset[str] = frozenset({"rows", "columns", "records"})
+
+
 class DatasetJsonEnvelope(_FrozenExchangeModel):
     """Canonical read-only flat CDISC Dataset-JSON v1.1 single-dataset envelope."""
 
@@ -369,14 +372,31 @@ class DatasetJsonEnvelope(_FrozenExchangeModel):
     label: str
     columns: tuple[DatasetJsonColumn, ...] = ()
     rows: tuple[tuple[DatasetJsonScalar, ...], ...] = ()
-    _schema_validated: bool = PrivateAttr(default=False)
+    _metadata_validated: bool = PrivateAttr(default=False)
+    _rows_validated: bool = PrivateAttr(default=False)
+
+    @property
+    def _schema_validated(self) -> bool:
+        """Return whether both metadata and row validation have passed."""
+        return self._metadata_validated and self._rows_validated
+
+    def _to_metadata_json_dict(self) -> dict[str, Any]:
+        """Serialize envelope metadata and columns (with empty ``rows``) for JSON Schema checks."""
+        payload = self.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+            exclude={"rows"},
+        )
+        payload["rows"] = []
+        return payload
 
     @model_validator(mode="after")
     def _validate_records_and_arity(
         self,  # noqa: N804
         info: ValidationInfo,
     ) -> DatasetJsonEnvelope:
-        if self._schema_validated:
+        if self._metadata_validated and self._rows_validated:
             return self
         if self.records != len(self.rows):
             raise ValueError(
@@ -384,25 +404,49 @@ class DatasetJsonEnvelope(_FrozenExchangeModel):
                 f"does not match rows length ({len(self.rows)})"
             )
         expected_cols = len(self.columns)
-        for row_idx, row in enumerate(self.rows):
-            if len(row) != expected_cols:
-                raise ValueError(
-                    f"Dataset-JSON dataset '{self.name}' row {row_idx} length ({len(row)}) "
-                    f"does not match columns count ({expected_cols})"
-                )
         skip_schema = isinstance(info.context, Mapping) and bool(
             info.context.get("skip_dataset_json_schema_validation")
         )
-        if not skip_schema:
-            from .cdisc_builders import _validate_dataset_json_mapping
+        if skip_schema:
+            for row_idx, row in enumerate(self.rows):
+                if len(row) != expected_cols:
+                    raise ValueError(
+                        f"Dataset-JSON dataset '{self.name}' row {row_idx} length ({len(row)}) "
+                        f"does not match columns count ({expected_cols})"
+                    )
+        else:
+            from .cdisc_builders import (
+                _cell_matches_dataset_json_type,
+                _validate_dataset_json_metadata_mapping,
+            )
 
-            validation_errors = _validate_dataset_json_mapping(self.to_json_dict())
+            col_types = tuple(col.data_type for col in self.columns)
+            row_errors: list[str] = []
+            for row_idx, row in enumerate(self.rows):
+                if len(row) != expected_cols:
+                    raise ValueError(
+                        f"Dataset-JSON dataset '{self.name}' row {row_idx} length ({len(row)}) "
+                        f"does not match columns count ({expected_cols})"
+                    )
+                for col_idx, cell in enumerate(row):
+                    if cell is None:
+                        continue
+                    c_dt = col_types[col_idx]
+                    if not _cell_matches_dataset_json_type(cell, c_dt):
+                        row_errors.append(
+                            f"[rows.{row_idx}.{col_idx}] "
+                            f"Value {cell!r} does not match declared dataType '{c_dt}'"
+                        )
+
+            metadata_errors = _validate_dataset_json_metadata_mapping(self._to_metadata_json_dict())
+            validation_errors = [*metadata_errors, *row_errors]
             if validation_errors:
                 raise ValueError(
                     f"Invalid CDISC Dataset-JSON v1.1 envelope '{self.name}': "
                     f"{'; '.join(validation_errors)}"
                 )
-        self._schema_validated = True
+        self._metadata_validated = True
+        self._rows_validated = True
         return self
 
     def model_copy(
@@ -411,10 +455,14 @@ class DatasetJsonEnvelope(_FrozenExchangeModel):
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
     ) -> Self:
-        """Return a copy, clearing ``_schema_validated`` when field updates are applied."""
+        """Return a copy, clearing only the validation flags affected by ``update``."""
         copied = super().model_copy(update=update, deep=deep)
         if update:
-            copied._schema_validated = False
+            update_keys = set(update)
+            if update_keys & _DATASET_JSON_ROW_VALIDATION_FIELDS:
+                copied._rows_validated = False
+            if update_keys - {"rows"}:
+                copied._metadata_validated = False
         return copied
 
     def to_json_dict(self) -> dict[str, Any]:
