@@ -41,7 +41,7 @@ async def test_async_get_single_arg_success(dummy_client, async_paginator_factor
     res = await ep.get("S1")
 
     assert captured["path"] == "/api/v1/edc/studies"
-    assert captured["params"] == {"filter": "studyKey==S1"}
+    assert captured["params"] == {"filter": "studyKey==S1", "limit": 1}
     assert isinstance(res, Study)
     assert res.study_key == "S1"
     assert res.study_name == "Demo Trial"
@@ -57,7 +57,7 @@ async def test_async_get_legacy_two_arg_success(dummy_client, async_paginator_fa
     res = await ep.get(None, "S1")
 
     assert captured["path"] == "/api/v1/edc/studies"
-    assert captured["params"] == {"filter": "studyKey==S1"}
+    assert captured["params"] == {"filter": "studyKey==S1", "limit": 1}
     assert isinstance(res, Study)
     assert res.study_key == "S1"
 

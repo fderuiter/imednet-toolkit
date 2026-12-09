@@ -521,6 +521,68 @@ class _ListGetEndpointBase(_ListEndpointBase[T]):
             self._raise_not_found(study_key, item_id)
         return items[0]
 
+    def _matches_item_id(self, item: T, attr_name: str, item_id: ItemId) -> bool:
+        """Return True when ``item`` matches ``item_id`` by snake_case or API attribute name."""
+        return bool(getattr(item, attr_name, getattr(item, self._id_param, None)) == item_id)
+
+    def _build_unfiltered_list_operation(
+        self, study_key: str | None, filters: dict[str, Any]
+    ) -> ListOperation[T]:
+        """Construct a ListOperation for streaming unfiltered lookups."""
+        state = self._prepare_list_request(study_key, None, filters)
+        return ListOperation[T](
+            path=state.path,
+            params=state.params,
+            page_size=self.PAGE_SIZE,
+            parse_func=self._resolve_parse_func(),
+        )
+
+    def _stream_find_sync(
+        self,
+        client: RequesterProtocol,
+        paginator_cls: type[Paginator],
+        *,
+        target_id: ItemId,
+        attr_name: str,
+        study_key: str | None = None,
+        **filters: Any,
+    ) -> builtins.list[T]:
+        """Stream items synchronously and stop as soon as ``target_id`` is found."""
+        op = self._build_unfiltered_list_operation(study_key, filters)
+        iterator = op.execute_sync(client, paginator_cls)
+        try:
+            for item in iterator:
+                if self._matches_item_id(item, attr_name, target_id):
+                    return [item]
+            return []
+        finally:
+            close_fn = getattr(iterator, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    async def _stream_find_async(
+        self,
+        client: AsyncRequesterProtocol,
+        paginator_cls: type[AsyncPaginator],
+        *,
+        target_id: ItemId,
+        attr_name: str,
+        study_key: str | None = None,
+        **filters: Any,
+    ) -> builtins.list[T]:
+        """Stream items asynchronously and stop as soon as ``target_id`` is found."""
+        op = self._build_unfiltered_list_operation(study_key, filters)
+        iterator = op.execute_async(client, paginator_cls)
+        try:
+            async for item in iterator:
+                if self._matches_item_id(item, attr_name, target_id):
+                    return [item]
+            return []
+        finally:
+            aclose_fn = getattr(iterator, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+
     @execute_get
     def get(self, study_key: str | None, item_id: int) -> FilterGetOperation[T]:
         """Retrieve a single resource by its ID.
@@ -542,26 +604,48 @@ class _ListGetEndpointBase(_ListEndpointBase[T]):
         if self.FILTER_ATTRIBUTES is not None and self._id_param not in self.FILTER_ATTRIBUTES:
             attr_name = _camel_to_snake(self._id_param)
 
-            def _validate_unfiltered_result(
-                items: builtins.list[T], sk: str | None, iid: ItemId
-            ) -> T:
-                matched = [
-                    item
-                    for item in items
-                    if getattr(item, attr_name, getattr(item, self._id_param, None)) == iid
-                ]
-                return self._validate_get_result(matched, sk, iid)
+            def _find_sync(
+                client: RequesterProtocol,
+                paginator_cls: type[Paginator],
+                *,
+                study_key: str | None = None,
+                **filters: Any,
+            ) -> builtins.list[T]:
+                return self._stream_find_sync(
+                    client,
+                    paginator_cls,
+                    target_id=validated_id,
+                    attr_name=attr_name,
+                    study_key=study_key,
+                    **filters,
+                )
+
+            async def _find_async(
+                client: AsyncRequesterProtocol,
+                paginator_cls: type[AsyncPaginator],
+                *,
+                study_key: str | None = None,
+                **filters: Any,
+            ) -> builtins.list[T]:
+                return await self._stream_find_async(
+                    client,
+                    paginator_cls,
+                    target_id=validated_id,
+                    attr_name=attr_name,
+                    study_key=study_key,
+                    **filters,
+                )
 
             return FilterGetOperation[T](
                 study_key=study_key,
                 item_id=validated_id,
                 filters={},
-                validate_func=_validate_unfiltered_result,
-                list_sync_func=self._list_sync,
-                list_async_func=self._list_async,
+                validate_func=self._validate_get_result,
+                list_sync_func=_find_sync,
+                list_async_func=_find_async,
             )
 
-        filters: dict[str, Any] = {self._id_param: validated_id}
+        filters: dict[str, Any] = {self._id_param: validated_id, "limit": 1}
         return FilterGetOperation[T](
             study_key=study_key,
             item_id=validated_id,

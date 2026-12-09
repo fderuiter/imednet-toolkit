@@ -1,5 +1,7 @@
 """Unit tests for studies endpoint."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from imednet.endpoints import studies
@@ -38,7 +40,7 @@ def test_get_single_arg_success(dummy_client, paginator_factory):
     res = ep.get("S1")
 
     assert captured["path"] == "/api/v1/edc/studies"
-    assert captured["params"] == {"filter": "studyKey==S1"}
+    assert captured["params"] == {"filter": "studyKey==S1", "limit": 1}
     assert isinstance(res, Study)
     assert res.study_key == "S1"
     assert res.study_name == "Demo Trial"
@@ -53,9 +55,69 @@ def test_get_legacy_two_arg_success(dummy_client, paginator_factory):
     res = ep.get(None, "S1")
 
     assert captured["path"] == "/api/v1/edc/studies"
-    assert captured["params"] == {"filter": "studyKey==S1"}
+    assert captured["params"] == {"filter": "studyKey==S1", "limit": 1}
     assert isinstance(res, Study)
     assert res.study_key == "S1"
+
+
+def test_get_requests_size_one_and_stops_after_one_item_sync(dummy_client, response_factory):
+    """Test sync studies.get() requests size=1 and stops after one item even with extra pages."""
+    ep = studies.StudiesEndpoint(dummy_client)
+    dummy_client.get.return_value = response_factory(
+        {
+            "data": [{"studyKey": "S1", "studyName": "Study 1"}, {"studyKey": "S2"}],
+            "pagination": {"totalPages": 5},
+        }
+    )
+
+    res = ep.get("S1")
+
+    assert isinstance(res, Study)
+    assert res.study_key == "S1"
+    dummy_client.get.assert_called_once_with(
+        "/api/v1/edc/studies",
+        params={"filter": "studyKey==S1", "page": 0, "size": 1},
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_get_requests_size_one_and_stops_after_one_item(dummy_client, response_factory):
+    """Test async studies.get() requests size=1 and stops after one item even with extra pages."""
+    ep = studies.AsyncStudiesEndpoint(dummy_client)
+    dummy_client.get = AsyncMock(
+        return_value=response_factory(
+            {
+                "data": [{"studyKey": "S1", "studyName": "Study 1"}, {"studyKey": "S2"}],
+                "pagination": {"totalPages": 5},
+            }
+        )
+    )
+
+    res = await ep.get("S1")
+
+    assert isinstance(res, Study)
+    assert res.study_key == "S1"
+    dummy_client.get.assert_awaited_once_with(
+        "/api/v1/edc/studies",
+        params={"filter": "studyKey==S1", "page": 0, "size": 1},
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_get_missing_raises_not_found(dummy_client, response_factory):
+    """Test async studies.get() raises NotFoundError when empty page is returned."""
+    ep = studies.AsyncStudiesEndpoint(dummy_client)
+    dummy_client.get = AsyncMock(
+        return_value=response_factory({"data": [], "pagination": {"totalPages": 1}})
+    )
+
+    with pytest.raises(NotFoundError):
+        await ep.get("MISSING")
+
+    dummy_client.get.assert_awaited_once_with(
+        "/api/v1/edc/studies",
+        params={"filter": "studyKey==MISSING", "page": 0, "size": 1},
+    )
 
 
 def test_get_keyword_arguments_success(dummy_client, paginator_factory):

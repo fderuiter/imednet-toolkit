@@ -1,10 +1,12 @@
 """Unit tests for intervals endpoint."""
 
-from unittest.mock import MagicMock
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from imednet.core.context import set_study_context
+from imednet.core.paginator import AsyncPaginator
 from imednet.endpoints import intervals
 from imednet.errors import NotFoundError
 from imednet.errors.validation import ConfigurationError
@@ -31,18 +33,163 @@ def test_list_uses_default_study_and_page_size_and_rejects_filters(dummy_client,
         list(ep.list(filter="intervalName==Baseline"))
 
 
-def test_get_not_found(monkeypatch, dummy_client):
-    """Test that get not found."""
+def test_get_not_found(dummy_client, paginator_factory):
+    """Test that get raises NotFoundError when no matching interval is yielded."""
     ep = intervals.IntervalsEndpoint(dummy_client)
-
-    def fake_impl(self, client, paginator, *, study_key=None, **filters):
-        """Helper function to fake impl."""
-        return []
-
-    monkeypatch.setattr(intervals.IntervalsEndpoint, "_list_sync", fake_impl)
+    paginator_factory(intervals, [])
 
     with pytest.raises(NotFoundError):
         ep.get("S1", 1)
+
+
+def test_get_streams_multipage_early_exit_sync(dummy_client, response_factory):
+    """Test unfiltered sync get() stops fetching pages once the target interval is found."""
+    ep = intervals.IntervalsEndpoint(dummy_client)
+    requested_pages: list[int] = []
+
+    def fake_get(path, params=None):
+        page = params["page"]
+        requested_pages.append(page)
+        pages = {
+            0: {
+                "data": [{"intervalId": 1, "intervalName": "Screening"}],
+                "pagination": {"totalPages": 3},
+            },
+            1: {
+                "data": [
+                    {"intervalId": 2, "intervalName": "Baseline"},
+                    {"intervalId": 3, "intervalName": "Week 1"},
+                ],
+                "pagination": {"totalPages": 3},
+            },
+            2: {
+                "data": [{"intervalId": 4, "intervalName": "Week 2"}],
+                "pagination": {"totalPages": 3},
+            },
+        }
+        return response_factory(pages[page])
+
+    dummy_client.get.side_effect = fake_get
+
+    result = ep.get("S1", 2)
+
+    assert isinstance(result, Interval)
+    assert result.interval_id == 2
+    assert result.interval_name == "Baseline"
+    assert requested_pages == [0, 1]
+
+
+def test_get_streams_multipage_not_found_sync(dummy_client, response_factory):
+    """Test unfiltered sync get() raises NotFoundError after scanning all pages."""
+    ep = intervals.IntervalsEndpoint(dummy_client)
+    requested_pages: list[int] = []
+
+    def fake_get(path, params=None):
+        page = params["page"]
+        requested_pages.append(page)
+        pages = {
+            0: {
+                "data": [{"intervalId": 1, "intervalName": "Screening"}],
+                "pagination": {"totalPages": 2},
+            },
+            1: {
+                "data": [{"intervalId": 2, "intervalName": "Baseline"}],
+                "pagination": {"totalPages": 2},
+            },
+        }
+        return response_factory(pages[page])
+
+    dummy_client.get.side_effect = fake_get
+
+    with pytest.raises(NotFoundError):
+        ep.get("S1", 999)
+
+    assert requested_pages == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_async_get_streams_multipage_early_exit_and_cancels_prefetch(
+    monkeypatch, dummy_client, response_factory
+):
+    """Test unfiltered async get() exits early and cancels in-flight prefetch tasks via aclose()."""
+
+    class PrefetchAsyncPaginator(AsyncPaginator):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("max_concurrency", 2)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(
+        intervals.AsyncIntervalsEndpoint, "ASYNC_PAGINATOR_CLS", PrefetchAsyncPaginator
+    )
+    ep = intervals.AsyncIntervalsEndpoint(dummy_client)
+
+    requested_pages: list[int] = []
+    prefetch_started = asyncio.Event()
+    cancelled_pages: set[int] = set()
+
+    async def fake_get(path, params=None):
+        page = params["page"]
+        requested_pages.append(page)
+        if page == 0:
+            return response_factory(
+                {
+                    "data": [{"intervalId": 1, "intervalName": "Screening"}],
+                    "pagination": {"totalPages": 5},
+                }
+            )
+        if page == 1:
+            await prefetch_started.wait()
+            return response_factory(
+                {
+                    "data": [{"intervalId": 2, "intervalName": "Baseline"}],
+                    "pagination": {"totalPages": 5},
+                }
+            )
+        prefetch_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_pages.add(page)
+            raise
+
+    dummy_client.get = AsyncMock(side_effect=fake_get)
+
+    result = await ep.get("S1", 2)
+
+    assert isinstance(result, Interval)
+    assert result.interval_id == 2
+    assert result.interval_name == "Baseline"
+    assert 2 in cancelled_pages
+    assert 4 not in requested_pages
+
+
+@pytest.mark.asyncio
+async def test_async_get_streams_multipage_not_found(dummy_client, response_factory):
+    """Test unfiltered async get() raises NotFoundError when target interval is absent."""
+    ep = intervals.AsyncIntervalsEndpoint(dummy_client)
+    requested_pages: list[int] = []
+
+    async def fake_get(path, params=None):
+        page = params["page"]
+        requested_pages.append(page)
+        pages = {
+            0: {
+                "data": [{"intervalId": 1, "intervalName": "Screening"}],
+                "pagination": {"totalPages": 2},
+            },
+            1: {
+                "data": [{"intervalId": 2, "intervalName": "Baseline"}],
+                "pagination": {"totalPages": 2},
+            },
+        }
+        return response_factory(pages[page])
+
+    dummy_client.get = AsyncMock(side_effect=fake_get)
+
+    with pytest.raises(NotFoundError):
+        await ep.get("S1", 999)
+
+    assert requested_pages == [0, 1]
 
 
 def test_list_makes_request_per_call(dummy_client, paginator_factory):

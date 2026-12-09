@@ -185,7 +185,7 @@ async def test_async_get_record(monkeypatch, dummy_client, response_factory):
 
     rec = await ep.get("S1", 1)
 
-    assert called == {"study_key": "S1", "filters": {"recordId": 1}}
+    assert called == {"study_key": "S1", "filters": {"recordId": 1, "limit": 1}}
     assert isinstance(rec, Record)
 
 

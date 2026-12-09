@@ -40,7 +40,7 @@ def test_get_not_found(monkeypatch, dummy_client):
 
     with pytest.raises(NotFoundError):
         ep.get("S1", 370)
-    assert called["filters"] == {"subjectId": 370}
+    assert called["filters"] == {"subjectId": 370, "limit": 1}
 
 
 @pytest.mark.parametrize("invalid_id", ["SUB1", True, False, -1, 1.5])
