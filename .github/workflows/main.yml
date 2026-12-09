@@ -89,6 +89,7 @@ jobs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
       run_quality: ${{ steps.set-matrix.outputs.run_quality }}
+      run_docs: ${{ steps.set-matrix.outputs.run_docs }}
       run_integration: ${{ steps.filter.outputs.export_logic }}
       run_fuzzing: ${{ steps.filter.outputs.fuzzing }}
     steps:
@@ -132,6 +133,7 @@ jobs:
           echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
           echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
+          echo "run_docs=$(echo "$PLAN" | jq -r '.docs')" >> "$GITHUB_OUTPUT"
 
   scorecard:
     name: OpenSSF Scorecard
@@ -235,23 +237,27 @@ jobs:
         env:
           BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
         run: |
-          if echo "$BUILD_MATRIX" | jq -e 'length > 0' > /dev/null; then
-            for package in packages/*; do
+          mapfile -t built_packages < <(echo "$BUILD_MATRIX" | jq -r '.[]')
+          if [ "${#built_packages[@]}" -gt 0 ]; then
+            verify_dirs=()
+            for pkg_dir in "${built_packages[@]}"; do
+              package="packages/$pkg_dir"
               if [ -f "$package/pyproject.toml" ]; then
                 (
                   cd "$package"
                   uv build --build-constraints ../../build-constraints.txt --out-dir dist
                   rm -f dist/.gitignore
                 )
+                verify_dirs+=("$package/dist")
               fi
             done
-            python scripts/tighten_dependencies.py --verify-wheels packages/*/dist
+            python scripts/tighten_dependencies.py --verify-wheels "${verify_dirs[@]}"
           else
             echo "No package sources changed; skipping wheel builds."
           fi
 
       - name: Upload Core Artifact
-        if: needs.plan.outputs.build_matrix != '[]'
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'core')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-core
@@ -259,7 +265,7 @@ jobs:
           retention-days: 1
 
       - name: Upload Workflows Artifact
-        if: needs.plan.outputs.build_matrix != '[]'
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-workflows')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-workflows
@@ -267,7 +273,7 @@ jobs:
           retention-days: 1
 
       - name: Upload Providers Artifact
-        if: needs.plan.outputs.build_matrix != '[]'
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'providers-airflow')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-providers
@@ -275,7 +281,7 @@ jobs:
           retention-days: 1
 
       - name: Upload Sinks Artifact
-        if: needs.plan.outputs.build_matrix != '[]'
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-sinks')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-sinks
@@ -283,7 +289,7 @@ jobs:
           retention-days: 1
 
       - name: Upload TUI Artifact
-        if: needs.plan.outputs.build_matrix != '[]'
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-tui')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-tui
@@ -336,8 +342,10 @@ jobs:
       - name: Install Built Wheels
         if: needs.plan.outputs.build_matrix != '[]'
         run: |
-          if ls dist/*.whl 1> /dev/null 2>&1; then
-            uv pip install --force-reinstall --no-cache --no-deps dist/*.whl
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -gt 0 ]; then
+            uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
           fi
 
       - name: Run Tests
@@ -494,6 +502,7 @@ jobs:
   docs:
     name: Build Documentation
     needs: [plan]
+    if: needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -509,8 +518,31 @@ jobs:
           python-version: "3.11"
           extra-groups: "docs"
 
+      - name: Restore Docs Mypy Cache
+        id: cache-docs-mypy
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache/docs
+          key: mypy-docs-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            mypy-docs-${{ runner.os }}-py3.11-
+
       - name: Build and Validate Documentation
-        run: uv run --group docs python scripts/build_docs.py
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            uv run --group docs python scripts/build_docs.py --skip-linkcheck --mypy-cache-dir .mypy_cache/docs
+          else
+            uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
+          fi
+
+      - name: Save Docs Mypy Cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-docs-mypy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache/docs
+          key: mypy-docs-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
       - name: Restore Playwright Chromium Cache
         id: cache-playwright

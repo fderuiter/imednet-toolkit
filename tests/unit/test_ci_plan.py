@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from scripts.ci_plan import (
+    is_docs_impacting_path,
     is_ignored_path,
     is_quality_ignored_path,
     load_workspace_packages,
@@ -81,7 +82,7 @@ def test_plan_ci_impact_skips_packages_and_quality_for_docs_agents_and_markdown(
         ],
         packages,
     )
-    assert result == {"test": [], "build": [], "quality": False}
+    assert result == {"test": [], "build": [], "quality": False, "docs": True}
 
 
 def test_plan_ci_impact_runs_quality_without_building_packages_for_examples():
@@ -93,11 +94,13 @@ def test_plan_ci_impact_runs_quality_without_building_packages_for_examples():
         "test": [],
         "build": [],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["docs/index.rst", "examples/airflow/dag.py"], packages) == {
         "test": [],
         "build": [],
         "quality": True,
+        "docs": True,
     }
 
 
@@ -109,11 +112,13 @@ def test_plan_ci_impact_falls_back_on_scripts_and_propagates_core_deps():
     fallback = plan_ci_impact(["scripts/setup_agent_harnesses.py"], packages)
     assert set(fallback["test"]) == {"core", "plugins-workflows"}
     assert fallback["quality"] is True
+    assert fallback["docs"] is False
 
     core_change = plan_ci_impact(["packages/core/src/imednet/client.py"], packages)
     assert core_change["build"] == ["core"]
     assert set(core_change["test"]) == {"core", "plugins-workflows"}
     assert core_change["quality"] is True
+    assert core_change["docs"] is True
 
 
 def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
@@ -132,6 +137,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "build": [],
         "test": ["providers-airflow"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(
         [
@@ -146,6 +152,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "build": [],
         "test": ["plugins-workflows"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(
         ["tests/unit/tui/test_app_structure.py", "tests/unit/cli/test_tui_cli.py"],
@@ -154,21 +161,25 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "build": [],
         "test": ["plugins-tui"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["tests/unit/test_client.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["tests/unit/test_export_sinks_and_schema_caches.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["tests/unit/test_sinks_new.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(
         [
@@ -186,21 +197,25 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "build": [],
         "test": ["core", "plugins-workflows"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["tests/unit/test_airflow_cas_and_wildcards.py"], packages) == {
         "build": [],
         "test": ["plugins-workflows", "providers-airflow"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["tests/unit/test_sink_phi_resolution_unification.py"], packages) == {
         "build": [],
         "test": ["core", "plugins-workflows"],
         "quality": True,
+        "docs": False,
     }
     shared_test = plan_ci_impact(["tests/conftest.py"], packages)
     assert shared_test["build"] == []
     assert shared_test["test"] == list(packages.keys())
     assert shared_test["quality"] is True
+    assert shared_test["docs"] is False
 
 
 def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_release_planner():
@@ -211,16 +226,17 @@ def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_relea
         "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
         "providers-airflow": {"name": "apache-airflow-providers-imednet", "deps": ["imednet"]},
     }
-    for root_or_script_path in (
-        "uv.lock",
-        ".release-please-manifest.json",
-        "scripts/release_plan.py",
+    for root_or_script_path, expected_docs in (
+        ("uv.lock", True),
+        (".release-please-manifest.json", False),
+        ("scripts/release_plan.py", False),
     ):
         plan = plan_ci_impact([root_or_script_path], packages)
         assert plan == {
             "test": list(packages.keys()),
             "build": list(packages.keys()),
             "quality": True,
+            "docs": expected_docs,
         }
 
 
@@ -240,6 +256,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "build": ["core"],
         "test": ["core", "plugins-sinks", "plugins-tui", "plugins-workflows"],
         "quality": True,
+        "docs": True,
     }
 
     deleted_leaf_with_docs = plan_ci_impact(
@@ -250,6 +267,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "build": ["plugins-tui"],
         "test": ["plugins-tui"],
         "quality": True,
+        "docs": True,
     }
 
     renamed_code_to_docs = plan_ci_impact(
@@ -264,6 +282,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "build": ["core"],
         "test": ["core", "plugins-sinks", "plugins-tui", "plugins-workflows"],
         "quality": True,
+        "docs": True,
     }
 
     renamed_across_packages = plan_ci_impact(
@@ -278,6 +297,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "build": ["plugins-sinks", "plugins-tui"],
         "test": ["plugins-sinks", "plugins-tui"],
         "quality": True,
+        "docs": True,
     }
 
     deleted_removed_package = plan_ci_impact(
@@ -288,6 +308,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "build": list(packages.keys()),
         "test": list(packages.keys()),
         "quality": True,
+        "docs": True,
     }
 
 
@@ -323,6 +344,7 @@ def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks
         "build": ["plugins-sinks"],
         "test": ["core", "plugins-sinks", "providers-airflow"],
         "quality": True,
+        "docs": True,
     }
 
     sinks_test_plan = plan_ci_impact(["packages/plugins-sinks/tests/test_plugin.py"], packages)
@@ -330,6 +352,7 @@ def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks
         "build": [],
         "test": ["plugins-sinks"],
         "quality": True,
+        "docs": False,
     }
 
     tui_src_plan = plan_ci_impact(["packages/plugins-tui/src/imednet_tui/app.py"], packages)
@@ -337,6 +360,7 @@ def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks
         "build": ["plugins-tui"],
         "test": ["core", "plugins-tui"],
         "quality": True,
+        "docs": True,
     }
 
 
@@ -397,6 +421,7 @@ dependencies = ["imednet>=1.0.0,<2.0.0"]
         "build": ["plugins-sinks"],
         "test": ["core", "plugins-sinks", "providers-airflow"],
         "quality": True,
+        "docs": True,
     }
 
 
@@ -434,19 +459,76 @@ def test_packaged_markdown_files_are_not_ignored_and_trigger_package_gates():
         "build": ["core"],
         "test": ["core", "plugins-workflows", "plugins-tui"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["packages/core/src/imednet/guide.md"], packages) == {
         "build": ["core"],
         "test": ["core", "plugins-workflows", "plugins-tui"],
         "quality": True,
+        "docs": True,
     }
     assert plan_ci_impact(["packages/plugins-tui/README.md"], packages) == {
         "build": ["plugins-tui"],
         "test": ["plugins-tui"],
         "quality": True,
+        "docs": False,
     }
     assert plan_ci_impact(["packages/core/CHANGELOG.md"], packages) == {
         "build": [],
         "test": [],
         "quality": False,
+        "docs": False,
+    }
+
+
+def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
+    packages = {
+        "core": {"name": "imednet", "deps": []},
+        "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
+        "plugins-tui": {"name": "imednet-tui", "deps": ["imednet"]},
+    }
+
+    for doc_path in (
+        "docs/index.rst",
+        "docs/how-to/verification.rst",
+        r"docs\conf.py",
+        "./docs/reference/api/imednet.rst",
+        "scripts/build_docs.py",
+        "scripts/typecheck_docs.py",
+        "scripts/validate_docs.py",
+        "scripts/verify_pyodide_tutorials.py",
+        "pyproject.toml",
+        "uv.lock",
+        ".github/workflows/main.yml",
+        "packages/core/src/imednet/client.py",
+        "packages/plugins-tui/src/imednet_tui/app.py",
+    ):
+        assert is_docs_impacting_path(doc_path) is True, doc_path
+        assert plan_ci_impact([doc_path], packages)["docs"] is True, doc_path
+
+    for non_doc_path in (
+        "tests/unit/test_study_structure.py",
+        "packages/plugins-tui/tests/test_app.py",
+        "packages/core/pyproject.toml",
+        "AGENTS.md",
+        "README.md",
+        "docker-compose.yml",
+        "typos.toml",
+        "scripts/ci_plan.py",
+        ".agents/skills/triage/SKILL.md",
+    ):
+        assert is_docs_impacting_path(non_doc_path) is False, non_doc_path
+        assert plan_ci_impact([non_doc_path], packages)["docs"] is False, non_doc_path
+
+    assert plan_ci_impact(["tests/unit/test_study_structure.py"], packages) == {
+        "build": [],
+        "test": ["plugins-workflows"],
+        "quality": True,
+        "docs": False,
+    }
+    assert plan_ci_impact([], packages) == {
+        "build": ["core", "plugins-workflows", "plugins-tui"],
+        "test": ["core", "plugins-workflows", "plugins-tui"],
+        "quality": True,
+        "docs": True,
     }

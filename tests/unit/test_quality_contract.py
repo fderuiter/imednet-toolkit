@@ -331,6 +331,10 @@ def _assert_guardrail_contract(
     assert jobs["quality"].get("if") == "needs.plan.outputs.run_quality == 'true'"
     assert jobs["build"].get("if") == "needs.plan.outputs.build_matrix != '[]'"
     assert (
+        jobs["docs"].get("if")
+        == "needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'"
+    )
+    assert (
         jobs["fuzzing"].get("if")
         == "needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'"
     )
@@ -376,9 +380,14 @@ def _assert_guardrail_contract(
         assert "run_secret_scan.py" not in other_runs
 
     plan_outputs = jobs["plan"]["outputs"]
-    assert {"matrix", "build_matrix", "run_quality", "run_integration", "run_fuzzing"} <= set(
-        plan_outputs
-    )
+    assert {
+        "matrix",
+        "build_matrix",
+        "run_quality",
+        "run_docs",
+        "run_integration",
+        "run_fuzzing",
+    } <= set(plan_outputs)
     filter_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "filter")
     parsed_filters = yaml.safe_load(filter_step["with"]["filters"])
     export_patterns = parsed_filters["export_logic"]
@@ -421,18 +430,20 @@ def _assert_guardrail_contract(
     build_steps = jobs["build"]["steps"]
     build_step = next(s for s in build_steps if s.get("name") == "Build Workspace Packages")
     assert "Skipping" not in build_step["run"]
+    assert "for package in packages/*;" not in build_step["run"]
+    assert 'packages/*/dist' not in build_step["run"]
+    assert "scripts/tighten_dependencies.py --verify-wheels" in build_step["run"]
     upload_steps = [
         s for s in build_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")
     ]
-    assert {s["with"]["name"] for s in upload_steps} == {
-        "dist-core",
-        "dist-workflows",
-        "dist-providers",
-        "dist-sinks",
-        "dist-tui",
+    expected_upload_guards = {
+        "dist-core": "contains(fromJSON(needs.plan.outputs.build_matrix), 'core')",
+        "dist-workflows": "contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-workflows')",
+        "dist-providers": "contains(fromJSON(needs.plan.outputs.build_matrix), 'providers-airflow')",
+        "dist-sinks": "contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-sinks')",
+        "dist-tui": "contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-tui')",
     }
-    for up in upload_steps:
-        assert up.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assert {s["with"]["name"]: s.get("if") for s in upload_steps} == expected_upload_guards
 
     run_tests_step = next(s for s in jobs["test"]["steps"] if s.get("name") == "Run Tests")
     assert 'python scripts/run_package_tests.py "$PACKAGE"' in run_tests_step["run"]
@@ -504,14 +515,60 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     docs_deps = project["dependency-groups"]["docs"]
     assert not any("sphinx-thebe" in dep for dep in docs_deps)
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
-    steps = pipeline["jobs"]["docs"]["steps"]
+    docs_job = pipeline["jobs"]["docs"]
+    assert (
+        docs_job.get("if")
+        == "needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'"
+    )
+    steps = docs_job["steps"]
     run_blocks = [s.get("run", "") for s in steps if "run" in s]
     setup_step = next(s for s in steps if s.get("uses") == SETUP_WORKSPACE_USES)
     assert setup_step.get("with", {}).get("extra-groups") == "docs"
-    assert (
-        sum("uv run --group docs python scripts/build_docs.py" == r.strip() for r in run_blocks)
-        == 1
+    build_docs_idx, build_docs_step = next(
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if s.get("name") == "Build and Validate Documentation"
     )
+    assert build_docs_step.get("env", {}).get("EVENT_NAME") == "${{ github.event_name }}"
+    build_docs_run = build_docs_step["run"]
+    assert (
+        "uv run --group docs python scripts/build_docs.py"
+        " --skip-linkcheck --mypy-cache-dir .mypy_cache/docs" in build_docs_run
+    )
+    assert (
+        "uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs"
+        in build_docs_run
+    )
+
+    restore_mypy_steps = [
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == ".mypy_cache/docs"
+    ]
+    assert len(restore_mypy_steps) == 1
+    restore_mypy_idx, restore_mypy_step = restore_mypy_steps[0]
+    restore_mypy_id = restore_mypy_step.get("id")
+    assert restore_mypy_id
+    expected_docs_mypy_key = (
+        "mypy-docs-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
+    )
+    assert restore_mypy_step.get("with", {}).get("key") == expected_docs_mypy_key
+
+    save_mypy_steps = [
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if s.get("uses", "").startswith("actions/cache/save@")
+        and s.get("with", {}).get("path") == ".mypy_cache/docs"
+    ]
+    assert len(save_mypy_steps) == 1
+    save_mypy_idx, save_mypy_step = save_mypy_steps[0]
+    assert save_mypy_step.get("with", {}).get("key") == expected_docs_mypy_key
+    save_mypy_cond = str(save_mypy_step.get("if", ""))
+    assert "github.event_name == 'push'" in save_mypy_cond
+    assert "github.ref == 'refs/heads/main'" in save_mypy_cond
+    assert f"steps.{restore_mypy_id}.outputs.cache-hit != 'true'" in save_mypy_cond
+    assert restore_mypy_idx < build_docs_idx < save_mypy_idx
     assert any("scripts/verify_pyodide_tutorials.py" in r for r in run_blocks)
     assert not any("playwright install --with-deps" in r for r in run_blocks)
     assert not any("pip install" in r for r in run_blocks)
@@ -733,26 +790,77 @@ def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
     )
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is needed for workflow scripts")
-def test_ci_build_builds_all_five_wheels_and_run_tests_propagates_exit_code_5(tmp_path: Path):
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are needed for workflow scripts",
+)
+def test_ci_build_scopes_to_build_matrix_and_run_tests_propagates_exit_code_5(tmp_path: Path):
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
 
     build_steps = pipeline["jobs"]["build"]["steps"]
     build_step = next(s for s in build_steps if s.get("name") == "Build Workspace Packages")
     assert "Skipping" not in build_step["run"]
+    assert "for package in packages/*;" not in build_step["run"]
 
     upload_steps = [
         s for s in build_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")
     ]
-    assert {s["with"]["name"] for s in upload_steps} == {
-        "dist-core",
-        "dist-workflows",
-        "dist-providers",
-        "dist-sinks",
-        "dist-tui",
+    expected_upload_guards = {
+        "dist-core": "contains(fromJSON(needs.plan.outputs.build_matrix), 'core')",
+        "dist-workflows": "contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-workflows')",
+        "dist-providers": "contains(fromJSON(needs.plan.outputs.build_matrix), 'providers-airflow')",
+        "dist-sinks": "contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-sinks')",
+        "dist-tui": "contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-tui')",
     }
-    for up in upload_steps:
-        assert up.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assert {s["with"]["name"]: s.get("if") for s in upload_steps} == expected_upload_guards
+
+    # Verify Build Workspace Packages builds and verifies only BUILD_MATRIX entries.
+    build_workspace = tmp_path / "build_ws"
+    for pkg_name in ("core", "plugins-tui"):
+        pkg_dir = build_workspace / "packages" / pkg_name
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "pyproject.toml").write_text(
+            f'[project]\nname = "{pkg_name}"\n', encoding="utf-8"
+        )
+    (build_workspace / "build-constraints.txt").write_text("hatchling==1.33.0\n", encoding="utf-8")
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    built_log = tmp_path / "built.log"
+    verify_log = tmp_path / "verify.log"
+
+    stub_uv = stub_bin / "uv"
+    stub_uv.write_text(
+        f'#!/bin/sh\nmkdir -p dist\nprintf "%s\\n" "$(basename "$PWD")" >> "{built_log}"\n',
+        encoding="utf-8",
+    )
+    stub_uv.chmod(0o755)
+
+    stub_python = stub_bin / "python"
+    stub_python.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" > "{verify_log}"\n',
+        encoding="utf-8",
+    )
+    stub_python.chmod(0o755)
+
+    build_res = subprocess.run(
+        [shutil.which("bash"), "-euo", "pipefail", "-c", build_step["run"]],
+        cwd=build_workspace,
+        env={
+            **os.environ,
+            "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "BUILD_MATRIX": '["plugins-tui"]',
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert build_res.returncode == 0
+    assert built_log.read_text(encoding="utf-8").splitlines() == ["plugins-tui"]
+    assert verify_log.read_text(encoding="utf-8").splitlines() == [
+        "scripts/tighten_dependencies.py",
+        "--verify-wheels",
+        "packages/plugins-tui/dist",
+    ]
 
     run_tests_step = next(
         s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests"
@@ -1026,13 +1134,25 @@ def _mutate_missing_sinks_export_filter(
     )
 
 
-def _mutate_build_selective_upload(
+def _mutate_build_unconditional_upload(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     upload_step = next(
         s for s in pipeline["jobs"]["build"]["steps"] if s.get("name") == "Upload Core Artifact"
     )
-    upload_step["if"] = "contains(fromJSON(needs.plan.outputs.build_matrix), 'core')"
+    upload_step["if"] = "needs.plan.outputs.build_matrix != '[]'"
+
+
+def _mutate_docs_missing_run_docs_if(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["docs"].pop("if", None)
+
+
+def _mutate_plan_missing_run_docs_output(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    pipeline["jobs"]["plan"]["outputs"].pop("run_docs", None)
 
 
 def _mutate_test_hatch_run(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1409,7 +1529,9 @@ def _mutate_plan_missing_renamed_files(
         _mutate_missing_ci_gate,
         _mutate_ci_gate_bare_always,
         _mutate_missing_sinks_export_filter,
-        _mutate_build_selective_upload,
+        _mutate_build_unconditional_upload,
+        _mutate_docs_missing_run_docs_if,
+        _mutate_plan_missing_run_docs_output,
         _mutate_test_hatch_run,
         _mutate_test_exit_code_5_bypass,
         _mutate_missing_job_timeout,
@@ -1779,13 +1901,29 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
     all_packages_json = (
         '["core","plugins-sinks","plugins-tui","plugins-workflows","providers-airflow"]'
     )
-    for changed_csv, renamed_csv, expected_quality, expected_build, expected_test in (
-        ("docs/index.rst,AGENTS.md", None, "false", "[]", "[]"),
-        ("examples/demo.py", "", "true", "[]", "[]"),
-        ("tests/unit/test_export_sinks_and_schema_caches.py", "", "true", "[]", '["core"]'),
+    for (
+        changed_csv,
+        renamed_csv,
+        expected_quality,
+        expected_docs,
+        expected_build,
+        expected_test,
+    ) in (
+        ("docs/index.rst,AGENTS.md", None, "false", "true", "[]", "[]"),
+        ("AGENTS.md", "", "false", "false", "[]", "[]"),
+        ("examples/demo.py", "", "true", "false", "[]", "[]"),
+        (
+            "tests/unit/test_export_sinks_and_schema_caches.py",
+            "",
+            "true",
+            "false",
+            "[]",
+            '["core"]',
+        ),
         (
             "packages/core/src/imednet/deleted_module.py,docs/index.rst",
             "",
+            "true",
             "true",
             '["core"]',
             all_packages_json,
@@ -1794,10 +1932,11 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             "docs/foo.md",
             "packages/core/src/imednet/foo.py,docs/foo.md",
             "true",
+            "true",
             '["core"]',
             all_packages_json,
         ),
-        ("", "", "true", all_packages_json, all_packages_json),
+        ("", "", "true", "true", all_packages_json, all_packages_json),
     ):
         out_file = tmp_path / "github_output.txt"
         out_file.write_text("", encoding="utf-8")
@@ -1822,6 +1961,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines()
         )
         assert outputs["run_quality"] == expected_quality
+        assert outputs["run_docs"] == expected_docs
         assert outputs["build_matrix"] == expected_build
         assert outputs["matrix"] == expected_test
 
@@ -1844,6 +1984,12 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '{"plan":{"result":"success"},"pre-commit":{"result":"success"},'
             '"quality":{"result":"skipped"},"build":{"result":"skipped"},'
             '"test":{"result":"skipped"},"docs":{"result":"success"}}',
+            0,
+        ),
+        (
+            '{"plan":{"result":"success"},"pre-commit":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"skipped"},'
+            '"test":{"result":"success"},"docs":{"result":"skipped"}}',
             0,
         ),
         (
@@ -1920,7 +2066,7 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
     assert "core" in core_readme_plan["test"]
 
     changelog_plan = plan_ci_impact(["packages/core/CHANGELOG.md"], workspace_packages)
-    assert changelog_plan == {"build": [], "test": [], "quality": False}
+    assert changelog_plan == {"build": [], "test": [], "quality": False, "docs": False}
 
     assert BUILD_CONSTRAINTS_PATH == ROOT / "build-constraints.txt"
     assert BUILD_CONSTRAINTS_PATH.read_text(encoding="utf-8").strip() == "hatchling==1.33.0"
