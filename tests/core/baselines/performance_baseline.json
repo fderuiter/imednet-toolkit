@@ -15,8 +15,8 @@
       "normalized_ratio": 1.6315
     },
     "snowflake_arrow_conversion_latency": {
-      "static_ceiling_seconds": 1.25,
-      "normalized_ratio": 23.5955
+      "static_ceiling_seconds": 0.5,
+      "normalized_ratio": 8.0
     },
     "neo4j_conversion_latency": {
       "static_ceiling_seconds": 0.2,

@@ -230,8 +230,17 @@ def test_warehouse_arrow_single_pass_and_latency(monkeypatch):
     tbl_10k = _records_to_arrow_table(batch_10k, study_key="STUDY_BENCH")
     study_batch_elapsed = time.perf_counter() - start
     assert tbl_10k.num_rows == 10000
-    assert study_batch_elapsed < 0.75, (
-        f"Expected 10,000-record study Arrow conversion < 0.75s, got {study_batch_elapsed:.4f}s"
+    assert study_batch_elapsed < 0.50, (
+        f"Expected 10,000-record study Arrow conversion < 0.50s, got {study_batch_elapsed:.4f}s"
+    )
+
+    _to_snake_case.cache_clear()
+    start = time.perf_counter()
+    tbl_10k_default = _records_to_arrow_table(batch_10k)
+    default_batch_elapsed = time.perf_counter() - start
+    assert tbl_10k_default.num_rows == 10000
+    assert default_batch_elapsed < 0.50, (
+        f"Expected 10,000-record default Arrow conversion < 0.50s, got {default_batch_elapsed:.4f}s"
     )
 
 
