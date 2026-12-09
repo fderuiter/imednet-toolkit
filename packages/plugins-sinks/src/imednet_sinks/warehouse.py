@@ -1159,6 +1159,555 @@ def _resolve_sdtm_domain_merge_partitions(
     ]
 
 
+def _update_column_family(
+    col: str,
+    val: Any,
+    v_cls: type[Any],
+    expected_cls: Any,
+    col_exact_cls: dict[str, Any],
+    col_families: dict[str, str | None],
+) -> None:
+    """Update exact scalar type family state for *col* on first non-null or class transition."""
+    if expected_cls is None:
+        fam = _EXACT_SCALAR_FAMILIES.get(v_cls)
+        if fam is None:
+            fam = _scalar_family(val)
+            col_exact_cls[col] = _MIXED_CELL_CLS
+        elif fam == "json":
+            col_exact_cls[col] = _MIXED_CELL_CLS
+        else:
+            col_exact_cls[col] = v_cls
+        col_families[col] = "coerce" if fam == "json" else fam
+        return
+
+    col_exact_cls[col] = _MIXED_CELL_CLS
+    prev = col_families[col]
+    if prev == "other":
+        return
+    fam = _EXACT_SCALAR_FAMILIES.get(v_cls)
+    if fam is None:
+        fam = _scalar_family(val)
+    if fam == "other":
+        col_families[col] = "other"
+    elif prev != "coerce" and (fam == "json" or fam != prev):
+        col_families[col] = "coerce"
+
+
+def _append_column_value(
+    col: str,
+    val: Any,
+    row_idx: int,
+    columns: dict[str, list[Any]],
+    col_exact_cls: dict[str, Any],
+    col_families: dict[str, str | None],
+) -> None:
+    """Append *val* to column *col* at *row_idx*, padding any prior missing rows with ``None``."""
+    col_list = columns.get(col)
+    if col_list is None:
+        col_list = [None] * row_idx
+        col_list.append(val)
+        columns[col] = col_list
+        if val is None:
+            col_exact_cls[col] = None
+            col_families[col] = None
+        else:
+            v_cls = val.__class__
+            fam = _EXACT_SCALAR_FAMILIES.get(v_cls)
+            if fam is None:
+                fam = _scalar_family(val)
+                col_exact_cls[col] = _MIXED_CELL_CLS
+            elif fam == "json":
+                col_exact_cls[col] = _MIXED_CELL_CLS
+            else:
+                col_exact_cls[col] = v_cls
+            col_families[col] = "coerce" if fam == "json" else fam
+        return
+
+    gap = row_idx - len(col_list)
+    if gap:
+        col_list.extend([None] * gap)
+    col_list.append(val)
+    if val is not None:
+        v_cls = val.__class__
+        expected = col_exact_cls[col]
+        if v_cls is not expected:
+            _update_column_family(col, val, v_cls, expected, col_exact_cls, col_families)
+
+
+def _process_complex_record_data(
+    raw_rd: Any,
+    *,
+    row_idx: int,
+    form_key: Any,
+    mask_phi: bool,
+    has_active_rules: bool,
+    active_pipeline: Any,
+    batch_ctx: Any,
+    active_conv: str | None,
+    effective_conv: str | None,
+    mapper_dom: str | None,
+    is_default_conv: bool,
+    metadata_keys: frozenset[str],
+    metadata_lower: frozenset[str],
+    columns: dict[str, list[Any]],
+    col_exact_cls: dict[str, Any],
+    col_families: dict[str, str | None],
+) -> str:
+    """Handle nested, non-scalar, or enrichment-rule ``record_data`` with exact row-path parity."""
+    val: dict[str, Any] = dict(raw_rd or {})
+    if mask_phi and val:
+        val = mask_clinical_phi(val)
+    if has_active_rules:
+        val = batch_ctx.apply_active_rules(active_pipeline, val, form_key=form_key)
+    if val:
+        val = flatten(val)
+    if not val:
+        return "{}"
+
+    to_snake = batch_ctx.to_snake_case
+    formatted_val: dict[str, Any] = {}
+    seen_var_lower: set[str] = set()
+    for k, v in val.items():
+        if active_conv is None:
+            base_k = to_snake(k)
+        else:
+            base_k = format_nested_variable_name(k, active_conv, domain=mapper_dom)
+        unique_k = prefix_colliding_variable_name(
+            base_k,
+            convention=active_conv,
+            used_lower=seen_var_lower,
+        )
+        formatted_val[unique_k] = v
+
+    has_nested_payload = False
+    all_json_primitives = True
+    needs_rd_norm = False
+    for pk, pv in formatted_val.items():
+        if pk.__class__ is not str:
+            needs_rd_norm = True
+        pv_cls = pv.__class__
+        if pv_cls not in _SCALAR_CLASSES:
+            all_json_primitives = False
+            if _needs_warehouse_normalization(pv):
+                needs_rd_norm = True
+            elif pv_cls in (dict, list, tuple) or isinstance(pv, Mapping):
+                has_nested_payload = True
+    if needs_rd_norm:
+        formatted_val = _normalize_warehouse_value(formatted_val)
+        has_nested_payload = any(
+            v.__class__ not in _SCALAR_CLASSES
+            and (v.__class__ in (dict, list, tuple) or isinstance(v, Mapping))
+            for v in formatted_val.values()
+        )
+    rd_json = (
+        json.dumps(formatted_val)
+        if all_json_primitives and not needs_rd_norm
+        else json.dumps(formatted_val, default=str)
+    )
+    flat_vars = flatten(formatted_val) if has_nested_payload else formatted_val
+
+    used_lower: set[str] = set(metadata_lower)
+    for var_key, var_val in flat_vars.items():
+        if isinstance(var_val, dict) and not var_val:
+            continue
+        if (
+            not has_nested_payload
+            and isinstance(var_key, str)
+            and "." not in var_key
+            and "[" not in var_key
+        ):
+            if not _IDENTIFIER_PATTERN.match(var_key):
+                raise ExportConfigurationError(
+                    f"Warehouse column name contains invalid characters: {var_key!r}"
+                )
+            col_name = prefix_colliding_variable_name(
+                var_key,
+                metadata_lower,
+                convention=effective_conv,
+                used_lower=used_lower,
+            )
+        else:
+            if is_default_conv:
+                base_col = _normalize_variable_column(var_key, metadata_keys)
+            else:
+                base_col = _normalize_variable_column_for_convention(
+                    var_key,
+                    metadata_keys,
+                    naming_convention=effective_conv,
+                    sdtm_domain=mapper_dom,
+                )
+            if base_col.lower() in used_lower:
+                col_name = prefix_colliding_variable_name(
+                    base_col,
+                    metadata_lower,
+                    convention=effective_conv,
+                    used_lower=used_lower,
+                )
+            else:
+                used_lower.add(base_col.lower())
+                col_name = base_col
+        cell_val = var_val
+        val_cls = cell_val.__class__
+        if val_cls not in _SCALAR_CLASSES:
+            if isinstance(cell_val, Enum):
+                ev = cell_val.value
+                cell_val = ev if ev.__class__ is str else str(cell_val)
+            elif isinstance(cell_val, (dict, list, tuple)):
+                cell_val = json.dumps(cell_val, default=str)
+        _append_column_value(col_name, cell_val, row_idx, columns, col_exact_cls, col_families)
+    return rd_json
+
+
+def _can_use_columnar_fast_path(mapper: Any | None, *, mapper_as_sdtm: bool) -> bool:
+    """Return True when *_records_to_arrow_table* can execute the fused columnar builder."""
+    if mapper_as_sdtm:
+        return False
+    if mapper is None:
+        return True
+    if type(mapper) is not CentralizedMapper or mapper.mode != "tabular":
+        return False
+    orig_post_proc = mapper.post_processor
+    if orig_post_proc is None:
+        return True
+    if orig_post_proc is _post_process_warehouse_mapped:
+        return bool(mapper.mask_phi)
+    if orig_post_proc is _post_process_warehouse_unmasked:
+        return not bool(mapper.mask_phi)
+    if (
+        isinstance(orig_post_proc, functools.partial)
+        and orig_post_proc.func is _post_process_warehouse
+        and not orig_post_proc.args
+    ):
+        return bool(orig_post_proc.keywords.get("mask_phi", True)) is bool(mapper.mask_phi)
+    return False
+
+
+def _records_to_arrow_table_columnar(
+    pa: Any,
+    records: Sequence[Any],
+    mapper: CentralizedMapper,
+    *,
+    study_key: str | None = None,
+    sdtm_domain: str | None = None,
+    naming_convention: str | None = None,
+) -> Any:
+    """Fused single-pass tabular mapper and columnar ``pyarrow.Table`` builder."""
+    n_records = len(records)
+    if n_records == 0:
+        return pa.Table.from_pylist([])
+
+    batch_ctx = mapper.prepare_tabular_batch(study_key=study_key)
+    triples = batch_ctx.triples
+    active_conv = mapper.naming_convention
+    effective_conv = active_conv if active_conv is not None else naming_convention
+    is_default_conv = effective_conv in (None, "snake_case")
+    mapper_dom = mapper.sdtm_domain or sdtm_domain
+    mask_phi = bool(mapper.mask_phi)
+
+    meta_snake_keys = tuple(snake_key for _, snake_key, _ in triples)
+    meta_col_names = tuple(
+        snake_key
+        if active_conv is None or active_conv == "snake_case"
+        else format_variable_name(snake_key, active_conv, domain=mapper_dom, is_metadata=True)
+        for snake_key in meta_snake_keys
+    )
+    idx_by_snake = {snake_key: idx for idx, snake_key in enumerate(meta_snake_keys)}
+    rd_idx = idx_by_snake["record_data"]
+    kw_idx = idx_by_snake["keywords"]
+    del_idx = idx_by_snake["deleted"]
+    dm_idx = idx_by_snake["date_modified"]
+    sk_idx = idx_by_snake["study_key"]
+    fk_idx = idx_by_snake["form_key"]
+    rd_col_name = meta_col_names[rd_idx]
+    meta_non_rd_indices = tuple(i for i in range(len(meta_snake_keys)) if i != rd_idx)
+
+    columns: dict[str, list[Any]] = {}
+    col_exact_cls: dict[str, Any] = {}
+    col_families: dict[str, str | None] = {}
+    for col_name in meta_col_names:
+        if col_name not in columns:
+            columns[col_name] = []
+            col_exact_cls[col_name] = None
+            col_families[col_name] = None
+
+    meta_col_lists = tuple(columns[col_name] for col_name in meta_col_names)
+    rd_col_list = columns[rd_col_name]
+    metadata_keys = _RECORD_METADATA_KEYS if is_default_conv else frozenset(meta_col_names)
+    metadata_lower = (
+        _RECORD_METADATA_KEYS
+        if is_default_conv
+        else frozenset(col_name.lower() for col_name in meta_col_names)
+    )
+
+    uniform_state = batch_ctx.uniform_state
+    resolve_study_state = batch_ctx.resolve_study_state
+    compile_extractor = batch_ctx.compile_metadata_extractor
+    phi_cache_get = batch_ctx.phi_cache_get
+    is_sensitive = batch_ctx.is_sensitive
+    to_snake = batch_ctx.to_snake_case
+    masked_value = batch_ctx.masked_value
+    scalar_classes = _SCALAR_CLASSES
+    json_dumps = json.dumps
+    ident_match = _IDENTIFIER_PATTERN.match
+    exact_families = _EXACT_SCALAR_FAMILIES
+    mixed_cls = _MIXED_CELL_CLS
+
+    # Batch-local caches for flat variable key formatting and collision metadata
+    conv_key_cache: dict[str, str] = {}
+    col_meta_cache: dict[str, tuple[str, str, str]] = {}
+
+    last_cls: type[Any] | None = None
+    extractor: Any = None
+    is_mapping_cls = False
+
+    for row_idx, rec in enumerate(records):
+        rec_cls = rec.__class__
+        if rec_cls is not last_cls:
+            last_cls = rec_cls
+            extractor = compile_extractor(rec_cls)
+            is_mapping_cls = issubclass(rec_cls, Mapping)
+
+        vals = extractor(rec)
+
+        if study_key is not None:
+            rec_sk: Any = study_key
+        else:
+            rec_sk = vals[sk_idx]
+            if not rec_sk and is_mapping_cls:
+                rec_sk = rec.get("study_key") or rec.get("studyKey")
+
+        if uniform_state is not None:
+            active_pipeline, has_active_rules, masked_meta_fields = uniform_state
+        else:
+            active_pipeline, has_active_rules, masked_meta_fields = resolve_study_state(
+                rec_sk or "UNKNOWN"
+            )
+
+        for idx in meta_non_rd_indices:
+            v = vals[idx]
+            if idx == del_idx:
+                if v is None:
+                    v = False
+            elif idx == dm_idx:
+                if is_mapping_cls and not v:
+                    v = rec.get("date_modified") or rec.get("dateModified")
+                if v is None:
+                    v = datetime.now(tz=UTC).isoformat()
+            elif idx == sk_idx:
+                if study_key is not None:
+                    v = study_key
+                elif not v:
+                    v = rec_sk
+
+            if masked_meta_fields and v is not None and meta_snake_keys[idx] in masked_meta_fields:
+                v = masked_value
+
+            if v is not None:
+                v_cls = v.__class__
+                if v_cls not in scalar_classes:
+                    if idx == kw_idx and v_cls is list and not v:
+                        v = "[]"
+                        v_cls = str
+                    elif isinstance(v, Enum):
+                        ev = v.value
+                        v = ev if ev.__class__ is str else str(v)
+                        v_cls = str
+                    else:
+                        if _needs_warehouse_normalization(v):
+                            v = _normalize_warehouse_value(v)
+                        if idx == kw_idx and isinstance(v, (list, dict, tuple)):
+                            v = json_dumps(v, default=str)
+                        elif isinstance(v, dict) and _contains_empty_dict(v):
+                            v = _omit_empty_structs(v) if v else None
+                            if v is not None and not v:
+                                v = None
+                        if v is not None:
+                            v_cls = v.__class__
+                if v is not None:
+                    col_name = meta_col_names[idx]
+                    expected = col_exact_cls[col_name]
+                    if v_cls is not expected:
+                        _update_column_family(
+                            col_name, v, v_cls, expected, col_exact_cls, col_families
+                        )
+            meta_col_lists[idx].append(v)
+
+        raw_rd = vals[rd_idx]
+        if raw_rd is not None and (raw_rd.__class__ is dict or isinstance(raw_rd, Mapping)):
+            _validate_nested_variable_keys(raw_rd)
+
+        if not raw_rd:
+            rd_json = "{}"
+        elif raw_rd.__class__ is dict and not has_active_rules:
+            is_flat = True
+            for k, v in raw_rd.items():
+                if (
+                    k.__class__ is not str
+                    or v.__class__ not in scalar_classes
+                    or "." in k
+                    or "[" in k
+                ):
+                    is_flat = False
+                    break
+
+            if is_flat:
+                rd_json_dict: dict[str, Any] = {}
+                seen_var_lower: set[str] = set()
+                seen_col_lower: set[str] = set()
+                for k, raw_v in raw_rd.items():
+                    if mask_phi:
+                        is_sens = phi_cache_get(k)
+                        if is_sens is None:
+                            is_sens = is_sensitive(k)
+                        v = masked_value if is_sens else raw_v
+                    else:
+                        v = raw_v
+
+                    if active_conv is None:
+                        base_k = to_snake(k)
+                    else:
+                        cached_ck = conv_key_cache.get(k)
+                        if cached_ck is None:
+                            base_k = format_nested_variable_name(k, active_conv, domain=mapper_dom)
+                            conv_key_cache[k] = base_k
+                        else:
+                            base_k = cached_ck
+
+                    meta_entry = col_meta_cache.get(base_k)
+                    if meta_entry is None:
+                        if not ident_match(base_k):
+                            raise ExportConfigurationError(
+                                f"Warehouse column name contains invalid characters: {base_k!r}"
+                            )
+                        base_k_lower = base_k.lower()
+                        base_col = prefix_colliding_variable_name(
+                            base_k,
+                            metadata_lower,
+                            convention=effective_conv,
+                        )
+                        meta_entry = (base_k_lower, base_col, base_col.lower())
+                        col_meta_cache[base_k] = meta_entry
+
+                    base_k_lower, base_col, base_col_lower = meta_entry
+                    if base_k_lower not in seen_var_lower:
+                        seen_var_lower.add(base_k_lower)
+                        unique_k = base_k
+                    else:
+                        unique_k = prefix_colliding_variable_name(
+                            base_k,
+                            convention=active_conv,
+                            used_lower=seen_var_lower,
+                        )
+                    rd_json_dict[unique_k] = v
+
+                    if unique_k is base_k and base_col_lower not in seen_col_lower:
+                        seen_col_lower.add(base_col_lower)
+                        col_name = base_col
+                    else:
+                        used_lower = set(metadata_lower)
+                        used_lower.update(seen_col_lower)
+                        col_name = prefix_colliding_variable_name(
+                            unique_k,
+                            metadata_lower,
+                            convention=effective_conv,
+                            used_lower=used_lower,
+                        )
+                        seen_col_lower.add(col_name.lower())
+
+                    col_list = columns.get(col_name)
+                    if col_list is None:
+                        col_list = [None] * row_idx
+                        col_list.append(v)
+                        columns[col_name] = col_list
+                        if v is None:
+                            col_exact_cls[col_name] = None
+                            col_families[col_name] = None
+                        else:
+                            v_cls = v.__class__
+                            fam = exact_families.get(v_cls)
+                            if fam is None:
+                                fam = _scalar_family(v)
+                                col_exact_cls[col_name] = mixed_cls
+                            elif fam == "json":
+                                col_exact_cls[col_name] = mixed_cls
+                            else:
+                                col_exact_cls[col_name] = v_cls
+                            col_families[col_name] = "coerce" if fam == "json" else fam
+                    else:
+                        gap = row_idx - len(col_list)
+                        if gap:
+                            col_list.extend([None] * gap)
+                        col_list.append(v)
+                        if v is not None:
+                            v_cls = v.__class__
+                            expected = col_exact_cls[col_name]
+                            if v_cls is not expected:
+                                _update_column_family(
+                                    col_name, v, v_cls, expected, col_exact_cls, col_families
+                                )
+                rd_json = json_dumps(rd_json_dict)
+            else:
+                rd_json = _process_complex_record_data(
+                    raw_rd,
+                    row_idx=row_idx,
+                    form_key=vals[fk_idx],
+                    mask_phi=mask_phi,
+                    has_active_rules=False,
+                    active_pipeline=active_pipeline,
+                    batch_ctx=batch_ctx,
+                    active_conv=active_conv,
+                    effective_conv=effective_conv,
+                    mapper_dom=mapper_dom,
+                    is_default_conv=is_default_conv,
+                    metadata_keys=metadata_keys,
+                    metadata_lower=metadata_lower,
+                    columns=columns,
+                    col_exact_cls=col_exact_cls,
+                    col_families=col_families,
+                )
+        else:
+            rd_json = _process_complex_record_data(
+                raw_rd,
+                row_idx=row_idx,
+                form_key=vals[fk_idx],
+                mask_phi=mask_phi,
+                has_active_rules=has_active_rules,
+                active_pipeline=active_pipeline,
+                batch_ctx=batch_ctx,
+                active_conv=active_conv,
+                effective_conv=effective_conv,
+                mapper_dom=mapper_dom,
+                is_default_conv=is_default_conv,
+                metadata_keys=metadata_keys,
+                metadata_lower=metadata_lower,
+                columns=columns,
+                col_exact_cls=col_exact_cls,
+                col_families=col_families,
+            )
+
+        rd_col_list.append(rd_json)
+        if str is not col_exact_cls[rd_col_name]:
+            _update_column_family(
+                rd_col_name, rd_json, str, col_exact_cls[rd_col_name], col_exact_cls, col_families
+            )
+
+    # Pad any dynamic columns that did not appear in the final row(s)
+    for col_list in columns.values():
+        gap = n_records - len(col_list)
+        if gap:
+            col_list.extend([None] * gap)
+
+    # Coerce only columns with mixed scalar or JSON types in place
+    for col, state in col_families.items():
+        if state == "coerce":
+            col_vals = columns[col]
+            for i, v in enumerate(col_vals):
+                if v is not None and v.__class__ is not str:
+                    col_vals[i] = _coerce_cell_to_str(v)
+
+    return pa.Table.from_pydict(columns)
+
+
 def _records_to_arrow_table(
     records: Sequence[Any],
     *,
@@ -1171,6 +1720,30 @@ def _records_to_arrow_table(
 ) -> Any:
     """Convert *records* to a flattened tabular ``pyarrow.Table``."""
     pa = _require_optional_dep("pyarrow", "snowflake")
+    mapper_as_sdtm = bool(as_sdtm or getattr(mapper, "as_sdtm", False))
+    mapper_convention = getattr(mapper, "naming_convention", naming_convention)
+    is_default_conv = mapper_convention in (None, "snake_case")
+
+    if _can_use_columnar_fast_path(mapper, mapper_as_sdtm=mapper_as_sdtm):
+        effective_mapper = (
+            mapper
+            if mapper is not None
+            else CentralizedMapper(
+                mode="tabular",
+                mask_phi=mask_phi,
+                sdtm_domain=sdtm_domain,
+                naming_convention=None if is_default_conv else mapper_convention,
+            )
+        )
+        return _records_to_arrow_table_columnar(
+            pa,
+            records,
+            effective_mapper,
+            study_key=study_key,
+            sdtm_domain=sdtm_domain,
+            naming_convention=mapper_convention,
+        )
+
     last_model_cls: type[Any] | None = None
     for rec in records:
         rec_cls = rec.__class__
@@ -1184,9 +1757,6 @@ def _records_to_arrow_table(
                 last_model_cls = rec_cls
         if raw_rd is not None and (raw_rd.__class__ is dict or isinstance(raw_rd, Mapping)):
             _validate_nested_variable_keys(raw_rd)
-    mapper_as_sdtm = bool(as_sdtm or getattr(mapper, "as_sdtm", False))
-    mapper_convention = getattr(mapper, "naming_convention", naming_convention)
-    is_default_conv = mapper_convention in (None, "snake_case")
 
     def _make_mapped_post_proc(
         batch_sensitive: bool,

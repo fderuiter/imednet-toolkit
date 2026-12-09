@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import ANY, MagicMock
 
 import pytest
@@ -60,6 +61,7 @@ def _fake_pyarrow_modules() -> tuple:
     table = MagicMock()
     pa.Table = MagicMock()
     pa.Table.from_pylist = MagicMock(return_value=table)
+    pa.Table.from_pydict = MagicMock(return_value=table)
     pq.write_table = MagicMock()
     return pa, pq, table
 
@@ -855,8 +857,20 @@ def _fake_pyarrow_modules() -> tuple:
     table = MagicMock()
     pa.Table = MagicMock()
     pa.Table.from_pylist = MagicMock(return_value=table)
+    pa.Table.from_pydict = MagicMock(return_value=table)
     pq.write_table = MagicMock()
     return pa, pq, table
+
+
+def _staged_rows_from_fake_pa(pa: Any) -> list[dict[str, Any]]:
+    """Extract row dicts from a mocked ``pyarrow`` module whether built via ``from_pydict`` or ``from_pylist``."""
+    if pa.Table.from_pydict.call_args is not None:
+        cols = pa.Table.from_pydict.call_args.args[0]
+        if not cols:
+            return []
+        n_rows = len(next(iter(cols.values())))
+        return [{k: vals[i] for k, vals in cols.items()} for i in range(n_rows)]
+    return list(pa.Table.from_pylist.call_args.args[0])
 
 
 class TestSnowflakeExportSink:
@@ -1930,7 +1944,7 @@ class TestSinkPhiMaskingControls:
         with SnowflakeExportSink(SnowflakeSinkConfig(**base_kwargs)) as sink:
             sink.write_batch([record], batch_id="STUDY1/DEMOGRAPHICS/0")
 
-        staged_rows = pa.Table.from_pylist.call_args.args[0]
+        staged_rows = _staged_rows_from_fake_pa(pa)
         assert staged_rows[0]["study_key"] == "STUDY1"
         assert staged_rows[0]["subject_key"] == "SUBJ-9001"
         assert staged_rows[0]["record_id"] == 9001
@@ -1943,12 +1957,13 @@ class TestSinkPhiMaskingControls:
         }
 
         pa.Table.from_pylist.reset_mock()
+        pa.Table.from_pydict.reset_mock()
         with SnowflakeExportSink(
             SnowflakeSinkConfig(**base_kwargs, mask_phi=False)
         ) as sink_opt_out:
             sink_opt_out.write_batch([record], batch_id="STUDY1/DEMOGRAPHICS/1")
 
-        unmasked_rows = pa.Table.from_pylist.call_args.args[0]
+        unmasked_rows = _staged_rows_from_fake_pa(pa)
         assert json.loads(unmasked_rows[0]["record_data"]) == {
             "patient_name": "Jane Doe",
             "dob": "1985-07-19",
@@ -2106,14 +2121,15 @@ class TestSinkPhiMaskingControls:
             local_staging_dir=str(tmp_path),
         )
         assert wh_mod.export_to_snowflake(sdk_mock, "STUDY-GOV", config=sf_cfg) == 1
-        sf_payload = json.loads(pa.Table.from_pylist.call_args.args[0][0]["record_data"])
+        sf_payload = json.loads(_staged_rows_from_fake_pa(pa)[0]["record_data"])
         for k in ("ssn", "dob", "patient_name", "email", "phone", "address", "custom_mrn"):
             assert sf_payload[k] == "***MASKED***"
         assert sf_payload["gender"] == "Female"
 
         pa.Table.from_pylist.reset_mock()
+        pa.Table.from_pydict.reset_mock()
         assert wh_mod.export_to_snowflake(sdk_mock, "STUDY-GOV", config=sf_cfg, mask_phi=False) == 1
-        sf_unmasked = json.loads(pa.Table.from_pylist.call_args.args[0][0]["record_data"])
+        sf_unmasked = json.loads(_staged_rows_from_fake_pa(pa)[0]["record_data"])
         assert sf_unmasked["ssn"] == "123-45-6789"
         assert sf_unmasked["custom_mrn"] == "MRN-301"
         assert sf_unmasked["gender"] == "Female"
@@ -2228,7 +2244,7 @@ class TestSinkPhiMaskingControls:
             ) as sf_sink:
                 sf_sink.write_batch([record], batch_id="STUDY_SINK_PHI/GENOMICS/0")
 
-            sf_row = pa.Table.from_pylist.call_args.args[0][0]
+            sf_row = _staged_rows_from_fake_pa(pa)[0]
             assert sf_row["subject_key"] == "SUBJ-9500"
             sf_payload = json.loads(sf_row["record_data"])
             assert sf_payload["custom_genetic_marker"] == "***MASKED***"
@@ -4286,6 +4302,159 @@ class TestCentralizedSpiGovernanceScalarsAndLineage:
             tbl_sd.schema.field("lab_result").type
         ) or pa.types.is_large_string(tbl_sd.schema.field("lab_result").type)
         assert tbl_sd.column("lab_result").to_pylist() == ["BLQ", "0.00425"]
+
+    @pytest.mark.parametrize("mask_phi", [True, False])
+    @pytest.mark.parametrize("naming_convention", [None, "snake_case", "camelCase", "sdtm"])
+    def test_columnar_builder_differential_parity_with_row_path(
+        self, mask_phi: bool, naming_convention: str | None
+    ):
+        """Fused columnar Arrow builder matches row-based path on schema, order, types, nulls, and values."""
+        from datetime import date, datetime
+        from decimal import Decimal
+
+        import pyarrow as pa
+
+        from imednet.integrations.enrichment import CentralizedMapper, EnrichmentPipeline
+        from imednet.models.records import Record, RecordStatus
+        from imednet.models.study_config import StudyConfiguration
+        from imednet_sinks.warehouse import (
+            _harmonize_tabular_rows,
+            _post_process_warehouse,
+            _records_to_arrow_table,
+        )
+
+        class _RowPathOnlyMapper(CentralizedMapper):
+            """Subclass forcing _records_to_arrow_table onto the legacy row-based fallback path."""
+
+        records: list[Any] = [
+            Record(
+                record_id=1,
+                study_key="STUDY_A",
+                subject_key="SUBJ-1",
+                form_id=10,
+                form_key="VITALS",
+                visit_id=1,
+                record_status=RecordStatus.RECORD_COMPLETE,
+                deleted=False,
+                date_modified="2026-05-01T10:00:00Z",
+                record_data={
+                    "hr": 72,
+                    "patientName": "Alice Doe",
+                    "record_id": "nested-collision",
+                    "var_record_id": "explicit-var",
+                    "Age": 30,
+                    "age": 31,
+                    "mixed_num": 10,
+                    "mixed_val": 42,
+                    "dec_mix": Decimal("12.50"),
+                    "obs_date": date(2026, 5, 1),
+                    "obs_ts": datetime(2026, 5, 1, 10, 0, 0),
+                },
+            ),
+            Record(
+                record_id=2,
+                study_key="STUDY_B",
+                subject_key="SUBJ-2",
+                form_id=20,
+                form_key="LABS",
+                visit_id=2,
+                record_status=RecordStatus.INCOMPLETE,
+                deleted=False,
+                date_modified="2026-05-02T11:00:00Z",
+                record_data={
+                    "hr": 68,
+                    "glucose": 95.4,
+                    "mixed_num": 10.5,
+                    "mixed_val": "N/A",
+                    "dec_mix": "pending",
+                    "nested": {"pulse": 64, "empty_sub": {}},
+                    "items": [{"code": "A1"}, {"code": "B2"}],
+                    "empty_obj": {},
+                    "gender": "2",
+                },
+            ),
+            {
+                "record_id": 3,
+                "study_key": "STUDY_A",
+                "subject_key": "SUBJ-3",
+                "form_id": 10,
+                "form_key": "VITALS",
+                "visit_id": 3,
+                "deleted": False,
+                "date_modified": "2026-05-03T12:00:00Z",
+                "record_data": {
+                    "hr": None,
+                    "bool_int_mix": True,
+                    "late_col": "appeared-last",
+                },
+            },
+            {
+                "record_id": 4,
+                "study_key": "STUDY_A",
+                "subject_key": "SUBJ-4",
+                "form_id": 10,
+                "form_key": "VITALS",
+                "visit_id": 4,
+                "deleted": False,
+                "date_modified": "2026-05-04T12:00:00Z",
+                "record_data": {
+                    "bool_int_mix": 1,
+                },
+            },
+        ]
+
+        study_b_cfg = StudyConfiguration(
+            study_key="STUDY_B",
+            phi_fields=["glucose"],
+            terminology_lookups={"gender": {"2": "Female"}},
+        )
+        is_default_conv = naming_convention in (None, "snake_case")
+        col_mapper = CentralizedMapper(
+            mode="tabular",
+            mask_phi=mask_phi,
+            naming_convention=None if is_default_conv else naming_convention,
+        )
+        row_mapper = _RowPathOnlyMapper(
+            mode="tabular",
+            mask_phi=mask_phi,
+            naming_convention=None if is_default_conv else naming_convention,
+        )
+        col_mapper.register_pipeline("STUDY_B", EnrichmentPipeline(study_b_cfg))
+        row_mapper.register_pipeline("STUDY_B", EnrichmentPipeline(study_b_cfg))
+
+        columnar_tbl = _records_to_arrow_table(
+            records,
+            mask_phi=mask_phi,
+            study_key=None,
+            mapper=col_mapper,
+            naming_convention=naming_convention,
+        )
+        row_tbl = _records_to_arrow_table(
+            records,
+            mask_phi=mask_phi,
+            study_key=None,
+            mapper=row_mapper,
+            naming_convention=naming_convention,
+        )
+
+        # Also compare directly against explicit manual row pipeline
+        manual_rows = [
+            _post_process_warehouse(
+                row_mapper.map_record(r, study_key=None),
+                mask_phi=mask_phi,
+                _record_data_masked=mask_phi,
+                _sensitive_metadata=False,
+                _record_data_validated=True,
+                _keys_already_formatted=True,
+                naming_convention=naming_convention,
+            )
+            for r in records
+        ]
+        manual_tbl = pa.Table.from_pylist(_harmonize_tabular_rows(manual_rows))
+
+        assert columnar_tbl.column_names == row_tbl.column_names == manual_tbl.column_names
+        assert columnar_tbl.schema == row_tbl.schema == manual_tbl.schema
+        assert columnar_tbl.to_pylist() == row_tbl.to_pylist() == manual_tbl.to_pylist()
 
 
 class TestPluginSinksSdtmAndNamingConventionParity:

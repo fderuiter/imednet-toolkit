@@ -342,8 +342,17 @@ async def test_async_snowflake_sink_stages_parquet_merges_and_reconciles(
         tbl.column_names = list(rows[0].keys()) if rows else []
         return tbl
 
+    def _from_pydict(cols: dict[str, list[Any]]) -> Any:
+        n_rows = len(next(iter(cols.values()))) if cols else 0
+        rows = [{k: vals[i] for k, vals in cols.items()} for i in range(n_rows)]
+        staged_rows_box.append(rows)
+        tbl = MagicMock()
+        tbl.column_names = list(cols.keys())
+        return tbl
+
     pa.Table = MagicMock()  # type: ignore[attr-defined]
     pa.Table.from_pylist = MagicMock(side_effect=_from_pylist)
+    pa.Table.from_pydict = MagicMock(side_effect=_from_pydict)
     pq.write_table = MagicMock()  # type: ignore[attr-defined]
 
     def _fake_dep(name: str, _extra: str) -> Any:

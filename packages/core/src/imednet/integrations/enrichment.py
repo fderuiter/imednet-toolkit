@@ -6,6 +6,7 @@ data using configured mappings, terminology lookups, and PHI masking rules.
 
 import functools
 import logging
+import operator
 import re
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -16,8 +17,10 @@ from unittest.mock import NonCallableMock
 
 from imednet.models.engine import ResourceRegistry
 from imednet.models.sdtm import (
+    format_nested_variable_name,
     format_variable_name,
     normalize_naming_convention,
+    prefix_colliding_variable_name,
     resolve_sdtm_domain,
     transform_records_to_sdtm_rows,
 )
@@ -537,6 +540,221 @@ def resolve_sink_phi_keys(
     return collected if collected else None
 
 
+class _TabularBatchContext:
+    """Batch-scoped state for fused tabular record mapping."""
+
+    __slots__ = (
+        "_extractors",
+        "_fields",
+        "_mapper",
+        "_study_state_cache",
+        "active_conv",
+        "always_resolve",
+        "is_sensitive",
+        "known_keys",
+        "mask_phi",
+        "masked_value",
+        "phi_cache_get",
+        "sdtm_domain",
+        "to_snake_case",
+        "triples",
+        "uniform_state",
+    )
+
+    def __init__(
+        self,
+        *,
+        mapper: "CentralizedMapper",
+        fields: list[tuple[str, str]],
+        triples: list[tuple[str, str, str | None]],
+        always_resolve: bool,
+        known_keys: frozenset[str] | None,
+        uniform_state: tuple[Any, bool, frozenset[str] | tuple[()]] | None,
+        active_conv: str | None,
+        sdtm_domain: str | None,
+        mask_phi: bool,
+    ) -> None:
+        self._mapper = mapper
+        self._fields = fields
+        self.triples = triples
+        self.always_resolve = always_resolve
+        self.known_keys = known_keys
+        self.uniform_state = uniform_state
+        self.active_conv = active_conv
+        self.sdtm_domain = sdtm_domain
+        self.mask_phi = mask_phi
+        self.phi_cache_get = global_sensitivity_registry._key_cache.get
+        self.is_sensitive = global_sensitivity_registry.is_sensitive
+        self.to_snake_case = _to_snake_case
+        self.masked_value = _MASKED_VALUE
+        self._study_state_cache: dict[str, tuple[Any, bool, frozenset[str] | tuple[()]]] = {}
+        self._extractors: dict[type[Any], Callable[[Any], tuple[Any, ...]]] = {}
+
+    def resolve_study_state(self, sk: str) -> tuple[Any, bool, frozenset[str] | tuple[()]]:
+        """Resolve and cache ``(pipeline, has_active_rules, masked_meta_fields)`` for *sk*."""
+        cached = self._study_state_cache.get(sk)
+        if cached is not None:
+            return cached
+        mapper = self._mapper
+        pipe = mapper._pipeline_cache.get(sk)
+        if pipe is None:
+            if mapper._default_pipeline is not None:
+                pipe = mapper._default_pipeline
+            elif not self.always_resolve and (
+                not sk
+                or sk == "UNKNOWN"
+                or (self.known_keys is not None and sk not in self.known_keys)
+            ):
+                pipe = mapper._DEFAULT_PIPELINE
+            else:
+                pipe = mapper._resolve_pipeline_for_study(sk)
+        state = mapper._compile_study_state(pipe, self._fields)
+        self._study_state_cache[sk] = state
+        return state
+
+    def apply_active_rules(
+        self,
+        active_pipeline: Any,
+        val: dict[str, Any],
+        *,
+        form_key: Any,
+    ) -> dict[str, Any]:
+        """Invoke *active_pipeline.process* with the same signature fallbacks as ``map_record``."""
+        rec_dom = self.sdtm_domain if self.sdtm_domain else None
+        fk_str = str(form_key) if form_key else None
+        if self.mask_phi:
+            try:
+                res: dict[str, Any] = active_pipeline.process(
+                    val,
+                    _skip_default_phi=False,
+                    domain=rec_dom,
+                    form_key=fk_str,
+                )
+            except TypeError:
+                try:
+                    res = active_pipeline.process(val, _skip_default_phi=False)
+                except TypeError:
+                    res = active_pipeline.process(val)
+        else:
+            try:
+                res = active_pipeline.process(
+                    val,
+                    mask_phi=False,
+                    domain=rec_dom,
+                    form_key=fk_str,
+                )
+            except TypeError:
+                try:
+                    res = active_pipeline.process(val, mask_phi=False)
+                except TypeError:
+                    res = active_pipeline.process(val)
+        return res
+
+    def compile_metadata_extractor(self, rec_cls: type[Any]) -> Callable[[Any], tuple[Any, ...]]:
+        """Compile and cache a per-class extractor returning values in ``triples`` order."""
+        extractor = self._extractors.get(rec_cls)
+        if extractor is not None:
+            return extractor
+
+        triples = self.triples
+        active_conv = self.active_conv
+        sdtm_domain = self.sdtm_domain
+
+        if issubclass(rec_cls, Mapping):
+            sdtm_opts: list[str | None] = []
+            for f, snake_key, _camel_opt in triples:
+                if active_conv == "sdtm":
+                    sdtm_f = format_variable_name(
+                        snake_key,
+                        "sdtm",
+                        domain=sdtm_domain,
+                        is_metadata=True,
+                    )
+                    sdtm_opts.append(sdtm_f if sdtm_f not in {f, snake_key} else None)
+                else:
+                    sdtm_opts.append(None)
+            mapping_specs = tuple(
+                (f, snake_key if snake_key != f else None, camel_opt, sdtm_opt)
+                for (f, snake_key, camel_opt), sdtm_opt in zip(triples, sdtm_opts, strict=True)
+            )
+
+            def _extract_mapping(rec: Any) -> tuple[Any, ...]:
+                get = rec.get
+                out: list[Any] = []
+                for f, snake_opt, camel_opt, sdtm_opt in mapping_specs:
+                    val = get(f)
+                    if val is None and snake_opt is not None:
+                        val = get(snake_opt)
+                    if val is None and camel_opt is not None:
+                        val = get(camel_opt)
+                    if val is None and sdtm_opt is not None:
+                        val = get(sdtm_opt)
+                    out.append(val)
+                return tuple(out)
+
+            extractor = _extract_mapping
+        else:
+            pydantic_fields: Any = getattr(rec_cls, "model_fields", None)
+            if pydantic_fields is not None and all(
+                f in pydantic_fields
+                and snake_key == f
+                and (camel_opt is None or camel_opt not in pydantic_fields)
+                for f, snake_key, camel_opt in triples
+            ):
+                fast_getter = operator.attrgetter(*(f for f, _, _ in triples))
+                generic_specs = tuple(
+                    (f, snake_key if snake_key != f else None, camel_opt)
+                    for f, snake_key, camel_opt in triples
+                )
+
+                def _extract_pydantic(rec: Any) -> tuple[Any, ...]:
+                    if getattr(rec, "__pydantic_extra__", None):
+                        out: list[Any] = []
+                        for f, snake_opt, camel_opt in generic_specs:
+                            val = getattr(rec, f, None)
+                            if val is None and snake_opt is not None:
+                                val = getattr(rec, snake_opt, None)
+                            if val is None and camel_opt is not None:
+                                val = getattr(rec, camel_opt, None)
+                            out.append(val)
+                        return tuple(out)
+                    return tuple(fast_getter(rec))
+
+                extractor = _extract_pydantic
+            else:
+                obj_specs = tuple(
+                    (
+                        f,
+                        snake_key if snake_key != f else None,
+                        camel_opt,
+                        (
+                            pydantic_fields is None
+                            or (camel_opt is not None and camel_opt in pydantic_fields)
+                        ),
+                    )
+                    for f, snake_key, camel_opt in triples
+                )
+
+                def _extract_object(rec: Any) -> tuple[Any, ...]:
+                    has_extra = bool(
+                        pydantic_fields is not None and getattr(rec, "__pydantic_extra__", None)
+                    )
+                    out: list[Any] = []
+                    for f, snake_opt, camel_opt, check_camel in obj_specs:
+                        val = getattr(rec, f, None)
+                        if val is None and snake_opt is not None:
+                            val = getattr(rec, snake_opt, None)
+                        if val is None and camel_opt is not None and (check_camel or has_extra):
+                            val = getattr(rec, camel_opt, None)
+                        out.append(val)
+                    return tuple(out)
+
+                extractor = _extract_object
+
+        self._extractors[rec_cls] = extractor
+        return extractor
+
+
 class CentralizedMapper:
     """Unified Mapper with Enrichment Engine for data sinks."""
 
@@ -755,6 +973,123 @@ class CentralizedMapper:
                     else self._DEFAULT_PIPELINE
                 )
         return self._pipeline_cache[sk]
+
+    def _snapshot_committed_study_keys(self) -> tuple[bool, frozenset[str] | None]:
+        """Snapshot committed study keys once per batch.
+
+        Returns ``(always_resolve, known_keys)``. When ``always_resolve`` is ``False``,
+        a study key may only have a committed configuration if ``known_keys`` is not
+        ``None`` and contains the study key.
+        """
+        if resolve_study_configuration is not _DEFAULT_RESOLVE_STUDY_CONFIGURATION:
+            return (True, None)
+        store_cls = _get_config_store_cls()
+        if store_cls is None:
+            return (False, frozenset())
+        tok_fn = getattr(store_cls, "current_store_state_token", None)
+        idx_fn = getattr(store_cls, "resolve_committed_study_keys", None)
+        if not callable(tok_fn) or not callable(idx_fn):
+            return (True, None)
+        try:
+            cur_tok = tok_fn()
+            if cur_tok != self._store_keys_token:
+                snap = idx_fn()
+                if snap is None:
+                    self._store_keys_token = None
+                    self._store_known_keys = None
+                    return (True, None)
+                self._store_keys_token, self._store_known_keys = snap
+            known = self._store_known_keys
+            if known is None:
+                return (True, None)
+            return (False, known)
+        except Exception:
+            return (True, None)
+
+    def _compile_study_state(
+        self,
+        active_pipeline: Any,
+        fields: list[tuple[str, str]],
+    ) -> tuple[Any, bool, frozenset[str] | tuple[()]]:
+        """Build ``(active_pipeline, has_active_rules, masked_meta_fields)`` for *active_pipeline*."""
+        pipeline_phi_keys: set[str] = getattr(active_pipeline, "phi_keys", set())
+        has_active_rules = bool(
+            active_pipeline is not None
+            and not (
+                active_pipeline.__class__ is EnrichmentPipeline and not active_pipeline._has_rules
+            )
+        )
+        masked_meta_fields: frozenset[str] | tuple[()] = (
+            self._resolve_masked_meta_fields(active_pipeline, fields, pipeline_phi_keys)
+            if self.mask_phi
+            else ()
+        )
+        return (active_pipeline, has_active_rules, masked_meta_fields)
+
+    def prepare_tabular_batch(
+        self,
+        *,
+        study_key: str | None = None,
+    ) -> _TabularBatchContext:
+        """Prepare batch-scoped store snapshots, extractors, and caches for tabular mapping."""
+        fields = self._cached_fields
+        triples = self._cached_field_triples
+        if fields is None or triples is None:
+            fields = [(f, _to_snake_case(f)) for f in ResourceRegistry.get_fields("Record")]
+            triples = []
+            for f, snake_key in fields:
+                camel_f = format_variable_name(snake_key, "camelCase")
+                triples.append((f, snake_key, camel_f if camel_f not in {f, snake_key} else None))
+            CentralizedMapper._cached_fields = fields
+            CentralizedMapper._cached_field_pairs = fields
+            CentralizedMapper._cached_field_triples = triples
+
+        if self.mask_phi:
+            global_sensitivity_registry._sync_collapsed_sets()
+
+        always_resolve, known_keys = self._snapshot_committed_study_keys()
+        default_pipe = self._default_pipeline
+        uniform_state: tuple[Any, bool, frozenset[str] | tuple[()]] | None = None
+
+        if study_key is not None:
+            sk = study_key or "UNKNOWN"
+            if sk in self._pipeline_cache:
+                pipe = self._pipeline_cache[sk]
+            elif default_pipe is not None:
+                pipe = default_pipe
+                self._pipeline_cache[sk] = pipe
+            elif not always_resolve and (
+                not sk or sk == "UNKNOWN" or (known_keys is not None and sk not in known_keys)
+            ):
+                pipe = self._DEFAULT_PIPELINE
+                self._pipeline_cache[sk] = pipe
+            else:
+                pipe = self._resolve_pipeline_for_study(sk)
+            uniform_state = self._compile_study_state(pipe, fields)
+        elif default_pipe is not None and all(
+            p is default_pipe for p in self._pipeline_cache.values()
+        ):
+            uniform_state = self._compile_study_state(default_pipe, fields)
+        elif (
+            default_pipe is None
+            and not self._pipeline_cache
+            and not always_resolve
+            and known_keys is not None
+            and not known_keys
+        ):
+            uniform_state = self._compile_study_state(self._DEFAULT_PIPELINE, fields)
+
+        return _TabularBatchContext(
+            mapper=self,
+            fields=fields,
+            triples=triples,
+            always_resolve=always_resolve,
+            known_keys=known_keys,
+            uniform_state=uniform_state,
+            active_conv=self.naming_convention,
+            sdtm_domain=self.sdtm_domain,
+            mask_phi=self.mask_phi,
+        )
 
     def _resolve_record_sdtm_domain(
         self,
@@ -1060,10 +1395,6 @@ class CentralizedMapper:
                                 val = active_pipeline.process(val)
                 if self.mode == "tabular":
                     val = flatten(val)
-                from imednet.models.sdtm import (
-                    format_nested_variable_name,
-                    prefix_colliding_variable_name,
-                )
 
                 formatted_val: dict[str, Any] = {}
                 seen_var_lower: set[str] = set()
