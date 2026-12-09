@@ -12,7 +12,31 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+SETUP_WORKSPACE_USES = "./.github/actions/setup-workspace"
+SETUP_WORKSPACE_ACTION_PATH = ROOT / ".github/actions/setup-workspace/action.yml"
 SHA_SETUP_UV_RE = re.compile(r"^astral-sh/setup-uv@[0-9a-f]{40}$")
+EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
+    "main.yml": (
+        "pre-commit",
+        "quality",
+        "build",
+        "test",
+        "integration-sandbox",
+        "fuzzing",
+        "validate-package-consumption",
+        "docs",
+    ),
+    "release.yml": (
+        "build",
+        "verify-quality",
+        "verify-test",
+        "verify-consumption",
+    ),
+    "copilot-setup-steps.yml": ("copilot-setup-steps",),
+    "fuzzing-deep.yml": ("deep-fuzzing",),
+    "live-tests.yml": ("live-validation",),
+    "performance.yml": ("benchmark",),
+}
 EXPECTED_RUFF_SELECT = {
     "PL",
     "PIE",
@@ -127,8 +151,12 @@ def _assert_guardrail_contract(
 
     pip_audit_pin = next((d for d in lint_deps if d.startswith("pip-audit==")), None)
     assert pip_audit_pin is not None
-    pip_audit_version = pip_audit_pin.split("==", 1)[1]
     assert "pip-audit" not in lint_deps
+
+    pre_commit_pin = next((d for d in lint_deps if d.startswith("pre-commit==")), None)
+    assert pre_commit_pin is not None
+    pre_commit_version = pre_commit_pin.split("==", 1)[1]
+    assert "pre-commit" not in lint_deps
 
     ruff_pin = next((d for d in dev_deps if d.startswith("ruff==")), None)
     assert ruff_pin is not None
@@ -141,10 +169,7 @@ def _assert_guardrail_contract(
     assert typos_pin in lint_deps
     assert "typos" not in lint_deps
 
-    detect_secrets_pin = next((d for d in lint_deps if d.startswith("detect-secrets==")), None)
-    assert detect_secrets_pin == "detect-secrets==1.5.0"  # pragma: allowlist secret
-    detect_secrets_version = detect_secrets_pin.split("==", 1)[1]
-    assert "detect-secrets" not in lint_deps
+    assert not any(d == "detect-secrets" or d.startswith("detect-secrets==") for d in lint_deps)
 
     pylint_pin = next((d for d in lint_deps if d.startswith("pylint==")), None)
     assert pylint_pin is not None
@@ -173,7 +198,7 @@ def _assert_guardrail_contract(
     assert "--diff" not in typos_hook_args
 
     secrets_repo = next(repo for repo in hooks["repos"] if "Yelp/detect-secrets" in repo["repo"])
-    assert secrets_repo["rev"] == f"v{detect_secrets_version}"
+    assert secrets_repo["rev"] == "v1.5.0"
     assert [h["id"] for h in secrets_repo["hooks"]] == ["detect-secrets"]
     assert secrets_repo["hooks"][0].get("args") == ["--baseline", ".secrets.baseline"]
 
@@ -203,12 +228,23 @@ def _assert_guardrail_contract(
         assert per_file_ignores.get(f"{testpath}/**/*.py") == EXPECTED_TEST_IGNORES
 
     default_scripts = project["tool"]["hatch"]["envs"]["default"]["scripts"]
-    assert "ruff format --check ." in default_scripts["verify-static"]
-    assert "ruff check ." in default_scripts["verify-static"]
-    assert "typos --force-exclude ." in default_scripts["verify-static"]
-    assert "python -m imednet.models.engine --check" in default_scripts["verify-static"]
-    assert "python -m imednet.models.engine --typecheck" in default_scripts["verify-static"]
-    assert not any("typos" in cmd and "--diff" in cmd for cmd in default_scripts["verify-static"])
+    verify_static = default_scripts["verify-static"]
+    assert any(
+        f'"pre-commit=={pre_commit_version}"' in cmd and "pre-commit run --all-files" in cmd
+        for cmd in verify_static
+    )
+    assert "python scripts/run_quality_gates.py" in verify_static
+    assert not any("typos" in cmd and "--diff" in cmd for cmd in verify_static)
+    assert default_scripts["test"] == "pytest --ignore=tests/live/ {args}"
+    for docs_script in (
+        "docs",
+        "build-docs",
+        "typecheck-docs",
+        "validate-docs",
+        "typecheck_docs",
+        "validate_docs",
+    ):
+        assert "--group docs" in default_scripts[docs_script]
 
     lint_scripts = project["tool"]["hatch"]["envs"]["lint"]["scripts"]
     assert lint_scripts["fmt"] == "ruff format --check {args:.}"
@@ -219,10 +255,12 @@ def _assert_guardrail_contract(
     assert "model-typecheck" in lint_scripts["all"]
     assert lint_scripts["typos-check"] == "typos --force-exclude {args:.}"
     assert "--diff" not in lint_scripts["typos-check"]
-    assert lint_scripts["secrets"] == (
-        "python scripts/run_secret_scan.py {args:.}"  # pragma: allowlist secret
+    assert (
+        lint_scripts["secrets"]
+        == "pre-commit run detect-secrets --all-files"  # pragma: allowlist secret
     )
     assert "detect-secrets-hook" not in lint_scripts["secrets"]
+    assert "run_secret_scan.py" not in lint_scripts["secrets"]
     assert "secrets" in lint_scripts["all"]
     assert lint_scripts["audit"] == "python scripts/audit_dependencies.py"
     assert "--ignore-vuln" not in lint_scripts["audit"]
@@ -232,7 +270,6 @@ def _assert_guardrail_contract(
         lint_scripts["semgrep-check"],
     )
     assert semgrep_match is not None
-    semgrep_version = semgrep_match.group(1)
     assert (
         lint_scripts["mypy-check"]
         == "mypy {args:packages examples tests/typing/endpoint_contracts.py}"
@@ -274,15 +311,15 @@ def _assert_guardrail_contract(
 
     for job_key in ("pre-commit", "quality"):
         job_steps = jobs[job_key]["steps"]
-        assert any(SHA_SETUP_UV_RE.match(str(s.get("uses", ""))) for s in job_steps)
+        assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in job_steps)
         job_runs = [s.get("run", "") for s in job_steps if "run" in s]
         assert not any("pip install" in r for r in job_runs)
 
     pre_commit_runs = "\n".join(s.get("run", "") for s in jobs["pre-commit"]["steps"] if "run" in s)
-    assert re.search(
-        r'uvx --from "pre-commit==\d+\.\d+\.\d+" pre-commit run --all-files --show-diff-on-failure',
-        pre_commit_runs,
-    )
+    assert (
+        f'uvx --from "pre-commit=={pre_commit_version}" '
+        "pre-commit run --all-files --show-diff-on-failure"
+    ) in pre_commit_runs
 
     def _job_needs(job_key: str) -> list[str]:
         raw = jobs[job_key].get("needs", [])
@@ -315,27 +352,17 @@ def _assert_guardrail_contract(
     assert "detect-secrets" not in quality_joined
     assert "run_secret_scan.py" not in quality_joined
     assert "pytest" not in quality_joined
-    assert "scripts/audit_dependencies.py" in quality_joined
-    assert f'"pip-audit=={pip_audit_version}"' in quality_joined
-    assert f'"semgrep=={semgrep_version}"' in quality_joined
-    expected_ci_pylint = (
-        f'uvx --from "{pylint_pin}" pylint --rcfile=pyproject.toml '
-        "--disable=all --enable=duplicate-code packages"
-    )
-    assert expected_ci_pylint in quality_joined
-    assert quality_joined.count("--enable=duplicate-code") == 1
+    assert "python scripts/run_quality_gates.py" in quality_joined
+    assert "--with-pre-commit" not in quality_joined
     assert "--enable=similarities" not in quality_joined
     assert "--fail-under" not in quality_joined
     assert "requirements-txt" not in quality_joined
     assert "--ignore-vuln" not in quality_joined
     assert "UV_NO_CONFIG" not in quality_joined
-    assert "uv run mypy packages examples tests/typing/endpoint_contracts.py" in quality_joined
-    assert "uv run python -m imednet.models.engine --check" in quality_joined
-    assert quality_joined.count("imednet.models.engine --check") == 1
-    assert "uv run python -m imednet.models.engine --typecheck" in quality_joined
-    assert quality_joined.count("imednet.models.engine --typecheck") == 1
     assert "ModelEngine.generate_stubs" not in quality_joined
     assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
+    for duplicated_pin in ('"pip-audit==', '"semgrep==', '"vulture==', '"pylint=='):
+        assert duplicated_pin not in quality_joined
 
     for job_id, job in jobs.items():
         _assert_job_timeout_minutes(f"main.yml:{job_id}", job)
@@ -408,8 +435,7 @@ def _assert_guardrail_contract(
         assert up.get("if") == "needs.plan.outputs.build_matrix != '[]'"
 
     run_tests_step = next(s for s in jobs["test"]["steps"] if s.get("name") == "Run Tests")
-    assert ".venv/bin/pytest" in run_tests_step["run"]
-    assert "IMEDNET_TEST_WHEELS=1" in run_tests_step["run"]
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in run_tests_step["run"]
     assert "--ignore-glob=*sinks*" not in run_tests_step["run"]
     assert "hatch run" not in run_tests_step["run"]
     assert "Passing gracefully" not in run_tests_step["run"]
@@ -418,6 +444,7 @@ def _assert_guardrail_contract(
 
 def test_ci_uses_canonical_full_verification():
     project, hooks, typos_cfg, pipeline = _load_guardrail_manifests()
+    assert not (ROOT / "scripts/run_secret_scan.py").exists()
     assert set(project["project"]["dependencies"]) == {
         "imednet",
         "imednet-workflows",
@@ -427,16 +454,17 @@ def test_ci_uses_canonical_full_verification():
     }
     assert "optional-dependencies" not in project["project"]
     assert {"dev", "docs"} <= set(project["dependency-groups"])
-    assert project["tool"]["uv"]["default-groups"] == ["dev", "docs"]
-    assert project["tool"]["hatch"]["envs"]["default"]["dependency-groups"] == ["dev", "docs"]
+    assert any(d.startswith("mypy") for d in project["dependency-groups"]["dev"])
+    assert not any(d.startswith("mypy") for d in project["dependency-groups"]["docs"])
+    assert project["tool"]["uv"]["default-groups"] == ["dev"]
+    assert project["tool"]["hatch"]["envs"]["default"]["dependency-groups"] == ["dev"]
 
     scripts = project["tool"]["hatch"]["envs"]["default"]["scripts"]
     assert scripts["verify"] == ["verify-static", "verify-tests"]
     assert "docs" not in scripts["verify"]
-    assert "typos --force-exclude ." in scripts["verify-static"]
-    assert "mypy packages/plugins-sinks/src/imednet_sinks" in scripts["verify-static"]
-    assert "mypy packages/plugins-tui/src/imednet_tui" in scripts["verify-static"]
-    assert "mypy examples" in scripts["verify-static"]
+    assert "python scripts/run_quality_gates.py" in scripts["verify-static"]
+    assert any("pre-commit run --all-files" in cmd for cmd in scripts["verify-static"])
+    assert scripts["test"] == "pytest --ignore=tests/live/ {args}"
     for cov_pkg in (
         "--cov=imednet",
         "--cov=imednet_workflows",
@@ -451,21 +479,8 @@ def test_ci_uses_canonical_full_verification():
 
     steps = pipeline["jobs"]["quality"]["steps"]
     run_blocks = [s.get("run", "") for s in steps if "run" in s]
-    assert any(s.get("uses", "").startswith("astral-sh/setup-uv@") for s in steps)
-    assert any("uv sync --locked --all-packages --all-extras" in r for r in run_blocks)
-    assert any("pip-audit==" in r for r in run_blocks)
-    assert any(
-        "uv run mypy packages examples tests/typing/endpoint_contracts.py" in r for r in run_blocks
-    )
-    assert any(
-        "semgrep scan" in r
-        and "vulture" in r
-        and "--rcfile=pyproject.toml --disable=all --enable=duplicate-code packages" in r
-        and "--enable=similarities" not in r
-        and "--fail-under" not in r
-        and r.count("--enable=duplicate-code") == 1
-        for r in run_blocks
-    )
+    assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in steps)
+    assert any("python scripts/run_quality_gates.py" in r for r in run_blocks)
     assert not any("pytest" in r for r in run_blocks)
     assert not any("ruff " in r for r in run_blocks)
     assert not any("typos" in r for r in run_blocks)
@@ -478,14 +493,7 @@ def test_ci_uses_canonical_full_verification():
     download_step = next(s for s in test_steps if s.get("name") == "Download Built Artifacts")
     assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
     run_tests_step = next(s for s in test_steps if s.get("name") == "Run Tests")
-    assert "tests/integration/test_airflow*.py" in run_tests_step["run"]
-    assert "tests/integration/test_workflows*.py" in run_tests_step["run"]
-    assert "--cov=imednet_sinks" in run_tests_step["run"]
-    assert "--cov=imednet_tui" in run_tests_step["run"]
-    assert "--cov-fail-under=90" in run_tests_step["run"]
-    assert "--ignore-glob=*sinks*" not in run_tests_step["run"]
-    assert ".venv/bin/pytest" in run_tests_step["run"]
-    assert "IMEDNET_TEST_WHEELS=1" in run_tests_step["run"]
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in run_tests_step["run"]
     assert "hatch run" not in run_tests_step["run"]
     assert "Passing gracefully" not in run_tests_step["run"]
     assert "-eq 5" not in run_tests_step["run"]
@@ -498,9 +506,12 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
     steps = pipeline["jobs"]["docs"]["steps"]
     run_blocks = [s.get("run", "") for s in steps if "run" in s]
-    assert any(s.get("uses", "").startswith("astral-sh/setup-uv@") for s in steps)
-    assert any("uv sync --locked --all-packages --all-extras" in r for r in run_blocks)
-    assert sum("uv run python scripts/build_docs.py" == r.strip() for r in run_blocks) == 1
+    setup_step = next(s for s in steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert setup_step.get("with", {}).get("extra-groups") == "docs"
+    assert (
+        sum("uv run --group docs python scripts/build_docs.py" == r.strip() for r in run_blocks)
+        == 1
+    )
     assert any("scripts/verify_pyodide_tutorials.py" in r for r in run_blocks)
     assert not any("playwright install --with-deps" in r for r in run_blocks)
     assert not any("pip install" in r for r in run_blocks)
@@ -649,28 +660,27 @@ def test_odm_emitter_uses_only_xml_building_operations():
 
 
 def test_ci_quality_job_verifies_model_type_stubs():
+    from scripts.run_quality_gates import build_commands, load_tool_pins
+
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text())
     steps = pipeline["jobs"]["quality"]["steps"]
     quality_joined = "\n".join(s.get("run", "") for s in steps if "run" in s)
-    assert any(
-        "uv run python -m imednet.models.engine --check" in s.get("run", "")
-        and "uv run python -m imednet.models.engine --typecheck" in s.get("run", "")
-        for s in steps
-    )
-    assert quality_joined.count("imednet.models.engine --check") == 1
-    assert quality_joined.count("imednet.models.engine --typecheck") == 1
+    assert "python scripts/run_quality_gates.py" in quality_joined
     assert "ModelEngine.generate_stubs" not in quality_joined
     assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
+
+    commands = build_commands(load_tool_pins(ROOT / "pyproject.toml"))
+    rendered = [" ".join(cmd) for _, cmd in commands]
+    assert sum("imednet.models.engine --check" in cmd for cmd in rendered) == 1
+    assert sum("imednet.models.engine --typecheck" in cmd for cmd in rendered) == 1
 
 
 def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     copilot = yaml.safe_load(
         (ROOT / ".github/workflows/copilot-setup-steps.yml").read_text(encoding="utf-8")
     )
-    copilot_runs = [
-        s.get("run", "") for s in copilot["jobs"]["copilot-setup-steps"]["steps"] if "run" in s
-    ]
-    assert any("uv sync --locked --all-packages --all-extras" in r for r in copilot_runs)
+    copilot_steps = copilot["jobs"]["copilot-setup-steps"]["steps"]
+    assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in copilot_steps)
 
     pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
     assert "validate-extras" not in pipeline["jobs"]
@@ -687,8 +697,7 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     assert download_step.get("uses", "").startswith("actions/download-artifact@")
 
     consumption_runs = [s.get("run", "") for s in consumption_steps if "run" in s]
-    assert any(s.get("uses", "").startswith("astral-sh/setup-uv@") for s in consumption_steps)
-    assert any("uv sync --locked --all-packages --all-extras" in r for r in consumption_runs)
+    assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in consumption_steps)
     assert any(
         "scripts/validate_package_consumption.py --wheel-dir dist" in r for r in consumption_runs
     )
@@ -748,6 +757,9 @@ def test_ci_build_builds_all_five_wheels_and_run_tests_propagates_exit_code_5(tm
     run_tests_step = next(
         s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests"
     )
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "run_package_tests.py", scripts_dir / "run_package_tests.py")
     venv_bin = tmp_path / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
     dist_dir = tmp_path / "dist"
@@ -772,6 +784,16 @@ def test_ci_build_builds_all_five_wheels_and_run_tests_propagates_exit_code_5(tm
     )
     assert res.returncode == 5
     assert marker_file.read_text(encoding="utf-8") == "1"
+
+    bad_pkg = subprocess.run(
+        [shutil.which("bash"), "-e", "-c", run_tests_step["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "PACKAGE": "nonexistent-pkg"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_pkg.returncode != 0
 
 
 def _mutate_ruff_rev(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -982,10 +1004,7 @@ def _mutate_core_sinks_ignore_glob(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     run_step = next(s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests")
-    run_step["run"] = run_step["run"].replace(
-        "--ignore-glob=*workflows*",
-        "--ignore-glob=*workflows* --ignore-glob=*sinks*",
-    )
+    run_step["run"] = run_step["run"] + " --ignore-glob=*sinks*"
 
 
 def _mutate_missing_ci_gate(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1018,7 +1037,7 @@ def _mutate_build_selective_upload(
 
 def _mutate_test_hatch_run(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
     run_step = next(s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests")
-    run_step["run"] = run_step["run"].replace(".venv/bin/pytest", "hatch run test")
+    run_step["run"] = "hatch run test"
 
 
 def _mutate_test_exit_code_5_bypass(
@@ -1033,21 +1052,21 @@ def _mutate_detect_secrets_rev(project: dict, hooks: dict, typos_cfg: dict, pipe
     secrets_repo["rev"] = "v1.4.0"
 
 
-def _mutate_unpinned_lint_detect_secrets(
+def _mutate_unpinned_lint_pre_commit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
     project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "detect-secrets" if d.startswith("detect-secrets==") else d for d in deps
+        "pre-commit" if d.startswith("pre-commit==") else d for d in deps
     ]
 
 
-def _mutate_lint_detect_secrets_version_drift(
+def _mutate_lint_pre_commit_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
     project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "detect-secrets==1.4.0" if d.startswith("detect-secrets==") else d for d in deps
+        "pre-commit==4.6.0" if d.startswith("pre-commit==") else d for d in deps
     ]
 
 
@@ -1059,11 +1078,11 @@ def _mutate_lint_secrets_raw_hook_directory(
     )
 
 
-def _mutate_lint_secrets_package_scoped(
+def _mutate_lint_secrets_legacy_script(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["secrets"] = (
-        "python scripts/run_secret_scan.py {args:packages}"
+        "python scripts/run_secret_scan.py {args:.}"
     )
 
 
@@ -1099,7 +1118,7 @@ def _mutate_semgrep_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
-        'uvx --from "semgrep==1.184.0" semgrep scan --config p/security-audit --metrics off --error {args:packages}'
+        "uvx semgrep scan --config p/security-audit --metrics off --error {args:packages}"
     )
 
 
@@ -1112,13 +1131,12 @@ def _mutate_unpinned_lint_pip_audit(
     ]
 
 
-def _mutate_pip_audit_version_drift(
+def _mutate_ci_quality_duplicated_tool_pin(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "pip-audit==2.9.0" if d.startswith("pip-audit==") else d for d in deps
-    ]
+    pipeline["jobs"]["quality"]["steps"].append(
+        {"run": 'uvx --from "semgrep==1.185.0" semgrep scan packages'}
+    )
 
 
 def _mutate_lint_audit_ignore_vuln(
@@ -1138,27 +1156,37 @@ def _mutate_lint_all_missing_audit(
 def _mutate_ci_quality_requirements_txt_audit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    for step in pipeline["jobs"]["quality"]["steps"]:
-        if step.get("name") == "Audit locked workspace dependencies":
-            step["run"] = (
-                'uv export --locked --format requirements-txt -o /tmp/reqs.txt\n'
+    pipeline["jobs"]["quality"]["steps"].append(
+        {
+            "run": (
+                "uv export --locked --format requirements-txt -o /tmp/reqs.txt\n"
                 'uvx --from "pip-audit==2.10.1" pip-audit -r /tmp/reqs.txt'
             )
-
-
-def _mutate_missing_verify_static_model_check(
-    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
-) -> None:
-    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
-        "python -m imednet.models.engine --check"
+        }
     )
 
 
-def _mutate_missing_verify_static_model_typecheck(
+def _mutate_missing_verify_static_quality_runner(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
-        "python -m imednet.models.engine --typecheck"
+        "python scripts/run_quality_gates.py"
+    )
+
+
+def _mutate_missing_verify_static_pre_commit(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"] = [
+        "python scripts/run_quality_gates.py"
+    ]
+
+
+def _mutate_hardcoded_hatch_test_path(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["test"] = (
+        "pytest --ignore=tests/live/ {args:tests/}"
     )
 
 
@@ -1203,14 +1231,12 @@ def _mutate_duplicate_stub_check_in_quality(
     )
 
 
-def _mutate_missing_quality_model_typecheck(
+def _mutate_missing_quality_runner(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     for step in pipeline["jobs"]["quality"]["steps"]:
-        if "run" in step and "--typecheck" in step["run"]:
-            step["run"] = step["run"].replace(
-                "uv run python -m imednet.models.engine --typecheck", ""
-            )
+        if "run" in step and "run_quality_gates.py" in step["run"]:
+            step["run"] = "echo skipped"
 
 
 def _mutate_lint_shared_mypy_cache(
@@ -1268,13 +1294,14 @@ def _mutate_quality_all_reintroduces_duplication_check(
 def _mutate_ci_quality_reintroduces_similarities(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    for step in pipeline["jobs"]["quality"]["steps"]:
-        if "run" in step and "--enable=duplicate-code" in step["run"]:
-            step["run"] = (
+    pipeline["jobs"]["quality"]["steps"].append(
+        {
+            "run": (
                 'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml '
-                "--disable=all --enable=similarities --min-similarity-lines=20 packages\n"
-                + step["run"]
+                "--disable=all --enable=similarities --min-similarity-lines=20 packages"
             )
+        }
+    )
 
 
 def _mutate_pylint_version_drift(
@@ -1322,10 +1349,10 @@ def _mutate_plan_missing_renamed_files(
         _mutate_typos_rev,
         _mutate_unpinned_lint_typos,
         _mutate_detect_secrets_rev,
-        _mutate_unpinned_lint_detect_secrets,
-        _mutate_lint_detect_secrets_version_drift,
+        _mutate_unpinned_lint_pre_commit,
+        _mutate_lint_pre_commit_version_drift,
         _mutate_lint_secrets_raw_hook_directory,
-        _mutate_lint_secrets_package_scoped,
+        _mutate_lint_secrets_legacy_script,
         _mutate_lint_all_missing_secrets,
         _mutate_lint_python_pin,
         _mutate_lint_uv_no_config,
@@ -1333,18 +1360,19 @@ def _mutate_plan_missing_renamed_files(
         _mutate_unisolated_semgrep_check,
         _mutate_semgrep_version_drift,
         _mutate_unpinned_lint_pip_audit,
-        _mutate_pip_audit_version_drift,
+        _mutate_ci_quality_duplicated_tool_pin,
         _mutate_lint_audit_ignore_vuln,
         _mutate_lint_all_missing_audit,
         _mutate_ci_quality_requirements_txt_audit,
-        _mutate_missing_verify_static_model_check,
-        _mutate_missing_verify_static_model_typecheck,
+        _mutate_missing_verify_static_quality_runner,
+        _mutate_missing_verify_static_pre_commit,
+        _mutate_hardcoded_hatch_test_path,
         _mutate_missing_lint_all_model_check,
         _mutate_missing_lint_all_model_typecheck,
         _mutate_missing_pre_commit_model_stubs_hook,
         _mutate_unscoped_pre_commit_model_stubs_hook,
         _mutate_duplicate_stub_check_in_quality,
-        _mutate_missing_quality_model_typecheck,
+        _mutate_missing_quality_runner,
         _mutate_legacy_ruff_hook_id,
         _mutate_up038_ignore,
         _mutate_mutating_typos_hook,
@@ -1463,6 +1491,16 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
             step_label = f"{ctx}:{step.get('name', step.get('uses', 'unnamed'))}"
             if "uses" in step:
                 uses = str(step["uses"])
+                if uses.startswith("./.github/actions/"):
+                    local_action = ROOT / uses.removeprefix("./") / "action.yml"
+                    assert local_action.is_file(), (
+                        f"{step_label} references missing local composite action: {uses}"
+                    )
+                    assert any(
+                        str(prev.get("uses", "")).startswith("actions/checkout@")
+                        for prev in steps[:step_idx]
+                    ), f"{step_label} must execute actions/checkout before calling {uses}"
+                    continue
                 assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
                 assert not uses.startswith("actions/cache@"), (
                     f"{step_label} uses combined actions/cache instead of explicit restore/save"
@@ -1553,31 +1591,82 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
     )
 
+    assert SETUP_WORKSPACE_ACTION_PATH.is_file()
+    action = yaml.safe_load(SETUP_WORKSPACE_ACTION_PATH.read_text(encoding="utf-8"))
+    assert action["runs"]["using"] == "composite"
+    action_steps = action["runs"]["steps"]
+    sha_action_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+    for idx, step in enumerate(action_steps):
+        if "uses" in step:
+            uses = str(step["uses"])
+            assert sha_action_re.match(uses), f"setup-workspace action step not SHA-pinned: {uses}"
+            if uses.startswith("astral-sh/setup-uv@"):
+                assert step.get("with", {}).get("enable-cache") == "false"
+            if uses.startswith("actions/cache/save@"):
+                assert idx > 0
+                prev_step = action_steps[idx - 1]
+                assert "uv cache prune --ci" in str(prev_step.get("run", ""))
+                assert prev_step.get("if") == step.get("if")
+                save_cond = " ".join(str(step.get("if", "")).split())
+                assert "inputs.use-cache == 'true'" in save_cond
+                assert "inputs.save-cache == 'true'" in save_cond
+                assert "github.ref == 'refs/heads/main'" in save_cond
+                assert "github.event_name != 'pull_request'" in save_cond
+        if "run" in step:
+            script = str(step["run"])
+            assert "${{" not in script
+            if "GITHUB_PATH" in script:
+                assert '"$GITHUB_PATH"' in script
+
+    sync_step = next(s for s in action_steps if "uv sync" in str(s.get("run", "")))
+    assert "--locked --all-packages --all-extras" in sync_step["run"]
+    assert '"$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"' in sync_step["run"]
+
+    setup_job_count = 0
+    for wf_name, expected_jobs in EXPECTED_SETUP_WORKSPACE_JOBS.items():
+        wf = yaml.safe_load((ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8"))
+        for job_id in expected_jobs:
+            job_steps = wf["jobs"][job_id]["steps"]
+            setup_indices = [
+                idx for idx, s in enumerate(job_steps) if s.get("uses") == SETUP_WORKSPACE_USES
+            ]
+            assert len(setup_indices) == 1, (
+                f"{wf_name}:{job_id} must invoke {SETUP_WORKSPACE_USES} exactly once"
+            )
+            checkout_indices = [
+                idx
+                for idx, s in enumerate(job_steps)
+                if str(s.get("uses", "")).startswith("actions/checkout@")
+            ]
+            assert checkout_indices and checkout_indices[0] < setup_indices[0], (
+                f"{wf_name}:{job_id} must run actions/checkout before {SETUP_WORKSPACE_USES}"
+            )
+            assert not any(
+                str(s.get("uses", "")).startswith(("actions/setup-python@", "astral-sh/setup-uv@"))
+                for s in job_steps
+            ), (
+                f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
+            )
+            setup_job_count += 1
+    assert setup_job_count == 16
+
     pre_commit_steps = main_wf["jobs"]["pre-commit"]["steps"]
-    assert any(
-        s.get("uses", "").startswith("actions/cache/restore@")
-        and s.get("with", {}).get("path") == "~/.cache/uv"
-        and s.get("with", {}).get("key")
-        == "uv-cache-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock') }}"
-        for s in pre_commit_steps
-    )
-    assert not any(
-        s.get("uses", "").startswith("actions/cache/save@")
-        and s.get("with", {}).get("path") == "~/.cache/uv"
-        for s in pre_commit_steps
-    )
+    pre_commit_setup = next(s for s in pre_commit_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert pre_commit_setup.get("with", {}).get("sync") == "false"
+    assert pre_commit_setup.get("with", {}).get("save-cache") is None
 
     quality_steps = main_wf["jobs"]["quality"]["steps"]
+    quality_setup = next(s for s in quality_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    quality_save_cond = " ".join(str(quality_setup.get("with", {}).get("save-cache", "")).split())
+    assert "github.event_name == 'push'" in quality_save_cond
+    assert "github.ref == 'refs/heads/main'" in quality_save_cond
     quality_step_names = [s.get("name", "") for s in quality_steps]
     assert quality_step_names.index("Restore Mypy Cache") < quality_step_names.index(
-        "Run Canonical Workspace Verification"
+        "Run Workspace Quality & Security Gates"
     )
-    assert quality_step_names.index("Verify Model Type Stubs") < quality_step_names.index(
-        "Save Mypy Cache"
-    )
-    assert quality_step_names.index("Verify Model Type Stubs") < quality_step_names.index(
-        "Save Workspace Dependencies"
-    )
+    assert quality_step_names.index(
+        "Run Workspace Quality & Security Gates"
+    ) < quality_step_names.index("Save Mypy Cache")
     mypy_restore = next(s for s in quality_steps if s.get("name") == "Restore Mypy Cache")
     mypy_save = next(s for s in quality_steps if s.get("name") == "Save Mypy Cache")
     expected_mypy_key = "mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
@@ -1588,14 +1677,8 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert f"steps.{mypy_restore['id']}.outputs.cache-hit != 'true'" in str(mypy_save.get("if", ""))
 
     test_steps = main_wf["jobs"]["test"]["steps"]
-    test_step_names = [s.get("name", "") for s in test_steps]
-    assert test_step_names.index(
-        "Save Python 3.12 and 3.13 Workspace Dependencies"
-    ) < test_step_names.index("Install Built Wheels")
-    test_save = next(
-        s for s in test_steps if s.get("name") == "Save Python 3.12 and 3.13 Workspace Dependencies"
-    )
-    test_save_cond = " ".join(str(test_save.get("if", "")).split())
+    test_setup = next(s for s in test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    test_save_cond = " ".join(str(test_setup.get("with", {}).get("save-cache", "")).split())
     assert "matrix.package == fromJSON(needs.plan.outputs.matrix)[0]" in test_save_cond
     assert "matrix.python-version == '3.12'" in test_save_cond
     assert "matrix.python-version == '3.13'" in test_save_cond
@@ -1654,43 +1737,21 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     release_quality_runs = "\n".join(
         s.get("run", "") for s in release_wf["jobs"]["verify-quality"]["steps"] if "run" in s
     )
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    pip_audit_pin = next(d for d in lint_deps if d.startswith("pip-audit=="))
-    pylint_pin = next(d for d in lint_deps if d.startswith("pylint=="))
-    assert pylint_pin in project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
-    semgrep_pin_match = re.search(
-        r'"(semgrep==\d+\.\d+\.\d+)"',
-        project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"],
-    )
-    assert semgrep_pin_match is not None
-    semgrep_pin = semgrep_pin_match.group(1)
-    expected_ci_pylint = (
-        f'uvx --from "{pylint_pin}" pylint --rcfile=pyproject.toml '
-        "--disable=all --enable=duplicate-code packages"
-    )
-
+    assert "python scripts/run_quality_gates.py" in quality_runs
+    assert "python scripts/run_quality_gates.py --with-pre-commit" in release_quality_runs
     for job_label, run_script in (
         ("main.yml:quality", quality_runs),
         ("release.yml:verify-quality", release_quality_runs),
     ):
-        assert "scripts/audit_dependencies.py" in run_script, job_label
-        assert f'"{pip_audit_pin}"' in run_script, job_label
-        assert f'"{semgrep_pin}"' in run_script, job_label
-        assert expected_ci_pylint in run_script, job_label
-        assert run_script.count("--enable=duplicate-code") == 1, job_label
+        for duplicated_pin in ('"pip-audit==', '"semgrep==', '"vulture==', '"pylint=='):
+            assert duplicated_pin not in run_script, (
+                f"Duplicated tool pin {duplicated_pin} in {job_label}"
+            )
         assert "--enable=similarities" not in run_script, job_label
         assert "--fail-under" not in run_script, job_label
         assert "requirements-txt" not in run_script, job_label
         assert "--ignore-vuln" not in run_script, job_label
         assert "UV_NO_CONFIG" not in run_script, job_label
-        for pinned_tool in (
-            '"pip-audit==',
-            '"semgrep==',
-            '"vulture==',
-            '"pylint==',
-        ):
-            assert pinned_tool in run_script, f"Missing pinned {pinned_tool} in {job_label}"
 
 
 @pytest.mark.parametrize("bad_timeout", [None, 0, -5, 61, 360, "15", True, 15.5])
