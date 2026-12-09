@@ -2234,10 +2234,12 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
     cb._get_dataset_json_validator.cache_clear()
 
     orig_validate = cb._validate_dataset_json_mapping
+    orig_validate_meta = cb._validate_dataset_json_metadata_mapping
     orig_to_json_dict = DatasetJsonEnvelope.to_json_dict
     orig_read_text = Path.read_text
 
     validate_calls = 0
+    meta_validate_calls = 0
     dump_calls = 0
     schema_reads = 0
 
@@ -2245,6 +2247,11 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
         nonlocal validate_calls
         validate_calls += 1
         return orig_validate(data)
+
+    def spy_validate_meta(data: Any) -> list[str]:
+        nonlocal meta_validate_calls
+        meta_validate_calls += 1
+        return orig_validate_meta(data)
 
     def spy_to_json_dict(self: DatasetJsonEnvelope) -> dict[str, Any]:
         nonlocal dump_calls
@@ -2259,6 +2266,7 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
 
     with (
         patch.object(cb, "_validate_dataset_json_mapping", side_effect=spy_validate),
+        patch.object(cb, "_validate_dataset_json_metadata_mapping", side_effect=spy_validate_meta),
         patch.object(DatasetJsonEnvelope, "to_json_dict", spy_to_json_dict),
         patch.object(Path, "read_text", spy_read_text),
     ):
@@ -2278,9 +2286,12 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
             ),
             rows=(("SUBJ-001",),),
         )
+        assert env._metadata_validated is True
+        assert env._rows_validated is True
         assert env._schema_validated is True
-        assert validate_calls == 1
-        assert dump_calls == 1
+        assert validate_calls == 0
+        assert meta_validate_calls == 1
+        assert dump_calls == 0
         assert schema_reads == 1
 
         # Bundling validated envelopes must not re-run schema validation
@@ -2290,37 +2301,87 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
             datasets={"IG.DM": env},
         )
         assert bundle.datasets["IG.DM"] is env
-        assert validate_calls == 1
-        assert dump_calls == 1
+        assert validate_calls == 0
+        assert meta_validate_calls == 1
+        assert dump_calls == 0
 
         # to_dataset_json on a validated envelope dumps once and skips re-validation
         rendered = to_dataset_json(env)
-        assert validate_calls == 1
-        assert dump_calls == 2
+        assert validate_calls == 0
+        assert meta_validate_calls == 1
+        assert dump_calls == 1
 
         # Writing and reloading via load_dataset_json validates only once
         dj_file = tmp_path / "dm.json"
         dj_file.write_text(rendered, encoding="utf-8")
         validate_calls = 0
+        meta_validate_calls = 0
         loaded = load_dataset_json(dj_file)
+        assert loaded._metadata_validated is True
+        assert loaded._rows_validated is True
         assert loaded._schema_validated is True
         assert validate_calls == 1
+        assert meta_validate_calls == 1
         assert schema_reads == 1
 
-        # model_copy(update=...) clears _schema_validated and re-validates on to_dataset_json
+        # Metadata-only model_copy clears only _metadata_validated and skips row validation
         validate_calls = 0
+        meta_validate_calls = 0
         dump_calls = 0
         copied_valid = env.model_copy(update={"file_oid": "FILE.CUSTOM.01"})
+        assert copied_valid._metadata_validated is False
+        assert copied_valid._rows_validated is True
         assert copied_valid._schema_validated is False
         to_dataset_json(copied_valid)
-        assert validate_calls == 1
+        assert validate_calls == 0
+        assert meta_validate_calls == 1
         assert dump_calls == 1
 
-        # Invalid model_copy(update=...) is rejected by to_dataset_json
+        # Invalid metadata-only model_copy(update=...) is rejected by to_dataset_json
         copied_invalid = env.model_copy(update={"dataset_json_creation_datetime": "not-iso"})
+        assert copied_invalid._metadata_validated is False
+        assert copied_invalid._rows_validated is True
         assert copied_invalid._schema_validated is False
         with pytest.raises(ValueError, match="Invalid CDISC Dataset-JSON v1.1"):
             to_dataset_json(copied_invalid)
+
+        # Row/column/records model_copy updates clear _rows_validated and trigger full validation
+        validate_calls = 0
+        meta_validate_calls = 0
+        copied_rows_valid = env.model_copy(update={"rows": (("SUBJ-002",),)})
+        assert copied_rows_valid._rows_validated is False
+        assert copied_rows_valid._schema_validated is False
+        to_dataset_json(copied_rows_valid)
+        assert validate_calls == 1
+        assert meta_validate_calls == 1
+
+        copied_rows_invalid = env.model_copy(update={"rows": ((12345,),)})
+        assert copied_rows_invalid._rows_validated is False
+        with pytest.raises(ValueError, match="does not match declared dataType"):
+            to_dataset_json(copied_rows_invalid)
+
+        copied_records_invalid = env.model_copy(update={"records": 5})
+        assert copied_records_invalid._rows_validated is False
+        assert copied_records_invalid._metadata_validated is False
+        with pytest.raises(ValueError, match="does not match rows length"):
+            to_dataset_json(copied_records_invalid)
+
+        copied_cols_invalid = env.model_copy(
+            update={
+                "columns": (
+                    DatasetJsonColumn(
+                        itemOID="IT.DM.USUBJID",
+                        name="USUBJID",
+                        label="Unique Subject Identifier",
+                        dataType="integer",
+                    ),
+                )
+            }
+        )
+        assert copied_cols_invalid._rows_validated is False
+        assert copied_cols_invalid._metadata_validated is False
+        with pytest.raises(ValueError, match="does not match declared dataType"):
+            to_dataset_json(copied_cols_invalid)
 
         # Invalid model_construct(...) is rejected by to_dataset_json
         constructed_invalid = DatasetJsonEnvelope.model_construct(
@@ -2347,6 +2408,146 @@ def test_dataset_json_validation_deduplication_and_cached_schema(tmp_path: Path)
         assert "records" in fresh_schema["required"]
         assert validate_dataset_json(env) == []
         assert schema_reads == 1
+
+
+def test_validate_dataset_json_rows_structure_and_scalar_rules() -> None:
+    """validate_dataset_json enforces missing rows, non-list rows, non-list row items, and non-scalar cells."""
+    base_payload: dict[str, Any] = {
+        "datasetJSONCreationDateTime": "2026-04-01T12:00:00Z",
+        "datasetJSONVersion": "1.1.0",
+        "itemGroupOID": "IG.DM",
+        "records": 1,
+        "name": "DM",
+        "label": "Demographics",
+        "columns": [
+            {
+                "itemOID": "IT.DM.USUBJID",
+                "name": "USUBJID",
+                "label": "Unique Subject Identifier",
+                "dataType": "string",
+            },
+            {
+                "itemOID": "IT.DM.AGE",
+                "name": "AGE",
+                "label": "Age",
+                "dataType": "integer",
+            },
+        ],
+        "rows": [["SUBJ-001", 42]],
+    }
+    assert validate_dataset_json(base_payload) == []
+
+    # Missing required 'rows' property
+    missing_rows = dict(base_payload)
+    del missing_rows["rows"]
+    missing_errs = validate_dataset_json(missing_rows)
+    assert any("rows" in e for e in missing_errs)
+
+    # Non-list 'rows' values
+    for bad_rows in (None, 123, "not-a-list", {"a": 1}, (("SUBJ-001", 42),)):
+        bad_payload = {**base_payload, "rows": bad_rows}
+        errs = validate_dataset_json(bad_payload)
+        assert any("[rows]" in e and "array" in e for e in errs), (bad_rows, errs)
+
+    # Non-list row elements
+    for bad_row in ("not-a-row", 123, {"a": 1}, None, ("SUBJ-001", 42)):
+        bad_payload = {**base_payload, "rows": [bad_row]}
+        errs = validate_dataset_json(bad_payload)
+        assert any("[rows.0]" in e and "array" in e for e in errs), (bad_row, errs)
+
+    # Non-scalar cell values (dict, list, tuple)
+    for bad_cell in ({"nested": 1}, ["nested"], ("nested",)):
+        bad_payload = {**base_payload, "rows": [[bad_cell, 42]]}
+        errs = validate_dataset_json(bad_payload)
+        assert any("[rows.0.0]" in e and "not of type" in e for e in errs), (bad_cell, errs)
+
+    # Fused pass catches both row arity mismatch and cell dataType mismatch together
+    fused_payload = {**base_payload, "rows": [["SUBJ-001", "not-an-int", "extra"]]}
+    fused_errs = validate_dataset_json(fused_payload)
+    assert any("[rows.0]" in e and "does not match columns count" in e for e in fused_errs)
+    assert any("[rows.0.1]" in e and "does not match declared dataType" in e for e in fused_errs)
+
+
+def test_dataset_json_file_oid_propagation_skips_row_revalidation() -> None:
+    """Overriding file_oid via build_dataset_json_envelope avoids full row re-validation in to_dataset_json."""
+    from unittest.mock import patch
+
+    from imednet.datadict import cdisc_builders as cb
+
+    forms = [
+        Form(form_id=1, form_key="DM", form_name="Demographics", form_type="Standard"),
+        Form(form_id=2, form_key="VS", form_name="Vital Signs", form_type="Standard"),
+    ]
+    variables = [
+        Variable(
+            variable_id=1,
+            variable_name="AGE",
+            label="Age",
+            variable_type="Number",
+            form_id=1,
+            form_key="DM",
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="HR",
+            label="Heart Rate",
+            variable_type="Number",
+            form_id=2,
+            form_key="VS",
+        ),
+    ]
+    records = [
+        {
+            "record_id": 1,
+            "form_id": 1,
+            "form_key": "DM",
+            "subject_key": "SUBJ-01",
+            "record_data": {"AGE": 35},
+        },
+        {
+            "record_id": 2,
+            "form_id": 2,
+            "form_key": "VS",
+            "subject_key": "SUBJ-01",
+            "record_data": {"HR": 72},
+        },
+    ]
+
+    orig_validate = cb._validate_dataset_json_mapping
+    orig_validate_meta = cb._validate_dataset_json_metadata_mapping
+    full_calls = 0
+    meta_calls = 0
+
+    def spy_full(data: Any) -> list[str]:
+        nonlocal full_calls
+        full_calls += 1
+        return orig_validate(data)
+
+    def spy_meta(data: Any) -> list[str]:
+        nonlocal meta_calls
+        meta_calls += 1
+        return orig_validate_meta(data)
+
+    with (
+        patch.object(cb, "_validate_dataset_json_mapping", side_effect=spy_full),
+        patch.object(cb, "_validate_dataset_json_metadata_mapping", side_effect=spy_meta),
+    ):
+        env = build_dataset_json_envelope(
+            "STUDY1",
+            records=records,
+            forms=forms,
+            variables=variables,
+            form_key="DM",
+            file_oid="FILE.OVERRIDE.DM",
+        )
+        assert env.file_oid == "FILE.OVERRIDE.DM"
+        assert env._rows_validated is True
+        full_calls = 0
+        meta_calls = 0
+        rendered = to_dataset_json(env)
+        assert '"fileOID": "FILE.OVERRIDE.DM"' in rendered
+        assert full_calls == 0
+        assert meta_calls <= 1
 
 
 def test_dataset_json_dmy_date_and_datetime_coercion() -> None:

@@ -2821,3 +2821,65 @@ def test_odm_sink_reconcile_deleted_prunes_only_voided_record_preserving_sibling
     assert form.signature.signature_oid == "SIGDEF.PI"
     assert [ig.item_group_repeat_key for ig in form.item_groups] == ["101"]
     assert form.item_groups[0].items[0].value == "118"
+
+
+def test_dataset_json_sink_file_oid_override_skips_row_revalidation(tmp_path: Path) -> None:
+    """_DatasetJsonSink.flush preserves file_oid override without re-scanning rows in to_dataset_json."""
+    from imednet.datadict import cdisc_builders as cb
+    from imednet.integrations.cdisc_export import _DatasetJsonSink
+
+    forms = [Form(form_id=10, form_key="VS", form_name="Vital Signs", form_type="Standard")]
+    variables = [
+        Variable(
+            variable_id=101,
+            variable_name="SYSBP",
+            label="Systolic BP",
+            variable_type="Number",
+            form_id=10,
+            form_key="VS",
+        )
+    ]
+    records = [
+        {
+            "record_id": 1,
+            "form_id": 10,
+            "form_key": "VS",
+            "subject_key": "SUBJ-001",
+            "record_data": {"SYSBP": 120},
+        }
+    ]
+    sdk = _build_stateful_cdisc_sdk({})
+    sdk.forms.list.return_value = forms
+    sdk.get_forms.return_value = forms
+    sdk.variables.list.return_value = variables
+    sdk.get_variables.return_value = variables
+    sdk.visits.list.return_value = []
+
+    out_file = tmp_path / "vs_custom_oid.json"
+    sink = _DatasetJsonSink(
+        sdk,
+        "CDISC_STUDY",
+        out_file,
+        SinkConfig(study_key="CDISC_STUDY", idempotent=True),
+        form_key="VS",
+        file_oid="FILE.CUSTOM.VS.01",
+    )
+    sink.write_batch(records, batch_id="b-1")
+
+    orig_full = cb._validate_dataset_json_mapping
+    full_calls = 0
+
+    def spy_full(data: Any) -> list[str]:
+        nonlocal full_calls
+        full_calls += 1
+        return orig_full(data)
+
+    with patch.object(cb, "_validate_dataset_json_mapping", side_effect=spy_full):
+        sink.flush()
+
+    assert full_calls == 0
+    assert out_file.is_file()
+    assert validate_dataset_json(out_file) == []
+    loaded = load_dataset_json(out_file)
+    assert loaded.file_oid == "FILE.CUSTOM.VS.01"
+    assert loaded.records == 1
