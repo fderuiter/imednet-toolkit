@@ -1,6 +1,6 @@
 """Unit tests for records endpoint."""
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -79,8 +79,68 @@ def test_get_success(monkeypatch, dummy_client):
 
     res = ep.get("S1", 1)
 
-    assert called == {"study_key": "S1", "filters": {"recordId": 1}}
+    assert called == {"study_key": "S1", "filters": {"recordId": 1, "limit": 1}}
     assert isinstance(res, Record)
+
+
+def test_get_requests_size_one_and_stops_after_one_item_sync(dummy_client, response_factory):
+    """Test sync records.get() requests size=1 and stops after one item even with extra pages."""
+    ep = records.RecordsEndpoint(dummy_client)
+    dummy_client.get.return_value = response_factory(
+        {
+            "data": [{"recordId": 42}, {"recordId": 43}],
+            "pagination": {"totalPages": 4},
+        }
+    )
+
+    res = ep.get("S1", 42)
+
+    assert isinstance(res, Record)
+    assert res.record_id == 42
+    dummy_client.get.assert_called_once_with(
+        "/api/v1/edc/studies/S1/records",
+        params={"filter": "recordId==42", "page": 0, "size": 1},
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_get_requests_size_one_and_stops_after_one_item(dummy_client, response_factory):
+    """Test async records.get() requests size=1 and stops after one item even with extra pages."""
+    ep = records.AsyncRecordsEndpoint(dummy_client)
+    dummy_client.get = AsyncMock(
+        return_value=response_factory(
+            {
+                "data": [{"recordId": 42}, {"recordId": 43}],
+                "pagination": {"totalPages": 4},
+            }
+        )
+    )
+
+    res = await ep.get("S1", 42)
+
+    assert isinstance(res, Record)
+    assert res.record_id == 42
+    dummy_client.get.assert_awaited_once_with(
+        "/api/v1/edc/studies/S1/records",
+        params={"filter": "recordId==42", "page": 0, "size": 1},
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_get_missing_raises_not_found(dummy_client, response_factory):
+    """Test async records.get() raises NotFoundError when empty page is returned."""
+    ep = records.AsyncRecordsEndpoint(dummy_client)
+    dummy_client.get = AsyncMock(
+        return_value=response_factory({"data": [], "pagination": {"totalPages": 1}})
+    )
+
+    with pytest.raises(NotFoundError):
+        await ep.get("S1", 999)
+
+    dummy_client.get.assert_awaited_once_with(
+        "/api/v1/edc/studies/S1/records",
+        params={"filter": "recordId==999", "page": 0, "size": 1},
+    )
 
 
 def test_get_rejects_unknown_keyword(monkeypatch, dummy_client):

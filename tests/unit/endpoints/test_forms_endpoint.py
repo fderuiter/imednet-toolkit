@@ -47,7 +47,7 @@ def test_get_success(monkeypatch, dummy_client):
 
     res = ep.get("S1", 1)
 
-    assert called == {"study_key": "S1", "filters": {"formId": 1}}
+    assert called == {"study_key": "S1", "filters": {"formId": 1, "limit": 1}}
     assert isinstance(res, Form)
 
 

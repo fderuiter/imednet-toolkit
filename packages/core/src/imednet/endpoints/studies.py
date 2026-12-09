@@ -65,7 +65,7 @@ class StudiesOperationDef:
         return FilterGetOperation[Study](
             study_key=None,
             item_id=validated_key,
-            filters={self._id_param: validated_key},
+            filters={self._id_param: validated_key, "limit": 1},
             validate_func=self._validate_get_result,  # type: ignore[attr-defined]
             list_sync_func=self._list_sync,  # type: ignore[attr-defined]
             list_async_func=self._list_async,  # type: ignore[attr-defined]

@@ -312,17 +312,19 @@ class BasePaginator(Generic[ClientT]):
         if active.cursor is None:
             return []
         raw_items = self._extract_items(payload)
-        next_cursor = self._next_page(payload, active.cursor, len(raw_items))
         items = raw_items
         if self._single_page_slice is not None:
             items = items[: self._single_page_slice]
+        limit_reached = False
         if active.remaining_limit is not None:
             if len(items) > active.remaining_limit:
                 items = items[: active.remaining_limit]
             active.remaining_limit -= len(items)
-            if active.remaining_limit <= 0:
-                next_cursor = None
-        active.cursor = next_cursor
+            limit_reached = active.remaining_limit <= 0
+        if limit_reached:
+            active.cursor = None
+            return items
+        active.cursor = self._next_page(payload, active.cursor, len(raw_items))
         return items
 
     def _process_json_list_response(
