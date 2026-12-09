@@ -134,20 +134,7 @@ jobs:
             PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
           fi
 
-          case "$PACKAGES" in
-            *'"core"'*)
-              TEST_PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
-              ;;
-            *'"plugins-workflows"'*)
-              case "$PACKAGES" in
-                *'"providers-airflow"'*) TEST_PACKAGES="$PACKAGES" ;;
-                *) TEST_PACKAGES="${PACKAGES%]}, \"providers-airflow\"]" ;;
-              esac
-              ;;
-            *)
-              TEST_PACKAGES="$PACKAGES"
-              ;;
-          esac
+          TEST_PACKAGES=$(python3 scripts/ci_plan.py --release-test-packages "$PACKAGES")
 
           echo "Release packages: $PACKAGES"
           echo "Test packages: $TEST_PACKAGES"
@@ -368,28 +355,11 @@ jobs:
           IMEDNET_SECURITY_KEY: dummy # pragma: allowlist secret
           IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
         run: |
-          if [ "$PACKAGE" = "core" ]; then
-            TEST_ARGS="--ignore-glob=*airflow* --ignore-glob=*workflows* --ignore-glob=*tui/* tests/"
-            COV_ARGS="--cov=imednet"
-          elif [ "$PACKAGE" = "plugins-workflows" ]; then
-            TEST_ARGS="tests/unit/test_workflows*.py tests/integration/test_workflows*.py tests/integration/test_sync_worker_integration.py tests/unit/workflows/ tests/workflows/ tests/unit/test_chunked_pipeline.py tests/unit/cli/ tests/unit/test_config_version_control.py tests/unit/test_duckdb_ingestion_workflow.py tests/unit/test_job_poller.py tests/unit/test_record_mapper.py tests/unit/test_record_mapper_hierarchy.py tests/unit/test_state_ledger.py tests/unit/test_state_ledger_providers.py tests/unit/test_study_structure.py tests/unit/test_sync_worker.py tests/unit/test_cached_records_loader.py tests/unit/test_batch_validation_and_polling.py tests/unit/test_keyed_upserts_and_watermark_recovery.py tests/unit/test_mode_safe_plugin_protocols.py tests/unit/test_tabular_import.py tests/unit/test_airflow_cas_and_wildcards.py tests/unit/test_idempotent_syncs_and_sdtm_lineage.py tests/unit/test_scoped_sdtm_enrichment_standards_contracts.py tests/unit/test_sink_phi_resolution_unification.py tests/unit/test_spi_streaming_checkpoints.py"
-            COV_ARGS="--cov=imednet_workflows"
-          elif [ "$PACKAGE" = "providers-airflow" ]; then
-            TEST_ARGS="tests/unit/test_airflow*.py tests/integration/test_airflow*.py"
-            COV_ARGS="--cov=apache_airflow_providers_imednet"
-          elif [ "$PACKAGE" = "plugins-sinks" ]; then
-            TEST_ARGS="packages/plugins-sinks/tests/"
-            COV_ARGS="--cov=imednet_sinks"
-          elif [ "$PACKAGE" = "plugins-tui" ]; then
-            TEST_ARGS="packages/plugins-tui/tests/ tests/unit/tui/ tests/unit/cli/test_tui_cli.py"
-            COV_ARGS="--cov=imednet_tui"
-          else
-            echo "Unexpected test package: $PACKAGE" >&2
-            exit 1
-          fi
+          SELECTED_ARGS=$(python3 scripts/ci_plan.py --select-tests "$PACKAGE" --format args)
+          mapfile -t PYTEST_TARGET_ARGS <<< "$SELECTED_ARGS"
 
           export IMEDNET_TEST_WHEELS=1
-          .venv/bin/pytest -q $COV_ARGS --cov-report=xml --cov-fail-under=90 -m "not live" --ignore=tests/live/ $TEST_ARGS
+          .venv/bin/pytest -q --cov-report=xml --cov-fail-under=90 -m "not live" --ignore=tests/live/ "${PYTEST_TARGET_ARGS[@]}"
 
   # ------------------------------------------------------------------
   # JOB 3C: VERIFY ARTIFACT METADATA, SDISTS & CLEAN-ROOM CONSUMPTION

@@ -194,6 +194,7 @@ def _create_release_commit_repo(
     scripts_dir = repo_dir / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "scripts" / "release_plan.py", scripts_dir / "release_plan.py")
+    shutil.copy2(ROOT / "scripts" / "ci_plan.py", scripts_dir / "ci_plan.py")
 
     for pkg_dir in active_packages:
         pkg_toml = repo_dir / "packages" / pkg_dir / "pyproject.toml"
@@ -266,7 +267,7 @@ def _run_determine_packages(
 
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script],
-        cwd=cwd or tmp_path,
+        cwd=cwd or ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -961,18 +962,18 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
     ]
     assert json.loads(outputs["test_packages"]) == [
         "core",
-        "plugins-workflows",
-        "providers-airflow",
         "plugins-sinks",
         "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
     ]
 
-    # Single-package workflows tag expands test_packages to include providers-airflow
+    # Single-package workflows tag expands test_packages via required, optional, and AST test deps
     wf_out = tmp_path / "wf_output"
     wf_out.touch()
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", determine_packages_script],
-        cwd=tmp_path,
+        cwd=ROOT,
         env={
             **os.environ,
             "GITHUB_REF": "refs/tags/imednet-workflows-v1.2.0",
@@ -986,7 +987,12 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
         line.split("=", 1) for line in wf_out.read_text(encoding="utf-8").splitlines()
     )
     assert json.loads(wf_outputs["packages"]) == ["plugins-workflows"]
-    assert json.loads(wf_outputs["test_packages"]) == ["plugins-workflows", "providers-airflow"]
+    assert json.loads(wf_outputs["test_packages"]) == [
+        "core",
+        "plugins-sinks",
+        "plugins-workflows",
+        "providers-airflow",
+    ]
 
 
 @pytest.mark.skipif(
@@ -1033,9 +1039,15 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     test_runs = "\n".join(s.get("run", "") for s in verify_test["steps"] if "run" in s)
     assert "sha256sum --check --strict SHA256SUMS" in test_runs
     assert "uv pip install --force-reinstall --no-cache --no-deps" in test_runs
+    assert "scripts/ci_plan.py --select-tests" in test_runs
+    assert "TEST_ARGS=" not in test_runs
     assert "IMEDNET_TEST_WHEELS=1" in test_runs
     assert ".venv/bin/pytest" in test_runs
     assert "--cov-fail-under=90" in test_runs
+
+    plan_runs = "\n".join(s.get("run", "") for s in jobs["plan"]["steps"] if "run" in s)
+    assert "scripts/ci_plan.py --release-test-packages" in plan_runs
+    assert 'case "$PACKAGES"' not in plan_runs
 
     consumption_runs = "\n".join(
         s.get("run", "") for s in jobs["verify-consumption"]["steps"] if "run" in s
@@ -1377,7 +1389,7 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
             check=False,
         )
 
-    # Single package scoped dispatch
+    # Single package scoped dispatch propagates optional-dependency dependents (core)
     res = run_dispatch("plugins-tui")
     assert res.returncode == 0, res.stderr
     outputs = dict(
@@ -1385,7 +1397,7 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
         for line in (tmp_path / "dispatch_output").read_text(encoding="utf-8").splitlines()
     )
     assert json.loads(outputs["packages"]) == ["plugins-tui"]
-    assert json.loads(outputs["test_packages"]) == ["plugins-tui"]
+    assert json.loads(outputs["test_packages"]) == ["core", "plugins-tui"]
 
     # Comma-separated packages with whitespace, deduplication, and reverse-dep test expansion
     res = run_dispatch(" plugins-workflows , plugins-sinks , plugins-workflows ")
@@ -1396,8 +1408,9 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
     )
     assert json.loads(outputs["packages"]) == ["plugins-workflows", "plugins-sinks"]
     assert json.loads(outputs["test_packages"]) == [
-        "plugins-workflows",
+        "core",
         "plugins-sinks",
+        "plugins-workflows",
         "providers-airflow",
     ]
 

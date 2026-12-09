@@ -478,10 +478,8 @@ def test_ci_uses_canonical_full_verification():
     download_step = next(s for s in test_steps if s.get("name") == "Download Built Artifacts")
     assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
     run_tests_step = next(s for s in test_steps if s.get("name") == "Run Tests")
-    assert "tests/integration/test_airflow*.py" in run_tests_step["run"]
-    assert "tests/integration/test_workflows*.py" in run_tests_step["run"]
-    assert "--cov=imednet_sinks" in run_tests_step["run"]
-    assert "--cov=imednet_tui" in run_tests_step["run"]
+    assert "scripts/ci_plan.py --select-tests" in run_tests_step["run"]
+    assert "TEST_ARGS=" not in run_tests_step["run"]
     assert "--cov-fail-under=90" in run_tests_step["run"]
     assert "--ignore-glob=*sinks*" not in run_tests_step["run"]
     assert ".venv/bin/pytest" in run_tests_step["run"]
@@ -748,6 +746,16 @@ def test_ci_build_builds_all_five_wheels_and_run_tests_propagates_exit_code_5(tm
     run_tests_step = next(
         s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests"
     )
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "ci_plan.py", scripts_dir / "ci_plan.py")
+    core_pkg = tmp_path / "packages" / "core"
+    core_pkg.mkdir(parents=True)
+    shutil.copy2(ROOT / "packages" / "core" / "pyproject.toml", core_pkg / "pyproject.toml")
+    tests_unit = tmp_path / "tests" / "unit"
+    tests_unit.mkdir(parents=True)
+    (tests_unit / "test_stub.py").write_text("import imednet\n", encoding="utf-8")
+
     venv_bin = tmp_path / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
     dist_dir = tmp_path / "dist"
@@ -983,8 +991,8 @@ def _mutate_core_sinks_ignore_glob(
 ) -> None:
     run_step = next(s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests")
     run_step["run"] = run_step["run"].replace(
-        "--ignore-glob=*workflows*",
-        "--ignore-glob=*workflows* --ignore-glob=*sinks*",
+        "--ignore=tests/live/",
+        "--ignore=tests/live/ --ignore-glob=*sinks*",
     )
 
 
