@@ -233,6 +233,21 @@ _OR_GROUP_KEYS = ("or", "orGroup", "any", "OR")
 _AND_GROUP_KEYS = ("and", "andGroup", "all", "AND")
 _NOT_GROUP_KEYS = ("not", "NOT")
 _CONTAINER_GROUP_KEYS = ("condition", "conditions", "conditionGroup", "group", "if")
+_UNWRAP_KNOWN_KEYS: frozenset[str] = frozenset(
+    {
+        "then",
+        "actions",
+        "action",
+        "variable",
+        "field",
+        "var",
+        *_CONTAINER_GROUP_KEYS,
+        *_AND_GROUP_KEYS,
+        *_OR_GROUP_KEYS,
+        *_NOT_GROUP_KEYS,
+        *_OPERATOR_TAG_MAP,
+    }
+)
 _NON_CONDITION_RULE_KEYS = frozenset(
     {
         "actions",
@@ -1398,8 +1413,285 @@ def _get_compiled_safe_regex(pattern: str) -> re.Pattern[str] | None:
         return None
 
 
+@dataclass(frozen=True)
+class _CompiledConstNode:
+    """Constant boolean node in a compiled logic tree."""
+
+    value: bool
+
+
+@dataclass(frozen=True)
+class _CompiledLeafNode:
+    """Pre-parsed leaf condition node with optional compiled static regex."""
+
+    condition: ExtractedCondition
+    compiled_regex: re.Pattern[str] | None = None
+
+
+@dataclass(frozen=True)
+class _CompiledNotNode:
+    """Boolean negation node in a compiled logic tree."""
+
+    child: _CompiledLogicNode
+
+
+@dataclass(frozen=True)
+class _CompiledGroupNode:
+    """Boolean AND/OR combinator node in a compiled logic tree."""
+
+    combinator: Literal["AND", "OR"]
+    children: tuple[_CompiledLogicNode, ...]
+
+
+_CompiledLogicNode = _CompiledConstNode | _CompiledLeafNode | _CompiledNotNode | _CompiledGroupNode
+
+_COMPILED_FALSE = _CompiledConstNode(False)
+
+
+@dataclass
+class _RuleCompileState:
+    """Mutable accumulator used during single-pass rule AST compilation."""
+
+    has_conditions: bool = False
+    is_cross_scope: bool = False
+    cond_forms: set[str] = field(default_factory=set)
+    has_static_unsafe_regex: bool = False
+    dynamic_regex_vars: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CompiledBusinessLogicRule:
+    """Immutable precompiled representation of a BusinessLogicRule."""
+
+    rule_id: str | int | None
+    rule_name: str
+    rule_type: str | None
+    severity: Literal["error", "warning", "none"]
+    message: str
+    root: _CompiledLogicNode | None = None
+    static_result: RuleEvaluationResult | None = None
+    dynamic_regex_vars: tuple[str, ...] = ()
+
+
 class LogicTreeEvaluator:
     """Deterministic, non-``eval`` evaluator for parsed BusinessLogicRule XML ASTs."""
+
+    def compile_rules(
+        self,
+        rules: Iterable[Any],
+        *,
+        form_key: str | None = None,
+    ) -> tuple[CompiledBusinessLogicRule, ...]:
+        """Compile a sequence of BusinessLogicRule instances or dicts for repeated evaluation."""
+        return tuple(self.compile_rule(rule, form_key=form_key) for rule in rules)
+
+    def compile_rule(
+        self,
+        rule: Any,
+        *,
+        form_key: str | None = None,
+    ) -> CompiledBusinessLogicRule:
+        """Compile a single BusinessLogicRule or dict into a reusable evaluation plan."""
+        rule_id = self._read_field(rule, "id", "ID")
+        rule_name = str(self._read_field(rule, "name", "Name") or "Unnamed Rule")
+        rule_type_raw = self._read_field(rule, "type", "Type")
+        rule_type = str(rule_type_raw) if rule_type_raw is not None else None
+        status_raw = self._read_field(rule, "status", "Status")
+        rule_form_raw = self._read_field(rule, "form", "Form")
+        rule_form = str(rule_form_raw).strip() if rule_form_raw else None
+
+        if (
+            status_raw is not None
+            and str(status_raw).strip()
+            and str(status_raw).strip().lower() != "active"
+        ):
+            return CompiledBusinessLogicRule(
+                rule_id=rule_id,
+                rule_name=rule_name,
+                rule_type=rule_type,
+                severity="none",
+                message=rule_name,
+                static_result=RuleEvaluationResult(
+                    rule_id=rule_id,
+                    rule_name=rule_name,
+                    rule_type=rule_type,
+                    severity="none",
+                    triggered=False,
+                    message=rule_name,
+                    skipped=True,
+                    skip_reason="inactive",
+                ),
+            )
+
+        effective_form = form_key or rule_form
+        if form_key and rule_form and rule_form != form_key:
+            return CompiledBusinessLogicRule(
+                rule_id=rule_id,
+                rule_name=rule_name,
+                rule_type=rule_type,
+                severity="none",
+                message=rule_name,
+                static_result=RuleEvaluationResult(
+                    rule_id=rule_id,
+                    rule_name=rule_name,
+                    rule_type=rule_type,
+                    severity="none",
+                    triggered=False,
+                    message=rule_name,
+                    skipped=True,
+                    skip_reason="different_form",
+                ),
+            )
+
+        logic_ast, xml_err = self._resolve_logic_ast(rule)
+        if xml_err is not None:
+            return CompiledBusinessLogicRule(
+                rule_id=rule_id,
+                rule_name=rule_name,
+                rule_type=rule_type,
+                severity="none",
+                message=xml_err,
+                static_result=RuleEvaluationResult(
+                    rule_id=rule_id,
+                    rule_name=rule_name,
+                    rule_type=rule_type,
+                    severity="none",
+                    triggered=False,
+                    message=xml_err,
+                    skipped=True,
+                    skip_reason="malformed_xml",
+                ),
+            )
+        if not isinstance(logic_ast, Mapping):
+            return CompiledBusinessLogicRule(
+                rule_id=rule_id,
+                rule_name=rule_name,
+                rule_type=rule_type,
+                severity="none",
+                message=rule_name,
+                static_result=RuleEvaluationResult(
+                    rule_id=rule_id,
+                    rule_name=rule_name,
+                    rule_type=rule_type,
+                    severity="none",
+                    triggered=False,
+                    message=rule_name,
+                    skipped=True,
+                    skip_reason="no_logic",
+                ),
+            )
+
+        unwrapped = self._unwrap_root(logic_ast)
+        severity, is_ui_only, action_message = self._classify_rule(rule_type, unwrapped)
+        default_msg = action_message or f"Business logic rule '{rule_name}' failed"
+
+        if is_ui_only or severity == "none":
+            return CompiledBusinessLogicRule(
+                rule_id=rule_id,
+                rule_name=rule_name,
+                rule_type=rule_type,
+                severity="none",
+                message=default_msg,
+                static_result=RuleEvaluationResult(
+                    rule_id=rule_id,
+                    rule_name=rule_name,
+                    rule_type=rule_type,
+                    severity="none",
+                    triggered=False,
+                    message=default_msg,
+                    skipped=True,
+                    skip_reason="non_validation_rule",
+                ),
+            )
+
+        compiled_root, is_cross_scope, skip_reason, dynamic_regex_vars = (
+            self._compile_unwrapped_tree(
+                unwrapped,
+                form_key=effective_form,
+            )
+        )
+        if skip_reason is not None or is_cross_scope:
+            return CompiledBusinessLogicRule(
+                rule_id=rule_id,
+                rule_name=rule_name,
+                rule_type=rule_type,
+                severity=severity,
+                message=default_msg,
+                static_result=RuleEvaluationResult(
+                    rule_id=rule_id,
+                    rule_name=rule_name,
+                    rule_type=rule_type,
+                    severity=severity,
+                    triggered=False,
+                    message=default_msg,
+                    skipped=True,
+                    skip_reason=skip_reason or "cross_scope",
+                    is_cross_scope=is_cross_scope,
+                ),
+            )
+
+        return CompiledBusinessLogicRule(
+            rule_id=rule_id,
+            rule_name=rule_name,
+            rule_type=rule_type,
+            severity=severity,
+            message=default_msg,
+            root=compiled_root,
+            dynamic_regex_vars=dynamic_regex_vars,
+        )
+
+    def evaluate_compiled_rules(
+        self,
+        compiled_rules: Sequence[CompiledBusinessLogicRule],
+        data: Mapping[str, Any],
+    ) -> LogicEvaluationReport:
+        """Evaluate precompiled rules against ``data`` in a single pass per rule."""
+        results = [
+            self.evaluate_compiled_rule(compiled_rule, data) for compiled_rule in compiled_rules
+        ]
+        return LogicEvaluationReport(results=results)
+
+    def evaluate_compiled_rule(
+        self,
+        compiled_rule: CompiledBusinessLogicRule,
+        data: Mapping[str, Any],
+    ) -> RuleEvaluationResult:
+        """Evaluate a single precompiled rule against ``data``."""
+        if compiled_rule.static_result is not None:
+            return compiled_rule.static_result
+
+        if compiled_rule.dynamic_regex_vars and self._has_unsafe_dynamic_regex(
+            compiled_rule.dynamic_regex_vars, data
+        ):
+            return RuleEvaluationResult(
+                rule_id=compiled_rule.rule_id,
+                rule_name=compiled_rule.rule_name,
+                rule_type=compiled_rule.rule_type,
+                severity=compiled_rule.severity,
+                triggered=False,
+                message=compiled_rule.message,
+                skipped=True,
+                skip_reason="unsafe_regex",
+                is_cross_scope=False,
+            )
+
+        triggered = (
+            self._eval_compiled_node(
+                compiled_rule.root,
+                data,
+                rule_type=compiled_rule.rule_type,
+            )
+            if compiled_rule.root is not None
+            else False
+        )
+        return RuleEvaluationResult(
+            rule_id=compiled_rule.rule_id,
+            rule_name=compiled_rule.rule_name,
+            rule_type=compiled_rule.rule_type,
+            severity=compiled_rule.severity,
+            triggered=triggered,
+            message=compiled_rule.message,
+        )
 
     def evaluate_rules(
         self,
@@ -1420,110 +1712,8 @@ class LogicTreeEvaluator:
         form_key: str | None = None,
     ) -> RuleEvaluationResult:
         """Evaluate a single BusinessLogicRule or dict against ``data``."""
-        rule_id = self._read_field(rule, "id", "ID")
-        rule_name = str(self._read_field(rule, "name", "Name") or "Unnamed Rule")
-        rule_type_raw = self._read_field(rule, "type", "Type")
-        rule_type = str(rule_type_raw) if rule_type_raw is not None else None
-        status_raw = self._read_field(rule, "status", "Status")
-        rule_form_raw = self._read_field(rule, "form", "Form")
-        rule_form = str(rule_form_raw).strip() if rule_form_raw else None
-
-        if (
-            status_raw is not None
-            and str(status_raw).strip()
-            and str(status_raw).strip().lower() != "active"
-        ):
-            return RuleEvaluationResult(
-                rule_id=rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                severity="none",
-                triggered=False,
-                message=rule_name,
-                skipped=True,
-                skip_reason="inactive",
-            )
-
-        effective_form = form_key or rule_form
-        if form_key and rule_form and rule_form != form_key:
-            return RuleEvaluationResult(
-                rule_id=rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                severity="none",
-                triggered=False,
-                message=rule_name,
-                skipped=True,
-                skip_reason="different_form",
-            )
-
-        logic_ast, xml_err = self._resolve_logic_ast(rule)
-        if xml_err is not None:
-            return RuleEvaluationResult(
-                rule_id=rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                severity="none",
-                triggered=False,
-                message=xml_err,
-                skipped=True,
-                skip_reason="malformed_xml",
-            )
-        if not isinstance(logic_ast, Mapping):
-            return RuleEvaluationResult(
-                rule_id=rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                severity="none",
-                triggered=False,
-                message=rule_name,
-                skipped=True,
-                skip_reason="no_logic",
-            )
-
-        unwrapped = self._unwrap_root(logic_ast)
-        severity, is_ui_only, action_message = self._classify_rule(rule_type, unwrapped)
-        default_msg = action_message or f"Business logic rule '{rule_name}' failed"
-
-        if is_ui_only or severity == "none":
-            return RuleEvaluationResult(
-                rule_id=rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                severity="none",
-                triggered=False,
-                message=default_msg,
-                skipped=True,
-                skip_reason="non_validation_rule",
-            )
-
-        triggered, is_cross_scope, skip_reason = self.evaluate_tree(
-            unwrapped,
-            data,
-            form_key=effective_form,
-            rule_type=rule_type,
-        )
-        if skip_reason is not None or is_cross_scope:
-            return RuleEvaluationResult(
-                rule_id=rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                severity=severity,
-                triggered=False,
-                message=default_msg,
-                skipped=True,
-                skip_reason=skip_reason or "cross_scope",
-                is_cross_scope=is_cross_scope,
-            )
-
-        return RuleEvaluationResult(
-            rule_id=rule_id,
-            rule_name=rule_name,
-            rule_type=rule_type,
-            severity=severity,
-            triggered=triggered,
-            message=default_msg,
-        )
+        compiled = self.compile_rule(rule, form_key=form_key)
+        return self.evaluate_compiled_rule(compiled, data)
 
     def evaluate_tree(
         self,
@@ -1539,51 +1729,66 @@ class LogicTreeEvaluator:
             ``(triggered, is_cross_scope, skip_reason)``
         """
         unwrapped = self._unwrap_root(logic_tree)
-        root_combinator = self._root_combinator(unwrapped)
-        cond_root = unwrapped.get("conditions", unwrapped.get("if", unwrapped))
-        if not isinstance(cond_root, (Mapping, list)):
-            return False, False, "no_conditions"
+        compiled_root, is_cross_scope, skip_reason, dynamic_regex_vars = (
+            self._compile_unwrapped_tree(
+                unwrapped,
+                form_key=form_key,
+            )
+        )
+        if skip_reason is not None or is_cross_scope:
+            return False, is_cross_scope, skip_reason or "cross_scope"
 
-        conditions, is_cross_scope = self._collect_leaf_conditions(cond_root, form_key)
-        if not is_cross_scope and not form_key:
-            cond_forms = {c.form for c in conditions if c.form}
-            if len(cond_forms) > 1:
-                is_cross_scope = True
-        if is_cross_scope:
-            return False, True, "cross_scope"
-        if not conditions:
-            return False, False, "no_conditions"
-
-        if self._has_unsafe_regex_condition(conditions, data):
+        if dynamic_regex_vars and self._has_unsafe_dynamic_regex(dynamic_regex_vars, data):
             return False, False, "unsafe_regex"
 
-        triggered = self._eval_node(
-            cond_root,
-            data,
-            form_key=form_key,
-            rule_type=rule_type,
-            group_combinator=root_combinator,
+        triggered = (
+            self._eval_compiled_node(compiled_root, data, rule_type=rule_type)
+            if compiled_root is not None
+            else False
         )
         return triggered, False, None
 
     @staticmethod
-    def _has_unsafe_regex_condition(
-        conditions: Iterable[ExtractedCondition],
+    def _has_unsafe_dynamic_regex(
+        dynamic_regex_vars: Sequence[str],
         data: Mapping[str, Any],
     ) -> bool:
-        for cond in conditions:
-            if cond.operator != "regex":
+        for compare_var in dynamic_regex_vars:
+            rhs = data.get(compare_var)
+            if _is_empty_record_value(rhs):
                 continue
-            if cond.compare_variable is not None:
-                rhs = data.get(cond.compare_variable)
-                if _is_empty_record_value(rhs):
-                    continue
-                pattern_str = str(rhs)
-            else:
-                pattern_str = "" if cond.value is None or cond.value is True else str(cond.value)
-            if _get_compiled_safe_regex(pattern_str) is None:
+            if _get_compiled_safe_regex(str(rhs)) is None:
                 return True
         return False
+
+    def _compile_unwrapped_tree(
+        self,
+        unwrapped: Mapping[str, Any],
+        *,
+        form_key: str | None = None,
+    ) -> tuple[_CompiledLogicNode | None, bool, str | None, tuple[str, ...]]:
+        """Compile an unwrapped logic AST in a single pass."""
+        root_combinator = self._root_combinator(unwrapped)
+        cond_root = unwrapped.get("conditions", unwrapped.get("if", unwrapped))
+        if not isinstance(cond_root, (Mapping, list)):
+            return None, False, "no_conditions", ()
+
+        state = _RuleCompileState()
+        compiled_root = self._compile_node(
+            cond_root,
+            form_key=form_key,
+            group_combinator=root_combinator,
+            state=state,
+        )
+        if not state.is_cross_scope and not form_key and len(state.cond_forms) > 1:
+            state.is_cross_scope = True
+        if state.is_cross_scope:
+            return None, True, "cross_scope", ()
+        if not state.has_conditions:
+            return None, False, "no_conditions", ()
+        if state.has_static_unsafe_regex:
+            return None, False, "unsafe_regex", ()
+        return compiled_root, False, None, tuple(state.dynamic_regex_vars)
 
     def validate_rule_regex_patterns(self, rule: Any) -> list[str]:
         """Return validation error descriptions for invalid or unsafe static regex conditions."""
@@ -1707,22 +1912,7 @@ class LogicTreeEvaluator:
 
     @staticmethod
     def _unwrap_root(logic_ast: Mapping[str, Any]) -> Mapping[str, Any]:
-        known_keys = (
-            {
-                "then",
-                "actions",
-                "action",
-                "variable",
-                "field",
-                "var",
-            }
-            | set(_CONTAINER_GROUP_KEYS)
-            | set(_AND_GROUP_KEYS)
-            | set(_OR_GROUP_KEYS)
-            | set(_NOT_GROUP_KEYS)
-            | set(_OPERATOR_TAG_MAP)
-        )
-        if not any(k in logic_ast for k in known_keys) and len(logic_ast) == 1:
+        if not any(k in logic_ast for k in _UNWRAP_KNOWN_KEYS) and len(logic_ast) == 1:
             only_val = next(iter(logic_ast.values()))
             if isinstance(only_val, Mapping):
                 return only_val
@@ -2103,71 +2293,75 @@ class LogicTreeEvaluator:
             False,
         )
 
-    def _eval_combinator_branch(
+    def _compile_combinator_branch(
         self,
         branch_val: Any,
         branch_combinator: Literal["AND", "OR"],
-        data: Mapping[str, Any],
         *,
         form_key: str | None,
-        rule_type: str | None,
         default_operator: str | None,
-        results: list[bool],
+        state: _RuleCompileState,
+        children: list[_CompiledLogicNode],
     ) -> None:
         if branch_val is True:
             return
         if isinstance(branch_val, list) and (
             not branch_val or not any(self._is_xml_group_dict(item) for item in branch_val)
         ):
-            results.append(
-                self._eval_node(
+            children.append(
+                self._compile_node(
                     branch_val,
-                    data,
                     form_key=form_key,
-                    rule_type=rule_type,
                     default_operator=default_operator,
                     group_combinator=branch_combinator,
+                    state=state,
                 )
             )
             return
         for item in _as_list(branch_val):
-            results.append(
-                self._eval_node(
+            children.append(
+                self._compile_node(
                     item,
-                    data,
                     form_key=form_key,
-                    rule_type=rule_type,
                     default_operator=default_operator,
                     group_combinator=branch_combinator,
+                    state=state,
                 )
             )
 
-    def _eval_node(
+    def _compile_node(
         self,
         node: Any,
-        data: Mapping[str, Any],
         *,
         form_key: str | None,
-        rule_type: str | None,
         default_operator: str | None = None,
         group_combinator: Literal["AND", "OR"] | None = None,
-    ) -> bool:
+        state: _RuleCompileState,
+    ) -> _CompiledLogicNode:
         if isinstance(node, list):
             if not node:
-                return False
-            eval_fn = any if group_combinator == "OR" else all
-            return eval_fn(
-                self._eval_node(
+                return _COMPILED_FALSE
+            compiled_items = tuple(
+                self._compile_node(
                     item,
-                    data,
                     form_key=form_key,
-                    rule_type=rule_type,
                     default_operator=default_operator,
+                    state=state,
                 )
                 for item in node
             )
+            if len(compiled_items) == 1:
+                return compiled_items[0]
+            list_combinator: Literal["AND", "OR"] = "OR" if group_combinator == "OR" else "AND"
+            return _CompiledGroupNode(combinator=list_combinator, children=compiled_items)
+
         if not isinstance(node, Mapping):
-            return False
+            return _COMPILED_FALSE
+
+        for ckey in _CROSS_SCOPE_KEYS:
+            if node.get(ckey):
+                state.is_cross_scope = True
+                return _COMPILED_FALSE
 
         if self._is_leaf_condition(node):
             leaf, is_cross = self._parse_leaf_condition(
@@ -2175,45 +2369,61 @@ class LogicTreeEvaluator:
                 form_key,
                 default_operator=default_operator,
             )
-            if is_cross or leaf is None:
-                return False
-            return self._eval_leaf(leaf, data, rule_type=rule_type)
+            if is_cross:
+                state.is_cross_scope = True
+                return _COMPILED_FALSE
+            if leaf is None:
+                return _COMPILED_FALSE
+            state.has_conditions = True
+            if leaf.form:
+                state.cond_forms.add(leaf.form)
+            compiled_regex: re.Pattern[str] | None = None
+            if leaf.operator == "regex":
+                if leaf.compare_variable is not None:
+                    state.dynamic_regex_vars.append(leaf.compare_variable)
+                else:
+                    pattern_str = (
+                        "" if leaf.value is None or leaf.value is True else str(leaf.value)
+                    )
+                    compiled_regex = _get_compiled_safe_regex(pattern_str)
+                    if compiled_regex is None:
+                        state.has_static_unsafe_regex = True
+            return _CompiledLeafNode(condition=leaf, compiled_regex=compiled_regex)
 
         combinator = self._node_combinator(node, default=group_combinator or "AND")
-        results: list[bool] = []
+        children: list[_CompiledLogicNode] = []
 
         for and_key in _AND_GROUP_KEYS:
             if and_key in node:
-                self._eval_combinator_branch(
+                self._compile_combinator_branch(
                     node[and_key],
                     "AND",
-                    data,
                     form_key=form_key,
-                    rule_type=rule_type,
                     default_operator=default_operator,
-                    results=results,
+                    state=state,
+                    children=children,
                 )
         for or_key in _OR_GROUP_KEYS:
             if or_key in node:
-                self._eval_combinator_branch(
+                self._compile_combinator_branch(
                     node[or_key],
                     "OR",
-                    data,
                     form_key=form_key,
-                    rule_type=rule_type,
                     default_operator=default_operator,
-                    results=results,
+                    state=state,
+                    children=children,
                 )
         for not_key in _NOT_GROUP_KEYS:
             if not_key in node and node[not_key] is not True:
                 for item in _as_list(node[not_key]):
-                    results.append(
-                        not self._eval_node(
-                            item,
-                            data,
-                            form_key=form_key,
-                            rule_type=rule_type,
-                            default_operator=default_operator,
+                    children.append(
+                        _CompiledNotNode(
+                            child=self._compile_node(
+                                item,
+                                form_key=form_key,
+                                default_operator=default_operator,
+                                state=state,
+                            )
                         )
                     )
 
@@ -2233,14 +2443,13 @@ class LogicTreeEvaluator:
                     else None
                 )
                 for child in _as_list(child_val):
-                    results.append(
-                        self._eval_node(
+                    children.append(
+                        self._compile_node(
                             child,
-                            data,
                             form_key=form_key,
-                            rule_type=rule_type,
                             default_operator=default_operator,
                             group_combinator=inherited_combinator,
+                            state=state,
                         )
                     )
 
@@ -2248,19 +2457,48 @@ class LogicTreeEvaluator:
             op_mapped = _OPERATOR_TAG_MAP.get(str(raw_key).lower())
             if op_mapped is not None and isinstance(child_val, (Mapping, list)):
                 for child in _as_list(child_val):
-                    results.append(
-                        self._eval_node(
+                    children.append(
+                        self._compile_node(
                             child,
-                            data,
                             form_key=form_key,
-                            rule_type=rule_type,
                             default_operator=op_mapped,
+                            state=state,
                         )
                     )
 
-        if not results:
-            return False
-        return any(results) if combinator == "OR" else all(results)
+        if not children:
+            return _COMPILED_FALSE
+        if len(children) == 1:
+            return children[0]
+        return _CompiledGroupNode(combinator=combinator, children=tuple(children))
+
+    def _eval_compiled_node(
+        self,
+        node: _CompiledLogicNode,
+        data: Mapping[str, Any],
+        *,
+        rule_type: str | None,
+    ) -> bool:
+        if isinstance(node, _CompiledLeafNode):
+            return self._eval_leaf(
+                node.condition,
+                data,
+                rule_type=rule_type,
+                compiled_regex=node.compiled_regex,
+            )
+        if isinstance(node, _CompiledGroupNode):
+            if node.combinator == "OR":
+                return any(
+                    self._eval_compiled_node(child, data, rule_type=rule_type)
+                    for child in node.children
+                )
+            return all(
+                self._eval_compiled_node(child, data, rule_type=rule_type)
+                for child in node.children
+            )
+        if isinstance(node, _CompiledNotNode):
+            return not self._eval_compiled_node(node.child, data, rule_type=rule_type)
+        return node.value
 
     def _eval_leaf(
         self,
@@ -2268,6 +2506,7 @@ class LogicTreeEvaluator:
         data: Mapping[str, Any],
         *,
         rule_type: str | None,
+        compiled_regex: re.Pattern[str] | None = None,
     ) -> bool:
         actual = data.get(cond.variable)
         op = cond.operator
@@ -2291,9 +2530,10 @@ class LogicTreeEvaluator:
             # Empty XML tag <value/> parses to True via _parse_xml_element
             if rhs is True:
                 rhs = ""
-            if op == "regex":
+            if op == "regex" and compiled_regex is None:
                 pattern_str = "" if rhs is None or rhs is True else str(rhs)
-                if _get_compiled_safe_regex(pattern_str) is None:
+                compiled_regex = _get_compiled_safe_regex(pattern_str)
+                if compiled_regex is None:
                     return False
 
             if _is_empty_record_value(actual):
@@ -2305,6 +2545,17 @@ class LogicTreeEvaluator:
                     return base if cond.expected_truth else (not base)
                 # Required rule checking missingness via <false/>
                 return (rule_type or "").strip().lower() == "required" and not cond.expected_truth
+
+        if op == "regex" and compiled_regex is not None:
+            if isinstance(actual, str) and len(actual) > _MAX_REGEX_INPUT_LENGTH:
+                base_result = False
+            else:
+                actual_str = actual if isinstance(actual, str) else str(actual)
+                if len(actual_str) > _MAX_REGEX_INPUT_LENGTH:
+                    base_result = False
+                else:
+                    base_result = compiled_regex.search(actual_str) is not None
+            return base_result if cond.expected_truth else (not base_result)
 
         base_result = self._compare_values(actual, op, rhs)
         return base_result if cond.expected_truth else (not base_result)

@@ -463,9 +463,16 @@ class PostFilterListOperation(ListOperation[T], Generic[T]):
         *,
         predicate: Callable[[T], bool],
         slice_plan: PostFilterSlicePlan,
+        max_concurrency: int | None = None,
     ) -> None:
         """Initialize a post-filter list operation with a local predicate and slice plan."""
-        super().__init__(path=path, params=params, page_size=page_size, parse_func=parse_func)
+        super().__init__(
+            path=path,
+            params=params,
+            page_size=page_size,
+            parse_func=parse_func,
+            max_concurrency=max_concurrency,
+        )
         self._predicate = predicate
         self._slice_plan = slice_plan
 

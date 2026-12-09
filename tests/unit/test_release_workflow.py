@@ -566,18 +566,18 @@ def test_release_please_permissions_and_app_token_scoping(
 def test_release_please_setup_uv_matches_main_workflow(
     release_please_workflow: dict,
 ) -> None:
-    """Verify release-please.yml uses SHA-pinned astral-sh/setup-uv matching main.yml without pip."""
-    main_workflow = yaml.load(
-        MAIN_WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    """Verify release-please.yml uses SHA-pinned astral-sh/setup-uv matching setup-workspace without pip."""
+    action = yaml.load(
+        (ROOT / ".github/actions/setup-workspace/action.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
     )
-    main_uv_steps = [
+    action_uv_steps = [
         step
-        for job in main_workflow["jobs"].values()
-        for step in job.get("steps", [])
+        for step in action["runs"]["steps"]
         if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
-    assert main_uv_steps, "Expected astral-sh/setup-uv in main.yml"
-    expected_setup_uv = main_uv_steps[0]["uses"]
+    assert action_uv_steps, "Expected astral-sh/setup-uv in setup-workspace action.yml"
+    expected_setup_uv = action_uv_steps[0]["uses"]
 
     steps = release_please_workflow["jobs"]["release-please"]["steps"]
     uv_steps = [s for s in steps if str(s.get("uses", "")).startswith("astral-sh/setup-uv@")]
@@ -1012,6 +1012,17 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     release_workflow: dict,
 ) -> None:
     """Verify release.yml omits caches, mirrors main.yml quality/test gates, and fails verify on non-success."""
+    action = yaml.load(
+        (ROOT / ".github/actions/setup-workspace/action.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    action_uv_steps = [
+        step
+        for step in action["runs"]["steps"]
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+    ]
+    assert action_uv_steps and action_uv_steps[0]["with"]["enable-cache"] == "false"
+
     jobs = release_workflow["jobs"]
     for job_id, job in jobs.items():
         for step in job.get("steps", []):
@@ -1019,6 +1030,13 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
             assert not uses.startswith("actions/cache"), (
                 f"release.yml:{job_id} must remain cache-free, found {uses}"
             )
+            if uses == "./.github/actions/setup-workspace":
+                assert step.get("with", {}).get("use-cache") == "false", (
+                    f"release.yml:{job_id} setup-workspace must set use-cache: 'false'"
+                )
+                assert step.get("with", {}).get("save-cache") in (None, "false"), (
+                    f"release.yml:{job_id} setup-workspace must not enable save-cache"
+                )
             if uses.startswith("astral-sh/setup-uv@"):
                 assert step.get("with", {}).get("enable-cache") == "false", (
                     f"release.yml:{job_id} setup-uv must set enable-cache: 'false'"
@@ -1027,18 +1045,16 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     quality_runs = "\n".join(
         s.get("run", "") for s in jobs["verify-quality"]["steps"] if "run" in s
     )
-    for expected_check in (
-        'uvx --from "pre-commit==',
-        'uv run python scripts/audit_dependencies.py --pip-audit-spec "pip-audit==',
-        'uvx --from "semgrep==',
-        'uvx --from "vulture==',
-        'uvx --from "pylint==',
-        "uv run mypy packages examples tests/typing/endpoint_contracts.py",
-        "uv run python -m imednet.models.engine --check",
-        "uv run python -m imednet.models.engine --typecheck",
+    assert "python scripts/run_quality_gates.py --with-pre-commit" in quality_runs
+    for forbidden_token in (
+        "requirements-txt",
+        "--ignore-vuln",
+        "UV_NO_CONFIG",
+        '"pip-audit==',
+        '"semgrep==',
+        '"vulture==',
+        '"pylint==',
     ):
-        assert expected_check in quality_runs, f"Missing {expected_check!r} in verify-quality"
-    for forbidden_token in ("requirements-txt", "--ignore-vuln", "UV_NO_CONFIG"):
         assert forbidden_token not in quality_runs, (
             f"Unexpected {forbidden_token!r} in verify-quality"
         )
@@ -1048,9 +1064,7 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     test_runs = "\n".join(s.get("run", "") for s in verify_test["steps"] if "run" in s)
     assert "sha256sum --check --strict SHA256SUMS" in test_runs
     assert "uv pip install --force-reinstall --no-cache --no-deps" in test_runs
-    assert "IMEDNET_TEST_WHEELS=1" in test_runs
-    assert ".venv/bin/pytest" in test_runs
-    assert "--cov-fail-under=90" in test_runs
+    assert 'python scripts/run_package_tests.py --require-wheels "$PACKAGE"' in test_runs
 
     consumption_runs = "\n".join(
         s.get("run", "") for s in jobs["verify-consumption"]["steps"] if "run" in s

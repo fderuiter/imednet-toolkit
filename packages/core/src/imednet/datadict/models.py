@@ -4,12 +4,49 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from .normalize import to_camel_case
+
+_DATADICT_CACHE_LOCK = threading.RLock()
+
+
+def _freeze_signature_value(value: Any) -> Any:
+    """Convert nested containers into lightweight structural tuples for cache guards."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        if not value:
+            return ()
+        return tuple((k, _freeze_signature_value(v)) for k, v in value.items())
+    if isinstance(value, list):
+        if not value:
+            return ()
+        return tuple(_freeze_signature_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_signature_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_signature_value(item) for item in value)
+    return repr(value)
+
+
+def _rule_signature(rule: BusinessLogicRule) -> tuple[Any, ...]:
+    """Return a lightweight structural fingerprint for a BusinessLogicRule."""
+    return (
+        id(rule),
+        rule.id,
+        rule.name,
+        rule.type,
+        rule.status,
+        rule.form,
+        _freeze_signature_value(rule.logic) if rule.logic is not None else None,
+        rule.logicRawXml,
+        _freeze_signature_value(rule.extraAttributes) if rule.extraAttributes else None,
+    )
 
 
 def _coerce_optional_bool(val: Any) -> bool | None:
@@ -406,6 +443,13 @@ class DataDictionary(DictCompatMixin, BaseModel):
         description="Business logic not tied to a single form (Workflow, Query, Approval, Required)",
     )
 
+    _form_index_signature: tuple[tuple[int, str, str | int | None], ...] | None = PrivateAttr(
+        default=None
+    )
+    _forms_by_key: dict[str, Form] = PrivateAttr(default_factory=dict)
+    _form_key_by_id: dict[str, str] = PrivateAttr(default_factory=dict)
+    _compiled_form_plans: dict[str, tuple[Any, Any]] = PrivateAttr(default_factory=dict)
+
     @model_validator(mode="before")
     @classmethod
     def _handle_legacy_or_flexible_init(cls, data: Any) -> Any:
@@ -783,12 +827,57 @@ class DataDictionary(DictCompatMixin, BaseModel):
         res.extend(self.unassignedBusinessLogic)
         return res
 
+    def _ensure_form_indexes(self) -> tuple[dict[str, Form], dict[str, str]]:
+        """Return cached ``(forms_by_key, form_key_by_id)`` rebuilt when ``self.forms`` changes."""
+        sig = tuple((id(form), form.formKey, form.formId) for form in self.forms)
+        with _DATADICT_CACHE_LOCK:
+            if self._form_index_signature == sig:
+                return self._forms_by_key, self._form_key_by_id
+            forms_by_key: dict[str, Form] = {}
+            form_key_by_id: dict[str, str] = {}
+            for form in self.forms:
+                if form.formKey not in forms_by_key:
+                    forms_by_key[form.formKey] = form
+                if form.formId is not None and form.formId != "":
+                    fid_str = str(form.formId).strip()
+                    if fid_str and fid_str not in form_key_by_id:
+                        form_key_by_id[fid_str] = form.formKey
+            self._forms_by_key = forms_by_key
+            self._form_key_by_id = form_key_by_id
+            self._form_index_signature = sig
+            return forms_by_key, form_key_by_id
+
+    def _form_plan_signature(self, form: Form) -> tuple[Any, ...]:
+        """Return a lightweight structural signature guarding compiled plans for ``form``."""
+        form_extra = _freeze_signature_value(form.extraAttributes) if form.extraAttributes else None
+        vars_sig = tuple(
+            (
+                id(var),
+                var.variableName,
+                var.variableType,
+                var.required,
+                var.format,
+                var.precision,
+                var.codeListOid,
+                tuple((ch.choiceValue, ch.choiceText) for ch in var.choices) if var.choices else (),
+                _freeze_signature_value(var.extraAttributes) if var.extraAttributes else None,
+            )
+            for var in form.variables
+        )
+        form_rules_sig = (
+            tuple(_rule_signature(r) for r in form.businessLogic) if form.businessLogic else ()
+        )
+        unassigned_rules_sig = (
+            tuple(_rule_signature(r) for r in self.unassignedBusinessLogic)
+            if self.unassignedBusinessLogic
+            else ()
+        )
+        return (id(form), form.formKey, form_extra, vars_sig, form_rules_sig, unassigned_rules_sig)
+
     def form_for_key(self, form_key: str) -> Form | None:
         """Return the Form model matching ``form_key``, or None if absent."""
-        for form in self.forms:
-            if form.formKey == form_key:
-                return form
-        return None
+        forms_by_key, _ = self._ensure_form_indexes()
+        return forms_by_key.get(form_key)
 
     def variables_for_form(self, form_key: str) -> dict[str, Variable]:
         """Return a mapping of variable names to Variable definitions for ``form_key``."""
@@ -804,12 +893,8 @@ class DataDictionary(DictCompatMixin, BaseModel):
         target_str = str(form_id).strip()
         if not target_str:
             return None
-        for form in self.forms:
-            if form.formId is None or form.formId == "":
-                continue
-            if form.formId == form_id or str(form.formId).strip() == target_str:
-                return form.formKey
-        return None
+        _, form_key_by_id = self._ensure_form_indexes()
+        return form_key_by_id.get(target_str)
 
     def _unassigned_rule_matches_form(
         self,

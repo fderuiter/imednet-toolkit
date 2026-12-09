@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Iterator
+import asyncio
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
@@ -11,6 +12,7 @@ from imednet.core.protocols import AsyncRequesterProtocol, RequesterProtocol
 from imednet.errors.client import PaginationError
 
 MAX_PAGE_SIZE = LARGE_PAGE_SIZE
+DEFAULT_ASYNC_PAGINATION_CONCURRENCY = 4
 
 ClientT = TypeVar("ClientT", RequesterProtocol, AsyncRequesterProtocol)
 
@@ -377,10 +379,73 @@ class Paginator(BasePaginator[RequesterProtocol]):
 
 
 class AsyncPaginator(BasePaginator[AsyncRequesterProtocol]):
-    """Asynchronous variant of :class:`Paginator`."""
+    """Asynchronous variant of :class:`Paginator` with bounded page prefetching."""
 
-    async def _iterate_pages_async(self, state: PaginatorCursorState) -> AsyncIterator[Any]:
-        self._start_page_cursor(state)
+    #: Maximum number of concurrent in-flight page fetches.
+    max_concurrency: int
+
+    def __init__(
+        self,
+        client: AsyncRequesterProtocol,
+        path: str,
+        params: dict[str, Any] | None = None,
+        page_size: int = 100,
+        page_param: str = "page",
+        size_param: str = "size",
+        data_key: str = "data",
+        metadata_key: str = "metadata",
+        max_concurrency: int = DEFAULT_ASYNC_PAGINATION_CONCURRENCY,
+    ) -> None:
+        """Initialize the asynchronous paginator.
+
+        Args:
+            client: Asynchronous requester instance.
+            path: API path for the request.
+            params: Query parameters.
+            page_size: Number of items per page (1 to 500).
+            page_param: Query parameter name for the page index.
+            size_param: Query parameter name for the page size.
+            data_key: Key in the response JSON containing the items list.
+            metadata_key: Key in the response JSON containing pagination metadata.
+            max_concurrency: Maximum concurrent in-flight page requests (>= 1).
+        """
+        super().__init__(
+            client,
+            path,
+            params=params,
+            page_size=page_size,
+            page_param=page_param,
+            size_param=size_param,
+            data_key=data_key,
+            metadata_key=metadata_key,
+        )
+        parsed_concurrency = _parse_int_param("max_concurrency", max_concurrency)
+        if parsed_concurrency < 1:
+            raise ValueError(
+                f"Pagination 'max_concurrency' must be >= 1, got {parsed_concurrency}."
+            )
+        self.max_concurrency = parsed_concurrency
+
+    async def _fetch_page_async(self, page: int) -> Any:
+        """Fetch a single page through the configured async client."""
+        return await self.client.get(self.path, params=self._build_params(page))
+
+    @staticmethod
+    async def _cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
+        """Cancel pending prefetch tasks and drain exceptions from completed ones."""
+        task_list = list(tasks)
+        pending = [task for task in task_list if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in task_list:
+            if task.done() and not task.cancelled():
+                task.exception()
+
+    async def _iterate_pages_sequential_async(
+        self, state: PaginatorCursorState
+    ) -> AsyncIterator[Any]:
         while state.cursor is not None:
             response = await self.client.get(self.path, params=self._get_page_params(state))
             items = self._process_page_response(response.json(), state)
@@ -390,6 +455,110 @@ class AsyncPaginator(BasePaginator[AsyncRequesterProtocol]):
                 yield item
             state.remaining_in_page = 0
         state.mark_exhausted()
+
+    async def _iterate_pages_async(self, state: PaginatorCursorState) -> AsyncIterator[Any]:
+        self._start_page_cursor(state)
+        if self.max_concurrency == 1 or self._explicit_page is not None:
+            async for item in self._iterate_pages_sequential_async(state):
+                yield item
+            return
+
+        if state.cursor is None:
+            state.mark_exhausted()
+            return
+
+        # Fetch page 0 sequentially to discover pagination.totalPages.
+        response0 = await self.client.get(self.path, params=self._get_page_params(state))
+        payload0 = response0.json()
+        items0 = self._process_page_response(payload0, state)
+        total_in_page = len(items0)
+        for idx, item in enumerate(items0):
+            state.remaining_in_page = total_in_page - idx - 1
+            yield item
+        state.remaining_in_page = 0
+
+        if state.cursor is None:
+            state.mark_exhausted()
+            return
+
+        pagination0 = payload0.get("pagination") or {}
+        total_pages = pagination0.get("totalPages")
+        if not isinstance(total_pages, int) or isinstance(total_pages, bool) or total_pages <= 1:
+            state.mark_exhausted()
+            return
+
+        def _compute_last_page(current_page: int, known_total_pages: int) -> int:
+            last = known_total_pages - 1
+            if state.remaining_limit is not None:
+                if state.remaining_limit <= 0:
+                    return current_page - 1
+                pages_needed = (state.remaining_limit + self.page_size - 1) // self.page_size
+                last = min(last, current_page + pages_needed - 1)
+            return last
+
+        next_to_schedule = state.cursor
+        known_total_pages = total_pages
+        last_page = _compute_last_page(next_to_schedule, known_total_pages)
+        in_flight: dict[int, asyncio.Task[Any]] = {}
+
+        def _fill_window() -> None:
+            nonlocal next_to_schedule
+            while next_to_schedule <= last_page and len(in_flight) < self.max_concurrency:
+                page_idx = next_to_schedule
+                in_flight[page_idx] = asyncio.create_task(self._fetch_page_async(page_idx))
+                next_to_schedule += 1
+
+        try:
+            _fill_window()
+            while state.cursor is not None:
+                current_page = state.cursor
+                task = in_flight.pop(current_page, None)
+                if task is None:
+                    if current_page > last_page:
+                        last_page = _compute_last_page(current_page, known_total_pages)
+                        next_to_schedule = max(next_to_schedule, current_page)
+                        _fill_window()
+                        task = in_flight.pop(current_page, None)
+                    if task is None:
+                        response = await self.client.get(
+                            self.path, params=self._get_page_params(state)
+                        )
+                    else:
+                        response = await task
+                else:
+                    response = await task
+
+                payload = response.json()
+                items = self._process_page_response(payload, state)
+
+                if isinstance(payload, dict):
+                    page_pagination = payload.get("pagination")
+                    if isinstance(page_pagination, dict):
+                        updated_total = page_pagination.get("totalPages")
+                        if isinstance(updated_total, int) and not isinstance(updated_total, bool):
+                            known_total_pages = updated_total
+
+                if state.cursor is not None:
+                    last_page = _compute_last_page(state.cursor, known_total_pages)
+                    stale_pages = [p for p in in_flight if p > last_page]
+                    if stale_pages:
+                        await self._cancel_tasks([in_flight.pop(p) for p in stale_pages])
+                    _fill_window()
+                elif in_flight:
+                    await self._cancel_tasks(in_flight.values())
+                    in_flight.clear()
+
+                total_in_page = len(items)
+                for idx, item in enumerate(items):
+                    state.remaining_in_page = total_in_page - idx - 1
+                    yield item
+                state.remaining_in_page = 0
+
+            state.mark_exhausted()
+        finally:
+            if in_flight:
+                await self._cancel_tasks(in_flight.values())
+                in_flight.clear()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         """Return an isolated asynchronous iterator over all items across pages."""

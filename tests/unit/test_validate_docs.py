@@ -484,6 +484,87 @@ def test_generate_api_reference_preserves_existing_docs_on_staging_failure(
         require_sphinx_tools("sphinx-apidoc", "sphinx-build")
 
 
+def test_build_and_stage_wheels_builds_only_browser_wheel_specs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_and_stage_wheels builds only the three BROWSER_WHEEL_SPECS packages."""
+    import scripts.build_docs as build_docs_mod
+
+    for pkg_dir in (
+        "core",
+        "plugins-workflows",
+        "plugins-sinks",
+        "plugins-tui",
+        "providers-airflow",
+    ):
+        (tmp_path / "packages" / pkg_dir).mkdir(parents=True)
+    (tmp_path / "build-constraints.txt").write_text("hatchling==1.33.0\n", encoding="utf-8")
+
+    wheels_dir = tmp_path / "docs" / "_static" / "wheels"
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_subprocess_run(cmd, check=True, cwd=None):
+        recorded_cmds.append(list(cmd))
+        pkg_arg = Path(cmd[-2] if cmd[-1] == "--offline" else cmd[-1]).name
+        dist_map = {
+            "core": "imednet-1.2.0-py3-none-any.whl",
+            "plugins-workflows": "imednet_workflows-1.2.0-py3-none-any.whl",
+            "plugins-sinks": "imednet_plugins_sinks-1.1.0-py3-none-any.whl",
+        }
+        (wheels_dir / dist_map[pkg_arg]).write_bytes(b"wheel")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(build_docs_mod.shutil, "which", lambda _tool: "/usr/bin/uv")
+    monkeypatch.setattr(build_docs_mod.subprocess, "run", _fake_subprocess_run)
+
+    staged = build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
+
+    assert len(recorded_cmds) == len(build_docs_mod.BROWSER_WHEEL_SPECS) == 3
+    for cmd in recorded_cmds:
+        assert "--all-packages" not in cmd
+        assert "--wheel" in cmd
+    built_targets = [Path(cmd[-2]).name for cmd in recorded_cmds]
+    assert built_targets == ["core", "plugins-workflows", "plugins-sinks"]
+    assert [w.name for w in staged] == [
+        "imednet-1.2.0-py3-none-any.whl",
+        "imednet_plugins_sinks-1.1.0-py3-none-any.whl",
+        "imednet_workflows-1.2.0-py3-none-any.whl",
+    ]
+
+
+def test_build_docs_main_honors_skip_linkcheck_and_mypy_cache_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """scripts/build_docs.py forwards --mypy-cache-dir and skips linkcheck with --skip-linkcheck."""
+    import scripts.build_docs as build_docs_mod
+
+    commands: list[list[str]] = []
+
+    monkeypatch.setattr(
+        build_docs_mod, "require_sphinx_tools", lambda *tools: {t: f"/bin/{t}" for t in tools}
+    )
+    monkeypatch.setattr(build_docs_mod, "generate_api_reference", lambda: None)
+    monkeypatch.setattr(build_docs_mod, "generate_adr_index", lambda: None)
+    monkeypatch.setattr(build_docs_mod, "build_and_stage_wheels", list)
+    monkeypatch.setattr(build_docs_mod, "write_wheel_manifest", lambda _dir: Path("manifest.json"))
+    monkeypatch.setattr(
+        build_docs_mod, "run_command", lambda cmd, env=None, check=True: commands.append(list(cmd))
+    )
+
+    build_docs_mod.main(["--skip-linkcheck", "--mypy-cache-dir", ".mypy_cache/docs"])
+    assert any(
+        cmd[-3:] == ["scripts/typecheck_docs.py", "--mypy-cache-dir", ".mypy_cache/docs"]
+        for cmd in commands
+    )
+    assert not any("linkcheck" in cmd for cmd in commands)
+    assert any("doctest" in cmd for cmd in commands)
+    assert any("html" in cmd for cmd in commands)
+
+    commands.clear()
+    build_docs_mod.main(["--mypy-cache-dir", ".mypy_cache/docs"])
+    assert any("linkcheck" in cmd for cmd in commands)
+
+
 def _load_api_reference_ext():
     """Load docs/_ext/api_reference.py directly for isolated helper testing."""
     ext_path = Path(__file__).resolve().parents[2] / "docs" / "_ext" / "api_reference.py"

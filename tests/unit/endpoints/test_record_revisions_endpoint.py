@@ -229,7 +229,7 @@ async def test_record_revisions_post_filter_page_size_chunk_and_iterator_parity(
         assert p0_iter.has_more is False
         assert p0_iter.cursor is None
         sent = dict(route.calls[-1].request.url.params)
-        assert sent["size"] == "100"
+        assert sent["size"] == "500"
         assert sent["page"] == "0"
         assert sent["filter"] == "dateCreated>=2026-01-10T00:00:00Z"
 

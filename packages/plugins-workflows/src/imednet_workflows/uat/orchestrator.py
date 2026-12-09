@@ -6,12 +6,12 @@ import functools
 import inspect
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import NonCallableMock
 
 from pydantic import Field, field_serializer
@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
     from imednet.spi.utils import JobProgressCallback, JobProgressHandler
 
-    from .inspector import StudySnapshot
+    from .inspector import AsyncStudySchemaInspector, StudySchemaInspector, StudySnapshot
 
 
 class UATRunPhase(str, Enum):
@@ -591,42 +591,30 @@ async def _await_step(val: Any) -> Any:
     return await val if inspect.isawaitable(val) else val
 
 
-class UATWorkflow:
-    """End-to-end UAT execution coordinator.
-
-    Composes StudySchemaInspector, UATSpecificationBuilder,
-    SyntheticRecordGenerator, BulkRecordSubmissionWorkflow, and JobPoller
-    into a single pipeline.
-    """
+class _UATWorkflowBase:
+    """Shared lifecycle, specification, generation, and pipeline orchestration for UAT workflows."""
 
     def __init__(
         self,
-        sdk: ImednetFacade,
         *,
         batch_size: int = 100,
         poll_interval: float = 10.0,
         poll_timeout: float = 600.0,
         seed: int | None = None,
         data_dictionary: DataDictionary | None = None,
-        on_progress: JobProgressCallback | None = None,
         on_phase_change: Callable[[UATWorkflowState], None] | None = None,
     ) -> None:
-        """Initialize the UAT workflow orchestrator."""
+        """Initialize shared UAT workflow configuration and per-run execution context."""
         from .generator import SyntheticRecordGenerator
-        from .inspector import StudySchemaInspector
 
-        self._sdk = sdk
         self._seed = seed
         self._data_dictionary = data_dictionary
-        self._inspector = StudySchemaInspector(sdk)
         self._builder = UATSpecificationBuilder(data_dictionary=data_dictionary)
         self._generator = SyntheticRecordGenerator(seed=seed, data_dictionary=data_dictionary)
 
-        # Config for per-run initialization of sync components
         self._batch_size = batch_size
         self._poll_interval = poll_interval
         self._poll_timeout = poll_timeout
-        self._on_progress = on_progress
         self._on_phase_change = on_phase_change
 
         self._submitter: Any | None = None
@@ -690,14 +678,37 @@ class UATWorkflow:
         self._latest_context = _UATExecutionContext()
 
     def _create_submitter(self) -> Any:
-        from .submission import BulkRecordSubmissionWorkflow
+        raise NotImplementedError
 
-        return BulkRecordSubmissionWorkflow(
-            self._sdk,
-            batch_size=self._batch_size,
-            registration_timeout=self._poll_timeout,
-            registration_poll_interval=self._poll_interval,
-        )
+    def _create_poller(self) -> Any:
+        raise NotImplementedError
+
+    def _resolve_submitter(self) -> Any:
+        active = self._active_context.get()
+        if self._submitter is not None:
+            return self._submitter
+        if active is not None and active.submitter is not None:
+            return active.submitter
+        return self._create_submitter()
+
+    def inspect(self, study_key: str) -> Any:
+        """Fetch study metadata via the configured schema inspector."""
+        raise NotImplementedError
+
+    def submit(
+        self,
+        study_key: str,
+        record_sets: list[GeneratedRecordSet],
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+    ) -> SubmissionResult | Awaitable[SubmissionResult]:
+        """Execute the two-phase bulk submission."""
+        raise NotImplementedError
+
+    def monitor(self, study_key: str, submission_result: SubmissionResult) -> Any:
+        """Poll all resulting jobs to completion."""
+        raise NotImplementedError
 
     @staticmethod
     def _scrub_workflow_error(message: str, *, study_key: str | None = None) -> str:
@@ -711,44 +722,6 @@ class UATWorkflow:
                 reg = None
         return redact_sensitive_text(
             sanitize_diagnostic_text(redact_sensitive_text(message), registry=reg)
-        )
-
-    def _create_poller(self) -> Any:
-        from imednet.spi.utils import JobPoller
-
-        fetch_fn = resolve_sdk_result_fetcher(self._sdk)
-        if callable(fetch_fn) and not is_unconfigured_mock_method(fetch_fn):
-            return JobPoller(get_job=self._sdk.get_job, fetch_result=fetch_fn)
-        return JobPoller(get_job=self._sdk.get_job)
-
-    def run(
-        self,
-        study_key: str,
-        *,
-        spec: UATSpecification | None = None,
-        subject_count: int | None = None,
-        site_name: str | None = None,
-        enabled_form_keys: list[str] | None = None,
-        email_notify: bool | str | None = None,
-        data_dictionary: DataDictionary | None = None,
-        schema: ValidationSchemaProtocol | None = None,
-        seed: int | None = None,
-        dry_run: bool = False,
-    ) -> UATRunResult:
-        """Execute the full UAT pipeline synchronously."""
-        return run_sync_over_async(
-            lambda: self._run_async(
-                study_key,
-                spec=spec,
-                subject_count=subject_count,
-                site_name=site_name,
-                enabled_form_keys=enabled_form_keys,
-                email_notify=email_notify,
-                data_dictionary=data_dictionary,
-                schema=schema,
-                seed=seed,
-                dry_run=dry_run,
-            )
         )
 
     async def _run_async(
@@ -1136,10 +1109,6 @@ class UATWorkflow:
             cache.populate(snapshot_vars, study_key=study_key)
         return cache
 
-    def inspect(self, study_key: str) -> Any:
-        """Fetch study metadata via StudySchemaInspector."""
-        return self._inspector.inspect(study_key)
-
     def build_spec(self, snapshot: Any, **kwargs: Any) -> UATSpecification:
         """Auto-generate a UATSpecification from the StudySnapshot."""
         return self._builder.build(snapshot, **kwargs)
@@ -1169,6 +1138,94 @@ class UATWorkflow:
             return gen.generate(spec, snapshot, **gen_kwargs)
         return self._generator.generate(spec, snapshot, **gen_kwargs)
 
+
+class UATWorkflow(_UATWorkflowBase):
+    """End-to-end UAT execution coordinator.
+
+    Composes StudySchemaInspector, UATSpecificationBuilder,
+    SyntheticRecordGenerator, BulkRecordSubmissionWorkflow, and JobPoller
+    into a single pipeline.
+    """
+
+    def __init__(
+        self,
+        sdk: ImednetFacade,
+        *,
+        batch_size: int = 100,
+        poll_interval: float = 10.0,
+        poll_timeout: float = 600.0,
+        seed: int | None = None,
+        data_dictionary: DataDictionary | None = None,
+        on_progress: JobProgressCallback | None = None,
+        on_phase_change: Callable[[UATWorkflowState], None] | None = None,
+    ) -> None:
+        """Initialize the UAT workflow orchestrator."""
+        from .inspector import StudySchemaInspector
+
+        super().__init__(
+            batch_size=batch_size,
+            poll_interval=poll_interval,
+            poll_timeout=poll_timeout,
+            seed=seed,
+            data_dictionary=data_dictionary,
+            on_phase_change=on_phase_change,
+        )
+        self._sdk: ImednetFacade = sdk
+        self._inspector: StudySchemaInspector = StudySchemaInspector(sdk)
+        self._on_progress: JobProgressCallback | None = on_progress
+
+    def _create_submitter(self) -> Any:
+        from .submission import BulkRecordSubmissionWorkflow
+
+        return BulkRecordSubmissionWorkflow(
+            self._sdk,
+            batch_size=self._batch_size,
+            registration_timeout=self._poll_timeout,
+            registration_poll_interval=self._poll_interval,
+        )
+
+    def _create_poller(self) -> Any:
+        from imednet.spi.utils import JobPoller
+
+        fetch_fn = resolve_sdk_result_fetcher(self._sdk)
+        if callable(fetch_fn) and not is_unconfigured_mock_method(fetch_fn):
+            return JobPoller(get_job=self._sdk.get_job, fetch_result=fetch_fn)
+        return JobPoller(get_job=self._sdk.get_job)
+
+    def run(
+        self,
+        study_key: str,
+        *,
+        spec: UATSpecification | None = None,
+        subject_count: int | None = None,
+        site_name: str | None = None,
+        enabled_form_keys: list[str] | None = None,
+        email_notify: bool | str | None = None,
+        data_dictionary: DataDictionary | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        seed: int | None = None,
+        dry_run: bool = False,
+    ) -> UATRunResult:
+        """Execute the full UAT pipeline synchronously."""
+        return run_sync_over_async(
+            lambda: self._run_async(
+                study_key,
+                spec=spec,
+                subject_count=subject_count,
+                site_name=site_name,
+                enabled_form_keys=enabled_form_keys,
+                email_notify=email_notify,
+                data_dictionary=data_dictionary,
+                schema=schema,
+                seed=seed,
+                dry_run=dry_run,
+            )
+        )
+
+    def inspect(self, study_key: str) -> Any:
+        """Fetch study metadata via StudySchemaInspector."""
+        return self._inspector.inspect(study_key)
+
     def submit(
         self,
         study_key: str,
@@ -1178,25 +1235,22 @@ class UATWorkflow:
         schema: ValidationSchemaProtocol | None = None,
     ) -> SubmissionResult:
         """Execute the two-phase bulk submission."""
-        active = self._active_context.get()
-        submitter = (
-            self._submitter
-            if self._submitter is not None
-            else (
-                active.submitter
-                if active is not None and active.submitter is not None
-                else self._create_submitter()
-            )
-        )
+        submitter = self._resolve_submitter()
         active_dd = schema if schema is not None else self._data_dictionary
         if active_dd is not None:
-            return submitter.submit(  # type: ignore[no-any-return]
-                study_key,
-                record_sets,
-                email_notify=email_notify,
-                schema=active_dd,
+            return cast(
+                "SubmissionResult",
+                submitter.submit(
+                    study_key,
+                    record_sets,
+                    email_notify=email_notify,
+                    schema=active_dd,
+                ),
             )
-        return submitter.submit(study_key, record_sets, email_notify=email_notify)  # type: ignore[no-any-return]
+        return cast(
+            "SubmissionResult",
+            submitter.submit(study_key, record_sets, email_notify=email_notify),
+        )
 
     def monitor(self, study_key: str, submission_result: SubmissionResult) -> Any:
         """Poll all resulting jobs to completion via facade poll_jobs (or JobPoller fallback)."""
@@ -1243,11 +1297,10 @@ class UATWorkflow:
         )
 
 
-class AsyncUATWorkflow(UATWorkflow):
+class AsyncUATWorkflow(_UATWorkflowBase):
     """Asynchronous end-to-end UAT execution coordinator."""
 
     supports_async = True
-    _sdk: AsyncImednetFacade  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -1265,16 +1318,16 @@ class AsyncUATWorkflow(UATWorkflow):
         from .inspector import AsyncStudySchemaInspector
 
         super().__init__(
-            sdk,  # type: ignore[arg-type]
             batch_size=batch_size,
             poll_interval=poll_interval,
             poll_timeout=poll_timeout,
             seed=seed,
             data_dictionary=data_dictionary,
-            on_progress=on_progress,  # type: ignore[arg-type]
             on_phase_change=on_phase_change,
         )
-        self._inspector = AsyncStudySchemaInspector(sdk)  # type: ignore[assignment]
+        self._sdk: AsyncImednetFacade = sdk
+        self._inspector: AsyncStudySchemaInspector = AsyncStudySchemaInspector(sdk)
+        self._on_progress: JobProgressHandler | None = on_progress
 
     def _create_submitter(self) -> Any:
         from .submission import AsyncBulkRecordSubmissionWorkflow
@@ -1299,7 +1352,7 @@ class AsyncUATWorkflow(UATWorkflow):
             get_job=functools.partial(call_async_facade_method, self._sdk, "get_job")
         )
 
-    async def run(  # type: ignore[override]
+    async def run(
         self,
         study_key: str,
         *,
@@ -1331,7 +1384,7 @@ class AsyncUATWorkflow(UATWorkflow):
         """Asynchronously fetch study metadata via AsyncStudySchemaInspector."""
         return await _await_step(self._inspector.inspect(study_key))
 
-    async def submit(  # type: ignore[override]
+    async def submit(
         self,
         study_key: str,
         record_sets: list[GeneratedRecordSet],
@@ -1340,16 +1393,7 @@ class AsyncUATWorkflow(UATWorkflow):
         schema: ValidationSchemaProtocol | None = None,
     ) -> SubmissionResult:
         """Asynchronously execute the two-phase bulk submission."""
-        active = self._active_context.get()
-        submitter = (
-            self._submitter
-            if self._submitter is not None
-            else (
-                active.submitter
-                if active is not None and active.submitter is not None
-                else self._create_submitter()
-            )
-        )
+        submitter = self._resolve_submitter()
         active_dd = schema if schema is not None else self._data_dictionary
         if active_dd is not None:
             res = submitter.submit(
@@ -1357,7 +1401,7 @@ class AsyncUATWorkflow(UATWorkflow):
             )
         else:
             res = submitter.submit(study_key, record_sets, email_notify=email_notify)
-        return await _await_step(res)  # type: ignore[no-any-return]
+        return cast("SubmissionResult", await _await_step(res))
 
     async def monitor(self, study_key: str, submission_result: SubmissionResult) -> Any:
         """Asynchronously poll all resulting jobs to completion."""

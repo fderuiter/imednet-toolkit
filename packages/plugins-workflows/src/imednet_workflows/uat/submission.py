@@ -5,8 +5,9 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -351,12 +352,14 @@ async def _await_if_needed(val: Any) -> Any:
     return await val if inspect.isawaitable(val) else val
 
 
-class _PreloadedSdkShim:
-    def __init__(self, subjects: list[Any] | None, records: list[Any] | None) -> None:
-        if subjects is not None:
-            self.get_subjects = lambda *_a, **_kw: subjects
-        if records is not None:
-            self.get_records = lambda *_a, **_kw: records
+@dataclass
+class _BulkSubmissionExecutionContext:
+    """Isolated per-call state for a single bulk submission execution."""
+
+    phase: SubmissionPhase = SubmissionPhase.PENDING
+    initial_subjects_snapshot: _PreExistingSubjectsSnapshot | None = None
+    ordered_existing_uat_keys: list[str] = field(default_factory=list)
+    existing_uat_subjects: list[tuple[str, Any]] = field(default_factory=list)
 
 
 def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
@@ -370,31 +373,12 @@ def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     )
 
 
-class BulkRecordSubmissionWorkflow:
-    """Two-phase bulk record submission for UAT scenarios.
-
-    Phase 1: Submit all RegisterSubjectRequest payloads and await job completion.
-    Phase 2: Submit all UpdateScheduledRecordRequest and CreateNewRecordRequest payloads.
-
-    Parameters
-    ----------
-    sdk : ImednetFacade
-        Initialized synchronous SDK instance.
-    batch_size : int
-        Maximum number of records per API call. Default: 100.
-    await_registration : bool
-        If True, block until all Phase 1 jobs reach terminal state before
-        submitting Phase 2 records. Default: True.
-    registration_timeout : float
-        Seconds to wait for Phase 1 jobs. Default: 600.
-    skip_existing_subjects : bool
-        If True, query the API for existing UAT-tagged subjects and skip
-        registration for any that already exist. Default: True.
-    """
+class _BulkRecordSubmissionBase:
+    """Shared lifecycle, chunking, subject correlation, and orchestration for bulk submission."""
 
     def __init__(
         self,
-        sdk: ImednetFacade,
+        *,
         batch_size: int = DEFAULT_BATCH_CHUNK_SIZE,
         await_registration: bool = True,
         registration_timeout: float = 600.0,
@@ -402,59 +386,127 @@ class BulkRecordSubmissionWorkflow:
         registration_poll_interval: float | None = None,
         resolve_results: bool = True,
     ) -> None:
-        """Initialize the workflow."""
-        self.sdk = sdk
+        """Initialize shared bulk submission configuration and per-call execution state."""
         self.batch_size = batch_size
         self.await_registration = await_registration
         self.registration_timeout = registration_timeout
         self.skip_existing_subjects = skip_existing_subjects
         self.registration_poll_interval = registration_poll_interval
         self.resolve_results = resolve_results
-        self._phase: SubmissionPhase = SubmissionPhase.PENDING
-        self._initial_subjects_snapshot: _PreExistingSubjectsSnapshot | None = None
-        self._ordered_existing_uat_keys: list[str] = []
-        self._existing_uat_subjects: list[tuple[str, Any]] = []
+        self._latest_context = _BulkSubmissionExecutionContext()
+        self._active_context: ContextVar[_BulkSubmissionExecutionContext | None] = ContextVar(
+            f"bulk_submission_context_{id(self)}",
+            default=None,
+        )
+
+    def _current_context(self) -> _BulkSubmissionExecutionContext:
+        """Return the active run context when executing ``submit()``, else the latest context."""
+        active = self._active_context.get()
+        return active if active is not None else self._latest_context
 
     @property
     def phase(self) -> SubmissionPhase:
         """Return the current lifecycle phase of the submission workflow."""
-        return self._phase
+        return self._current_context().phase
+
+    @property
+    def _initial_subjects_snapshot(self) -> _PreExistingSubjectsSnapshot | None:
+        return self._current_context().initial_subjects_snapshot
+
+    @_initial_subjects_snapshot.setter
+    def _initial_subjects_snapshot(self, value: _PreExistingSubjectsSnapshot | None) -> None:
+        self._current_context().initial_subjects_snapshot = value
+
+    @property
+    def _ordered_existing_uat_keys(self) -> list[str]:
+        return self._current_context().ordered_existing_uat_keys
+
+    @_ordered_existing_uat_keys.setter
+    def _ordered_existing_uat_keys(self, value: list[str]) -> None:
+        self._current_context().ordered_existing_uat_keys = value
+
+    @property
+    def _existing_uat_subjects(self) -> list[tuple[str, Any]]:
+        return self._current_context().existing_uat_subjects
+
+    @_existing_uat_subjects.setter
+    def _existing_uat_subjects(self, value: list[tuple[str, Any]]) -> None:
+        self._current_context().existing_uat_subjects = value
 
     def transition_to(self, target: SubmissionPhase | str) -> SubmissionPhase:
         """Transition the submission workflow to an approved target phase."""
+        ctx = self._current_context()
         target_phase = normalize_submission_phase(target)
-        validate_submission_transition(self._phase, target_phase)
-        self._phase = target_phase
-        return self._phase
+        validate_submission_transition(ctx.phase, target_phase)
+        ctx.phase = target_phase
+        return ctx.phase
 
     def reset(self) -> None:
         """Reset the submission workflow phase back to ``PENDING``."""
-        self._phase = SubmissionPhase.PENDING
-        self._initial_subjects_snapshot = None
-        self._ordered_existing_uat_keys = []
-        self._existing_uat_subjects = []
+        self._latest_context = _BulkSubmissionExecutionContext()
 
-    def submit(
+    def _submit_batch(
         self,
         study_key: str,
-        record_sets: list[GeneratedRecordSet],
-        *,
-        email_notify: bool | str | None = None,
-        keyword_tag: str = "UAT",
+        payloads: list[dict[str, Any]],
+        phase: Literal["registration", "data"] | SubmissionPhase,
+        form_key: str | None,
+        form_name: str | None,
+        email_notify: bool | str | None,
         schema: ValidationSchemaProtocol | None = None,
+    ) -> BatchSubmission | Awaitable[BatchSubmission]:
+        raise NotImplementedError
+
+    def _poll_registration_batches(
+        self,
+        study_key: str,
+        batch_ids: list[str],
+        *,
         resolve_results: bool | None = None,
-    ) -> SubmissionResult:
-        """Execute the two-phase submission synchronously."""
-        return run_sync_over_async(
-            lambda: self._execute_submit_async(
-                study_key,
-                record_sets,
-                email_notify=email_notify,
-                keyword_tag=keyword_tag,
-                schema=schema,
-                resolve_results=resolve_results,
-            )
-        )
+    ) -> JobPollSummary | Awaitable[JobPollSummary]:
+        raise NotImplementedError
+
+    def _poll_and_validate_registration_batches(
+        self,
+        study_key: str,
+        batches: list[BatchSubmission],
+        *,
+        resolve_results: bool | None = None,
+    ) -> JobPollSummary | None | Awaitable[JobPollSummary | None]:
+        raise NotImplementedError
+
+    def _snapshot_existing_subjects(
+        self, study_key: str
+    ) -> _PreExistingSubjectsSnapshot | Awaitable[_PreExistingSubjectsSnapshot]:
+        raise NotImplementedError
+
+    def _requires_phase2_correlation(
+        self,
+        data_sets: list[GeneratedRecordSet],
+        summary: JobPollSummary | None,
+    ) -> bool:
+        raise NotImplementedError
+
+    def _correlate_enrolled_subjects(
+        self,
+        *,
+        study_key: str,
+        batch_item_groups: list[tuple[BatchSubmission, list[_SubmittedRegistrationItem]]],
+        summary: JobPollSummary | None,
+        pre_existing: _PreExistingSubjectsSnapshot,
+        allow_record_lookup: bool,
+    ) -> tuple[list[str] | None, str | None] | Awaitable[tuple[list[str] | None, str | None]]:
+        raise NotImplementedError
+
+    def _find_existing_uat_subjects(
+        self,
+        study_key: str,
+        keyword_tag: str,
+        *,
+        site_name: str | None = None,
+        site_id: int | None = None,
+    ) -> set[str] | Awaitable[set[str]]:
+        raise NotImplementedError
 
     async def _execute_submit_async(
         self,
@@ -471,7 +523,7 @@ class BulkRecordSubmissionWorkflow:
         Returns a SubmissionResult with all jobs and metadata.
         Raises BulkSubmissionError if Phase 1 jobs fail and Phase 2 depends on them.
         """
-        validate_submission_transition(self._phase, SubmissionPhase.REGISTRATION)
+        validate_submission_transition(self._current_context().phase, SubmissionPhase.REGISTRATION)
 
         result = SubmissionResult(
             study_key=study_key,
@@ -483,253 +535,264 @@ class BulkRecordSubmissionWorkflow:
         ]
         data_sets = [rs for rs in record_sets if rs.test_type != RecordTestType.REGISTER_SUBJECT]
 
-        self._initial_subjects_snapshot = None
-        self._ordered_existing_uat_keys = []
-        self._existing_uat_subjects = []
+        ctx = _BulkSubmissionExecutionContext()
+        token = self._active_context.set(ctx)
         existing_subjects: set[str] = set()
 
         try:
-            ordered_existing_pairs: list[tuple[str, Any]] = []
-            if self.skip_existing_subjects:
-                existing_subjects = await _await_if_needed(
-                    self._find_existing_uat_subjects(study_key, keyword_tag)
+            try:
+                ordered_existing_pairs: list[tuple[str, Any]] = []
+                if self.skip_existing_subjects:
+                    existing_subjects = await _await_if_needed(
+                        self._find_existing_uat_subjects(study_key, keyword_tag)
+                    )
+                    if ctx.existing_uat_subjects:
+                        ordered_existing_pairs = [
+                            (k, subj)
+                            for k, subj in ctx.existing_uat_subjects
+                            if k in existing_subjects
+                        ]
+                    else:
+                        ordered_keys = [
+                            k for k in ctx.ordered_existing_uat_keys if k in existing_subjects
+                        ]
+                        if len(ordered_keys) < len(existing_subjects):
+                            seen_ord = set(ordered_keys)
+                            ordered_keys.extend(
+                                sorted(k for k in existing_subjects if k not in seen_ord)
+                            )
+                        ordered_existing_pairs = [(k, {"subjectKey": k}) for k in ordered_keys]
+
+                pre_existing = _PreExistingSubjectsSnapshot(
+                    subject_keys=set(existing_subjects),
+                    subject_ids=set(),
+                    subject_oids=set(),
                 )
-                if self._existing_uat_subjects:
-                    ordered_existing_pairs = [
-                        (k, subj)
-                        for k, subj in self._existing_uat_subjects
-                        if k in existing_subjects
-                    ]
-                else:
-                    ordered_keys = [
-                        k for k in self._ordered_existing_uat_keys if k in existing_subjects
-                    ]
-                    if len(ordered_keys) < len(existing_subjects):
-                        seen_ord = set(ordered_keys)
-                        ordered_keys.extend(
-                            sorted(k for k in existing_subjects if k not in seen_ord)
+                if ctx.initial_subjects_snapshot is not None:
+                    pre_existing.subject_keys.update(ctx.initial_subjects_snapshot.subject_keys)
+                    pre_existing.subject_ids.update(ctx.initial_subjects_snapshot.subject_ids)
+                    pre_existing.subject_oids.update(ctx.initial_subjects_snapshot.subject_oids)
+                elif registration_sets and data_sets:
+                    snap = await _await_if_needed(self._snapshot_existing_subjects(study_key))
+                    pre_existing.subject_keys.update(snap.subject_keys)
+                    pre_existing.subject_ids.update(snap.subject_ids)
+                    pre_existing.subject_oids.update(snap.subject_oids)
+
+                reused_key_map: dict[str, str] = {}
+                if registration_sets and ordered_existing_pairs:
+                    placeholder_order: list[str] = []
+                    placeholder_sites: dict[str, list[tuple[str | None, int | None]]] = {}
+                    for rs in registration_sets:
+                        for i, payload in enumerate(rs.payloads):
+                            sk = rs.subject_keys[i] if i < len(rs.subject_keys) else None
+                            if not isinstance(sk, str) or not sk:
+                                continue
+                            if sk not in placeholder_sites:
+                                placeholder_order.append(sk)
+                                placeholder_sites[sk] = []
+                            p_site_name = _clean_str(
+                                _get_attr_or_key(payload, "siteName", "site_name")
+                            )
+                            p_site_id = _clean_int(_get_attr_or_key(payload, "siteId", "site_id"))
+                            placeholder_sites[sk].append((p_site_name, p_site_id))
+
+                    def _candidate_fits_placeholder(cand_subj: Any, ph_key: str) -> bool:
+                        return all(
+                            subject_matches_site(cand_subj, site_name=s_name, site_id=s_id)
+                            for s_name, s_id in placeholder_sites.get(ph_key, [])
                         )
-                    ordered_existing_pairs = [(k, {"subjectKey": k}) for k in ordered_keys]
 
-            pre_existing = _PreExistingSubjectsSnapshot(
-                subject_keys=set(existing_subjects),
-                subject_ids=set(),
-                subject_oids=set(),
-            )
-            if self._initial_subjects_snapshot is not None:
-                pre_existing.subject_keys.update(self._initial_subjects_snapshot.subject_keys)
-                pre_existing.subject_ids.update(self._initial_subjects_snapshot.subject_ids)
-                pre_existing.subject_oids.update(self._initial_subjects_snapshot.subject_oids)
-            elif registration_sets and data_sets:
-                snap = await _await_if_needed(self._snapshot_existing_subjects(study_key))
-                pre_existing.subject_keys.update(snap.subject_keys)
-                pre_existing.subject_ids.update(snap.subject_ids)
-                pre_existing.subject_oids.update(snap.subject_oids)
-
-            reused_key_map: dict[str, str] = {}
-            if registration_sets and ordered_existing_pairs:
-                placeholder_order: list[str] = []
-                placeholder_sites: dict[str, list[tuple[str | None, int | None]]] = {}
-                for rs in registration_sets:
-                    for i, payload in enumerate(rs.payloads):
-                        sk = rs.subject_keys[i] if i < len(rs.subject_keys) else None
-                        if not isinstance(sk, str) or not sk:
+                    remaining_pairs = list(ordered_existing_pairs)
+                    for ph in placeholder_order:
+                        for idx_cand, (cand_key, cand_subj) in enumerate(remaining_pairs):
+                            if cand_key == ph and _candidate_fits_placeholder(cand_subj, ph):
+                                reused_key_map[ph] = cand_key
+                                remaining_pairs.pop(idx_cand)
+                                break
+                    for ph in placeholder_order:
+                        if ph in reused_key_map:
                             continue
-                        if sk not in placeholder_sites:
-                            placeholder_order.append(sk)
-                            placeholder_sites[sk] = []
-                        p_site_name = _clean_str(_get_attr_or_key(payload, "siteName", "site_name"))
-                        p_site_id = _clean_int(_get_attr_or_key(payload, "siteId", "site_id"))
-                        placeholder_sites[sk].append((p_site_name, p_site_id))
+                        for idx_cand, (cand_key, cand_subj) in enumerate(remaining_pairs):
+                            if _candidate_fits_placeholder(cand_subj, ph):
+                                reused_key_map[ph] = cand_key
+                                remaining_pairs.pop(idx_cand)
+                                break
 
-                def _candidate_fits_placeholder(cand_subj: Any, ph_key: str) -> bool:
-                    return all(
-                        subject_matches_site(cand_subj, site_name=s_name, site_id=s_id)
-                        for s_name, s_id in placeholder_sites.get(ph_key, [])
-                    )
+                submitted_placeholders: list[str | None] = []
+                skipped_placeholders: set[str] = set()
+                batch_item_groups: list[
+                    tuple[BatchSubmission, list[_SubmittedRegistrationItem]]
+                ] = []
 
-                remaining_pairs = list(ordered_existing_pairs)
-                for ph in placeholder_order:
-                    for idx_cand, (cand_key, cand_subj) in enumerate(remaining_pairs):
-                        if cand_key == ph and _candidate_fits_placeholder(cand_subj, ph):
-                            reused_key_map[ph] = cand_key
-                            remaining_pairs.pop(idx_cand)
-                            break
-                for ph in placeholder_order:
-                    if ph in reused_key_map:
-                        continue
-                    for idx_cand, (cand_key, cand_subj) in enumerate(remaining_pairs):
-                        if _candidate_fits_placeholder(cand_subj, ph):
-                            reused_key_map[ph] = cand_key
-                            remaining_pairs.pop(idx_cand)
-                            break
-
-            submitted_placeholders: list[str | None] = []
-            skipped_placeholders: set[str] = set()
-            batch_item_groups: list[tuple[BatchSubmission, list[_SubmittedRegistrationItem]]] = []
-
-            # Phase 1: Registration
-            self.transition_to(SubmissionPhase.REGISTRATION)
-            for rs in registration_sets:
-                filtered_payloads: list[dict[str, Any]] = []
-                filtered_items: list[_SubmittedRegistrationItem] = []
-                for i, payload in enumerate(rs.payloads):
-                    subj_key = rs.subject_keys[i] if i < len(rs.subject_keys) else None
-                    if subj_key and subj_key in reused_key_map:
-                        logger.info(
-                            "Skipping registration for placeholder %s (reusing UAT subject %s)",
-                            subj_key,
-                            reused_key_map[subj_key],
+                # Phase 1: Registration
+                self.transition_to(SubmissionPhase.REGISTRATION)
+                for rs in registration_sets:
+                    filtered_payloads: list[dict[str, Any]] = []
+                    filtered_items: list[_SubmittedRegistrationItem] = []
+                    for i, payload in enumerate(rs.payloads):
+                        subj_key = rs.subject_keys[i] if i < len(rs.subject_keys) else None
+                        if subj_key and subj_key in reused_key_map:
+                            logger.info(
+                                "Skipping registration for placeholder %s (reusing UAT subject %s)",
+                                subj_key,
+                                reused_key_map[subj_key],
+                            )
+                            skipped_placeholders.add(subj_key)
+                            continue
+                        clean_payload = dict(payload)
+                        clean_payload.pop("subjectKey", None)
+                        clean_payload.pop("subject_key", None)
+                        raw_data = (
+                            clean_payload.get("data")
+                            if "data" in clean_payload
+                            else clean_payload.get("recordData")
                         )
-                        skipped_placeholders.add(subj_key)
+                        item = _SubmittedRegistrationItem(
+                            placeholder_key=subj_key,
+                            form_key=str(
+                                clean_payload.get("formKey")
+                                or clean_payload.get("form_key")
+                                or rs.form_key
+                                or ""
+                            ),
+                            site_name=_clean_str(
+                                _get_attr_or_key(clean_payload, "siteName", "site_name")
+                            ),
+                            site_id=_clean_int(
+                                _get_attr_or_key(clean_payload, "siteId", "site_id")
+                            ),
+                            subject_oid=_clean_str(
+                                _get_attr_or_key(clean_payload, "subjectOid", "subject_oid")
+                            ),
+                            data=dict(raw_data) if isinstance(raw_data, dict) else {},
+                        )
+                        filtered_payloads.append(clean_payload)
+                        filtered_items.append(item)
+                        submitted_placeholders.append(subj_key)
+
+                    if not filtered_payloads:
+                        result.skipped_forms.append(rs.form_key)
                         continue
-                    clean_payload = dict(payload)
-                    clean_payload.pop("subjectKey", None)
-                    clean_payload.pop("subject_key", None)
-                    raw_data = (
-                        clean_payload.get("data")
-                        if "data" in clean_payload
-                        else clean_payload.get("recordData")
-                    )
-                    item = _SubmittedRegistrationItem(
-                        placeholder_key=subj_key,
-                        form_key=str(
-                            clean_payload.get("formKey")
-                            or clean_payload.get("form_key")
-                            or rs.form_key
-                            or ""
-                        ),
-                        site_name=_clean_str(
-                            _get_attr_or_key(clean_payload, "siteName", "site_name")
-                        ),
-                        site_id=_clean_int(_get_attr_or_key(clean_payload, "siteId", "site_id")),
-                        subject_oid=_clean_str(
-                            _get_attr_or_key(clean_payload, "subjectOid", "subject_oid")
-                        ),
-                        data=dict(raw_data) if isinstance(raw_data, dict) else {},
-                    )
-                    filtered_payloads.append(clean_payload)
-                    filtered_items.append(item)
-                    submitted_placeholders.append(subj_key)
 
-                if not filtered_payloads:
-                    result.skipped_forms.append(rs.form_key)
-                    continue
+                    offset = 0
+                    for chunk in self._chunk_payloads(filtered_payloads):
+                        chunk_items = filtered_items[offset : offset + len(chunk)]
+                        offset += len(chunk)
+                        batch = await _await_if_needed(
+                            self._submit_batch(
+                                study_key,
+                                chunk,
+                                phase="registration",
+                                form_key=rs.form_key,
+                                form_name=rs.form_name,
+                                email_notify=email_notify,
+                                schema=schema,
+                            )
+                        )
+                        for item in chunk_items:
+                            item.batch_id = batch.job.batch_id
+                        result.registration_batches.append(batch)
+                        batch_item_groups.append((batch, chunk_items))
 
-                offset = 0
-                for chunk in self._chunk_payloads(filtered_payloads):
-                    chunk_items = filtered_items[offset : offset + len(chunk)]
-                    offset += len(chunk)
-                    batch = await _await_if_needed(
-                        self._submit_batch(
+                # Determine transition from registration phase
+                poll_summary: JobPollSummary | None = None
+                if self.await_registration and result.registration_batches:
+                    self.transition_to(SubmissionPhase.AWAITING_REGISTRATION)
+                    poll_call = (
+                        self._poll_and_validate_registration_batches(
+                            study_key, result.registration_batches
+                        )
+                        if resolve_results is None
+                        else self._poll_and_validate_registration_batches(
                             study_key,
-                            chunk,
-                            phase="registration",
-                            form_key=rs.form_key,
-                            form_name=rs.form_name,
-                            email_notify=email_notify,
-                            schema=schema,
+                            result.registration_batches,
+                            resolve_results=resolve_results,
                         )
                     )
-                    for item in chunk_items:
-                        item.batch_id = batch.job.batch_id
-                    result.registration_batches.append(batch)
-                    batch_item_groups.append((batch, chunk_items))
-
-            # Determine transition from registration phase
-            poll_summary: JobPollSummary | None = None
-            if self.await_registration and result.registration_batches:
-                self.transition_to(SubmissionPhase.AWAITING_REGISTRATION)
-                poll_call = (
-                    self._poll_and_validate_registration_batches(
-                        study_key, result.registration_batches
-                    )
-                    if resolve_results is None
-                    else self._poll_and_validate_registration_batches(
-                        study_key,
-                        result.registration_batches,
-                        resolve_results=resolve_results,
-                    )
-                )
-                poll_summary = await _await_if_needed(poll_call)
-                if batch_item_groups:
-                    must_correlate = self._requires_phase2_correlation(data_sets, poll_summary)
-                    enrolled_keys, correlation_error = await _await_if_needed(
-                        self._correlate_enrolled_subjects(
-                            study_key=study_key,
-                            batch_item_groups=batch_item_groups,
-                            summary=poll_summary,
-                            pre_existing=pre_existing,
-                            allow_record_lookup=bool(data_sets),
+                    poll_summary = await _await_if_needed(poll_call)
+                    if batch_item_groups:
+                        must_correlate = self._requires_phase2_correlation(data_sets, poll_summary)
+                        enrolled_keys, correlation_error = await _await_if_needed(
+                            self._correlate_enrolled_subjects(
+                                study_key=study_key,
+                                batch_item_groups=batch_item_groups,
+                                summary=poll_summary,
+                                pre_existing=pre_existing,
+                                allow_record_lookup=bool(data_sets),
+                            )
                         )
-                    )
-                    if enrolled_keys is not None:
-                        if reused_key_map:
-                            full_placeholders: list[str | None] = [
-                                *reused_key_map.keys(),
-                                *submitted_placeholders,
-                            ]
-                            full_enrolled = [*reused_key_map.values(), *enrolled_keys]
-                            result.enrolled_subject_keys = list(
-                                dict.fromkeys([*reused_key_map.values(), *enrolled_keys])
+                        if enrolled_keys is not None:
+                            if reused_key_map:
+                                full_placeholders: list[str | None] = [
+                                    *reused_key_map.keys(),
+                                    *submitted_placeholders,
+                                ]
+                                full_enrolled = [*reused_key_map.values(), *enrolled_keys]
+                                result.enrolled_subject_keys = list(
+                                    dict.fromkeys([*reused_key_map.values(), *enrolled_keys])
+                                )
+                                SyntheticRecordGenerator.resolve_subject_keys(
+                                    record_sets,
+                                    full_enrolled,
+                                    placeholder_keys=full_placeholders,
+                                )
+                            else:
+                                result.enrolled_subject_keys = list(enrolled_keys)
+                                SyntheticRecordGenerator.resolve_subject_keys(
+                                    record_sets,
+                                    enrolled_keys,
+                                    placeholder_keys=submitted_placeholders,
+                                    preserved_keys=skipped_placeholders,
+                                )
+                        elif must_correlate:
+                            raise BulkSubmissionError(
+                                correlation_error
+                                or "Unable to correlate enrolled subjects to this registration batch.",
+                                failed_batches=list(result.registration_batches),
                             )
-                            SyntheticRecordGenerator.resolve_subject_keys(
-                                record_sets,
-                                full_enrolled,
-                                placeholder_keys=full_placeholders,
-                            )
-                        else:
-                            result.enrolled_subject_keys = list(enrolled_keys)
-                            SyntheticRecordGenerator.resolve_subject_keys(
-                                record_sets,
-                                enrolled_keys,
-                                placeholder_keys=submitted_placeholders,
-                                preserved_keys=skipped_placeholders,
-                            )
-                    elif must_correlate:
+                    self.transition_to(SubmissionPhase.DATA)
+                else:
+                    if reused_key_map and not result.registration_batches:
+                        result.enrolled_subject_keys = list(dict.fromkeys(reused_key_map.values()))
+                        SyntheticRecordGenerator.resolve_subject_keys(
+                            record_sets,
+                            list(reused_key_map.values()),
+                            placeholder_keys=list(reused_key_map.keys()),
+                        )
+                    self.transition_to(SubmissionPhase.DATA)
+                    if batch_item_groups and self._requires_phase2_correlation(
+                        data_sets, poll_summary
+                    ):
                         raise BulkSubmissionError(
-                            correlation_error
-                            or "Unable to correlate enrolled subjects to this registration batch.",
+                            "Cannot correlate enrolled subjects for Phase 2 records when await_registration is False.",
                             failed_batches=list(result.registration_batches),
                         )
-                self.transition_to(SubmissionPhase.DATA)
-            else:
-                if reused_key_map and not result.registration_batches:
-                    result.enrolled_subject_keys = list(dict.fromkeys(reused_key_map.values()))
-                    SyntheticRecordGenerator.resolve_subject_keys(
-                        record_sets,
-                        list(reused_key_map.values()),
-                        placeholder_keys=list(reused_key_map.keys()),
-                    )
-                self.transition_to(SubmissionPhase.DATA)
-                if batch_item_groups and self._requires_phase2_correlation(data_sets, poll_summary):
-                    raise BulkSubmissionError(
-                        "Cannot correlate enrolled subjects for Phase 2 records when await_registration is False.",
-                        failed_batches=list(result.registration_batches),
-                    )
 
-            # Phase 2: Data Submission
-            for rs in data_sets:
-                for chunk in self._chunk_payloads(rs.payloads):
-                    batch = await _await_if_needed(
-                        self._submit_batch(
-                            study_key,
-                            chunk,
-                            phase="data",
-                            form_key=rs.form_key,
-                            form_name=rs.form_name,
-                            email_notify=email_notify,
-                            schema=schema,
+                # Phase 2: Data Submission
+                for rs in data_sets:
+                    for chunk in self._chunk_payloads(rs.payloads):
+                        batch = await _await_if_needed(
+                            self._submit_batch(
+                                study_key,
+                                chunk,
+                                phase="data",
+                                form_key=rs.form_key,
+                                form_name=rs.form_name,
+                                email_notify=email_notify,
+                                schema=schema,
+                            )
                         )
-                    )
-                    result.data_batches.append(batch)
-            self.transition_to(SubmissionPhase.COMPLETED)
-        except InvalidSubmissionPhaseTransitionError:
-            raise
-        except Exception:
-            if not self._phase.is_terminal:
-                self.transition_to(SubmissionPhase.FAILED)
-            raise
+                        result.data_batches.append(batch)
+                self.transition_to(SubmissionPhase.COMPLETED)
+            except InvalidSubmissionPhaseTransitionError:
+                raise
+            except Exception:
+                if not ctx.phase.is_terminal:
+                    self.transition_to(SubmissionPhase.FAILED)
+                raise
+        finally:
+            self._latest_context = ctx
+            self._active_context.reset(token)
 
         result.completed_at = datetime.now(UTC)
         return result
@@ -737,105 +800,6 @@ class BulkRecordSubmissionWorkflow:
     def _chunk_payloads(self, payloads: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
         """Yield successive batch_size chunks of payloads."""
         yield from chunk_records(payloads, self.batch_size)
-
-    def _submit_batch(
-        self,
-        study_key: str,
-        payloads: list[dict[str, Any]],
-        phase: Literal["registration", "data"] | SubmissionPhase,
-        form_key: str | None,
-        form_name: str | None,
-        email_notify: bool | str | None,
-        schema: ValidationSchemaProtocol | None = None,
-    ) -> BatchSubmission:
-        """Submit a single batch and return a BatchSubmission."""
-        if schema is not None:
-            job = self.sdk.create_record(
-                study_key,
-                payloads,
-                email_notify=email_notify,
-                schema=schema,
-            )
-        else:
-            job = self.sdk.create_record(study_key, payloads, email_notify=email_notify)
-        return BatchSubmission(
-            phase=phase,
-            form_key=form_key,
-            form_name=form_name,
-            record_count=len(payloads),
-            job=job,
-        )
-
-    def _poll_registration_batches(
-        self,
-        study_key: str,
-        batch_ids: list[str],
-        *,
-        resolve_results: bool | None = None,
-    ) -> JobPollSummary:
-        """Poll Phase 1 batches via facade poll_jobs with mock fallback."""
-        effective_resolve = self.resolve_results if resolve_results is None else resolve_results
-        poll_kwargs: dict[str, Any] = {
-            "timeout": float(self.registration_timeout),
-            "fail_fast": False,
-        }
-        if self.registration_poll_interval is not None:
-            poll_kwargs["interval"] = float(self.registration_poll_interval)
-
-        poll_jobs_fn = getattr(self.sdk, "poll_jobs", None)
-        if callable(poll_jobs_fn):
-            facade_kwargs = dict(poll_kwargs)
-            if effective_resolve and _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
-                facade_kwargs["resolve_results"] = True
-            candidate = poll_jobs_fn(
-                study_key,
-                batch_ids,
-                **facade_kwargs,
-            )
-            if isinstance(candidate, JobPollSummary):
-                return candidate
-
-        jobs_ep = getattr(self.sdk, "jobs", None)
-        fetch_result_fn = getattr(jobs_ep, "fetch_result", None) if jobs_ep is not None else None
-        if (
-            effective_resolve
-            and callable(fetch_result_fn)
-            and not _is_unconfigured_mock_method(fetch_result_fn)
-        ):
-            poller = JobPoller(get_job=self.sdk.get_job, fetch_result=fetch_result_fn)
-            return poller.poll_many(
-                study_key,
-                batch_ids,
-                **poll_kwargs,
-            )
-
-        poller = JobPoller(get_job=self.sdk.get_job)
-        return poller.poll_many(
-            study_key,
-            batch_ids,
-            **poll_kwargs,
-        )
-
-    def _poll_and_validate_registration_batches(
-        self,
-        study_key: str,
-        batches: list[BatchSubmission],
-        *,
-        resolve_results: bool | None = None,
-    ) -> JobPollSummary | None:
-        """Poll Phase 1 batches to terminal state and raise BulkSubmissionError on failure."""
-        batches_to_poll = [b for b in batches if b.job.batch_id]
-        if not batches_to_poll:
-            return None
-
-        batch_ids = [b.job.batch_id for b in batches_to_poll if b.job.batch_id is not None]
-        if resolve_results is None:
-            summary = self._poll_registration_batches(study_key, batch_ids)
-        else:
-            summary = self._poll_registration_batches(
-                study_key, batch_ids, resolve_results=resolve_results
-            )
-        return self._finalize_polled_batches(batches_to_poll, summary)
 
     @staticmethod
     def _finalize_polled_batches(
@@ -934,76 +898,20 @@ class BulkRecordSubmissionWorkflow:
                     oids.add(subj_oid)
         return _PreExistingSubjectsSnapshot(keys, ids, oids)
 
-    def _snapshot_existing_subjects(self, study_key: str) -> _PreExistingSubjectsSnapshot:
-        """Capture pre-Phase-1 study subject identifiers."""
-        get_subjects_fn = getattr(self.sdk, "get_subjects", None)
-        if callable(get_subjects_fn) and not _is_unconfigured_mock_method(get_subjects_fn):
-            subjects = get_subjects_fn(study_key)
-            return self._extract_snapshot_from_subjects(subjects)
-        return _PreExistingSubjectsSnapshot(set(), set(), set())
-
-    def _requires_phase2_correlation(
-        self,
-        data_sets: list[GeneratedRecordSet],
-        summary: JobPollSummary | None,
-    ) -> bool:
-        """Return True if Phase 2 record submission requires verified Phase 1 subject correlation."""
-        if not data_sets:
-            return False
-        if any(
-            "subjectKey" in payload or "subject_key" in payload
-            for rs in data_sets
-            for payload in rs.payloads
-        ):
-            return True
-        if summary is not None and any(
-            getattr(status, "results", None) is not None for status in summary.results.values()
-        ):
-            return True
-        if not _is_unconfigured_mock_method(getattr(self.sdk, "get_subjects", None)):
-            return True
-        return not _is_unconfigured_mock_method(getattr(self.sdk, "get_records", None))
-
-    def _correlate_enrolled_subjects(
-        self,
+    @staticmethod
+    def _correlate_enrolled_subjects_from_data(
         *,
-        study_key: str,
         batch_item_groups: list[tuple[BatchSubmission, list[_SubmittedRegistrationItem]]],
         summary: JobPollSummary | None,
         pre_existing: _PreExistingSubjectsSnapshot,
         allow_record_lookup: bool,
+        load_subjects: Callable[[], list[Any] | None],
+        load_records: Callable[[], list[Any] | None],
     ) -> tuple[list[str] | None, str | None]:
         """Correlate submitted registration items to enrolled subject keys, or fail closed."""
         total_submitted = sum(len(items) for _, items in batch_item_groups)
         if total_submitted == 0:
             return [], None
-
-        subjects_loaded = False
-        cached_subjects: list[Any] | None = None
-        records_loaded = False
-        cached_records: list[Any] | None = None
-
-        def _load_subjects() -> list[Any] | None:
-            nonlocal subjects_loaded, cached_subjects
-            if not subjects_loaded:
-                subjects_loaded = True
-                fn = getattr(self.sdk, "get_subjects", None)
-                if callable(fn) and not _is_unconfigured_mock_method(fn):
-                    res = fn(study_key)
-                    if isinstance(res, list):
-                        cached_subjects = res
-            return cached_subjects
-
-        def _load_records() -> list[Any] | None:
-            nonlocal records_loaded, cached_records
-            if not records_loaded:
-                records_loaded = True
-                fn = getattr(self.sdk, "get_records", None)
-                if callable(fn) and not _is_unconfigured_mock_method(fn):
-                    res = fn(study_key)
-                    if isinstance(res, list):
-                        cached_records = res
-            return cached_records
 
         def _subject_key_from_subject_lookup(
             subj_id: int | None,
@@ -1016,7 +924,7 @@ class BulkRecordSubmissionWorkflow:
                 return None
             if subj_oid and subj_oid in pre_existing.subject_oids:
                 return None
-            subjects = _load_subjects()
+            subjects = load_subjects()
             if not subjects:
                 return None
             matches: list[str] = []
@@ -1050,7 +958,7 @@ class BulkRecordSubmissionWorkflow:
             rec_oid: str | None,
             item: _SubmittedRegistrationItem,
         ) -> str | None:
-            records = _load_records()
+            records = load_records()
             if not records:
                 return None
             matches: list[str] = []
@@ -1187,7 +1095,7 @@ class BulkRecordSubmissionWorkflow:
                         "payload lacks distinguishing data to correlate batch ownership.",
                     )
 
-                records = _load_records()
+                records = load_records()
                 if not records:
                     return (
                         None,
@@ -1195,7 +1103,7 @@ class BulkRecordSubmissionWorkflow:
                         "unavailable to correlate enrolled subjects to this batch.",
                     )
 
-                subjects = _load_subjects()
+                subjects = load_subjects()
                 subjects_by_key: dict[str, Any] = {}
                 if subjects is not None:
                     for subj in subjects:
@@ -1307,6 +1215,269 @@ class BulkRecordSubmissionWorkflow:
         """Return True if the subject has a keyword matching keyword_tag."""
         return subject_has_keyword(subj, keyword_tag)
 
+    def _store_existing_uat_subjects(
+        self,
+        subjects: Any,
+        keyword_tag: str,
+        *,
+        site_name: str | None = None,
+        site_id: int | None = None,
+    ) -> set[str]:
+        """Record pre-existing subject snapshot and matched UAT subjects in active call context."""
+        ctx = self._current_context()
+        ctx.initial_subjects_snapshot = self._extract_snapshot_from_subjects(subjects)
+        matched = iter_matching_uat_subjects(
+            subjects,
+            keyword_tag=keyword_tag,
+            require_keyword=bool(keyword_tag),
+            site_name=site_name,
+            site_id=site_id,
+        )
+        ctx.existing_uat_subjects = matched
+        ctx.ordered_existing_uat_keys = [key for key, _ in matched]
+        return set(ctx.ordered_existing_uat_keys)
+
+
+class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
+    """Two-phase bulk record submission for UAT scenarios.
+
+    Phase 1: Submit all RegisterSubjectRequest payloads and await job completion.
+    Phase 2: Submit all UpdateScheduledRecordRequest and CreateNewRecordRequest payloads.
+
+    Parameters
+    ----------
+    sdk : ImednetFacade
+        Initialized synchronous SDK instance.
+    batch_size : int
+        Maximum number of records per API call. Default: 100.
+    await_registration : bool
+        If True, block until all Phase 1 jobs reach terminal state before
+        submitting Phase 2 records. Default: True.
+    registration_timeout : float
+        Seconds to wait for Phase 1 jobs. Default: 600.
+    skip_existing_subjects : bool
+        If True, query the API for existing UAT-tagged subjects and skip
+        registration for any that already exist. Default: True.
+    """
+
+    def __init__(
+        self,
+        sdk: ImednetFacade,
+        batch_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        await_registration: bool = True,
+        registration_timeout: float = 600.0,
+        skip_existing_subjects: bool = True,
+        registration_poll_interval: float | None = None,
+        resolve_results: bool = True,
+    ) -> None:
+        """Initialize the workflow."""
+        super().__init__(
+            batch_size=batch_size,
+            await_registration=await_registration,
+            registration_timeout=registration_timeout,
+            skip_existing_subjects=skip_existing_subjects,
+            registration_poll_interval=registration_poll_interval,
+            resolve_results=resolve_results,
+        )
+        self.sdk: ImednetFacade = sdk
+
+    def submit(
+        self,
+        study_key: str,
+        record_sets: list[GeneratedRecordSet],
+        *,
+        email_notify: bool | str | None = None,
+        keyword_tag: str = "UAT",
+        schema: ValidationSchemaProtocol | None = None,
+        resolve_results: bool | None = None,
+    ) -> SubmissionResult:
+        """Execute the two-phase submission synchronously."""
+        return run_sync_over_async(
+            lambda: self._execute_submit_async(
+                study_key,
+                record_sets,
+                email_notify=email_notify,
+                keyword_tag=keyword_tag,
+                schema=schema,
+                resolve_results=resolve_results,
+            )
+        )
+
+    def _submit_batch(
+        self,
+        study_key: str,
+        payloads: list[dict[str, Any]],
+        phase: Literal["registration", "data"] | SubmissionPhase,
+        form_key: str | None,
+        form_name: str | None,
+        email_notify: bool | str | None,
+        schema: ValidationSchemaProtocol | None = None,
+    ) -> BatchSubmission:
+        """Submit a single batch and return a BatchSubmission."""
+        if schema is not None:
+            job = self.sdk.create_record(
+                study_key,
+                payloads,
+                email_notify=email_notify,
+                schema=schema,
+            )
+        else:
+            job = self.sdk.create_record(study_key, payloads, email_notify=email_notify)
+        return BatchSubmission(
+            phase=phase,
+            form_key=form_key,
+            form_name=form_name,
+            record_count=len(payloads),
+            job=job,
+        )
+
+    def _poll_registration_batches(
+        self,
+        study_key: str,
+        batch_ids: list[str],
+        *,
+        resolve_results: bool | None = None,
+    ) -> JobPollSummary:
+        """Poll Phase 1 batches via facade poll_jobs with mock fallback."""
+        effective_resolve = self.resolve_results if resolve_results is None else resolve_results
+        poll_kwargs: dict[str, Any] = {
+            "timeout": float(self.registration_timeout),
+            "fail_fast": False,
+        }
+        if self.registration_poll_interval is not None:
+            poll_kwargs["interval"] = float(self.registration_poll_interval)
+
+        poll_jobs_fn = getattr(self.sdk, "poll_jobs", None)
+        if callable(poll_jobs_fn):
+            facade_kwargs = dict(poll_kwargs)
+            if effective_resolve and _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
+                facade_kwargs["resolve_results"] = True
+            candidate = poll_jobs_fn(
+                study_key,
+                batch_ids,
+                **facade_kwargs,
+            )
+            if isinstance(candidate, JobPollSummary):
+                return candidate
+
+        jobs_ep = getattr(self.sdk, "jobs", None)
+        fetch_result_fn = getattr(jobs_ep, "fetch_result", None) if jobs_ep is not None else None
+        if (
+            effective_resolve
+            and callable(fetch_result_fn)
+            and not _is_unconfigured_mock_method(fetch_result_fn)
+        ):
+            poller = JobPoller(get_job=self.sdk.get_job, fetch_result=fetch_result_fn)
+            return poller.poll_many(
+                study_key,
+                batch_ids,
+                **poll_kwargs,
+            )
+
+        poller = JobPoller(get_job=self.sdk.get_job)
+        return poller.poll_many(
+            study_key,
+            batch_ids,
+            **poll_kwargs,
+        )
+
+    def _poll_and_validate_registration_batches(
+        self,
+        study_key: str,
+        batches: list[BatchSubmission],
+        *,
+        resolve_results: bool | None = None,
+    ) -> JobPollSummary | None:
+        """Poll Phase 1 batches to terminal state and raise BulkSubmissionError on failure."""
+        batches_to_poll = [b for b in batches if b.job.batch_id]
+        if not batches_to_poll:
+            return None
+
+        batch_ids = [b.job.batch_id for b in batches_to_poll if b.job.batch_id is not None]
+        if resolve_results is None:
+            summary = self._poll_registration_batches(study_key, batch_ids)
+        else:
+            summary = self._poll_registration_batches(
+                study_key, batch_ids, resolve_results=resolve_results
+            )
+        return self._finalize_polled_batches(batches_to_poll, summary)
+
+    def _snapshot_existing_subjects(self, study_key: str) -> _PreExistingSubjectsSnapshot:
+        """Capture pre-Phase-1 study subject identifiers."""
+        get_subjects_fn = getattr(self.sdk, "get_subjects", None)
+        if callable(get_subjects_fn) and not _is_unconfigured_mock_method(get_subjects_fn):
+            subjects = get_subjects_fn(study_key)
+            return self._extract_snapshot_from_subjects(subjects)
+        return _PreExistingSubjectsSnapshot(set(), set(), set())
+
+    def _requires_phase2_correlation(
+        self,
+        data_sets: list[GeneratedRecordSet],
+        summary: JobPollSummary | None,
+    ) -> bool:
+        """Return True if Phase 2 record submission requires verified Phase 1 subject correlation."""
+        if not data_sets:
+            return False
+        if any(
+            "subjectKey" in payload or "subject_key" in payload
+            for rs in data_sets
+            for payload in rs.payloads
+        ):
+            return True
+        if summary is not None and any(
+            getattr(status, "results", None) is not None for status in summary.results.values()
+        ):
+            return True
+        if not _is_unconfigured_mock_method(getattr(self.sdk, "get_subjects", None)):
+            return True
+        return not _is_unconfigured_mock_method(getattr(self.sdk, "get_records", None))
+
+    def _correlate_enrolled_subjects(
+        self,
+        *,
+        study_key: str,
+        batch_item_groups: list[tuple[BatchSubmission, list[_SubmittedRegistrationItem]]],
+        summary: JobPollSummary | None,
+        pre_existing: _PreExistingSubjectsSnapshot,
+        allow_record_lookup: bool,
+    ) -> tuple[list[str] | None, str | None]:
+        """Correlate submitted registration items to enrolled subject keys, or fail closed."""
+        subjects_loaded = False
+        cached_subjects: list[Any] | None = None
+        records_loaded = False
+        cached_records: list[Any] | None = None
+
+        def _load_subjects() -> list[Any] | None:
+            nonlocal subjects_loaded, cached_subjects
+            if not subjects_loaded:
+                subjects_loaded = True
+                fn = getattr(self.sdk, "get_subjects", None)
+                if callable(fn) and not _is_unconfigured_mock_method(fn):
+                    res = fn(study_key)
+                    if isinstance(res, list):
+                        cached_subjects = res
+            return cached_subjects
+
+        def _load_records() -> list[Any] | None:
+            nonlocal records_loaded, cached_records
+            if not records_loaded:
+                records_loaded = True
+                fn = getattr(self.sdk, "get_records", None)
+                if callable(fn) and not _is_unconfigured_mock_method(fn):
+                    res = fn(study_key)
+                    if isinstance(res, list):
+                        cached_records = res
+            return cached_records
+
+        return self._correlate_enrolled_subjects_from_data(
+            batch_item_groups=batch_item_groups,
+            summary=summary,
+            pre_existing=pre_existing,
+            allow_record_lookup=allow_record_lookup,
+            load_subjects=_load_subjects,
+            load_records=_load_records,
+        )
+
     def _find_existing_uat_subjects(
         self,
         study_key: str,
@@ -1317,24 +1488,18 @@ class BulkRecordSubmissionWorkflow:
     ) -> set[str]:
         """Query non-deleted subjects and inspect Subject keywords/sites locally for UAT tags."""
         subjects = self.sdk.get_subjects(study_key, deleted=False)
-        self._initial_subjects_snapshot = self._extract_snapshot_from_subjects(subjects)
-        matched = iter_matching_uat_subjects(
+        return self._store_existing_uat_subjects(
             subjects,
-            keyword_tag=keyword_tag,
-            require_keyword=bool(keyword_tag),
+            keyword_tag,
             site_name=site_name,
             site_id=site_id,
         )
-        self._existing_uat_subjects = matched
-        self._ordered_existing_uat_keys = [key for key, _ in matched]
-        return set(self._ordered_existing_uat_keys)
 
 
-class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
+class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
     """Asynchronous two-phase bulk record submission for UAT scenarios."""
 
     supports_async = True
-    sdk: AsyncImednetFacade  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -1348,7 +1513,6 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
     ) -> None:
         """Initialize the async bulk record submission workflow."""
         super().__init__(
-            sdk,  # type: ignore[arg-type]
             batch_size=batch_size,
             await_registration=await_registration,
             registration_timeout=registration_timeout,
@@ -1356,6 +1520,7 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
             registration_poll_interval=registration_poll_interval,
             resolve_results=resolve_results,
         )
+        self.sdk: AsyncImednetFacade = sdk
 
     def _has_sdk_method(self, canonical_name: str) -> bool:
         legacy_name = f"async_{canonical_name}"
@@ -1379,7 +1544,7 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
             return True
         return self._has_sdk_method("get_subjects") or self._has_sdk_method("get_records")
 
-    async def submit(  # type: ignore[override]
+    async def submit(
         self,
         study_key: str,
         record_sets: list[GeneratedRecordSet],
@@ -1399,7 +1564,7 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
             resolve_results=resolve_results,
         )
 
-    async def _submit_batch(  # type: ignore[override]
+    async def _submit_batch(
         self,
         study_key: str,
         payloads: list[dict[str, Any]],
@@ -1423,7 +1588,7 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
             job=job,
         )
 
-    async def _poll_registration_batches(  # type: ignore[override]
+    async def _poll_registration_batches(
         self,
         study_key: str,
         batch_ids: list[str],
@@ -1466,7 +1631,7 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
         )
         return await poller.async_poll_many(study_key, batch_ids, **poll_kwargs)
 
-    async def _poll_and_validate_registration_batches(  # type: ignore[override]
+    async def _poll_and_validate_registration_batches(
         self,
         study_key: str,
         batches: list[BatchSubmission],
@@ -1487,15 +1652,13 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
             )
         return self._finalize_polled_batches(batches_to_poll, summary)
 
-    async def _snapshot_existing_subjects(  # type: ignore[override]
-        self, study_key: str
-    ) -> _PreExistingSubjectsSnapshot:
+    async def _snapshot_existing_subjects(self, study_key: str) -> _PreExistingSubjectsSnapshot:
         if self._has_sdk_method("get_subjects"):
             subjects = await call_async_facade_method(self.sdk, "get_subjects", study_key)
             return self._extract_snapshot_from_subjects(subjects)
         return _PreExistingSubjectsSnapshot(set(), set(), set())
 
-    async def _correlate_enrolled_subjects(  # type: ignore[override]
+    async def _correlate_enrolled_subjects(
         self,
         *,
         study_key: str,
@@ -1514,20 +1677,16 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
             res_r = await call_async_facade_method(self.sdk, "get_records", study_key)
             if isinstance(res_r, list):
                 records = res_r
-        orig_sdk = self.sdk
-        try:
-            self.sdk = _PreloadedSdkShim(subjects, records)  # type: ignore[assignment]
-            return super()._correlate_enrolled_subjects(
-                study_key=study_key,
-                batch_item_groups=batch_item_groups,
-                summary=summary,
-                pre_existing=pre_existing,
-                allow_record_lookup=allow_record_lookup,
-            )
-        finally:
-            self.sdk = orig_sdk
+        return self._correlate_enrolled_subjects_from_data(
+            batch_item_groups=batch_item_groups,
+            summary=summary,
+            pre_existing=pre_existing,
+            allow_record_lookup=allow_record_lookup,
+            load_subjects=lambda: subjects,
+            load_records=lambda: records,
+        )
 
-    async def _find_existing_uat_subjects(  # type: ignore[override]
+    async def _find_existing_uat_subjects(
         self,
         study_key: str,
         keyword_tag: str,
@@ -1538,17 +1697,12 @@ class AsyncBulkRecordSubmissionWorkflow(BulkRecordSubmissionWorkflow):
         subjects = await call_async_facade_method(
             self.sdk, "get_subjects", study_key, deleted=False
         )
-        self._initial_subjects_snapshot = self._extract_snapshot_from_subjects(subjects)
-        matched = iter_matching_uat_subjects(
+        return self._store_existing_uat_subjects(
             subjects,
-            keyword_tag=keyword_tag,
-            require_keyword=bool(keyword_tag),
+            keyword_tag,
             site_name=site_name,
             site_id=site_id,
         )
-        self._existing_uat_subjects = matched
-        self._ordered_existing_uat_keys = [key for key, _ in matched]
-        return set(self._ordered_existing_uat_keys)
 
 
 __all__ = [
