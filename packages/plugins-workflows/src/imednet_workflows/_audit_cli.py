@@ -501,8 +501,9 @@ def setup_audit_parsers(
                     cursor = execute_fn(
                         "SELECT * FROM silver_records_history "
                         "WHERE study_key = ? AND (? OR NOT COALESCE(deleted, FALSE)) "
-                        "ORDER BY record_id ASC NULLS LAST, record_revision ASC NULLS LAST, "
-                        "record_revision_id ASC NULLS LAST",
+                        "ORDER BY record_id ASC NULLS LAST, record_revision ASC NULLS FIRST, "
+                        "data_revision ASC NULLS FIRST, date_created ASC NULLS FIRST, "
+                        "record_revision_id ASC NULLS FIRST",
                         [study_key, bool(include_deleted)],
                     )
                     desc = getattr(cursor, "description", None)

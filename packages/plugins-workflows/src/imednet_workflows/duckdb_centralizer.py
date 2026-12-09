@@ -563,10 +563,10 @@ class _DuckDBCentralizerBase:
                 WINDOW rev_window AS (
                     PARTITION BY {record_partition_expr}
                     ORDER BY
-                        record_revision ASC NULLS LAST,
-                        data_revision ASC NULLS LAST,
-                        date_created ASC NULLS LAST,
-                        record_revision_id ASC NULLS LAST
+                        record_revision ASC NULLS FIRST,
+                        data_revision ASC NULLS FIRST,
+                        date_created ASC NULLS FIRST,
+                        record_revision_id ASC NULLS FIRST
                 )
             ) AS history_projection
             """
