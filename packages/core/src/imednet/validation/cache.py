@@ -2869,18 +2869,23 @@ def evaluate_readiness(
         unknown = unknown_only
     else:
         if not data_map:
+            has_auto_query = False
             for name, var_plan in variables.items():
                 req_policy = var_plan.constraints.required_policy
                 if req_policy == "yes":
                     _record_hard_error(f"Missing required variable: {name}")
                 elif req_policy == "auto_query":
+                    has_auto_query = True
                     _record_warning(f"Auto Query warning for variable {name}: variable is missing")
             if not reasons:
                 reasons.append("Empty record data")
             if not enforces_required:
                 _record_warning(_unverified_readiness_reason(form_key))
+            empty_score = (
+                100.0 if (has_auto_query and not hard_errors and enforces_required) else 0.0
+            )
             return ReadinessEvaluation(
-                score=0.0,
+                score=empty_score,
                 reasons=reasons,
                 hard_errors=hard_errors,
                 warnings=warnings,

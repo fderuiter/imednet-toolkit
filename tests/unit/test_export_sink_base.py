@@ -1477,3 +1477,144 @@ class TestQualityGatePrefetchedVariablesAndBufferRouter:
                 MagicMock(), "STUDY", records, cfg_80_allow
             )
         ] == records
+
+    @pytest.mark.asyncio
+    async def test_quality_gate_drop_log_masks_study_configured_custom_phi_field(self, caplog):
+        """Verify study-configured custom PHI field values failing validation are masked in drop logs."""
+        import logging
+
+        from imednet.datadict import DataDictionary
+        from imednet.datadict import Form as DDForm
+        from imednet.datadict import Variable as DDVariable
+        from imednet.models.study_config import StudyConfiguration
+        from imednet.utils.tabular import MASKED_SENTINEL
+
+        caplog.set_level(logging.INFO)
+        dd = DataDictionary(
+            forms=[
+                DDForm(
+                    formKey="F_CUSTOM_PHI",
+                    formName="Custom PHI Form",
+                    variables=[
+                        DDVariable(
+                            variableName="CUSTOM_BADGE_CODE",
+                            variableType="Radio",
+                            required="Yes",
+                            choices=[
+                                {"choiceValue": "ALPHA", "choiceText": "Alpha"},
+                                {"choiceValue": "BETA", "choiceText": "Beta"},
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+        study_cfg = StudyConfiguration(
+            study_key="STUDY_CUSTOM_PHI",
+            phi_fields=["CUSTOM_BADGE_CODE"],
+        )
+        raw_phi_value = "CUSTOM-ID-98765"
+        bad_record = {
+            "record_id": "rec_custom_phi",
+            "form_key": "F_CUSTOM_PHI",
+            "record_data": {"CUSTOM_BADGE_CODE": raw_phi_value},
+        }
+        cfg = SinkConfig(
+            study_key="STUDY_CUSTOM_PHI",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=100.0,
+            mask_phi=True,
+            extra={"study_config": study_cfg},
+            schema=dd,
+        )
+
+        caplog.clear()
+        assert (
+            list(
+                sink_base_mod.apply_quality_gate(MagicMock(), "STUDY_CUSTOM_PHI", [bad_record], cfg)
+            )
+            == []
+        )
+        assert raw_phi_value not in caplog.text
+        assert MASKED_SENTINEL in caplog.text
+
+        caplog.clear()
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY_CUSTOM_PHI", [bad_record], cfg
+            )
+        ] == []
+        assert raw_phi_value not in caplog.text
+        assert MASKED_SENTINEL in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_empty_payload_auto_query_only_form_retains_full_readiness(self):
+        """Verify an empty payload on an Auto Query-only form scores 100.0 and passes both gates."""
+        from imednet.datadict import DataDictionary
+        from imednet.datadict import Form as DDForm
+        from imednet.datadict import Variable as DDVariable
+        from imednet.validation import evaluate_readiness
+
+        dd = DataDictionary(
+            forms=[
+                DDForm(
+                    formKey="F_AQ_ONLY",
+                    formName="Auto Query Only Form",
+                    variables=[
+                        DDVariable(
+                            variableName="OPT_AQ",
+                            variableType="Text",
+                            required="Auto Query",
+                        ),
+                    ],
+                ),
+                DDForm(
+                    formKey="F_REQ_AND_AQ",
+                    formName="Required And Auto Query Form",
+                    variables=[
+                        DDVariable(variableName="REQ_FIELD", variableType="Text", required="Yes"),
+                        DDVariable(
+                            variableName="OPT_AQ",
+                            variableType="Text",
+                            required="Auto Query",
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        aq_eval = evaluate_readiness(dd, "F_AQ_ONLY", {})
+        assert aq_eval.score == pytest.approx(100.0)
+        assert aq_eval.hard_errors == []
+        assert aq_eval.warnings == ["Auto Query warning for variable OPT_AQ: variable is missing"]
+
+        req_eval = evaluate_readiness(dd, "F_REQ_AND_AQ", {})
+        assert req_eval.score == pytest.approx(0.0)
+        assert req_eval.hard_errors == ["Missing required variable: REQ_FIELD"]
+        assert req_eval.warnings == ["Auto Query warning for variable OPT_AQ: variable is missing"]
+
+        empty_aq_rec = {"record_id": "rec_empty_aq", "form_key": "F_AQ_ONLY", "record_data": {}}
+        empty_req_rec = {
+            "record_id": "rec_empty_req",
+            "form_key": "F_REQ_AND_AQ",
+            "record_data": {},
+        }
+        cfg = SinkConfig(
+            study_key="STUDY",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=100.0,
+            schema=dd,
+        )
+
+        assert list(
+            sink_base_mod.apply_quality_gate(
+                MagicMock(), "STUDY", [empty_aq_rec, empty_req_rec], cfg
+            )
+        ) == [empty_aq_rec]
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY", [empty_aq_rec, empty_req_rec], cfg
+            )
+        ] == [empty_aq_rec]

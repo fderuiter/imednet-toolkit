@@ -1826,6 +1826,34 @@ def _resolve_effective_unconfigured_domain_policy(
     return default_policy
 
 
+def _collect_observed_phi_literals(
+    mapping_data: Mapping[str, Any],
+    *,
+    registry: SensitivityRegistry,
+    target: set[str] | None = None,
+    limit: int = _MAX_OBSERVED_PHI_LITERALS,
+) -> set[str]:
+    """Collect sensitive string literals from ``mapping_data`` for downstream text scrubbing."""
+    collected = target if target is not None else set()
+    if len(collected) >= limit:
+        return collected
+    for k, v in mapping_data.items():
+        if len(collected) >= limit:
+            break
+        if isinstance(v, Mapping):
+            _collect_observed_phi_literals(v, registry=registry, target=collected, limit=limit)
+            continue
+        if registry.is_sensitive(k) and isinstance(v, str):
+            cleaned = v.strip()
+            if (
+                len(cleaned) >= 3
+                and cleaned != MASKED_SENTINEL
+                and not _PURE_YEAR_RE.match(cleaned)
+            ):
+                collected.add(cleaned)
+    return collected
+
+
 def _scrub_standards_text(
     text: str,
     *,
@@ -2002,22 +2030,14 @@ class _StudyStandardsGateSession:
         return self.accumulator.observed_records
 
     def _collect_phi_literals(self, mapping_data: Mapping[str, Any]) -> None:
-        if not self.mask_phi or len(self._observed_phi_literals) >= _MAX_OBSERVED_PHI_LITERALS:
+        if not self.mask_phi:
             return
-        for k, v in mapping_data.items():
-            if len(self._observed_phi_literals) >= _MAX_OBSERVED_PHI_LITERALS:
-                return
-            if isinstance(v, Mapping):
-                self._collect_phi_literals(v)
-                continue
-            if self.sensitivity_registry.is_sensitive(k) and isinstance(v, str):
-                cleaned = v.strip()
-                if (
-                    len(cleaned) >= 3
-                    and cleaned != MASKED_SENTINEL
-                    and not _PURE_YEAR_RE.match(cleaned)
-                ):
-                    self._observed_phi_literals.add(cleaned)
+        _collect_observed_phi_literals(
+            mapping_data,
+            registry=self.sensitivity_registry,
+            target=self._observed_phi_literals,
+            limit=_MAX_OBSERVED_PHI_LITERALS,
+        )
 
     def _domain_is_configured(self, domain: str) -> bool:
         effective = (
@@ -2363,7 +2383,15 @@ def _evaluate_quality_gate_record(
                     resolve_sink_phi_keys(study_key, config=config)
                 )
             )
-            safe_reasons = [_scrub_standards_text(reason, registry=reg) for reason in drop_reasons]
+            observed_phi_literals = _collect_observed_phi_literals(data, registry=reg)
+            safe_reasons = [
+                _scrub_standards_text(
+                    reason,
+                    registry=reg,
+                    observed_phi_literals=observed_phi_literals,
+                )
+                for reason in drop_reasons
+            ]
         else:
             safe_reasons = list(drop_reasons)
         if below_threshold:
