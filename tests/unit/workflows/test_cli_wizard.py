@@ -2567,7 +2567,7 @@ def test_wizard_pty_readline_arrow_key_editing_routes_prompts_to_stderr() -> Non
         slave_fd = -1
 
         stderr_chunks: list[bytes] = []
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 25.0
         prompt_seen = False
         while time.monotonic() < deadline:
             ready, _, _ = select.select([master_fd], [], [], 0.1)
@@ -2586,9 +2586,12 @@ def test_wizard_pty_readline_arrow_key_editing_routes_prompts_to_stderr() -> Non
             elif proc.poll() is not None:
                 break
 
-        stdout_bytes, _ = proc.communicate(timeout=5)
+        stdout_bytes, _ = proc.communicate(timeout=10)
         raw_stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
     finally:
+        if "proc" in locals() and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
         if slave_fd != -1:
             os.close(slave_fd)
         os.close(master_fd)

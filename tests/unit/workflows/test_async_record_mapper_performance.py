@@ -526,3 +526,22 @@ async def test_async_record_mapper_non_callable_mock_compatibility() -> None:
     df = await mapper.dataframe("STUDY_MOCK")
     assert len(df) == 1
     assert df["Term"].tolist() == ["Event 1"]
+
+
+def test_cooperative_gil_interval_restores_switch_interval_on_nesting_and_error() -> None:
+    """_cooperative_gil_interval lowers switch interval while active and always restores it."""
+    import sys
+
+    from imednet_workflows.record_mapper import (
+        _ASYNC_WORKER_SWITCH_INTERVAL,
+        _cooperative_gil_interval,
+    )
+
+    original = sys.getswitchinterval()
+    with _cooperative_gil_interval():
+        assert sys.getswitchinterval() <= _ASYNC_WORKER_SWITCH_INTERVAL
+        with pytest.raises(RuntimeError, match="boom"), _cooperative_gil_interval():
+            assert sys.getswitchinterval() <= _ASYNC_WORKER_SWITCH_INTERVAL
+            raise RuntimeError("boom")
+        assert sys.getswitchinterval() <= _ASYNC_WORKER_SWITCH_INTERVAL
+    assert sys.getswitchinterval() == original

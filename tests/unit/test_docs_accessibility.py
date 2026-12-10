@@ -3652,11 +3652,23 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 };
                 """
                 nav_page.add_script_tag(content=outline_helper_js)
+
+                def _focus_toggle_via_keyboard(page: Any, sel: str) -> dict[str, Any]:
+                    page.locator(sel).wait_for(state="visible")
+                    page.evaluate(
+                        "() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }"
+                    )
+                    page.keyboard.press("Shift")
+                    page.locator(sel).focus()
+                    page.keyboard.press("Shift")
+                    page.wait_for_function(
+                        f"() => {{ const el = document.querySelector({sel!r}); return Boolean(el && el.matches(':focus-visible')); }}"
+                    )
+                    return page.evaluate(f"window.__checkToggleOutline({sel!r})")
+
                 for theme in ("light", "dark"):
                     nav_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
-                    nav_page.locator("#toggle-1").focus()
-                    nav_page.keyboard.press("Shift")
-                    mod_out = nav_page.evaluate("window.__checkToggleOutline('#toggle-1')")
+                    mod_out = _focus_toggle_via_keyboard(nav_page, "#toggle-1")
                     assert mod_out["matches"] is True
                     assert mod_out["style"] == "solid" and mod_out["width"] == "2px"
                     assert mod_out["contrast"] >= 4.5
@@ -3664,9 +3676,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 nav_page.emulate_media(contrast="more")
                 for theme in ("light", "dark"):
                     nav_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
-                    nav_page.locator("#toggle-1").focus()
-                    nav_page.keyboard.press("Shift")
-                    mod_hc = nav_page.evaluate("window.__checkToggleOutline('#toggle-1')")
+                    mod_hc = _focus_toggle_via_keyboard(nav_page, "#toggle-1")
                     assert mod_hc["matches"] is True
                     assert mod_hc["style"] == "solid" and mod_hc["width"] == "2px"
                     assert mod_hc["contrast"] >= 7.0
@@ -3683,9 +3693,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                         return c;
                     }"""
                 )
-                nav_page.locator("#toggle-1").focus()
-                nav_page.keyboard.press("Shift")
-                mod_fc = nav_page.evaluate("window.__checkToggleOutline('#toggle-1')")
+                mod_fc = _focus_toggle_via_keyboard(nav_page, "#toggle-1")
                 assert mod_fc["matches"] is True
                 assert mod_fc["style"] == "solid" and mod_fc["width"] == "2px"
                 assert mod_fc["color"] == sys_hl_mod
@@ -3702,17 +3710,13 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                     nav_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
                     nav_page.set_viewport_size({"width": 1280, "height": 900})
                     for sel in ("#toctree-checkbox-1", ".toc-content-icon"):
-                        nav_page.locator(sel).focus()
-                        nav_page.keyboard.press("Shift")
-                        res = nav_page.evaluate(f"window.__checkToggleOutline('{sel}')")
+                        res = _focus_toggle_via_keyboard(nav_page, sel)
                         assert res["matches"] is True
                         assert res["style"] == "solid" and res["width"] == "2px"
                         assert res["contrast"] >= 4.5
                     nav_page.set_viewport_size({"width": 375, "height": 812})
                     for sel in (".nav-overlay-icon", ".toc-header-icon"):
-                        nav_page.locator(sel).focus()
-                        nav_page.keyboard.press("Shift")
-                        res = nav_page.evaluate(f"window.__checkToggleOutline('{sel}')")
+                        res = _focus_toggle_via_keyboard(nav_page, sel)
                         assert res["matches"] is True
                         assert res["style"] == "solid" and res["width"] == "2px"
                         assert res["contrast"] >= 4.5
@@ -3722,17 +3726,13 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                     nav_page.evaluate(f"document.body.setAttribute('data-theme', '{theme}')")
                     nav_page.set_viewport_size({"width": 1280, "height": 900})
                     for sel in ("#toctree-checkbox-1", ".toc-content-icon"):
-                        nav_page.locator(sel).focus()
-                        nav_page.keyboard.press("Shift")
-                        res = nav_page.evaluate(f"window.__checkToggleOutline('{sel}')")
+                        res = _focus_toggle_via_keyboard(nav_page, sel)
                         assert res["matches"] is True
                         assert res["style"] == "solid" and res["width"] == "2px"
                         assert res["contrast"] >= 7.0
                     nav_page.set_viewport_size({"width": 375, "height": 812})
                     for sel in (".nav-overlay-icon", ".toc-header-icon"):
-                        nav_page.locator(sel).focus()
-                        nav_page.keyboard.press("Shift")
-                        res = nav_page.evaluate(f"window.__checkToggleOutline('{sel}')")
+                        res = _focus_toggle_via_keyboard(nav_page, sel)
                         assert res["matches"] is True
                         assert res["style"] == "solid" and res["width"] == "2px"
                         assert res["contrast"] >= 7.0
@@ -3751,17 +3751,13 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                 )
                 nav_page.set_viewport_size({"width": 1280, "height": 900})
                 for sel in ("#toctree-checkbox-1", ".toc-content-icon"):
-                    nav_page.locator(sel).focus()
-                    nav_page.keyboard.press("Shift")
-                    res = nav_page.evaluate(f"window.__checkToggleOutline('{sel}')")
+                    res = _focus_toggle_via_keyboard(nav_page, sel)
                     assert res["matches"] is True
                     assert res["style"] == "solid" and res["width"] == "2px"
                     assert res["color"] == sys_hl_idx
                 nav_page.set_viewport_size({"width": 375, "height": 812})
                 for sel in (".nav-overlay-icon", ".toc-header-icon"):
-                    nav_page.locator(sel).focus()
-                    nav_page.keyboard.press("Shift")
-                    res = nav_page.evaluate(f"window.__checkToggleOutline('{sel}')")
+                    res = _focus_toggle_via_keyboard(nav_page, sel)
                     assert res["matches"] is True
                     assert res["style"] == "solid" and res["width"] == "2px"
                     assert res["color"] == sys_hl_idx

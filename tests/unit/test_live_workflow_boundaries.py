@@ -39,7 +39,7 @@ def test_live_validation_requires_manual_approval() -> None:
     assert suite["env"]["IMEDNET_RUN_E2E"] == "1"
     assert suite["env"]["IMEDNET_ALLOW_MUTATION"] == "${{ vars.IMEDNET_ALLOW_MUTATION }}"
     assert "pytest tests/live/" in suite["run"]
-    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["permissions"] == {}
     assert job["permissions"] == {"contents": "read"}
 
 

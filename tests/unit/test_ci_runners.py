@@ -116,6 +116,7 @@ def test_package_tests_routes_all_five_packages_via_ast(
     expected_cov: str,
     expected_test_path: str,
     forbidden_test_path: str | None,
+    tmp_path: Path,
 ) -> None:
     captured: list[tuple[list[str], dict[str, str]]] = []
 
@@ -123,7 +124,13 @@ def test_package_tests_routes_all_five_packages_via_ast(
         captured.append((list(cmd), dict(env)))
         return 0
 
-    rc = run_package_tests.main([package], cwd=ROOT, base_env={}, runner=_capture)
+    empty_wheel_dir = tmp_path / "empty-dist"
+    rc = run_package_tests.main(
+        ["--wheel-dir", str(empty_wheel_dir), package],
+        cwd=ROOT,
+        base_env={},
+        runner=_capture,
+    )
     assert rc == 0
     assert len(captured) == 1
     cmd, env = captured[0]

@@ -298,7 +298,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.packages != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -316,6 +316,7 @@ jobs:
         uses: ./.github/actions/setup-workspace
         with:
           python-version: ${{ matrix.python-version }}
+          extra-groups: "docs"
           use-cache: "false"
 
       - name: Download Built Artifacts

@@ -6716,6 +6716,13 @@ def test_posix_pty_imednet_tui_batch_exits_cleanly_on_q() -> None:
                 os.write(master_fd, b"q")
                 quit_sent_at = now
 
+        remaining = max(0.0, deadline - time.monotonic())
+        if proc.poll() is None and remaining > 0:
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                pass
+
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)

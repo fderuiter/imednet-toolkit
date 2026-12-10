@@ -1556,7 +1556,7 @@ def test_custom_global_sensitivity_registry_key_redacts_across_all_outputs(tmp_p
 
 
 def test_by_form_exports_50_forms_5000_records_single_pass_http_counts(tmp_path: Path) -> None:
-    """Verify 50-Form, 5,000-Record DuckDB and SQL per-Form exports issue 52 HTTP calls total."""
+    """Verify 50-Form, 5,000-Record DuckDB and SQL per-Form exports issue 12 HTTP calls total."""
     import sqlite3
 
     import httpx
@@ -1644,11 +1644,11 @@ def test_by_form_exports_50_forms_5000_records_single_pass_http_counts(tmp_path:
 
         sdk = ImednetSDK(api_key="k", security_key="s", base_url="https://api.test")
 
-        # 1. DuckDB by form: 1 /forms + 1 /variables + 50 /records pages = 52 HTTP calls
+        # 1. DuckDB by form: 1 /forms + 1 /variables + 10 /records pages (page size 500) = 12 HTTP calls
         ddb_path = tmp_path / "bench50.duckdb"
         export_mod.export_to_duckdb_by_form(sdk, "BENCH50", str(ddb_path), batch_size=200)
-        assert counts == {"forms": 1, "variables": 1, "records": 50}
-        assert sum(counts.values()) == 52
+        assert counts == {"forms": 1, "variables": 1, "records": 10}
+        assert sum(counts.values()) == 12
         assert all("formId" not in flt for flt in record_filters)
 
         with duckdb_mod.connect(str(ddb_path)) as dconn:
@@ -1668,7 +1668,7 @@ def test_by_form_exports_50_forms_5000_records_single_pass_http_counts(tmp_path:
                 }
                 assert col_types[f"VAL_{empty_i:02d}"] == "BIGINT"
 
-        # 2. SQL by form with quality_gate_enabled=True: still 52 HTTP calls (0 extra /variables calls!)
+        # 2. SQL by form with quality_gate_enabled=True: still 12 HTTP calls (0 extra /variables calls!)
         counts.update({"forms": 0, "variables": 0, "records": 0})
         record_filters.clear()
         sql_path = tmp_path / "bench50.sqlite"
@@ -1679,8 +1679,8 @@ def test_by_form_exports_50_forms_5000_records_single_pass_http_counts(tmp_path:
             quality_gate_enabled=True,
             batch_size=200,
         )
-        assert counts == {"forms": 1, "variables": 1, "records": 50}
-        assert sum(counts.values()) == 52
+        assert counts == {"forms": 1, "variables": 1, "records": 10}
+        assert sum(counts.values()) == 12
         assert all("formId" not in flt for flt in record_filters)
 
         with sqlite3.connect(sql_path) as sconn:
