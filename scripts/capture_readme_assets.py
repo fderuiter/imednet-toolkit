@@ -204,8 +204,9 @@ async def _capture_tui_svgs_async() -> None:
             await pilot.press("enter")
             await pilot.pause(0.6)
             svg = app.export_screenshot(title="imednet tui --simulation")
-        # Normalize any typographic dashes to ASCII hyphens to satisfy lint_readme.py.
+        # Normalize typographic dashes and strip trailing whitespace for pre-commit.
         svg = svg.replace("\u2014", "-").replace("\u2013", "-")
+        svg = "\n".join(line.rstrip() for line in svg.splitlines()) + "\n"
         out_path.write_text(svg, encoding="utf-8")
         print(f"Captured {out_path.relative_to(REPO_ROOT)} ({len(svg)} bytes)")
 
