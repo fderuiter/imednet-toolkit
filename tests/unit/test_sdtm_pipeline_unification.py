@@ -1058,7 +1058,14 @@ def test_sink_base_sdtm_lineage_quality_gate_and_filter_branch_helpers(tmp_path:
             variable_type="text",
             form_id=303,
             form_key="F_AE",
-        )
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="bad-var!",
+            variable_type="text",
+            form_id=303,
+            form_key="F_AE",
+        ),
     ]
     retained = list(
         apply_quality_gate(MagicMock(), "ST", [obj_rec], cfg_schema_only, variables=vars_ae)
