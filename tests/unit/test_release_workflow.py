@@ -22,7 +22,8 @@ import tighten_dependencies as td
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 RELEASE_PLEASE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release-please.yml"
-MAIN_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "main.yml"
+CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+MAIN_ASSURANCE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "main-assurance.yml"
 MANIFEST_PATH = ROOT / ".release-please-manifest.json"
 RELEASE_PLEASE_CONFIG_PATH = ROOT / "release-please-config.json"
 RELEASE_APP_WIZARD_PATH = ROOT / "scripts" / "wizards" / "setup-release-please-app.sh"
@@ -491,6 +492,11 @@ def test_release_please_concurrency(release_please_workflow: dict) -> None:
     assert isinstance(concurrency, dict)
     assert concurrency.get("group") == "${{ github.workflow }}-${{ github.ref }}"
     assert concurrency.get("cancel-in-progress") == "false"
+
+    push_cfg = release_please_workflow["on"]["push"]
+    paths_ignore = push_cfg.get("paths-ignore", [])
+    assert "!packages/*/README.md" in paths_ignore
+    assert "!packages/*/src/**/*.md" in paths_ignore
 
 
 def test_release_please_permissions_and_app_token_scoping(
@@ -1366,16 +1372,15 @@ def test_shared_build_constraints_pin_hatchling_across_main_and_release_workflow
     assert "printf 'hatchling==" not in release_run
     assert "$RUNNER_TEMP/build-constraints.txt" not in release_run
 
-    main_workflow = yaml.load(
-        MAIN_WORKFLOW_PATH.read_text(encoding="utf-8"),
-        Loader=yaml.BaseLoader,
-    )
-    main_build_step = next(
-        s
-        for s in main_workflow["jobs"]["build"]["steps"]
-        if s.get("name") == "Build Workspace Packages"
-    )
-    assert "--build-constraints ../../build-constraints.txt" in main_build_step["run"]
+    for wf_path in (CI_WORKFLOW_PATH, MAIN_ASSURANCE_WORKFLOW_PATH):
+        wf = yaml.load(
+            wf_path.read_text(encoding="utf-8"),
+            Loader=yaml.BaseLoader,
+        )
+        build_step = next(
+            s for s in wf["jobs"]["build"]["steps"] if s.get("name") == "Build Workspace Packages"
+        )
+        assert "--build-constraints ../../build-constraints.txt" in build_step["run"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")

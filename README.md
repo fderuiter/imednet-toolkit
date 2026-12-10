@@ -14,7 +14,7 @@
   <a href="https://pypi.org/project/imednet/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/imednet.svg"></a>
   <a href="https://pypi.org/project/imednet/"><img alt="Supported Python versions" src="https://img.shields.io/pypi/pyversions/imednet.svg"></a>
   <a href="https://github.com/fderuiter/imednet-toolkit/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/pypi/l/imednet.svg"></a>
-  <a href="https://github.com/fderuiter/imednet-toolkit/actions/workflows/main.yml"><img alt="CI Pipeline status" src="https://img.shields.io/github/actions/workflow/status/fderuiter/imednet-toolkit/main.yml?branch=main"></a>
+  <a href="https://github.com/fderuiter/imednet-toolkit/actions/workflows/main-assurance.yml"><img alt="CI Pipeline status" src="https://img.shields.io/github/actions/workflow/status/fderuiter/imednet-toolkit/main-assurance.yml?branch=main"></a>
 </p>
 
 <p>

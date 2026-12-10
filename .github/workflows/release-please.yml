@@ -8,6 +8,8 @@ on:
       - 'docs/**'
       - 'examples/**'
       - '**/*.md'
+      - '!packages/*/README.md'
+      - '!packages/*/src/**/*.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

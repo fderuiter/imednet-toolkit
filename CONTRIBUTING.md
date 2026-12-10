@@ -337,15 +337,15 @@ Before opening a pull request that adds or modifies public APIs:
 4. Please follow the [Code of Conduct](https://github.com/fderuiter/imednet-toolkit/blob/main/CODE_OF_CONDUCT.md).
 
 ## Dependency-Aware CI Pipeline
-Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/main.yml`) runs `pre-commit` once for repository-wide formatting, Ruff linting, `typos --force-exclude`, and `detect-secrets`, while `plan` schedules `quality`, `build`, `docs`, `fuzzing`, and `integration-sandbox` in parallel before running affected `test` shards and `validate-package-consumption` behind an unconditional `ci-gate` status summary:
-- A change to a "leaf" package (e.g., the Airflow provider) builds workspace wheels and triggers `test` shards exclusively for that package across Python 3.12-3.14.
+Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/ci.yml` for PRs and `.github/workflows/main-assurance.yml` for `main` and nightly runs) runs consolidated `fast-checks` (`pre-commit`, README/root hygiene, smoke fuzzing, and smoke performance) on PRs alongside `quality`, 4 sharded `test-core` jobs + `core-coverage`, impacted plugin/provider `test-packages` on Python 3.12, and conditional `build`, `validate-package-consumption`, `integration-sandbox`, and `docs` behind a single `ci-gate` status summary. On `main` and nightly schedules, `main-assurance.yml` executes the full Python 3.12–3.14 matrix with built wheels, OpenSSF Scorecard, deep fuzzing, and docs deployment:
+- A change to a "leaf" package (e.g., the Airflow provider) tests exclusively that package on PRs and validates it across Python 3.12-3.14 on `main`.
 - A change to the core `imednet` package triggers the full validation matrix for all dependent packages in the monorepo.
-- Unit test-only changes skip `build`, `fuzzing` (unless fuzz-harness files changed), and `validate-package-consumption` while still running affected `test` shards and `quality`.
-- Documentation, `.agents/`, or Markdown-only changes skip `quality`, `build`, `test`, `fuzzing`, and `validate-package-consumption`, whereas `examples/` edits still run `quality` (`mypy`) while skipping `build` and `test`.
+- Unit test-only changes skip `build` and `validate-package-consumption` on PRs while still running affected test shards and `quality`.
+- Documentation, `.agents/`, or Markdown-only changes skip `quality`, `build`, `test`, and `validate-package-consumption`, whereas `examples/` edits still run `quality` (`mypy`) while skipping `build` and `test`.
 - Ensure your tests and linters pass locally before submitting a PR.
 - **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.12-3.14 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
   `hatch run lint:all` (or `uvx hatch run quality:all`)
 - **Adding or Updating Tools:** To add or update a package-scoped linting or security tool, do **not** add it to `.pre-commit-config.yaml` as an external hook or install it manually. Instead:
   1. Add or update the dependency in the `[tool.hatch.envs.lint]` block in the root `pyproject.toml` (or invoke via pinned `uvx --from "<tool>==<version>"` when upstream vendor pins conflict with `[tool.uv].constraint-dependencies`).
   2. Define or update the command in the `[tool.hatch.envs.lint.scripts]` section.
-  3. Ensure your new script is included in the `all` command sequence and `.github/workflows/main.yml` `quality` job so local runs and CI stay aligned.
+  3. Ensure your new script is included in the `all` command sequence and the `quality` job in `.github/workflows/ci.yml` and `.github/workflows/main-assurance.yml` so local runs and CI stay aligned.

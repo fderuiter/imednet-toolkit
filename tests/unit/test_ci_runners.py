@@ -185,3 +185,90 @@ def test_package_tests_rejects_unknown_package_sets_wheel_mode_and_propagates_ex
     )
     assert rc == 5
     assert seen_env["IMEDNET_TEST_WHEELS"] == "1"
+
+
+def test_package_tests_sharding_partitions_deterministically_and_validates_bounds(
+    tmp_path: Path,
+) -> None:
+    all_core_tests = run_package_tests.select_package_tests("core", repo_root=ROOT)
+    assert len(all_core_tests) >= 4
+
+    sharded_lists: list[list[str]] = []
+    for shard_idx in range(1, 5):
+        captured: list[list[str]] = []
+
+        def _capture(cmd, _cwd, _env, *, _captured=captured):
+            _captured.append(list(cmd))
+            return 0
+
+        rc = run_package_tests.main(
+            [
+                "--wheel-dir",
+                str(tmp_path / "empty"),
+                "--shard-index",
+                str(shard_idx),
+                "--shard-total",
+                "4",
+                "--cov-fail-under",
+                "0",
+                "core",
+            ],
+            cwd=ROOT,
+            base_env={},
+            runner=_capture,
+        )
+        assert rc == 0
+        assert len(captured) == 1
+        cmd = captured[0]
+        assert "--cov=imednet" in cmd
+        assert "--cov-fail-under=0" in cmd
+        ignore_idx = cmd.index("--ignore=tests/live/")
+        shard_tests = cmd[ignore_idx + 1 :]
+        assert shard_tests
+        sharded_lists.append(shard_tests)
+
+    # Every test appears in exactly one shard and shards are balanced within +/- 1 file.
+    combined = [t for shard in sharded_lists for t in shard]
+    assert sorted(combined) == all_core_tests
+    assert len(combined) == len(set(combined))
+    sizes = [len(shard) for shard in sharded_lists]
+    assert max(sizes) - min(sizes) <= 1
+
+    called = False
+
+    def _should_not_run(_cmd, _cwd, _env):
+        nonlocal called
+        called = True
+        return 0
+
+    # Reject mismatched or out-of-range shard arguments.
+    for bad_args in (
+        ["--shard-index", "1", "core"],
+        ["--shard-total", "4", "core"],
+        ["--shard-index", "0", "--shard-total", "4", "core"],
+        ["--shard-index", "5", "--shard-total", "4", "core"],
+        ["--shard-index", "1", "--shard-total", "0", "core"],
+    ):
+        assert (
+            run_package_tests.main(
+                bad_args,
+                cwd=ROOT,
+                base_env={},
+                runner=_should_not_run,
+            )
+            == 1
+        )
+    assert not called
+
+    # Empty shard returns 0 without invoking pytest.
+    small_repo = tmp_path / "small_repo"
+    (small_repo / "tests").mkdir(parents=True)
+    (small_repo / "tests" / "test_only_one.py").write_text("import imednet\n", encoding="utf-8")
+    rc_empty = run_package_tests.main(
+        ["--shard-index", "2", "--shard-total", "4", "--cov-fail-under", "0", "core"],
+        cwd=small_repo,
+        base_env={},
+        runner=_should_not_run,
+    )
+    assert rc_empty == 0
+    assert not called

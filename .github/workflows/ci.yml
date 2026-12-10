@@ -1,0 +1,697 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  merge_group: {}
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  # ------------------------------------------------------------------
+  # JOB 0: PR TITLE LINT (Pull requests only, including title edits)
+  # ------------------------------------------------------------------
+  semantic-pr-title:
+    name: Semantic PR Title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read # Required to inspect PR title metadata via the GitHub API
+    steps:
+      - name: Validate PR title
+        if: "!contains(github.event.pull_request.user.login, '[bot]')"
+        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            chore
+            docs
+            ci
+            test
+            refactor
+            perf
+            revert
+
+  # ------------------------------------------------------------------
+  # JOB 1: DETECT CHANGES & PLAN
+  # ------------------------------------------------------------------
+  plan:
+    name: Plan CI Execution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      core_impacted: ${{ steps.set-matrix.outputs.core_impacted }}
+      plugin_matrix: ${{ steps.set-matrix.outputs.plugin_matrix }}
+      build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
+      run_quality: ${{ steps.set-matrix.outputs.run_quality }}
+      run_docs: ${{ steps.set-matrix.outputs.run_docs }}
+      run_docs_pr: ${{ steps.filter.outputs.docs_pr }}
+      run_packaging: ${{ steps.filter.outputs.packaging }}
+      run_integration: ${{ steps.filter.outputs.export_logic }}
+      run_fuzzing: ${{ steps.filter.outputs.fuzzing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            export_logic:
+              - 'packages/**/integrations/**'
+              - 'packages/**/tests/integration/**'
+              - 'packages/plugins-sinks/**'
+              - 'docker-compose.yml'
+            fuzzing:
+              - 'tests/core/test_fuzz.py'
+              - 'tests/core/corpora/**'
+              - 'tests/utils/verification_reporter.py'
+            packaging:
+              - 'packages/*/pyproject.toml'
+              - 'packages/*/README.md'
+              - 'packages/core/src/imednet/spi/**'
+              - 'pyproject.toml'
+              - 'build-constraints.txt'
+              - 'scripts/tighten_dependencies.py'
+              - 'scripts/validate_package_consumption.py'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/release.yml'
+            docs_pr:
+              - 'docs/**'
+              - 'examples/**'
+              - 'README.md'
+              - 'packages/*/README.md'
+              - 'scripts/build_docs.py'
+              - 'scripts/typecheck_docs.py'
+              - 'scripts/validate_docs.py'
+              - 'scripts/verify_pyodide_tutorials.py'
+              - '.github/workflows/ci.yml'
+
+      - name: Get changed files
+        id: changed-files
+        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
+        with:
+          separator: ","
+
+      - name: Determine Impacted Packages
+        id: set-matrix
+        env:
+          ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
+          ALL_OLD_NEW_RENAMED_FILES: ${{ steps.changed-files.outputs.all_old_new_renamed_files }}
+        run: |
+          PLAN=$(printf '%s\n%s\n' "${ALL_CHANGED_FILES:-}" "${ALL_OLD_NEW_RENAMED_FILES:-}" | tr ',' '\n' | python3 scripts/ci_plan.py)
+          echo "Impacted packages: $PLAN"
+          echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
+          echo "core_impacted=$(echo "$PLAN" | jq -r '.test | any(. == "core")')" >> "$GITHUB_OUTPUT"
+          echo "plugin_matrix=$(echo "$PLAN" | jq -c '[.test[] | select(. != "core")]')" >> "$GITHUB_OUTPUT"
+          echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
+          echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
+          echo "run_docs=$(echo "$PLAN" | jq -r '.docs')" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # JOB 2: FAST CHECKS (Pre-commit, README/root hygiene, smoke fuzz/perf)
+  # ------------------------------------------------------------------
+  fast-checks:
+    name: Fast Checks
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Restore pre-commit environments
+        id: cache-pre-commit
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            pre-commit-${{ runner.os }}-
+
+      - name: Run pre-commit hooks
+        run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
+
+      - name: Run README & Root Hygiene Checks
+        run: |
+          python scripts/lint_readme.py
+          python scripts/check_root_files.py
+          python -c "
+          import sys
+          import scripts.validate_docs as vd
+          checks = [
+              vd.check_documented_extras,
+              vd.check_packages_registered,
+              vd.check_readme_github_pages_routes,
+              vd.check_pypi_install_tags,
+              vd.check_cli_snippets,
+          ]
+          failed = any(fn() for fn in checks)
+          sys.exit(1 if failed else 0)
+          "
+          python -c "
+          import re
+          from pathlib import Path
+
+          text = Path('README.md').read_text(encoding='utf-8')
+          match = re.search(r'\x60\x60\x60python\n(.*?)\n\x60\x60\x60', text, re.DOTALL)
+          assert match is not None, 'Quick Start python snippet not found in README.md'
+          snippet = match.group(1)
+          assert 'simulation_mode=True' in snippet, 'Quick Start snippet must use simulation_mode=True'
+          exec(compile(snippet, 'README.md', 'exec'), {})
+          "
+
+      - name: Restore Fuzzing Corpus Cache
+        id: restore-fuzz-corpus
+        if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/verification/fuzz_corpus/
+          key: fuzz-corpus-${{ runner.os }}-sha256-restore-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-sha256-
+            fuzz-corpus-${{ runner.os }}-
+
+      - name: Run Coverage-Guided Fuzzing (25,000 iterations)
+        if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
+        env:
+          IMEDNET_FUZZ_RUNS: "25000"
+          IMEDNET_FUZZ_MAX_TOTAL_TIME: "600"
+          IMEDNET_FUZZ_UNIT_TIMEOUT: "10"
+        run: pytest tests/core/test_fuzz.py -m fuzzing -v
+
+      - name: Aggregate Fuzzing Verification Report
+        if: always() && (needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true')
+        run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track fuzzing
+
+      - name: Save Fuzzing Verification Artifact
+        if: always() && (needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzzing-report
+          path: reports/verification/fuzzing_report.json
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Upload Fuzzing Crash Artifacts
+        if: always() && hashFiles('.cache/verification/fuzz_artifacts/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzzing-crash-artifacts
+          path: .cache/verification/fuzz_artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run Performance Smoke Benchmarks
+        if: needs.plan.outputs.run_quality == 'true'
+        env:
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: pytest tests/core/test_performance.py -m performance -v
+
+      - name: Aggregate Performance Verification Report
+        if: always() && needs.plan.outputs.run_quality == 'true'
+        run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track performance
+
+      - name: Save Performance Verification Artifact
+        if: always() && needs.plan.outputs.run_quality == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-report
+          path: reports/verification/performance_report.json
+          if-no-files-found: error
+          retention-days: 5
+
+  # ------------------------------------------------------------------
+  # JOB 3: QUALITY GATE (Workspace Quality & Security)
+  # ------------------------------------------------------------------
+  quality:
+    name: Workspace Quality & Security
+    needs: [plan]
+    if: needs.plan.outputs.run_quality == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        id: setup-workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          restore-uvx-tools-cache: "true"
+
+      - name: Restore Mypy Cache
+        id: cache-mypy
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            mypy-${{ runner.os }}-py3.12-
+
+      - name: Run Workspace Quality & Security Gates
+        run: |
+          export UV_CACHE_DIR="$HOME/.cache/uvx-tools"
+          python scripts/run_quality_gates.py
+
+  # ------------------------------------------------------------------
+  # JOB 4A: SHARDED CORE TESTS (4 balanced shards on Python 3.12)
+  # ------------------------------------------------------------------
+  test-core:
+    name: Test core Shard ${{ matrix.shard }}/4 (Python 3.12)
+    needs: [plan]
+    if: needs.plan.outputs.core_impacted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+
+      - name: Run Sharded Core Tests
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: |
+          mkdir -p reports/verification/coverage
+          export COVERAGE_FILE="reports/verification/coverage/core-shard-${SHARD_INDEX}.cov"
+          python scripts/run_package_tests.py core \
+            --shard-index "$SHARD_INDEX" \
+            --shard-total 4 \
+            --cov-fail-under 0
+
+      - name: Upload Shard Coverage Data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-core-shard-${{ matrix.shard }}
+          path: reports/verification/coverage/core-shard-${{ matrix.shard }}.cov
+          if-no-files-found: error
+          retention-days: 1
+
+  # ------------------------------------------------------------------
+  # JOB 4B: COMBINED CORE COVERAGE GATE (>=90% across all 4 shards)
+  # ------------------------------------------------------------------
+  core-coverage:
+    name: Core Coverage Gate
+    needs: [plan, test-core]
+    if: needs.plan.outputs.core_impacted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Download Shard Coverage Data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-core-shard-*
+          path: reports/verification/coverage
+          merge-multiple: true
+
+      - name: Combine Coverage and Enforce 90% Gate
+        run: |
+          export COVERAGE_FILE="reports/verification/coverage/combined.cov"
+          coverage combine reports/verification/coverage/core-shard-*.cov
+          coverage report --fail-under=90
+
+  # ------------------------------------------------------------------
+  # JOB 4C: IMPACTED PLUGINS & PROVIDERS TESTS (Python 3.12)
+  # ------------------------------------------------------------------
+  test-plugins:
+    name: Test ${{ matrix.package }} (Python 3.12)
+    needs: [plan]
+    if: needs.plan.outputs.plugin_matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+
+      - name: Run Tests
+        env:
+          PACKAGE: ${{ matrix.package }}
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: python scripts/run_package_tests.py "$PACKAGE"
+
+  # ------------------------------------------------------------------
+  # JOB 5A: CONDITIONAL BUILD DISTRIBUTION (Packaging/pyproject/SPI)
+  # ------------------------------------------------------------------
+  build:
+    name: Build Distribution
+    needs: [plan]
+    if: >-
+      needs.plan.outputs.build_matrix != '[]' &&
+      (needs.plan.outputs.run_packaging == 'true' || github.event_name != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Tighten Internal Dependencies
+        run: python scripts/tighten_dependencies.py --rewrite
+
+      - name: Build Workspace Packages
+        env:
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+        run: |
+          mapfile -t built_packages < <(echo "$BUILD_MATRIX" | jq -r '.[]')
+          if [ "${#built_packages[@]}" -gt 0 ]; then
+            verify_dirs=()
+            for pkg_dir in "${built_packages[@]}"; do
+              package="packages/$pkg_dir"
+              if [ -f "$package/pyproject.toml" ]; then
+                (
+                  cd "$package"
+                  uv build --build-constraints ../../build-constraints.txt --out-dir dist
+                  rm -f dist/.gitignore
+                )
+                verify_dirs+=("$package/dist")
+              fi
+            done
+            python scripts/tighten_dependencies.py --verify-wheels "${verify_dirs[@]}"
+          else
+            echo "No package sources changed; skipping wheel builds."
+          fi
+
+      - name: Upload Core Artifact
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'core')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-core
+          path: packages/core/dist/
+          retention-days: 1
+
+      - name: Upload Workflows Artifact
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-workflows')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-workflows
+          path: packages/plugins-workflows/dist/
+          retention-days: 1
+
+      - name: Upload Providers Artifact
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'providers-airflow')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-providers
+          path: packages/providers-airflow/dist/
+          retention-days: 1
+
+      - name: Upload Sinks Artifact
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-sinks')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-sinks
+          path: packages/plugins-sinks/dist/
+          retention-days: 1
+
+      - name: Upload TUI Artifact
+        if: contains(fromJSON(needs.plan.outputs.build_matrix), 'plugins-tui')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-tui
+          path: packages/plugins-tui/dist/
+          retention-days: 1
+
+      - name: Restore Internal Dependencies
+        if: always()
+        run: python scripts/tighten_dependencies.py --restore
+
+  # ------------------------------------------------------------------
+  # JOB 5B: VALIDATE PACKAGE CONSUMPTION (Conditional on packaging)
+  # ------------------------------------------------------------------
+  validate-package-consumption:
+    name: Validate Package Consumption
+    needs: [plan, build]
+    if: >-
+      needs.plan.outputs.build_matrix != '[]' &&
+      (needs.plan.outputs.run_packaging == 'true' || github.event_name != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Download Built Artifacts
+        if: needs.plan.outputs.build_matrix != '[]'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Validate Package Consumption
+        run: python scripts/validate_package_consumption.py --wheel-dir dist
+
+  # ------------------------------------------------------------------
+  # JOB 5C: INTEGRATION SANDBOX (Hermetic testing for localizable sinks)
+  # ------------------------------------------------------------------
+  integration-sandbox:
+    name: Hermetic Integration Sandbox
+    needs: [plan]
+    if: needs.plan.outputs.run_integration == 'true' && needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Run Hermetic Integration Sandbox
+        env:
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+        run: |
+          trap 'docker compose down -v' EXIT
+          echo "Starting ephemeral containerized databases..."
+          if ! docker compose up -d --wait --wait-timeout 120; then
+            echo "Containerized databases failed to become healthy:"
+            docker compose ps
+            docker compose logs
+            exit 1
+          fi
+          echo "Running integration tests..."
+          IMEDNET_TEST_CONTAINERS=1 pytest packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v
+
+  # ------------------------------------------------------------------
+  # JOB 6: CONDITIONAL DOCUMENTATION BUILD (docs/examples/README on PRs)
+  # ------------------------------------------------------------------
+  docs:
+    name: Build Documentation
+    needs: [plan]
+    if: needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+
+      - name: Restore Docs Mypy Cache
+        id: cache-docs-mypy
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache/docs
+          key: mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            mypy-docs-${{ runner.os }}-py3.12-
+
+      - name: Build and Validate Documentation
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            uv run --group docs python scripts/build_docs.py --skip-linkcheck --mypy-cache-dir .mypy_cache/docs
+          else
+            uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
+          fi
+
+      - name: Restore Playwright Chromium Cache
+        id: cache-playwright
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-1.65.2
+
+      - name: Install Playwright Chromium Binaries
+        if: steps.cache-playwright.outputs.cache-hit != 'true'
+        run: uv run --no-project --with "playwright==1.65.2" playwright install chromium
+
+      - name: Install Playwright Chromium System Dependencies
+        run: uv run --no-project --with "playwright==1.65.2" playwright install-deps chromium
+
+      - name: Verify Interactive Pyodide Tutorials
+        run: uv run --no-project --with "playwright==1.65.2" python scripts/verify_pyodide_tutorials.py --html-dir docs/_build/html
+
+      - name: Verify Documentation Accessibility and Diagrams in Chromium
+        env:
+          IMEDNET_REQUIRE_PLAYWRIGHT: "1"
+          IMEDNET_BUILT_HTML_DIR: docs/_build/html
+        run: |
+          uv run --with "playwright==1.65.2" pytest -o addopts="" tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
+          rm -rf reports coverage.xml .coverage* .pytest_cache test-results playwright-report
+
+      - name: Assert Clean Working Tree
+        run: |
+          if ! git diff --quiet docs/; then
+            echo "Uncommitted changes detected in docs/:"
+            git diff --name-only docs/
+            echo ""
+            echo "Diff:"
+            git diff docs/
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain docs/)" ]; then
+            echo "Untracked generated files detected in docs/:"
+            git status --short docs/
+            exit 1
+          fi
+          git diff --exit-code docs/
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree is dirty after documentation build:"
+            git status --short
+            exit 1
+          fi
+
+      - name: Upload Documentation Preview Artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-html-preview
+          path: docs/_build/html
+          retention-days: 5
+
+  # ------------------------------------------------------------------
+  # JOB 7: CI GATE (Unconditional Single Required Status Summary)
+  # ------------------------------------------------------------------
+  ci-gate:
+    name: CI Gate
+    needs:
+      - semantic-pr-title
+      - plan
+      - fast-checks
+      - quality
+      - test-core
+      - core-coverage
+      - test-plugins
+      - build
+      - validate-package-consumption
+      - integration-sandbox
+      - docs
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify Upstream Job Results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
+            echo "One or more upstream CI jobs failed or were cancelled." >&2
+            exit 1
+          fi

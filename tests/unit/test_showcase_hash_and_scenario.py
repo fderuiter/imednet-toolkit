@@ -63,15 +63,16 @@ def test_readme_persona_anchor_links() -> None:
 
     content = readme_path.read_text(encoding="utf-8")
 
-    # Verify CI badge targets canonical main.yml pipeline and preserves branch query
+    # Verify CI badge targets canonical main-assurance.yml workflow and preserves branch query
     ci_img, ci_target = _extract_readme_ci_badge(content)
-    assert "main.yml?branch=main" in ci_img, (
-        f"Expected CI badge image to target main.yml with branch=main, got {ci_img}"
+    assert "main-assurance.yml?branch=main" in ci_img, (
+        f"Expected CI badge image to target main-assurance.yml with branch=main, got {ci_img}"
     )
-    assert ci_target == "https://github.com/fderuiter/imednet-toolkit/actions/workflows/main.yml", (
-        f"Expected CI badge destination to point to main.yml, got {ci_target}"
-    )
-    assert "ci.yml" not in content, "README.md must not reference obsolete ci.yml workflow"
+    assert (
+        ci_target
+        == "https://github.com/fderuiter/imednet-toolkit/actions/workflows/main-assurance.yml"
+    ), f"Expected CI badge destination to point to main-assurance.yml, got {ci_target}"
+    assert "main.yml" not in content, "README.md must not reference retired main.yml workflow"
 
     # Match persona links
     ie_match = re.search(r"\[Integration Engineer Scenario Explorer\]\(([^)]+)\)", content)
@@ -120,21 +121,22 @@ def test_readme_persona_anchor_links() -> None:
 
 
 def test_readme_ci_badge_target() -> None:
-    """Verify that README CI badge points to canonical main.yml workflow and preserves branch query."""
+    """Verify that README CI badge points to canonical main-assurance.yml workflow and preserves branch query."""
     repo_root = get_repo_root()
     readme_path = repo_root / "README.md"
     assert readme_path.exists(), "README.md must exist"
 
     content = readme_path.read_text(encoding="utf-8")
-    assert "ci.yml" not in content, "README.md must not reference obsolete ci.yml workflow"
+    assert "main.yml" not in content, "README.md must not reference retired main.yml workflow"
 
     ci_img, ci_target = _extract_readme_ci_badge(content)
-    assert "main.yml?branch=main" in ci_img, (
-        f"Expected CI badge image to target main.yml with branch=main, got {ci_img}"
+    assert "main-assurance.yml?branch=main" in ci_img, (
+        f"Expected CI badge image to target main-assurance.yml with branch=main, got {ci_img}"
     )
-    assert ci_target == "https://github.com/fderuiter/imednet-toolkit/actions/workflows/main.yml", (
-        f"Expected CI badge destination to point to main.yml, got {ci_target}"
-    )
+    assert (
+        ci_target
+        == "https://github.com/fderuiter/imednet-toolkit/actions/workflows/main-assurance.yml"
+    ), f"Expected CI badge destination to point to main-assurance.yml, got {ci_target}"
 
 
 def test_docs_markup_defines_matching_panels_and_scenario_select() -> None:

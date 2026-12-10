@@ -11,7 +11,7 @@ Verification Loop
 
 Before proposing any code change, execute and pass all CI quality gates locally.
 
-1. Read ``.github/workflows/main.yml`` (the ``pre-commit``, ``quality``, and ``test`` jobs) to identify the authoritative lint, format, type-check, and test commands.
+1. Read ``.github/workflows/ci.yml`` and ``.github/workflows/main-assurance.yml`` (the ``fast-checks``, ``quality``, and test jobs) to identify the authoritative lint, format, type-check, and test commands.
 2. Run the full gate in order (contributors must execute ``uvx pre-commit run --all-files`` before opening pull requests):
 
    .. code-block:: bash
