@@ -121,6 +121,39 @@ UNVERIFIED_SCHEMA_CONSTRAINTS_MESSAGE = (
 
 
 @dataclass(frozen=True)
+class ReadinessEvaluation:
+    """Structured schema readiness evaluation for a Study Record."""
+
+    score: float
+    reasons: list[str] = field(default_factory=list)
+    hard_errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _synthesize_checkbox_rule_data(
+    data: Mapping[str, Any],
+    resolved_indicators: Mapping[str, tuple[str, CompiledVariablePlan, str]],
+) -> Mapping[str, Any]:
+    """Synthesize parent Checkbox values from checked ``var___<code>`` indicators for rule evaluation."""
+    if not resolved_indicators:
+        return data
+    indicators_by_parent: dict[str, list[tuple[str, str]]] = {}
+    for ind_key, (parent_name, _, suffix) in resolved_indicators.items():
+        indicators_by_parent.setdefault(parent_name, []).append((ind_key, suffix))
+    rule_data_mut = dict(data)
+    for parent_name, entries in indicators_by_parent.items():
+        if parent_name not in rule_data_mut or _is_empty_value(rule_data_mut[parent_name]):
+            checked_codes = [
+                suffix
+                for ind_key, suffix in entries
+                if suffix and _is_checked_indicator_value(data.get(ind_key))
+            ]
+            if checked_codes:
+                rule_data_mut[parent_name] = "`".join(checked_codes)
+    return rule_data_mut
+
+
+@dataclass(frozen=True)
 class SchemaCapabilities:
     """Constraint enforcement capabilities known for a validation schema."""
 
@@ -2714,7 +2747,8 @@ def _validate_record_data_impl(
                 _record_error(exc.message, variable_name=name, rule_id="length", exc=exc)
 
     if plan.compiled_rules:
-        report = _LOGIC_EVALUATOR.evaluate_compiled_rules(plan.compiled_rules, data)
+        rule_data = _synthesize_checkbox_rule_data(data, resolved_indicators)
+        report = _LOGIC_EVALUATOR.evaluate_compiled_rules(plan.compiled_rules, rule_data)
         for warn in report.warnings:
             logger.warning(
                 "Query rule '%s' triggered on form '%s': %s",
@@ -2759,38 +2793,51 @@ def _validate_record_data_impl(
     return _finish()
 
 
-def calculate_readiness_score(
+def evaluate_readiness(
     schema: ValidationSchemaProtocol,
     form_key: str,
     data: dict[str, Any],
     *,
     study_key: str | None = None,
-) -> tuple[float, list[str]]:
-    """Calculate the schema readiness score for a Study Record's data.
+) -> ReadinessEvaluation:
+    """Evaluate schema readiness for a Study Record's data with structured errors and warnings.
 
     Returns:
-        A tuple of (score, list of validation failure or warning reasons).
+        A :class:`ReadinessEvaluation` containing the numeric ``score``, combined
+        ``reasons``, blocking ``hard_errors``, and non-blocking ``warnings``.
     """
     plan = _get_compiled_form_plan(schema, form_key, study_key=study_key)
     variables = plan.readiness_active_variables
     retired_variables = plan.readiness_retired_variables
     if not variables and not retired_variables:
         if not plan.is_known:
-            return 0.0, [f"Unknown form {form_key}"]
+            msg = f"Unknown form {form_key}"
+            return ReadinessEvaluation(score=0.0, reasons=[msg], hard_errors=[msg])
         if data:
-            return 0.0, [f"Unknown variables: {', '.join(data)}"]
-        return 100.0, []
+            msg = f"Unknown variables: {', '.join(data)}"
+            return ReadinessEvaluation(score=0.0, reasons=[msg], hard_errors=[msg])
+        return ReadinessEvaluation(score=100.0)
 
     data_map: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
     valid_count = 0
     reasons: list[str] = []
+    hard_errors: list[str] = []
+    warnings: list[str] = []
     resolved_indicators: dict[str, tuple[str, CompiledVariablePlan, str]] = {}
     enforces_required = schema_enforces_required(schema, study_key=study_key)
     has_unverified_omission = False
 
+    def _record_hard_error(message: str) -> None:
+        reasons.append(message)
+        hard_errors.append(message)
+
+    def _record_warning(message: str) -> None:
+        reasons.append(message)
+        warnings.append(message)
+
     if not variables:
         if not data_map:
-            return 100.0, []
+            return ReadinessEvaluation(score=100.0)
         unknown_only: list[str] = []
         for k in data_map:
             if k in retired_variables:
@@ -2815,8 +2862,9 @@ def calculate_readiness_score(
         }
         if not present_retired_only:
             if unknown_only:
-                return 0.0, [f"Unknown variables: {', '.join(unknown_only)}"]
-            return 100.0, []
+                msg = f"Unknown variables: {', '.join(unknown_only)}"
+                return ReadinessEvaluation(score=0.0, reasons=[msg], hard_errors=[msg])
+            return ReadinessEvaluation(score=100.0)
         eval_variables: Mapping[str, CompiledVariablePlan] = present_retired_only
         unknown = unknown_only
     else:
@@ -2824,14 +2872,19 @@ def calculate_readiness_score(
             for name, var_plan in variables.items():
                 req_policy = var_plan.constraints.required_policy
                 if req_policy == "yes":
-                    reasons.append(f"Missing required variable: {name}")
+                    _record_hard_error(f"Missing required variable: {name}")
                 elif req_policy == "auto_query":
-                    reasons.append(f"Auto Query warning for variable {name}: variable is missing")
+                    _record_warning(f"Auto Query warning for variable {name}: variable is missing")
             if not reasons:
                 reasons.append("Empty record data")
             if not enforces_required:
-                reasons.append(_unverified_readiness_reason(form_key))
-            return 0.0, reasons
+                _record_warning(_unverified_readiness_reason(form_key))
+            return ReadinessEvaluation(
+                score=0.0,
+                reasons=reasons,
+                hard_errors=hard_errors,
+                warnings=warnings,
+            )
 
         unknown = []
         for k in data_map:
@@ -2860,18 +2913,16 @@ def calculate_readiness_score(
         }
         eval_variables = {**variables, **present_retired} if present_retired else variables
 
-    expected_count = len(eval_variables) + (len(unknown) if not variables else 0)
+    expected_count = len(eval_variables) + len(unknown)
     if expected_count == 0:
-        return 100.0, []
+        return ReadinessEvaluation(score=100.0)
 
     if unknown:
-        reasons.append(f"Unknown variables: {', '.join(unknown)}")
+        _record_hard_error(f"Unknown variables: {', '.join(unknown)}")
 
     is_cache = isinstance(schema, BaseSchemaCache)
-    indicators_by_parent: dict[str, list[tuple[str, CompiledVariablePlan, str]]] = {}
     failed_indicator_parents: set[str] = set()
     for ind_key, (parent_name, parent_plan, suffix) in resolved_indicators.items():
-        indicators_by_parent.setdefault(parent_name, []).append((ind_key, parent_plan, suffix))
         ind_val = data_map[ind_key]
         is_sens = global_sensitivity_registry.is_sensitive(
             ind_key
@@ -2879,7 +2930,7 @@ def calculate_readiness_score(
         shown_ind_name = f"{parent_name}___{MASKED_SENTINEL}" if is_sens and suffix else ind_key
         if _contains_masked_sentinel(ind_val):
             failed_indicator_parents.add(parent_name)
-            reasons.append(
+            _record_hard_error(
                 f"Variable {shown_ind_name} invalid: Variable '{shown_ind_name}' on form "
                 f"'{form_key}' contains masked PHI sentinel '{MASKED_SENTINEL}'"
             )
@@ -2889,11 +2940,11 @@ def calculate_readiness_score(
                 _validate_checkbox_indicator_value(ind_val)
             except ValidationError as exc:
                 failed_indicator_parents.add(parent_name)
-                reasons.append(f"Variable {shown_ind_name} invalid: {exc!s}")
+                _record_hard_error(f"Variable {shown_ind_name} invalid: {exc!s}")
         if not is_cache and (not suffix or suffix not in parent_plan.choices_set):
             failed_indicator_parents.add(parent_name)
             shown_suffix = MASKED_SENTINEL if is_sens else suffix
-            reasons.append(
+            _record_hard_error(
                 f"Variable {shown_ind_name} invalid: Invalid choice '{shown_suffix}' for "
                 f"variable '{shown_ind_name}' on form '{form_key}'. "
                 f"Allowed values: {parent_plan.constraints.choices}"
@@ -2917,9 +2968,9 @@ def calculate_readiness_score(
                 valid_count += 1
                 continue
             if constraints.required_policy == "yes":
-                reasons.append(f"Missing required variable: {name}")
+                _record_hard_error(f"Missing required variable: {name}")
             elif constraints.required_policy == "auto_query":
-                reasons.append(f"Auto Query warning for variable {name}: variable is missing")
+                _record_warning(f"Auto Query warning for variable {name}: variable is missing")
                 if has_clinical_data and enforces_required:
                     valid_count += 1
                 elif not enforces_required:
@@ -2946,7 +2997,7 @@ def calculate_readiness_score(
                 if constraints.required_policy == "yes":
                     raise ValidationError("Required variable is empty")
                 if constraints.required_policy == "auto_query":
-                    reasons.append(f"Auto Query warning for variable {name}: value is empty")
+                    _record_warning(f"Auto Query warning for variable {name}: value is empty")
                 if not enforces_required:
                     has_unverified_omission = True
                     continue
@@ -2969,7 +3020,7 @@ def calculate_readiness_score(
                         if not _evaluate_range_check(value, rc, allow_dmy=allow_dmy):
                             rc_msg = _format_range_check_message(name, form_key, value, rc)
                             if rc.soft_hard == "Soft":
-                                reasons.append(
+                                _record_warning(
                                     f"Soft RangeCheck warning for variable {name}: {rc_msg}"
                                 )
                             else:
@@ -2983,36 +3034,48 @@ def calculate_readiness_score(
             if name not in failed_indicator_parents:
                 valid_count += 1
         except Exception as e:
-            reasons.append(f"Variable {name} invalid: {e!s}")
+            _record_hard_error(f"Variable {name} invalid: {e!s}")
 
     if not is_cache and plan.compiled_rules:
-        if indicators_by_parent:
-            rule_data_mut = dict(data_map)
-            for p_name, p_entries in indicators_by_parent.items():
-                if p_name not in rule_data_mut or _is_empty_value(rule_data_mut[p_name]):
-                    checked_codes = [
-                        suf
-                        for ind_k, _, suf in p_entries
-                        if suf and _is_checked_indicator_value(data_map.get(ind_k))
-                    ]
-                    if checked_codes:
-                        rule_data_mut[p_name] = "`".join(checked_codes)
-            rule_data: Mapping[str, Any] = rule_data_mut
-        else:
-            rule_data = data_map
+        rule_data = _synthesize_checkbox_rule_data(data_map, resolved_indicators)
         report = _LOGIC_EVALUATOR.evaluate_compiled_rules(plan.compiled_rules, rule_data)
-        for err in report.errors:
-            reasons.append(f"Rule {err.rule_name} failed: {err.message}")
+        if report.errors:
+            expected_count += len(report.errors)
+            for err in report.errors:
+                _record_hard_error(f"Rule {err.rule_name} failed: {err.message}")
         for warn in report.warnings:
-            reasons.append(f"Rule {warn.rule_name} warning: {warn.message}")
+            _record_warning(f"Rule {warn.rule_name} warning: {warn.message}")
 
     if not enforces_required and has_unverified_omission:
         unverified_reason = _unverified_readiness_reason(form_key)
         if unverified_reason not in reasons:
             reasons.append(unverified_reason)
+        if unverified_reason not in warnings:
+            warnings.append(unverified_reason)
 
     score = (valid_count / expected_count) * 100.0
-    return score, reasons
+    return ReadinessEvaluation(
+        score=score,
+        reasons=reasons,
+        hard_errors=hard_errors,
+        warnings=warnings,
+    )
+
+
+def calculate_readiness_score(
+    schema: ValidationSchemaProtocol,
+    form_key: str,
+    data: dict[str, Any],
+    *,
+    study_key: str | None = None,
+) -> tuple[float, list[str]]:
+    """Calculate the schema readiness score for a Study Record's data.
+
+    Returns:
+        A tuple of (score, list of validation failure or warning reasons).
+    """
+    evaluation = evaluate_readiness(schema, form_key, data, study_key=study_key)
+    return evaluation.score, evaluation.reasons
 
 
 def _has_existing_record_target(record: Mapping[str, Any] | BaseRecordRequest | Any) -> bool:

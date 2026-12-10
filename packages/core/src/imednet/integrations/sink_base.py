@@ -407,6 +407,11 @@ class SinkConfig:
     allow_standards_errors:
         When ``True``, governed ``ERROR`` violations do not fail the pre-write
         readiness gate if ``score >= min_standards_score``. Defaults to ``False``.
+    allow_schema_errors:
+        When ``True``, schema ``hard_errors`` (such as failing hard
+        ``BusinessLogicRule`` checks or unknown variables) do not drop records
+        in the quality gate if ``score >= min_schema_readiness_score``.
+        Defaults to ``False``.
     """
 
     study_key: str
@@ -436,6 +441,7 @@ class SinkConfig:
     preserve_record_id: bool | None = None
     unconfigured_domain_policy: UnconfiguredDomainPolicy | None = None
     allow_standards_errors: bool = False
+    allow_schema_errors: bool = False
     schema: ValidationSchemaProtocol | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -461,6 +467,8 @@ class SinkConfig:
             raise ValueError("preserve_record_id must be a boolean or None")
         if not isinstance(self.allow_standards_errors, bool):
             raise ValueError("allow_standards_errors must be a boolean")
+        if not isinstance(self.allow_schema_errors, bool):
+            raise ValueError("allow_schema_errors must be a boolean")
         if not self.idempotent and (self.incremental or self.state_provider is not None):
             raise ExportConfigurationError(
                 "SinkConfig(idempotent=False) cannot be combined with incremental=True or "
@@ -2296,10 +2304,11 @@ def _evaluate_quality_gate_record(
     study_cfg: Any,
     gate_form_map: Mapping[Any, str],
     seen_gate_cdash: set[tuple[str, str]],
+    active_reg: Any = None,
 ) -> bool:
     """Return True if ``record`` passes schema readiness and log optional CDASH warnings."""
     from imednet.core.context import reset_study_context, set_study_context
-    from imednet.validation.cache import calculate_readiness_score
+    from imednet.validation import evaluate_readiness
 
     if hasattr(record, "model_dump"):
         rec_dict = record.model_dump()
@@ -2335,18 +2344,45 @@ def _evaluate_quality_gate_record(
             data = rec_dict.get("data", {})
         if not isinstance(data, Mapping):
             data = {}
-        score, reasons = calculate_readiness_score(schema, fk, dict(data))
+        evaluation = evaluate_readiness(schema, fk, dict(data))
+        score = evaluation.score
+        reasons = evaluation.reasons
+        hard_errors = evaluation.hard_errors
     finally:
         reset_study_context(ctx_token)
 
-    if score < config.min_schema_readiness_score:
-        logger.info(
-            "Dropped record %s (Score: %.1f < %.1f). Reasons: %s",
-            rec_dict.get("record_id", "Unknown"),
-            score,
-            config.min_schema_readiness_score,
-            "; ".join(reasons),
-        )
+    below_threshold = score < config.min_schema_readiness_score
+    has_blocking_errors = bool(hard_errors and not getattr(config, "allow_schema_errors", False))
+    if below_threshold or has_blocking_errors:
+        drop_reasons = hard_errors if (has_blocking_errors and not below_threshold) else reasons
+        if getattr(config, "mask_phi", True) is not False:
+            reg = (
+                active_reg
+                if active_reg is not None
+                else build_study_sensitivity_registry(
+                    resolve_sink_phi_keys(study_key, config=config)
+                )
+            )
+            safe_reasons = [_scrub_standards_text(reason, registry=reg) for reason in drop_reasons]
+        else:
+            safe_reasons = list(drop_reasons)
+        if below_threshold:
+            logger.info(
+                "Dropped record %s (Score: %.1f < %.1f). Reasons: %s",
+                rec_dict.get("record_id", "Unknown"),
+                score,
+                config.min_schema_readiness_score,
+                "; ".join(safe_reasons),
+            )
+        else:
+            logger.info(
+                "Dropped record %s (Score: %.1f >= %.1f, %d hard error(s)). Errors: %s",
+                rec_dict.get("record_id", "Unknown"),
+                score,
+                config.min_schema_readiness_score,
+                len(hard_errors),
+                "; ".join(safe_reasons),
+            )
         return False
 
     if isinstance(data, Mapping):
@@ -2513,6 +2549,7 @@ def apply_quality_gate(
             study_cfg=study_cfg,
             gate_form_map=gate_form_map,
             seen_gate_cdash=seen_gate_cdash,
+            active_reg=active_reg,
         ):
             yield record
         else:
@@ -2637,6 +2674,7 @@ async def async_apply_quality_gate(
             study_cfg=study_cfg,
             gate_form_map=gate_form_map,
             seen_gate_cdash=seen_gate_cdash,
+            active_reg=active_reg,
         ):
             yield record
         else:
