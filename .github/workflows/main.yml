@@ -57,7 +57,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           sync: "false"
       - name: Restore pre-commit environments
         id: cache-pre-commit
@@ -100,7 +100,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -188,7 +188,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Restore Mypy Cache
@@ -196,9 +196,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache
-          key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
           restore-keys: |
-            mypy-${{ runner.os }}-py3.11-
+            mypy-${{ runner.os }}-py3.12-
 
       - name: Run Workspace Quality & Security Gates
         run: python scripts/run_quality_gates.py
@@ -208,7 +208,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache
-          key: mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
   # ------------------------------------------------------------------
   # JOB 2: BUILD ARTIFACT (Builds the library)
@@ -228,7 +228,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Tighten Internal Dependencies
         run: python scripts/tighten_dependencies.py --rewrite
@@ -320,7 +320,7 @@ jobs:
       fail-fast: false
       matrix:
         package: ${{ fromJSON(needs.plan.outputs.matrix) }}
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -330,7 +330,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           extra-groups: "docs"
-          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.package == fromJSON(needs.plan.outputs.matrix)[0] && (matrix.python-version == '3.12' || matrix.python-version == '3.13') }}
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.package == fromJSON(needs.plan.outputs.matrix)[0] && (matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14') }}
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -376,7 +376,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Run Hermetic Integration Sandbox
         env:
@@ -484,7 +484,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -516,7 +516,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           extra-groups: "docs"
 
       - name: Restore Docs Mypy Cache
@@ -524,9 +524,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache/docs
-          key: mypy-docs-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
           restore-keys: |
-            mypy-docs-${{ runner.os }}-py3.11-
+            mypy-docs-${{ runner.os }}-py3.12-
 
       - name: Build and Validate Documentation
         env:
@@ -543,7 +543,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache/docs
-          key: mypy-docs-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
       - name: Restore Playwright Chromium Cache
         id: cache-playwright

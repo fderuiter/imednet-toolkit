@@ -19,20 +19,22 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_published_packages_keep_supported_python_lines() -> None:
-    """Workspace tooling must not retire a published package's Python support."""
+    """Published packages enforce Python >=3.12,<3.15 (3.12, 3.13, 3.14)."""
     for path in ROOT.glob("packages/*/pyproject.toml"):
         project = tomllib.loads(path.read_text())["project"]
         supported = SpecifierSet(project["requires-python"])
-        assert "3.10.99" not in supported, path
-        for version in ("3.11", "3.12", "3.13"):
+        assert "3.11.99" not in supported, path
+        assert "3.15.0" not in supported, path
+        for version in ("3.12", "3.13", "3.14"):
             assert version in supported, path
 
 
 def test_workspace_rejects_python_without_patched_selector_support() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     supported = SpecifierSet(project["requires-python"])
-    assert "3.11.4" not in supported
-    for version in ("3.11.5", "3.12", "3.13"):
+    assert "3.11.99" not in supported
+    assert "3.15.0" not in supported
+    for version in ("3.12", "3.13", "3.14"):
         assert version in supported
 
 
@@ -170,7 +172,7 @@ def test_collect_locked_external_packages_covers_universal_lock_and_markers() ->
 @pytest.mark.parametrize(
     ("vulnerable_pkg", "expected_marker_fragment"),
     [
-        ("atheris", "3.12"),
+        ("atheris", "sys_platform != 'win32'"),
         ("colorama", "win32"),
     ],
 )
@@ -180,7 +182,7 @@ def test_audit_dependencies_fails_on_vulnerable_marker_gated_entries_on_py311_li
     vulnerable_pkg: str,
     expected_marker_fragment: str,
 ) -> None:
-    """Vulnerable Python 3.12 or win32 marker-gated entries fail audit_dependencies.py on Python 3.11 Linux."""
+    """Vulnerable non-win32 or win32 marker-gated entries fail audit_dependencies.py regardless of host platform."""
     observed_pylock_markers: dict[str, str] = {}
 
     def _hybrid_runner(
@@ -290,7 +292,7 @@ def test_audit_dependencies_rejects_omitted_packages_versions_and_skips(
     (repo / "uv.lock").write_text(
         """
 version = 1
-requires-python = ">=3.11.5"
+requires-python = ">=3.12,<3.15"
 
 [[package]]
 name = "imednet-workspace"

@@ -112,7 +112,23 @@ def test_workspace_manifest_and_readme_include_tui() -> None:
     assert "imednet[tui]" in readme_content
     assert "./packages/plugins-tui" in readme_content
     assert 'pip install "imednet[tui]"' not in readme_content
-    assert readme_content.count("uv sync --locked --all-packages --all-extras") >= 2
+    tui_section_match = re.search(
+        r"<summary>Install <code>imednet-tui</code> / <code>imednet\[tui\]</code> from a source checkout</summary>.*?</details>",
+        readme_content,
+        flags=re.DOTALL,
+    )
+    bootstrap_section_match = re.search(
+        r"<summary>Bootstrap the full 5-package contributor workspace</summary>.*?</details>",
+        readme_content,
+        flags=re.DOTALL,
+    )
+    assert tui_section_match is not None, "TUI source-checkout section missing from README.md"
+    assert bootstrap_section_match is not None, (
+        "Contributor bootstrap section missing from README.md"
+    )
+    assert "uv sync --locked --all-packages --all-extras" in tui_section_match.group(0)
+    assert "imednet tui --simulation" in tui_section_match.group(0)
+    assert "uv sync --locked --all-packages --all-extras" in bootstrap_section_match.group(0)
     assert "uv sync --extra dev --extra docs" not in readme_content
     assert "uv sync --all-packages --extra dev --extra docs" not in readme_content
 
@@ -170,6 +186,26 @@ def test_setup_wizard_stage6_recovery_guidance_mentions_all_packages() -> None:
 
     # In Stage 6, when python check via uv fails, uv sync recovery instruction must include canonical flags
     assert "uv sync --locked --all-packages --all-extras" in stage6_content
+
+
+def test_setup_wizard_stage1_enforces_supported_python_range() -> None:
+    """Verify Stage 1 enforces Python >=3.12,<3.15 (3.12, 3.13, 3.14 only)."""
+    wizard_path = _get_setup_wizard_path()
+    content = wizard_path.read_text(encoding="utf-8")
+    stage1_content = _extract_stage_content(content, 1)
+
+    assert "3.11" not in stage1_content
+    assert "not ((3, 12) <= sys.version_info[:2] < (3, 15))" in stage1_content
+    assert ">=3.12,<3.15" in stage1_content
+
+    for major_minor, expected_ok in (
+        ((3, 11), False),
+        ((3, 12), True),
+        ((3, 13), True),
+        ((3, 14), True),
+        ((3, 15), False),
+    ):
+        assert ((3, 12) <= major_minor < (3, 15)) is expected_ok
 
 
 def test_setup_wizard_bash_syntax() -> None:

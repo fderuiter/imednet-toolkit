@@ -13,3 +13,7 @@ All distributions in the `imednet-toolkit` workspace follow independent Semantic
 ## Compatibility & Release Policy
 
 See [`docs/reference/compatibility.rst`](docs/reference/compatibility.rst) for supported Python versions, dependency bounds, public API stability contracts, and deprecation policies across workspace distributions.
+
+### Breaking Support Policy Notice
+
+CPython 3.11 support has been dropped across all five distributions and workspace checkouts. All packages now declare `requires-python = ">=3.12,<3.15"` (CPython 3.12, 3.13, and 3.14). Recreate any Python 3.11 or older virtual environments with a supported interpreter before upgrading.

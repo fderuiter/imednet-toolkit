@@ -5,7 +5,7 @@ description = "Monorepo workspace for imednet packages"
 authors = [
     { name = "Frederick de Ruiter", email = "127706008+fderuiter@users.noreply.github.com" }
 ]
-requires-python = ">=3.11.5"
+requires-python = ">=3.12,<3.15"
 dependencies = [
     "imednet",
     "imednet-workflows",
@@ -64,7 +64,8 @@ known-third-party = ["airflow"]
 
 [tool.ruff.lint]
 select = ["PL", "PIE", "FURB", "E", "F", "I", "N", "SLF", "D", "S", "B", "C4", "SIM", "UP", "PT", "RET", "RUF"]
-ignore = ["FURB110", "PLC0105", "PLC0415", "PLE0704", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", "PLW0108", "PLW0603", "PLW1510", "S106", "ANN", "S101", "E501", "E402", "E701", "E713", "F403", "F405", "N802", "F811"]
+# UP040/UP046/UP047: keep existing TypeAlias/Generic/TypeVar declarations for Pydantic/Sphinx compatibility.
+ignore = ["FURB110", "PLC0105", "PLC0415", "PLE0704", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", "PLW0108", "PLW0603", "PLW1510", "S106", "ANN", "S101", "E501", "E402", "E701", "E713", "F403", "F405", "N802", "F811", "UP040", "UP046", "UP047"]
 
 [tool.ruff.lint.pep8-naming]
 classmethod-decorators = ["field_validator", "model_validator"]
@@ -73,7 +74,7 @@ classmethod-decorators = ["field_validator", "model_validator"]
 convention = "google"
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 strict = true
 plugins = []
 files = [

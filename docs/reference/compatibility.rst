@@ -13,19 +13,19 @@ use semantic versioning even while the core classifier remains Beta.
      - Python / core
      - Dependency authority
    * - ``imednet``
-     - 3.11, 3.12, 3.13 / 1.x
+     - 3.12, 3.13, 3.14 / 1.x
      - Pydantic 2, HTTPX 0.28, Tenacity 9 within manifest bounds
    * - ``imednet-workflows``
-     - 3.11, 3.12, 3.13 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=1.0,<2
      - Pandas 2, filelock >=4.2.1,<5, cryptography per manifest
    * - ``imednet-plugins-sinks``
-     - 3.11, 3.12, 3.13 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=1.0,<2
      - Optional destination drivers per selected extra
    * - ``apache-airflow-providers-imednet``
-     - 3.11, 3.12, 3.13 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=1.0,<2
      - Airflow >=3.2,<4; additionally obey Airflow's Python constraints
    * - ``imednet-tui``
-     - 3.11, 3.12, 3.13 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=1.0,<2
      - Textual >=0.86 per manifest
 
 Newer Python versions allowed by metadata are not claimed tested until added to
@@ -37,12 +37,13 @@ verification before being advertised. Do not override vendor bounds to force a
 combination. Retire a Python line or raise required dependency floors in a major
 release, with a documented migration and security exception approved by the maintainer.
 
-Development and documentation checkouts require Python >=3.11.5 so patched
-Soup Sieve releases can install. Recreate older workspace virtual environments
-with a supported interpreter, then run ``uv sync --locked --all-packages --all-extras``.
-This patch minimum belongs to the workspace's tooling; the five published
-distributions retain their Python >=3.11 metadata. Workspace security constraints
-and the independent lockfile audit are documented in
+**Breaking support change (CPython 3.11 removed):** All five published
+distributions and workspace development/documentation checkouts require
+Python ``>=3.12,<3.15`` (CPython 3.12, 3.13, and 3.14). CPython 3.11 support
+has been retired by maintainer decision. Recreate Python 3.11 or older virtual
+environments with a supported interpreter, then run
+``uv sync --locked --all-packages --all-extras``. Workspace security
+constraints and the independent lockfile audit are documented in
 :doc:`security_exceptions`.
 
 Install core with ``pip install imednet``. Use ``imednet[cli]`` for optional dotenv
@@ -92,7 +93,7 @@ those exact files in clean environments outside the source checkout, inspect
 ``.github/workflows/release.yml``, ``build`` generates ``SHA256SUMS`` with pinned
 ``hatchling`` bounds and retains ``dist-<package>`` artifacts for 30 days;
 cache-free ``verify`` jobs verify those digests, run static/security checks,
-Python 3.11--3.13 wheel-mode ``pytest``, ``twine check --strict``, and
+Python 3.12--3.14 wheel-mode ``pytest``, ``twine check --strict``, and
 ``scripts/validate_package_consumption.py --wheel-dir dist --require-prebuilt``
 before ``publish`` uploads to PyPI, retains ``checksums-<package>`` for 90 days,
 and attaches ``SHA256SUMS`` to GitHub Releases (with ``workflow_dispatch``

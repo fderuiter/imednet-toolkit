@@ -36,7 +36,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Run Performance Suite
         env:

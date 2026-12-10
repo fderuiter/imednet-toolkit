@@ -614,9 +614,9 @@ _SOURCE_SECTION_KEYWORDS = (
 _PIP_REQ_TOKEN_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[([A-Za-z0-9_,\s-]+)\])?")
 
 REQUIRED_PYTHON_CLASSIFIERS = (
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 )
 WORKSPACE_PACKAGE_IDS = (
     "core",

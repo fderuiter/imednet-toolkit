@@ -9,15 +9,15 @@ gate in ``.github/workflows/release.yml``) to export ``uv.lock`` via
 into an OS temporary directory and audit every external package with
 ``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv --timeout 60 -f json``.
 Filelock must resolve to version 4.2.1 or newer; no workspace advisory is ignored.
-Workspace development and documentation require Python >=3.11.5 so patched
-Soup Sieve releases can install. Published package Python metadata is unchanged.
+Workspace development, documentation, and all five published distributions
+require Python ``>=3.12,<3.15`` (CPython 3.12, 3.13, and 3.14).
 
 Patched workspace dependencies
 ------------------------------
 
 The workspace's ``tool.uv.constraint-dependencies`` prevents vulnerable fresh
 resolutions as well as protecting the checked-in ``uv.lock`` and the detached
-Hatch ``lint`` environment across Python 3.11.5+, 3.12, and 3.13. These constraints
+Hatch ``lint`` environment across Python 3.12, 3.13, and 3.14. These constraints
 do not add runtime dependencies to the published SDK. The OpenTelemetry API,
 SDK and exporters resolve together using their upstream requirements.
 
@@ -104,7 +104,7 @@ an ephemeral ``uvx`` tool environment:
    uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
 
 Because ``semgrep==1.185.0`` is excluded from ``[tool.hatch.envs.lint].dependencies``,
-the ``lint`` environment runs on the active Python 3.11.5+, 3.12, or 3.13
+the ``lint`` environment runs on the active Python 3.12, 3.13, or 3.14
 interpreter without ``UV_NO_CONFIG`` and enforces all ``tool.uv.constraint-dependencies``
 security floors (including ``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``,
 ``mako>=1.4.2``, and ``apache-airflow-providers-smtp>=3.2.2``) with zero

@@ -2,6 +2,8 @@
 
 Terminal User Interface (TUI) plugin package for the iMednet Python SDK.
 
+Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`). Python 3.11 support has been dropped as a breaking change.
+
 ## Overview
 
 `imednet-tui` provides an interactive terminal user interface for exploring clinical studies, sites, subjects, and background jobs. It connects to the main `imednet` command-line interface via Python entry points (`imednet.cli_plugins`) without requiring terminal dependencies in headless runtime environments.

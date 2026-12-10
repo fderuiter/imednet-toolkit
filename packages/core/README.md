@@ -2,9 +2,9 @@
 
 Unofficial Python SDK for the iMednet clinical trials API.
 
-Requires Python 3.11 or newer. Recreate Python 3.10 virtual environments with a
-supported interpreter before upgrading; the minimum enables patched workflow
-file locking dependencies.
+Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`). Python 3.11 support has
+been dropped as a breaking change; recreate older virtual environments with a
+supported interpreter before upgrading.
 
 The `imednet` package contains the core SDK: typed models, HTTP client
 integration, endpoint wrappers, Data Dictionary utilities, and the base CLI commands.

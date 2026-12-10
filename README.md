@@ -33,7 +33,7 @@
   <img alt="Simulation Scenario Explorer displaying a typed ImednetSDK vital signs query and deterministic offline fixture DataFrame preview" src="docs/assets/explorer-light.png" width="100%">
 </picture>
 
-Explore live offline fixtures in the [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase) or run editable Python cells in the browser with [Live Pyodide Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html).
+Explore live offline fixtures in the [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase) or jump directly to a role view: [Integration Engineer Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-integration), [Clinical Data Manager Schema Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager), or [Regulatory Compliance Auditor Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-auditor). You can also run editable Python cells in the browser with [Live Pyodide Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html).
 
 <details>
 <summary>Preview the Textual Terminal UI (<code>imednet tui --simulation</code>)</summary>
@@ -75,7 +75,7 @@ Explore live offline fixtures in the [Simulation Scenario Explorer](https://fder
     <td width="50%" valign="top">
       <h3>CLI, TUI &amp; Data Dictionary</h3>
       <p>
-        Compile, convert, diff, and validate study schemas with <code>imednet datadict</code>, execute operational pipelines with <code>imednet workflows</code>, and inspect studies, subjects, and batch jobs interactively in the terminal with <code>ImednetTuiApp</code>.
+        Compile, convert, diff, and validate study schemas with <code>imednet datadict</code> (<code>from-csv</code>, <code>from-odm</code>, <code>to-odm</code>, <code>from-redcap</code>, <code>from-api</code>, <code>validate</code>, <code>diff</code>, <code>schema</code>; see the <a href="https://fderuiter.github.io/imednet-toolkit/how-to/data_dictionary.html">Data Dictionary Guide</a>), execute operational pipelines with <code>imednet workflows</code>, and inspect studies, subjects, and batch jobs interactively in the terminal with <code>ImednetTuiApp</code>.
       </p>
     </td>
   </tr>
@@ -143,12 +143,19 @@ cd imednet-toolkit
 pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
 ```
 
+Or install all locked workspace packages and extras with `uv` and launch the TUI in offline simulation mode:
+
+```bash
+uv sync --locked --all-packages --all-extras
+uv run imednet tui --simulation
+```
+
 </details>
 
 <details>
 <summary>Bootstrap the full 5-package contributor workspace</summary>
 
-Run the interactive environment wizard to verify Python 3.11.5+, configure UTF-8 encoding, sync all five workspace packages, and self-test the CLI:
+Run the interactive environment wizard to verify Python 3.12-3.14 (`>=3.12,<3.15`), configure UTF-8 encoding, sync all five workspace packages, and self-test the CLI:
 
 ```bash
 bash scripts/wizards/setup-imednet-env.sh
@@ -163,7 +170,7 @@ uv sync --locked --all-packages --all-extras
 </details>
 
 > [!NOTE]
-> Published packages support Python 3.11 or newer. Local development and documentation checkouts require Python **3.11.5+** for patched selector dependencies. Recreate Python 3.10 virtual environments before upgrading.
+> Published packages and local workspace checkouts support **Python 3.12, 3.13, and 3.14** (`>=3.12,<3.15`). Python 3.11 support has been dropped as a breaking change; recreate Python 3.11 or older virtual environments before upgrading.
 
 ## Architecture
 

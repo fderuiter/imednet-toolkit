@@ -27,7 +27,7 @@ pip install -e "./packages/providers-airflow[export,duckdb,sinks,openlineage,all
 ```
 
 **Required Dependencies:**
-This package requires `imednet`, `imednet-workflows` (for incremental Airflow `Variable` checkpointing), and `apache-airflow>=3.2.0,<4.0.0`.
+This package requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`), `imednet`, `imednet-workflows` (for incremental Airflow `Variable` checkpointing), and `apache-airflow>=3.2.0,<4.0.0`. Python 3.11 support has been dropped as a breaking change.
 
 **Build Targets & Namespace Compatibility (Hatchling):**
 This package uses Hatchling as its build backend, targeting `src/apache_airflow_providers_imednet`, registering the `apache_airflow_provider` discovery entry point (`apache_airflow_providers_imednet:get_provider_info`), and dynamically aliasing `airflow.providers.imednet.*` to the public provider modules.

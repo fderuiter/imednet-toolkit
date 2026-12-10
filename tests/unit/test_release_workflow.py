@@ -1066,7 +1066,7 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         )
 
     verify_test = jobs["verify-test"]
-    assert verify_test["strategy"]["matrix"]["python-version"] == ["3.11", "3.12", "3.13"]
+    assert verify_test["strategy"]["matrix"]["python-version"] == ["3.12", "3.13", "3.14"]
     verify_test_setup = next(
         s for s in verify_test["steps"] if s.get("uses") == "./.github/actions/setup-workspace"
     )

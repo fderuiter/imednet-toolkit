@@ -79,6 +79,6 @@
   </g>
 
   <!-- Footer Strip -->
-  <text class="meta" x="80" y="576">pip install imednet   |   Python 3.11+   |   MIT License</text>
+  <text class="meta" x="80" y="576">pip install imednet   |   Python 3.12-3.14   |   MIT License</text>
   <text class="meta" x="844" y="576">fderuiter.github.io/imednet-toolkit</text>
 </svg>

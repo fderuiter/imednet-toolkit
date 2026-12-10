@@ -2,6 +2,8 @@
 
 Unified database sinks plugin for the iMednet Python SDK.
 
+Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`). Python 3.11 support has been dropped as a breaking change.
+
 ## Install
 
 ### Published PyPI Releases

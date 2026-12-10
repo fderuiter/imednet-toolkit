@@ -164,7 +164,7 @@ def test_baseurl_validation_is_independent_of_working_directory(monkeypatch, tmp
 
 
 def test_all_workspace_packages_declare_readme_license_and_python_classifiers() -> None:
-    """Every publishable workspace package declares readme, MIT license, and Python 3.11-3.13 classifiers."""
+    """Every publishable workspace package declares readme, MIT license, and Python 3.12-3.14 classifiers."""
     packages_dir = Path(__file__).resolve().parents[2] / "packages"
     expected_dirs = {
         "core",
@@ -190,8 +190,10 @@ def test_all_workspace_packages_declare_readme_license_and_python_classifiers() 
         assert readme_file.read_text(encoding="utf-8").strip() != ""
 
         assert project.get("license") == "MIT"
+        assert project.get("requires-python") == ">=3.12,<3.15"
 
         classifiers = set(project.get("classifiers", []))
+        assert "Programming Language :: Python :: 3.11" not in classifiers
         for py_classifier in REQUIRED_PYTHON_CLASSIFIERS:
             assert py_classifier in classifiers, (
                 f"{manifest_path} missing classifier {py_classifier!r}"
@@ -219,12 +221,16 @@ def test_built_workspace_wheels_emit_markdown_description_and_mit_license(tmp_pa
             meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
             msg = email.message_from_bytes(zf.read(meta_name))
 
+        from packaging.specifiers import SpecifierSet
+
         found_names.add(msg["Name"])
         assert msg["Description-Content-Type"] == "text/markdown"
         assert msg["License-Expression"] == "MIT"
+        assert SpecifierSet(msg["Requires-Python"]) == SpecifierSet(">=3.12,<3.15")
         payload = msg.get_payload()
         assert isinstance(payload, str) and len(payload.strip()) > 50
         classifiers = set(msg.get_all("Classifier", []))
+        assert "Programming Language :: Python :: 3.11" not in classifiers
         for py_classifier in REQUIRED_PYTHON_CLASSIFIERS:
             assert py_classifier in classifiers
 

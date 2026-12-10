@@ -5,7 +5,7 @@ inputs:
   python-version:
     description: "Python version to install via actions/setup-python."
     required: false
-    default: "3.11"
+    default: "3.12"
   use-cache:
     description: "Whether to restore (and optionally save) ~/.cache/uv."
     required: false

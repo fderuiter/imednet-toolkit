@@ -23,10 +23,11 @@ pip install -e ./packages/plugins-workflows
 ```
 
 **Required Dependencies:**
-Requires Python 3.11 or newer, `imednet`, `pandas`, `cryptography`, and
-`filelock>=4.2.1` for cross-platform file locking. Recreate Python 3.10 virtual
-environments before upgrading. UAT commands are included; there is no separate
-`uat` extra.
+Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`), `imednet`, `pandas`,
+`cryptography`, and `filelock>=4.2.1` for cross-platform file locking. Python
+3.11 support has been dropped as a breaking change; recreate Python 3.11 or
+older virtual environments before upgrading. UAT commands are included; there
+is no separate `uat` extra.
 
 ## Programmatic Usage
 

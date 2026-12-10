@@ -76,10 +76,10 @@
     <g transform="translate(0, 74)">
       <rect class="pill-bg" x="0" y="0" width="166" height="24" rx="8" />
       <text class="pill-text" x="10" y="16">simulation_mode=True</text>
-      <rect class="card" x="176" y="0" width="104" height="24" rx="8" />
-      <text class="mono-muted" x="186" y="16">Python 3.11+</text>
-      <rect class="card" x="290" y="0" width="122" height="24" rx="8" />
-      <text class="mono-muted" x="300" y="16">CDISC ODM/SDTM</text>
+      <rect class="card" x="176" y="0" width="120" height="24" rx="8" />
+      <text class="mono-muted" x="184" y="16">Python 3.12-3.14</text>
+      <rect class="card" x="306" y="0" width="122" height="24" rx="8" />
+      <text class="mono-muted" x="316" y="16">CDISC ODM/SDTM</text>
     </g>
   </g>
 

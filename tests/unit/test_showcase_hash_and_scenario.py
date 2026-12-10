@@ -38,6 +38,23 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _extract_readme_ci_badge(content: str) -> tuple[str, str]:
+    """Extract (badge_img_src, badge_link_href) from Markdown or HTML CI badge markup."""
+    md_match = re.search(
+        r"\[!\[CI[^\]]*\]\((https://img\.shields\.io/github/actions/workflow/status/[^)]+)\)\]\((https://github\.com/[^)]+)\)",
+        content,
+    )
+    if md_match:
+        return md_match.group(1), md_match.group(2)
+
+    html_match = re.search(
+        r'<a\s+[^>]*href="(https://github\.com/[^"]+)"[^>]*>\s*<img\s+[^>]*src="(https://img\.shields\.io/github/actions/workflow/status/[^"]+)"[^>]*/?>\s*</a>',
+        content,
+    )
+    assert html_match, "CI badge link not found in README.md"
+    return html_match.group(2), html_match.group(1)
+
+
 def test_readme_persona_anchor_links() -> None:
     """Verify that README role links target distinct persona panel IDs instead of generic anchors."""
     repo_root = get_repo_root()
@@ -47,12 +64,7 @@ def test_readme_persona_anchor_links() -> None:
     content = readme_path.read_text(encoding="utf-8")
 
     # Verify CI badge targets canonical main.yml pipeline and preserves branch query
-    ci_match = re.search(
-        r"\[!\[CI\]\((https://img\.shields\.io/github/actions/workflow/status/[^)]+)\)\]\((https://github\.com/[^)]+)\)",
-        content,
-    )
-    assert ci_match, "CI badge link not found in README.md"
-    ci_img, ci_target = ci_match.groups()
+    ci_img, ci_target = _extract_readme_ci_badge(content)
     assert "main.yml?branch=main" in ci_img, (
         f"Expected CI badge image to target main.yml with branch=main, got {ci_img}"
     )
@@ -116,12 +128,7 @@ def test_readme_ci_badge_target() -> None:
     content = readme_path.read_text(encoding="utf-8")
     assert "ci.yml" not in content, "README.md must not reference obsolete ci.yml workflow"
 
-    ci_match = re.search(
-        r"\[!\[CI\]\((https://img\.shields\.io/github/actions/workflow/status/[^)]+)\)\]\((https://github\.com/[^)]+)\)",
-        content,
-    )
-    assert ci_match, "CI badge link not found in README.md"
-    ci_img, ci_target = ci_match.groups()
+    ci_img, ci_target = _extract_readme_ci_badge(content)
     assert "main.yml?branch=main" in ci_img, (
         f"Expected CI badge image to target main.yml with branch=main, got {ci_img}"
     )
