@@ -194,6 +194,28 @@ _DRIFT_GATE_CACHE: dict[type, tuple[bool, bool]] = {}
 _WIRE_NON_WIRE_KEYS_CACHE: dict[type, frozenset[str]] = {}
 _HAS_VALIDATE_BY_ALIAS: bool = "by_alias" in inspect.signature(BaseModel.model_validate).parameters
 
+
+def _probe_full_schema_serialization() -> bool:
+    """Return True if pydantic-core accepts a full validation schema as ``serialization``."""
+    import pydantic_core
+
+    validate_fn = getattr(
+        getattr(pydantic_core, "_pydantic_core", None),
+        "validate_core_schema",
+        None,
+    )
+    if validate_fn is None:
+        return True
+    list_schema: Any = core_schema.list_schema(core_schema.any_schema())
+    try:
+        validate_fn(core_schema.union_schema([list_schema], serialization=list_schema))
+        return True
+    except pydantic_core.SchemaError:
+        return False
+
+
+_SUPPORTS_FULL_SCHEMA_SERIALIZATION: bool = _probe_full_schema_serialization()
+
 _OPTIONAL_SCHEMA_TYPES: dict[Callable[[Any], Any], str] = {
     _optional_int: "int",
     _optional_bool: "bool",
@@ -273,7 +295,9 @@ def _build_fast_path_field_schema(
 
     js_meta: dict[str, Any] = {"pydantic_js_functions": [_js_preserve]}
     schema_type = inner_schema.get("type")
-    inner_serialization: Any = inner_schema.get("serialization")
+    inner_serialization: Any = (
+        inner_schema if _SUPPORTS_FULL_SCHEMA_SERIALIZATION else inner_schema.get("serialization")
+    )
 
     if normalizer is _optional_str:
         if (

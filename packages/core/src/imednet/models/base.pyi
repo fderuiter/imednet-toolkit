@@ -31,6 +31,10 @@ _WIRE_FIELD_METADATA_CACHE: dict[type, tuple[set[str], list[tuple[str, str | Non
 _DRIFT_GATE_CACHE: dict[type, tuple[bool, bool]]
 _WIRE_NON_WIRE_KEYS_CACHE: dict[type, frozenset[str]]
 _HAS_VALIDATE_BY_ALIAS: bool
+
+def _probe_full_schema_serialization() -> bool: ...
+
+_SUPPORTS_FULL_SCHEMA_SERIALIZATION: bool
 _OPTIONAL_SCHEMA_TYPES: dict[Callable[[Any], Any], str]
 _REQUIRED_SCHEMA_TYPES: dict[Callable[[Any], Any], str]
 _WRAPPER_FIELD_SCHEMA_TYPES: frozenset[str]
