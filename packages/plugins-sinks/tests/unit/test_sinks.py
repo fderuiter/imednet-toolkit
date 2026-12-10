@@ -902,7 +902,7 @@ class TestSnowflakeExportSink:
             study_key="STUDY1",
             account="acct",
             user="user",
-            password="secret",
+            password="secret",  # pragma: allowlist secret
             database="DB",
             schema="PUBLIC",
             warehouse="WH",
@@ -933,7 +933,7 @@ class TestSnowflakeExportSink:
             study_key="STUDY1",
             account="acct",
             user="user",
-            password="secret",
+            password="secret",  # pragma: allowlist secret
             database="DB",
             schema="PUBLIC",
             warehouse="WH",
@@ -1062,7 +1062,7 @@ class TestSnowflakeExportSink:
             study_key="STUDY1",
             account="acct",
             user="user",
-            password="secret",
+            password="secret",  # pragma: allowlist secret
             database="DB",
             schema="PUBLIC",
             warehouse="WH",
@@ -1091,7 +1091,7 @@ class TestSnowflakeExportSink:
             study_key="STUDY1",
             account="acct",
             user="user",
-            password="secret",
+            password="secret",  # pragma: allowlist secret
             database="DB",
             schema="PUBLIC",
             warehouse="WH",
@@ -1159,7 +1159,7 @@ class TestSnowflakeExportSink:
             "study_key": "STUDY1",
             "account": "acct",
             "user": "user",
-            "password": "secret",
+            "password": "secret",  # pragma: allowlist secret
             "database": "DB",
             "schema": "PUBLIC",
             "warehouse": "WH",
@@ -1190,7 +1190,7 @@ class TestSnowflakeExportSink:
             "study_key": "STUDY1",
             "account": "acct",
             "user": "user",
-            "password": "secret",
+            "password": "secret",  # pragma: allowlist secret
             "database": "DB",
             "schema": "PUBLIC",
             "warehouse": "WH",
@@ -1310,7 +1310,7 @@ class TestSnowflakeExportSink:
             study_key="study1",
             account="my_acct",
             user="my_user",
-            password="secret",
+            password="secret",  # pragma: allowlist secret
             database="clinical_db",
             schema="study_schema",
             warehouse="compute_wh",
@@ -1714,7 +1714,7 @@ def test_export_to_snowflake(monkeypatch, tmp_path):
         study_key="STUDY1",
         account="acct",
         user="user",
-        password="secret",
+        password="secret",  # pragma: allowlist secret
         database="DB",
         schema="PUBLIC",
         warehouse="WH",
