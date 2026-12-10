@@ -13,6 +13,8 @@ import heapq
 import inspect
 import itertools
 import logging
+import sys
+import threading
 import types
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
@@ -2631,6 +2633,35 @@ class _AsyncMapperSdkShim:
             self._variables = items
 
 
+_GIL_SWITCH_LOCK = threading.Lock()
+_GIL_SWITCH_ACTIVE = 0
+_GIL_SWITCH_SAVED: float | None = None
+_ASYNC_WORKER_SWITCH_INTERVAL = 0.001
+
+
+@contextmanager
+def _cooperative_gil_interval() -> Iterator[None]:
+    """Temporarily lower the CPython GIL switch interval during CPU-bound worker threads."""
+    global _GIL_SWITCH_ACTIVE, _GIL_SWITCH_SAVED
+    with _GIL_SWITCH_LOCK:
+        if _GIL_SWITCH_ACTIVE == 0:
+            current = sys.getswitchinterval()
+            if current > _ASYNC_WORKER_SWITCH_INTERVAL:
+                _GIL_SWITCH_SAVED = current
+                sys.setswitchinterval(_ASYNC_WORKER_SWITCH_INTERVAL)
+            else:
+                _GIL_SWITCH_SAVED = None
+        _GIL_SWITCH_ACTIVE += 1
+    try:
+        yield
+    finally:
+        with _GIL_SWITCH_LOCK:
+            _GIL_SWITCH_ACTIVE -= 1
+            if _GIL_SWITCH_ACTIVE == 0 and _GIL_SWITCH_SAVED is not None:
+                sys.setswitchinterval(_GIL_SWITCH_SAVED)
+                _GIL_SWITCH_SAVED = None
+
+
 class AsyncRecordMapper(_RecordMapperBase):
     """Asynchronous EDC record-to-DataFrame and SDTM mapping workflow."""
 
@@ -2689,7 +2720,11 @@ class AsyncRecordMapper(_RecordMapperBase):
         **kwargs: Any,
     ) -> _T:
         """Execute synchronous CPU work in a worker thread with propagated contextvars."""
-        with self._execution_context(study_key), sdk_governance_context(self.sdk):
+        with (
+            self._execution_context(study_key),
+            sdk_governance_context(self.sdk),
+            _cooperative_gil_interval(),
+        ):
             ctx = contextvars.copy_context()
             return await asyncio.to_thread(ctx.run, func, *args, **kwargs)
 
@@ -3805,6 +3840,7 @@ class AsyncRecordMapper(_RecordMapperBase):
                     )
             return out
 
+        sub_batch_size = 100
         async for batch in self._iter_record_batches_async(
             study_key,
             visit_key=visit_key,
@@ -3813,9 +3849,18 @@ class AsyncRecordMapper(_RecordMapperBase):
             sort=_SDTM_RECORDS_SORT,
             group_by_subject=True,
         ):
-            frames = await self._run_in_thread(study_key, _process_sdtm_batch, batch)
-            for df in frames:
-                yield df
+            if len(batch) <= sub_batch_size:
+                frames = await self._run_in_thread(study_key, _process_sdtm_batch, batch)
+                for df in frames:
+                    yield df
+            else:
+                for start in range(0, len(batch), sub_batch_size):
+                    frames = await self._run_in_thread(
+                        study_key, _process_sdtm_batch, batch[start : start + sub_batch_size]
+                    )
+                    for df in frames:
+                        yield df
+                    await asyncio.sleep(0)
 
         if not unordered_mode:
             tail_frames = await self._run_in_thread(study_key, _finalize_remaining)
