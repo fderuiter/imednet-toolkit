@@ -22,6 +22,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "test-core",
         "core-coverage",
         "test-plugins",
+        "test-supported-python",
         "build",
         "validate-package-consumption",
         "integration-sandbox",
@@ -76,6 +77,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "core-coverage": 5,
         "test-plugins": 20,
         "build": 10,
+        "test-supported-python": 35,
         "validate-package-consumption": 15,
         "integration-sandbox": 15,
         "docs": 25,
@@ -375,8 +377,29 @@ def _assert_guardrail_contract(
     assert jobs["test-plugins"].get("if") == "needs.plan.outputs.plugin_matrix != '[]'"
 
     build_if = " ".join(str(jobs["build"].get("if", "")).split())
-    assert "needs.plan.outputs.build_matrix != '[]'" in build_if
-    assert "needs.plan.outputs.run_packaging == 'true'" in build_if
+    assert build_if == "needs.plan.outputs.build_matrix != '[]'"
+
+    supported_job = jobs["test-supported-python"]
+    assert set(_job_needs("test-supported-python")) == {"plan", "build"}
+    assert supported_job["strategy"]["matrix"]["python-version"] == ["3.13", "3.14"]
+    assert (
+        supported_job["strategy"]["matrix"]["package"]
+        == "${{ fromJSON(needs.plan.outputs.matrix) }}"
+    )
+    supported_if = " ".join(str(supported_job.get("if", "")).split())
+    assert "needs.plan.outputs.run_supported_python == 'true'" in supported_if
+    assert "needs.build.result == 'success'" in supported_if
+    supported_steps = supported_job["steps"]
+    supported_setup = next(s for s in supported_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert supported_setup.get("with", {}).get("extra-groups") == "docs"
+    supported_download = next(
+        s for s in supported_steps if s.get("name") == "Download Built Artifacts"
+    )
+    assert supported_download.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    supported_install = next(s for s in supported_steps if s.get("name") == "Install Built Wheels")
+    assert "uv pip install --force-reinstall --no-cache --no-deps" in supported_install["run"]
+    supported_run = next(s for s in supported_steps if s.get("name") == "Run Tests")
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in supported_run["run"]
 
     consumption_if = " ".join(str(jobs["validate-package-consumption"].get("if", "")).split())
     assert "needs.plan.outputs.build_matrix != '[]'" in consumption_if
@@ -424,6 +447,7 @@ def _assert_guardrail_contract(
         "plugin_matrix",
         "build_matrix",
         "run_quality",
+        "run_supported_python",
         "run_docs",
         "run_docs_pr",
         "run_packaging",
@@ -465,6 +489,7 @@ def _assert_guardrail_contract(
         "test-core",
         "core-coverage",
         "test-plugins",
+        "test-supported-python",
         "build",
         "validate-package-consumption",
         "integration-sandbox",
@@ -1846,7 +1871,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 34
+    assert total_jobs == 35
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -1910,7 +1935,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 23
+    assert setup_job_count == 24
 
     # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
     ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]
@@ -2054,46 +2079,84 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
         '["core","plugins-sinks","plugins-tui","plugins-workflows","providers-airflow"]'
     )
     for (
+        event_name,
         changed_csv,
         renamed_csv,
         expected_quality,
         expected_docs,
         expected_build,
         expected_test,
+        expected_supported_python,
     ) in (
-        ("docs/index.rst,AGENTS.md", None, "false", "true", "[]", "[]"),
-        ("AGENTS.md", "", "false", "false", "[]", "[]"),
-        ("examples/demo.py", "", "true", "false", "[]", "[]"),
+        ("pull_request", "docs/index.rst,AGENTS.md", None, "false", "true", "[]", "[]", "false"),
+        ("pull_request", "AGENTS.md", "", "false", "false", "[]", "[]", "false"),
+        ("pull_request", "examples/demo.py", "", "true", "false", "[]", "[]", "false"),
         (
+            "pull_request",
             "tests/unit/test_export_sinks_and_schema_caches.py",
             "",
             "true",
             "false",
             "[]",
             '["core"]',
+            "false",
         ),
         (
+            "merge_group",
+            "tests/unit/test_export_sinks_and_schema_caches.py",
+            "",
+            "true",
+            "false",
+            "[]",
+            '["core"]',
+            "true",
+        ),
+        (
+            "pull_request",
             "packages/core/src/imednet/deleted_module.py,docs/index.rst",
             "",
             "true",
             "true",
             '["core"]',
             all_packages_json,
+            "true",
         ),
         (
+            "pull_request",
             "docs/foo.md",
             "packages/core/src/imednet/foo.py,docs/foo.md",
             "true",
             "true",
             '["core"]',
             all_packages_json,
+            "true",
         ),
-        ("", "", "true", "true", all_packages_json, all_packages_json),
+        (
+            "pull_request",
+            "pyproject.toml",
+            "",
+            "true",
+            "true",
+            all_packages_json,
+            all_packages_json,
+            "true",
+        ),
+        (
+            "merge_group",
+            "",
+            "",
+            "true",
+            "true",
+            all_packages_json,
+            all_packages_json,
+            "true",
+        ),
     ):
         out_file = tmp_path / "github_output.txt"
         out_file.write_text("", encoding="utf-8")
         env = {
             **os.environ,
+            "EVENT_NAME": event_name,
             "ALL_CHANGED_FILES": changed_csv,
             "GITHUB_OUTPUT": str(out_file),
         }
@@ -2116,6 +2179,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
         assert outputs["run_docs"] == expected_docs
         assert outputs["build_matrix"] == expected_build
         assert outputs["matrix"] == expected_test
+        assert outputs["run_supported_python"] == expected_supported_python
 
     ci_gate_if = " ".join(str(pipeline["jobs"]["ci-gate"].get("if", "")).split())
 
@@ -2131,36 +2195,205 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
     assert _eval_ci_gate_if(ci_gate_if, workflow_cancelled=False) is True
 
     gate_script = pipeline["jobs"]["ci-gate"]["steps"][0]["run"]
-    for needs_payload, expected_rc in (
+    for gate_env, needs_payload, expected_rc in (
+        # Docs-only PR: skips tests, build, and supported-python -> passes
         (
-            '{"plan":{"result":"success"},"pre-commit":{"result":"success"},'
-            '"quality":{"result":"skipped"},"build":{"result":"skipped"},'
-            '"test":{"result":"skipped"},"docs":{"result":"success"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "true",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
         ),
+        # Test-only PR: runs 3.12 tests + quality, skips build & supported-python -> passes
         (
-            '{"plan":{"result":"success"},"pre-commit":{"result":"success"},'
-            '"quality":{"result":"success"},"build":{"result":"skipped"},'
-            '"test":{"result":"success"},"docs":{"result":"skipped"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
             0,
         ),
+        # Package change PR: supported-python succeeds -> passes
         (
-            '{"plan":{"result":"success"},"build":{"result":"failure"},"test":{"result":"skipped"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-supported-python":{"result":"success"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
+            0,
+        ),
+        # Package change PR: supported-python fails -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-supported-python":{"result":"failure"}}',
             1,
         ),
+        # Package change PR: supported-python unexpectedly skipped -> blocks
         (
-            '{"plan":{"result":"success"},"quality":{"result":"cancelled"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-supported-python":{"result":"skipped"}}',
+            1,
+        ),
+        # Package change PR: supported-python missing from needs -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"}}',
+            1,
+        ),
+        # Merge-group run: semantic-pr-title skipped is allowed; supported-python succeeds -> passes
+        (
+            {
+                "EVENT_NAME": "merge_group",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": '["core"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"build":{"result":"success"},'
+            '"test-supported-python":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Merge-group run: supported-python skipped or missing -> blocks
+        (
+            {
+                "EVENT_NAME": "merge_group",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Any cancelled job -> blocks
+        (
+            {
+                "EVENT_NAME": "merge_group",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"cancelled"},"docs":{"result":"success"}}',
             1,
         ),
     ):
         res = subprocess.run(
             [shutil.which("bash"), "-euo", "pipefail", "-c", gate_script],
-            env={**os.environ, "NEEDS_JSON": needs_payload},
+            env={**os.environ, **gate_env, "NEEDS_JSON": needs_payload},
             check=False,
             capture_output=True,
             text=True,
         )
-        assert res.returncode == expected_rc
+        assert res.returncode == expected_rc, f"stderr={res.stderr!r} stdout={res.stdout!r}"
 
 
 def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:

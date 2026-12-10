@@ -56,6 +56,7 @@ jobs:
       plugin_matrix: ${{ steps.set-matrix.outputs.plugin_matrix }}
       build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
       run_quality: ${{ steps.set-matrix.outputs.run_quality }}
+      run_supported_python: ${{ steps.set-matrix.outputs.run_supported_python }}
       run_docs: ${{ steps.set-matrix.outputs.run_docs }}
       run_docs_pr: ${{ steps.filter.outputs.docs_pr }}
       run_packaging: ${{ steps.filter.outputs.packaging }}
@@ -114,6 +115,7 @@ jobs:
       - name: Determine Impacted Packages
         id: set-matrix
         env:
+          EVENT_NAME: ${{ github.event_name }}
           ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
           ALL_OLD_NEW_RENAMED_FILES: ${{ steps.changed-files.outputs.all_old_new_renamed_files }}
         run: |
@@ -124,6 +126,12 @@ jobs:
           echo "plugin_matrix=$(echo "$PLAN" | jq -c '[.test[] | select(. != "core")]')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
           echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
+          if [ "$(echo "$PLAN" | jq -r '(.build | length) > 0 and (.test | length) > 0')" = "true" ] || \
+             { [ "${EVENT_NAME:-}" = "merge_group" ] && [ "$(echo "$PLAN" | jq -r '(.test | length) > 0')" = "true" ]; }; then
+            echo "run_supported_python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_supported_python=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "run_docs=$(echo "$PLAN" | jq -r '.docs')" >> "$GITHUB_OUTPUT"
 
   # ------------------------------------------------------------------
@@ -402,14 +410,12 @@ jobs:
         run: python scripts/run_package_tests.py "$PACKAGE"
 
   # ------------------------------------------------------------------
-  # JOB 5A: CONDITIONAL BUILD DISTRIBUTION (Packaging/pyproject/SPI)
+  # JOB 5A: BUILD DISTRIBUTION (Reused by 3.13/3.14 & consumption)
   # ------------------------------------------------------------------
   build:
     name: Build Distribution
     needs: [plan]
-    if: >-
-      needs.plan.outputs.build_matrix != '[]' &&
-      (needs.plan.outputs.run_packaging == 'true' || github.event_name != 'pull_request')
+    if: needs.plan.outputs.build_matrix != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -493,6 +499,63 @@ jobs:
       - name: Restore Internal Dependencies
         if: always()
         run: python scripts/tighten_dependencies.py --restore
+
+  # ------------------------------------------------------------------
+  # JOB 4D: SUPPORTED PYTHON VERSIONS (Python 3.13 & 3.14 with wheels)
+  # ------------------------------------------------------------------
+  test-supported-python:
+    name: Test ${{ matrix.package }} (Python ${{ matrix.python-version }})
+    needs: [plan, build]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.plan.outputs.run_supported_python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        python-version: ["3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: ${{ matrix.python-version }}
+          extra-groups: "docs"
+
+      - name: Download Built Artifacts
+        if: needs.plan.outputs.build_matrix != '[]'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install Built Wheels
+        if: needs.plan.outputs.build_matrix != '[]'
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -gt 0 ]; then
+            uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+          fi
+
+      - name: Run Tests
+        env:
+          PACKAGE: ${{ matrix.package }}
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: python scripts/run_package_tests.py "$PACKAGE"
 
   # ------------------------------------------------------------------
   # JOB 5B: VALIDATE PACKAGE CONSUMPTION (Conditional on packaging)
@@ -678,6 +741,7 @@ jobs:
       - core-coverage
       - test-plugins
       - build
+      - test-supported-python
       - validate-package-consumption
       - integration-sandbox
       - docs
@@ -688,10 +752,64 @@ jobs:
     steps:
       - name: Verify Upstream Job Results
         env:
+          EVENT_NAME: ${{ github.event_name }}
           NEEDS_JSON: ${{ toJSON(needs) }}
+          TEST_MATRIX: ${{ needs.plan.outputs.matrix }}
+          CORE_IMPACTED: ${{ needs.plan.outputs.core_impacted }}
+          PLUGIN_MATRIX: ${{ needs.plan.outputs.plugin_matrix }}
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+          RUN_QUALITY: ${{ needs.plan.outputs.run_quality }}
+          RUN_SUPPORTED_PYTHON: ${{ needs.plan.outputs.run_supported_python }}
+          RUN_PACKAGING: ${{ needs.plan.outputs.run_packaging }}
+          RUN_INTEGRATION: ${{ needs.plan.outputs.run_integration }}
+          RUN_DOCS_PR: ${{ needs.plan.outputs.run_docs_pr }}
         run: |
           echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
             echo "One or more upstream CI jobs failed or were cancelled." >&2
             exit 1
+          fi
+
+          require_success() {
+            local job_id="$1"
+            local actual
+            actual=$(echo "$NEEDS_JSON" | jq -r --arg j "$job_id" '.[$j].result // "missing"')
+            if [ "$actual" != "success" ]; then
+              echo "Expected required CI job '${job_id}' to succeed, got '${actual}'." >&2
+              exit 1
+            fi
+          }
+
+          require_success plan
+          require_success fast-checks
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            require_success semantic-pr-title
+          fi
+          if [ "${RUN_QUALITY:-false}" = "true" ]; then
+            require_success quality
+          fi
+          if [ "${CORE_IMPACTED:-false}" = "true" ]; then
+            require_success test-core
+            require_success core-coverage
+          fi
+          if [ "${PLUGIN_MATRIX:-[]}" != "[]" ]; then
+            require_success test-plugins
+          fi
+          if [ "${BUILD_MATRIX:-[]}" != "[]" ]; then
+            require_success build
+          fi
+          if [ "${RUN_SUPPORTED_PYTHON:-false}" = "true" ] || \
+             { [ "${BUILD_MATRIX:-[]}" != "[]" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; } || \
+             { [ "${EVENT_NAME:-}" = "merge_group" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; }; then
+            require_success test-supported-python
+          fi
+          if [ "${BUILD_MATRIX:-[]}" != "[]" ] && \
+             { [ "${RUN_PACKAGING:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; }; then
+            require_success validate-package-consumption
+          fi
+          if [ "${RUN_INTEGRATION:-false}" = "true" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; then
+            require_success integration-sandbox
+          fi
+          if [ "${RUN_DOCS_PR:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; then
+            require_success docs
           fi
