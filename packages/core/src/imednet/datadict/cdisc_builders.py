@@ -973,6 +973,7 @@ def _collect_renamed_variable_pairs(
     enrichment_pipeline: Any,
     *,
     form_key: str | None = None,
+    domain: str | None = None,
 ) -> dict[str, str]:
     """Return ``{source_var: target_field}`` pairs from *enrichment_pipeline* applicable to *form_key*."""
     if enrichment_pipeline is None:
@@ -982,8 +983,13 @@ def _collect_renamed_variable_pairs(
         raw_map = getattr(enrichment_pipeline, "mappings", None)
         raw_rules = list(raw_map.values()) if isinstance(raw_map, Mapping) else []
     norm_fk = re.sub(r"[^a-z0-9]", "", (form_key or "").lower())
+    norm_dom = resolve_sdtm_domain(domain, fallback="") if domain else ""
     renamed: dict[str, str] = {}
     for rule in raw_rules:
+        if norm_dom:
+            rule_dom = resolve_sdtm_domain(getattr(rule, "domain", None), fallback="")
+            if rule_dom and rule_dom != norm_dom:
+                continue
         src = getattr(rule, "source_variable_name", None)
         tgt = getattr(rule, "target_field", None)
         if not src or not tgt or str(src) == str(tgt):
@@ -3215,6 +3221,51 @@ def build_dataset_json_bundle(
                 if not target_domains:
                     target_domains = ["DM"]
 
+        global_var_labels: dict[str, str] | None = (
+            {vn: info[0] for vn, info in global_var_meta.items() if info[0]}
+            if global_var_meta
+            else None
+        )
+        global_var_labels_lower: dict[str, str] = (
+            {vn.lower(): lbl for vn, lbl in global_var_labels.items()} if global_var_labels else {}
+        )
+        var_labels_by_form: dict[str, dict[str, str]] | None = (
+            {
+                fk: {vn: info[0] for vn, info in fmeta.items() if info[0]}
+                for fk, fmeta in var_meta_by_form.items()
+                if fmeta
+            }
+            if var_meta_by_form
+            else None
+        )
+        var_labels_by_form_lower: dict[str, dict[str, str]] = (
+            {
+                fk: {vn.lower(): lbl for vn, lbl in fdict.items()}
+                for fk, fdict in var_labels_by_form.items()
+            }
+            if var_labels_by_form
+            else {}
+        )
+
+        def _lookup_form_var_label(fk_key: str, var_name: str) -> str | None:
+            if not var_labels_by_form:
+                return None
+            fdict = var_labels_by_form.get(fk_key)
+            if fdict is None:
+                return None
+            lbl = fdict.get(var_name)
+            if lbl is not None:
+                return lbl
+            return var_labels_by_form_lower.get(fk_key, {}).get(var_name.lower())
+
+        def _lookup_global_var_label(var_name: str) -> str | None:
+            if not global_var_labels:
+                return None
+            lbl = global_var_labels.get(var_name)
+            if lbl is not None:
+                return lbl
+            return global_var_labels_lower.get(var_name.lower())
+
         ordered_domains = sorted(dict.fromkeys(target_domains))
         multi_ds = len(ordered_domains) > 1
         for dom in ordered_domains:
@@ -3237,6 +3288,8 @@ def build_dataset_json_bundle(
                 registry=reg,
                 enrichment_pipeline=effective_pipeline,
                 preserve_record_id=preserve_record_id,
+                variable_labels=global_var_labels,
+                variable_labels_by_form=var_labels_by_form,
             )
             std_dom_vars = list(get_sdtm_domain_variables(dom))
             std_upper_set = {v.upper() for v in std_dom_vars} | {
@@ -3301,14 +3354,104 @@ def build_dataset_json_bundle(
             col_is_birth: dict[str, bool] = {}
             col_is_sensitive: dict[str, bool] = {}
             if mask_phi:
+                dom_form_keys_list: list[str] = []
+                seen_dom_fks: set[str] = set()
+                for rec in dom_recs:
+                    rfk_v = _attr_or_key(rec, "form_key", "formKey")
+                    rfid_v = _attr_or_key(rec, "form_id", "formId")
+                    fk_cand = (
+                        str(rfk_v).strip()
+                        if rfk_v
+                        else (form_key_by_id.get(rfid_v, "") if isinstance(rfid_v, int) else "")
+                    )
+                    if fk_cand and fk_cand not in seen_dom_fks:
+                        seen_dom_fks.add(fk_cand)
+                        dom_form_keys_list.append(fk_cand)
+                for fk_s, mapped_dom in form_domain_map.items():
+                    if (
+                        isinstance(fk_s, str)
+                        and mapped_dom == dom
+                        and (target_form_key is None or fk_s == target_form_key)
+                        and fk_s not in seen_dom_fks
+                    ):
+                        seen_dom_fks.add(fk_s)
+                        dom_form_keys_list.append(fk_s)
+
+                inherited_sdtm_sens_targets: set[str] = set()
+                fk_iter: list[str | None] = (
+                    list(dom_form_keys_list) if dom_form_keys_list else [None]
+                )
+                for fk_cur in fk_iter:
+                    renamed_dom_pairs = _collect_renamed_variable_pairs(
+                        effective_pipeline,
+                        form_key=fk_cur,
+                        domain=dom,
+                    )
+                    for src_var, tgt_var in renamed_dom_pairs.items():
+                        if reg.is_exempt(tgt_var):
+                            continue
+                        src_lbl = (
+                            _lookup_form_var_label(fk_cur, src_var) if fk_cur is not None else None
+                        )
+                        if src_lbl is None:
+                            src_lbl = _lookup_global_var_label(src_var)
+                        if reg.is_sensitive(src_var) or (
+                            bool(src_lbl)
+                            and not reg.is_exempt(src_var)
+                            and reg.is_sensitive(src_lbl)
+                        ):
+                            inherited_sdtm_sens_targets.add(tgt_var)
+                            inherited_sdtm_sens_targets.add(tgt_var.upper())
+
                 for col in columns:
                     is_birth = _is_birth_variable(col) and not reg.is_exempt(col)
                     col_is_birth[col] = is_birth
-                    col_is_sensitive[col] = (
-                        False
-                        if is_birth
-                        else _is_cdisc_identifier_sensitive(reg, col, f"IT.{dom}.{col}")
-                    )
+                    if is_birth or reg.is_exempt(col):
+                        col_is_sensitive[col] = False
+                        continue
+                    if (
+                        col in inherited_sdtm_sens_targets
+                        or col.upper() in inherited_sdtm_sens_targets
+                    ):
+                        col_is_sensitive[col] = True
+                        continue
+                    cand_cols: list[str] = [col]
+                    for src_c in source_cols_by_out[col]:
+                        if src_c not in cand_cols:
+                            cand_cols.append(src_c)
+                    is_sens = False
+                    for cand_col in cand_cols:
+                        if not reg.is_exempt(cand_col) and (
+                            cand_col in inherited_sdtm_sens_targets
+                            or cand_col.upper() in inherited_sdtm_sens_targets
+                        ):
+                            is_sens = True
+                            break
+                        cand_labels: list[str] = []
+                        for fk_cur in dom_form_keys_list:
+                            fk_lbl = _lookup_form_var_label(fk_cur, cand_col)
+                            if fk_lbl:
+                                cand_labels.append(fk_lbl)
+                        if not cand_labels:
+                            g_lbl = _lookup_global_var_label(cand_col)
+                            if g_lbl:
+                                cand_labels.append(g_lbl)
+                        if cand_labels:
+                            if any(
+                                _is_cdisc_identifier_sensitive(
+                                    reg,
+                                    cand_col,
+                                    f"IT.{dom}.{cand_col}",
+                                    label=lbl,
+                                )
+                                for lbl in cand_labels
+                            ):
+                                is_sens = True
+                                break
+                        elif _is_cdisc_identifier_sensitive(reg, cand_col, f"IT.{dom}.{cand_col}"):
+                            is_sens = True
+                            break
+                    col_is_sensitive[col] = is_sens
 
             processed_rows: list[dict[str, Any]] = []
             for r_dict in sdtm_rows:
@@ -3317,7 +3460,7 @@ def build_dataset_json_bundle(
                     val: Any = None
                     for src_c in source_cols_by_out[col]:
                         cand = r_dict.get(src_c)
-                        if cand is not None:
+                        if cand is not None and val != MASKED_SENTINEL:
                             val = cand
                     clean_row[col] = _mask_scalar_if_sensitive(
                         val,

@@ -3377,3 +3377,146 @@ def test_odm_inline_id_collisions_and_unambiguous_cross_container_idref() -> Non
     assert c2_items[0].attrib.get("AnnotationID") == "ANN.INL_2"
     # Unambiguous cross-container reference resolves to MDV.001's AR.SHARED pool element
     assert c2_items[1].attrib.get("AuditRecordID") == "AR.SHARED"
+
+
+def test_dataset_json_sdtm_form_scoped_variable_labels_and_enrichment_phi_masking() -> None:
+    """build_dataset_json_bundle(as_sdtm=True, mask_phi=True) masks form-scoped sensitive labels without cross-form false positives."""
+    from imednet.integrations.enrichment import EnrichmentPipeline
+    from imednet.models.study_config import MappingRule, StudyConfiguration
+    from imednet.utils.security import global_sensitivity_registry
+
+    forms = [
+        {"formId": 101, "formKey": "DM", "formName": "Demographics"},
+        {"formId": 202, "formKey": "EX", "formName": "Exposure"},
+    ]
+    variables = [
+        {
+            "variableName": "Q_CUSTOM",
+            "label": "Patient Name",
+            "variableType": "Text",
+            "formId": 101,
+            "formKey": "DM",
+        },
+        {
+            "variableName": "Q_CONTACT",
+            "label": "Email",
+            "variableType": "Text",
+            "formId": 101,
+            "formKey": "DM",
+        },
+        {
+            "variableName": "Q_MAPPED",
+            "label": "Email",
+            "variableType": "Text",
+            "formId": 101,
+            "formKey": "DM",
+        },
+        {
+            "variableName": "Q_EXEMPT",
+            "label": "Patient Name",
+            "variableType": "Text",
+            "formId": 101,
+            "formKey": "DM",
+        },
+        {
+            "variableName": "BRTHDTC",
+            "label": "Date of Birth",
+            "variableType": "Date",
+            "formId": 101,
+            "formKey": "DM",
+        },
+        {
+            "variableName": "Q_CUSTOM",
+            "label": "Dose Unit",
+            "variableType": "Text",
+            "formId": 202,
+            "formKey": "EX",
+        },
+        {
+            "variableName": "EXTRT",
+            "label": "Treatment",
+            "variableType": "Text",
+            "formId": 202,
+            "formKey": "EX",
+        },
+    ]
+    records = [
+        {
+            "studyKey": "STUDY_SDTM_LBL",
+            "recordId": 1,
+            "subjectKey": "SUBJ-001",
+            "formId": 101,
+            "formKey": "DM",
+            "recordData": {
+                "Q_CUSTOM": "Alice Smith",
+                "Q_CONTACT": "alice@example.org",
+                "Q_MAPPED": "mapped@example.org",
+                "Q_EXEMPT": "Keep Me",
+                "BRTHDTC": "1985-03-15",
+                "SEX": "F",
+            },
+        },
+        {
+            "studyKey": "STUDY_SDTM_LBL",
+            "recordId": 2,
+            "subjectKey": "SUBJ-001",
+            "formId": 202,
+            "formKey": "EX",
+            "recordData": {
+                "EXTRT": "Drug A",
+                "Q_CUSTOM": "mg",
+            },
+        },
+    ]
+
+    pipeline = EnrichmentPipeline(
+        StudyConfiguration(
+            study_key="STUDY_SDTM_LBL",
+            mappings=[
+                MappingRule(
+                    source_form_key="DM",
+                    source_variable_name="Q_MAPPED",
+                    target_field="ARM",
+                    domain="DM",
+                )
+            ],
+        )
+    )
+
+    global_sensitivity_registry.add_exempt_key("Q_EXEMPT")
+    try:
+        bundle = build_dataset_json_bundle(
+            "STUDY_SDTM_LBL",
+            forms=forms,
+            variables=variables,
+            records=records,
+            as_sdtm=True,
+            mask_phi=True,
+            enrichment_pipeline=pipeline,
+        )
+    finally:
+        global_sensitivity_registry.remove_exempt_key("Q_EXEMPT")
+    assert set(bundle.keys()) == {"IG.DM", "IG.EX"}
+
+    dm_env = bundle["IG.DM"]
+    ex_env = bundle["IG.EX"]
+    assert validate_dataset_json(dm_env) == []
+    assert validate_dataset_json(ex_env) == []
+
+    dm_cols = [c.name for c in dm_env.columns]
+    dm_row = dict(zip(dm_cols, dm_env.rows[0], strict=True))
+    assert dm_row["Q_CUSTOM"] == "***MASKED***"
+    assert dm_row["Q_CONTACT"] == "***MASKED***"
+    assert dm_row["ARM"] == "***MASKED***"
+    assert dm_row["Q_EXEMPT"] == "Keep Me"
+    assert dm_row["BRTHDTC"] == "1985"
+    assert dm_row["SEX"] == "F"
+
+    ex_cols = [c.name for c in ex_env.columns]
+    ex_row = dict(zip(ex_cols, ex_env.rows[0], strict=True))
+    assert ex_row["EXTRT"] == "Drug A"
+    assert ex_row["Q_CUSTOM"] == "mg"
+
+    serialized = to_dataset_json(dm_env) + to_dataset_json(ex_env)
+    for leak in ("Alice Smith", "alice@example.org", "mapped@example.org", "1985-03-15"):
+        assert leak not in serialized

@@ -2883,3 +2883,139 @@ def test_dataset_json_sink_file_oid_override_skips_row_revalidation(tmp_path: Pa
     loaded = load_dataset_json(out_file)
     assert loaded.file_oid == "FILE.CUSTOM.VS.01"
     assert loaded.records == 1
+
+
+def test_export_to_dataset_json_sdtm_masks_label_identified_phi_single_file_and_dir(
+    tmp_path: Path,
+) -> None:
+    """export_to_dataset_json in SDTM mode masks form-scoped label PHI in single-file and directory outputs."""
+    forms = [
+        Form(form_id=101, form_key="DM", form_name="Demographics", form_type="Enrollment"),
+        Form(form_id=202, form_key="EX", form_name="Exposure", form_type="Standard"),
+    ]
+    variables = [
+        Variable(
+            variable_id=1,
+            variable_name="Q_CUSTOM",
+            label="Patient Name",
+            variable_type="Text",
+            form_id=101,
+            form_key="DM",
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="Q_CONTACT",
+            label="Email",
+            variable_type="Text",
+            form_id=101,
+            form_key="DM",
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="BRTHDTC",
+            label="Date of Birth",
+            variable_type="Date",
+            form_id=101,
+            form_key="DM",
+        ),
+        Variable(
+            variable_id=4,
+            variable_name="Q_CUSTOM",
+            label="Dose Unit",
+            variable_type="Text",
+            form_id=202,
+            form_key="EX",
+        ),
+        Variable(
+            variable_id=5,
+            variable_name="EXTRT",
+            label="Treatment",
+            variable_type="Text",
+            form_id=202,
+            form_key="EX",
+        ),
+    ]
+    records = [
+        Record(
+            study_key="CDISC_STUDY",
+            record_id=1001,
+            subject_key="SUBJ-001",
+            form_id=101,
+            form_key="DM",
+            record_data={
+                "Q_CUSTOM": "John Secret",
+                "Q_CONTACT": "john.secret@example.org",
+                "BRTHDTC": "1982-07-04",
+                "SEX": "M",
+            },
+        ),
+        Record(
+            study_key="CDISC_STUDY",
+            record_id=2001,
+            subject_key="SUBJ-001",
+            form_id=202,
+            form_key="EX",
+            record_data={
+                "EXTRT": "Placebo",
+                "Q_CUSTOM": "mL",
+            },
+        ),
+    ]
+
+    sdk = _build_stateful_cdisc_sdk({r.record_id: r for r in records if r.record_id is not None})
+    sdk.forms.list.return_value = forms
+    sdk.get_forms.return_value = forms
+    sdk.variables.list.return_value = variables
+    sdk.get_variables.return_value = variables
+    sdk.visits.list.return_value = []
+    sdk.get_visits.return_value = []
+
+    # 1. Single-file SDTM DM export
+    single_out = tmp_path / "dm_sdtm.json"
+    export_to_dataset_json(
+        sdk,
+        "CDISC_STUDY",
+        single_out,
+        as_sdtm=True,
+        sdtm_domain="DM",
+        mask_phi=True,
+    )
+    assert single_out.is_file()
+    raw_single = single_out.read_text(encoding="utf-8")
+    for leak in ("John Secret", "john.secret@example.org", "1982-07-04"):
+        assert leak not in raw_single
+    dm_single = load_dataset_json(single_out)
+    dm_single_row = dict(zip([c.name for c in dm_single.columns], dm_single.rows[0], strict=True))
+    assert dm_single_row["Q_CUSTOM"] == "***MASKED***"
+    assert dm_single_row["Q_CONTACT"] == "***MASKED***"
+    assert dm_single_row["BRTHDTC"] == "1982"
+
+    # 2. Multi-domain directory SDTM export
+    bundle_dir = tmp_path / "sdtm_bundle"
+    export_to_dataset_json(
+        sdk,
+        "CDISC_STUDY",
+        bundle_dir,
+        as_sdtm=True,
+        mask_phi=True,
+    )
+    json_files = sorted(bundle_dir.glob("*.json"))
+    assert len(json_files) == 2
+    envelopes = {load_dataset_json(jf).name: load_dataset_json(jf) for jf in json_files}
+    assert set(envelopes.keys()) == {"DM", "EX"}
+
+    dm_dir_row = dict(
+        zip([c.name for c in envelopes["DM"].columns], envelopes["DM"].rows[0], strict=True)
+    )
+    ex_dir_row = dict(
+        zip([c.name for c in envelopes["EX"].columns], envelopes["EX"].rows[0], strict=True)
+    )
+    assert dm_dir_row["Q_CUSTOM"] == "***MASKED***"
+    assert dm_dir_row["Q_CONTACT"] == "***MASKED***"
+    assert dm_dir_row["BRTHDTC"] == "1982"
+    assert ex_dir_row["Q_CUSTOM"] == "mL"
+    assert ex_dir_row["EXTRT"] == "Placebo"
+
+    all_text = "".join(jf.read_text(encoding="utf-8") for jf in json_files)
+    for leak in ("John Secret", "john.secret@example.org", "1982-07-04"):
+        assert leak not in all_text

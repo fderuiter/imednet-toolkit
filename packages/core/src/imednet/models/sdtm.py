@@ -1556,7 +1556,9 @@ def coalesce_sdtm_dm_row(
             if prev_val is not None:
                 merged[canon_k] = prev_val
         clean_v = None if _is_missing_sdtm_value(v) else v
-        if canon_k not in merged or clean_v is not None:
+        if canon_k not in merged or (
+            clean_v is not None and merged.get(canon_k) != _MASKED_SENTINEL
+        ):
             merged[canon_k] = clean_v
 
     for raw_k, v in incoming.items():
@@ -1566,7 +1568,8 @@ def coalesce_sdtm_dm_row(
         if prev_key is not None and prev_key != canon_k and prev_key in merged:
             merged[canon_k] = merged.pop(prev_key)
         if not _is_missing_sdtm_value(v):
-            merged[canon_k] = v
+            if merged.get(canon_k) != _MASKED_SENTINEL:
+                merged[canon_k] = v
         elif canon_k not in merged and (prefer_record_id or canon_k.upper() != "RECORD_ID"):
             merged[canon_k] = None
     return merged
@@ -2042,6 +2045,16 @@ class _PreparedSdtmRow:
     record_id_key: str | None = None
 
 
+@dataclass
+class _FormLabelContext:
+    """Cached per-form variable label lookup and derived sensitive mapping targets."""
+
+    form_exact: dict[str, str] | None
+    form_lower: dict[str, str] | None
+    sensitive_mapped_targets: frozenset[str]
+    key_label_sensitive: dict[str, bool]
+
+
 class _SdtmNormalizer:
     """Reusable per-domain normalizer encapsulating SDTM specs, enrichment, and PHI redaction."""
 
@@ -2056,6 +2069,8 @@ class _SdtmNormalizer:
         phi_keys: Iterable[str] | None = None,
         registry: SensitivityRegistry | None = None,
         preserve_record_id: bool = False,
+        variable_labels: Mapping[str, str] | None = None,
+        variable_labels_by_form: Mapping[str, Mapping[str, str]] | None = None,
         _spec_override: Mapping[str, Any] | None = None,
     ) -> None:
         domain_clean = resolve_sdtm_domain(domain)
@@ -2123,6 +2138,7 @@ class _SdtmNormalizer:
         self._sens_cache: dict[str, bool] = {}
         self.sensitive_mapped_targets: frozenset[str] = frozenset()
         sensitive_targets: set[str] = set()
+        domain_label_rules: list[tuple[str | None, str, str]] = []
         remaps_usubjid = False
         all_rules = getattr(pipeline, "all_mappings", None) if pipeline is not None else None
         if all_rules is None and pipeline is not None:
@@ -2137,14 +2153,55 @@ class _SdtmNormalizer:
                 src_var = getattr(rule, "source_variable_name", "") or ""
                 if rule.target_field and rule.target_field.strip().upper() == "USUBJID":
                     remaps_usubjid = True
-                if (
-                    rule.target_field
-                    and src_var
-                    and not self._is_exempt_key(rule.target_field)
-                    and self._is_sensitive_key(src_var)
-                ):
-                    sensitive_targets.add(_collapse_alnum_key(rule.target_field))
+                if rule.target_field and src_var and not self._is_exempt_key(rule.target_field):
+                    target_collapsed = _collapse_alnum_key(rule.target_field)
+                    if self._is_sensitive_key(src_var):
+                        sensitive_targets.add(target_collapsed)
+                    raw_rule_fk = getattr(rule, "source_form_key", None)
+                    rule_fk_collapsed = (
+                        _collapse_alnum_key(str(raw_rule_fk)) if raw_rule_fk else None
+                    )
+                    domain_label_rules.append(
+                        (rule_fk_collapsed or None, src_var, target_collapsed)
+                    )
         self.sensitive_mapped_targets = frozenset(sensitive_targets)
+        self._domain_label_rules: tuple[tuple[str | None, str, str], ...] = tuple(
+            domain_label_rules
+        )
+        self._global_var_labels: dict[str, str] = {}
+        self._global_var_labels_lower: dict[str, str] = {}
+        if variable_labels:
+            for raw_k, raw_lbl in variable_labels.items():
+                k_clean = str(raw_k).strip()
+                lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
+                if k_clean and lbl_clean:
+                    self._global_var_labels[k_clean] = lbl_clean
+                    self._global_var_labels_lower.setdefault(k_clean.lower(), lbl_clean)
+        self._form_var_labels: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+        self._form_var_labels_collapsed: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+        if variable_labels_by_form:
+            for raw_fk, raw_map in variable_labels_by_form.items():
+                fk_clean = str(raw_fk).strip()
+                if not fk_clean or not raw_map:
+                    continue
+                exact_map: dict[str, str] = {}
+                lower_map: dict[str, str] = {}
+                for raw_k, raw_lbl in raw_map.items():
+                    k_clean = str(raw_k).strip()
+                    lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
+                    if k_clean and lbl_clean:
+                        exact_map[k_clean] = lbl_clean
+                        lower_map.setdefault(k_clean.lower(), lbl_clean)
+                if exact_map:
+                    pair = (exact_map, lower_map)
+                    self._form_var_labels[fk_clean] = pair
+                    fk_collapsed = _collapse_alnum_key(fk_clean)
+                    if fk_collapsed:
+                        self._form_var_labels_collapsed.setdefault(fk_collapsed, pair)
+        self._has_variable_labels: bool = bool(
+            self.mask_phi and (self._global_var_labels or self._form_var_labels)
+        )
+        self._form_label_ctx_cache: dict[str | None, _FormLabelContext] = {}
         self._sens_cache.clear()
         self.remaps_usubjid = remaps_usubjid
         self._usubjid_is_sensitive = self._is_sensitive_key("USUBJID")
@@ -2154,6 +2211,7 @@ class _SdtmNormalizer:
         self._topic_set = frozenset(self.topic_vars)
         self._compiled_std_vars: tuple[
             tuple[
+                str,
                 str,
                 str,
                 tuple[tuple[str, str], ...],
@@ -2172,6 +2230,7 @@ class _SdtmNormalizer:
             (
                 vname,
                 vname.lower(),
+                _collapse_alnum_key(vname),
                 tuple((c, c.lower()) for c in self.alias_map.get(vname, [])),
                 tuple(self.alias_map.get(vname, [])),
                 frozenset((vname.lower(), *(c.lower() for c in self.alias_map.get(vname, [])))),
@@ -2215,6 +2274,84 @@ class _SdtmNormalizer:
             return matched
         self._sens_cache[key] = False
         return False
+
+    def _is_label_sensitive(self, label: str | None) -> bool:
+        """Return True when human-readable *label* indicates PHI via registry or custom phi_keys."""
+        if not label:
+            return False
+        stripped = label.strip()
+        if not stripped:
+            return False
+        if self.registry.is_sensitive(stripped):
+            return True
+        if self.collapsed_phi_keys and not self._is_exempt_key(stripped):
+            return _collapse_alnum_key(stripped) in self.collapsed_phi_keys
+        return False
+
+    def _resolve_label_for_ctx(self, key: str, ctx: _FormLabelContext) -> str | None:
+        """Resolve *key*'s label from form-scoped metadata first, falling back to global labels."""
+        if ctx.form_exact is not None:
+            lbl = ctx.form_exact.get(key)
+            if lbl is not None:
+                return lbl
+            if ctx.form_lower is not None:
+                lbl_l = ctx.form_lower.get(key.lower())
+                if lbl_l is not None:
+                    return lbl_l
+        if self._global_var_labels:
+            lbl = self._global_var_labels.get(key)
+            if lbl is not None:
+                return lbl
+            return self._global_var_labels_lower.get(key.lower())
+        return None
+
+    def _is_key_label_sensitive(self, key: str, ctx: _FormLabelContext) -> bool:
+        """Return True when *key* is not exempt and its resolved label is PHI-sensitive."""
+        cached = ctx.key_label_sensitive.get(key)
+        if cached is not None:
+            return cached
+        if self._is_exempt_key(key):
+            ctx.key_label_sensitive[key] = False
+            return False
+        res = self._is_label_sensitive(self._resolve_label_for_ctx(key, ctx))
+        ctx.key_label_sensitive[key] = res
+        return res
+
+    def _get_form_label_context(self, form_key: str | None) -> _FormLabelContext:
+        """Build and cache per-form label lookup and inherited sensitive mapping targets."""
+        cached = self._form_label_ctx_cache.get(form_key)
+        if cached is not None:
+            return cached
+        pair: tuple[dict[str, str], dict[str, str]] | None = None
+        fk_collapsed = ""
+        if form_key:
+            pair = self._form_var_labels.get(form_key)
+            fk_collapsed = _collapse_alnum_key(form_key)
+            if pair is None and fk_collapsed:
+                pair = self._form_var_labels_collapsed.get(fk_collapsed)
+        form_exact = pair[0] if pair is not None else None
+        form_lower = pair[1] if pair is not None else None
+        temp_ctx = _FormLabelContext(
+            form_exact=form_exact,
+            form_lower=form_lower,
+            sensitive_mapped_targets=frozenset(),
+            key_label_sensitive={},
+        )
+        sens_targets: set[str] = set()
+        if self._domain_label_rules:
+            for rule_fk_collapsed, src_var, target_collapsed in self._domain_label_rules:
+                if rule_fk_collapsed and (not fk_collapsed or rule_fk_collapsed != fk_collapsed):
+                    continue
+                if self._is_key_label_sensitive(src_var, temp_ctx):
+                    sens_targets.add(target_collapsed)
+        ctx = _FormLabelContext(
+            form_exact=form_exact,
+            form_lower=form_lower,
+            sensitive_mapped_targets=frozenset(sens_targets),
+            key_label_sensitive=temp_ctx.key_label_sensitive,
+        )
+        self._form_label_ctx_cache[form_key] = ctx
+        return ctx
 
     def _apply_var_terminology(self, var_name: str, val: Any) -> Any:
         """Apply domain-qualified or variable-keyed StudyConfiguration terminology lookups."""
@@ -2392,6 +2529,7 @@ class _SdtmNormalizer:
         model_cls: type[BaseModel] | None,
         model_field_to_serialized: dict[str, str],
         all_field_aliases: dict[str, set[str]],
+        form_label_ctx: _FormLabelContext | None = None,
     ) -> str | None:
         """Populate domain-standard SDTM variables on *row* and return primary sort DTC."""
         canonical_dtc_for_sort: str | None = None
@@ -2400,6 +2538,7 @@ class _SdtmNormalizer:
             (
                 var_name,
                 var_lower,
+                var_collapsed,
                 cand_pairs,
                 cand_names,
                 all_lower_set,
@@ -2443,6 +2582,24 @@ class _SdtmNormalizer:
                 and (
                     is_var_sensitive
                     or (found_key is not None and self._is_sensitive_key(found_key))
+                    or (
+                        form_label_ctx is not None
+                        and (
+                            var_collapsed in form_label_ctx.sensitive_mapped_targets
+                            or self._is_key_label_sensitive(var_name, form_label_ctx)
+                            or (
+                                found_key is not None
+                                and (
+                                    (
+                                        not self._is_exempt_key(found_key)
+                                        and _collapse_alnum_key(found_key)
+                                        in form_label_ctx.sensitive_mapped_targets
+                                    )
+                                    or self._is_key_label_sensitive(found_key, form_label_ctx)
+                                )
+                            )
+                        )
+                    )
                 )
             )
             if is_dtc:
@@ -2451,7 +2608,7 @@ class _SdtmNormalizer:
                     canonical_dtc_for_sort is None and full_dtc is not None
                 ):
                     canonical_dtc_for_sort = full_dtc
-                if self.mask_phi and is_birth_dtc:
+                if self.mask_phi and is_birth_dtc and not is_var_exempt:
                     row[var_name] = format_iso8601_dtc(val, mask_phi=True)
                 elif should_mask_var:
                     row[var_name] = None
@@ -2493,6 +2650,7 @@ class _SdtmNormalizer:
         consumed_keys: set[str],
         unmasked_topic_map: dict[str, Any],
         canonical_dtc_for_sort: str | None,
+        form_label_ctx: _FormLabelContext | None = None,
     ) -> str | None:
         """Preserve non-envelope extra fields on *row* with PHI masking and DTC formatting."""
         normalized_consumed = set(map(_normalize_key, consumed_keys))
@@ -2512,7 +2670,13 @@ class _SdtmNormalizer:
                         canonical_dtc_for_sort = format_iso8601_dtc(extra_val, mask_phi=False)
                     row[k] = format_iso8601_dtc(extra_val, mask_phi=True)
                     continue
-                if self._is_sensitive_key(k):
+                if self._is_sensitive_key(k) or (
+                    form_label_ctx is not None
+                    and (
+                        _collapse_alnum_key(k) in form_label_ctx.sensitive_mapped_targets
+                        or self._is_key_label_sensitive(k, form_label_ctx)
+                    )
+                ):
                     row[k] = _MASKED_SENTINEL
                     continue
                 if isinstance(extra_val, (dict, list, tuple)):
@@ -2556,10 +2720,16 @@ class _SdtmNormalizer:
             subj_fallback,
         ) = self._unpack_record_payload(rec)
 
-        if self.pipeline is not None and (
+        need_pipeline = self.pipeline is not None and (
             self.has_enrichment_transforms or not hasattr(self.pipeline, "terminology")
-        ):
+        )
+        rec_form_key: str | None = None
+        if need_pipeline or self._has_variable_labels:
             _, rec_form_key = extract_record_form_ref(rec)
+        form_label_ctx: _FormLabelContext | None = (
+            self._get_form_label_context(rec_form_key) if self._has_variable_labels else None
+        )
+        if need_pipeline and self.pipeline is not None:
             try:
                 rec_dict = self.pipeline.process(
                     rec_dict,
@@ -2595,6 +2765,10 @@ class _SdtmNormalizer:
             and (
                 self._usubjid_is_sensitive
                 or (not explicit_usubjid and self._subject_key_is_sensitive)
+                or (
+                    form_label_ctx is not None
+                    and "usubjid" in form_label_ctx.sensitive_mapped_targets
+                )
             )
         ):
             usubjid = _MASKED_SENTINEL
@@ -2623,6 +2797,7 @@ class _SdtmNormalizer:
             model_cls,
             model_field_to_serialized,
             all_field_aliases,
+            form_label_ctx=form_label_ctx,
         )
         canonical_dtc_for_sort = self._populate_extra_vars(
             row,
@@ -2630,6 +2805,7 @@ class _SdtmNormalizer:
             consumed_keys,
             unmasked_topic_map,
             canonical_dtc_for_sort,
+            form_label_ctx=form_label_ctx,
         )
 
         if self.domain_clean != "DM":
@@ -3395,15 +3571,18 @@ def transform_records_to_sdtm_rows(
     registry: SensitivityRegistry | None = None,
     pipeline: Any = _UNSET_PIPELINE,
     enrichment_pipeline: Any = _UNSET_PIPELINE,
+    variable_labels: Mapping[str, str] | None = None,
+    variable_labels_by_form: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Transform clinical records into normalized CDISC SDTM row dictionaries.
 
     Applies ``SensitivityRegistry`` and custom ``phi_keys`` / ``EnrichmentPipeline``
-    masking *before* constructing ``USUBJID`` or mapping SDTM domain variables,
-    redacts masked ``BRTHDTC`` values to 4-digit ISO 8601 years or ``None``, sorts
-    records per subject by ``(--DTC, topic_vars, recordId)``, omits ``DMSEQ`` on
-    ``DM``, and maintains per-``USUBJID`` sequence counters across streaming batches
-    when ``seq_counters`` is supplied.
+    masking (including optional form-scoped or study-wide ``variable_labels``
+    sensitivity checks) *before* constructing ``USUBJID`` or mapping SDTM domain
+    variables, redacts masked ``BRTHDTC`` values to 4-digit ISO 8601 years or
+    ``None``, sorts records per subject by ``(--DTC, topic_vars, recordId)``,
+    omits ``DMSEQ`` on ``DM``, and maintains per-``USUBJID`` sequence counters
+    across streaming batches when ``seq_counters`` is supplied.
     """
     records_seq: Iterable[Any] = records
     spec_override: Mapping[str, Any] | None = None
@@ -3426,6 +3605,8 @@ def transform_records_to_sdtm_rows(
         phi_keys=phi_keys,
         registry=registry,
         preserve_record_id=preserve_record_id,
+        variable_labels=variable_labels,
+        variable_labels_by_form=variable_labels_by_form,
         _spec_override=spec_override,
     )
     counters = seq_counters if seq_counters is not None else {}
@@ -3468,13 +3649,16 @@ def transform_records_to_sdtm(
     registry: SensitivityRegistry | None = None,
     pipeline: Any = _UNSET_PIPELINE,
     enrichment_pipeline: Any = _UNSET_PIPELINE,
+    variable_labels: Mapping[str, str] | None = None,
+    variable_labels_by_form: Mapping[str, Mapping[str, str]] | None = None,
 ) -> pd.DataFrame:
     """Transform clinical records into a normalized CDISC SDTM domain DataFrame.
 
     Maps subject keys to USUBJID, study keys to STUDYID, sorts records per
     subject by canonical ``--DTC`` timestamp, domain topic variable, and record
     identifier, sequences records per subject (omitting ``DMSEQ`` on ``DM``),
-    enforces PHI redaction and ``StudyConfiguration`` rules, and converts event
+    enforces PHI redaction (including optional form-scoped or study-wide
+    ``variable_labels``) and ``StudyConfiguration`` rules, and converts event
     timestamps to standard ISO 8601 DTC string formats.
     """
     if pd is None:
@@ -3504,6 +3688,8 @@ def transform_records_to_sdtm(
         phi_keys=phi_keys,
         registry=registry,
         preserve_record_id=preserve_record_id,
+        variable_labels=variable_labels,
+        variable_labels_by_form=variable_labels_by_form,
         _spec_override=spec_override,
     )
     counters = seq_counters if seq_counters is not None else {}

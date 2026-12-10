@@ -883,3 +883,162 @@ def test_resolve_form_sdtm_domain_requires_form_affixes_for_tokenized_codes() ->
     assert resolve_form_sdtm_domain("F_AE") == "AE"
     assert resolve_form_sdtm_domain("PD_FORM") == "DV"
     assert resolve_form_sdtm_domain("DM_CRF_01") == "DM"
+
+
+# ---------------------------------------------------------------------------
+# Requirement 8: Form-scoped variable label PHI masking & fail-closed DM merge
+# ---------------------------------------------------------------------------
+
+
+def test_sdtm_form_scoped_variable_labels_masking_aliases_enrichment_and_exemptions() -> None:
+    """Form-scoped labels mask unmapped, alias-mapped, and enriched columns while honoring BRTHDTC & exemptions."""
+    ethnic_alias = "ethnicity"
+    reg = SensitivityRegistry()
+    reg.add_exempt_key("Q_EXEMPT")
+
+    cfg = StudyConfiguration(
+        study_key="STUDY-LBL",
+        mappings=[
+            MappingRule(
+                source_form_key="DM",
+                source_variable_name="Q_CONTACT",
+                target_field="ARM",
+                domain="DM",
+            ),
+            MappingRule(
+                source_form_key="",
+                source_variable_name="Q_SHARED",
+                target_field="CUSTOM_OUT",
+                domain="DM",
+            ),
+            MappingRule(
+                source_form_key="",
+                source_variable_name="Q_SHARED",
+                target_field="CUSTOM_OUT",
+                domain="EX",
+            ),
+        ],
+    )
+    pipeline = EnrichmentPipeline(cfg)
+
+    labels_by_form = {
+        "DM": {
+            "Q_CUSTOM": "Patient Name",
+            "Q_CONTACT": "Email",
+            "Q_SHARED": "Phone",
+            "Q_EXEMPT": "Patient Name",
+            ethnic_alias: "Patient Name",
+            "BRTHDTC": "Date of Birth",
+        },
+        "EX": {
+            "Q_CUSTOM": "Dose Unit",
+            "Q_SHARED": "Dose Route",
+        },
+    }
+    global_labels = {
+        "Q_CUSTOM": "Patient Name",
+        "Q_GLOBAL_ONLY": "Email",
+    }
+
+    dm_rec = Record(
+        study_key="STUDY-LBL",
+        record_id=1,
+        subject_key="SUBJ-01",
+        form_id=101,
+        form_key="DM",
+        record_data={
+            "Q_CUSTOM": "Alice Secret",
+            "Q_CONTACT": "alice@example.org",
+            "Q_SHARED": "555-0100",
+            "Q_EXEMPT": "Allowed Alias",
+            "Q_GLOBAL_ONLY": "global@example.org",
+            ethnic_alias: "Secret Ethnic Label",
+            "BRTHDTC": "1985-03-15",
+            "SEX": "F",
+        },
+    )
+    dm_rows = transform_records_to_sdtm_rows(
+        [dm_rec],
+        domain="DM",
+        study_key="STUDY-LBL",
+        mask_phi=True,
+        registry=reg,
+        enrichment_pipeline=pipeline,
+        variable_labels=global_labels,
+        variable_labels_by_form=labels_by_form,
+    )
+    assert len(dm_rows) == 1
+    dm_row = dm_rows[0]
+    assert dm_row["Q_CUSTOM"] == "***MASKED***"
+    assert dm_row["ARM"] == "***MASKED***"
+    assert dm_row["CUSTOM_OUT"] == "***MASKED***"
+    assert dm_row["ETHNIC"] == "***MASKED***"
+    assert dm_row["Q_GLOBAL_ONLY"] == "***MASKED***"
+    assert dm_row["Q_EXEMPT"] == "Allowed Alias"
+    assert dm_row["BRTHDTC"] == "1985"
+    assert dm_row["SEX"] == "F"
+
+    ex_rec = Record(
+        study_key="STUDY-LBL",
+        record_id=2,
+        subject_key="SUBJ-01",
+        form_id=202,
+        form_key="EX",
+        record_data={
+            "EXTRT": "Drug A",
+            "Q_CUSTOM": "mg",
+            "Q_SHARED": "ORAL",
+        },
+    )
+    ex_df = transform_records_to_sdtm(
+        [ex_rec],
+        domain="EX",
+        study_key="STUDY-LBL",
+        mask_phi=True,
+        registry=reg,
+        enrichment_pipeline=pipeline,
+        variable_labels=global_labels,
+        variable_labels_by_form=labels_by_form,
+    )
+    assert len(ex_df) == 1
+    assert ex_df.iloc[0]["Q_CUSTOM"] == "mg"
+    assert ex_df.iloc[0]["CUSTOM_OUT"] == "ORAL"
+
+
+def test_sdtm_dm_coalescing_fails_closed_when_any_contributing_form_marks_column_sensitive() -> (
+    None
+):
+    """Coalescing multi-form DM rows keeps ***MASKED*** regardless of record order."""
+    labels_by_form = {
+        "F_DM_1": {"Q_CUSTOM": "Patient Name"},
+        "F_DM_2": {"Q_CUSTOM": "Notes"},
+    }
+    rec_sens = Record(
+        study_key="STUDY-COALESCE",
+        record_id=10,
+        subject_key="SUBJ-01",
+        form_id=101,
+        form_key="F_DM_1",
+        record_data={"Q_CUSTOM": "Jane Doe", "SEX": "F"},
+    )
+    rec_benign = Record(
+        study_key="STUDY-COALESCE",
+        record_id=11,
+        subject_key="SUBJ-01",
+        form_id=102,
+        form_key="F_DM_2",
+        record_data={"Q_CUSTOM": "Routine note", "RACE": "WHITE"},
+    )
+
+    for ordered in ([rec_sens, rec_benign], [rec_benign, rec_sens]):
+        rows = transform_records_to_sdtm_rows(
+            ordered,
+            domain="DM",
+            study_key="STUDY-COALESCE",
+            mask_phi=True,
+            variable_labels_by_form=labels_by_form,
+        )
+        assert len(rows) == 1
+        assert rows[0]["Q_CUSTOM"] == "***MASKED***"
+        assert rows[0]["SEX"] == "F"
+        assert rows[0]["RACE"] == "WHITE"
