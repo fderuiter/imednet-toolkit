@@ -1,106 +1,141 @@
-# imednet
-
-**Unofficial Python SDK for the iMednet clinical trials API.**
-
-Requires Python 3.11 or newer. Recreate Python 3.10 virtual environments with a
-supported interpreter before upgrading; the minimum enables patched workflow
-file locking dependencies.
-
-Development and documentation checkouts require Python **3.11.5+** to install
-patched selector dependencies. Published packages retain Python 3.11+ support.
-
-Full documentation: <https://fderuiter.github.io/imednet-toolkit/> | [Quick Start (Live Pyodide)](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html) | [Async Quick Start (Live Pyodide)](https://fderuiter.github.io/imednet-toolkit/tutorials/async_quick_start.html) | [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase)
-
 <div align="center">
 
-[![PyPI](https://img.shields.io/pypi/v/imednet.svg)](https://pypi.org/project/imednet/)
-[![PyPI - Downloads](https://img.shields.io/pypi/dm/imednet.svg)](https://pypi.org/project/imednet/)
-[![PyPI - Wheel](https://img.shields.io/pypi/wheel/imednet.svg)](https://pypi.org/project/imednet/)
-[![PyPI - Python Version](https://img.shields.io/pypi/pyversions/imednet.svg)](https://pypi.org/project/imednet/)
-[![License](https://img.shields.io/pypi/l/imednet.svg)](https://github.com/fderuiter/imednet-toolkit/blob/main/LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/fderuiter/imednet-toolkit/main.yml?branch=main)](https://github.com/fderuiter/imednet-toolkit/actions/workflows/main.yml)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-banner.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-banner.svg">
+  <img alt="imednet-toolkit banner showing clinical EDC data flowing through typed sync and async Python SDKs to warehouse sinks, audit trails, and CLI/TUI tools" src="docs/assets/hero-banner.svg" width="960">
+</picture>
+
+<h1>imednet-toolkit</h1>
+
+<p>Unofficial Python SDK, CLI, clinical workflows, warehouse sinks, TUI, and Airflow provider for the iMednet EDC API.</p>
+
+<p>
+  <a href="https://pypi.org/project/imednet/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/imednet.svg"></a>
+  <a href="https://pypi.org/project/imednet/"><img alt="Supported Python versions" src="https://img.shields.io/pypi/pyversions/imednet.svg"></a>
+  <a href="https://github.com/fderuiter/imednet-toolkit/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/pypi/l/imednet.svg"></a>
+  <a href="https://github.com/fderuiter/imednet-toolkit/actions/workflows/main.yml"><img alt="CI Pipeline status" src="https://img.shields.io/github/actions/workflow/status/fderuiter/imednet-toolkit/main.yml?branch=main"></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#capabilities">Capabilities</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="#governance-and-contributing">Contributing</a>
+</p>
 
 </div>
 
-This package simplifies integration with the iMednet REST API for study
-management. It provides typed endpoint wrappers, helper workflows and a CLI so
-researchers and developers can automate data extraction and record operations without
-reimplementing HTTP logic.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/explorer-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/explorer-light.png">
+  <img alt="Simulation Scenario Explorer displaying a typed ImednetSDK vital signs query and deterministic offline fixture DataFrame preview" src="docs/assets/explorer-light.png" width="100%">
+</picture>
 
-## Documentation
+Explore live offline fixtures in the [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase) or run editable Python cells in the browser with [Live Pyodide Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html).
 
-Our documentation is organized according to the **Diátaxis framework**, which categorizes information based on user intent, and offers two distinct browser-based interactive experiences:
+<details>
+<summary>Preview the Textual Terminal UI (<code>imednet tui --simulation</code>)</summary>
 
-### ⚡ [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase) *(Read-Only Offline Fixture Explorer)*
-*Browse verified Python SDK, CLI, and REST snippets, inspect instant precomputed simulation fixture previews for Study, Form, Variable, Record, and Query resources, review Form Variable schemas, and inspect audit trails directly in your browser without credentials or backend servers.*
-- [Integration Engineer Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-integration)
-- [Clinical Data Manager Schema Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager)
-- [Regulatory Compliance Auditor Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-auditor)
+<br>
 
-### 🧪 Live Executable Pyodide Tutorials
-*Unlike the read-only fixture explorer on the landing page, these tutorial pages embed live WebAssembly Python cells (**Activate Interactive Runtime**) where you can edit and run `ImednetSDK` and `AsyncImednetSDK` code directly in your browser.*
-- [Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html) — Edit and execute synchronous `ImednetSDK(simulation_mode=True)` cells live in Pyodide
-- [Async Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/async_quick_start.html) — Edit and execute concurrent `AsyncImednetSDK(simulation_mode=True)` cells live in Pyodide
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tui-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/tui-light.svg">
+  <img alt="ImednetTuiApp terminal interface running in simulation mode showing studies, sites, subjects, and background jobs" src="docs/assets/tui-light.svg" width="100%">
+</picture>
 
-### 📚 [Tutorials](https://fderuiter.github.io/imednet-toolkit/#documentation-overview)
-*Learning-oriented guides for getting started.*
-- [Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html) (live Pyodide runtime; compare with the read-only [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase))
-- [Async Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/async_quick_start.html) (live Pyodide runtime)
-- [Examples](https://fderuiter.github.io/imednet-toolkit/tutorials/examples/index.html)
+</details>
 
-### 🛠️ [How-To Guides](https://fderuiter.github.io/imednet-toolkit/#documentation-overview)
-*Problem-oriented guides for completing specific tasks.*
-- [Data Dictionary & Schema Validation](https://fderuiter.github.io/imednet-toolkit/how-to/data_dictionary.html) — Compile, convert, validate, and diff Study schemas with `imednet datadict` (`from-csv`, `from-odm`, `to-odm`, `from-redcap`, `from-api`, `validate`, `diff`, and `schema`)
-- [CLI Usage](https://fderuiter.github.io/imednet-toolkit/how-to/cli.html)
-- [UAT Workflow](https://fderuiter.github.io/imednet-toolkit/how-to/workflows/uat_workflow.html)
-- [Registering Subjects](https://fderuiter.github.io/imednet-toolkit/how-to/register_subjects.html)
-- [Bulk Record Creation](https://fderuiter.github.io/imednet-toolkit/how-to/workflows/bulk_submission.html)
-- [Audit & 21 CFR Part 11 Compliance](https://fderuiter.github.io/imednet-toolkit/how-to/audit_compliance.html)
-- [Export Destinations](https://fderuiter.github.io/imednet-toolkit/how-to/export_destinations.html)
+## Capabilities
 
-### 💡 [Explanation](https://fderuiter.github.io/imednet-toolkit/#documentation-overview)
-*Understanding-oriented concepts and architectural overviews.*
-- [Architecture](https://fderuiter.github.io/imednet-toolkit/explanation/architecture.html)
-- [API Overview](https://fderuiter.github.io/imednet-toolkit/explanation/api_overview.html)
-- [Plugins System](https://fderuiter.github.io/imednet-toolkit/explanation/plugins.html)
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Typed Sync &amp; Async SDK</h3>
+      <p>
+        <code>ImednetSDK</code> and <code>AsyncImednetSDK</code> wrap every iMednet REST resource with Pydantic v2 models, automatic pagination, circuit breakers, and retry pacing. Pass <code>simulation_mode=True</code> to develop and test offline against deterministic fixtures with zero credentials.
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Regulatory &amp; Clinical Exports</h3>
+      <p>
+        Export study metadata and subject data to CDISC ODM 1.3.2, SDTM domains, and Dataset-JSON 1.1.0. Built-in 21 CFR Part 11 record-revision audit trails, electronic signature verification, and <code>SensitivityRegistry</code> PHI masking protect sensitive clinical fields.
+      </p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Warehouse Sinks &amp; Orchestration</h3>
+      <p>
+        Load incremental study extracts into DuckDB lakehouse tables, MongoDB, Neo4j, Snowflake, and Arrow/Parquet files via <code>imednet-plugins-sinks</code>. Schedule clinical pipelines in Apache Airflow 3 with <code>apache-airflow-providers-imednet</code> hooks, operators, and sensors.
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>CLI, TUI &amp; Data Dictionary</h3>
+      <p>
+        Compile, convert, diff, and validate study schemas with <code>imednet datadict</code>, execute operational pipelines with <code>imednet workflows</code>, and inspect studies, subjects, and batch jobs interactively in the terminal with <code>ImednetTuiApp</code>.
+      </p>
+    </td>
+  </tr>
+</table>
 
-### 📖 [Reference](https://fderuiter.github.io/imednet-toolkit/#documentation-overview)
-*Information-oriented material like API documentation and contributor rules.*
-- [REST API Reference](https://fderuiter.github.io/imednet-toolkit/reference/rest_api_reference.html)
-- [Configuration](https://fderuiter.github.io/imednet-toolkit/reference/configuration.html)
-- [Contributor Rules](https://fderuiter.github.io/imednet-toolkit/reference/agent_rules.html)
-- [Automated API Reference](https://fderuiter.github.io/imednet-toolkit/reference/api/core.html)
+## Quick Start
 
-## Installation
-
-### Published PyPI Releases
-
-Install the core SDK or CLI from PyPI:
+Install the core SDK from PyPI:
 
 ```bash
 pip install imednet
-pip install "imednet[cli]"
 ```
 
-Install published export and database destination extras or companion workspace packages:
+Run an offline clinical data query immediately using `simulation_mode=True` (no API keys required):
+
+```python
+from imednet import ImednetSDK
+
+with ImednetSDK(simulation_mode=True) as sdk:
+    studies = list(sdk.studies.list())
+    study = studies[0]
+    subjects = list(sdk.subjects.list(study.study_key))
+    records = list(sdk.records.list(study.study_key))
+    print(f"{study.study_key}: {len(subjects)} subjects, {len(records)} records")
+```
+
+Expected output:
+
+```text
+DEMO-STUDY: 1 subjects, 3 records
+```
+
+<details>
+<summary>Optional extras and companion PyPI packages</summary>
+
+Install optional core extras for CLI tooling, local analytics, or warehouse exports:
 
 ```bash
-# Core SDK optional extras
+pip install "imednet[cli]"
 pip install "imednet[duckdb]"
 pip install "imednet[export]"
 pip install "imednet[mongodb]"
 pip install "imednet[neo4j]"
 pip install "imednet[snowflake]"
+```
 
-# Companion workspace packages
-pip install imednet-plugins-sinks
+Install companion workspace distributions directly from PyPI:
+
+```bash
 pip install imednet-workflows
+pip install imednet-plugins-sinks
 pip install apache-airflow-providers-imednet
 ```
 
-### Source Checkouts (Pre-Release Packages & Extras)
+</details>
 
-`imednet-tui` and the `imednet[tui]` extra are not yet tagged on PyPI. Install them from a repository source checkout until an `imednet-tui-v*` release tag is published:
+### Source Checkouts (Pre-Release TUI & Contributor Setup)
+
+<details>
+<summary>Install <code>imednet-tui</code> / <code>imednet[tui]</code> from a source checkout</summary>
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
@@ -108,35 +143,59 @@ cd imednet-toolkit
 pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
 ```
 
-## Developer Quickstart & Environment Setup
+</details>
 
-Contributors and developers can initialize their local environment, credentials, and dependencies using the interactive setup wizard:
+<details>
+<summary>Bootstrap the full 5-package contributor workspace</summary>
+
+Run the interactive environment wizard to verify Python 3.11.5+, configure UTF-8 encoding, sync all five workspace packages, and self-test the CLI:
 
 ```bash
 bash scripts/wizards/setup-imednet-env.sh
 ```
 
-The wizard guides you through:
-1. **Tooling Verification**: Ensuring Python (>= 3.11.5) and `uv` are available in your `PATH`.
-2. **UTF-8 Encoding**: Configuring `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` to prevent Windows console `charmap` encoding errors.
-3. **Workspace Synchronization**: Running `uv sync --locked --all-packages --all-extras` to link all five workspace packages in editable mode along with member extras and default `dev` and `docs` groups.
-4. **EDC Credentials**: Safely entering EDC API credentials into `.env` (with optional GitHub Actions secrets sync via `gh`).
-5. **Self-Test**: Validating that the SDK and CLI (`imednet --help`) are fully operational.
+Or synchronize the locked workspace manually with `uv`:
 
-To set up manually:
 ```bash
-# Set UTF-8 encoding in PowerShell (Windows) or bash (macOS/Linux)
-# PowerShell: $env:PYTHONUTF8 = "1"
-# bash: export PYTHONUTF8=1
-
-# Synchronize monorepo packages, extras, and default dev/docs dependency groups
 uv sync --locked --all-packages --all-extras
 ```
 
-## Contributing
+</details>
 
-Contributions are welcome! Please see our [Contributor Guide](https://github.com/fderuiter/imednet-toolkit/blob/main/AGENTS.md) and [Verification Loop](https://fderuiter.github.io/imednet-toolkit/how-to/verification.html) to get started.
+> [!NOTE]
+> Published packages support Python 3.11 or newer. Local development and documentation checkouts require Python **3.11.5+** for patched selector dependencies. Recreate Python 3.10 virtual environments before upgrading.
 
-## License
+## Architecture
 
-This project is licensed under the MIT license. See [LICENSE](https://github.com/fderuiter/imednet-toolkit/blob/main/LICENSE) for details.
+The monorepo ships five independently versioned distributions coordinated through the stable `imednet.spi` boundary in `packages/core`:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture.svg">
+  <img alt="imednet-toolkit monorepo architecture showing imednet core and imednet.spi powering imednet-workflows, imednet-plugins-sinks, imednet-tui, and apache-airflow-providers-imednet" src="docs/assets/architecture.svg" width="960">
+</picture>
+
+> [!NOTE]
+> `imednet-tui` and the `imednet[tui]` extra are pre-release and not yet published on PyPI. Install them from a repository source checkout until an `imednet-tui-v*` release tag is cut.
+
+## Documentation
+
+Documentation follows the Diátaxis framework and is published at [fderuiter.github.io/imednet-toolkit](https://fderuiter.github.io/imednet-toolkit/):
+
+| Quadrant | Purpose | Key Guides |
+| --- | --- | --- |
+| **Tutorials** | Learning-oriented walkthroughs with live Pyodide cells | [Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html), [Async Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/async_quick_start.html), [Examples](https://fderuiter.github.io/imednet-toolkit/tutorials/examples/index.html) |
+| **How-To Guides** | Task-oriented clinical and operational recipes | [Data Dictionary](https://fderuiter.github.io/imednet-toolkit/how-to/data_dictionary.html), [CLI Usage](https://fderuiter.github.io/imednet-toolkit/how-to/cli.html), [Audit &amp; 21 CFR Part 11](https://fderuiter.github.io/imednet-toolkit/how-to/audit_compliance.html), [Export Destinations](https://fderuiter.github.io/imednet-toolkit/how-to/export_destinations.html) |
+| **Explanation** | Architectural contracts and design rationale | [Architecture](https://fderuiter.github.io/imednet-toolkit/explanation/architecture.html), [API Overview](https://fderuiter.github.io/imednet-toolkit/explanation/api_overview.html), [Plugins System](https://fderuiter.github.io/imednet-toolkit/explanation/plugins.html) |
+| **Reference** | Authoritative API, REST, and governance specs | [REST API Reference](https://fderuiter.github.io/imednet-toolkit/reference/rest_api_reference.html), [Configuration](https://fderuiter.github.io/imednet-toolkit/reference/configuration.html), [Contributor Rules](https://fderuiter.github.io/imednet-toolkit/reference/agent_rules.html), [Automated API Reference](https://fderuiter.github.io/imednet-toolkit/reference/api/core.html) |
+
+## Governance and Contributing
+
+- **Contributor contract:** [AGENTS.md](https://github.com/fderuiter/imednet-toolkit/blob/main/AGENTS.md) and [Verification Loop](https://fderuiter.github.io/imednet-toolkit/how-to/verification.html)
+- **Development workflow:** [CONTRIBUTING.md](https://github.com/fderuiter/imednet-toolkit/blob/main/CONTRIBUTING.md)
+- **Security policy:** [.github/SECURITY.md](https://github.com/fderuiter/imednet-toolkit/blob/main/.github/SECURITY.md)
+- **License:** [LICENSE](https://github.com/fderuiter/imednet-toolkit/blob/main/LICENSE)
+
+---
+
+License: MIT

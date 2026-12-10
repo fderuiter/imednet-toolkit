@@ -1,7 +1,7 @@
 # Contributing
 
 ## Project scope
-The SDK targets Python 3.11–3.13 (development and documentation workspace checkouts require Python 3.11.5+) and includes:
+The SDK targets Python 3.11-3.13 (development and documentation workspace checkouts require Python 3.11.5+) and includes:
 
 - Core SDK package under `packages/core/src/imednet/`
 - Workflow orchestration package under `packages/plugins-workflows/src/imednet_workflows/`
@@ -55,7 +55,7 @@ To run the canonical static and coverage verification gate across all five packa
 hatch run verify
 ```
 
-To run the unified quality and security scanner suite (Ruff, MyPy, Vulture, `uvx`-isolated Semgrep, universal `uv.lock` `pip-audit` via `scripts/audit_dependencies.py`, Pylint, etc.) on the active Python 3.11.5–3.13 interpreter:
+To run the unified quality and security scanner suite (Ruff, MyPy, Vulture, `uvx`-isolated Semgrep, universal `uv.lock` `pip-audit` via `scripts/audit_dependencies.py`, Pylint, etc.) on the active Python 3.11.5-3.13 interpreter:
 
 ```bash
 hatch run lint:all
@@ -192,7 +192,7 @@ has an independent version and changelog:
 | `imednet-plugins-sinks` | `packages/plugins-sinks/` | `packages/plugins-sinks` |
 | `imednet-tui` | `packages/plugins-tui/` | `packages/plugins-tui` |
 
-**Tag format** — release-please creates package-specific Git tags when a Release PR is merged:
+**Tag format:** release-please creates package-specific Git tags when a Release PR is merged:
 
 | Package | Tag format | Example |
 |---|---|---|
@@ -202,7 +202,7 @@ has an independent version and changelog:
 | `imednet-plugins-sinks` | `imednet-plugins-sinks-v<version>` | `imednet-plugins-sinks-v1.0.1` |
 | `imednet-tui` | `imednet-tui-v<version>` | `imednet-tui-v1.0.0` |
 
-**PyPI publishing** — the `Release` workflow in `.github/workflows/release.yml` contains publish jobs
+**PyPI publishing:** the `Release` workflow in `.github/workflows/release.yml` contains publish jobs
 (`publish`).
 Automated publishing runs once from the merged release commit pushed to `main`
 (`chore: release main`), where `scripts/release_plan.py` resolves all version-bumped workspace
@@ -229,10 +229,10 @@ chore: release main commit (or manual workflow_dispatch)
 Publishing uses PyPI Trusted Publishers (OIDC) via `pypa/gh-action-pypi-publish`. No API token
 configuration is required when Trusted Publishers are configured on PyPI.
 
-**Changelog** — each package has its own `CHANGELOG.md` (e.g., `packages/core/CHANGELOG.md`).
+**Changelog:** each package has its own `CHANGELOG.md` (e.g., `packages/core/CHANGELOG.md`).
 Release-please writes per-package changelogs automatically.
 
-**Version pinning** — to pin a specific release of each package:
+**Version pinning:** to pin a specific release of each package:
 
 ```bash
 pip install "imednet==1.1.0"
@@ -275,7 +275,7 @@ Configuration requirements:
 
 ## Docstring standards
 
-All modules, classes, functions, and methods (regardless of visibility—public or private) MUST be documented using **Google-style docstrings** to comply with the project's strict documentation governance policy. The CI pipeline will fail if any code member is missing a docstring.
+All modules, classes, functions, and methods (regardless of visibility, public or private) MUST be documented using **Google-style docstrings** to comply with the project's strict documentation governance policy. The CI pipeline will fail if any code member is missing a docstring.
 
 Key rules:
 
@@ -338,12 +338,12 @@ Before opening a pull request that adds or modifies public APIs:
 
 ## Dependency-Aware CI Pipeline
 Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/main.yml`) runs `pre-commit` once for repository-wide formatting, Ruff linting, `typos --force-exclude`, and `detect-secrets`, while `plan` schedules `quality`, `build`, `docs`, `fuzzing`, and `integration-sandbox` in parallel before running affected `test` shards and `validate-package-consumption` behind an unconditional `ci-gate` status summary:
-- A change to a "leaf" package (e.g., the Airflow provider) builds workspace wheels and triggers `test` shards exclusively for that package across Python 3.11–3.13.
+- A change to a "leaf" package (e.g., the Airflow provider) builds workspace wheels and triggers `test` shards exclusively for that package across Python 3.11-3.13.
 - A change to the core `imednet` package triggers the full validation matrix for all dependent packages in the monorepo.
 - Unit test-only changes skip `build`, `fuzzing` (unless fuzz-harness files changed), and `validate-package-consumption` while still running affected `test` shards and `quality`.
 - Documentation, `.agents/`, or Markdown-only changes skip `quality`, `build`, `test`, `fuzzing`, and `validate-package-consumption`, whereas `examples/` edits still run `quality` (`mypy`) while skipping `build` and `test`.
 - Ensure your tests and linters pass locally before submitting a PR.
-- **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.11.5–3.13 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
+- **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.11.5-3.13 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
   `hatch run lint:all` (or `uvx hatch run quality:all`)
 - **Adding or Updating Tools:** To add or update a package-scoped linting or security tool, do **not** add it to `.pre-commit-config.yaml` as an external hook or install it manually. Instead:
   1. Add or update the dependency in the `[tool.hatch.envs.lint]` block in the root `pyproject.toml` (or invoke via pinned `uvx --from "<tool>==<version>"` when upstream vendor pins conflict with `[tool.uv].constraint-dependencies`).

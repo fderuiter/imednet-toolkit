@@ -1,20 +1,21 @@
-# Organization Security Policy
+# Security Policy
 
 ## Supported Versions
 
-Only the latest releases are supported based on the current single-branch development model.
+Only the latest release of each workspace package (`imednet`, `imednet-workflows`, `imednet-plugins-sinks`, `imednet-tui`, and `apache-airflow-providers-imednet`) receives security updates under the single-branch development model.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| Latest  | :white_check_mark: |
-| Older   | :x:                |
+| Version | Supported |
+| --- | --- |
+| Latest release on `main` | Yes |
+| Older releases | No |
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability within this project (including our SDKs, OpenAPI specs, and other ecosystem tools), please report it responsibly.
+Do not open a public GitHub issue or pull request for security vulnerabilities.
 
-Please report all security vulnerabilities via email to security@imednet.com.
+Instead, report vulnerabilities privately through one of the following channels:
 
-Please do not open a public issue or pull request for security vulnerabilities.
+1. **GitHub Security Advisories (preferred):** Open a private vulnerability report in the repository Security tab (`Security -> Advisories -> Report a vulnerability`).
+2. **Email:** Send a report with reproduction steps, affected package(s), and impact details to `security@imednet.com`.
 
-We will acknowledge receipt of your vulnerability report within 48 hours and strive to send you regular updates about our progress. If the vulnerability is accepted, we will coordinate a public disclosure and patch release.
+We acknowledge reports within 48 hours and coordinate a fix and disclosure timeline with the reporter once the issue is confirmed.
