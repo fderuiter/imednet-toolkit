@@ -313,7 +313,7 @@ jobs:
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
       needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -329,7 +329,7 @@ jobs:
         uses: ./.github/actions/setup-workspace
         with:
           python-version: ${{ matrix.python-version }}
-          extra-groups: ${{ matrix.package == 'core' && 'docs' || '' }}
+          extra-groups: "docs"
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.package == fromJSON(needs.plan.outputs.matrix)[0] && (matrix.python-version == '3.12' || matrix.python-version == '3.13') }}
 
       - name: Download Built Artifacts

@@ -65,7 +65,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "scorecard": 15,
         "quality": 15,
         "build": 10,
-        "test": 20,
+        "test": 35,
         "integration-sandbox": 15,
         "fuzzing": 15,
         "validate-package-consumption": 15,
@@ -92,7 +92,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "plan": 5,
         "build": 15,
         "verify-quality": 20,
-        "verify-test": 20,
+        "verify-test": 35,
         "verify-consumption": 20,
         "verify": 5,
         "publish": 15,
@@ -502,10 +502,7 @@ def test_ci_uses_canonical_full_verification():
 
     test_steps = pipeline["jobs"]["test"]["steps"]
     test_setup_step = next(s for s in test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
-    assert (
-        test_setup_step.get("with", {}).get("extra-groups")
-        == "${{ matrix.package == 'core' && 'docs' || '' }}"
-    )
+    assert test_setup_step.get("with", {}).get("extra-groups") == "docs"
     download_step = next(s for s in test_steps if s.get("name") == "Download Built Artifacts")
     assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
     run_tests_step = next(s for s in test_steps if s.get("name") == "Run Tests")

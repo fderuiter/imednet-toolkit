@@ -3364,7 +3364,22 @@ class AsyncRecordMapper(_RecordMapperBase):
             )
             if updated:
                 mapper = self._build_ephemeral_mapper(shim, use_loader=False)
-            frames = await self._run_in_thread(study_key, _transform_batch, mapper, batch)
+            sub_batch_size = 100
+            if len(batch) <= sub_batch_size:
+                frames = await self._run_in_thread(study_key, _transform_batch, mapper, batch)
+            else:
+                sub_frames: list[pd.DataFrame] = []
+                for start in range(0, len(batch), sub_batch_size):
+                    part = await self._run_in_thread(
+                        study_key, _transform_batch, mapper, batch[start : start + sub_batch_size]
+                    )
+                    sub_frames.extend(df for df in part if not df.empty)
+                    await asyncio.sleep(0)
+                frames = (
+                    [await self._run_in_thread(study_key, self._combine_tabular_frames, sub_frames)]
+                    if sub_frames
+                    else []
+                )
             for df in frames:
                 if not df.empty:
                     yield df

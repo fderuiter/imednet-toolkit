@@ -1070,10 +1070,7 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     verify_test_setup = next(
         s for s in verify_test["steps"] if s.get("uses") == "./.github/actions/setup-workspace"
     )
-    assert (
-        verify_test_setup.get("with", {}).get("extra-groups")
-        == "${{ matrix.package == 'core' && 'docs' || '' }}"
-    )
+    assert verify_test_setup.get("with", {}).get("extra-groups") == "docs"
     test_runs = "\n".join(s.get("run", "") for s in verify_test["steps"] if "run" in s)
     assert "sha256sum --check --strict SHA256SUMS" in test_runs
     assert "uv pip install --force-reinstall --no-cache --no-deps" in test_runs

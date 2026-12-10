@@ -273,6 +273,7 @@ def _build_fast_path_field_schema(
 
     js_meta: dict[str, Any] = {"pydantic_js_functions": [_js_preserve]}
     schema_type = inner_schema.get("type")
+    inner_serialization: Any = inner_schema.get("serialization")
 
     if normalizer is _optional_str:
         if (
@@ -301,7 +302,7 @@ def _build_fast_path_field_schema(
                         inner_schema,
                     ],
                     metadata=js_meta,
-                    serialization=inner_schema,  # type: ignore[arg-type]
+                    serialization=inner_serialization,
                 )
             fast_str: dict[str, Any] = {
                 **inner_str,
@@ -313,7 +314,7 @@ def _build_fast_path_field_schema(
                 [core_schema.none_schema(), fast_str, fallback],
                 mode="left_to_right",
                 metadata=js_meta,
-                serialization=inner_schema,  # type: ignore[arg-type]
+                serialization=inner_serialization,
             )
         return fallback
 
@@ -339,14 +340,14 @@ def _build_fast_path_field_schema(
                         inner_schema,
                     ],
                     metadata=js_meta,
-                    serialization=inner_schema,  # type: ignore[arg-type]
+                    serialization=inner_serialization,
                 )
             fast_inner: dict[str, Any] = {**inner_opt, "strict": True}
             return core_schema.union_schema(
                 [core_schema.none_schema(), fast_inner, fallback],
                 mode="left_to_right",
                 metadata=js_meta,
-                serialization=inner_schema,  # type: ignore[arg-type]
+                serialization=inner_serialization,
             )
         return fallback
 
@@ -366,14 +367,14 @@ def _build_fast_path_field_schema(
                         inner_schema,
                     ],
                     metadata=js_meta,
-                    serialization=inner_schema,  # type: ignore[arg-type]
+                    serialization=inner_serialization,
                 )
             fast_req: dict[str, Any] = {**inner_schema, "strict": True}
             return core_schema.union_schema(
                 [fast_req, fallback],
                 mode="left_to_right",
                 metadata=js_meta,
-                serialization=inner_schema,  # type: ignore[arg-type]
+                serialization=inner_serialization,
             )
         return fallback
 
@@ -382,7 +383,7 @@ def _build_fast_path_field_schema(
             [inner_schema, fallback],
             mode="left_to_right",
             metadata=js_meta,
-            serialization=inner_schema,  # type: ignore[arg-type]
+            serialization=inner_serialization,
         )
 
     return fallback
