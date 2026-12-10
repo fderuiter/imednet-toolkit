@@ -2636,7 +2636,7 @@ class _AsyncMapperSdkShim:
 _GIL_SWITCH_LOCK = threading.Lock()
 _GIL_SWITCH_ACTIVE = 0
 _GIL_SWITCH_SAVED: float | None = None
-_ASYNC_WORKER_SWITCH_INTERVAL = 0.001
+_ASYNC_WORKER_SWITCH_INTERVAL = 0.0005
 
 
 @contextmanager
@@ -3399,7 +3399,7 @@ class AsyncRecordMapper(_RecordMapperBase):
             )
             if updated:
                 mapper = self._build_ephemeral_mapper(shim, use_loader=False)
-            sub_batch_size = 100
+            sub_batch_size = 50
             if len(batch) <= sub_batch_size:
                 frames = await self._run_in_thread(study_key, _transform_batch, mapper, batch)
             else:
@@ -3840,7 +3840,7 @@ class AsyncRecordMapper(_RecordMapperBase):
                     )
             return out
 
-        sub_batch_size = 100
+        sub_batch_size = 50
         async for batch in self._iter_record_batches_async(
             study_key,
             visit_key=visit_key,
