@@ -1988,6 +1988,7 @@ class TestSinkPhiMaskingControls:
         sdk_mock.get_variables.return_value = [
             Variable(variable_name="age", variable_type="int", form_id=10, form_key="DEMO"),
             Variable(variable_name="weight", variable_type="int", form_id=10, form_key="DEMO"),
+            Variable(variable_name="SSN", variable_type="text", form_id=10, form_key="DEMO"),
         ]
         valid_rec = Record(
             record_id=1,

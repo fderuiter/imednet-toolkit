@@ -558,19 +558,23 @@ class TestApplyQualityGate:
 
         mock_schema.form_key_from_id.side_effect = form_key_lookup
 
-        def mock_calc_readiness(schema, fk, data):
+        from imednet.validation import ReadinessEvaluation
+
+        def mock_eval_readiness(schema, fk, data):
             if fk == "f_pass":
-                return 100.0, []
+                return ReadinessEvaluation(score=100.0)
             elif fk == "f_fail":
-                return 40.0, ["Missing mandatory field"]
+                return ReadinessEvaluation(
+                    score=40.0,
+                    reasons=["Missing mandatory field"],
+                    hard_errors=["Missing mandatory field"],
+                )
             elif fk == "form_10":
-                return 95.0, []
-            return 0.0, ["Unknown"]
+                return ReadinessEvaluation(score=95.0)
+            return ReadinessEvaluation(score=0.0, reasons=["Unknown"], hard_errors=["Unknown"])
 
         monkeypatch.setattr("imednet.validation.cache.SchemaValidator", mock_validator_cls)
-        monkeypatch.setattr(
-            "imednet.validation.cache.calculate_readiness_score", mock_calc_readiness
-        )
+        monkeypatch.setattr("imednet.validation.evaluate_readiness", mock_eval_readiness)
 
         class ModelDumpRecord:
             def model_dump(self):
@@ -1281,3 +1285,336 @@ class TestQualityGatePrefetchedVariablesAndBufferRouter:
         router.flush_all()
         assert active_flushes == [("F1", [101, 102], 0), ("F2", [201], 0)]
         assert router.total_buffered == 0
+
+    def test_sink_config_allow_schema_errors_validation(self):
+        """SinkConfig.allow_schema_errors defaults to False and rejects non-bool values."""
+        cfg = SinkConfig(study_key="STUDY")
+        assert cfg.allow_schema_errors is False
+        cfg_true = SinkConfig(study_key="STUDY", allow_schema_errors=True)
+        assert cfg_true.allow_schema_errors is True
+        with pytest.raises(ValueError, match="allow_schema_errors must be a boolean"):
+            SinkConfig(study_key="STUDY", allow_schema_errors="yes")  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_quality_gate_hard_error_blocking_allow_schema_errors_warnings_and_phi(
+        self, caplog
+    ):
+        """Verify hard errors block sync/async gates unless allow_schema_errors=True, while warnings pass."""
+        import logging
+
+        from imednet.datadict import (
+            BusinessLogicRule,
+            DataDictionary,
+            parse_logic_xml,
+        )
+        from imednet.datadict import Form as DDForm
+        from imednet.datadict import Variable as DDVariable
+        from imednet.utils.tabular import MASKED_SENTINEL
+
+        caplog.set_level(logging.INFO)
+        dd = DataDictionary(
+            forms=[
+                DDForm(
+                    formKey="F_GATE",
+                    formName="Gate Form",
+                    variables=[
+                        DDVariable(variableName="V1", variableType="Integer", required="Yes"),
+                        DDVariable(variableName="V2", variableType="Integer", required="Yes"),
+                        DDVariable(variableName="V3", variableType="Integer", required="Yes"),
+                        DDVariable(variableName="V4", variableType="Integer", required="Yes"),
+                        DDVariable(
+                            variableName="AGE",
+                            variableType="Integer",
+                            required="Yes",
+                            extraAttributes={
+                                "rangeChecks": [
+                                    {"comparator": "GE", "checkValues": ["18"], "softHard": "Soft"}
+                                ]
+                            },
+                        ),
+                        DDVariable(
+                            variableName="OPT_AQ", variableType="Text", required="Auto Query"
+                        ),
+                        DDVariable(
+                            variableName="EMAIL",
+                            variableType="Text",
+                            required="No",
+                        ),
+                    ],
+                    businessLogic=[
+                        BusinessLogicRule(
+                            id="BL_GATE_HARD",
+                            name="Hard Consistency Rule",
+                            type="Form",
+                            status="Active",
+                            form="F_GATE",
+                            logic=parse_logic_xml(
+                                "<rule><conditions>"
+                                "<condition><variable>V1</variable><operator>&gt;</operator><value>5</value><true/></condition>"
+                                "</conditions>"
+                                "<actions><action><type>error</type><message>V1 must not exceed 5 (contact patient@example.com)</message></action></actions>"
+                                "</rule>"
+                            ),
+                        ),
+                        BusinessLogicRule(
+                            id="BL_GATE_QUERY",
+                            name="Soft Query Rule",
+                            type="Query",
+                            status="Active",
+                            form="F_GATE",
+                            logic=parse_logic_xml(
+                                "<rule><conditions>"
+                                "<condition><variable>AGE</variable><operator>&lt;</operator><value>21</value><true/></condition>"
+                                "</conditions>"
+                                "<actions><action><type>query</type><message>Verify young age</message></action></actions>"
+                                "</rule>"
+                            ),
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        # 7 vars valid + 1 hard rule failure -> score = 7/8 * 100 = 87.5% (>= 80.0, < 100.0)
+        hard_rule_rec = {
+            "record_id": "rec_hard_rule",
+            "form_key": "F_GATE",
+            "record_data": {
+                "V1": 10,
+                "V2": 5,
+                "V3": 1,
+                "V4": 1,
+                "AGE": 30,
+                "OPT_AQ": "ok",
+                "EMAIL": "patient@example.com",
+            },
+        }
+        # 7 vars valid + 1 unknown variable -> score = 7/8 * 100 = 87.5% (>= 80.0, < 100.0)
+        unknown_var_rec = {
+            "record_id": "rec_unknown",
+            "form_key": "F_GATE",
+            "record_data": {
+                "V1": 1,
+                "V2": 5,
+                "V3": 1,
+                "V4": 1,
+                "AGE": 30,
+                "OPT_AQ": "ok",
+                "EMAIL": "ok@example.com",
+                "UNEXPECTED_VAR": "x",
+            },
+        }
+        # Warning-only record (Soft RangeCheck + Auto Query missing + query rule) -> 100.0%, empty hard_errors
+        warning_only_rec = {
+            "record_id": "rec_warn",
+            "form_key": "F_GATE",
+            "record_data": {
+                "V1": 1,
+                "V2": 5,
+                "V3": 1,
+                "V4": 1,
+                "AGE": 16,
+                "EMAIL": "ok@example.com",
+            },
+        }
+
+        records = [hard_rule_rec, unknown_var_rec, warning_only_rec]
+
+        # 1. Default allow_schema_errors=False at 100.0 drops both hard-error records, retains warning-only
+        cfg_100 = SinkConfig(
+            study_key="STUDY",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=100.0,
+            schema=dd,
+        )
+        assert list(sink_base_mod.apply_quality_gate(MagicMock(), "STUDY", records, cfg_100)) == [
+            warning_only_rec
+        ]
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY", records, cfg_100
+            )
+        ] == [warning_only_rec]
+
+        # 2. Default allow_schema_errors=False at 80.0 STILL drops hard-error records even though score=87.5 >= 80.0
+        caplog.clear()
+        cfg_80_strict = SinkConfig(
+            study_key="STUDY",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=80.0,
+            allow_schema_errors=False,
+            schema=dd,
+        )
+        assert list(
+            sink_base_mod.apply_quality_gate(MagicMock(), "STUDY", records, cfg_80_strict)
+        ) == [warning_only_rec]
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY", records, cfg_80_strict
+            )
+        ] == [warning_only_rec]
+        # Drop log must scrub inline PHI email using MASKED_SENTINEL
+        assert "patient@example.com" not in caplog.text
+        assert MASKED_SENTINEL in caplog.text
+
+        # 3. Opt-in allow_schema_errors=True at 80.0 allows hard-error records meeting score threshold
+        cfg_80_allow = SinkConfig(
+            study_key="STUDY",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=80.0,
+            allow_schema_errors=True,
+            schema=dd,
+        )
+        assert (
+            list(sink_base_mod.apply_quality_gate(MagicMock(), "STUDY", records, cfg_80_allow))
+            == records
+        )
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY", records, cfg_80_allow
+            )
+        ] == records
+
+    @pytest.mark.asyncio
+    async def test_quality_gate_drop_log_masks_study_configured_custom_phi_field(self, caplog):
+        """Verify study-configured custom PHI field values failing validation are masked in drop logs."""
+        import logging
+
+        from imednet.datadict import DataDictionary
+        from imednet.datadict import Form as DDForm
+        from imednet.datadict import Variable as DDVariable
+        from imednet.models.study_config import StudyConfiguration
+        from imednet.utils.tabular import MASKED_SENTINEL
+
+        caplog.set_level(logging.INFO)
+        dd = DataDictionary(
+            forms=[
+                DDForm(
+                    formKey="F_CUSTOM_PHI",
+                    formName="Custom PHI Form",
+                    variables=[
+                        DDVariable(
+                            variableName="CUSTOM_BADGE_CODE",
+                            variableType="Radio",
+                            required="Yes",
+                            choices=[
+                                {"choiceValue": "ALPHA", "choiceText": "Alpha"},
+                                {"choiceValue": "BETA", "choiceText": "Beta"},
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+        study_cfg = StudyConfiguration(
+            study_key="STUDY_CUSTOM_PHI",
+            phi_fields=["CUSTOM_BADGE_CODE"],
+        )
+        raw_phi_value = "CUSTOM-ID-98765"
+        bad_record = {
+            "record_id": "rec_custom_phi",
+            "form_key": "F_CUSTOM_PHI",
+            "record_data": {"CUSTOM_BADGE_CODE": raw_phi_value},
+        }
+        cfg = SinkConfig(
+            study_key="STUDY_CUSTOM_PHI",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=100.0,
+            mask_phi=True,
+            extra={"study_config": study_cfg},
+            schema=dd,
+        )
+
+        caplog.clear()
+        assert (
+            list(
+                sink_base_mod.apply_quality_gate(MagicMock(), "STUDY_CUSTOM_PHI", [bad_record], cfg)
+            )
+            == []
+        )
+        assert raw_phi_value not in caplog.text
+        assert MASKED_SENTINEL in caplog.text
+
+        caplog.clear()
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY_CUSTOM_PHI", [bad_record], cfg
+            )
+        ] == []
+        assert raw_phi_value not in caplog.text
+        assert MASKED_SENTINEL in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_empty_payload_auto_query_only_form_retains_full_readiness(self):
+        """Verify an empty payload on an Auto Query-only form scores 100.0 and passes both gates."""
+        from imednet.datadict import DataDictionary
+        from imednet.datadict import Form as DDForm
+        from imednet.datadict import Variable as DDVariable
+        from imednet.validation import evaluate_readiness
+
+        dd = DataDictionary(
+            forms=[
+                DDForm(
+                    formKey="F_AQ_ONLY",
+                    formName="Auto Query Only Form",
+                    variables=[
+                        DDVariable(
+                            variableName="OPT_AQ",
+                            variableType="Text",
+                            required="Auto Query",
+                        ),
+                    ],
+                ),
+                DDForm(
+                    formKey="F_REQ_AND_AQ",
+                    formName="Required And Auto Query Form",
+                    variables=[
+                        DDVariable(variableName="REQ_FIELD", variableType="Text", required="Yes"),
+                        DDVariable(
+                            variableName="OPT_AQ",
+                            variableType="Text",
+                            required="Auto Query",
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        aq_eval = evaluate_readiness(dd, "F_AQ_ONLY", {})
+        assert aq_eval.score == pytest.approx(100.0)
+        assert aq_eval.hard_errors == []
+        assert aq_eval.warnings == ["Auto Query warning for variable OPT_AQ: variable is missing"]
+
+        req_eval = evaluate_readiness(dd, "F_REQ_AND_AQ", {})
+        assert req_eval.score == pytest.approx(0.0)
+        assert req_eval.hard_errors == ["Missing required variable: REQ_FIELD"]
+        assert req_eval.warnings == ["Auto Query warning for variable OPT_AQ: variable is missing"]
+
+        empty_aq_rec = {"record_id": "rec_empty_aq", "form_key": "F_AQ_ONLY", "record_data": {}}
+        empty_req_rec = {
+            "record_id": "rec_empty_req",
+            "form_key": "F_REQ_AND_AQ",
+            "record_data": {},
+        }
+        cfg = SinkConfig(
+            study_key="STUDY",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=100.0,
+            schema=dd,
+        )
+
+        assert list(
+            sink_base_mod.apply_quality_gate(
+                MagicMock(), "STUDY", [empty_aq_rec, empty_req_rec], cfg
+            )
+        ) == [empty_aq_rec]
+        assert [
+            r
+            async for r in sink_base_mod.async_apply_quality_gate(
+                MagicMock(), "STUDY", [empty_aq_rec, empty_req_rec], cfg
+            )
+        ] == [empty_aq_rec]

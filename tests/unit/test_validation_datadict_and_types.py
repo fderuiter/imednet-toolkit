@@ -358,7 +358,7 @@ def test_datadictionary_choices_bounds_lengths_required_and_xml_rules(
             {"SUBJID": "SUBJ01", "AGE": 35, "SEX": "M", "PREG": "Yes"},
         )
 
-    # Readiness score surfaces Auto Query & XML rule failures
+    # Readiness score penalizes hard XML rule failures and records hard_errors
     score, reasons = calculate_readiness_score(
         dd,
         "F_DM",
@@ -371,7 +371,8 @@ def test_datadictionary_choices_bounds_lengths_required_and_xml_rules(
             "BMI": 22.0,
         },
     )
-    assert score == pytest.approx(100.0)
+    assert score < 100.0
+    assert score == pytest.approx((6 / 7) * 100.0)
     assert any("Male Pregnancy Rule" in r for r in reasons)
 
 
@@ -1740,3 +1741,183 @@ def test_formless_updates_schema_cache_and_masked_phi_parity() -> None:
         assert rep.errors[0].variable_name == expected_var
         if expected_var.startswith("DateOfBirth___"):
             assert "1985" not in (rep.errors[0].message or "")
+
+
+def test_evaluate_readiness_structured_hard_errors_warnings_and_spi_exports() -> None:
+    """Verify evaluate_readiness separates hard errors from warnings and exports cleanly."""
+    import imednet.spi.validation as spi_validation
+    import imednet.validation as pub_validation
+    from imednet.validation import ReadinessEvaluation, evaluate_readiness
+
+    assert pub_validation.ReadinessEvaluation is ReadinessEvaluation
+    assert pub_validation.evaluate_readiness is evaluate_readiness
+    assert spi_validation.ReadinessEvaluation is ReadinessEvaluation
+    assert spi_validation.evaluate_readiness is evaluate_readiness
+    assert spi_validation.calculate_readiness_score is calculate_readiness_score
+
+    dd = DataDictionary(
+        forms=[
+            DDForm(
+                formKey="F_RULES",
+                formName="Rules Form",
+                variables=[
+                    DDVariable(
+                        variableName="AGE",
+                        variableType="Integer",
+                        required="Yes",
+                        extraAttributes={
+                            "rangeChecks": [
+                                {"comparator": "GE", "checkValues": ["18"], "softHard": "Soft"}
+                            ]
+                        },
+                    ),
+                    DDVariable(
+                        variableName="NOTE",
+                        variableType="Text",
+                        required="Auto Query",
+                    ),
+                    DDVariable(
+                        variableName="SEX",
+                        variableType="Radio",
+                        required="Yes",
+                        choices=[
+                            Choice(choiceText="Male", choiceValue="M"),
+                            Choice(choiceText="Female", choiceValue="F"),
+                        ],
+                    ),
+                    DDVariable(
+                        variableName="PREG",
+                        variableType="Radio",
+                        required="No",
+                        choices=[
+                            Choice(choiceText="Yes", choiceValue="Yes"),
+                            Choice(choiceText="No", choiceValue="No"),
+                        ],
+                    ),
+                ],
+                businessLogic=[
+                    BusinessLogicRule(
+                        id="BL_HARD",
+                        name="Male Pregnancy Rule",
+                        type="Form",
+                        status="Active",
+                        form="F_RULES",
+                        logic=parse_logic_xml(
+                            "<rule><conditions>"
+                            "<condition><variable>SEX</variable><operator>==</operator><value>M</value><true/></condition>"
+                            "<condition><variable>PREG</variable><operator>==</operator><value>Yes</value><true/></condition>"
+                            "</conditions>"
+                            "<actions><action><type>error</type><message>Male subject cannot be pregnant</message></action></actions>"
+                            "</rule>"
+                        ),
+                    ),
+                    BusinessLogicRule(
+                        id="BL_QUERY",
+                        name="Age Query",
+                        type="Query",
+                        status="Active",
+                        form="F_RULES",
+                        logic=parse_logic_xml(
+                            "<rule><conditions>"
+                            "<condition><variable>AGE</variable><operator>&lt;</operator><value>21</value><true/></condition>"
+                            "</conditions>"
+                            "<actions><action><type>query</type><message>Confirm young participant age</message></action></actions>"
+                            "</rule>"
+                        ),
+                    ),
+                ],
+            )
+        ],
+    )
+
+    # Warning-only record (Soft RangeCheck + Auto Query missing + query rule) scores 100.0 with empty hard_errors
+    warn_eval = evaluate_readiness(dd, "F_RULES", {"AGE": 16, "SEX": "F", "PREG": "No"})
+    assert isinstance(warn_eval, ReadinessEvaluation)
+    assert warn_eval.score == pytest.approx(100.0)
+    assert warn_eval.hard_errors == []
+    assert any("Auto Query warning" in w for w in warn_eval.warnings)
+    assert any("Soft RangeCheck warning" in w for w in warn_eval.warnings)
+    assert any("Rule Age Query warning" in w for w in warn_eval.warnings)
+    assert calculate_readiness_score(dd, "F_RULES", {"AGE": 16, "SEX": "F", "PREG": "No"}) == (
+        warn_eval.score,
+        warn_eval.reasons,
+    )
+
+    # Hard BusinessLogicRule failure penalizes score below 100.0 and populates hard_errors
+    hard_rule_eval = evaluate_readiness(
+        dd, "F_RULES", {"AGE": 30, "NOTE": "ok", "SEX": "M", "PREG": "Yes"}
+    )
+    assert hard_rule_eval.score == pytest.approx((4 / 5) * 100.0)
+    assert hard_rule_eval.score < 100.0
+    assert any("Male Pregnancy Rule" in e for e in hard_rule_eval.hard_errors)
+    assert hard_rule_eval.warnings == []
+
+    # Unknown variable penalizes score below 100.0 and populates hard_errors
+    unknown_eval = evaluate_readiness(
+        dd, "F_RULES", {"AGE": 30, "NOTE": "ok", "SEX": "F", "PREG": "No", "EXTRA_COL": "x"}
+    )
+    assert unknown_eval.score == pytest.approx((4 / 5) * 100.0)
+    assert unknown_eval.score < 100.0
+    assert any("Unknown variables: EXTRA_COL" in e for e in unknown_eval.hard_errors)
+
+
+def test_redcap_checkbox_indicator_parity_between_validate_and_evaluate_readiness() -> None:
+    """Both validate_record_data and evaluate_readiness synthesize parent Checkbox values for hard rules."""
+    from imednet.validation import evaluate_readiness
+
+    dd = DataDictionary(
+        forms=[
+            DDForm(
+                formKey="F_CB",
+                formName="Checkbox Form",
+                variables=[
+                    DDVariable(
+                        variableName="SYMPTOMS",
+                        variableType="Checkbox",
+                        required="Yes",
+                        choices=[
+                            Choice(choiceText="Fever", choiceValue="1"),
+                            Choice(choiceText="None", choiceValue="2"),
+                        ],
+                    ),
+                    DDVariable(
+                        variableName="NOTE",
+                        variableType="Text",
+                        required="No",
+                    ),
+                ],
+                businessLogic=[
+                    BusinessLogicRule(
+                        id="BL_CB",
+                        name="Mutually Exclusive Symptoms",
+                        type="Form",
+                        status="Active",
+                        form="F_CB",
+                        logic=parse_logic_xml(
+                            "<rule><conditions>"
+                            "<condition><variable>SYMPTOMS</variable><operator>==</operator><value>1`2</value><true/></condition>"
+                            "</conditions>"
+                            "<actions><action><type>error</type><message>Cannot select both Fever and None</message></action></actions>"
+                            "</rule>"
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+
+    payload = {"SYMPTOMS___1": 1, "SYMPTOMS___2": 1, "NOTE": "checked both"}
+
+    # validate_record_data (fail-fast & collect_errors) catches the hard rule via synthesized parent value
+    with pytest.raises(ValidationError, match="Cannot select both Fever and None"):
+        validate_record_data(dd, "F_CB", payload)
+    report = validate_record_data(dd, "F_CB", payload, collect_errors=True)
+    assert report is not None
+    assert not report.is_valid
+    assert any("Mutually Exclusive Symptoms" in e.message for e in report.errors)
+
+    # evaluate_readiness catches the identical hard rule and scores below 100.0
+    evaluation = evaluate_readiness(dd, "F_CB", payload)
+    assert evaluation.score < 100.0
+    assert evaluation.score == pytest.approx((2 / 3) * 100.0)
+    assert any("Mutually Exclusive Symptoms" in e for e in evaluation.hard_errors)

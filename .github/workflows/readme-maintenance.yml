@@ -41,7 +41,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Run README humanization and asset linter
         run: uv run python scripts/lint_readme.py
@@ -81,11 +81,11 @@ jobs:
 
       - name: Run markdownlint
         run: |
-          printf '%s\n' '{"default": true, "MD013": false, "MD033": false, "MD041": false}' > "${{ runner.temp }}/markdownlint.json"
-          npx --yes markdownlint-cli2 --config "${{ runner.temp }}/markdownlint.json" "README.md" ".github/SECURITY.md"
+          printf '%s\n' '{"default": true, "MD013": false, "MD033": false, "MD041": false}' > "$RUNNER_TEMP/markdownlint.json"
+          npx --yes markdownlint-cli2@0.24.2 --config "$RUNNER_TEMP/markdownlint.json" "README.md" ".github/SECURITY.md"
 
       - name: Run Lychee link and anchor check
-        uses: lycheeverse/lychee-action@v2
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           args: >-
             --verbose
@@ -112,7 +112,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install docs group and Playwright Chromium
         run: |

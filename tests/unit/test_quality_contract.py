@@ -36,6 +36,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
     "fuzzing-deep.yml": ("deep-fuzzing",),
     "live-tests.yml": ("live-validation",),
     "performance.yml": ("benchmark",),
+    "readme-maintenance.yml": ("readme-verify", "capture-assets"),
 }
 EXPECTED_RUFF_SELECT = {
     "PL",
@@ -78,6 +79,10 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     },
     "performance.yml": {
         "benchmark": 15,
+    },
+    "readme-maintenance.yml": {
+        "readme-verify": 15,
+        "capture-assets": 20,
     },
     "live-tests.yml": {
         "live-validation": 30,
@@ -276,7 +281,7 @@ def _assert_guardrail_contract(
     )
     mypy_cfg = project["tool"]["mypy"]
     assert "mypy_path" not in mypy_cfg
-    assert mypy_cfg.get("python_version") == "3.11"
+    assert mypy_cfg.get("python_version") == "3.12"
     assert mypy_cfg.get("strict") is True
     assert mypy_cfg.get("warn_unused_ignores") is not False
     assert mypy_cfg.get("warn_redundant_casts") is not False
@@ -553,7 +558,7 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     restore_mypy_id = restore_mypy_step.get("id")
     assert restore_mypy_id
     expected_docs_mypy_key = (
-        "mypy-docs-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
+        "mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
     )
     assert restore_mypy_step.get("with", {}).get("key") == expected_docs_mypy_key
 
@@ -694,7 +699,7 @@ def test_ruff_versions_and_metadata_are_consistent():
     canonical_docs_url = "https://fderuiter.github.io/imednet-toolkit/"
     for path in manifests:
         metadata = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
-        assert metadata["requires-python"] == ">=3.11"
+        assert metadata["requires-python"] == ">=3.12,<3.15"
         assert metadata["urls"]["repository"] == "https://github.com/fderuiter/imednet-toolkit"
         assert metadata["urls"]["documentation"] == canonical_docs_url
 
@@ -1003,7 +1008,7 @@ def _mutate_narrowed_mypy_scope(
 def _mutate_mypy_python_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["mypy"]["python_version"] = "3.12"
+    project["tool"]["mypy"]["python_version"] = "3.13"
 
 
 def _mutate_mypy_strict_disabled(
@@ -1221,7 +1226,7 @@ def _mutate_lint_all_missing_secrets(
 
 
 def _mutate_lint_python_pin(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["python"] = "3.11"
+    project["tool"]["hatch"]["envs"]["lint"]["python"] = "3.12"
 
 
 def _mutate_lint_uv_no_config(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1706,7 +1711,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
 
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 7
+    assert len(workflow_paths) == 8
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -1728,7 +1733,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 26
+    assert total_jobs == 28
 
     main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
     perf_wf = yaml.safe_load(
@@ -1792,7 +1797,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 16
+    assert setup_job_count == 18
 
     pre_commit_steps = main_wf["jobs"]["pre-commit"]["steps"]
     pre_commit_setup = next(s for s in pre_commit_steps if s.get("uses") == SETUP_WORKSPACE_USES)
@@ -1813,7 +1818,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     ) < quality_step_names.index("Save Mypy Cache")
     mypy_restore = next(s for s in quality_steps if s.get("name") == "Restore Mypy Cache")
     mypy_save = next(s for s in quality_steps if s.get("name") == "Save Mypy Cache")
-    expected_mypy_key = "mypy-${{ runner.os }}-py3.11-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
+    expected_mypy_key = "mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
     assert mypy_restore["with"]["path"] == ".mypy_cache"
     assert mypy_restore["with"]["key"] == expected_mypy_key
     assert mypy_save["with"]["path"] == ".mypy_cache"
@@ -1826,6 +1831,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert "matrix.package == fromJSON(needs.plan.outputs.matrix)[0]" in test_save_cond
     assert "matrix.python-version == '3.12'" in test_save_cond
     assert "matrix.python-version == '3.13'" in test_save_cond
+    assert "matrix.python-version == '3.14'" in test_save_cond
 
     assert not any(
         s.get("uses", "").startswith("actions/cache/save@")

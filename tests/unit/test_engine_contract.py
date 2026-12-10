@@ -1226,7 +1226,7 @@ def test_local_fallback_contract_resolution_from_wheel_site_packages_depth_and_m
         fake_repo
         / ".venv"
         / "lib"
-        / "python3.11"
+        / "python3.12"
         / "site-packages"
         / "imednet"
         / "models"

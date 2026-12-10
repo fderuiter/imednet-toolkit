@@ -829,9 +829,9 @@ def test_check_package_docs_detects_manifest_and_changelog_drift(tmp_path: Path)
         '[project]\nname = "imednet-sample"\nversion = "0.1.0"\n'
         'readme = "README.md"\nlicense = "MIT"\n'
         "classifiers = [\n"
-        '  "Programming Language :: Python :: 3.11",\n'
         '  "Programming Language :: Python :: 3.12",\n'
         '  "Programming Language :: Python :: 3.13",\n'
+        '  "Programming Language :: Python :: 3.14",\n'
         "]\n"
     )
     (pkg_dir / "pyproject.toml").write_text(valid_manifest, encoding="utf-8")
@@ -909,9 +909,9 @@ def test_check_package_docs_enforces_wheel_metadata_and_absolute_links(tmp_path:
     valid_manifest = (
         '[project]\nname = "demo"\nreadme = "README.md"\nlicense = "MIT"\n'
         "classifiers = [\n"
-        '  "Programming Language :: Python :: 3.11",\n'
         '  "Programming Language :: Python :: 3.12",\n'
         '  "Programming Language :: Python :: 3.13",\n'
+        '  "Programming Language :: Python :: 3.14",\n'
         "]\n"
     )
     (pkg_dir / "pyproject.toml").write_text(valid_manifest, encoding="utf-8")

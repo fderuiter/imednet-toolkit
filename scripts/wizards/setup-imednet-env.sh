@@ -227,7 +227,7 @@ banner "iMedNet EDC Environment & Developer Workspace Setup"
 stage "Tooling & PATH Verification"
 say "Checking required developer tooling (Python, uv, and GitHub CLI)..."
 
-# 1. Check Python >= 3.11.5 (patched documentation selector dependencies)
+# 1. Check Python >= 3.12 and < 3.15 (supported CPython 3.12-3.14 lines)
 PYTHON_BIN=""
 if command -v python3 >/dev/null 2>&1; then
   PYTHON_BIN="python3"
@@ -238,12 +238,12 @@ fi
 if [[ -n "$PYTHON_BIN" ]]; then
   PY_VER=$("$PYTHON_BIN" -c "import sys; print('.'.join(map(str, sys.version_info[:3])))" 2>/dev/null || echo "0.0.0")
   say "Found Python $PY_VER ($PYTHON_BIN)"
-  if ! "$PYTHON_BIN" -c "import sys; sys.exit(sys.version_info < (3, 11, 5))"; then
-    warn "Python 3.11.5+ is required. Upgrade Python before configuring the workspace."
+  if ! "$PYTHON_BIN" -c "import sys; sys.exit(not ((3, 12) <= sys.version_info[:2] < (3, 15)))"; then
+    warn "Python 3.12, 3.13, or 3.14 (>=3.12,<3.15) is required. Install a supported Python version before configuring the workspace."
     exit 1
   fi
 else
-  warn "Python not found! Please install Python 3.11.5+."
+  warn "Python not found! Please install Python 3.12, 3.13, or 3.14 (>=3.12,<3.15)."
   exit 1
 fi
 

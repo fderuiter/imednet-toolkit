@@ -399,7 +399,7 @@ def _write_typed_sdist(
         f'description = "Sample typed package"\n'
         f'readme = "README.md"\n'
         f'license = "MIT"\n'
-        f'requires-python = ">=3.11"\n'
+        f'requires-python = ">=3.12,<3.15"\n'
         f"classifiers = [\n{cls_lines}\n]\n\n"
         f"[build-system]\n"
         f'requires = ["{hatchling_req}"]\n'
@@ -906,7 +906,7 @@ def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plug
             f'version = "{ver}"\n'
             'readme = "README.md"\n'
             'license = "MIT"\n'
-            'requires-python = ">=3.11"\n'
+            'requires-python = ">=3.12,<3.15"\n'
             f"dependencies = {json.dumps(deps)}\n\n"
             "[tool.hatch.build.targets.wheel]\n"
             f'packages = ["src/{import_pkg}"]\n',

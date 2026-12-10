@@ -31,9 +31,9 @@ MANIFEST_PATH = ROOT / ".release-please-manifest.json"
 UV_LOCK_PATH = ROOT / "uv.lock"
 BUILD_CONSTRAINTS_PATH = ROOT / "build-constraints.txt"
 REQUIRED_PYTHON_CLASSIFIERS = (
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 )
 TYPED_CLASSIFIER = "Typing :: Typed"
 _HATCHLING_NAME_RE = re.compile(r"^hatchling(?![A-Za-z0-9._-])(.*)$", re.IGNORECASE)
@@ -154,7 +154,7 @@ def verify_wheel_metadata(
     *,
     require_classifiers: bool = True,
 ) -> None:
-    """Verify built workspace wheels expose Markdown descriptions, MIT license, and Python 3.11-3.13 classifiers."""
+    """Verify built workspace wheels expose Markdown descriptions, MIT license, and Python 3.12-3.14 classifiers."""
     for _, pkg_name in discover_workspace_packages(packages_dir):
         wheel_path = _find_wheel_for_package(dist_dir, pkg_name)
         if wheel_path is None:

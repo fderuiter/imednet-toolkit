@@ -399,7 +399,7 @@ dependencies = [
 [project.optional-dependencies]
 mongodb = ["imednet-plugins-sinks>=1.0.0", "pymongo>=4.0,<5.0"]
 neo4j = ["imednet-plugins-sinks", "neo4j>=6.2.0"]
-tui = ["imednet-tui; python_version >= '3.11'"]
+tui = ["imednet-tui; python_version >= '3.12'"]
 """.strip(),
         encoding="utf-8",
     )

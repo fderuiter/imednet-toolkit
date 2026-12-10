@@ -1,7 +1,7 @@
 # Contributing
 
 ## Project scope
-The SDK targets Python 3.11-3.13 (development and documentation workspace checkouts require Python 3.11.5+) and includes:
+The SDK targets Python 3.12-3.14 (`>=3.12,<3.15`) and includes:
 
 - Core SDK package under `packages/core/src/imednet/`
 - Workflow orchestration package under `packages/plugins-workflows/src/imednet_workflows/`
@@ -23,7 +23,7 @@ quality gates, and release expectations.
 For the architecture view, see `docs/explanation/architecture.rst`.
 
 ## Prerequisites
-- Python 3.11.5 or newer for workspace checkouts (published packages support Python 3.11+); recreate existing Python 3.10 virtual environments.
+- Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`); Python 3.11 support has been dropped, so recreate existing Python 3.11 or older virtual environments.
 - [Make](https://www.gnu.org/software/make/) (optional, for building docs)
 
 ## Setup
@@ -55,7 +55,7 @@ To run the canonical static and coverage verification gate across all five packa
 hatch run verify
 ```
 
-To run the unified quality and security scanner suite (Ruff, MyPy, Vulture, `uvx`-isolated Semgrep, universal `uv.lock` `pip-audit` via `scripts/audit_dependencies.py`, Pylint, etc.) on the active Python 3.11.5-3.13 interpreter:
+To run the unified quality and security scanner suite (Ruff, MyPy, Vulture, `uvx`-isolated Semgrep, universal `uv.lock` `pip-audit` via `scripts/audit_dependencies.py`, Pylint, etc.) on the active Python 3.12-3.14 interpreter:
 
 ```bash
 hatch run lint:all
@@ -89,7 +89,7 @@ Issue titles should use the format `<type>(<area>): <concise outcome>`, for exam
 `refactor(core): decouple async and sync client hierarchies`.
 
 ## Validation
-Run before committing (works across Python 3.11.5, 3.12, and 3.13 without requiring a separate Python 3.11 installation; `quality:all` shares the exact `scripts/audit_dependencies.py` universal `uv.lock` audit and `uvx`-isolated Semgrep check enforced by CI):
+Run before committing (works across Python 3.12, 3.13, and 3.14 without requiring a separate Python 3.12 installation; `quality:all` shares the exact `scripts/audit_dependencies.py` universal `uv.lock` audit and `uvx`-isolated Semgrep check enforced by CI):
 
 ```bash
 uvx pre-commit run --all-files
@@ -338,12 +338,12 @@ Before opening a pull request that adds or modifies public APIs:
 
 ## Dependency-Aware CI Pipeline
 Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/main.yml`) runs `pre-commit` once for repository-wide formatting, Ruff linting, `typos --force-exclude`, and `detect-secrets`, while `plan` schedules `quality`, `build`, `docs`, `fuzzing`, and `integration-sandbox` in parallel before running affected `test` shards and `validate-package-consumption` behind an unconditional `ci-gate` status summary:
-- A change to a "leaf" package (e.g., the Airflow provider) builds workspace wheels and triggers `test` shards exclusively for that package across Python 3.11-3.13.
+- A change to a "leaf" package (e.g., the Airflow provider) builds workspace wheels and triggers `test` shards exclusively for that package across Python 3.12-3.14.
 - A change to the core `imednet` package triggers the full validation matrix for all dependent packages in the monorepo.
 - Unit test-only changes skip `build`, `fuzzing` (unless fuzz-harness files changed), and `validate-package-consumption` while still running affected `test` shards and `quality`.
 - Documentation, `.agents/`, or Markdown-only changes skip `quality`, `build`, `test`, `fuzzing`, and `validate-package-consumption`, whereas `examples/` edits still run `quality` (`mypy`) while skipping `build` and `test`.
 - Ensure your tests and linters pass locally before submitting a PR.
-- **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.11.5-3.13 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
+- **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.12-3.14 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
   `hatch run lint:all` (or `uvx hatch run quality:all`)
 - **Adding or Updating Tools:** To add or update a package-scoped linting or security tool, do **not** add it to `.pre-commit-config.yaml` as an external hook or install it manually. Instead:
   1. Add or update the dependency in the `[tool.hatch.envs.lint]` block in the root `pyproject.toml` (or invoke via pinned `uvx --from "<tool>==<version>"` when upstream vendor pins conflict with `[tool.uv].constraint-dependencies`).

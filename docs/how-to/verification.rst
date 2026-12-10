@@ -72,8 +72,8 @@ synced ``.venv`` workspace. The expanded commands above are useful for diagnosti
 
 Install with ``uv sync --locked --all-packages --all-extras`` or the setup wizard;
 no real credentials or live EDC access are required. Run pre-commit first and
-``uvx hatch run quality:all`` as well (supported across Python 3.11.5, 3.12, and
-3.13 using the active interpreter without requiring a separate Python 3.11 binary)
+``uvx hatch run quality:all`` as well (supported across Python 3.12, 3.13, and
+3.14 using the active interpreter without requiring a separate Python 3.12 binary)
 for the full-workspace formatting, Ruff, non-mutating ``typos --force-exclude``,
 ``detect-secrets``, ``imednet.models.engine`` ``--check`` and ``--typecheck``, and
 universal ``uv.lock`` dependency audit (``scripts/audit_dependencies.py``, which

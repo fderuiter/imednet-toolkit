@@ -513,6 +513,9 @@ Shared :class:`~imednet.spi.sink_base.SinkConfig` fields:
    * - ``allow_standards_errors``
      - ``False``
      - When ``False`` (default), governed ``ERROR``-severity violations raise :class:`~imednet.errors.StandardsValidationError` even when ``report.score >= min_standards_score``; set ``True`` to gate strictly by the aggregate score threshold.
+   * - ``allow_schema_errors``
+     - ``False``
+     - When ``False`` (default), schema ``hard_errors`` (such as hard ``BusinessLogicRule`` failures or unknown variables) drop records in :func:`~imednet.spi.sink_base.apply_quality_gate` even when ``score >= min_schema_readiness_score``; set ``True`` to gate strictly by ``min_schema_readiness_score``.
    * - ``naming_convention``
      - ``None``
      - Optional raw variable and metadata key naming convention (``"snake_case"``, ``"camelCase"``, or ``"sdtm"``) applied across tabular, document, graph, and warehouse mappers.
