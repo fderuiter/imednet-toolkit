@@ -316,6 +316,7 @@ jobs:
         uses: ./.github/actions/setup-workspace
         with:
           python-version: ${{ matrix.python-version }}
+          extra-groups: ${{ matrix.package == 'core' && 'docs' || '' }}
           use-cache: "false"
 
       - name: Download Built Artifacts

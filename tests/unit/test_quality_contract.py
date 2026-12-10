@@ -501,6 +501,11 @@ def test_ci_uses_canonical_full_verification():
     assert not any("build_docs.py" in r for r in run_blocks)
 
     test_steps = pipeline["jobs"]["test"]["steps"]
+    test_setup_step = next(s for s in test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert (
+        test_setup_step.get("with", {}).get("extra-groups")
+        == "${{ matrix.package == 'core' && 'docs' || '' }}"
+    )
     download_step = next(s for s in test_steps if s.get("name") == "Download Built Artifacts")
     assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
     run_tests_step = next(s for s in test_steps if s.get("name") == "Run Tests")
