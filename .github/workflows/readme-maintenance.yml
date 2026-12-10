@@ -1,0 +1,132 @@
+name: README Maintenance
+
+on:
+  pull_request:
+    paths:
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - ".github/SECURITY.md"
+      - "docs/assets/**"
+      - "scripts/lint_readme.py"
+      - "scripts/capture_readme_assets.py"
+      - ".github/workflows/readme-maintenance.yml"
+  workflow_dispatch:
+    inputs:
+      capture_assets:
+        description: "Regenerate README visual assets using scripts/capture_readme_assets.py"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  readme-verify:
+    name: Verify README, Links, and Quick Start
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.11"
+
+      - name: Run README humanization and asset linter
+        run: uv run python scripts/lint_readme.py
+
+      - name: Check repository root hygiene
+        run: uv run python scripts/check_root_files.py
+
+      - name: Run README parity checks from validate_docs.py
+        run: |
+          uv run python -c "
+          import sys
+          import scripts.validate_docs as vd
+          checks = [
+              vd.check_documented_extras,
+              vd.check_packages_registered,
+              vd.check_readme_github_pages_routes,
+              vd.check_pypi_install_tags,
+              vd.check_cli_snippets,
+          ]
+          failed = any(fn() for fn in checks)
+          sys.exit(1 if failed else 0)
+          "
+
+      - name: Execute README Quick Start Python snippet in simulation mode
+        run: |
+          uv run python -c "
+          import re
+          from pathlib import Path
+
+          text = Path('README.md').read_text(encoding='utf-8')
+          match = re.search(r'\x60\x60\x60python\n(.*?)\n\x60\x60\x60', text, re.DOTALL)
+          assert match is not None, 'Quick Start python snippet not found in README.md'
+          snippet = match.group(1)
+          assert 'simulation_mode=True' in snippet, 'Quick Start snippet must use simulation_mode=True'
+          exec(compile(snippet, 'README.md', 'exec'), {})
+          "
+
+      - name: Run markdownlint
+        run: |
+          printf '%s\n' '{"default": true, "MD013": false, "MD033": false, "MD041": false}' > "${{ runner.temp }}/markdownlint.json"
+          npx --yes markdownlint-cli2 --config "${{ runner.temp }}/markdownlint.json" "README.md" ".github/SECURITY.md"
+
+      - name: Run Lychee link and anchor check
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --verbose
+            --no-progress
+            --accept 200,204,206,429
+            README.md
+            CONTRIBUTING.md
+            .github/SECURITY.md
+          fail: true
+
+  capture-assets:
+    name: Refresh README Visual Assets
+    if: github.event_name == 'workflow_dispatch' && inputs.capture_assets == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.11"
+
+      - name: Install docs group and Playwright Chromium
+        run: |
+          uv sync --locked --all-packages --all-extras --group docs
+          uvx --with playwright playwright install chromium
+
+      - name: Capture README visual assets
+        run: |
+          uv run --group docs python scripts/capture_readme_assets.py --skip-web
+          uvx --with playwright python scripts/capture_readme_assets.py --skip-tui
+
+      - name: Upload refreshed assets artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: readme-assets
+          path: docs/assets/
+          retention-days: 7

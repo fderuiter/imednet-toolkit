@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 456" width="960" height="456" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">imednet-toolkit Monorepo Architecture</title>
+  <desc id="arch-desc">Layered workspace architecture showing core imednet SDK and imednet.spi contract powering plugins-workflows, plugins-sinks, plugins-tui, and providers-airflow.</desc>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8f9fa;
+      --accent-bg: #eef5fc;
+      --spi-bg: #e6f0fa;
+      --primary: #005fb8;
+      --primary-hover: #004c94;
+      --text: #1f2328;
+      --muted: #57606a;
+      --border: #d0d7de;
+      --line: #4a5056;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --accent-bg: #13233a;
+        --spi-bg: #1b2f4a;
+        --primary: #58a6ff;
+        --primary-hover: #79c0ff;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --line: #8b949e;
+      }
+    }
+    .canvas { fill: var(--bg); stroke: var(--border); stroke-width: 1.5; }
+    .group-box { fill: var(--surface); stroke: var(--border); stroke-width: 1.25; }
+    .core-box { fill: var(--accent-bg); stroke: var(--primary); stroke-width: 1.75; }
+    .spi-box { fill: var(--spi-bg); stroke: var(--primary); stroke-width: 1.5; stroke-dasharray: 5 3; }
+    .pkg-box { fill: var(--bg); stroke: var(--border); stroke-width: 1.5; }
+    .heading { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 16px; font-weight: 700; fill: var(--text); }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 600; fill: var(--text); }
+    .sublabel { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: var(--muted); }
+    .mono-primary { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; font-weight: 700; fill: var(--primary); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--text); }
+    .mono-muted { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; fill: var(--muted); }
+    .connector { fill: none; stroke: var(--line); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .connector-primary { fill: none; stroke: var(--primary); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+
+  <rect class="canvas" x="1" y="1" width="958" height="454" rx="8" />
+
+  <!-- Header -->
+  <text class="heading" x="28" y="36">Workspace Layering &amp; Extension Contract (imednet.spi)</text>
+  <text class="sublabel" x="28" y="56">All first-party plugins and Airflow operators depend on core via the stable imednet.spi boundary.</text>
+
+  <!-- Top Row: Downstream Extension Packages -->
+  <g transform="translate(28, 78)">
+    <!-- plugins-workflows -->
+    <rect class="group-box" x="0" y="0" width="212" height="128" rx="8" />
+    <text class="mono-primary" x="14" y="26">imednet-workflows</text>
+    <text class="mono-muted" x="14" y="44">packages/plugins-workflows</text>
+    <rect class="pkg-box" x="14" y="56" width="184" height="58" rx="8" />
+    <text class="label" x="24" y="76">Clinical Workflows</text>
+    <text class="sublabel" x="24" y="94">UAT, Subject Register,</text>
+    <text class="sublabel" x="24" y="108">Bulk Records, Queries</text>
+
+    <!-- plugins-sinks -->
+    <rect class="group-box" x="230" y="0" width="224" height="128" rx="8" />
+    <text class="mono-primary" x="244" y="26">imednet-plugins-sinks</text>
+    <text class="mono-muted" x="244" y="44">packages/plugins-sinks</text>
+    <rect class="pkg-box" x="244" y="56" width="196" height="58" rx="8" />
+    <text class="label" x="254" y="76">Warehouse &amp; File Sinks</text>
+    <text class="sublabel" x="254" y="94">DuckDB, MongoDB, Neo4j,</text>
+    <text class="sublabel" x="254" y="108">Snowflake, Arrow / Parquet</text>
+
+    <!-- plugins-tui -->
+    <rect class="group-box" x="472" y="0" width="204" height="128" rx="8" />
+    <text class="mono-primary" x="486" y="26">imednet-tui</text>
+    <text class="mono-muted" x="486" y="44">packages/plugins-tui</text>
+    <rect class="pkg-box" x="486" y="56" width="176" height="58" rx="8" />
+    <text class="label" x="496" y="76">Textual Terminal UI</text>
+    <text class="sublabel" x="496" y="94">ImednetTuiApp, Study</text>
+    <text class="sublabel" x="496" y="108">Explorer, Job Monitor</text>
+
+    <!-- providers-airflow -->
+    <rect class="group-box" x="694" y="0" width="210" height="128" rx="8" />
+    <text class="mono-primary" x="708" y="26">airflow-provider</text>
+    <text class="mono-muted" x="708" y="44">packages/providers-airflow</text>
+    <rect class="pkg-box" x="708" y="56" width="182" height="58" rx="8" />
+    <text class="label" x="718" y="76">Apache Airflow 3</text>
+    <text class="sublabel" x="718" y="94">Hooks, Operators, Sensors,</text>
+    <text class="sublabel" x="718" y="108">OpenLineage Metadata</text>
+  </g>
+
+  <!-- Vertical Connectors from Plugins to SPI -->
+  <g>
+    <line class="connector-primary" x1="134" y1="206" x2="134" y2="238" />
+    <polygon fill="var(--primary)" points="129,236 134,244 139,236" />
+
+    <line class="connector-primary" x1="370" y1="206" x2="370" y2="238" />
+    <polygon fill="var(--primary)" points="365,236 370,244 375,236" />
+
+    <line class="connector-primary" x1="602" y1="206" x2="602" y2="238" />
+    <polygon fill="var(--primary)" points="597,236 602,244 607,236" />
+
+    <line class="connector-primary" x1="827" y1="206" x2="827" y2="238" />
+    <polygon fill="var(--primary)" points="822,236 827,244 832,236" />
+  </g>
+
+  <!-- Middle Layer: Core SDK + SPI Boundary -->
+  <g transform="translate(28, 246)">
+    <rect class="core-box" x="0" y="0" width="904" height="114" rx="8" />
+
+    <!-- SPI strip -->
+    <rect class="spi-box" x="14" y="12" width="876" height="34" rx="8" />
+    <text class="mono-primary" x="28" y="33">imednet.spi</text>
+    <text class="sublabel" x="140" y="33">Stable Service Provider Interface: Facades, Models, Errors, CLI Plugin Registry, PHI Sensitivity Registry</text>
+
+    <!-- Core internals -->
+    <text class="mono-primary" x="18" y="68">imednet (packages/core)</text>
+    <text class="mono-muted" x="218" y="68">ImednetSDK | AsyncImednetSDK | CLI (imednet datadict / export / workflows)</text>
+
+    <rect class="pkg-box" x="14" y="76" width="212" height="28" rx="8" />
+    <text class="mono" x="26" y="94">HTTP + Circuit Breaker</text>
+
+    <rect class="pkg-box" x="238" y="76" width="214" height="28" rx="8" />
+    <text class="mono" x="250" y="94">Pydantic v2 Models</text>
+
+    <rect class="pkg-box" x="464" y="76" width="214" height="28" rx="8" />
+    <text class="mono" x="476" y="94">ODM / SDTM / Part 11</text>
+
+    <rect class="pkg-box" x="690" y="76" width="200" height="28" rx="8" />
+    <text class="mono" x="702" y="94">SimulationTransport</text>
+  </g>
+
+  <!-- Bottom Row: External Runtime Targets -->
+  <g>
+    <line class="connector" x1="254" y1="360" x2="254" y2="382" />
+    <polygon fill="var(--line)" points="249,380 254,388 259,380" />
+
+    <line class="connector" x1="706" y1="360" x2="706" y2="382" />
+    <polygon fill="var(--line)" points="701,380 706,388 711,380" />
+  </g>
+
+  <g transform="translate(28, 390)">
+    <rect class="group-box" x="0" y="0" width="444" height="48" rx="8" />
+    <text class="mono" x="16" y="20">Live iMednet REST API</text>
+    <text class="sublabel" x="16" y="38">HTTPS, API key + security key auth, retries, rate-limit pacing</text>
+
+    <rect class="group-box" x="460" y="0" width="444" height="48" rx="8" />
+    <text class="mono" x="476" y="20">Offline Simulation Fixtures</text>
+    <text class="sublabel" x="476" y="38">Zero credentials, deterministic tests, CLI demos, and Pyodide</text>
+  </g>
+</svg>

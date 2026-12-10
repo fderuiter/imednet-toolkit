@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">imednet-toolkit</title>
+  <desc id="hero-desc">Unofficial Python SDK, CLI, workflows, warehouse sinks, TUI, and Airflow provider for the iMednet clinical trials API.</desc>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8f9fa;
+      --accent-bg: #eef5fc;
+      --primary: #005fb8;
+      --primary-hover: #004c94;
+      --text: #1f2328;
+      --muted: #57606a;
+      --border: #d0d7de;
+      --grid: #eaeef2;
+      --badge-ok: #065f46;
+      --badge-ok-bg: #ecfdf5;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --accent-bg: #13233a;
+        --primary: #58a6ff;
+        --primary-hover: #79c0ff;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --grid: #21262d;
+        --badge-ok: #34d399;
+        --badge-ok-bg: #0f2922;
+      }
+    }
+    .canvas { fill: var(--bg); stroke: var(--border); stroke-width: 1.5; }
+    .grid-line { stroke: var(--grid); stroke-width: 1; }
+    .card { fill: var(--surface); stroke: var(--border); stroke-width: 1.25; }
+    .accent-card { fill: var(--accent-bg); stroke: var(--primary); stroke-width: 1.5; }
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 38px; font-weight: 700; fill: var(--text); letter-spacing: -0.02em; }
+    .subtitle { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 16px; font-weight: 500; fill: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; fill: var(--text); }
+    .mono-primary { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 700; fill: var(--primary); }
+    .mono-muted { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; fill: var(--muted); }
+    .pill-bg { fill: var(--badge-ok-bg); stroke: var(--badge-ok); stroke-width: 1; }
+    .pill-text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; fill: var(--badge-ok); }
+    .flow { fill: none; stroke: var(--primary); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .flow-muted { fill: none; stroke: var(--border); stroke-width: 1.75; stroke-dasharray: 4 4; }
+    .dot { fill: var(--primary); }
+  </style>
+
+  <rect class="canvas" x="1" y="1" width="958" height="218" rx="8" />
+
+  <!-- Subtle clinical data grid lines -->
+  <g opacity="0.55">
+    <line class="grid-line" x1="520" y1="20" x2="940" y2="20" />
+    <line class="grid-line" x1="520" y1="60" x2="940" y2="60" />
+    <line class="grid-line" x1="520" y1="100" x2="940" y2="100" />
+    <line class="grid-line" x1="520" y1="140" x2="940" y2="140" />
+    <line class="grid-line" x1="520" y1="180" x2="940" y2="180" />
+  </g>
+
+  <!-- Brand Mark -->
+  <g transform="translate(36, 48)">
+    <rect class="accent-card" x="0" y="0" width="64" height="64" rx="8" />
+    <!-- Clinical cross + pipeline nodes -->
+    <path class="flow" d="M22 32 H42 M32 22 V42" stroke-width="3.2" />
+    <circle class="dot" cx="14" cy="14" r="3.2" />
+    <circle class="dot" cx="50" cy="14" r="3.2" />
+    <circle class="dot" cx="14" cy="50" r="3.2" />
+    <circle class="dot" cx="50" cy="50" r="3.2" />
+  </g>
+
+  <!-- Wordmark & Tagline -->
+  <g transform="translate(118, 74)">
+    <text class="title" x="0" y="0">imednet-toolkit</text>
+    <text class="subtitle" x="0" y="30">Typed Python SDK, CLI, workflows, sinks,</text>
+    <text class="subtitle" x="0" y="52">TUI, and Airflow provider for iMednet EDC.</text>
+    <g transform="translate(0, 74)">
+      <rect class="pill-bg" x="0" y="0" width="166" height="24" rx="8" />
+      <text class="pill-text" x="10" y="16">simulation_mode=True</text>
+      <rect class="card" x="176" y="0" width="104" height="24" rx="8" />
+      <text class="mono-muted" x="186" y="16">Python 3.11+</text>
+      <rect class="card" x="290" y="0" width="122" height="24" rx="8" />
+      <text class="mono-muted" x="300" y="16">CDISC ODM/SDTM</text>
+    </g>
+  </g>
+
+  <!-- Right-side Clinical Data Pipeline Mark -->
+  <g transform="translate(566, 36)">
+    <!-- Node 1: EDC API -->
+    <rect class="card" x="0" y="16" width="112" height="52" rx="8" />
+    <text class="mono-primary" x="14" y="38">EDC REST</text>
+    <text class="mono-muted" x="14" y="56">Study / Form</text>
+
+    <!-- Connector 1 -->
+    <path class="flow" d="M112 42 H138" />
+    <polygon fill="var(--primary)" points="138,37 146,42 138,47" />
+
+    <!-- Node 2: Core SDK -->
+    <rect class="accent-card" x="146" y="10" width="120" height="64" rx="8" />
+    <text class="mono-primary" x="160" y="36">imednet</text>
+    <text class="mono-muted" x="160" y="56">Sync + Async</text>
+
+    <!-- Connector 2 split -->
+    <path class="flow" d="M266 32 H286 V24 H296" />
+    <path class="flow" d="M266 52 H286 V108 H296" />
+    <path class="flow-muted" d="M206 74 V108 H134" />
+
+    <!-- Node 3a: Sinks & Airflow -->
+    <rect class="card" x="296" y="4" width="84" height="44" rx="8" />
+    <text class="mono" x="308" y="24">Sinks</text>
+    <text class="mono-muted" x="308" y="39">DuckDB+</text>
+
+    <!-- Node 3b: Compliance -->
+    <rect class="card" x="296" y="88" width="84" height="44" rx="8" />
+    <text class="mono" x="308" y="108">Audit</text>
+    <text class="mono-muted" x="308" y="123">Part 11</text>
+
+    <!-- Node 4: CLI & TUI -->
+    <rect class="card" x="0" y="88" width="134" height="44" rx="8" />
+    <text class="mono" x="14" y="108">CLI &amp; TUI</text>
+    <text class="mono-muted" x="14" y="123">datadict / tui</text>
+  </g>
+</svg>
