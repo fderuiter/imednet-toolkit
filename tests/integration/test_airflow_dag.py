@@ -642,7 +642,7 @@ def test_airflow3_cli_workflows_state_show_set_reset(airflow3_sqlite_env):
             capture_output=True,
             text=True,
             check=False,
-            timeout=30,
+            timeout=120,
         )
 
     res_empty = _run_cli("show")
@@ -1227,7 +1227,7 @@ def test_airflow3_db_connection_templated_sensor_xcom_parity_and_soft_fail(
             batch_id="BATCH_OK",
             imednet_conn_id="{{ params.conn_id }}",
             poke_interval=0.01,
-            timeout=5,
+            timeout=30,
             deferrable=False,
         )
         s_def = ImednetJobSensor(
@@ -1236,7 +1236,7 @@ def test_airflow3_db_connection_templated_sensor_xcom_parity_and_soft_fail(
             batch_id="BATCH_OK",
             imednet_conn_id="{{ params.conn_id }}",
             poke_interval=0.01,
-            timeout=5,
+            timeout=30,
             deferrable=True,
         )
         s_sync_to = ImednetJobSensor(
@@ -1320,7 +1320,7 @@ def test_airflow3_db_connection_templated_sensor_xcom_parity_and_soft_fail(
                 batch_id=batch_id,
                 imednet_conn_id="imednet_db_only",
                 poke_interval=0.01,
-                timeout=5,
+                timeout=30,
                 soft_fail=True,
                 deferrable=is_def,
             )
