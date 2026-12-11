@@ -31,14 +31,24 @@ from imednet.utils.post_filter import PostFilterListOperation, PostFilterSlicePl
 from imednet.utils.record_filter_eval import compile_record_predicate
 
 BASE_URL = "https://api.imednet.example/api/v1/edc"
+TEST_API_KEY = "test-key"  # pragma: allowlist secret
+TEST_SECURITY_KEY = "test-sec"  # pragma: allowlist secret
 
 
 def _make_sync_client() -> Client:
-    return Client(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+    return Client(api_key=TEST_API_KEY, security_key=TEST_SECURITY_KEY, base_url=BASE_URL)
 
 
 def _make_async_client() -> AsyncClient:
-    return AsyncClient(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+    return AsyncClient(api_key=TEST_API_KEY, security_key=TEST_SECURITY_KEY, base_url=BASE_URL)
+
+
+def _make_sync_sdk() -> ImednetSDK:
+    return ImednetSDK(api_key=TEST_API_KEY, security_key=TEST_SECURITY_KEY, base_url=BASE_URL)
+
+
+def _make_async_sdk() -> AsyncImednetSDK:
+    return AsyncImednetSDK(api_key=TEST_API_KEY, security_key=TEST_SECURITY_KEY, base_url=BASE_URL)
 
 
 def test_state_dataclasses_default_always_empty_false() -> None:
@@ -183,7 +193,7 @@ def test_sync_endpoints_empty_list_filter_zero_http_requests() -> None:
             return_value=httpx.Response(500, json={"error": "should not be called"})
         )
         client = _make_sync_client()
-        sdk = ImednetSDK(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+        sdk = _make_sync_sdk()
         try:
             records_ep = RecordsEndpoint(client)
             subjects_ep = SubjectsEndpoint(client)
@@ -220,7 +230,7 @@ async def test_async_endpoints_empty_list_filter_zero_http_requests() -> None:
             return_value=httpx.Response(500, json={"error": "should not be called"})
         )
         client = _make_async_client()
-        async_sdk = AsyncImednetSDK(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+        async_sdk = _make_async_sdk()
         try:
             records_ep = AsyncRecordsEndpoint(client)
             subjects_ep = AsyncSubjectsEndpoint(client)
@@ -295,7 +305,7 @@ def test_queries_endpoint_empty_list_and_status_empty_list_sync() -> None:
             return_value=httpx.Response(500, json={"error": "should not be called"})
         )
         client = _make_sync_client()
-        sdk = ImednetSDK(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+        sdk = _make_sync_sdk()
         try:
             ep = QueriesEndpoint(client)
 
@@ -331,7 +341,7 @@ async def test_queries_endpoint_empty_list_and_status_empty_list_async() -> None
             return_value=httpx.Response(500, json={"error": "should not be called"})
         )
         client = _make_async_client()
-        async_sdk = AsyncImednetSDK(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+        async_sdk = _make_async_sdk()
         try:
             ep = AsyncQueriesEndpoint(client)
 
@@ -357,7 +367,7 @@ def test_record_revisions_endpoint_empty_list_sync() -> None:
             return_value=httpx.Response(500, json={"error": "should not be called"})
         )
         client = _make_sync_client()
-        sdk = ImednetSDK(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+        sdk = _make_sync_sdk()
         try:
             ep = RecordRevisionsEndpoint(client)
 
@@ -400,7 +410,7 @@ async def test_record_revisions_endpoint_empty_list_async() -> None:
             return_value=httpx.Response(500, json={"error": "should not be called"})
         )
         client = _make_async_client()
-        async_sdk = AsyncImednetSDK(api_key="test-key", security_key="test-sec", base_url=BASE_URL)
+        async_sdk = _make_async_sdk()
         try:
             ep = AsyncRecordRevisionsEndpoint(client)
 
