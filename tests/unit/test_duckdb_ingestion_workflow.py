@@ -1665,3 +1665,701 @@ def test_silver_views_preserve_unmasked_oid_record_id_and_namespace_isolation(
             (301, None, "created", False),
             (302, "Record Incomplete", "status_changed", True),
         ]
+
+
+@pytest.mark.asyncio
+async def test_scoped_chain_validation_skips_untouched_records_sync_and_async() -> None:
+    """Incremental append validates only touched Record chains while empty-batch keeps full-study validation."""
+    pytest.importorskip("duckdb")
+    import imednet_workflows.duckdb_centralizer as dc_mod
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    t0 = datetime(2026, 4, 1, 8, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 4, 2, 8, 0, tzinfo=timezone.utc)
+
+    seed_revisions = [
+        RecordRevision(
+            study_key="STUDY_SCOPE",
+            record_revision_id=101,
+            record_id=10,
+            record_oid="OID-10",
+            form_key="VS",
+            record_revision=1,
+            data_revision=1,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_SCOPE",
+            record_revision_id=201,
+            record_id=20,
+            record_oid="OID-20",
+            form_key="VS",
+            record_revision=1,
+            data_revision=1,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_SCOPE",
+            record_revision_id=301,
+            record_id=30,
+            record_oid="OID-30",
+            form_key="VS",
+            record_revision=1,
+            data_revision=1,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+    ]
+    append_rec20 = [
+        RecordRevision(
+            study_key="STUDY_SCOPE",
+            record_revision_id=202,
+            record_id=20,
+            record_oid="OID-20",
+            form_key="VS",
+            record_revision=2,
+            data_revision=2,
+            record_status="Complete",
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        )
+    ]
+
+    orig_validate = dc_mod.validate_record_revision_chain
+
+    # 1. Synchronous workflow
+    sync_sdk = MagicMock()
+    sync_sdk.is_async = False
+    with DuckDBIngestionWorkflow(sync_sdk, ":memory:") as sync_wf:
+        with patch.object(
+            DataExtractionWorkflow, "extract_audit_trail", return_value=seed_revisions
+        ):
+            assert sync_wf.ingest_revisions("STUDY_SCOPE", mode="replace", validate_chain=True) == 3
+
+        merged_calls: list[list[dict[str, Any]]] = []
+
+        def spy_validate(revisions: Any, **kwargs: Any) -> Any:
+            if revisions and isinstance(revisions[0], dict):
+                merged_calls.append(list(revisions))
+            return orig_validate(revisions, **kwargs)
+
+        with (
+            patch.object(dc_mod, "validate_record_revision_chain", side_effect=spy_validate),
+            patch.object(DataExtractionWorkflow, "extract_audit_trail", return_value=append_rec20),
+        ):
+            assert sync_wf.ingest_revisions("STUDY_SCOPE", mode="append", validate_chain=True) == 1
+
+        assert len(merged_calls) == 1
+        assert [(row["record_id"], row["record_revision"]) for row in merged_calls[0]] == [
+            (20, 1),
+            (20, 2),
+        ]
+
+        # Empty-batch call retains full-study validation (all 3 records fetched)
+        merged_calls.clear()
+        with (
+            patch.object(dc_mod, "validate_record_revision_chain", side_effect=spy_validate),
+            patch.object(DataExtractionWorkflow, "extract_audit_trail", return_value=[]),
+        ):
+            assert sync_wf.ingest_revisions("STUDY_SCOPE", mode="append", validate_chain=True) == 0
+
+        assert len(merged_calls) == 1
+        assert {row["record_id"] for row in merged_calls[0]} == {10, 20, 30}
+
+    # 2. Asynchronous workflow
+    async_sdk = MagicMock()
+    async_sdk.is_async = True
+    async with AsyncDuckDBIngestionWorkflow(async_sdk, ":memory:") as async_wf:
+        with patch.object(
+            AsyncDataExtractionWorkflow,
+            "extract_audit_trail",
+            AsyncMock(return_value=seed_revisions),
+        ):
+            assert (
+                await async_wf.ingest_revisions("STUDY_SCOPE", mode="replace", validate_chain=True)
+                == 3
+            )
+
+        async_merged_calls: list[list[dict[str, Any]]] = []
+
+        def spy_validate_async(revisions: Any, **kwargs: Any) -> Any:
+            if revisions and isinstance(revisions[0], dict):
+                async_merged_calls.append(list(revisions))
+            return orig_validate(revisions, **kwargs)
+
+        with (
+            patch.object(dc_mod, "validate_record_revision_chain", side_effect=spy_validate_async),
+            patch.object(
+                AsyncDataExtractionWorkflow,
+                "extract_audit_trail",
+                AsyncMock(return_value=append_rec20),
+            ),
+        ):
+            assert (
+                await async_wf.ingest_revisions("STUDY_SCOPE", mode="append", validate_chain=True)
+                == 1
+            )
+
+        assert len(async_merged_calls) == 1
+        assert [(row["record_id"], row["record_revision"]) for row in async_merged_calls[0]] == [
+            (20, 1),
+            (20, 2),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_scoped_chain_validation_four_identity_tiers_and_rollbacks_sync_and_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All four Record identity tiers validate accurately and roll back violations in sync and async workflows."""
+    pytest.importorskip("duckdb")
+    import imednet_workflows.duckdb_centralizer as dc_mod
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    monkeypatch.setattr(
+        "imednet_workflows.duckdb_centralizer.resolve_cli_phi_fields",
+        lambda study_key, sdk=None: ["record_oid"] if study_key == "STUDY_TIER3" else [],
+    )
+
+    t0 = datetime(2026, 4, 10, 8, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 4, 11, 8, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 4, 12, 8, 0, tzinfo=timezone.utc)
+
+    # Seed across Tier 1 (record_id), Tier 2 (unmasked record_oid), and Tier 4 (unkeyed)
+    seed_mixed = [
+        # Tier 1: record_id=10 with late record_oid assignment
+        RecordRevision(
+            study_key="STUDY_TIERS",
+            record_revision_id=1001,
+            record_id=10,
+            record_oid=None,
+            form_key="DM",
+            record_revision=1,
+            data_revision=1,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        # Tier 2: record_id=None, unmasked record_oid='OID-TIER2'
+        RecordRevision(
+            study_key="STUDY_TIERS",
+            record_revision_id=2001,
+            record_id=None,
+            record_oid="OID-TIER2",
+            form_key="VS",
+            record_revision=1,
+            data_revision=1,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        # Tier 4: completely unkeyed (record_id=None, record_oid=None, record_revision_id=None)
+        RecordRevision.model_construct(
+            study_key="STUDY_TIERS",
+            record_revision_id=None,
+            record_id=None,
+            record_oid=None,
+            form_key="AE",
+            record_revision=1,
+            data_revision=1,
+            record_status="Incomplete",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+    ]
+
+    tier1_late_oid_rev2 = RecordRevision(
+        study_key="STUDY_TIERS",
+        record_revision_id=1002,
+        record_id=10,
+        record_oid="OID-10-LATE",
+        form_key="DM",
+        record_revision=2,
+        data_revision=2,
+        record_status="Complete",
+        deleted=False,
+        date_created=t1,
+        last_updated=t1,
+    )
+    tier2_deleted_rev2 = RecordRevision(
+        study_key="STUDY_TIERS",
+        record_revision_id=2002,
+        record_id=None,
+        record_oid="OID-TIER2",
+        form_key="VS",
+        record_revision=2,
+        data_revision=2,
+        record_status="Verified",
+        deleted=True,
+        date_created=t1,
+        last_updated=t1,
+    )
+    tier2_resurrected_rev3 = RecordRevision(
+        study_key="STUDY_TIERS",
+        record_revision_id=2003,
+        record_id=None,
+        record_oid="OID-TIER2",
+        form_key="VS",
+        record_revision=3,
+        data_revision=2,
+        record_status="Verified",
+        deleted=False,
+        date_created=t2,
+        last_updated=t2,
+    )
+    tier4_unkeyed_rev2 = RecordRevision.model_construct(
+        study_key="STUDY_TIERS",
+        record_revision_id=None,
+        record_id=None,
+        record_oid=None,
+        form_key="AE",
+        record_revision=2,
+        data_revision=2,
+        record_status="Complete",
+        deleted=False,
+        date_created=t1,
+        last_updated=t1,
+    )
+    tier4_unkeyed_gapped_rev4 = RecordRevision.model_construct(
+        study_key="STUDY_TIERS",
+        record_revision_id=None,
+        record_id=None,
+        record_oid=None,
+        form_key="AE",
+        record_revision=4,
+        data_revision=3,
+        record_status="Verified",
+        deleted=False,
+        date_created=t2,
+        last_updated=t2,
+    )
+    tier4_unkeyed_backdated_rev3 = RecordRevision.model_construct(
+        study_key="STUDY_TIERS",
+        record_revision_id=None,
+        record_id=None,
+        record_oid=None,
+        form_key="AE",
+        record_revision=3,
+        data_revision=2,
+        record_status="Verified",
+        deleted=False,
+        date_created=t0,
+        last_updated=t0,
+    )
+
+    # Tier 3: record_id=None, PHI-masked record_oid, isolated by rev:{record_revision_id}
+    tier3_rev_a = RecordRevision(
+        study_key="STUDY_TIER3",
+        record_revision_id=3001,
+        record_id=None,
+        record_oid="SECRET-OID-A",
+        form_key="LB",
+        record_revision=1,
+        data_revision=1,
+        record_status="Complete",
+        deleted=False,
+        date_created=t0,
+        last_updated=t0,
+    )
+    tier3_rev_b = RecordRevision(
+        study_key="STUDY_TIER3",
+        record_revision_id=3002,
+        record_id=None,
+        record_oid="SECRET-OID-B",
+        form_key="LB",
+        record_revision=1,
+        data_revision=1,
+        record_status="Complete",
+        deleted=False,
+        date_created=t1,
+        last_updated=t1,
+    )
+
+    orig_validate = dc_mod.validate_record_revision_chain
+
+    # 1. Synchronous workflow
+    sync_sdk = MagicMock()
+    sync_sdk.is_async = False
+    with DuckDBIngestionWorkflow(sync_sdk, ":memory:", mask_phi=True) as sync_wf:
+        with patch.object(DataExtractionWorkflow, "extract_audit_trail", return_value=seed_mixed):
+            assert sync_wf.ingest_revisions("STUDY_TIERS", mode="replace", validate_chain=True) == 3
+
+        # Tier 1 late record_oid append validates only record_id=10 (does not fetch Tier 2 or Tier 4)
+        merged_calls: list[list[dict[str, Any]]] = []
+
+        def spy_validate(revisions: Any, **kwargs: Any) -> Any:
+            if revisions and isinstance(revisions[0], dict):
+                merged_calls.append(list(revisions))
+            return orig_validate(revisions, **kwargs)
+
+        with (
+            patch.object(dc_mod, "validate_record_revision_chain", side_effect=spy_validate),
+            patch.object(
+                DataExtractionWorkflow, "extract_audit_trail", return_value=[tier1_late_oid_rev2]
+            ),
+        ):
+            assert sync_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True) == 1
+        assert [(r["record_id"], r["record_revision"]) for r in merged_calls[-1]] == [
+            (10, 1),
+            (10, 2),
+        ]
+
+        # Tier 2 append tombstone + rollback on resurrection
+        with patch.object(
+            DataExtractionWorkflow, "extract_audit_trail", return_value=[tier2_deleted_rev2]
+        ):
+            assert sync_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True) == 1
+        with (
+            patch.object(
+                DataExtractionWorkflow, "extract_audit_trail", return_value=[tier2_resurrected_rev3]
+            ),
+            pytest.raises(ValueError, match="Irreversible deletion"),
+        ):
+            sync_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True)
+
+        # Tier 4 unkeyed append validates against existing unkeyed row and rolls back gap/backdate
+        merged_calls.clear()
+        with (
+            patch.object(dc_mod, "validate_record_revision_chain", side_effect=spy_validate),
+            patch.object(
+                DataExtractionWorkflow, "extract_audit_trail", return_value=[tier4_unkeyed_rev2]
+            ),
+        ):
+            assert sync_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True) == 1
+        assert [
+            (r["record_id"], r["record_oid"], r["record_revision"]) for r in merged_calls[-1]
+        ] == [
+            (None, None, 1),
+            (None, None, 2),
+        ]
+        with (
+            patch.object(
+                DataExtractionWorkflow,
+                "extract_audit_trail",
+                return_value=[tier4_unkeyed_gapped_rev4],
+            ),
+            pytest.raises(ValueError, match="Missing record_revision in chain"),
+        ):
+            sync_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True)
+        with (
+            patch.object(
+                DataExtractionWorkflow,
+                "extract_audit_trail",
+                return_value=[tier4_unkeyed_backdated_rev3],
+            ),
+            pytest.raises(ValueError, match="Backdated date_created"),
+        ):
+            sync_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True)
+
+        unkeyed_revs = sync_wf._connection.execute(
+            "SELECT record_revision FROM bronze_revisions "
+            "WHERE study_key = 'STUDY_TIERS' AND record_id IS NULL AND record_oid IS NULL "
+            "ORDER BY record_revision"
+        ).fetchall()
+        assert unkeyed_revs == [(1,), (2,)]
+
+        # Tier 3 rev:{record_revision_id} isolation
+        with patch.object(
+            DataExtractionWorkflow, "extract_audit_trail", return_value=[tier3_rev_a]
+        ):
+            assert sync_wf.ingest_revisions("STUDY_TIER3", mode="replace", validate_chain=True) == 1
+        merged_calls.clear()
+        with (
+            patch.object(dc_mod, "validate_record_revision_chain", side_effect=spy_validate),
+            patch.object(DataExtractionWorkflow, "extract_audit_trail", return_value=[tier3_rev_b]),
+        ):
+            assert sync_wf.ingest_revisions("STUDY_TIER3", mode="append", validate_chain=True) == 1
+        assert [(r["record_revision_id"], r["record_oid"]) for r in merged_calls[-1]] == [
+            (3002, "rev:3002")
+        ]
+
+    # 2. Asynchronous workflow parity for Tier 2 rollback and Tier 4 unkeyed rollback
+    async_sdk = MagicMock()
+    async_sdk.is_async = True
+    async with AsyncDuckDBIngestionWorkflow(async_sdk, ":memory:", mask_phi=True) as async_wf:
+        with patch.object(
+            AsyncDataExtractionWorkflow,
+            "extract_audit_trail",
+            AsyncMock(return_value=seed_mixed),
+        ):
+            assert (
+                await async_wf.ingest_revisions("STUDY_TIERS", mode="replace", validate_chain=True)
+                == 3
+            )
+        with patch.object(
+            AsyncDataExtractionWorkflow,
+            "extract_audit_trail",
+            AsyncMock(return_value=[tier2_deleted_rev2]),
+        ):
+            assert (
+                await async_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True)
+                == 1
+            )
+        with (
+            patch.object(
+                AsyncDataExtractionWorkflow,
+                "extract_audit_trail",
+                AsyncMock(return_value=[tier2_resurrected_rev3]),
+            ),
+            pytest.raises(ValueError, match="Irreversible deletion"),
+        ):
+            await async_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True)
+        with (
+            patch.object(
+                AsyncDataExtractionWorkflow,
+                "extract_audit_trail",
+                AsyncMock(return_value=[tier4_unkeyed_gapped_rev4]),
+            ),
+            pytest.raises(ValueError, match="Missing record_revision in chain"),
+        ):
+            await async_wf.ingest_revisions("STUDY_TIERS", mode="append", validate_chain=True)
+
+
+def test_to_rows_cached_phi_mask_flags_parity_and_single_study_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_to_rows caches per-Study PHI mask flags once and produces exact masked/unmasked tuples."""
+    pytest.importorskip("duckdb")
+    from imednet.spi.utils import (
+        MASKED_SENTINEL,
+        SensitivityRegistry,
+        global_sensitivity_registry,
+    )
+
+    # Configure STUDY_CUSTOM to mask all configurable columns plus exempt subject_key
+    custom_phi_fields = [
+        "record_oid",
+        "form_key",
+        "subject_key",
+        "record_status",
+        "user",
+        "role",
+        "reason_for_change",
+        "record_revision_id",
+        "site_id",
+        "interval_id",
+        "date_created",
+        "last_updated",
+    ]
+    monkeypatch.setattr(
+        "imednet_workflows.duckdb_centralizer.resolve_cli_phi_fields",
+        lambda study_key, sdk=None: custom_phi_fields if study_key == "STUDY_CUSTOM" else [],
+    )
+
+    t0 = datetime(2026, 4, 15, 10, 30, 0, tzinfo=timezone.utc)
+    revisions = [
+        RecordRevision(
+            study_key="STUDY_DEFAULT",
+            record_revision_id=1,
+            record_id=11,
+            record_oid="OID-11",
+            form_key="VS",
+            subject_key="SUBJ-11",
+            site_id=101,
+            interval_id=201,
+            record_status="Verified",
+            record_revision=1,
+            data_revision=1,
+            user="alice",
+            role="CRC",
+            reason_for_change="Updated patient email=a@b.com",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_DEFAULT",
+            record_revision_id=2,
+            record_id=12,
+            record_oid="OID-12",
+            form_key="VS",
+            subject_key="SUBJ-12",
+            site_id=102,
+            interval_id=202,
+            record_status="Verified",
+            record_revision=1,
+            data_revision=1,
+            user="bob",
+            role="PI",
+            reason_for_change=MASKED_SENTINEL,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_CUSTOM",
+            record_revision_id=3,
+            record_id=13,
+            record_oid="OID-13",
+            form_key="AE",
+            subject_key="SUBJ-13",
+            site_id=103,
+            interval_id=203,
+            record_status="Signed",
+            record_revision=1,
+            data_revision=1,
+            user="carol",
+            role="DM",
+            reason_for_change="Sensitive reason",
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_CUSTOM",
+            record_revision_id=4,
+            record_id=14,
+            record_oid=None,
+            form_key=None,
+            subject_key=None,
+            site_id=104,
+            interval_id=204,
+            record_status=None,
+            record_revision=1,
+            data_revision=1,
+            user=None,
+            role=None,
+            reason_for_change=None,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+    ]
+
+    sdk = MagicMock()
+    sdk.is_async = False
+    with DuckDBIngestionWorkflow(sdk, ":memory:", mask_phi=True) as wf:
+        # 1. mask_phi=False preserves all raw fields identically
+        unmasked_rows = list(wf._to_rows("STUDY_DEFAULT", revisions, mask_phi=False))
+        assert unmasked_rows[0] == (
+            "STUDY_DEFAULT",
+            1,
+            11,
+            "OID-11",
+            "VS",
+            "SUBJ-11",
+            101,
+            201,
+            "Verified",
+            1,
+            1,
+            "alice",
+            "CRC",
+            "Updated patient email=a@b.com",
+            False,
+            "2026-04-15T10:30:00",
+            "2026-04-15T10:30:00",
+        )
+        assert unmasked_rows[2] == (
+            "STUDY_CUSTOM",
+            3,
+            13,
+            "OID-13",
+            "AE",
+            "SUBJ-13",
+            103,
+            203,
+            "Signed",
+            1,
+            1,
+            "carol",
+            "DM",
+            "Sensitive reason",
+            False,
+            "2026-04-15T10:30:00",
+            "2026-04-15T10:30:00",
+        )
+
+        # 2. mask_phi=True resolves is_sensitive once per column per unique study
+        orig_is_sensitive = SensitivityRegistry.is_sensitive
+        checked_columns: list[str] = []
+
+        def spy_is_sensitive(self_reg: SensitivityRegistry, key: Any) -> bool:
+            checked_columns.append(str(key))
+            return orig_is_sensitive(self_reg, key)
+
+        with (
+            patch.object(SensitivityRegistry, "is_sensitive", new=spy_is_sensitive),
+            patch.object(
+                global_sensitivity_registry,
+                "is_sensitive",
+                new=lambda key: spy_is_sensitive(global_sensitivity_registry, key),
+            ),
+        ):
+            masked_rows = list(wf._to_rows("STUDY_DEFAULT", revisions, mask_phi=True))
+
+        # 12 columns * 2 unique studies = 24 plan lookups (+ any diagnostic text lookups)
+        plan_column_checks = [c for c in checked_columns if c in custom_phi_fields]
+        assert len(plan_column_checks) == 24
+
+        # Default study: non-sensitive columns intact, reason_for_change sanitized, pre-masked preserved
+        assert masked_rows[0][:13] == (
+            "STUDY_DEFAULT",
+            1,
+            11,
+            "OID-11",
+            "VS",
+            "SUBJ-11",
+            101,
+            201,
+            "Verified",
+            1,
+            1,
+            "alice",
+            "CRC",
+        )
+        assert "a@b.com" not in masked_rows[0][13]
+        assert masked_rows[1][13] == MASKED_SENTINEL
+
+        # Custom study: all non-exempt string fields -> MASKED_SENTINEL, subject_key exempt, non-string -> None
+        assert masked_rows[2] == (
+            "STUDY_CUSTOM",
+            None,
+            13,
+            MASKED_SENTINEL,
+            MASKED_SENTINEL,
+            "SUBJ-13",
+            None,
+            None,
+            MASKED_SENTINEL,
+            1,
+            1,
+            MASKED_SENTINEL,
+            MASKED_SENTINEL,
+            MASKED_SENTINEL,
+            False,
+            None,
+            None,
+        )
+        # Custom study with None string fields: None stays None (not replaced with MASKED_SENTINEL)
+        assert masked_rows[3] == (
+            "STUDY_CUSTOM",
+            None,
+            14,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            1,
+            None,
+            None,
+            None,
+            False,
+            None,
+            None,
+        )
