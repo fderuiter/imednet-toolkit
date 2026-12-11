@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -57,7 +58,17 @@ def _resolve_hints_and_return(
     try:
         hints = get_type_hints(func)
     except Exception:
-        hints = dict(getattr(func, "__annotations__", {}))
+        raw_annotations = dict(getattr(func, "__annotations__", {}))
+        func_globals = getattr(func, "__globals__", {})
+        hints = {}
+        for key, value in raw_annotations.items():
+            try:
+                hints[key] = get_type_hints(
+                    SimpleNamespace(__annotations__={key: value}),
+                    globalns=func_globals,
+                )[key]
+            except Exception:
+                hints[key] = value
 
     raw_model = getattr(owner, "MODEL", None) if owner is not None else None
     model_cls = raw_model if isinstance(raw_model, type) else None

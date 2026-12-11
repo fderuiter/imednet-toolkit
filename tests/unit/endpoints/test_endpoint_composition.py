@@ -337,3 +337,30 @@ async def test_unbound_sync_and_async_descriptors_execute_correctly(
     async_client.get.return_value = response_factory({"jobId": "AJ1"})
     async_job = await AsyncJobsEndpoint.get(async_jobs, "S1", "B1")
     assert async_job.job_id == "AJ1"
+
+
+def test_execute_operation_resolves_return_annotation_when_parameter_hint_fails(monkeypatch):
+    """Unresolvable parameter annotations must not prevent concrete return annotation resolution."""
+    import inspect
+
+    from imednet.core.endpoint.dispatch import Operation, SyncEndpointContext, execute_operation
+    from imednet.models.jobs import Job
+
+    def _op(self, bad_param: "MissingType", good_param: int) -> Operation[Job]:  # type: ignore[name-defined]  # noqa: F821
+        raise NotImplementedError
+
+    _op.__annotations__ = {
+        "bad_param": "MissingType",
+        "good_param": "int",
+        "return": "Operation[Job]",
+    }
+    monkeypatch.setitem(_op.__globals__, "Operation", Operation)
+    monkeypatch.setitem(_op.__globals__, "Job", Job)
+
+    class _DummyEndpoint(SyncEndpointContext):
+        action = execute_operation(_op)
+
+    sig = inspect.signature(_DummyEndpoint.action)
+    assert sig.return_annotation is Job
+    assert sig.parameters["good_param"].annotation is int
+    assert sig.parameters["bad_param"].annotation == "MissingType"
