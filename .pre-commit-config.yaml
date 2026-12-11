@@ -48,7 +48,7 @@ repos:
     hooks:
       - id: check-root-sanitization
         name: Sanitize Repository Root Directory
-        entry: python scripts/check_root_files.py
+        entry: uv run --locked --inexact --no-default-groups --package imednet python scripts/check_root_files.py
         language: system
         pass_filenames: false
         always_run: true

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import re
 import subprocess
 import sys
 import tomllib
@@ -12,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SEMGREP_PIN_RE = re.compile(r'"semgrep==([^"]+)"')
+REQUIRED_TOOL_PINS = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint")
 
 CommandRunner = Callable[[Sequence[str], Path], int]
 
@@ -21,39 +20,22 @@ class QualityGateConfigError(RuntimeError):
     """Raised when canonical tool pins cannot be resolved from pyproject.toml."""
 
 
-def _extract_exact_pin(dependencies: Sequence[str], package_name: str) -> str:
-    prefix = f"{package_name}=="
-    for dep in dependencies:
-        if dep.startswith(prefix):
-            version = dep[len(prefix) :].strip()
-            if version:
-                return version
-    raise QualityGateConfigError(
-        f"Missing exact '{package_name}==<version>' pin in [tool.hatch.envs.lint].dependencies"
-    )
-
-
 def load_tool_pins(pyproject_path: Path = ROOT / "pyproject.toml") -> dict[str, str]:
-    """Load canonical pinned verification tool versions from ``pyproject.toml``."""
+    """Load canonical pinned verification tool versions from ``[tool.imednet.quality-pins]``."""
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    lint_env = data.get("tool", {}).get("hatch", {}).get("envs", {}).get("lint", {})
-    lint_deps = lint_env.get("dependencies", [])
-    lint_scripts = lint_env.get("scripts", {})
+    quality_pins = data.get("tool", {}).get("imednet", {}).get("quality-pins")
+    if not isinstance(quality_pins, Mapping):
+        raise QualityGateConfigError("Missing [tool.imednet.quality-pins] table in pyproject.toml")
 
-    semgrep_cmd = str(lint_scripts.get("semgrep-check", ""))
-    semgrep_match = SEMGREP_PIN_RE.search(semgrep_cmd)
-    if semgrep_match is None:
-        raise QualityGateConfigError(
-            "Missing pinned semgrep version in [tool.hatch.envs.lint.scripts].semgrep-check"
-        )
-
-    return {
-        "pre-commit": _extract_exact_pin(lint_deps, "pre-commit"),
-        "pip-audit": _extract_exact_pin(lint_deps, "pip-audit"),
-        "semgrep": semgrep_match.group(1),
-        "vulture": _extract_exact_pin(lint_deps, "vulture"),
-        "pylint": _extract_exact_pin(lint_deps, "pylint"),
-    }
+    pins: dict[str, str] = {}
+    for tool_name in REQUIRED_TOOL_PINS:
+        raw_version = quality_pins.get(tool_name)
+        if not isinstance(raw_version, str) or not raw_version.strip():
+            raise QualityGateConfigError(
+                f"Missing pinned version for '{tool_name}' in [tool.imednet.quality-pins]"
+            )
+        pins[tool_name] = raw_version.strip()
+    return pins
 
 
 def build_commands(
