@@ -2132,7 +2132,11 @@ def test_to_rows_cached_phi_mask_flags_parity_and_single_study_resolution(
 ) -> None:
     """_to_rows caches per-Study PHI mask flags once and produces exact masked/unmasked tuples."""
     pytest.importorskip("duckdb")
-    from imednet.spi.utils import MASKED_SENTINEL, SensitivityRegistry
+    from imednet.spi.utils import (
+        MASKED_SENTINEL,
+        SensitivityRegistry,
+        global_sensitivity_registry,
+    )
 
     # Configure STUDY_CUSTOM to mask all configurable columns plus exempt subject_key
     custom_phi_fields = [
@@ -2286,7 +2290,14 @@ def test_to_rows_cached_phi_mask_flags_parity_and_single_study_resolution(
             checked_columns.append(str(key))
             return orig_is_sensitive(self_reg, key)
 
-        with patch.object(SensitivityRegistry, "is_sensitive", new=spy_is_sensitive):
+        with (
+            patch.object(SensitivityRegistry, "is_sensitive", new=spy_is_sensitive),
+            patch.object(
+                global_sensitivity_registry,
+                "is_sensitive",
+                new=lambda key: spy_is_sensitive(global_sensitivity_registry, key),
+            ),
+        ):
             masked_rows = list(wf._to_rows("STUDY_DEFAULT", revisions, mask_phi=True))
 
         # 12 columns * 2 unique studies = 24 plan lookups (+ any diagnostic text lookups)
