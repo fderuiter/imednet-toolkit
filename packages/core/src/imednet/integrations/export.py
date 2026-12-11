@@ -5566,8 +5566,9 @@ async def _async_tabular_export(
         if force_empty_records:
 
             async def _empty_async_source(_wm: datetime | None, _excl: bool) -> AsyncIterator[Any]:
-                if False:  # pragma: no cover
-                    yield None
+                empty_items: tuple[Any, ...] = ()
+                for item in empty_items:
+                    yield item  # pragma: no cover
 
             records_source: Callable[[datetime | None, bool], AsyncIterable[Any]] = (
                 _empty_async_source
