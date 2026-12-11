@@ -323,7 +323,7 @@ def test_install_and_verify_wheels_checks_install_and_site_packages_origin(
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     core_whl = dist_dir / "imednet-1.0.0-py3-none-any.whl"
-    sinks_whl = dist_dir / "imednet_sinks-1.0.0-py3-none-any.whl"
+    sinks_whl = dist_dir / "imednet_plugins_sinks-1.0.0-py3-none-any.whl"
     core_whl.write_bytes(b"wheel")
     sinks_whl.write_bytes(b"wheel")
 

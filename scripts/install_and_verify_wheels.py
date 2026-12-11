@@ -18,7 +18,7 @@ PACKAGE_DISTRIBUTIONS: dict[str, tuple[str, str]] = {
         "apache_airflow_providers_imednet",
         "apache_airflow_providers_imednet",
     ),
-    "plugins-sinks": ("imednet_sinks", "imednet_sinks"),
+    "plugins-sinks": ("imednet_plugins_sinks", "imednet_sinks"),
     "plugins-tui": ("imednet_tui", "imednet_tui"),
 }
 
