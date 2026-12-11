@@ -50,8 +50,11 @@ def _cleanup_airflow_provider_modules():
 
     yield
     for mod in list(sys.modules):
-        if mod.startswith(("apache_airflow_providers_imednet", "airflow")):
+        if mod.startswith(("apache_airflow_providers_imednet", "airflow.providers.imednet")):
             sys.modules.pop(mod, None)
+    providers_pkg = sys.modules.get("airflow.providers")
+    if providers_pkg is not None:
+        providers_pkg.__dict__.pop("imednet", None)
     root_logger.handlers = saved_handlers
     root_logger.setLevel(saved_level)
 

@@ -249,7 +249,8 @@ async def test_async_endpoints_empty_list_filter_zero_http_requests() -> None:
 
             assert await async_sdk.get_records("STUDY1", form_key=[]) == []
             assert await async_sdk.get_subjects("STUDY1", subject_key=[]) == []
-            assert await async_sdk.async_get_records("STUDY1", form_key=[]) == []
+            with pytest.warns(DeprecationWarning, match="async_get_records"):
+                assert await async_sdk.async_get_records("STUDY1", form_key=[]) == []
             assert len(router.calls) == 0
         finally:
             await client.aclose()
