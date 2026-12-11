@@ -53,13 +53,13 @@ def _can_use_readline_on_stderr() -> bool:
 def _read_prompt_line(prompt: str) -> str:
     """Read an interactive line using readline on real OS TTYs or CSI-stripped readline fallback."""
     if _can_use_readline_on_stderr():
-        with suppress(ImportError):
-            import readline  # noqa: F401
         sys.stdout.flush()
         sys.stderr.flush()
         saved_stdout_fd = os.dup(1)
         try:
             os.dup2(sys.stderr.fileno(), 1)
+            with suppress(ImportError):
+                import readline  # noqa: F401
             return input(prompt)
         except EOFError:
             print_error("Error: Input stream closed (EOF). Operation cancelled.")
