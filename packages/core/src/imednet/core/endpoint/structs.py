@@ -18,11 +18,13 @@ class ParamState:
         study: The study key, if applicable.
         params: The dictionary of query parameters.
         other_filters: Remaining filters after study key extraction.
+        always_empty: Whether an unsatisfiable empty-list filter short-circuits execution.
     """
 
     study: str | None
     params: dict[str, Any]
     other_filters: dict[str, Any]
+    always_empty: bool = False
 
 
 @dataclass
@@ -33,8 +35,10 @@ class ListRequestState(Generic[T]):
         path: The API path for the request.
         params: The query parameters.
         study: The study key.
+        always_empty: Whether an unsatisfiable empty-list filter short-circuits execution.
     """
 
     path: str
     params: dict[str, Any]
     study: str | None
+    always_empty: bool = False

@@ -61,6 +61,7 @@ class RecordRevisionsOperationDef:
                 params=state.params,
                 page_size=default_page_size,
                 parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
+                always_empty=state.always_empty,
             )
 
         slice_plan = extract_post_filter_slice(
@@ -81,6 +82,7 @@ class RecordRevisionsOperationDef:
             parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
             predicate=lambda item: matches_revision_date_bounds(item, bounds),
             slice_plan=slice_plan,
+            always_empty=state.always_empty,
         )
 
     @execute_list  # type: ignore[arg-type]

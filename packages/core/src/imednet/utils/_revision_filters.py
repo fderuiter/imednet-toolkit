@@ -288,11 +288,15 @@ def split_revision_date_bounds(
     for camel_key, snake_key in _REVISION_DATE_SPECS:
         combined_entries: list[tuple[str, str | None, str, Any]] = list(raw_date_entries[camel_key])
         preserved_single_key: str | None = None
+        empty_list_key: str | None = None
         for key_variant in (snake_key, camel_key):
             if key_variant in working:
                 preserved_single_key = key_variant
                 val = working.pop(key_variant)
-                combined_entries.extend(_extract_kwarg_date_bounds(key_variant, val))
+                if isinstance(val, list) and not val:
+                    empty_list_key = key_variant
+                else:
+                    combined_entries.extend(_extract_kwarg_date_bounds(key_variant, val))
 
         if camel_key == "dateCreated":
             if start_utc is not None:
@@ -301,6 +305,8 @@ def split_revision_date_bounds(
                 combined_entries.append(("kwarg", None, "<=", end_utc))
 
         if not combined_entries:
+            if empty_list_key is not None:
+                working[empty_list_key] = []
             continue
 
         if (
@@ -308,7 +314,9 @@ def split_revision_date_bounds(
             and combined_entries[0][0] == "scalar_or_list"
             and not has_active_raw_filter
         ):
-            working[preserved_single_key or camel_key] = combined_entries[0][3]
+            working[preserved_single_key or camel_key] = (
+                [] if empty_list_key is not None else combined_entries[0][3]
+            )
             continue
 
         if raw_is_or:
@@ -318,6 +326,8 @@ def split_revision_date_bounds(
                         f"Cannot combine scalar OR list on '{camel_key}' with an existing OR filter"
                     )
                 local_bounds.append((snake_key, op, val))
+            if empty_list_key is not None:
+                working[empty_list_key] = []
             continue
 
         first_kind, first_raw, first_op, first_val = combined_entries[0]
@@ -333,8 +343,10 @@ def split_revision_date_bounds(
                 else _build_filter_part(camel_key, (first_op, first_val))
             )
             upstream_raw_clauses.append(clause_str)
+            if empty_list_key is not None:
+                working[empty_list_key] = []
         else:
-            working[camel_key] = (first_op, first_val)
+            working[camel_key] = [] if empty_list_key is not None else (first_op, first_val)
 
         if len(combined_entries) > 1:
             for kind, _, op, val in combined_entries:

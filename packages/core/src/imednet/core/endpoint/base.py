@@ -377,8 +377,21 @@ class _ListEndpointBase(GenericEndpoint[T]):
             params.update(extra_params)
         params.pop("filter", None)
 
-        if processed_filters:
-            built_filter = build_filter_string(processed_filters, model=model_cls)
+        always_empty = any(
+            isinstance(value, list) and len(value) == 0 for value in processed_filters.values()
+        )
+        non_empty_filters = (
+            {
+                key: value
+                for key, value in processed_filters.items()
+                if not (isinstance(value, list) and len(value) == 0)
+            }
+            if always_empty
+            else processed_filters
+        )
+
+        if non_empty_filters:
+            built_filter = build_filter_string(non_empty_filters, model=model_cls)
             if compiled_raw_filter:
                 combined_filter = f"{compiled_raw_filter};{built_filter}"
                 validate_filter_syntax(combined_filter)
@@ -419,7 +432,12 @@ class _ListEndpointBase(GenericEndpoint[T]):
                         normalized_rdf = record_data_filter
                     params["recordDataFilter"] = normalized_rdf
 
-        return ParamState(study=study, params=params, other_filters=other_filters)
+        return ParamState(
+            study=study,
+            params=params,
+            other_filters=other_filters,
+            always_empty=always_empty,
+        )
 
     def _prepare_list_request(
         self,
@@ -446,6 +464,7 @@ class _ListEndpointBase(GenericEndpoint[T]):
             path=path,
             params=params,
             study=study,
+            always_empty=param_state.always_empty,
         )
 
     @execute_list  # type: ignore
@@ -468,6 +487,7 @@ class _ListEndpointBase(GenericEndpoint[T]):
             params=state.params,
             page_size=self.PAGE_SIZE,
             parse_func=self._resolve_parse_func(),
+            always_empty=state.always_empty,
         )
 
     def _list_sync(self, *a: Any, **k: Any) -> builtins.list[T]:
@@ -480,6 +500,7 @@ class _ListEndpointBase(GenericEndpoint[T]):
             params=state.params,
             page_size=self.PAGE_SIZE,
             parse_func=self._resolve_parse_func(),
+            always_empty=state.always_empty,
         )
         strict_mode = self._effective_strict_mode()
         if strict_mode is not None:
@@ -497,6 +518,7 @@ class _ListEndpointBase(GenericEndpoint[T]):
             params=state.params,
             page_size=self.PAGE_SIZE,
             parse_func=self._resolve_parse_func(),
+            always_empty=state.always_empty,
         )
         strict_mode = self._effective_strict_mode()
         if strict_mode is not None:
@@ -572,6 +594,7 @@ class _ListGetEndpointBase(_ListEndpointBase[T]):
             params=state.params,
             page_size=self.PAGE_SIZE,
             parse_func=self._resolve_parse_func(),
+            always_empty=state.always_empty,
         )
 
     def _stream_find_sync(

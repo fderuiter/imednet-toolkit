@@ -464,6 +464,7 @@ class PostFilterListOperation(ListOperation[T], Generic[T]):
         predicate: Callable[[T], bool],
         slice_plan: PostFilterSlicePlan,
         max_concurrency: int | None = None,
+        always_empty: bool = False,
     ) -> None:
         """Initialize a post-filter list operation with a local predicate and slice plan."""
         super().__init__(
@@ -472,6 +473,7 @@ class PostFilterListOperation(ListOperation[T], Generic[T]):
             page_size=page_size,
             parse_func=parse_func,
             max_concurrency=max_concurrency,
+            always_empty=always_empty,
         )
         self._predicate = predicate
         self._slice_plan = slice_plan
@@ -482,6 +484,8 @@ class PostFilterListOperation(ListOperation[T], Generic[T]):
         paginator_cls: type[Paginator],
     ) -> Iterator[T]:
         """Execute the list operation synchronously through :class:`PostFilterSliceIterator`."""
+        if self.always_empty:
+            return super().execute_sync(client, paginator_cls)
         base_iter = super().execute_sync(client, paginator_cls)
         return PostFilterSliceIterator(
             base_iter,
@@ -497,6 +501,8 @@ class PostFilterListOperation(ListOperation[T], Generic[T]):
         paginator_cls: type[AsyncPaginator],
     ) -> AsyncIterator[T]:
         """Execute the list operation asynchronously through :class:`AsyncPostFilterSliceIterator`."""
+        if self.always_empty:
+            return super().execute_async(client, paginator_cls)
         base_aiter = super().execute_async(client, paginator_cls)
         return AsyncPostFilterSliceIterator(
             base_aiter,
