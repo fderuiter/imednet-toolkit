@@ -80,6 +80,31 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
     bad_toml.write_text("[tool.hatch.envs.lint]\ndependencies = []\n", encoding="utf-8")
     assert run_quality_gates.main(["--pyproject", str(bad_toml)], runner=_fail_second) == 1
 
+    partial_toml = tmp_path / "partial.toml"
+    partial_toml.write_text(
+        '[tool.imednet.quality-pins]\npre-commit = "4.7.0"\npip-audit = "2.10.1"\n',
+        encoding="utf-8",
+    )
+    assert run_quality_gates.main(["--pyproject", str(partial_toml)], runner=_fail_second) == 1
+
+    custom_toml = tmp_path / "custom.toml"
+    custom_toml.write_text(
+        '[tool.imednet.quality-pins]\n'
+        'pre-commit = "4.9.0"\n'
+        'pip-audit = "2.11.0"\n'
+        'semgrep = "1.190.0"\n'
+        'vulture = "2.17"\n'
+        'pylint = "4.2.0"\n',
+        encoding="utf-8",
+    )
+    assert run_quality_gates.load_tool_pins(custom_toml) == {
+        "pre-commit": "4.9.0",
+        "pip-audit": "2.11.0",
+        "semgrep": "1.190.0",
+        "vulture": "2.17",
+        "pylint": "4.2.0",
+    }
+
 
 @pytest.mark.parametrize(
     ("package", "expected_cov", "expected_test_path", "forbidden_test_path"),
@@ -271,6 +296,103 @@ def test_package_tests_sharding_partitions_deterministically_and_validates_bound
         runner=_should_not_run,
     )
     assert rc_empty == 0
+    assert not called
+
+
+def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
+    tmp_path: Path,
+) -> None:
+    captured: list[tuple[list[str], dict[str, str]]] = []
+
+    def _capture(cmd, _cwd, env):
+        captured.append((list(cmd), dict(env)))
+        return 0
+
+    empty_wheel_dir = tmp_path / "empty-dist"
+    rc = run_package_tests.main(
+        ["--all", "--wheel-dir", str(empty_wheel_dir)],
+        cwd=ROOT,
+        base_env={"PACKAGE": "core"},
+        runner=_capture,
+    )
+    assert rc == 0
+    assert len(captured) == 5
+    expected_cov_flags = [
+        "--cov=imednet",
+        "--cov=imednet_workflows",
+        "--cov=apache_airflow_providers_imednet",
+        "--cov=imednet_sinks",
+        "--cov=imednet_tui",
+    ]
+    for (cmd, env), expected_cov in zip(captured, expected_cov_flags, strict=True):
+        assert expected_cov in cmd
+        assert "--cov-fail-under=90" in cmd
+        assert "--ignore=tests/live/" in cmd
+        assert "IMEDNET_TEST_WHEELS" not in env
+
+    # Wheel mode propagates to every package run in --all mode.
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "imednet-1.2.0-py3-none-any.whl").write_bytes(b"wheel")
+    wheel_runs: list[dict[str, str]] = []
+
+    def _capture_wheel(_cmd, _cwd, env):
+        wheel_runs.append(dict(env))
+        return 0
+
+    assert (
+        run_package_tests.main(
+            ["--all", "--require-wheels", "--wheel-dir", str(dist_dir)],
+            cwd=ROOT,
+            base_env={},
+            runner=_capture_wheel,
+        )
+        == 0
+    )
+    assert len(wheel_runs) == 5
+    assert all(env.get("IMEDNET_TEST_WHEELS") == "1" for env in wheel_runs)
+
+    # Fails fast on the first failing package.
+    fail_runs = 0
+
+    def _fail_second(_cmd, _cwd, _env):
+        nonlocal fail_runs
+        fail_runs += 1
+        return 3 if fail_runs == 2 else 0
+
+    assert (
+        run_package_tests.main(
+            ["--all", "--wheel-dir", str(empty_wheel_dir)],
+            cwd=ROOT,
+            base_env={},
+            runner=_fail_second,
+        )
+        == 3
+    )
+    assert fail_runs == 2
+
+    # Rejects combining --all with positional package or sharding flags.
+    called = False
+
+    def _should_not_run(_cmd, _cwd, _env):
+        nonlocal called
+        called = True
+        return 0
+
+    for bad_args in (
+        ["--all", "core"],
+        ["--all", "--shard-index", "1", "--shard-total", "4"],
+        ["--all", "--shard-index", "1"],
+    ):
+        assert (
+            run_package_tests.main(
+                bad_args,
+                cwd=ROOT,
+                base_env={},
+                runner=_should_not_run,
+            )
+            == 1
+        )
     assert not called
 
 

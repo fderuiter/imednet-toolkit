@@ -156,43 +156,45 @@ def _assert_guardrail_contract(
     pipeline: dict,
 ) -> None:
     dev_deps = project["dependency-groups"]["dev"]
-    lint_env = project["tool"]["hatch"]["envs"]["lint"]
-    lint_deps = lint_env["dependencies"]
+    quality_pins = project["tool"]["imednet"]["quality-pins"]
+    required_pins = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint")
+    assert set(required_pins) <= set(quality_pins)
+    for pin_name in required_pins:
+        pin_val = quality_pins[pin_name]
+        assert isinstance(pin_val, str) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", pin_val), (
+            f"Invalid quality pin for {pin_name}: {pin_val!r}"
+        )
 
+    pre_commit_version = quality_pins["pre-commit"]
+    semgrep_version = quality_pins["semgrep"]
+    vulture_version = quality_pins["vulture"]
+    pylint_version = quality_pins["pylint"]
+    pylint_pin = f"pylint=={pylint_version}"
+
+    default_env = project["tool"]["hatch"]["envs"]["default"]
+    assert default_env.get("detached") is True
+    assert "dependencies" not in default_env
+    assert "dependency-groups" not in default_env
+
+    lint_env = project["tool"]["hatch"]["envs"]["lint"]
+    assert lint_env.get("detached") is True
     assert "python" not in lint_env
+    assert "dependencies" not in lint_env
+    assert "dependency-groups" not in lint_env
     lint_env_vars = lint_env.get("env-vars", {})
     assert "UV_NO_CONFIG" not in lint_env_vars
+    assert "PYTHONPATH" not in lint_env_vars
     assert lint_env_vars.get("MYPY_CACHE_DIR") == ".mypy_cache/lint"
-    assert not any(
-        d == "semgrep" or d.startswith(("semgrep==", "semgrep>", "semgrep<", "semgrep~"))
-        for d in lint_deps
-    )
-
-    pip_audit_pin = next((d for d in lint_deps if d.startswith("pip-audit==")), None)
-    assert pip_audit_pin is not None
-    assert "pip-audit" not in lint_deps
-
-    pre_commit_pin = next((d for d in lint_deps if d.startswith("pre-commit==")), None)
-    assert pre_commit_pin is not None
-    pre_commit_version = pre_commit_pin.split("==", 1)[1]
-    assert "pre-commit" not in lint_deps
 
     ruff_pin = next((d for d in dev_deps if d.startswith("ruff==")), None)
     assert ruff_pin is not None
     ruff_version = ruff_pin.split("==", 1)[1]
-    assert ruff_pin in lint_deps
 
     typos_pin = next((d for d in dev_deps if d.startswith("typos==")), None)
     assert typos_pin is not None
     typos_version = typos_pin.split("==", 1)[1]
-    assert typos_pin in lint_deps
-    assert "typos" not in lint_deps
+    assert "typos" not in dev_deps
 
-    assert not any(d == "detect-secrets" or d.startswith("detect-secrets==") for d in lint_deps)
-
-    pylint_pin = next((d for d in lint_deps if d.startswith("pylint==")), None)
-    assert pylint_pin is not None
-    assert "pylint" not in lint_deps
     dup_deps = project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
     assert pylint_pin in dup_deps
     assert "pylint" not in dup_deps
@@ -224,6 +226,13 @@ def _assert_guardrail_contract(
     local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
     local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
     assert {"check-root-sanitization", "check-model-stubs"} <= set(local_hooks_by_id)
+    root_hook = local_hooks_by_id["check-root-sanitization"]
+    assert (
+        root_hook["entry"]
+        == "uv run --locked --inexact --no-default-groups --package imednet python scripts/check_root_files.py"
+    )
+    assert root_hook.get("pass_filenames") is False
+    assert root_hook.get("always_run") is True
     model_stubs_hook = local_hooks_by_id["check-model-stubs"]
     assert "python -m imednet.models.engine --check" in model_stubs_hook["entry"]
     assert model_stubs_hook.get("pass_filenames") is False
@@ -246,15 +255,17 @@ def _assert_guardrail_contract(
     for testpath in testpaths:
         assert per_file_ignores.get(f"{testpath}/**/*.py") == EXPECTED_TEST_IGNORES
 
-    default_scripts = project["tool"]["hatch"]["envs"]["default"]["scripts"]
-    verify_static = default_scripts["verify-static"]
-    assert any(
-        f'"pre-commit=={pre_commit_version}"' in cmd and "pre-commit run --all-files" in cmd
-        for cmd in verify_static
+    locked_uv_prefix = "uv run --locked --all-packages --all-extras "
+    expected_quality_runner = (
+        f"{locked_uv_prefix}python scripts/run_quality_gates.py --with-pre-commit"
     )
-    assert "python scripts/run_quality_gates.py" in verify_static
-    assert not any("typos" in cmd and "--diff" in cmd for cmd in verify_static)
-    assert default_scripts["test"] == "pytest --ignore=tests/live/ {args}"
+    expected_package_tests_runner = f"{locked_uv_prefix}python scripts/run_package_tests.py --all"
+
+    default_scripts = default_env["scripts"]
+    assert default_scripts["verify-static"] == expected_quality_runner
+    assert default_scripts["verify-tests"] == expected_package_tests_runner
+    assert default_scripts["verify"] == ["verify-static", "verify-tests"]
+    assert default_scripts["test"] == f"{locked_uv_prefix}pytest --ignore=tests/live/ {{args}}"
     for docs_script in (
         "docs",
         "build-docs",
@@ -263,35 +274,41 @@ def _assert_guardrail_contract(
         "typecheck_docs",
         "validate_docs",
     ):
+        assert "--locked" in default_scripts[docs_script]
         assert "--group docs" in default_scripts[docs_script]
 
-    lint_scripts = project["tool"]["hatch"]["envs"]["lint"]["scripts"]
-    assert lint_scripts["fmt"] == "ruff format --check {args:.}"
-    assert lint_scripts["ruff-check"] == "ruff check {args:.}"
-    assert lint_scripts["model-stubs"] == "python -m imednet.models.engine --check"
-    assert lint_scripts["model-typecheck"] == "python -m imednet.models.engine --typecheck"
-    assert "model-stubs" in lint_scripts["all"]
-    assert "model-typecheck" in lint_scripts["all"]
-    assert lint_scripts["typos-check"] == "typos --force-exclude {args:.}"
+    lint_scripts = lint_env["scripts"]
+    assert lint_scripts["all"] == expected_quality_runner
+    assert lint_scripts["fmt"] == f"{locked_uv_prefix}ruff format --check {{args:.}}"
+    assert lint_scripts["ruff-check"] == f"{locked_uv_prefix}ruff check {{args:.}}"
+    assert (
+        lint_scripts["model-stubs"] == f"{locked_uv_prefix}python -m imednet.models.engine --check"
+    )
+    assert (
+        lint_scripts["model-typecheck"]
+        == f"{locked_uv_prefix}python -m imednet.models.engine --typecheck"
+    )
+    assert lint_scripts["typos-check"] == f"{locked_uv_prefix}typos --force-exclude {{args:.}}"
     assert "--diff" not in lint_scripts["typos-check"]
     assert (
         lint_scripts["secrets"]
-        == "pre-commit run detect-secrets --all-files"  # pragma: allowlist secret
+        == f'uvx --from "pre-commit=={pre_commit_version}" pre-commit run detect-secrets --all-files'  # pragma: allowlist secret
     )
     assert "detect-secrets-hook" not in lint_scripts["secrets"]
     assert "run_secret_scan.py" not in lint_scripts["secrets"]
-    assert "secrets" in lint_scripts["all"]
-    assert lint_scripts["audit"] == "python scripts/audit_dependencies.py"
+    assert lint_scripts["audit"] == f"{locked_uv_prefix}python scripts/audit_dependencies.py"
     assert "--ignore-vuln" not in lint_scripts["audit"]
-    assert "audit" in lint_scripts["all"]
-    semgrep_match = re.match(
-        r'^uvx --from "semgrep==(\d+\.\d+\.\d+)" semgrep scan --config p/security-audit --metrics off --error \{args:packages\}$',
-        lint_scripts["semgrep-check"],
+    assert (
+        lint_scripts["semgrep-check"]
+        == f'uvx --from "semgrep=={semgrep_version}" semgrep scan --config p/security-audit --metrics off --error {{args:packages}}'
     )
-    assert semgrep_match is not None
+    assert (
+        lint_scripts["vulture-check"]
+        == f'uvx --from "vulture=={vulture_version}" vulture {{args:packages}} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**'
+    )
     assert (
         lint_scripts["mypy-check"]
-        == "mypy {args:packages examples tests/typing/endpoint_contracts.py}"
+        == f"{locked_uv_prefix}mypy {{args:packages examples tests/typing/endpoint_contracts.py}}"
     )
     mypy_cfg = project["tool"]["mypy"]
     assert "mypy_path" not in mypy_cfg
@@ -305,12 +322,11 @@ def _assert_guardrail_contract(
     expected_pylint_cmd = (
         "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
     )
-    assert lint_scripts["symilar-check"] == expected_pylint_cmd
+    expected_lint_pylint_cmd = f'uvx --from "{pylint_pin}" {expected_pylint_cmd}'
+    assert lint_scripts["symilar-check"] == expected_lint_pylint_cmd
     assert "--fail-under" not in lint_scripts["symilar-check"]
     assert "--enable=similarities" not in lint_scripts["symilar-check"]
-    assert lint_scripts["pylint-sim"] == expected_pylint_cmd
-    assert "symilar-check" in lint_scripts["all"]
-    assert "pylint-sim" not in lint_scripts["all"]
+    assert lint_scripts["pylint-sim"] == expected_lint_pylint_cmd
 
     dup_scripts = project["tool"]["hatch"]["envs"]["duplication"]["scripts"]
     assert dup_scripts["check"] == expected_pylint_cmd
@@ -594,23 +610,26 @@ def test_ci_uses_canonical_full_verification():
     assert any(d.startswith("mypy") for d in project["dependency-groups"]["dev"])
     assert not any(d.startswith("mypy") for d in project["dependency-groups"]["docs"])
     assert project["tool"]["uv"]["default-groups"] == ["dev"]
-    assert project["tool"]["hatch"]["envs"]["default"]["dependency-groups"] == ["dev"]
+    default_env = project["tool"]["hatch"]["envs"]["default"]
+    assert default_env.get("detached") is True
+    assert "dependencies" not in default_env
+    assert "dependency-groups" not in default_env
 
-    scripts = project["tool"]["hatch"]["envs"]["default"]["scripts"]
+    scripts = default_env["scripts"]
     assert scripts["verify"] == ["verify-static", "verify-tests"]
     assert "docs" not in scripts["verify"]
-    assert "python scripts/run_quality_gates.py" in scripts["verify-static"]
-    assert any("pre-commit run --all-files" in cmd for cmd in scripts["verify-static"])
-    assert scripts["test"] == "pytest --ignore=tests/live/ {args}"
-    for cov_pkg in (
-        "--cov=imednet",
-        "--cov=imednet_workflows",
-        "--cov=apache_airflow_providers_imednet",
-        "--cov=imednet_sinks",
-        "--cov=imednet_tui",
-        "--cov-fail-under=90",
-    ):
-        assert cov_pkg in scripts["verify-tests"]
+    assert (
+        scripts["verify-static"]
+        == "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py --with-pre-commit"
+    )
+    assert (
+        scripts["verify-tests"]
+        == "uv run --locked --all-packages --all-extras python scripts/run_package_tests.py --all"
+    )
+    assert (
+        scripts["test"]
+        == "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args}"
+    )
 
     _assert_guardrail_contract(project, hooks, typos_cfg, pipeline)
 
@@ -832,13 +851,12 @@ def test_ruff_versions_and_metadata_are_consistent():
     ruff_version = pinned_ruff.split("==")[1]
     ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
     assert ruff_repo["rev"] == "v" + ruff_version
-    assert pinned_ruff in project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
+    assert "dependencies" not in project["tool"]["hatch"]["envs"]["lint"]
 
     pinned_typos = next(d for d in project["dependency-groups"]["dev"] if d.startswith("typos=="))
     typos_version = pinned_typos.split("==")[1]
     typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
     assert typos_repo["rev"] == "v" + typos_version
-    assert pinned_typos in project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
 
     manifests = sorted((ROOT / "packages").glob("*/pyproject.toml"))
     assert len(manifests) == 5
@@ -1082,13 +1100,9 @@ def _mutate_typos_rev(project: dict, hooks: dict, typos_cfg: dict, pipeline: dic
     typos_repo["rev"] = "v1.29.0"
 
 
-def _mutate_unpinned_lint_typos(
-    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
-) -> None:
-    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "typos" if d.startswith("typos==") else d for d in deps
-    ]
+def _mutate_unpinned_dev_typos(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    deps = project["dependency-groups"]["dev"]
+    project["dependency-groups"]["dev"] = ["typos" if d.startswith("typos==") else d for d in deps]
 
 
 def _mutate_legacy_ruff_hook_id(
@@ -1349,19 +1363,13 @@ def _mutate_detect_secrets_rev(project: dict, hooks: dict, typos_cfg: dict, pipe
 def _mutate_unpinned_lint_pre_commit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "pre-commit" if d.startswith("pre-commit==") else d for d in deps
-    ]
+    project["tool"]["imednet"]["quality-pins"]["pre-commit"] = ""
 
 
 def _mutate_lint_pre_commit_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "pre-commit==4.6.0" if d.startswith("pre-commit==") else d for d in deps
-    ]
+    project["tool"]["imednet"]["quality-pins"]["pre-commit"] = "4.6.0"
 
 
 def _mutate_lint_secrets_raw_hook_directory(
@@ -1380,10 +1388,12 @@ def _mutate_lint_secrets_legacy_script(
     )
 
 
-def _mutate_lint_all_missing_secrets(
+def _mutate_lint_all_missing_pre_commit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("secrets")
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"] = (
+        "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py"
+    )
 
 
 def _mutate_lint_python_pin(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1394,10 +1404,24 @@ def _mutate_lint_uv_no_config(project: dict, hooks: dict, typos_cfg: dict, pipel
     project["tool"]["hatch"]["envs"]["lint"]["env-vars"] = {"UV_NO_CONFIG": "true"}
 
 
-def _mutate_lint_bundled_semgrep(
+def _mutate_lint_pythonpath_override(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"].append("semgrep==1.185.0")
+    project["tool"]["hatch"]["envs"]["lint"]["env-vars"]["PYTHONPATH"] = "packages/core/src"
+
+
+def _mutate_lint_unlocked_dependencies(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = ["mypy==1.15.0"]
+
+
+def _mutate_default_unlocked_dependencies(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["dependencies"] = [
+        "imednet @ {root:uri}/packages/core"
+    ]
 
 
 def _mutate_unisolated_semgrep_check(
@@ -1419,10 +1443,7 @@ def _mutate_semgrep_version_drift(
 def _mutate_unpinned_lint_pip_audit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "pip-audit" if d.startswith("pip-audit==") else d for d in deps
-    ]
+    project["tool"]["imednet"]["quality-pins"]["pip-audit"] = ""
 
 
 def _mutate_ci_quality_duplicated_tool_pin(
@@ -1437,14 +1458,14 @@ def _mutate_lint_audit_ignore_vuln(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["audit"] = (
-        "python scripts/audit_dependencies.py --ignore-vuln CVE-2026-0001"
+        "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py --ignore-vuln CVE-2026-0001"
     )
 
 
-def _mutate_lint_all_missing_audit(
-    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
-) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("audit")
+def _mutate_lint_all_unlocked(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"] = (
+        "uv run --all-packages --all-extras python scripts/run_quality_gates.py --with-pre-commit"
+    )
 
 
 def _mutate_ci_quality_requirements_txt_audit(
@@ -1463,37 +1484,49 @@ def _mutate_ci_quality_requirements_txt_audit(
 def _mutate_missing_verify_static_quality_runner(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"].remove(
-        "python scripts/run_quality_gates.py"
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"] = (
+        'uvx --from "pre-commit==4.7.0" pre-commit run --all-files'
     )
 
 
 def _mutate_missing_verify_static_pre_commit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"] = [
-        "python scripts/run_quality_gates.py"
-    ]
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-static"] = (
+        "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py"
+    )
+
+
+def _mutate_verify_tests_combined_pytest(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-tests"] = (
+        "pytest -q --cov=imednet --cov-fail-under=90"
+    )
+
+
+def _mutate_docs_missing_locked(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["docs"] = (
+        "uv run --group docs python scripts/build_docs.py"
+    )
+
+
+def _mutate_root_sanitization_bare_python(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    hook = next(h for h in local_repo["hooks"] if h["id"] == "check-root-sanitization")
+    hook["entry"] = "python scripts/check_root_files.py"
 
 
 def _mutate_hardcoded_hatch_test_path(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["default"]["scripts"]["test"] = (
-        "pytest --ignore=tests/live/ {args:tests/}"
+        "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args:tests/}"
     )
-
-
-def _mutate_missing_lint_all_model_check(
-    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
-) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("model-stubs")
-
-
-def _mutate_missing_lint_all_model_typecheck(
-    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
-) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].remove("model-typecheck")
 
 
 def _mutate_missing_pre_commit_model_stubs_hook(
@@ -1567,14 +1600,8 @@ def _mutate_symilar_check_fail_under(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["symilar-check"] = (
-        "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}"
+        'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}'
     )
-
-
-def _mutate_lint_all_reintroduces_pylint_sim(
-    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
-) -> None:
-    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["all"].append("pylint-sim")
 
 
 def _mutate_quality_all_reintroduces_duplication_check(
@@ -1601,10 +1628,7 @@ def _mutate_ci_quality_reintroduces_similarities(
 def _mutate_pylint_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    lint_deps = project["tool"]["hatch"]["envs"]["lint"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["lint"]["dependencies"] = [
-        "pylint==4.1.3" if d.startswith("pylint==") else d for d in lint_deps
-    ]
+    project["tool"]["imednet"]["quality-pins"]["pylint"] = "4.1.3"
 
 
 def _mutate_duplication_pylint_version_drift(
@@ -1641,28 +1665,31 @@ def _mutate_plan_missing_renamed_files(
     [
         _mutate_ruff_rev,
         _mutate_typos_rev,
-        _mutate_unpinned_lint_typos,
+        _mutate_unpinned_dev_typos,
         _mutate_detect_secrets_rev,
         _mutate_unpinned_lint_pre_commit,
         _mutate_lint_pre_commit_version_drift,
         _mutate_lint_secrets_raw_hook_directory,
         _mutate_lint_secrets_legacy_script,
-        _mutate_lint_all_missing_secrets,
+        _mutate_lint_all_missing_pre_commit,
         _mutate_lint_python_pin,
         _mutate_lint_uv_no_config,
-        _mutate_lint_bundled_semgrep,
+        _mutate_lint_pythonpath_override,
+        _mutate_lint_unlocked_dependencies,
+        _mutate_default_unlocked_dependencies,
         _mutate_unisolated_semgrep_check,
         _mutate_semgrep_version_drift,
         _mutate_unpinned_lint_pip_audit,
         _mutate_ci_quality_duplicated_tool_pin,
         _mutate_lint_audit_ignore_vuln,
-        _mutate_lint_all_missing_audit,
+        _mutate_lint_all_unlocked,
         _mutate_ci_quality_requirements_txt_audit,
         _mutate_missing_verify_static_quality_runner,
         _mutate_missing_verify_static_pre_commit,
+        _mutate_verify_tests_combined_pytest,
+        _mutate_docs_missing_locked,
+        _mutate_root_sanitization_bare_python,
         _mutate_hardcoded_hatch_test_path,
-        _mutate_missing_lint_all_model_check,
-        _mutate_missing_lint_all_model_typecheck,
         _mutate_missing_pre_commit_model_stubs_hook,
         _mutate_unscoped_pre_commit_model_stubs_hook,
         _mutate_duplicate_stub_check_in_quality,
@@ -1714,7 +1741,6 @@ def _mutate_plan_missing_renamed_files(
         _mutate_string_job_timeout,
         _mutate_bool_job_timeout,
         _mutate_symilar_check_fail_under,
-        _mutate_lint_all_reintroduces_pylint_sim,
         _mutate_quality_all_reintroduces_duplication_check,
         _mutate_ci_quality_reintroduces_similarities,
         _mutate_pylint_version_drift,

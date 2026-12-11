@@ -189,101 +189,65 @@ filterwarnings = [
 packages = []
 include = ["CHANGELOG.md"]
 
+[tool.imednet.quality-pins]
+pre-commit = "4.7.0"
+pip-audit = "2.10.1"
+semgrep = "1.185.0"
+vulture = "2.16"
+pylint = "4.1.4"
+
 [tool.hatch.envs.default]
-dependency-groups = ["dev"]
-installer = "uv"
-dependencies = [
-    "imednet @ {root:uri}/packages/core",
-    "imednet-workflows @ {root:uri}/packages/plugins-workflows",
-    "apache-airflow-providers-imednet @ {root:uri}/packages/providers-airflow",
-    "imednet-plugins-sinks @ {root:uri}/packages/plugins-sinks",
-    "imednet-tui @ {root:uri}/packages/plugins-tui",
-]
+detached = true
 
 [tool.hatch.envs.default.scripts]
-verify-static = [
-    'uvx --from "pre-commit==4.7.0" pre-commit run --all-files',
-    "python scripts/run_quality_gates.py",
-]
-verify-tests = "pytest -q --cov=imednet --cov=imednet_workflows --cov=apache_airflow_providers_imednet --cov=imednet_sinks --cov=imednet_tui --cov-fail-under=90"
+verify-static = "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py --with-pre-commit"
+verify-tests = "uv run --locked --all-packages --all-extras python scripts/run_package_tests.py --all"
 verify = ["verify-static", "verify-tests"]
-test = "pytest --ignore=tests/live/ {args}"
-docs = "uv run --group docs python scripts/build_docs.py"
-build-docs = "uv run --group docs python scripts/build_docs.py"
-audit-dependencies = "python scripts/audit_dependencies.py {args}"
-check-root-files = "python scripts/check_root_files.py {args}"
-ci-plan = "python scripts/ci_plan.py {args}"
-aggregate-verification = "python scripts/aggregate_verification.py {args}"
-tighten-dependencies = "python scripts/tighten_dependencies.py {args}"
-typecheck-docs = "uv run --group docs python scripts/typecheck_docs.py {args}"
-validate-diagrams = "python scripts/validate_diagrams.py {args}"
-validate-docs = "uv run --group docs python scripts/validate_docs.py {args}"
-validate-package-consumption = "python scripts/validate_package_consumption.py {args}"
-validate-showcases = "python scripts/validate_showcases.py {args}"
-verify-pyodide-tutorials = "python scripts/verify_pyodide_tutorials.py {args}"
-audit_dependencies = "python scripts/audit_dependencies.py {args}"
-check_root_files = "python scripts/check_root_files.py {args}"
-ci_plan = "python scripts/ci_plan.py {args}"
-aggregate_verification = "python scripts/aggregate_verification.py {args}"
-tighten_dependencies = "python scripts/tighten_dependencies.py {args}"
-typecheck_docs = "uv run --group docs python scripts/typecheck_docs.py {args}"
-validate_diagrams = "python scripts/validate_diagrams.py {args}"
-validate_docs = "uv run --group docs python scripts/validate_docs.py {args}"
-validate_package_consumption = "python scripts/validate_package_consumption.py {args}"
-validate_showcases = "python scripts/validate_showcases.py {args}"
-verify_pyodide_tutorials = "python scripts/verify_pyodide_tutorials.py {args}"
+test = "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args}"
+docs = "uv run --locked --group docs python scripts/build_docs.py"
+build-docs = "uv run --locked --group docs python scripts/build_docs.py"
+audit-dependencies = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py {args}"
+check-root-files = "uv run --locked --all-packages --all-extras python scripts/check_root_files.py {args}"
+ci-plan = "uv run --locked --all-packages --all-extras python scripts/ci_plan.py {args}"
+aggregate-verification = "uv run --locked --all-packages --all-extras python scripts/aggregate_verification.py {args}"
+tighten-dependencies = "uv run --locked --all-packages --all-extras python scripts/tighten_dependencies.py {args}"
+typecheck-docs = "uv run --locked --group docs python scripts/typecheck_docs.py {args}"
+validate-diagrams = "uv run --locked --all-packages --all-extras python scripts/validate_diagrams.py {args}"
+validate-docs = "uv run --locked --group docs python scripts/validate_docs.py {args}"
+validate-package-consumption = "uv run --locked --all-packages --all-extras python scripts/validate_package_consumption.py {args}"
+validate-showcases = "uv run --locked --all-packages --all-extras python scripts/validate_showcases.py {args}"
+verify-pyodide-tutorials = "uv run --locked --all-packages --all-extras python scripts/verify_pyodide_tutorials.py {args}"
+audit_dependencies = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py {args}"
+check_root_files = "uv run --locked --all-packages --all-extras python scripts/check_root_files.py {args}"
+ci_plan = "uv run --locked --all-packages --all-extras python scripts/ci_plan.py {args}"
+aggregate_verification = "uv run --locked --all-packages --all-extras python scripts/aggregate_verification.py {args}"
+tighten_dependencies = "uv run --locked --all-packages --all-extras python scripts/tighten_dependencies.py {args}"
+typecheck_docs = "uv run --locked --group docs python scripts/typecheck_docs.py {args}"
+validate_diagrams = "uv run --locked --all-packages --all-extras python scripts/validate_diagrams.py {args}"
+validate_docs = "uv run --locked --group docs python scripts/validate_docs.py {args}"
+validate_package_consumption = "uv run --locked --all-packages --all-extras python scripts/validate_package_consumption.py {args}"
+validate_showcases = "uv run --locked --all-packages --all-extras python scripts/validate_showcases.py {args}"
+verify_pyodide_tutorials = "uv run --locked --all-packages --all-extras python scripts/verify_pyodide_tutorials.py {args}"
 
 [tool.hatch.envs.lint]
 detached = true
-installer = "uv"
-dependencies = [
-    "vulture==2.16",
-    "ruff==0.15.22",
-    "mypy==1.15.0",
-    "typos==1.30.0",
-    "pip-audit==2.10.1",
-    "pre-commit==4.7.0",
-    "pylint==4.1.4",
-    "click>=8.3.3",
-    "numpy<2.5.0",
-    "pandas>=2.2.3,<3.0.0",
-    "pydantic",
-    "imednet[cli,duckdb,export,mongodb,neo4j,snowflake,tui] @ {root:uri}/packages/core",
-    "imednet-workflows @ {root:uri}/packages/plugins-workflows",
-    "apache-airflow-providers-imednet[all] @ {root:uri}/packages/providers-airflow",
-    "imednet-plugins-sinks[all] @ {root:uri}/packages/plugins-sinks",
-    "imednet-tui @ {root:uri}/packages/plugins-tui",
-]
 
 [tool.hatch.envs.lint.scripts]
-fmt = "ruff format --check {args:.}"
-ruff-check = "ruff check {args:.}"
-model-stubs = "python -m imednet.models.engine --check"
-model-typecheck = "python -m imednet.models.engine --typecheck"
-mypy-check = "mypy {args:packages examples tests/typing/endpoint_contracts.py}"
-typos-check = "typos --force-exclude {args:.}"
+fmt = "uv run --locked --all-packages --all-extras ruff format --check {args:.}"
+ruff-check = "uv run --locked --all-packages --all-extras ruff check {args:.}"
+model-stubs = "uv run --locked --all-packages --all-extras python -m imednet.models.engine --check"
+model-typecheck = "uv run --locked --all-packages --all-extras python -m imednet.models.engine --typecheck"
+mypy-check = "uv run --locked --all-packages --all-extras mypy {args:packages examples tests/typing/endpoint_contracts.py}"
+typos-check = "uv run --locked --all-packages --all-extras typos --force-exclude {args:.}"
 semgrep-check = 'uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error {args:packages}'
-audit = "python scripts/audit_dependencies.py"
-secrets = "pre-commit run detect-secrets --all-files"  # pragma: allowlist secret
-vulture-check = "vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**"
-pylint-sim = "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
-symilar-check = "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
-all = [
-    "fmt",
-    "ruff-check",
-    "model-stubs",
-    "model-typecheck",
-    "mypy-check",
-    "typos-check",
-    "semgrep-check",
-    "audit",
-    "secrets",
-    "vulture-check",
-    "symilar-check",
-]
+audit = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py"
+secrets = 'uvx --from "pre-commit==4.7.0" pre-commit run detect-secrets --all-files'  # pragma: allowlist secret
+vulture-check = 'uvx --from "vulture==2.16" vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**'
+pylint-sim = 'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}'
+symilar-check = 'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}'
+all = "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py --with-pre-commit"
 
 [tool.hatch.envs.lint.env-vars]
-PYTHONPATH = "packages/core/src"
 MYPY_CACHE_DIR = ".mypy_cache/lint"
 
 

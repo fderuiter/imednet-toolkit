@@ -90,7 +90,7 @@ def _default_runner(cmd: Sequence[str], cwd: Path, env: Mapping[str, str]) -> in
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run AST-routed pytest and coverage checks for a single workspace package."
+        description="Run AST-routed pytest and coverage checks for workspace packages."
     )
     parser.add_argument(
         "package",
@@ -100,6 +100,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "Workspace package directory name "
             f"({', '.join(PACKAGE_COVERAGE_TARGETS)}); defaults to $PACKAGE."
         ),
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Run per-package coverage checks sequentially for all workspace packages.",
     )
     parser.add_argument(
         "--wheel-dir",
@@ -146,21 +151,35 @@ def main(
     env = dict(os.environ if base_env is None else base_env)
     execute = runner or _default_runner
 
-    package = (args.package if args.package is not None else env.get("PACKAGE", "")).strip()
-    if package not in PACKAGE_COVERAGE_TARGETS:
-        valid = ", ".join(PACKAGE_COVERAGE_TARGETS)
-        print(
-            f"Unexpected test package: {package!r}. Expected one of: {valid}",
-            file=sys.stderr,
-        )
-        return 1
+    if args.all:
+        if args.package is not None:
+            print(
+                "Cannot combine --all with a specific package argument.",
+                file=sys.stderr,
+            )
+            return 1
+        if args.shard_index is not None or args.shard_total is not None:
+            print(
+                "Cannot combine --all with --shard-index or --shard-total.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        package = (args.package if args.package is not None else env.get("PACKAGE", "")).strip()
+        if package not in PACKAGE_COVERAGE_TARGETS:
+            valid = ", ".join(PACKAGE_COVERAGE_TARGETS)
+            print(
+                f"Unexpected test package: {package!r}. Expected one of: {valid}",
+                file=sys.stderr,
+            )
+            return 1
 
-    if (args.shard_index is None) != (args.shard_total is None):
-        print(
-            "Both --shard-index and --shard-total must be specified together.",
-            file=sys.stderr,
-        )
-        return 1
+        if (args.shard_index is None) != (args.shard_total is None):
+            print(
+                "Both --shard-index and --shard-total must be specified together.",
+                file=sys.stderr,
+            )
+            return 1
 
     wheel_dir = args.wheel_dir if args.wheel_dir.is_absolute() else work_dir / args.wheel_dir
     wheels_present = has_built_wheels(wheel_dir)
@@ -169,6 +188,21 @@ def main(
         return 1
     if wheels_present:
         env["IMEDNET_TEST_WHEELS"] = "1"
+
+    if args.all:
+        for pkg in PACKAGE_COVERAGE_TARGETS:
+            selected_tests = select_package_tests(pkg, repo_root=work_dir)
+            cmd = build_pytest_command(
+                pkg,
+                cwd=work_dir,
+                cov_fail_under=args.cov_fail_under,
+                selected_tests=selected_tests,
+            )
+            print(f"==> [package-tests:{pkg}] {' '.join(cmd)}", flush=True)
+            rc = execute(cmd, work_dir, env)
+            if rc != 0:
+                return rc
+        return 0
 
     selected_tests = select_package_tests(package, repo_root=work_dir)
     if args.shard_index is not None and args.shard_total is not None:
