@@ -313,7 +313,7 @@ def test_accessible_translator_link_labels_and_viewcode_backlinks(tmp_path: Path
 
     # Heading, TOC-backlinked heading, and disambiguated duplicate headings
     assert (
-        'href="#cli-reference" title="Permalink to this heading" aria-label="Permalink to CLI Reference"'
+        'href="#cli-reference" title="Link to this heading" aria-label="Permalink to CLI Reference"'
         in rendered
     )
     assert (
@@ -321,17 +321,17 @@ def test_accessible_translator_link_labels_and_viewcode_backlinks(tmp_path: Path
         in rendered
     )
     assert (
-        'href="#pos-args-extract" title="Permalink to this heading" '
+        'href="#pos-args-extract" title="Link to this heading" '
         'aria-label="Permalink to extract-records — Positional Arguments"'
     ) in rendered
     assert (
-        'href="#pos-args-validate" title="Permalink to this heading" '
+        'href="#pos-args-validate" title="Link to this heading" '
         'aria-label="Permalink to validate-study — Positional Arguments"'
     ) in rendered
 
     # API definition permalink + [source] links (both indexed and :noindex: + standalone fallback)
     assert (
-        'href="#imednet.auth.api_key.ApiKeyAuth" title="Permalink to this definition" '
+        'href="#imednet.auth.api_key.ApiKeyAuth" title="Link to this definition" '
         'aria-label="Permalink to imednet.auth.api_key.ApiKeyAuth"'
     ) in rendered
     assert 'aria-label="[source] for imednet.auth.api_key.ApiKeyAuth"' in rendered
@@ -344,7 +344,7 @@ def test_accessible_translator_link_labels_and_viewcode_backlinks(tmp_path: Path
 
     # Captions (table, figure, code-block)
     assert (
-        'href="#stability-table" title="Permalink to this table" aria-label="Permalink to Stability Matrix"'
+        'href="#stability-table" title="Link to this table" aria-label="Permalink to Stability Matrix"'
         in rendered
     )
     assert (

@@ -24,7 +24,8 @@ _DOCS_IMPACTING_FILES = frozenset(
         "scripts/verify_pyodide_tutorials.py",
         "pyproject.toml",
         "uv.lock",
-        ".github/workflows/main.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/main-assurance.yml",
     }
 )
 _SHARED_TEST_PREFIXES = ("tests/fixtures/", "tests/utils/", "tests/typing/")

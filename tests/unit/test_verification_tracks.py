@@ -262,16 +262,26 @@ def test_postman_drift_checks_all_endpoints_and_records_every_mismatch(
 
 
 def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> None:
-    perf = yaml.safe_load((WORKFLOWS / "performance.yml").read_text(encoding="utf-8"))
-    perf_steps = perf["jobs"]["benchmark"]["steps"]
-    assert any(
-        "aggregate_verification.py --report-dir reports/verification --expect-track performance"
-        in s.get("run", "")
-        for s in perf_steps
-    )
-    perf_upload = next(s for s in perf_steps if s.get("name") == "Save Verification Artifact")
-    assert perf_upload["with"]["path"] == "reports/verification/performance_report.json"
-    assert perf_upload["with"]["if-no-files-found"] == "error"
+    ci_raw = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    assurance_raw = (WORKFLOWS / "main-assurance.yml").read_text(encoding="utf-8")
+    assert not (WORKFLOWS / "performance.yml").exists()
+    assert not (WORKFLOWS / "fuzzing-deep.yml").exists()
+
+    ci_wf = yaml.safe_load(ci_raw)
+    assurance_wf = yaml.safe_load(assurance_raw)
+
+    for wf_label, wf in (("ci.yml", ci_wf), ("main-assurance.yml", assurance_wf)):
+        fast_steps = wf["jobs"]["fast-checks"]["steps"]
+        assert any(
+            "aggregate_verification.py --report-dir reports/verification --expect-track performance"
+            in s.get("run", "")
+            for s in fast_steps
+        ), wf_label
+        perf_upload = next(
+            s for s in fast_steps if s.get("name") == "Save Performance Verification Artifact"
+        )
+        assert perf_upload["with"]["path"] == "reports/verification/performance_report.json"
+        assert perf_upload["with"]["if-no-files-found"] == "error"
 
     expected_restore_key = (
         "fuzz-corpus-${{ runner.os }}-sha256-restore-${{ github.run_id }}-${{ github.run_attempt }}"
@@ -291,30 +301,21 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     )
     legacy_static_key = "fuzz-corpus-${{ runner.os }}-${{ github.sha }}"
 
-    main_raw = (WORKFLOWS / "main.yml").read_text(encoding="utf-8")
-    deep_raw = (WORKFLOWS / "fuzzing-deep.yml").read_text(encoding="utf-8")
-    assert legacy_static_key not in main_raw
-    assert legacy_static_key not in deep_raw
+    assert legacy_static_key not in ci_raw
+    assert legacy_static_key not in assurance_raw
 
-    main_wf = yaml.safe_load(main_raw)
-    fuzz_job = main_wf["jobs"]["fuzzing"]
-    assert fuzz_job["needs"] == ["plan"]
-    assert (
-        fuzz_job["if"]
-        == "needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'"
-    )
-    assert fuzz_job["permissions"] == {"contents": "read"}
+    ci_fast_job = ci_wf["jobs"]["fast-checks"]
+    assert ci_fast_job["needs"] == ["plan"]
+    assert ci_fast_job["permissions"] == {"contents": "read"}
+    ci_fast_steps = ci_fast_job["steps"]
+    ci_fast_runs = [s.get("run", "") for s in ci_fast_steps if "run" in s]
+    assert not any("pip install" in r for r in ci_fast_runs)
+    assert any(s.get("uses") == "./.github/actions/setup-workspace" for s in ci_fast_steps)
+    assert any("25,000 iterations" in s.get("name", "") for s in ci_fast_steps)
 
-    fuzz_steps = fuzz_job["steps"]
-    fuzz_runs = [s.get("run", "") for s in fuzz_steps if "run" in s]
-    assert not any("pip install" in r for r in fuzz_runs)
-    assert any(s.get("uses") == "./.github/actions/setup-workspace" for s in fuzz_steps)
-    assert any("25,000 iterations" in s.get("name", "") for s in fuzz_steps)
-
-    deep = yaml.safe_load(deep_raw)
-    triggers = deep.get("on") or deep.get(True)
-    assert "schedule" in triggers and "workflow_dispatch" in triggers
-    deep_job = deep["jobs"]["deep-fuzzing"]
+    assurance_triggers = assurance_wf.get("on") or assurance_wf.get(True)
+    assert "schedule" in assurance_triggers and "workflow_dispatch" in assurance_triggers
+    deep_job = assurance_wf["jobs"]["deep-fuzzing"]
     assert deep_job["permissions"] == {"contents": "read"}
     deep_steps = deep_job["steps"]
     assert any(s.get("uses") == "./.github/actions/setup-workspace" for s in deep_steps)
@@ -329,20 +330,31 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     assert len(action_setup_uv["uses"].split("@", 1)[1]) == 40
     assert action_setup_uv["with"]["enable-cache"] == "false"
 
-    for steps in (fuzz_steps, deep_steps):
+    assurance_fast_steps = assurance_wf["jobs"]["fast-checks"]["steps"]
+    for steps, expect_save in (
+        (ci_fast_steps, False),
+        (assurance_fast_steps, True),
+        (deep_steps, True),
+    ):
         for step in steps:
             if "uses" in step and not str(step["uses"]).startswith("./.github/actions/"):
                 assert len(step["uses"].split("@", 1)[1]) == 40
 
-        aggregate_step = next(s for s in steps if s.get("name") == "Aggregate Verification Report")
-        assert aggregate_step["if"] == "always()"
-        assert (
-            "aggregate_verification.py --report-dir reports/verification --expect-track fuzzing"
-            in aggregate_step["run"]
+        aggregate_step = next(
+            s
+            for s in steps
+            if "aggregate_verification.py --report-dir reports/verification --expect-track fuzzing"
+            in s.get("run", "")
         )
+        assert "always()" in str(aggregate_step["if"])
 
-        upload_step = next(s for s in steps if s.get("name") == "Save Verification Artifact")
-        assert upload_step["if"] == "always()"
+        upload_step = next(
+            s
+            for s in steps
+            if s.get("with", {}).get("path") == "reports/verification/fuzzing_report.json"
+        )
+        assert "always()" in str(upload_step["if"])
+        assert upload_step["with"]["if-no-files-found"] == "error"
 
         crash_upload = next(s for s in steps if s.get("name") == "Upload Fuzzing Crash Artifacts")
         assert crash_upload["uses"].startswith("actions/upload-artifact@")
@@ -365,38 +377,31 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
         ]
         assert restore_prefixes == expected_restore_prefixes
 
-        save_corpus = next(s for s in steps if s.get("name") == "Save Fuzzing Corpus Cache")
-        assert save_corpus["uses"].startswith("actions/cache/save@")
-        assert save_corpus["with"]["path"] == ".cache/verification/fuzz_corpus/"
-        assert save_corpus["with"]["key"] == expected_save_key
-        save_cond = " ".join(str(save_corpus["if"]).split())
-        assert save_cond.startswith("always() &&")
-        assert expected_non_empty_digest in save_cond
-        assert expected_matched_key_guard in save_cond
-        assert "cache-hit" not in save_cond
+        if expect_save:
+            save_corpus = next(s for s in steps if s.get("name") == "Save Fuzzing Corpus Cache")
+            assert save_corpus["uses"].startswith("actions/cache/save@")
+            assert save_corpus["with"]["path"] == ".cache/verification/fuzz_corpus/"
+            assert save_corpus["with"]["key"] == expected_save_key
+            save_cond = " ".join(str(save_corpus["if"]).split())
+            assert save_cond.startswith("always() &&")
+            assert expected_non_empty_digest in save_cond
+            assert expected_matched_key_guard in save_cond
+            assert "cache-hit" not in save_cond
 
-    main_fuzz_run = next(s for s in fuzz_steps if "25,000 iterations" in s.get("name", ""))
-    assert main_fuzz_run["env"]["IMEDNET_FUZZ_RUNS"] == "25000"
-    assert main_fuzz_run["env"]["IMEDNET_FUZZ_MAX_TOTAL_TIME"] == "600"
-    assert main_fuzz_run["env"]["IMEDNET_FUZZ_UNIT_TIMEOUT"] == "10"
+    ci_fuzz_run = next(s for s in ci_fast_steps if "25,000 iterations" in s.get("name", ""))
+    assert ci_fuzz_run["env"]["IMEDNET_FUZZ_RUNS"] == "25000"
+    assert ci_fuzz_run["env"]["IMEDNET_FUZZ_MAX_TOTAL_TIME"] == "600"
+    assert ci_fuzz_run["env"]["IMEDNET_FUZZ_UNIT_TIMEOUT"] == "10"
 
-    main_save_cond = " ".join(
+    assurance_save_cond = " ".join(
         str(
-            next(s for s in fuzz_steps if s.get("name") == "Save Fuzzing Corpus Cache")["if"]
+            next(s for s in assurance_fast_steps if s.get("name") == "Save Fuzzing Corpus Cache")[
+                "if"
+            ]
         ).split()
     )
-    assert "github.event_name == 'push'" in main_save_cond
-    assert "github.ref == 'refs/heads/main'" in main_save_cond
-
-    fuzz_upload = next(s for s in fuzz_steps if s.get("name") == "Save Verification Artifact")
-    assert fuzz_upload["with"]["name"] == "fuzzing-report"
-    assert fuzz_upload["with"]["path"] == "reports/verification/fuzzing_report.json"
-    assert fuzz_upload["with"]["if-no-files-found"] == "error"
-
-    fuzz_crash_upload = next(
-        s for s in fuzz_steps if s.get("name") == "Upload Fuzzing Crash Artifacts"
-    )
-    assert fuzz_crash_upload["with"]["name"] == "fuzzing-crash-artifacts"
+    assert "github.event_name == 'push'" in assurance_save_cond
+    assert "github.ref == 'refs/heads/main'" in assurance_save_cond
 
     deep_fuzz_run = next(s for s in deep_steps if "1,000,000 iterations" in s.get("name", ""))
     assert deep_fuzz_run["env"]["IMEDNET_FUZZ_RUNS"] == "1000000"

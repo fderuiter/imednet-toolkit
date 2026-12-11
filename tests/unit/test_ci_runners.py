@@ -185,3 +185,203 @@ def test_package_tests_rejects_unknown_package_sets_wheel_mode_and_propagates_ex
     )
     assert rc == 5
     assert seen_env["IMEDNET_TEST_WHEELS"] == "1"
+
+
+def test_package_tests_sharding_partitions_deterministically_and_validates_bounds(
+    tmp_path: Path,
+) -> None:
+    all_core_tests = run_package_tests.select_package_tests("core", repo_root=ROOT)
+    assert len(all_core_tests) >= 4
+
+    sharded_lists: list[list[str]] = []
+    for shard_idx in range(1, 5):
+        captured: list[list[str]] = []
+
+        def _capture(cmd, _cwd, _env, *, _captured=captured):
+            _captured.append(list(cmd))
+            return 0
+
+        rc = run_package_tests.main(
+            [
+                "--wheel-dir",
+                str(tmp_path / "empty"),
+                "--shard-index",
+                str(shard_idx),
+                "--shard-total",
+                "4",
+                "--cov-fail-under",
+                "0",
+                "core",
+            ],
+            cwd=ROOT,
+            base_env={},
+            runner=_capture,
+        )
+        assert rc == 0
+        assert len(captured) == 1
+        cmd = captured[0]
+        assert "--cov=imednet" in cmd
+        assert "--cov-fail-under=0" in cmd
+        ignore_idx = cmd.index("--ignore=tests/live/")
+        shard_tests = cmd[ignore_idx + 1 :]
+        assert shard_tests
+        sharded_lists.append(shard_tests)
+
+    # Every test appears in exactly one shard and shards are balanced within +/- 1 file.
+    combined = [t for shard in sharded_lists for t in shard]
+    assert sorted(combined) == all_core_tests
+    assert len(combined) == len(set(combined))
+    sizes = [len(shard) for shard in sharded_lists]
+    assert max(sizes) - min(sizes) <= 1
+
+    called = False
+
+    def _should_not_run(_cmd, _cwd, _env):
+        nonlocal called
+        called = True
+        return 0
+
+    # Reject mismatched or out-of-range shard arguments.
+    for bad_args in (
+        ["--shard-index", "1", "core"],
+        ["--shard-total", "4", "core"],
+        ["--shard-index", "0", "--shard-total", "4", "core"],
+        ["--shard-index", "5", "--shard-total", "4", "core"],
+        ["--shard-index", "1", "--shard-total", "0", "core"],
+    ):
+        assert (
+            run_package_tests.main(
+                bad_args,
+                cwd=ROOT,
+                base_env={},
+                runner=_should_not_run,
+            )
+            == 1
+        )
+    assert not called
+
+    # Empty shard returns 0 without invoking pytest.
+    small_repo = tmp_path / "small_repo"
+    (small_repo / "tests").mkdir(parents=True)
+    (small_repo / "tests" / "test_only_one.py").write_text("import imednet\n", encoding="utf-8")
+    rc_empty = run_package_tests.main(
+        ["--shard-index", "2", "--shard-total", "4", "--cov-fail-under", "0", "core"],
+        cwd=small_repo,
+        base_env={},
+        runner=_should_not_run,
+    )
+    assert rc_empty == 0
+    assert not called
+
+
+def test_install_and_verify_wheels_rejects_missing_or_empty_wheels(tmp_path: Path) -> None:
+    """Missing wheel dir, empty wheel dir, or missing build_matrix distribution must fail."""
+    from scripts import install_and_verify_wheels as wheel_verifier
+
+    # Non-existent wheel dir fails
+    assert (
+        wheel_verifier.main(
+            ["--wheel-dir", str(tmp_path / "missing"), "--build-matrix", '["core"]']
+        )
+        == 1
+    )
+
+    # Empty wheel dir fails (never exits green silently)
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    assert wheel_verifier.main(["--wheel-dir", str(dist_dir), "--build-matrix", '["core"]']) == 1
+
+    # Partial wheel dir missing a distribution from build_matrix fails
+    (dist_dir / "imednet-1.0.0-py3-none-any.whl").write_bytes(b"wheel")
+    assert (
+        wheel_verifier.main(
+            [
+                "--wheel-dir",
+                str(dist_dir),
+                "--build-matrix",
+                '["core", "plugins-sinks"]',
+                "--target-package",
+                "plugins-sinks",
+            ]
+        )
+        == 1
+    )
+
+    # Empty build_matrix fails
+    assert wheel_verifier.main(["--wheel-dir", str(dist_dir), "--build-matrix", "[]"]) == 1
+
+
+def test_install_and_verify_wheels_checks_install_and_site_packages_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify wheel install invocation and rejection of editable source-tree imports."""
+    import subprocess
+
+    from scripts import install_and_verify_wheels as wheel_verifier
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    core_whl = dist_dir / "imednet-1.0.0-py3-none-any.whl"
+    sinks_whl = dist_dir / "imednet_plugins_sinks-1.0.0-py3-none-any.whl"
+    core_whl.write_bytes(b"wheel")
+    sinks_whl.write_bytes(b"wheel")
+
+    site_packages = tmp_path / "venv" / "lib" / "python3.13" / "site-packages"
+    repo_root = tmp_path / "repo"
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        if cmd[0] == "uv":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        # Import probe for site-packages
+        probe = cmd[-1]
+        mod_name = "imednet_sinks" if "imednet_sinks" in probe else "imednet"
+        resolved = site_packages / mod_name / "__init__.py"
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f"{resolved}\n{site_packages}\n{site_packages}\n", stderr=""
+        )
+
+    monkeypatch.setattr(wheel_verifier.subprocess, "run", _fake_run)
+
+    verified = wheel_verifier.install_and_verify(
+        wheel_dir=dist_dir,
+        build_matrix=["core", "plugins-sinks"],
+        target_package="plugins-sinks",
+        python_executable="/fake/python",
+        repo_root=repo_root,
+    )
+    assert len(verified) == 2
+    assert recorded_cmds[0][:7] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        "/fake/python",
+        "--force-reinstall",
+        "--no-cache",
+    ]
+    assert "--no-deps" in recorded_cmds[0]
+    assert str(core_whl) in recorded_cmds[0]
+    assert str(sinks_whl) in recorded_cmds[0]
+
+    # Editable source-tree import must be rejected
+    def _fake_editable_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "uv":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        editable_path = repo_root / "packages" / "core" / "src" / "imednet" / "__init__.py"
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f"{editable_path}\n{site_packages}\n{site_packages}\n", stderr=""
+        )
+
+    monkeypatch.setattr(wheel_verifier.subprocess, "run", _fake_editable_run)
+    with pytest.raises(RuntimeError, match="editable source tree"):
+        wheel_verifier.install_and_verify(
+            wheel_dir=dist_dir,
+            build_matrix=["core"],
+            target_package="core",
+            python_executable="/fake/python",
+            repo_root=repo_root,
+        )

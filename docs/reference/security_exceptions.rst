@@ -3,7 +3,7 @@ Security audit policy
 
 Run ``uv run python scripts/audit_dependencies.py`` (invoked locally by
 ``hatch run lint:all`` and ``uvx hatch run quality:all``, and in CI by the
-``quality`` gate in ``.github/workflows/main.yml`` and the ``verify-quality``
+``quality`` gate in ``.github/workflows/ci.yml`` and ``.github/workflows/main-assurance.yml`` and the ``verify-quality``
 gate in ``.github/workflows/release.yml``) to export ``uv.lock`` via
 ``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``
 into an OS temporary directory and audit every external package with
@@ -136,7 +136,7 @@ transitive dependencies into workspace or Hatch environments. Do not use scanner
 tool environments to host services or deploy application code.
 
 Upgrade the ``semgrep==1.185.0`` pin in ``pyproject.toml``,
-``.github/workflows/main.yml``, and ``.github/workflows/release.yml`` when
+``.github/workflows/ci.yml``, ``.github/workflows/main-assurance.yml``, and ``.github/workflows/release.yml`` when
 upstream releases compatible constraints, and rerun the complete quality gate. Do not force incompatible transitive versions or
 add ``--ignore-vuln`` flags to workspace audits.
 

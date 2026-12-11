@@ -11,7 +11,7 @@ Verification Loop
 
 Before proposing any code change, execute and pass all CI quality gates locally.
 
-1. Read ``.github/workflows/main.yml`` (the ``pre-commit``, ``quality``, and ``test`` jobs) to identify the authoritative lint, format, type-check, and test commands.
+1. Read ``.github/workflows/ci.yml`` and ``.github/workflows/main-assurance.yml`` (the ``fast-checks``, ``quality``, and test jobs) to identify the authoritative lint, format, type-check, and test commands.
 2. Run the full gate in order (contributors must execute ``uvx pre-commit run --all-files`` before opening pull requests):
 
    .. code-block:: bash
@@ -80,17 +80,33 @@ universal ``uv.lock`` dependency audit (``scripts/audit_dependencies.py``, which
 exports PEP 751 ``pylock.toml`` and runs
 ``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv`` across every external
 package and platform/Python marker with zero ignored advisories) alongside the
-package-scoped ``uvx``-isolated ``semgrep``, dead-code, and similarity gates. In CI,
-the ``pre-commit`` job executes ``ruff-check``, ``ruff-format``, non-mutating
-``typos --force-exclude``, ``detect-secrets``, and scoped
-``imednet.models.engine --check`` once per workflow run; after ``plan``, ``quality``
+package-scoped ``uvx``-isolated ``semgrep``, dead-code, and similarity gates. In CI (``.github/workflows/ci.yml`` for pull requests and ``merge_group``, and
+``.github/workflows/main-assurance.yml`` for ``main`` pushes and nightly runs),
+``fast-checks`` executes ``pre-commit`` (``ruff-check``, ``ruff-format``,
+non-mutating ``typos --force-exclude``, ``detect-secrets``, and scoped
+``imednet.models.engine --check``), README/root hygiene checks, and conditional
+smoke fuzzing/performance checks; after ``plan``, ``quality``
 (``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
-``semgrep``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``, strict ``mypy``, and
-non-mutating ``imednet.models.engine --check`` plus ``--typecheck``; skipped only on
-``docs/``, ``.agents/``, or ``*.md`` diffs), ``build``, ``docs``, ``fuzzing``, and
-``integration-sandbox`` run in parallel, followed by ``test`` package/Python matrix
-shards (covering all non-live ``pytest`` items at ``>=90%`` coverage) and
-``validate-package-consumption``, with ``ci-gate`` summarizing upstream job results.
+``semgrep``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
+strict ``mypy``, and non-mutating ``imednet.models.engine --check`` plus
+``--typecheck``; skipped only on ``docs/``, ``.agents/``, or non-packaged
+``*.md`` diffs), the fast Python 3.12 path (4 sharded ``test-core`` jobs +
+``core-coverage`` >=90%, and impacted ``test-plugins``), ``build``,
+``test-core-supported-python`` and ``test-supported-python`` (Python 3.13 and
+3.14 reusing built wheels via ``scripts/install_and_verify_wheels.py``—which
+fails on missing distributions and proves test imports resolve to installed
+``site-packages``—for any change affecting packages, dependencies, Python
+configuration, or CI, and on ``merge_group`` runs, with explicit source-mode
+logging when ``build_matrix`` is empty; skipped on PRs only for
+docs/Markdown/``.agents/``-only, ``examples/``-only, ``tests/live/``-only, or
+pure test-only diffs), conditional ``validate-package-consumption``,
+``integration-sandbox``, and ``docs`` run behind ``ci-gate``, which blocks on
+any failed, cancelled, unexpectedly skipped, or missing required upstream job.
+When migrating the ``main`` branch ruleset from legacy individual check names
+to the single aggregate ``CI Gate``, add ``CI Gate`` alongside the existing
+required checks first, verify ``CI Gate`` on both a pull request and a
+``merge_group`` run, and only then retire the legacy individual contexts so
+required coverage stays continuously enforced during cutover.
 ``uvx hatch run quality:all`` runs the single strict ``lint:symilar-check``
 ``duplicate-code`` gate (with ``lint:pylint-sim`` and ``duplication:check`` kept as
 standalone aliases targeting the same ``--rcfile=pyproject.toml`` command).

@@ -16,15 +16,28 @@ SETUP_WORKSPACE_USES = "./.github/actions/setup-workspace"
 SETUP_WORKSPACE_ACTION_PATH = ROOT / ".github/actions/setup-workspace/action.yml"
 SHA_SETUP_UV_RE = re.compile(r"^astral-sh/setup-uv@[0-9a-f]{40}$")
 EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
-    "main.yml": (
-        "pre-commit",
+    "ci.yml": (
+        "fast-checks",
+        "quality",
+        "test-core",
+        "core-coverage",
+        "test-plugins",
+        "test-core-supported-python",
+        "test-supported-python",
+        "build",
+        "validate-package-consumption",
+        "integration-sandbox",
+        "docs",
+    ),
+    "main-assurance.yml": (
+        "fast-checks",
         "quality",
         "build",
         "test",
-        "integration-sandbox",
-        "fuzzing",
         "validate-package-consumption",
+        "deep-fuzzing",
         "docs",
+        "capture-assets",
     ),
     "release.yml": (
         "build",
@@ -33,10 +46,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "verify-consumption",
     ),
     "copilot-setup-steps.yml": ("copilot-setup-steps",),
-    "fuzzing-deep.yml": ("deep-fuzzing",),
     "live-tests.yml": ("live-validation",),
-    "performance.yml": ("benchmark",),
-    "readme-maintenance.yml": ("readme-verify", "capture-assets"),
 }
 EXPECTED_RUFF_SELECT = {
     "PL",
@@ -59,29 +69,33 @@ EXPECTED_RUFF_SELECT = {
 }
 EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
-    "main.yml": {
+    "ci.yml": {
         "semantic-pr-title": 5,
-        "pre-commit": 10,
         "plan": 5,
-        "scorecard": 15,
+        "fast-checks": 15,
+        "quality": 15,
+        "test-core": 15,
+        "core-coverage": 5,
+        "test-plugins": 20,
+        "build": 10,
+        "test-core-supported-python": 30,
+        "test-supported-python": 25,
+        "validate-package-consumption": 15,
+        "integration-sandbox": 15,
+        "docs": 25,
+        "ci-gate": 5,
+    },
+    "main-assurance.yml": {
+        "plan": 5,
+        "fast-checks": 15,
         "quality": 15,
         "build": 10,
         "test": 35,
-        "integration-sandbox": 15,
-        "fuzzing": 15,
         "validate-package-consumption": 15,
-        "docs": 25,
-        "ci-gate": 5,
-        "deploy-docs": 10,
-    },
-    "fuzzing-deep.yml": {
+        "scorecard": 15,
         "deep-fuzzing": 45,
-    },
-    "performance.yml": {
-        "benchmark": 15,
-    },
-    "readme-maintenance.yml": {
-        "readme-verify": 15,
+        "docs": 25,
+        "deploy-docs": 10,
         "capture-assets": 20,
     },
     "live-tests.yml": {
@@ -131,7 +145,7 @@ def _load_guardrail_manifests() -> tuple[dict, dict, dict, dict]:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     hooks = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
     typos_cfg = tomllib.loads((ROOT / "typos.toml").read_text(encoding="utf-8"))
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     return project, hooks, typos_cfg, pipeline
 
 
@@ -306,52 +320,136 @@ def _assert_guardrail_contract(
         "hatch run lint:all",
     ]
 
+    triggers = _workflow_triggers(pipeline)
+    assert "pull_request" in triggers
+    assert set(triggers["pull_request"].get("types", [])) >= {
+        "opened",
+        "synchronize",
+        "reopened",
+        "edited",
+    }
+    assert "merge_group" in triggers
+    assert "workflow_dispatch" in triggers
+
     jobs = pipeline["jobs"]
     assert "global-lint" not in jobs
     assert "ci-gate" in jobs
-    assert jobs["pre-commit"]["name"] == "Pre-commit Quality Checks"
+    assert jobs["fast-checks"]["name"] == "Fast Checks"
     assert jobs["quality"]["name"] == "Workspace Quality & Security"
     assert jobs["ci-gate"]["name"] == "CI Gate"
-    assert jobs["deploy-docs"]["name"] == "Deploy to GH Pages"
+    assert jobs["core-coverage"]["name"] == "Core Coverage Gate"
 
-    for job_key in ("pre-commit", "quality"):
+    for job_key in ("fast-checks", "quality"):
         job_steps = jobs[job_key]["steps"]
         assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in job_steps)
         job_runs = [s.get("run", "") for s in job_steps if "run" in s]
         assert not any("pip install" in r for r in job_runs)
 
-    pre_commit_runs = "\n".join(s.get("run", "") for s in jobs["pre-commit"]["steps"] if "run" in s)
+    fast_checks_runs = "\n".join(
+        s.get("run", "") for s in jobs["fast-checks"]["steps"] if "run" in s
+    )
     assert (
         f'uvx --from "pre-commit=={pre_commit_version}" '
         "pre-commit run --all-files --show-diff-on-failure"
-    ) in pre_commit_runs
+    ) in fast_checks_runs
+    assert "scripts/lint_readme.py" in fast_checks_runs
+    assert "scripts/check_root_files.py" in fast_checks_runs
+    assert "tests/core/test_fuzz.py" in fast_checks_runs
+    assert "tests/core/test_performance.py" in fast_checks_runs
 
     def _job_needs(job_key: str) -> list[str]:
         raw = jobs[job_key].get("needs", [])
         return [raw] if isinstance(raw, str) else list(raw)
 
-    for parallel_job in ("quality", "build", "docs", "fuzzing", "integration-sandbox"):
+    for parallel_job in (
+        "fast-checks",
+        "quality",
+        "test-core",
+        "test-plugins",
+        "build",
+        "docs",
+        "integration-sandbox",
+    ):
         assert _job_needs(parallel_job) == ["plan"], f"{parallel_job} must depend only on plan"
 
     assert jobs["quality"].get("if") == "needs.plan.outputs.run_quality == 'true'"
-    assert jobs["build"].get("if") == "needs.plan.outputs.build_matrix != '[]'"
-    assert (
-        jobs["docs"].get("if")
-        == "needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'"
-    )
-    assert (
-        jobs["fuzzing"].get("if")
-        == "needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'"
-    )
-    assert (
-        jobs["validate-package-consumption"].get("if") == "needs.plan.outputs.build_matrix != '[]'"
-    )
+    assert jobs["test-core"].get("if") == "needs.plan.outputs.core_impacted == 'true'"
+    assert jobs["test-core"]["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    assert set(_job_needs("core-coverage")) == {"plan", "test-core"}
+    assert jobs["test-plugins"].get("if") == "needs.plan.outputs.plugin_matrix != '[]'"
 
-    test_if = " ".join(str(jobs["test"].get("if", "")).split())
-    assert test_if == (
-        "always() && !cancelled() && needs.plan.result == 'success' && "
-        "(needs.build.result == 'success' || needs.build.result == 'skipped') && "
-        "needs.plan.outputs.matrix != '[]'"
+    build_if = " ".join(str(jobs["build"].get("if", "")).split())
+    assert build_if == "needs.plan.outputs.build_matrix != '[]'"
+
+    core_supported_job = jobs["test-core-supported-python"]
+    assert set(_job_needs("test-core-supported-python")) == {"plan", "build"}
+    assert core_supported_job["strategy"]["matrix"]["python-version"] == ["3.13", "3.14"]
+    assert core_supported_job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    core_supported_if = " ".join(str(core_supported_job.get("if", "")).split())
+    assert "needs.plan.outputs.run_supported_python == 'true'" in core_supported_if
+    assert "needs.plan.outputs.core_impacted == 'true'" in core_supported_if
+    assert "needs.build.result == 'success'" in core_supported_if
+    core_supported_steps = core_supported_job["steps"]
+    core_supported_setup = next(
+        s for s in core_supported_steps if s.get("uses") == SETUP_WORKSPACE_USES
+    )
+    assert core_supported_setup.get("with", {}).get("extra-groups") == "docs"
+    core_supported_install = next(
+        s for s in core_supported_steps if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert core_supported_install.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assert "scripts/install_and_verify_wheels.py" in core_supported_install["run"]
+    assert "--target-package core" in core_supported_install["run"]
+    core_supported_source_mode = next(
+        s
+        for s in core_supported_steps
+        if s.get("name") == "Verify Intentional Source-Mode Execution"
+    )
+    assert core_supported_source_mode.get("if") == "needs.plan.outputs.build_matrix == '[]'"
+    core_supported_run = next(
+        s for s in core_supported_steps if s.get("name") == "Run Sharded Core Tests"
+    )
+    assert "python scripts/run_package_tests.py core" in core_supported_run["run"]
+    assert "--shard-total 4" in core_supported_run["run"]
+
+    supported_job = jobs["test-supported-python"]
+    assert set(_job_needs("test-supported-python")) == {"plan", "build"}
+    assert supported_job["strategy"]["matrix"]["python-version"] == ["3.13", "3.14"]
+    assert (
+        supported_job["strategy"]["matrix"]["package"]
+        == "${{ fromJSON(needs.plan.outputs.plugin_matrix) }}"
+    )
+    supported_if = " ".join(str(supported_job.get("if", "")).split())
+    assert "needs.plan.outputs.run_supported_python == 'true'" in supported_if
+    assert "needs.plan.outputs.plugin_matrix != '[]'" in supported_if
+    assert "needs.build.result == 'success'" in supported_if
+    supported_steps = supported_job["steps"]
+    supported_setup = next(s for s in supported_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert supported_setup.get("with", {}).get("extra-groups") == "docs"
+    supported_download = next(
+        s for s in supported_steps if s.get("name") == "Download Built Artifacts"
+    )
+    assert supported_download.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    supported_install = next(
+        s for s in supported_steps if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert supported_install.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assert "scripts/install_and_verify_wheels.py" in supported_install["run"]
+    assert '--target-package "$PACKAGE"' in supported_install["run"]
+    supported_source_mode = next(
+        s for s in supported_steps if s.get("name") == "Verify Intentional Source-Mode Execution"
+    )
+    assert supported_source_mode.get("if") == "needs.plan.outputs.build_matrix == '[]'"
+    supported_run = next(s for s in supported_steps if s.get("name") == "Run Tests")
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in supported_run["run"]
+
+    consumption_if = " ".join(str(jobs["validate-package-consumption"].get("if", "")).split())
+    assert "needs.plan.outputs.build_matrix != '[]'" in consumption_if
+    assert "needs.plan.outputs.run_packaging == 'true'" in consumption_if
+
+    docs_if = " ".join(str(jobs["docs"].get("if", "")).split())
+    assert (
+        docs_if == "needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'"
     )
 
     quality_runs = [s.get("run", "") for s in jobs["quality"]["steps"] if "run" in s]
@@ -374,8 +472,8 @@ def _assert_guardrail_contract(
         assert duplicated_pin not in quality_joined
 
     for job_id, job in jobs.items():
-        _assert_job_timeout_minutes(f"main.yml:{job_id}", job)
-        if job_id == "pre-commit":
+        _assert_job_timeout_minutes(f"ci.yml:{job_id}", job)
+        if job_id == "fast-checks":
             continue
         other_runs = "\n".join(s.get("run", "") for s in job.get("steps", []) if "run" in s)
         assert "ruff format" not in other_runs
@@ -387,9 +485,14 @@ def _assert_guardrail_contract(
     plan_outputs = jobs["plan"]["outputs"]
     assert {
         "matrix",
+        "core_impacted",
+        "plugin_matrix",
         "build_matrix",
         "run_quality",
+        "run_supported_python",
         "run_docs",
+        "run_docs_pr",
+        "run_packaging",
         "run_integration",
         "run_fuzzing",
     } <= set(plan_outputs)
@@ -401,6 +504,8 @@ def _assert_guardrail_contract(
     assert "tests/core/test_fuzz.py" in fuzz_patterns
     assert "tests/core/corpora/**" in fuzz_patterns
     assert "tests/utils/verification_reporter.py" in fuzz_patterns
+    assert "packages/*/pyproject.toml" in parsed_filters["packaging"]
+    assert "docs/**" in parsed_filters["docs_pr"]
 
     set_matrix_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "set-matrix")
     set_matrix_env = set_matrix_step.get("env", {})
@@ -419,14 +524,18 @@ def _assert_guardrail_contract(
     ci_gate_if = " ".join(str(ci_gate.get("if", "")).split())
     assert ci_gate_if == "always() && !cancelled()"
     assert {
+        "semantic-pr-title",
         "plan",
-        "pre-commit",
+        "fast-checks",
         "quality",
+        "test-core",
+        "core-coverage",
+        "test-plugins",
+        "test-core-supported-python",
+        "test-supported-python",
         "build",
-        "test",
-        "integration-sandbox",
-        "fuzzing",
         "validate-package-consumption",
+        "integration-sandbox",
         "docs",
     } <= set(_job_needs("ci-gate"))
     ci_gate_runs = "\n".join(s.get("run", "") for s in ci_gate["steps"] if "run" in s)
@@ -450,12 +559,24 @@ def _assert_guardrail_contract(
     }
     assert {s["with"]["name"]: s.get("if") for s in upload_steps} == expected_upload_guards
 
-    run_tests_step = next(s for s in jobs["test"]["steps"] if s.get("name") == "Run Tests")
-    assert 'python scripts/run_package_tests.py "$PACKAGE"' in run_tests_step["run"]
-    assert "--ignore-glob=*sinks*" not in run_tests_step["run"]
-    assert "hatch run" not in run_tests_step["run"]
-    assert "Passing gracefully" not in run_tests_step["run"]
-    assert "-eq 5" not in run_tests_step["run"]
+    run_core_step = next(
+        s for s in jobs["test-core"]["steps"] if s.get("name") == "Run Sharded Core Tests"
+    )
+    assert "python scripts/run_package_tests.py core" in run_core_step["run"]
+    assert "--shard-index" in run_core_step["run"]
+    assert "--shard-total 4" in run_core_step["run"]
+    assert "--ignore-glob=*sinks*" not in run_core_step["run"]
+    assert "hatch run" not in run_core_step["run"]
+    assert "-eq 5" not in run_core_step["run"]
+
+    run_plugins_step = next(
+        s for s in jobs["test-plugins"]["steps"] if s.get("name") == "Run Tests"
+    )
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in run_plugins_step["run"]
+    assert "--ignore-glob=*sinks*" not in run_plugins_step["run"]
+    assert "hatch run" not in run_plugins_step["run"]
+    assert "Passing gracefully" not in run_plugins_step["run"]
+    assert "-eq 5" not in run_plugins_step["run"]
 
 
 def test_ci_uses_canonical_full_verification():
@@ -505,27 +626,46 @@ def test_ci_uses_canonical_full_verification():
     assert not any("hatch run" in r for r in run_blocks)
     assert not any("build_docs.py" in r for r in run_blocks)
 
-    test_steps = pipeline["jobs"]["test"]["steps"]
+    test_steps = pipeline["jobs"]["test-plugins"]["steps"]
     test_setup_step = next(s for s in test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
     assert test_setup_step.get("with", {}).get("extra-groups") == "docs"
-    download_step = next(s for s in test_steps if s.get("name") == "Download Built Artifacts")
-    assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
     run_tests_step = next(s for s in test_steps if s.get("name") == "Run Tests")
     assert 'python scripts/run_package_tests.py "$PACKAGE"' in run_tests_step["run"]
     assert "hatch run" not in run_tests_step["run"]
     assert "Passing gracefully" not in run_tests_step["run"]
     assert "-eq 5" not in run_tests_step["run"]
 
+    assurance = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
+    )
+    assurance_test_steps = assurance["jobs"]["test"]["steps"]
+    assurance_setup = next(s for s in assurance_test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert assurance_setup.get("with", {}).get("extra-groups") == "docs"
+    download_step = next(
+        s for s in assurance_test_steps if s.get("name") == "Download Built Artifacts"
+    )
+    assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assurance_run = next(s for s in assurance_test_steps if s.get("name") == "Run Tests")
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in assurance_run["run"]
+
 
 def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     docs_deps = project["dependency-groups"]["docs"]
     assert not any("sphinx-thebe" in dep for dep in docs_deps)
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
-    docs_job = pipeline["jobs"]["docs"]
+    ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    assurance_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
+    )
+    ci_docs_job = ci_wf["jobs"]["docs"]
+    assert (
+        ci_docs_job.get("if")
+        == "needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'"
+    )
+    docs_job = assurance_wf["jobs"]["docs"]
     assert (
         docs_job.get("if")
-        == "needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'"
+        == "needs.plan.outputs.run_docs == 'true' || github.event_name == 'workflow_dispatch'"
     )
     steps = docs_job["steps"]
     run_blocks = [s.get("run", "") for s in steps if "run" in s]
@@ -536,15 +676,19 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
         for idx, s in enumerate(steps)
         if s.get("name") == "Build and Validate Documentation"
     )
-    assert build_docs_step.get("env", {}).get("EVENT_NAME") == "${{ github.event_name }}"
     build_docs_run = build_docs_step["run"]
-    assert (
-        "uv run --group docs python scripts/build_docs.py"
-        " --skip-linkcheck --mypy-cache-dir .mypy_cache/docs" in build_docs_run
-    )
     assert (
         "uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs"
         in build_docs_run
+    )
+
+    ci_build_docs_step = next(
+        s for s in ci_docs_job["steps"] if s.get("name") == "Build and Validate Documentation"
+    )
+    assert ci_build_docs_step.get("env", {}).get("EVENT_NAME") == "${{ github.event_name }}"
+    assert (
+        "uv run --group docs python scripts/build_docs.py"
+        " --skip-linkcheck --mypy-cache-dir .mypy_cache/docs" in ci_build_docs_step["run"]
     )
 
     restore_mypy_steps = [
@@ -647,7 +791,7 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
         s.get("uses", "").startswith("actions/upload-artifact@")
         and s.get("if") == "github.event_name == 'pull_request'"
         and s.get("with", {}).get("path") == "docs/_build/html"
-        for s in steps
+        for s in ci_docs_job["steps"]
     )
     assert any(
         s.get("uses", "").startswith("actions/upload-pages-artifact@")
@@ -658,19 +802,21 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
 
 
 def test_ci_deploy_docs_gates_and_manual_dispatch():
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
-    triggers = _workflow_triggers(pipeline)
+    assurance = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
+    )
+    triggers = _workflow_triggers(assurance)
     assert "push" in triggers
-    assert "pull_request" in triggers
+    assert "schedule" in triggers
     assert "workflow_dispatch" in triggers
 
-    deploy = pipeline["jobs"]["deploy-docs"]
+    deploy = assurance["jobs"]["deploy-docs"]
     needs = set(deploy["needs"])
     assert "global-lint" not in needs
-    assert {"plan", "pre-commit", "test", "docs", "quality"} <= needs
+    assert {"plan", "fast-checks", "test", "docs", "quality"} <= needs
     cond = " ".join(str(deploy["if"]).split())
     assert "needs.docs.result == 'success'" in cond
-    assert "needs.pre-commit.result == 'success'" in cond
+    assert "needs.fast-checks.result == 'success'" in cond
     assert "!contains(needs.*.result, 'failure')" in cond
     assert "!contains(needs.*.result, 'cancelled')" in cond
     assert "github.ref == 'refs/heads/main'" in cond
@@ -726,7 +872,7 @@ def test_odm_emitter_uses_only_xml_building_operations():
 def test_ci_quality_job_verifies_model_type_stubs():
     from scripts.run_quality_gates import build_commands, load_tool_pins
 
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text())
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     steps = pipeline["jobs"]["quality"]["steps"]
     quality_joined = "\n".join(s.get("run", "") for s in steps if "run" in s)
     assert "python scripts/run_quality_gates.py" in quality_joined
@@ -746,12 +892,14 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     copilot_steps = copilot["jobs"]["copilot-setup-steps"]["steps"]
     assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in copilot_steps)
 
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert "validate-extras" not in pipeline["jobs"]
 
     consumption_job = pipeline["jobs"]["validate-package-consumption"]
     assert set(consumption_job["needs"]) == {"plan", "build"}
-    assert consumption_job.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    consumption_if = " ".join(str(consumption_job.get("if", "")).split())
+    assert "needs.plan.outputs.build_matrix != '[]'" in consumption_if
+    assert "needs.plan.outputs.run_packaging == 'true'" in consumption_if
 
     consumption_steps = consumption_job["steps"]
     download_step = next(
@@ -769,7 +917,7 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
 
 
 def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     plan_job = pipeline["jobs"]["plan"]
     assert plan_job["outputs"]["run_integration"] == "${{ steps.filter.outputs.export_logic }}"
 
@@ -789,10 +937,13 @@ def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
     assert sandbox_job["needs"] == ["plan"]
     assert "needs.plan.outputs.run_integration == 'true'" in sandbox_job["if"]
 
-    fuzzing_job = pipeline["jobs"]["fuzzing"]
-    assert fuzzing_job["needs"] == ["plan"]
+    fast_checks_job = pipeline["jobs"]["fast-checks"]
+    assert fast_checks_job["needs"] == ["plan"]
+    fuzz_step = next(
+        s for s in fast_checks_job["steps"] if "25,000 iterations" in s.get("name", "")
+    )
     assert (
-        fuzzing_job["if"]
+        fuzz_step["if"]
         == "needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'"
     )
 
@@ -802,7 +953,7 @@ def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
     reason="Bash and jq are needed for workflow scripts",
 )
 def test_ci_build_scopes_to_build_matrix_and_run_tests_propagates_exit_code_5(tmp_path: Path):
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
 
     build_steps = pipeline["jobs"]["build"]["steps"]
     build_step = next(s for s in build_steps if s.get("name") == "Build Workspace Packages")
@@ -870,14 +1021,18 @@ def test_ci_build_scopes_to_build_matrix_and_run_tests_propagates_exit_code_5(tm
     ]
 
     run_tests_step = next(
-        s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests"
+        s for s in pipeline["jobs"]["test-plugins"]["steps"] if s.get("name") == "Run Tests"
     )
     scripts_dir = tmp_path / "scripts"
     scripts_dir.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts" / "ci_plan.py", scripts_dir / "ci_plan.py")
     shutil.copy2(ROOT / "scripts" / "run_package_tests.py", scripts_dir / "run_package_tests.py")
 
-    for workflow_rel in (".github/workflows/main.yml", ".github/workflows/release.yml"):
+    for workflow_rel in (
+        ".github/workflows/ci.yml",
+        ".github/workflows/main-assurance.yml",
+        ".github/workflows/release.yml",
+    ):
         wf_text = (ROOT / workflow_rel).read_text(encoding="utf-8")
         assert "TEST_ARGS=" not in wf_text
         assert 'case "$PACKAGES" in' not in wf_text
@@ -1042,21 +1197,21 @@ def _mutate_reintroduced_global_lint(
 def _mutate_pre_commit_pip_install(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    pipeline["jobs"]["pre-commit"]["steps"].append({"run": "pip install ruff"})
+    pipeline["jobs"]["fast-checks"]["steps"].append({"run": "pip install ruff"})
 
 
 def _mutate_pre_commit_unpinned_uvx(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    for step in pipeline["jobs"]["pre-commit"]["steps"]:
-        if "run" in step:
+    for step in pipeline["jobs"]["fast-checks"]["steps"]:
+        if "run" in step and "pre-commit" in step["run"]:
             step["run"] = "uvx pre-commit run --all-files --show-diff-on-failure"
 
 
 def _mutate_quality_waits_for_pre_commit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    pipeline["jobs"]["quality"]["needs"] = ["pre-commit"]
+    pipeline["jobs"]["quality"]["needs"] = ["fast-checks"]
 
 
 def _mutate_quality_missing_run_quality_if(
@@ -1112,19 +1267,21 @@ def _mutate_consumption_gated_on_test_matrix(
 def _mutate_fuzzing_missing_run_fuzzing_gate(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    pipeline["jobs"]["fuzzing"]["if"] = "needs.plan.outputs.matrix != '[]'"
+    pipeline["jobs"]["test-core"]["strategy"]["matrix"]["shard"] = [1]
 
 
 def _mutate_test_missing_skipped_build_allowance(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    pipeline["jobs"]["test"]["if"] = "needs.plan.outputs.matrix != '[]'"
+    pipeline["jobs"]["test-plugins"]["if"] = "needs.plan.outputs.matrix != '[]'"
 
 
 def _mutate_core_sinks_ignore_glob(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    run_step = next(s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests")
+    run_step = next(
+        s for s in pipeline["jobs"]["test-plugins"]["steps"] if s.get("name") == "Run Tests"
+    )
     run_step["run"] = run_step["run"] + " --ignore-glob=*sinks*"
 
 
@@ -1169,14 +1326,18 @@ def _mutate_plan_missing_run_docs_output(
 
 
 def _mutate_test_hatch_run(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
-    run_step = next(s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests")
+    run_step = next(
+        s for s in pipeline["jobs"]["test-plugins"]["steps"] if s.get("name") == "Run Tests"
+    )
     run_step["run"] = "hatch run test"
 
 
 def _mutate_test_exit_code_5_bypass(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    run_step = next(s for s in pipeline["jobs"]["test"]["steps"] if s.get("name") == "Run Tests")
+    run_step = next(
+        s for s in pipeline["jobs"]["test-plugins"]["steps"] if s.get("name") == "Run Tests"
+    )
     run_step["run"] += '\n|| { RET=$?; if [ $RET -eq 5 ]; then exit 0; fi; exit $RET; }'
 
 
@@ -1381,17 +1542,17 @@ def _mutate_lint_shared_mypy_cache(
 def _mutate_missing_job_timeout(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    pipeline["jobs"]["test"].pop("timeout-minutes", None)
+    pipeline["jobs"]["test-core"].pop("timeout-minutes", None)
 
 
 def _mutate_zero_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
-    pipeline["jobs"]["fuzzing"]["timeout-minutes"] = 0
+    pipeline["jobs"]["fast-checks"]["timeout-minutes"] = 0
 
 
 def _mutate_excessive_job_timeout(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    pipeline["jobs"]["test"]["timeout-minutes"] = 61
+    pipeline["jobs"]["test-core"]["timeout-minutes"] = 61
 
 
 def _mutate_string_job_timeout(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1625,8 +1786,8 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                 )
         else:
             _assert_job_timeout_minutes(ctx, job, min_minutes=1, max_minutes=60)
-        if wf_name == "main.yml" and job_id == "scorecard":
-            assert job.get("if") == "github.event_name != 'pull_request'"
+        if wf_name == "main-assurance.yml" and job_id == "scorecard":
+            assert "pull_request" not in triggers
         job_if = " ".join(str(job.get("if", "")).split())
         if "always()" in job_if:
             assert "!cancelled()" in job_if, (
@@ -1662,7 +1823,27 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                     assert ".venv" not in cache_path, (
                         f"{step_label} must not archive .venv in cache path: {cache_path!r}"
                     )
-                    if "~/.cache/uv" in cache_path:
+                    if cache_path == "~/.cache/uvx-tools":
+                        key = str(step["with"]["key"])
+                        assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
+                        assert key.startswith("uvx-tools-${{ runner.os }}-py"), (
+                            f"{step_label} unexpected uvx-tools cache key prefix: {key}"
+                        )
+                        assert key.endswith("-${{ hashFiles('pyproject.toml') }}"), (
+                            f"{step_label} unexpected uvx-tools cache key suffix: {key}"
+                        )
+                        if uses.startswith("actions/cache/save@"):
+                            assert step_idx > 0, (
+                                f"{step_label} must be preceded by uv cache prune --ci"
+                            )
+                            prev_step = steps[step_idx - 1]
+                            assert "uv cache prune --ci" in str(prev_step.get("run", "")), (
+                                f"{step_label} must run uv cache prune --ci immediately before save"
+                            )
+                            assert prev_step.get("if") == step.get("if"), (
+                                f"{step_label} prune step must share the same if guard as save"
+                            )
+                    elif "~/.cache/uv" in cache_path:
                         assert cache_path == "~/.cache/uv", (
                             f"{step_label} must cache only ~/.cache/uv: {cache_path!r}"
                         )
@@ -1687,7 +1868,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                             )
                 if uses.startswith("actions/cache/save@"):
                     cond = str(step.get("if", ""))
-                    if wf_name == "fuzzing-deep.yml":
+                    if wf_name == "main-assurance.yml" and job_id == "deep-fuzzing":
                         assert "pull_request" not in triggers, (
                             f"{step_label} workflow must not run on pull_request"
                         )
@@ -1711,7 +1892,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
 
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 8
+    assert len(workflow_paths) == 6
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -1733,11 +1914,11 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 28
+    assert total_jobs == 36
 
-    main_wf = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
-    perf_wf = yaml.safe_load(
-        (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
+    ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    assurance_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
     )
 
     assert SETUP_WORKSPACE_ACTION_PATH.is_file()
@@ -1797,27 +1978,38 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 18
+    assert setup_job_count == 25
 
-    pre_commit_steps = main_wf["jobs"]["pre-commit"]["steps"]
-    pre_commit_setup = next(s for s in pre_commit_steps if s.get("uses") == SETUP_WORKSPACE_USES)
-    assert pre_commit_setup.get("with", {}).get("sync") == "false"
-    assert pre_commit_setup.get("with", {}).get("save-cache") is None
+    # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
+    ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]
+    ci_quality_setup = next(s for s in ci_quality_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert ci_quality_setup.get("with", {}).get("restore-uvx-tools-cache") == "true"
 
-    quality_steps = main_wf["jobs"]["quality"]["steps"]
-    quality_setup = next(s for s in quality_steps if s.get("uses") == SETUP_WORKSPACE_USES)
-    quality_save_cond = " ".join(str(quality_setup.get("with", {}).get("save-cache", "")).split())
+    assurance_quality_steps = assurance_wf["jobs"]["quality"]["steps"]
+    assurance_quality_setup = next(
+        s for s in assurance_quality_steps if s.get("uses") == SETUP_WORKSPACE_USES
+    )
+    assert assurance_quality_setup.get("with", {}).get("restore-uvx-tools-cache") == "true"
+    quality_save_cond = " ".join(
+        str(assurance_quality_setup.get("with", {}).get("save-cache", "")).split()
+    )
     assert "github.event_name == 'push'" in quality_save_cond
     assert "github.ref == 'refs/heads/main'" in quality_save_cond
-    quality_step_names = [s.get("name", "") for s in quality_steps]
+    quality_step_names = [s.get("name", "") for s in assurance_quality_steps]
     assert quality_step_names.index("Restore Mypy Cache") < quality_step_names.index(
         "Run Workspace Quality & Security Gates"
     )
     assert quality_step_names.index(
         "Run Workspace Quality & Security Gates"
+    ) < quality_step_names.index("Prune uvx Tools Cache")
+    assert quality_step_names.index("Prune uvx Tools Cache") < quality_step_names.index(
+        "Save uvx Tools Cache"
+    )
+    assert quality_step_names.index(
+        "Run Workspace Quality & Security Gates"
     ) < quality_step_names.index("Save Mypy Cache")
-    mypy_restore = next(s for s in quality_steps if s.get("name") == "Restore Mypy Cache")
-    mypy_save = next(s for s in quality_steps if s.get("name") == "Save Mypy Cache")
+    mypy_restore = next(s for s in assurance_quality_steps if s.get("name") == "Restore Mypy Cache")
+    mypy_save = next(s for s in assurance_quality_steps if s.get("name") == "Save Mypy Cache")
     expected_mypy_key = "mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
     assert mypy_restore["with"]["path"] == ".mypy_cache"
     assert mypy_restore["with"]["key"] == expected_mypy_key
@@ -1825,7 +2017,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert mypy_save["with"]["key"] == expected_mypy_key
     assert f"steps.{mypy_restore['id']}.outputs.cache-hit != 'true'" in str(mypy_save.get("if", ""))
 
-    test_steps = main_wf["jobs"]["test"]["steps"]
+    test_steps = assurance_wf["jobs"]["test"]["steps"]
     test_setup = next(s for s in test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
     test_save_cond = " ".join(str(test_setup.get("with", {}).get("save-cache", "")).split())
     assert "matrix.package == fromJSON(needs.plan.outputs.matrix)[0]" in test_save_cond
@@ -1836,15 +2028,10 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert not any(
         s.get("uses", "").startswith("actions/cache/save@")
         and s.get("with", {}).get("path") == "~/.cache/uv"
-        for s in main_wf["jobs"]["fuzzing"]["steps"]
-    )
-    assert not any(
-        s.get("uses", "").startswith("actions/cache/save@")
-        and s.get("with", {}).get("path") == "~/.cache/uv"
-        for s in perf_wf["jobs"]["benchmark"]["steps"]
+        for s in ci_wf["jobs"]["fast-checks"]["steps"]
     )
 
-    docs_steps = main_wf["jobs"]["docs"]["steps"]
+    docs_steps = assurance_wf["jobs"]["docs"]["steps"]
     docs_runs = "\n".join(s.get("run", "") for s in docs_steps if "run" in s)
     assert docs_runs.count('"playwright==') >= 4
     assert "--with playwright " not in docs_runs
@@ -1879,7 +2066,10 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert f"steps.{pw_restore['id']}.outputs.cache-hit != 'true'" in str(pw_save.get("if", ""))
 
     quality_runs = "\n".join(
-        s.get("run", "") for s in main_wf["jobs"]["quality"]["steps"] if "run" in s
+        s.get("run", "") for s in ci_wf["jobs"]["quality"]["steps"] if "run" in s
+    )
+    assurance_quality_runs = "\n".join(
+        s.get("run", "") for s in assurance_wf["jobs"]["quality"]["steps"] if "run" in s
     )
     release_wf = yaml.safe_load(
         (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -1888,9 +2078,11 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         s.get("run", "") for s in release_wf["jobs"]["verify-quality"]["steps"] if "run" in s
     )
     assert "python scripts/run_quality_gates.py" in quality_runs
+    assert "python scripts/run_quality_gates.py" in assurance_quality_runs
     assert "python scripts/run_quality_gates.py --with-pre-commit" in release_quality_runs
     for job_label, run_script in (
-        ("main.yml:quality", quality_runs),
+        ("ci.yml:quality", quality_runs),
+        ("main-assurance.yml:quality", assurance_quality_runs),
         ("release.yml:verify-quality", release_quality_runs),
     ):
         for duplicated_pin in ('"pip-audit==', '"semgrep==', '"vulture==', '"pylint=='):
@@ -1922,7 +2114,7 @@ def test_workflow_contract_rejects_invalid_job_timeouts_across_workflows(bad_tim
     reason="Bash and jq are needed to verify plan and ci-gate scripts",
 )
 def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -> None:
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     set_matrix_step = next(
         s for s in pipeline["jobs"]["plan"]["steps"] if s.get("id") == "set-matrix"
     )
@@ -1930,46 +2122,84 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
         '["core","plugins-sinks","plugins-tui","plugins-workflows","providers-airflow"]'
     )
     for (
+        event_name,
         changed_csv,
         renamed_csv,
         expected_quality,
         expected_docs,
         expected_build,
         expected_test,
+        expected_supported_python,
     ) in (
-        ("docs/index.rst,AGENTS.md", None, "false", "true", "[]", "[]"),
-        ("AGENTS.md", "", "false", "false", "[]", "[]"),
-        ("examples/demo.py", "", "true", "false", "[]", "[]"),
+        ("pull_request", "docs/index.rst,AGENTS.md", None, "false", "true", "[]", "[]", "false"),
+        ("pull_request", "AGENTS.md", "", "false", "false", "[]", "[]", "false"),
+        ("pull_request", "examples/demo.py", "", "true", "false", "[]", "[]", "false"),
         (
+            "pull_request",
             "tests/unit/test_export_sinks_and_schema_caches.py",
             "",
             "true",
             "false",
             "[]",
             '["core"]',
+            "false",
         ),
         (
+            "merge_group",
+            "tests/unit/test_export_sinks_and_schema_caches.py",
+            "",
+            "true",
+            "false",
+            "[]",
+            '["core"]',
+            "true",
+        ),
+        (
+            "pull_request",
             "packages/core/src/imednet/deleted_module.py,docs/index.rst",
             "",
             "true",
             "true",
             '["core"]',
             all_packages_json,
+            "true",
         ),
         (
+            "pull_request",
             "docs/foo.md",
             "packages/core/src/imednet/foo.py,docs/foo.md",
             "true",
             "true",
             '["core"]',
             all_packages_json,
+            "true",
         ),
-        ("", "", "true", "true", all_packages_json, all_packages_json),
+        (
+            "pull_request",
+            "pyproject.toml",
+            "",
+            "true",
+            "true",
+            all_packages_json,
+            all_packages_json,
+            "true",
+        ),
+        (
+            "merge_group",
+            "",
+            "",
+            "true",
+            "true",
+            all_packages_json,
+            all_packages_json,
+            "true",
+        ),
     ):
         out_file = tmp_path / "github_output.txt"
         out_file.write_text("", encoding="utf-8")
         env = {
             **os.environ,
+            "EVENT_NAME": event_name,
             "ALL_CHANGED_FILES": changed_csv,
             "GITHUB_OUTPUT": str(out_file),
         }
@@ -1992,6 +2222,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
         assert outputs["run_docs"] == expected_docs
         assert outputs["build_matrix"] == expected_build
         assert outputs["matrix"] == expected_test
+        assert outputs["run_supported_python"] == expected_supported_python
 
     ci_gate_if = " ".join(str(pipeline["jobs"]["ci-gate"].get("if", "")).split())
 
@@ -2007,36 +2238,209 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
     assert _eval_ci_gate_if(ci_gate_if, workflow_cancelled=False) is True
 
     gate_script = pipeline["jobs"]["ci-gate"]["steps"][0]["run"]
-    for needs_payload, expected_rc in (
+    for gate_env, needs_payload, expected_rc in (
+        # Docs-only PR: skips tests, build, and supported-python -> passes
         (
-            '{"plan":{"result":"success"},"pre-commit":{"result":"success"},'
-            '"quality":{"result":"skipped"},"build":{"result":"skipped"},'
-            '"test":{"result":"skipped"},"docs":{"result":"success"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "true",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
         ),
+        # Test-only PR: runs 3.12 tests + quality, skips build & supported-python -> passes
         (
-            '{"plan":{"result":"success"},"pre-commit":{"result":"success"},'
-            '"quality":{"result":"success"},"build":{"result":"skipped"},'
-            '"test":{"result":"success"},"docs":{"result":"skipped"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
             0,
         ),
+        # Package change PR: supported-python succeeds -> passes
         (
-            '{"plan":{"result":"success"},"build":{"result":"failure"},"test":{"result":"skipped"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"success"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
+            0,
+        ),
+        # Package change PR: supported-python fails -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-supported-python":{"result":"failure"}}',
             1,
         ),
+        # Package change PR: supported-python unexpectedly skipped -> blocks
         (
-            '{"plan":{"result":"success"},"quality":{"result":"cancelled"}}',
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-supported-python":{"result":"skipped"}}',
+            1,
+        ),
+        # Package change PR: supported-python missing from needs -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"build":{"result":"success"}}',
+            1,
+        ),
+        # Merge-group run: semantic-pr-title skipped is allowed; supported-python succeeds -> passes
+        (
+            {
+                "EVENT_NAME": "merge_group",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": '["core"]',
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"build":{"result":"success"},'
+            '"test-core-supported-python":{"result":"success"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Merge-group run: core supported-python skipped or missing -> blocks
+        (
+            {
+                "EVENT_NAME": "merge_group",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-core-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Any cancelled job -> blocks
+        (
+            {
+                "EVENT_NAME": "merge_group",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"cancelled"},"docs":{"result":"success"}}',
             1,
         ),
     ):
         res = subprocess.run(
             [shutil.which("bash"), "-euo", "pipefail", "-c", gate_script],
-            env={**os.environ, "NEEDS_JSON": needs_payload},
+            env={**os.environ, **gate_env, "NEEDS_JSON": needs_payload},
             check=False,
             capture_output=True,
             text=True,
         )
-        assert res.returncode == expected_rc
+        assert res.returncode == expected_rc, f"stderr={res.stderr!r} stdout={res.stdout!r}"
 
 
 def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:
@@ -2061,7 +2465,7 @@ def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:
         for key in ("interval", "timeout", "retries", "start_period"):
             assert key in healthcheck, f"{service_name} healthcheck missing {key}"
 
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text(encoding="utf-8"))
+    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     sandbox_steps = pipeline["jobs"]["integration-sandbox"]["steps"]
     sandbox_step = next(
         s for s in sandbox_steps if s.get("name") == "Run Hermetic Integration Sandbox"
@@ -2099,6 +2503,10 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
     assert BUILD_CONSTRAINTS_PATH == ROOT / "build-constraints.txt"
     assert BUILD_CONSTRAINTS_PATH.read_text(encoding="utf-8").strip() == "hatchling==1.33.0"
 
-    for workflow_rel in (".github/workflows/main.yml", ".github/workflows/release.yml"):
+    for workflow_rel in (
+        ".github/workflows/ci.yml",
+        ".github/workflows/main-assurance.yml",
+        ".github/workflows/release.yml",
+    ):
         workflow_text = (ROOT / workflow_rel).read_text(encoding="utf-8")
         assert "--build-constraints ../../build-constraints.txt" in workflow_text

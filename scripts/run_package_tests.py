@@ -36,15 +36,40 @@ def has_built_wheels(wheel_dir: Path) -> bool:
     return wheel_dir.is_dir() and any(wheel_dir.glob("*.whl"))
 
 
+def select_shard_tests(
+    tests: Sequence[str],
+    *,
+    shard_index: int,
+    shard_total: int,
+) -> list[str]:
+    """Return the deterministic 1-based shard slice of ``tests`` using round-robin striping."""
+    if shard_total < 1:
+        raise ValueError(f"--shard-total must be >= 1, got {shard_total}")
+    if shard_index < 1 or shard_index > shard_total:
+        raise ValueError(f"--shard-index must be between 1 and {shard_total}, got {shard_index}")
+    return [test for idx, test in enumerate(tests) if idx % shard_total == shard_index - 1]
+
+
 def build_pytest_command(
     package: str,
     *,
     cwd: Path,
     cov_fail_under: int = 90,
+    shard_index: int | None = None,
+    shard_total: int | None = None,
+    selected_tests: Sequence[str] | None = None,
 ) -> list[str]:
     """Build the canonical AST-routed pytest command for ``package``."""
     cov_target = PACKAGE_COVERAGE_TARGETS[package]
-    selected_tests = select_package_tests(package, repo_root=cwd)
+    tests = (
+        list(selected_tests)
+        if selected_tests is not None
+        else select_package_tests(package, repo_root=cwd)
+    )
+    if shard_index is not None or shard_total is not None:
+        if shard_index is None or shard_total is None:
+            raise ValueError("--shard-index and --shard-total must be provided together.")
+        tests = select_shard_tests(tests, shard_index=shard_index, shard_total=shard_total)
     return [
         *resolve_pytest_command(cwd),
         "-q",
@@ -54,7 +79,7 @@ def build_pytest_command(
         "-m",
         "not live",
         "--ignore=tests/live/",
-        *selected_tests,
+        *tests,
     ]
 
 
@@ -93,6 +118,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=90,
         help="Minimum line coverage percentage required for the package (default: 90).",
     )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="1-based shard index when partitioning package tests across parallel CI jobs.",
+    )
+    parser.add_argument(
+        "--shard-total",
+        type=int,
+        default=None,
+        help="Total number of shards when partitioning package tests across parallel CI jobs.",
+    )
     return parser
 
 
@@ -118,6 +155,13 @@ def main(
         )
         return 1
 
+    if (args.shard_index is None) != (args.shard_total is None):
+        print(
+            "Both --shard-index and --shard-total must be specified together.",
+            file=sys.stderr,
+        )
+        return 1
+
     wheel_dir = args.wheel_dir if args.wheel_dir.is_absolute() else work_dir / args.wheel_dir
     wheels_present = has_built_wheels(wheel_dir)
     if args.require_wheels and not wheels_present:
@@ -126,7 +170,31 @@ def main(
     if wheels_present:
         env["IMEDNET_TEST_WHEELS"] = "1"
 
-    cmd = build_pytest_command(package, cwd=work_dir, cov_fail_under=args.cov_fail_under)
+    selected_tests = select_package_tests(package, repo_root=work_dir)
+    if args.shard_index is not None and args.shard_total is not None:
+        try:
+            selected_tests = select_shard_tests(
+                selected_tests,
+                shard_index=args.shard_index,
+                shard_total=args.shard_total,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if not selected_tests:
+            print(
+                f"Shard {args.shard_index}/{args.shard_total} for {package!r} "
+                "has no assigned test files; skipping pytest.",
+                flush=True,
+            )
+            return 0
+
+    cmd = build_pytest_command(
+        package,
+        cwd=work_dir,
+        cov_fail_under=args.cov_fail_under,
+        selected_tests=selected_tests,
+    )
     return execute(cmd, work_dir, env)
 
 

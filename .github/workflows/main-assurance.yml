@@ -1,86 +1,35 @@
-name: Pipeline
+name: Main Assurance
 
 on:
   push:
     branches: [main]
-  pull_request: {}
-  workflow_dispatch: {}
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      capture_assets:
+        description: "Regenerate README visual assets using scripts/capture_readme_assets.py"
+        type: boolean
+        required: false
+        default: false
+      run_deep_fuzzing:
+        description: "Run 1,000,000-iteration deep coverage-guided fuzzing"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions: {}
 
 jobs:
   # ------------------------------------------------------------------
-  # JOB 0: PR TITLE LINT (Pull requests only)
-  # ------------------------------------------------------------------
-  semantic-pr-title:
-    name: Semantic PR Title
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read # Required to inspect PR title metadata via the GitHub API
-    steps:
-      - name: Validate PR title
-        if: "!contains(github.event.pull_request.user.login, '[bot]')"
-        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            feat
-            fix
-            chore
-            docs
-            ci
-            test
-            refactor
-            perf
-            revert
-
-  # ------------------------------------------------------------------
-  # JOB 0.2: PRE-COMMIT CHECK (Runs unconditionally)
-  # ------------------------------------------------------------------
-  pre-commit:
-    name: Pre-commit Quality Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Workspace
-        uses: ./.github/actions/setup-workspace
-        with:
-          python-version: "3.12"
-          sync: "false"
-      - name: Restore pre-commit environments
-        id: cache-pre-commit
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
-          restore-keys: |
-            pre-commit-${{ runner.os }}-
-      - name: Run pre-commit hooks
-        run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
-      - name: Save pre-commit environments
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-pre-commit.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
-
-  # ------------------------------------------------------------------
-  # JOB 0.5: DETECT CHANGES & PLAN
+  # JOB 0: PLAN MAIN ASSURANCE
   # ------------------------------------------------------------------
   plan:
-    name: Plan CI Execution
+    name: Plan Main Assurance
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -118,6 +67,7 @@ jobs:
 
       - name: Get changed files
         id: changed-files
+        if: github.event_name == 'push'
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
         with:
           separator: ","
@@ -125,53 +75,140 @@ jobs:
       - name: Determine Impacted Packages
         id: set-matrix
         env:
+          EVENT_NAME: ${{ github.event_name }}
           ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
           ALL_OLD_NEW_RENAMED_FILES: ${{ steps.changed-files.outputs.all_old_new_renamed_files }}
         run: |
-          PLAN=$(printf '%s\n%s\n' "${ALL_CHANGED_FILES:-}" "${ALL_OLD_NEW_RENAMED_FILES:-}" | tr ',' '\n' | python3 scripts/ci_plan.py)
-          echo "Impacted packages: $PLAN"
+          if [ "$EVENT_NAME" = "push" ]; then
+            PLAN=$(printf '%s\n%s\n' "${ALL_CHANGED_FILES:-}" "${ALL_OLD_NEW_RENAMED_FILES:-}" | tr ',' '\n' | python3 scripts/ci_plan.py)
+          else
+            PLAN=$(printf '' | python3 scripts/ci_plan.py)
+          fi
+          echo "Main Assurance plan: $PLAN"
           echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
           echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
           echo "run_docs=$(echo "$PLAN" | jq -r '.docs')" >> "$GITHUB_OUTPUT"
 
-  scorecard:
-    name: OpenSSF Scorecard
-    if: github.event_name != 'pull_request'
+  # ------------------------------------------------------------------
+  # JOB 1: FAST CHECKS & CACHE WARMUP
+  # ------------------------------------------------------------------
+  fast-checks:
+    name: Fast Checks
+    needs: [plan]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      security-events: write # Required to upload Scorecard SARIF results to code scanning
-      id-token: write # Required by ossf/scorecard-action for OIDC provenance when publishing on main
-      contents: read # Required to inspect repository contents
-      actions: read # Required to audit GitHub Actions workflow configurations
+      contents: read
     steps:
-      - name: "Checkout code"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: "Run analysis"
-        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
         with:
-          results_file: results.sarif
-          results_format: sarif
-          publish_results: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          python-version: "3.12"
 
-      - name: "Upload artifact"
+      - name: Restore pre-commit environments
+        id: cache-pre-commit
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            pre-commit-${{ runner.os }}-
+
+      - name: Run pre-commit hooks
+        run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
+
+      - name: Save pre-commit environments
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-pre-commit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Run README & Root Hygiene Checks
+        run: |
+          python scripts/lint_readme.py
+          python scripts/check_root_files.py
+
+      - name: Restore Fuzzing Corpus Cache
+        id: restore-fuzz-corpus
+        if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/verification/fuzz_corpus/
+          key: fuzz-corpus-${{ runner.os }}-sha256-restore-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-sha256-
+            fuzz-corpus-${{ runner.os }}-
+
+      - name: Run Coverage-Guided Fuzzing (25,000 iterations)
+        if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
+        env:
+          IMEDNET_FUZZ_RUNS: "25000"
+          IMEDNET_FUZZ_MAX_TOTAL_TIME: "600"
+          IMEDNET_FUZZ_UNIT_TIMEOUT: "10"
+        run: pytest tests/core/test_fuzz.py -m fuzzing -v
+
+      - name: Aggregate Fuzzing Verification Report
+        if: always() && (needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true')
+        run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track fuzzing
+
+      - name: Save Fuzzing Verification Artifact
+        if: always() && (needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: SARIF file
-          path: results.sarif
+          name: fuzzing-report
+          path: reports/verification/fuzzing_report.json
+          if-no-files-found: error
           retention-days: 5
 
-      - name: "Upload to code-scanning"
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - name: Upload Fuzzing Crash Artifacts
+        if: always() && hashFiles('.cache/verification/fuzz_artifacts/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          sarif_file: results.sarif
+          name: fuzzing-crash-artifacts
+          path: .cache/verification/fuzz_artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Save Fuzzing Corpus Cache
+        if: >-
+          always() &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          hashFiles('.cache/verification/fuzz_corpus/**') != '' &&
+          steps.restore-fuzz-corpus.outputs.cache-matched-key != format('fuzz-corpus-{0}-sha256-{1}', runner.os, hashFiles('.cache/verification/fuzz_corpus/**'))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/verification/fuzz_corpus/
+          key: fuzz-corpus-${{ runner.os }}-sha256-${{ hashFiles('.cache/verification/fuzz_corpus/**') }}
+
+      - name: Run Performance Benchmarks
+        if: needs.plan.outputs.run_quality == 'true'
+        env:
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: pytest tests/core/test_performance.py -m performance -v
+
+      - name: Aggregate Performance Verification Report
+        if: always() && needs.plan.outputs.run_quality == 'true'
+        run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track performance
+
+      - name: Save Performance Verification Artifact
+        if: always() && needs.plan.outputs.run_quality == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-report
+          path: reports/verification/performance_report.json
+          if-no-files-found: error
+          retention-days: 5
 
   # ------------------------------------------------------------------
-  # JOB 1: QUALITY GATE (Workspace Quality & Security)
+  # JOB 2: WORKSPACE QUALITY & SECURITY (Populates uvx-tools & mypy caches)
   # ------------------------------------------------------------------
   quality:
     name: Workspace Quality & Security
@@ -185,11 +222,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - name: Setup Workspace
+        id: setup-workspace
         uses: ./.github/actions/setup-workspace
         with:
           python-version: "3.12"
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          restore-uvx-tools-cache: "true"
 
       - name: Restore Mypy Cache
         id: cache-mypy
@@ -201,7 +241,20 @@ jobs:
             mypy-${{ runner.os }}-py3.12-
 
       - name: Run Workspace Quality & Security Gates
-        run: python scripts/run_quality_gates.py
+        run: |
+          export UV_CACHE_DIR="$HOME/.cache/uvx-tools"
+          python scripts/run_quality_gates.py
+
+      - name: Prune uvx Tools Cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-workspace.outputs.uvx-tools-cache-hit != 'true'
+        run: UV_CACHE_DIR="$HOME/.cache/uvx-tools" uv cache prune --ci
+
+      - name: Save uvx Tools Cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-workspace.outputs.uvx-tools-cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uvx-tools
+          key: uvx-tools-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml') }}
 
       - name: Save Mypy Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-mypy.outputs.cache-hit != 'true'
@@ -211,12 +264,12 @@ jobs:
           key: mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
   # ------------------------------------------------------------------
-  # JOB 2: BUILD ARTIFACT (Builds the library)
+  # JOB 3: BUILD DISTRIBUTION
   # ------------------------------------------------------------------
   build:
     name: Build Distribution
     needs: [plan]
-    if: needs.plan.outputs.build_matrix != '[]'
+    if: needs.plan.outputs.build_matrix != '[]' || github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -225,6 +278,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
@@ -301,7 +355,7 @@ jobs:
         run: python scripts/tighten_dependencies.py --restore
 
   # ------------------------------------------------------------------
-  # JOB 3: TEST MATRIX (Tests impacted packages)
+  # JOB 4: FULL CROSS-VERSION TEST MATRIX (Python 3.12, 3.13, 3.14)
   # ------------------------------------------------------------------
   test:
     name: Test ${{ matrix.package }} (Python ${{ matrix.python-version }})
@@ -325,6 +379,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
@@ -340,132 +395,35 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Install Built Wheels
+      - name: Install and Verify Built Wheels
         if: needs.plan.outputs.build_matrix != '[]'
+        env:
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+          PACKAGE: ${{ matrix.package }}
         run: |
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          if [ "${#wheels[@]}" -gt 0 ]; then
-            uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
-          fi
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$BUILD_MATRIX" \
+            --target-package "$PACKAGE"
+
+      - name: Verify Intentional Source-Mode Execution
+        if: needs.plan.outputs.build_matrix == '[]'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          echo "No workspace distributions in build_matrix (event=${EVENT_NAME}, package=${PACKAGE}); running intentional editable source-mode tests."
 
       - name: Run Tests
         env:
           PACKAGE: ${{ matrix.package }}
           IMEDNET_API_KEY: dummy  # pragma: allowlist secret
-          IMEDNET_SECURITY_KEY: dummy
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
           IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
         run: python scripts/run_package_tests.py "$PACKAGE"
 
   # ------------------------------------------------------------------
-  # JOB 3.5: INTEGRATION SANDBOX (Hermetic testing for localizable sinks)
-  # ------------------------------------------------------------------
-  integration-sandbox:
-    name: Hermetic Integration Sandbox
-    needs: [plan]
-    if: needs.plan.outputs.run_integration == 'true' && needs.plan.outputs.matrix != '[]'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Workspace
-        uses: ./.github/actions/setup-workspace
-        with:
-          python-version: "3.12"
-
-      - name: Run Hermetic Integration Sandbox
-        env:
-          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
-          IMEDNET_SECURITY_KEY: dummy
-        run: |
-          trap 'docker compose down -v' EXIT
-          echo "Starting ephemeral containerized databases..."
-          if ! docker compose up -d --wait --wait-timeout 120; then
-            echo "Containerized databases failed to become healthy:"
-            docker compose ps
-            docker compose logs
-            exit 1
-          fi
-          echo "Running integration tests..."
-          IMEDNET_TEST_CONTAINERS=1 pytest packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v
-
-  # ------------------------------------------------------------------
-  # JOB 3.6: SECURITY ROBUSTNESS (Fuzzing)
-  # ------------------------------------------------------------------
-  fuzzing:
-    name: Robustness Fuzzing
-    needs: [plan]
-    if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Workspace
-        uses: ./.github/actions/setup-workspace
-        with:
-          python-version: "3.12"
-
-      - name: Restore Fuzzing Corpus Cache
-        id: restore-fuzz-corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/verification/fuzz_corpus/
-          key: fuzz-corpus-${{ runner.os }}-sha256-restore-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            fuzz-corpus-${{ runner.os }}-sha256-
-            fuzz-corpus-${{ runner.os }}-
-
-      - name: Run Coverage-Guided Fuzzing (25,000 iterations)
-        env:
-          IMEDNET_FUZZ_RUNS: "25000"
-          IMEDNET_FUZZ_MAX_TOTAL_TIME: "600"
-          IMEDNET_FUZZ_UNIT_TIMEOUT: "10"
-        run: pytest tests/core/test_fuzz.py -m fuzzing -v
-
-      - name: Aggregate Verification Report
-        if: always()
-        run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track fuzzing
-
-      - name: Save Verification Artifact
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzzing-report
-          path: reports/verification/fuzzing_report.json
-          if-no-files-found: error
-
-      - name: Upload Fuzzing Crash Artifacts
-        if: always() && hashFiles('.cache/verification/fuzz_artifacts/**') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzzing-crash-artifacts
-          path: .cache/verification/fuzz_artifacts/
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Save Fuzzing Corpus Cache
-        if: >-
-          always() &&
-          github.event_name == 'push' &&
-          github.ref == 'refs/heads/main' &&
-          hashFiles('.cache/verification/fuzz_corpus/**') != '' &&
-          steps.restore-fuzz-corpus.outputs.cache-matched-key != format('fuzz-corpus-{0}-sha256-{1}', runner.os, hashFiles('.cache/verification/fuzz_corpus/**'))
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/verification/fuzz_corpus/
-          key: fuzz-corpus-${{ runner.os }}-sha256-${{ hashFiles('.cache/verification/fuzz_corpus/**') }}
-
-  # ------------------------------------------------------------------
-  # JOB 3.8: VALIDATE PACKAGE CONSUMPTION
+  # JOB 5: VALIDATE PACKAGE CONSUMPTION
   # ------------------------------------------------------------------
   validate-package-consumption:
     name: Validate Package Consumption
@@ -481,6 +439,7 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
+
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
@@ -498,12 +457,119 @@ jobs:
         run: python scripts/validate_package_consumption.py --wheel-dir dist
 
   # ------------------------------------------------------------------
-  # JOB 4: DOCS (Build & Prepare for Deploy)
+  # JOB 6: OPENSSF SCORECARD
+  # ------------------------------------------------------------------
+  scorecard:
+    name: OpenSSF Scorecard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      security-events: write # Required to upload Scorecard SARIF results to code scanning
+      id-token: write # Required by ossf/scorecard-action for OIDC provenance when publishing on main
+      contents: read # Required to inspect repository contents
+      actions: read # Required to audit GitHub Actions workflow configurations
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Run analysis"
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: "Upload artifact"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SARIF file
+          path: results.sarif
+          retention-days: 5
+
+      - name: "Upload to code-scanning"
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: results.sarif
+
+  # ------------------------------------------------------------------
+  # JOB 7: DEEP FUZZING (Nightly schedule or manual dispatch)
+  # ------------------------------------------------------------------
+  deep-fuzzing:
+    name: Run Deep Coverage-Guided Fuzzing (1,000,000 iterations)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_deep_fuzzing == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Restore Fuzzing Corpus Cache
+        id: restore-fuzz-corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/verification/fuzz_corpus/
+          key: fuzz-corpus-${{ runner.os }}-sha256-restore-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-sha256-
+            fuzz-corpus-${{ runner.os }}-
+
+      - name: Run Coverage-Guided Fuzzing (1,000,000 iterations)
+        env:
+          IMEDNET_FUZZ_RUNS: "1000000"
+          IMEDNET_FUZZ_MAX_TOTAL_TIME: "2100"
+          IMEDNET_FUZZ_UNIT_TIMEOUT: "10"
+        run: pytest tests/core/test_fuzz.py -m fuzzing -v
+
+      - name: Aggregate Verification Report
+        if: always()
+        run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track fuzzing
+
+      - name: Save Verification Artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deep-fuzzing-report
+          path: reports/verification/fuzzing_report.json
+          if-no-files-found: error
+
+      - name: Upload Fuzzing Crash Artifacts
+        if: always() && hashFiles('.cache/verification/fuzz_artifacts/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deep-fuzzing-crash-artifacts
+          path: .cache/verification/fuzz_artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Save Fuzzing Corpus Cache
+        if: >-
+          always() &&
+          hashFiles('.cache/verification/fuzz_corpus/**') != '' &&
+          steps.restore-fuzz-corpus.outputs.cache-matched-key != format('fuzz-corpus-{0}-sha256-{1}', runner.os, hashFiles('.cache/verification/fuzz_corpus/**'))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/verification/fuzz_corpus/
+          key: fuzz-corpus-${{ runner.os }}-sha256-${{ hashFiles('.cache/verification/fuzz_corpus/**') }}
+
+  # ------------------------------------------------------------------
+  # JOB 8: BUILD DOCUMENTATION (Only when docs/examples/packages change)
   # ------------------------------------------------------------------
   docs:
     name: Build Documentation
     needs: [plan]
-    if: needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'
+    if: needs.plan.outputs.run_docs == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -513,6 +579,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
@@ -529,14 +596,7 @@ jobs:
             mypy-docs-${{ runner.os }}-py3.12-
 
       - name: Build and Validate Documentation
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            uv run --group docs python scripts/build_docs.py --skip-linkcheck --mypy-cache-dir .mypy_cache/docs
-          else
-            uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
-          fi
+        run: uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
 
       - name: Save Docs Mypy Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-docs-mypy.outputs.cache-hit != 'true'
@@ -599,14 +659,6 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Documentation Preview Artifact
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: docs-html-preview
-          path: docs/_build/html
-          retention-days: 5
-
       - name: Upload Pages Artifact
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -614,50 +666,19 @@ jobs:
           path: docs/_build/html
 
   # ------------------------------------------------------------------
-  # JOB 4.5: CI GATE (Unconditional Required Status Summary)
-  # ------------------------------------------------------------------
-  ci-gate:
-    name: CI Gate
-    needs:
-      - plan
-      - pre-commit
-      - quality
-      - build
-      - test
-      - integration-sandbox
-      - fuzzing
-      - validate-package-consumption
-      - docs
-    if: always() && !cancelled()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Verify Upstream Job Results
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
-            echo "One or more upstream CI jobs failed or were cancelled." >&2
-            exit 1
-          fi
-
-  # ------------------------------------------------------------------
-  # JOB 5: DEPLOY DOCS (Only on main push or manual dispatch)
+  # JOB 9: DEPLOY DOCS TO GITHUB PAGES
   # ------------------------------------------------------------------
   deploy-docs:
     name: Deploy to GH Pages
-    needs: [plan, pre-commit, quality, build, test, docs, ci-gate]
+    needs: [plan, fast-checks, quality, build, test, docs]
     concurrency:
       group: pages
       cancel-in-progress: false
-    # Only deploy docs if upstream checks succeed without failure or cancellation on main
     if: >-
       always() &&
       !cancelled() &&
       needs.docs.result == 'success' &&
-      needs.pre-commit.result == 'success' &&
+      needs.fast-checks.result == 'success' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
       github.ref == 'refs/heads/main' &&
@@ -673,3 +694,40 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # ------------------------------------------------------------------
+  # JOB 10: MANUAL README VISUAL ASSET REFRESH
+  # ------------------------------------------------------------------
+  capture-assets:
+    name: Refresh README Visual Assets
+    if: github.event_name == 'workflow_dispatch' && inputs.capture_assets == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+
+      - name: Install Playwright Chromium
+        run: uv run --no-project --with "playwright==1.65.2" playwright install chromium
+
+      - name: Capture README visual assets
+        run: |
+          uv run --group docs python scripts/capture_readme_assets.py --skip-web
+          uv run --no-project --with "playwright==1.65.2" python scripts/capture_readme_assets.py --skip-tui
+
+      - name: Upload refreshed assets artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: readme-assets
+          path: docs/assets/
+          retention-days: 7

@@ -518,7 +518,8 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
         "scripts/verify_pyodide_tutorials.py",
         "pyproject.toml",
         "uv.lock",
-        ".github/workflows/main.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/main-assurance.yml",
         "packages/core/src/imednet/client.py",
         "packages/plugins-tui/src/imednet_tui/app.py",
     ):
