@@ -17,7 +17,6 @@ from imednet.core.context import sdk_governance_context
 from imednet.datadict.cdisc_builders import (
     _coerce_dataset_json_cell,
     _try_coerce_dataset_json_cell,
-    build_datadict_from_sdk_metadata,
     build_dataset_json_bundle,
     build_odm_archive,
     load_dataset_json,
@@ -419,54 +418,10 @@ class _OdmArchiveSink(ExportSink):
             else []
         )
 
-        if self._form_whitelist is not None:
-            allowed_fids = set(self._form_whitelist)
-            forms = [
-                f
-                for f in forms
-                if (
-                    f.get("formId") or f.get("form_id")
-                    if isinstance(f, Mapping)
-                    else getattr(f, "form_id", None)
-                )
-                in allowed_fids
-            ]
-            variables = [
-                v
-                for v in variables
-                if (
-                    v.get("formId") or v.get("form_id")
-                    if isinstance(v, Mapping)
-                    else getattr(v, "form_id", None)
-                )
-                in allowed_fids
-            ]
-        if self._variable_whitelist is not None:
-            allowed_vnames = self._variable_whitelist
-            variables = [
-                v
-                for v in variables
-                if str(
-                    (
-                        v.get("variableName") or v.get("variable_name")
-                        if isinstance(v, Mapping)
-                        else getattr(v, "variable_name", "")
-                    )
-                    or ""
-                )
-                in allowed_vnames
-            ]
-
         with sdk_governance_context(self._sdk):
-            dd = self._data_dictionary or build_datadict_from_sdk_metadata(
-                self._study_key,
-                forms=forms,
-                variables=variables,
-                intervals=intervals,
-            )
             delta_archive = build_odm_archive(
                 self._study_key,
-                data_dictionary=dd,
+                data_dictionary=self._data_dictionary,
                 forms=forms,
                 variables=variables,
                 intervals=intervals,
@@ -478,6 +433,8 @@ class _OdmArchiveSink(ExportSink):
                 sites=sites,
                 users=users,
                 reference_data=self._reference_data,
+                form_whitelist=self._form_whitelist,
+                variable_whitelist=self._variable_whitelist,
                 metadata_version_oid=self._metadata_version_oid,
                 file_oid=self._file_oid or prior_file_oid,
                 creation_datetime=self._creation_datetime or prior_creation_dt,

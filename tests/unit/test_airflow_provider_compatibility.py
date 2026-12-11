@@ -556,6 +556,7 @@ def test_real_airflow_providers_manager_validates_schema_and_masks_ui_secrets(
     managed_sdk,
 ):
     """Verify provider_info.schema.json validation, UI password widgets, and extra__imednet__* resolution."""
+    import gc
     import warnings
     from pathlib import Path
 
@@ -567,6 +568,7 @@ def test_real_airflow_providers_manager_validates_schema_and_masks_ui_secrets(
     from airflow.sdk.definitions.connection import Connection as SdkConnection
 
     import apache_airflow_providers_imednet as provider_pkg
+    import imednet as imednet_pkg
     from apache_airflow_providers_imednet.sensors import ImednetJobSensor
 
     hook_cls = real_airflow["ImednetHook"]
@@ -583,6 +585,22 @@ def test_real_airflow_providers_manager_validates_schema_and_masks_ui_secrets(
     assert ui_behaviour["relabeling"]["login"] == "API Key"
     assert ui_behaviour["relabeling"]["password"] == "Security Key"  # pragma: allowlist secret
 
+    provider_roots = tuple(
+        Path(pkg.__file__).resolve().parent
+        for pkg in (provider_pkg, imednet_pkg)
+        if getattr(pkg, "__file__", None)
+    )
+
+    def _is_imednet_module_path(filename: str) -> bool:
+        if not filename:
+            return False
+        try:
+            resolved = Path(filename).resolve()
+        except OSError:
+            return False
+        return any(resolved.is_relative_to(root) for root in provider_roots)
+
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         pm = ProvidersManager()
@@ -598,9 +616,15 @@ def test_real_airflow_providers_manager_validates_schema_and_masks_ui_secrets(
             "extra",
         ]
         provider_warnings = [
-            w for w in caught if "imednet" in str(w.message).lower() or "imednet" in str(w.filename)
+            w
+            for w in caught
+            if "imednet" in str(w.message).lower() or _is_imednet_module_path(str(w.filename))
         ]
-        assert provider_warnings == []
+        formatted_warnings = [
+            f"{w.category.__name__}: {w.message} ({w.filename}:{w.lineno})"
+            for w in provider_warnings
+        ]
+        assert formatted_warnings == []
 
     ui_conn = SdkConnection(
         conn_id="imednet_ui_conn",

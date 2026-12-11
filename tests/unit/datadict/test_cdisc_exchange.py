@@ -3520,3 +3520,324 @@ def test_dataset_json_sdtm_form_scoped_variable_labels_and_enrichment_phi_maskin
     serialized = to_dataset_json(dm_env) + to_dataset_json(ex_env)
     for leak in ("Alice Smith", "alice@example.org", "mapped@example.org", "1985-03-15"):
         assert leak not in serialized
+
+
+def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_load(
+    tmp_path: Path,
+) -> None:
+    """Direct build_odm_archive scopes caller DataDictionary, clinical entities, and AdminData."""
+    from imednet.datadict.models import ItemGroup
+
+    dm_age = DictVar(variableName="AGE", variableType="Integer", label="Age", sequence=1)
+    dm_excluded = DictVar(
+        variableName="EXCLUDED_VAR", variableType="Text", label="Excluded", sequence=2
+    )
+    ae_term = DictVar(variableName="AETERM", variableType="Text", label="AE Term", sequence=1)
+    dd = DataDictionary(
+        metadata=Metadata(
+            extraAttributes={
+                "studyName": "Whitelist Direct Study",
+                "visits": [
+                    {
+                        "oid": "SE.SCREENING",
+                        "name": "Screening",
+                        "repeating": "Yes",
+                        "type": "Scheduled",
+                        "forms": [
+                            {"formOid": "DM", "orderNumber": 1, "mandatory": "No"},
+                            {"formOid": "AE", "orderNumber": 2, "mandatory": "No"},
+                        ],
+                    }
+                ],
+            },
+        ),
+        forms=[
+            DictForm(
+                formId=1,
+                formKey="DM",
+                formName="Demographics",
+                variables=[dm_age, dm_excluded],
+                itemGroups=[
+                    ItemGroup(oid="IG_DM", name="DM Group", variables=[dm_age, dm_excluded])
+                ],
+            ),
+            DictForm(
+                formId=2,
+                formKey="AE",
+                formName="Adverse Events",
+                variables=[ae_term],
+            ),
+        ],
+    )
+    records = [
+        Record(
+            study_key="S_DIRECT_WL",
+            record_id=1,
+            subject_key="SUBJ-01",
+            site_id=1,
+            visit_id=10,
+            form_id=1,
+            form_key="DM",
+            record_data={"AGE": 35, "EXCLUDED_VAR": "excluded-value"},
+        ),
+        Record(
+            study_key="S_DIRECT_WL",
+            record_id=2,
+            subject_key="SUBJ-02",
+            site_id=2,
+            visit_id=20,
+            form_id=2,
+            form_key="AE",
+            record_data={"AETERM": "Fever"},
+        ),
+    ]
+    subjects = [
+        Subject(subject_key="SUBJ-01", site_id=1, site_name="Site 1"),
+        Subject(subject_key="SUBJ-02", site_id=2, site_name="Site 2"),
+    ]
+    visits = [
+        Visit(visit_id=10, subject_key="SUBJ-01", interval_name="Screening"),
+        Visit(visit_id=20, subject_key="SUBJ-02", interval_name="Screening"),
+    ]
+    revisions = [
+        RecordRevision(record_revision_id=1, record_id=1, record_revision=1, user="cra_in"),
+        RecordRevision(record_revision_id=2, record_id=2, record_revision=1, user="cra_out"),
+        {"recordRevisionId": 3, "subjectKey": "SUBJ-02", "user": "subj_rev_out"},
+        {"recordRevisionId": 4, "user": "unattached_rev_out"},
+    ]
+    queries = [
+        Query(
+            annotation_id=9001,
+            record_id=1,
+            subject_key="SUBJ-01",
+            variable="AGE",
+            description="Check age",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="OK", user="dm_in")],
+        ),
+        Query(
+            annotation_id=9002,
+            record_id=1,
+            subject_key="SUBJ-01",
+            variable="EXCLUDED_VAR",
+            description="Check excluded",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Leak", user="dm_excluded")],
+        ),
+        Query(
+            annotation_id=9003,
+            record_id=None,
+            subject_key="SUBJ-02",
+            variable=None,
+            description="Excluded subj query",
+            status=QueryStatus.OPEN,
+        ),
+        Query(
+            annotation_id=9004,
+            record_id=None,
+            subject_key=None,
+            variable=None,
+            description="Unattached query",
+            status=QueryStatus.OPEN,
+        ),
+    ]
+
+    archive = build_odm_archive(
+        "S_DIRECT_WL",
+        data_dictionary=dd,
+        subjects=subjects,
+        visits=visits,
+        records=records,
+        revisions=revisions,
+        queries=queries,
+        form_whitelist=[1],
+        variable_whitelist=["AGE"],
+        mask_phi=False,
+    )
+
+    out_path = tmp_path / "direct_scoped.odm.xml"
+    to_odm_file(archive, out_path, mask_phi=False)
+    assert validate_odm_xml(out_path) == []
+    loaded = load_odm_archive(out_path, strict=True)
+
+    xml_text = out_path.read_text(encoding="utf-8")
+    for forbidden in (
+        "EXCLUDED_VAR",
+        "excluded-value",
+        "AETERM",
+        "Fever",
+        "SUBJ-02",
+        "9002",
+        "9003",
+        "9004",
+        "AR.2",
+        "AR_2",
+        "cra_out",
+        "subj_rev_out",
+        "unattached_rev_out",
+        "dm_excluded",
+        "LOC.2",
+    ):
+        assert forbidden not in xml_text
+
+    assert [f.formKey for f in loaded.data_dictionary.forms] == ["DM"]
+    assert [v.variableName for v in loaded.data_dictionary.forms[0].variables] == ["AGE"]
+    assert [s.subject_key for s in loaded.clinical_data[0].subjects] == ["SUBJ-01"]
+    assert [ar.id for ar in loaded.clinical_data[0].audit_records] == ["AR_1_1"]
+    assert [ann.id for ann in loaded.clinical_data[0].annotations] == ["ANN_9001_1"]
+
+
+def test_build_odm_archive_whitelist_variants_and_empty_whitelist(tmp_path: Path) -> None:
+    """Verify variable-only, form-only, and empty whitelists maintain strict ODM validity."""
+    forms = [
+        Form(form_id=1, form_key="DM", form_name="Demographics"),
+        Form(form_id=2, form_key="VS", form_name="Vital Signs"),
+    ]
+    variables = [
+        Variable(variable_id=1, variable_name="AGE", label="Age", form_id=1, form_key="DM"),
+        Variable(variable_id=2, variable_name="HR", label="Heart Rate", form_id=2, form_key="VS"),
+    ]
+    records = [
+        Record(
+            study_key="S_VARIANTS",
+            record_id=1,
+            subject_key="SUBJ-01",
+            form_id=1,
+            form_key="DM",
+            record_data={"AGE": 50},
+        ),
+        Record(
+            study_key="S_VARIANTS",
+            record_id=2,
+            subject_key="SUBJ-02",
+            form_id=2,
+            form_key="VS",
+            record_data={"HR": 72},
+        ),
+    ]
+    # Query targeting an undeclared variable on record 1 (not in metadata or record_data)
+    queries = [
+        Query(
+            annotation_id=11,
+            record_id=1,
+            subject_key="SUBJ-01",
+            variable="UNDECLARED_QVAR",
+            description="Query on undeclared var",
+            status=QueryStatus.OPEN,
+        )
+    ]
+
+    # 1. form_whitelist only: UNDECLARED_QVAR is not in item_oid_lookup, so ItemData is omitted
+    form_only = build_odm_archive(
+        "S_VARIANTS",
+        forms=forms,
+        variables=variables,
+        records=records,
+        queries=queries,
+        form_whitelist=[1],
+        mask_phi=False,
+    )
+    form_only_path = tmp_path / "form_only.odm.xml"
+    to_odm_file(form_only, form_only_path, mask_phi=False)
+    assert validate_odm_xml(form_only_path) == []
+    loaded_form_only = load_odm_archive(form_only_path, strict=True)
+    assert [s.subject_key for s in loaded_form_only.clinical_data[0].subjects] == ["SUBJ-01"]
+    assert "UNDECLARED_QVAR" not in form_only_path.read_text(encoding="utf-8")
+
+    # 2. variable_whitelist only
+    var_only = build_odm_archive(
+        "S_VARIANTS",
+        forms=forms,
+        variables=variables,
+        records=records,
+        queries=queries,
+        variable_whitelist=["AGE"],
+        mask_phi=False,
+    )
+    var_only_path = tmp_path / "var_only.odm.xml"
+    to_odm_file(var_only, var_only_path, mask_phi=False)
+    assert validate_odm_xml(var_only_path) == []
+    loaded_var_only = load_odm_archive(var_only_path, strict=True)
+    assert [v.variableName for f in loaded_var_only.data_dictionary.forms for v in f.variables] == [
+        "AGE"
+    ]
+
+    # 3. Empty form_whitelist
+    empty_wl = build_odm_archive(
+        "S_VARIANTS",
+        forms=forms,
+        variables=variables,
+        records=records,
+        queries=queries,
+        form_whitelist=[],
+        mask_phi=False,
+    )
+    empty_path = tmp_path / "empty_wl.odm.xml"
+    to_odm_file(empty_wl, empty_path, mask_phi=False)
+    assert validate_odm_xml(empty_path) == []
+    loaded_empty = load_odm_archive(empty_path, strict=True)
+    assert loaded_empty.clinical_data[0].subjects == ()
+    assert loaded_empty.data_dictionary.forms == []
+
+
+def test_build_odm_archive_unfiltered_declares_queried_only_variable_in_metadata(
+    tmp_path: Path,
+) -> None:
+    """Unfiltered build_odm_archive declares queried-only variables in MetaDataVersion and preserves empty subjects."""
+    forms = [Form(form_id=1, form_key="DM", form_name="Demographics")]
+    variables = [
+        Variable(variable_id=1, variable_name="AGE", label="Age", form_id=1, form_key="DM"),
+    ]
+    subjects = [
+        Subject(subject_key="SUBJ-01", site_id=1, site_name="Site 1"),
+        Subject(subject_key="SUBJ-NO-RECORDS", site_id=1, site_name="Site 1"),
+    ]
+    records = [
+        Record(
+            study_key="S_QUERIED_ONLY",
+            record_id=10,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=1,
+            form_key="DM",
+            record_data={"AGE": 42},
+        )
+    ]
+    queries = [
+        Query(
+            annotation_id=7001,
+            record_id=10,
+            subject_key="SUBJ-01",
+            variable="QUERIED_EMPTY_VAR",
+            description="Please provide missing value",
+            status=QueryStatus.OPEN,
+        )
+    ]
+
+    archive = build_odm_archive(
+        "S_QUERIED_ONLY",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=records,
+        queries=queries,
+        mask_phi=False,
+    )
+
+    out_path = tmp_path / "unfiltered_queried_only.odm.xml"
+    to_odm_file(archive, out_path, mask_phi=False)
+    assert validate_odm_xml(out_path) == []
+    loaded = load_odm_archive(out_path, strict=True)
+
+    dd_vars = {v.variableName for v in loaded.data_dictionary.forms[0].variables}
+    assert dd_vars == {"AGE", "QUERIED_EMPTY_VAR"}
+    assert {s.subject_key for s in loaded.clinical_data[0].subjects} == {
+        "SUBJ-01",
+        "SUBJ-NO-RECORDS",
+    }
+    subj_01 = next(s for s in loaded.clinical_data[0].subjects if s.subject_key == "SUBJ-01")
+    items = subj_01.study_events[0].forms[0].item_groups[0].items
+    queried_items = [it for it in items if it.item_oid == "QUERIED_EMPTY_VAR"]
+    assert len(queried_items) == 1
+    assert queried_items[0].is_null is True
+    assert queried_items[0].annotation_id == "ANN_7001_1"

@@ -249,7 +249,19 @@ def _run_in_isolated_selector_loop(coro_factory: Callable[[], Coroutine[Any, Any
     is already active and OS threads cannot be started.
     """
     prev_loop = asyncio.events._get_running_loop()
+    prev_task = asyncio.current_task(prev_loop) if prev_loop is not None else None
+    leave_task = getattr(asyncio.tasks, "_leave_task", None)
+    enter_task = getattr(asyncio.tasks, "_enter_task", None)
+    left_task = False
     loop = asyncio.SelectorEventLoop()
+    if (
+        prev_loop is not None
+        and prev_task is not None
+        and callable(leave_task)
+        and callable(enter_task)
+    ):
+        leave_task(prev_loop, prev_task)
+        left_task = True
     asyncio.events._set_running_loop(None)
     try:
         return loop.run_until_complete(coro_factory())
@@ -258,6 +270,13 @@ def _run_in_isolated_selector_loop(coro_factory: Callable[[], Coroutine[Any, Any
             loop.close()
         finally:
             asyncio.events._set_running_loop(prev_loop)
+            if (
+                left_task
+                and prev_loop is not None
+                and prev_task is not None
+                and callable(enter_task)
+            ):
+                enter_task(prev_loop, prev_task)
 
 
 def run_sync_over_async(coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:

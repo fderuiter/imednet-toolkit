@@ -5,7 +5,6 @@ from collections.abc import Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
-    ForwardRef,
     Protocol,
     TypeAlias,
     Union,
@@ -38,9 +37,15 @@ if TYPE_CHECKING:
         Sequence[BaseRecordRequest | Mapping[str, Any]] | DataFrameLike | str | os.PathLike[str]
     )
 else:
-    _BaseRecordRequestRef = ForwardRef("BaseRecordRequest", module="imednet.models.records")
+
+    class _RecordRequestLike(Protocol):
+        """Runtime structural placeholder for BaseRecordRequest without importing imednet.models."""
+
+        def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            """Serialize the record request into a dictionary payload."""
+
     RecordsInput = (
-        Sequence[_BaseRecordRequestRef | Mapping[str, Any]] | DataFrameLike | str | os.PathLike[str]
+        Sequence[_RecordRequestLike | Mapping[str, Any]] | DataFrameLike | str | os.PathLike[str]
     )
     globals().pop("DataFrame", None)
 

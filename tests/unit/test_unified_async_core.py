@@ -1708,3 +1708,31 @@ async def test_datadict_api_loader_dispatcher_and_convenience_edge_cases(
             )
         assert p1.state == p2.state == "COMPLETED"
         assert len(pm1.results) == len(pm2.results) == 1
+
+
+@pytest.mark.asyncio
+async def test_isolated_selector_loop_restores_outer_task_and_loop_on_success_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_sync_over_async under emscripten leaves and restores the outer Task on Python 3.14+."""
+    monkeypatch.setattr(sys, "platform", "emscripten")
+    outer_loop = asyncio.get_running_loop()
+    outer_task = asyncio.current_task()
+    assert outer_task is not None
+
+    async def _ok() -> int:
+        await asyncio.sleep(0)
+        return 42
+
+    async def _boom() -> int:
+        await asyncio.sleep(0)
+        raise ValueError("isolated boom")
+
+    assert run_sync_over_async(_ok) == 42
+    assert asyncio.get_running_loop() is outer_loop
+    assert asyncio.current_task() is outer_task
+
+    with pytest.raises(ValueError, match="isolated boom"):
+        run_sync_over_async(_boom)
+    assert asyncio.get_running_loop() is outer_loop
+    assert asyncio.current_task() is outer_task

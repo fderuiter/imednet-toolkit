@@ -1131,6 +1131,7 @@ def test_airflow_state_provider_and_example_dags_airflow3_compat(tmp_path: Path)
         capture_output=True,
         text=True,
         check=False,
+        timeout=120,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 

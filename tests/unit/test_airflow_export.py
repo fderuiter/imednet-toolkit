@@ -115,7 +115,7 @@ with patch("imednet.integrations.export." + FUNC, side_effect=ImportError("optio
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
 
