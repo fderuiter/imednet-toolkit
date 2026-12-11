@@ -22,6 +22,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "test-core",
         "core-coverage",
         "test-plugins",
+        "test-core-supported-python",
         "test-supported-python",
         "build",
         "validate-package-consumption",
@@ -77,7 +78,8 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "core-coverage": 5,
         "test-plugins": 20,
         "build": 10,
-        "test-supported-python": 35,
+        "test-core-supported-python": 20,
+        "test-supported-python": 25,
         "validate-package-consumption": 15,
         "integration-sandbox": 15,
         "docs": 25,
@@ -379,15 +381,35 @@ def _assert_guardrail_contract(
     build_if = " ".join(str(jobs["build"].get("if", "")).split())
     assert build_if == "needs.plan.outputs.build_matrix != '[]'"
 
+    core_supported_job = jobs["test-core-supported-python"]
+    assert set(_job_needs("test-core-supported-python")) == {"plan", "build"}
+    assert core_supported_job["strategy"]["matrix"]["python-version"] == ["3.13", "3.14"]
+    assert core_supported_job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    core_supported_if = " ".join(str(core_supported_job.get("if", "")).split())
+    assert "needs.plan.outputs.run_supported_python == 'true'" in core_supported_if
+    assert "needs.plan.outputs.core_impacted == 'true'" in core_supported_if
+    assert "needs.build.result == 'success'" in core_supported_if
+    core_supported_steps = core_supported_job["steps"]
+    core_supported_setup = next(
+        s for s in core_supported_steps if s.get("uses") == SETUP_WORKSPACE_USES
+    )
+    assert core_supported_setup.get("with", {}).get("extra-groups") == "docs"
+    core_supported_run = next(
+        s for s in core_supported_steps if s.get("name") == "Run Sharded Core Tests"
+    )
+    assert "python scripts/run_package_tests.py core" in core_supported_run["run"]
+    assert "--shard-total 4" in core_supported_run["run"]
+
     supported_job = jobs["test-supported-python"]
     assert set(_job_needs("test-supported-python")) == {"plan", "build"}
     assert supported_job["strategy"]["matrix"]["python-version"] == ["3.13", "3.14"]
     assert (
         supported_job["strategy"]["matrix"]["package"]
-        == "${{ fromJSON(needs.plan.outputs.matrix) }}"
+        == "${{ fromJSON(needs.plan.outputs.plugin_matrix) }}"
     )
     supported_if = " ".join(str(supported_job.get("if", "")).split())
     assert "needs.plan.outputs.run_supported_python == 'true'" in supported_if
+    assert "needs.plan.outputs.plugin_matrix != '[]'" in supported_if
     assert "needs.build.result == 'success'" in supported_if
     supported_steps = supported_job["steps"]
     supported_setup = next(s for s in supported_steps if s.get("uses") == SETUP_WORKSPACE_USES)
@@ -489,6 +511,7 @@ def _assert_guardrail_contract(
         "test-core",
         "core-coverage",
         "test-plugins",
+        "test-core-supported-python",
         "test-supported-python",
         "build",
         "validate-package-consumption",
@@ -1871,7 +1894,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 35
+    assert total_jobs == 36
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -1935,7 +1958,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 24
+    assert setup_job_count == 25
 
     # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
     ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]
@@ -2214,6 +2237,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
             '"test-supported-python":{"result":"skipped"},'
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
@@ -2237,6 +2261,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
             '"test-supported-python":{"result":"skipped"},'
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
@@ -2260,6 +2285,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-core-supported-python":{"result":"skipped"},'
             '"test-supported-python":{"result":"success"},'
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
@@ -2342,12 +2368,13 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"skipped"},"build":{"result":"success"},'
-            '"test-supported-python":{"result":"success"},'
+            '"test-core-supported-python":{"result":"success"},'
+            '"test-supported-python":{"result":"skipped"},'
             '"validate-package-consumption":{"result":"success"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
         ),
-        # Merge-group run: supported-python skipped or missing -> blocks
+        # Merge-group run: core supported-python skipped or missing -> blocks
         (
             {
                 "EVENT_NAME": "merge_group",
@@ -2364,7 +2391,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
-            '"test-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
+            '"test-core-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
             1,
         ),
         # Any cancelled job -> blocks

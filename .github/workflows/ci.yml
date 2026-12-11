@@ -501,7 +501,69 @@ jobs:
         run: python scripts/tighten_dependencies.py --restore
 
   # ------------------------------------------------------------------
-  # JOB 4D: SUPPORTED PYTHON VERSIONS (Python 3.13 & 3.14 with wheels)
+  # JOB 4D: SHARDED CORE SUPPORTED PYTHON (Python 3.13 & 3.14 with wheels)
+  # ------------------------------------------------------------------
+  test-core-supported-python:
+    name: Test core Shard ${{ matrix.shard }}/4 (Python ${{ matrix.python-version }})
+    needs: [plan, build]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.plan.outputs.run_supported_python == 'true' &&
+      needs.plan.outputs.core_impacted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: ${{ matrix.python-version }}
+          extra-groups: "docs"
+
+      - name: Download Built Artifacts
+        if: needs.plan.outputs.build_matrix != '[]'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install Built Wheels
+        if: needs.plan.outputs.build_matrix != '[]'
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -gt 0 ]; then
+            uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+          fi
+
+      - name: Run Sharded Core Tests
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: |
+          python scripts/run_package_tests.py core \
+            --shard-index "$SHARD_INDEX" \
+            --shard-total 4 \
+            --cov-fail-under 0
+
+  # ------------------------------------------------------------------
+  # JOB 4E: IMPACTED PLUGINS SUPPORTED PYTHON (Python 3.13 & 3.14 with wheels)
   # ------------------------------------------------------------------
   test-supported-python:
     name: Test ${{ matrix.package }} (Python ${{ matrix.python-version }})
@@ -511,15 +573,16 @@ jobs:
       !cancelled() &&
       needs.plan.result == 'success' &&
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
-      needs.plan.outputs.run_supported_python == 'true'
+      needs.plan.outputs.run_supported_python == 'true' &&
+      needs.plan.outputs.plugin_matrix != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        package: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
         python-version: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -741,6 +804,7 @@ jobs:
       - core-coverage
       - test-plugins
       - build
+      - test-core-supported-python
       - test-supported-python
       - validate-package-consumption
       - integration-sandbox
@@ -801,7 +865,12 @@ jobs:
           if [ "${RUN_SUPPORTED_PYTHON:-false}" = "true" ] || \
              { [ "${BUILD_MATRIX:-[]}" != "[]" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; } || \
              { [ "${EVENT_NAME:-}" = "merge_group" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; }; then
-            require_success test-supported-python
+            if [ "${CORE_IMPACTED:-false}" = "true" ]; then
+              require_success test-core-supported-python
+            fi
+            if [ "${PLUGIN_MATRIX:-[]}" != "[]" ]; then
+              require_success test-supported-python
+            fi
           fi
           if [ "${BUILD_MATRIX:-[]}" != "[]" ] && \
              { [ "${RUN_PACKAGING:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; }; then
