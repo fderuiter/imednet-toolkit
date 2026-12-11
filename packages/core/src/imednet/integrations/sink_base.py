@@ -105,7 +105,7 @@ from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace, TracebackType
-from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypeVar, cast, runtime_checkable
 from unittest.mock import NonCallableMock
 
 from pydantic import BaseModel
@@ -152,6 +152,7 @@ from imednet.utils.async_bridge import (
     SyncToAsyncFacadeAdapter,
     call_async_facade_method,
     is_async_facade,
+    maybe_to_thread,
     run_sync_over_async,
 )
 from imednet.utils.filters import (
@@ -5510,14 +5511,104 @@ def resolve_voided_sdtm_keys(
     return resolved_keys
 
 
+_T_CM = TypeVar("_T_CM")
+
+
+@contextlib.asynccontextmanager
+async def _async_offload_context_manager(
+    cm: AbstractContextManager[_T_CM],
+) -> AsyncIterator[_T_CM]:
+    """Enter and exit a synchronous context manager off the event loop via ``maybe_to_thread``."""
+    value = await maybe_to_thread(cm.__enter__)
+    try:
+        yield value
+    except BaseException as exc:
+        if not await maybe_to_thread(cm.__exit__, type(exc), exc, exc.__traceback__):
+            raise
+    else:
+        await maybe_to_thread(cm.__exit__, None, None, None)
+
+
+async def _async_safe_fetch_sdk_items(
+    sdk: Any,
+    study_key: str,
+    endpoint_attr: str,
+    facade_method: str,
+    *,
+    extra_kwargs: Mapping[str, Any] | None = None,
+) -> list[Any]:
+    """Best-effort async fetch for study metadata items across endpoints and async facades."""
+    call_kwargs = dict(extra_kwargs or {})
+    try:
+        raw_res: Any = None
+        if isinstance(sdk, NonCallableMock):
+            children = getattr(sdk, "_mock_children", {})
+            obj_vars = vars(sdk)
+            has_ep = endpoint_attr in children or endpoint_attr in obj_vars
+            has_facade = (
+                facade_method in children
+                or facade_method in obj_vars
+                or f"async_{facade_method}" in children
+                or f"async_{facade_method}" in obj_vars
+            )
+            if not has_ep and not has_facade:
+                return []
+            if has_ep and not has_facade:
+                ep = getattr(sdk, endpoint_attr)
+                if "list" not in getattr(ep, "_mock_children", {}) and "list" not in vars(ep):
+                    return []
+                raw_res = ep.list(study_key=study_key, **call_kwargs)
+            else:
+                raw_res = await call_async_facade_method(
+                    sdk, facade_method, study_key=study_key, **call_kwargs
+                )
+        else:
+            ep = getattr(sdk, endpoint_attr, None)
+            list_fn = getattr(ep, "list", None) if ep is not None else None
+            if callable(list_fn) and (
+                inspect.isasyncgenfunction(list_fn) or inspect.iscoroutinefunction(list_fn)
+            ):
+                raw_res = list_fn(study_key=study_key, **call_kwargs)
+            else:
+                try:
+                    raw_res = await call_async_facade_method(
+                        sdk, facade_method, study_key=study_key, **call_kwargs
+                    )
+                except AttributeError:
+                    if callable(list_fn):
+                        raw_res = list_fn(study_key=study_key, **call_kwargs)
+                    else:
+                        return []
+
+        if inspect.isawaitable(raw_res):
+            raw_res = await raw_res
+        if isinstance(raw_res, NonCallableMock):
+            return []
+        if isinstance(raw_res, AsyncIterable):
+            items = [item async for item in raw_res]
+        else:
+            items = list(raw_res)
+        return [item for item in items if not isinstance(item, NonCallableMock)]
+    except Exception as exc:
+        logger.debug(
+            "Skipping optional async %s hydration for study '%s': %s",
+            endpoint_attr,
+            study_key,
+            exc,
+        )
+        return []
+
+
 class _SyncExportSinkAdapter(AsyncExportSink):
     """Internal adapter delegating :class:`AsyncExportSink` lifecycle to a sync :class:`ExportSink`."""
 
     _skip_auto_redact_batch = True
     _sync_sink: ExportSink
+    _offload_to_thread: bool
 
-    def __init__(self, sync_sink: ExportSink) -> None:
+    def __init__(self, sync_sink: ExportSink, *, offload_to_thread: bool = False) -> None:
         object.__setattr__(self, "_sync_sink", sync_sink)
+        object.__setattr__(self, "_offload_to_thread", offload_to_thread)
         super().__init__(cast(SinkConfig, getattr(sync_sink, "config", None)))
         existing_sessions = getattr(sync_sink, "_sdtm_lineage_session", None)
         if isinstance(existing_sessions, dict):
@@ -5542,21 +5633,36 @@ class _SyncExportSinkAdapter(AsyncExportSink):
         object.__setattr__(self, name, value)
 
     async def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
+        if self._offload_to_thread:
+            return await maybe_to_thread(self._sync_sink.write_batch, records, batch_id=batch_id)
         return self._sync_sink.write_batch(records, batch_id=batch_id)
 
     async def reconcile_deleted(self, records: Sequence[Any], *, batch_id: str) -> int:
+        if self._offload_to_thread:
+            return await maybe_to_thread(
+                self._sync_sink.reconcile_deleted, records, batch_id=batch_id
+            )
         return self._sync_sink.reconcile_deleted(records, batch_id=batch_id)
 
     async def flush(self) -> None:
+        if self._offload_to_thread:
+            await maybe_to_thread(self._sync_sink.flush)
+            return
         self._sync_sink.flush()
 
     async def close(self) -> None:
+        if self._offload_to_thread:
+            await maybe_to_thread(self._sync_sink.close)
+            return
         self._sync_sink.close()
 
     async def __aenter__(self) -> _SyncExportSinkAdapter:
         enter_fn = getattr(self._sync_sink, "__enter__", None)
         if callable(enter_fn):
-            enter_fn()
+            if self._offload_to_thread:
+                await maybe_to_thread(enter_fn)
+            else:
+                enter_fn()
         return self
 
     async def __aexit__(
@@ -5567,13 +5673,16 @@ class _SyncExportSinkAdapter(AsyncExportSink):
     ) -> None:
         exit_fn = getattr(self._sync_sink, "__exit__", None)
         if callable(exit_fn):
-            exit_fn(exc_type, exc_val, exc_tb)
+            if self._offload_to_thread:
+                await maybe_to_thread(exit_fn, exc_type, exc_val, exc_tb)
+            else:
+                exit_fn(exc_type, exc_val, exc_tb)
             return
         try:
             if exc_type is None:
-                self._sync_sink.flush()
+                await self.flush()
         finally:
-            self._sync_sink.close()
+            await self.close()
 
 
 def _clear_sink_active_context(sink_target: Any, *, failed: bool = False) -> None:
@@ -5668,7 +5777,8 @@ async def async_run_streaming_export(
         provider = (
             cast(StateProviderProtocol, opts["state_provider"])
             if opts["state_provider"] is not None
-            else get_state_provider(
+            else await maybe_to_thread(
+                get_state_provider,
                 ledger_path=opts["ledger_path"],
                 provider_name=default_provider_name,
             )
@@ -5699,7 +5809,8 @@ async def async_run_streaming_export(
             prior_checkpoint_exists = bool(opts["modified_since"] is not None)
             if provider is not None:
                 had_prior_ledger_entry = (
-                    _has_prior_ledger_checkpoint(
+                    await maybe_to_thread(
+                        _has_prior_ledger_checkpoint,
                         provider,
                         study_key,
                         resolved_stream,
@@ -5707,11 +5818,13 @@ async def async_run_streaming_export(
                     if check_standards and opts["modified_since"] is None
                     else False
                 )
-                tx = stack.enter_context(
-                    provider.transaction(
-                        study_key,
-                        resolved_stream,
-                        fallback_timestamp=opts["modified_since"],
+                tx = await stack.enter_async_context(
+                    _async_offload_context_manager(
+                        provider.transaction(
+                            study_key,
+                            resolved_stream,
+                            fallback_timestamp=opts["modified_since"],
+                        )
                     )
                 )
                 tx_last_ts = normalize_watermark_datetime(tx.get("last_timestamp"))

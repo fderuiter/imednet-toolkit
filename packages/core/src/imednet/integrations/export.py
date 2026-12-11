@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import csv
 import hashlib
@@ -15,11 +16,19 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import NonCallableMock
 
 from imednet.errors import ExportConfigurationError
@@ -45,18 +54,28 @@ from imednet.integrations.sink_base import (
     SinkConfig,
     StateProviderProtocol,
     TabularBatchStamp,
+    _async_offload_context_manager,
+    _async_safe_fetch_sdk_items,
+    _async_try_fetch_study_forms,
     _build_readiness_form_domain_map,
     _evict_uncommitted_dm_from_target,
     _extract_safe_config_options,
     _get_or_create_sdtm_lineage_session,
     _has_prior_ledger_checkpoint,
+    _is_bound_real_async_records_endpoint,
     _is_bound_real_records_endpoint,
     _merge_lineage_mapping,
     _read_provider_lineage_payload,
     _RecordSpool,
     _StudyStandardsGateSession,
+    _SyncExportSinkAdapter,
     _try_fetch_study_forms,
     apply_quality_gate,
+    async_apply_quality_gate,
+    async_iter_batches,
+    async_iter_filtered_sdk_records,
+    async_iter_subject_ordered_sdtm_records,
+    async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_form_sdtm_domain_map,
     coalesce_sdtm_dm_row,
@@ -106,11 +125,16 @@ except ImportError:
 from imednet.constants import MAX_SQLITE_COLUMNS
 from imednet.core.context import sdk_governance_context
 from imednet.utils import sanitize_csv_formula
+from imednet.utils.async_bridge import maybe_to_thread
 from imednet.utils.security import global_sensitivity_registry, mask_clinical_phi
 from imednet.utils.tabular import MASKED_SENTINEL
 
 from .. import ImednetClient
 from ..sdk import ImednetSDK
+
+if TYPE_CHECKING:
+    from imednet.sdk import AsyncImednetSDK
+    from imednet.spi.facade import AsyncImednetFacade
 
 _SAFE_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -4911,18 +4935,14 @@ def _make_mapper_records_source(
     return _records_source
 
 
-def _resolve_study_forms_and_sdtm_filter(
-    sdk: Any,
+def _filter_study_forms_for_sdtm(
+    study_forms: list[Any],
     study_key: str,
     config: TabularSinkConfig,
+    *,
+    needs_forms: bool,
 ) -> tuple[list[Any], dict[Any, str], list[int] | None, set[str] | None, bool]:
-    """Return ``(study_forms, form_domain_map, effective_form_whitelist, allowed_form_keys, no_matching_domain)``."""
-    needs_forms = bool(
-        config.as_sdtm
-        or config.standards_profile is not None
-        or config.min_standards_score is not None
-    )
-    study_forms = _try_fetch_study_forms(sdk, study_key) if needs_forms else []
+    """Compute SDTM form domain map and effective form whitelist from fetched ``study_forms``."""
     form_domain_map = (
         build_form_sdtm_domain_map(study_forms, study_key=study_key) if needs_forms else {}
     )
@@ -4977,6 +4997,146 @@ def _resolve_study_forms_and_sdtm_filter(
         effective_whitelist = matched_ids
         allowed_keys = matched_keys
     return study_forms, form_domain_map, effective_whitelist, allowed_keys, False
+
+
+def _resolve_study_forms_and_sdtm_filter(
+    sdk: Any,
+    study_key: str,
+    config: TabularSinkConfig,
+) -> tuple[list[Any], dict[Any, str], list[int] | None, set[str] | None, bool]:
+    """Return ``(study_forms, form_domain_map, effective_form_whitelist, allowed_form_keys, no_matching_domain)``."""
+    needs_forms = bool(
+        config.as_sdtm
+        or config.standards_profile is not None
+        or config.min_standards_score is not None
+    )
+    study_forms = _try_fetch_study_forms(sdk, study_key) if needs_forms else []
+    return _filter_study_forms_for_sdtm(study_forms, study_key, config, needs_forms=needs_forms)
+
+
+async def _async_resolve_study_forms_and_sdtm_filter(
+    sdk: Any,
+    study_key: str,
+    config: TabularSinkConfig,
+) -> tuple[list[Any], dict[Any, str], list[int] | None, set[str] | None, bool]:
+    """Async counterpart to :func:`_resolve_study_forms_and_sdtm_filter`."""
+    needs_forms = bool(
+        config.as_sdtm
+        or config.standards_profile is not None
+        or config.min_standards_score is not None
+    )
+    study_forms = await _async_try_fetch_study_forms(sdk, study_key) if needs_forms else []
+    return _filter_study_forms_for_sdtm(study_forms, study_key, config, needs_forms=needs_forms)
+
+
+async def _async_fetch_variable_metadata(
+    sdk: Any,
+    study_key: str,
+    mapper: Any,
+    *,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+) -> tuple[list[str], dict[str, str], list[Any]]:
+    """Asynchronously fetch variable metadata matching ``RecordMapper._fetch_variable_metadata``."""
+    with contextlib.suppress(Exception):
+        mapper._active_study_key = study_key
+        mapper._last_variables = []
+    if variable_whitelist is not None and len(variable_whitelist) == 0:
+        return [], {}, []
+    if form_whitelist is not None and len(form_whitelist) == 0:
+        return [], {}, []
+
+    filters: dict[str, Any] = {}
+    if form_whitelist and len(form_whitelist) == 1:
+        filters["formId"] = form_whitelist[0]
+    if variable_whitelist and len(variable_whitelist) == 1:
+        filters["variableName"] = variable_whitelist[0]
+
+    variables = await _async_safe_fetch_sdk_items(
+        sdk,
+        study_key,
+        "variables",
+        "get_variables",
+        extra_kwargs=filters or None,
+    )
+    if form_whitelist is not None:
+        allowed_forms = set(form_whitelist)
+        variables = [
+            v
+            for v in variables
+            if getattr(v, "form_id", None) is None or getattr(v, "form_id", None) in allowed_forms
+        ]
+    if variable_whitelist is not None:
+        allowed_vars = set(variable_whitelist)
+        variables = [v for v in variables if getattr(v, "variable_name", None) in allowed_vars]
+    if not variables:
+        return [], {}, []
+    with contextlib.suppress(Exception):
+        mapper._last_variables = list(variables)
+    variable_keys = [v.variable_name for v in variables]
+    label_map = {v.variable_name: v.label for v in variables}
+    return variable_keys, label_map, variables
+
+
+def _make_async_records_source(
+    sdk: Any,
+    study_key: str,
+    config: TabularSinkConfig,
+    *,
+    effective_form_whitelist: list[int] | None = None,
+    allowed_form_keys: set[str] | None = None,
+    form_domain_map: Mapping[Any, str] | None = None,
+) -> Callable[[datetime | None, bool], AsyncIterable[Any]]:
+    """Build a native async ``records_source`` streaming directly from ``async_iter_filtered_sdk_records``."""
+    active_whitelist = (
+        effective_form_whitelist if effective_form_whitelist is not None else config.form_whitelist
+    )
+    merged_filter = _merge_form_whitelist_into_filter(config.record_filter, active_whitelist)
+    sdtm_sort = _SDTM_RECORDS_SORT if config.as_sdtm else None
+
+    async def _records_source(
+        watermark: datetime | None, exclude_deleted_upstream: bool
+    ) -> AsyncIterator[Any]:
+        if active_whitelist is not None and len(active_whitelist) == 0 and not allowed_form_keys:
+            return
+        async for rec in async_iter_filtered_sdk_records(
+            sdk,
+            study_key,
+            watermark=watermark,
+            record_filter=merged_filter,
+            record_data_filter=config.record_data_filter,
+            exclude_deleted_upstream=exclude_deleted_upstream,
+            sort=sdtm_sort,
+        ):
+            if (
+                config.as_sdtm
+                and config.sdtm_domain is not None
+                and not record_matches_sdtm_domain(
+                    rec,
+                    config.sdtm_domain,
+                    form_domain_map=form_domain_map,
+                    study_key=study_key,
+                )
+            ):
+                continue
+            if active_whitelist is not None or allowed_form_keys is not None:
+                fid, fkey = extract_record_form_ref(rec)
+                if active_whitelist is not None and fid is not None:
+                    if fid not in active_whitelist:
+                        continue
+                elif allowed_form_keys is not None and fkey is not None:
+                    if fkey not in allowed_form_keys:
+                        continue
+                elif active_whitelist is not None and not record_matches_form_whitelist(
+                    rec, set(active_whitelist)
+                ):
+                    continue
+            yield rec
+
+    _records_source._sdtm_source_is_ordered = bool(  # type: ignore[attr-defined]
+        config.as_sdtm and _is_bound_real_async_records_endpoint(sdk)
+    )
+    return _records_source
 
 
 def _tabular_export(
@@ -5170,6 +5330,294 @@ def _tabular_export_impl(
     ):
         empty_sdtm_df = _build_empty_contract_df(contract_types)
         empty_sdtm_df.to_csv(sink.path, index=False, **config.pandas_kwargs)
+
+
+async def _async_prime_mapper_lookup_caches(
+    mapper: Any,
+    sdk: Any,
+    study_key: str,
+) -> None:
+    """Concurrently hydrate RecordMapper site/interval/visit lookup caches via async SDK."""
+    site_cache = getattr(mapper, "_site_map_cache", None)
+    interval_cache = getattr(mapper, "_interval_map_cache", None)
+    visit_cache = getattr(mapper, "_visit_interval_map_cache", None)
+    need_sites = isinstance(site_cache, dict) and study_key not in site_cache
+    need_intervals = isinstance(interval_cache, dict) and study_key not in interval_cache
+    need_visits = isinstance(visit_cache, dict) and study_key not in visit_cache
+    if not (need_sites or need_intervals or need_visits):
+        return
+
+    async def _empty() -> list[Any]:
+        return []
+
+    sites, intervals, visits = await asyncio.gather(
+        _async_safe_fetch_sdk_items(sdk, study_key, "sites", "list_sites")
+        if need_sites
+        else _empty(),
+        _async_safe_fetch_sdk_items(sdk, study_key, "intervals", "list_intervals")
+        if need_intervals
+        else _empty(),
+        _async_safe_fetch_sdk_items(sdk, study_key, "visits", "list_visits")
+        if need_visits
+        else _empty(),
+    )
+    if need_sites and isinstance(site_cache, dict):
+        s_map: dict[int, str] = {}
+        for site in sites:
+            sid = (
+                site.get("siteId") if isinstance(site, Mapping) else getattr(site, "site_id", None)
+            )
+            sname = (
+                site.get("siteName")
+                if isinstance(site, Mapping)
+                else getattr(site, "site_name", None)
+            )
+            if sid is not None and isinstance(sname, str) and sname:
+                s_map[int(sid)] = sname
+        site_cache[study_key] = s_map
+    if need_intervals and isinstance(interval_cache, dict):
+        i_map: dict[int, str] = {}
+        for interval in intervals:
+            iid = (
+                interval.get("intervalId")
+                if isinstance(interval, Mapping)
+                else getattr(interval, "interval_id", None)
+            )
+            iname = (
+                interval.get("intervalName")
+                if isinstance(interval, Mapping)
+                else getattr(interval, "interval_name", None)
+            )
+            if iid is not None and isinstance(iname, str) and iname:
+                i_map[int(iid)] = iname
+        interval_cache[study_key] = i_map
+    if need_visits and isinstance(visit_cache, dict):
+        v_map: dict[int, tuple[int | None, str | None]] = {}
+        i_map_ref = (
+            interval_cache.setdefault(study_key, {}) if isinstance(interval_cache, dict) else {}
+        )
+        for visit in visits:
+            vid = (
+                visit.get("visitId")
+                if isinstance(visit, Mapping)
+                else getattr(visit, "visit_id", None)
+            )
+            iid = (
+                visit.get("intervalId")
+                if isinstance(visit, Mapping)
+                else getattr(visit, "interval_id", None)
+            )
+            iname = (
+                visit.get("intervalName")
+                if isinstance(visit, Mapping)
+                else getattr(visit, "interval_name", None)
+            )
+            coerced_iid = int(iid) if iid is not None else None
+            coerced_iname = str(iname) if isinstance(iname, str) and iname else None
+            if coerced_iid is not None and coerced_iname and coerced_iid not in i_map_ref:
+                i_map_ref[coerced_iid] = coerced_iname
+            if vid is not None:
+                v_map[int(vid)] = (coerced_iid, coerced_iname)
+        visit_cache[study_key] = v_map
+
+
+async def _async_tabular_export(
+    sdk: Any,
+    study_key: str,
+    sink: ExportSink,
+    config: TabularSinkConfig,
+    sanitize: bool = False,
+    *,
+    stream_name: str | None = None,
+) -> None:
+    """Native async counterpart to :func:`_tabular_export` streaming via ``async_run_streaming_export``."""
+    with sdk_governance_context(sdk):
+        mapper = _create_record_mapper(sdk, mask_phi=config.mask_phi)
+        empty_whitelist = (
+            config.variable_whitelist is not None and len(config.variable_whitelist) == 0
+        ) or (config.form_whitelist is not None and len(config.form_whitelist) == 0)
+        (
+            study_forms,
+            form_domain_map,
+            effective_form_whitelist,
+            allowed_form_keys,
+            no_matching_domain,
+        ) = await _async_resolve_study_forms_and_sdtm_filter(sdk, study_key, config)
+        check_standards = bool(
+            config.standards_profile is not None or config.min_standards_score is not None
+        )
+        force_empty_records = False
+        if config.as_sdtm:
+            if empty_whitelist:
+                if not check_standards:
+                    async with _SyncExportSinkAdapter(sink, offload_to_thread=True):
+                        pass
+                    return
+                force_empty_records = True
+            variable_keys: list[str] = []
+            label_map: dict[str, str] = {}
+            inferred_domains = _infer_study_sdtm_domains(
+                study_forms,
+                sdtm_domain=config.sdtm_domain,
+                form_whitelist=config.form_whitelist,
+                study_key=study_key,
+            )
+            contract_types = _build_sdtm_contract_types(
+                config.sdtm_domain,
+                variable_whitelist=config.variable_whitelist,
+                domains=inferred_domains or None,
+                preserve_record_id=should_preserve_sdtm_record_id(config),
+            )
+            pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
+            _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
+            record_model: Any = None
+        else:
+            if no_matching_domain:
+                if not check_standards:
+                    async with _SyncExportSinkAdapter(sink, offload_to_thread=True):
+                        pass
+                    return
+                variable_keys = []
+                label_map = {}
+                raw_variables: list[Any] = []
+                force_empty_records = True
+            else:
+                variable_keys, label_map, raw_variables = await _async_fetch_variable_metadata(
+                    sdk,
+                    study_key,
+                    mapper,
+                    variable_whitelist=config.variable_whitelist,
+                    form_whitelist=effective_form_whitelist,
+                )
+                if not variable_keys:
+                    if not check_standards:
+                        async with _SyncExportSinkAdapter(sink, offload_to_thread=True):
+                            pass
+                        return
+                    force_empty_records = True
+
+            pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
+            _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
+            contract_types = (
+                _build_tabular_contract_types(
+                    variable_keys,
+                    label_map,
+                    raw_variables,
+                    use_labels_as_columns=config.use_labels_as_columns,
+                    mask_phi=config.mask_phi,
+                    pipeline=pipeline,
+                    naming_convention=config.naming_convention,
+                    sdtm_domain=config.sdtm_domain,
+                )
+                if variable_keys
+                else {}
+            )
+            record_model = (
+                mapper._build_record_model(variable_keys, label_map) if variable_keys else None
+            )
+            if not force_empty_records:
+                await _async_prime_mapper_lookup_caches(mapper, sdk, study_key)
+
+        if isinstance(sink, (TabularParquetSink, TabularDuckDBSink, TabularSQLSink)):
+            sink.set_contract_types(contract_types)
+
+        refresh_variables_fn: Callable[[], tuple[list[str], dict[str, str], Any] | None] | None = (
+            None
+        )
+        if not config.as_sdtm and not _is_mock_mapper(mapper):
+            running_loop = asyncio.get_running_loop()
+
+            def _refresh_study_variables_from_thread() -> (
+                tuple[list[str], dict[str, str], Any] | None
+            ):
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        _async_fetch_variable_metadata(
+                            sdk,
+                            study_key,
+                            mapper,
+                            variable_whitelist=config.variable_whitelist,
+                            form_whitelist=effective_form_whitelist,
+                        ),
+                        running_loop,
+                    )
+                    updated_keys, updated_labels, updated_raw = fut.result()
+                except Exception:
+                    return None
+                if not updated_keys:
+                    return None
+                updated_contract = _build_tabular_contract_types(
+                    updated_keys,
+                    updated_labels,
+                    updated_raw,
+                    use_labels_as_columns=config.use_labels_as_columns,
+                    mask_phi=config.mask_phi,
+                    pipeline=pipeline,
+                    naming_convention=config.naming_convention,
+                    sdtm_domain=config.sdtm_domain,
+                )
+                if isinstance(sink, (TabularParquetSink, TabularDuckDBSink, TabularSQLSink)):
+                    sink.set_contract_types(updated_contract)
+                updated_model = mapper._build_record_model(updated_keys, updated_labels)
+                return updated_keys, updated_labels, updated_model
+
+            refresh_variables_fn = _refresh_study_variables_from_thread
+
+        if force_empty_records:
+
+            async def _empty_async_source(_wm: datetime | None, _excl: bool) -> AsyncIterator[Any]:
+                empty_items: tuple[Any, ...] = ()
+                for item in empty_items:
+                    yield item  # pragma: no cover
+
+            records_source: Callable[[datetime | None, bool], AsyncIterable[Any]] = (
+                _empty_async_source
+            )
+        else:
+            records_source = _make_async_records_source(
+                sdk,
+                study_key,
+                config,
+                effective_form_whitelist=effective_form_whitelist,
+                allowed_form_keys=allowed_form_keys,
+                form_domain_map=form_domain_map,
+            )
+
+        transform_sink = _TabularTransformSink(
+            sink,
+            mapper,
+            record_model,
+            variable_keys,
+            label_map,
+            config,
+            sanitize=sanitize,
+            pipeline=pipeline,
+            form_domain_map=form_domain_map,
+            refresh_variables_fn=refresh_variables_fn,
+        )
+        written = await async_run_streaming_export(
+            sdk,
+            study_key,
+            _SyncExportSinkAdapter(transform_sink, offload_to_thread=True),
+            config,
+            stream_name=stream_name or "tabular",
+            batch_id_prefix=f"{study_key}/tabular",
+            records_source=records_source,
+            quality_gate_fn=async_apply_quality_gate,
+            iter_batches_fn=async_iter_batches,
+        )
+        if (
+            config.as_sdtm
+            and written == 0
+            and isinstance(sink, TabularCSVSink)
+            and not Path(sink.path).exists()
+        ):
+
+            def _write_empty_sdtm_csv() -> None:
+                empty_sdtm_df = _build_empty_contract_df(contract_types)
+                empty_sdtm_df.to_csv(sink.path, index=False, **config.pandas_kwargs)
+
+            await maybe_to_thread(_write_empty_sdtm_csv)
 
 
 class _TabularCallableSink(ExportSink):
@@ -5453,6 +5901,35 @@ def export_to_parquet(
     _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
 
 
+async def async_export_to_parquet(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    path: str | os.PathLike[str],
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to a Parquet file via native streaming."""
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    sink = TabularParquetSink(path, config)
+    await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
+
+
 def export_to_csv(
     sdk: ImednetSDK,
     study_key: str,
@@ -5498,6 +5975,39 @@ def export_to_csv(
 
     sink = TabularCSVSink(path, config)
     _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="csv")
+
+
+async def async_export_to_csv(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    path: str | os.PathLike[str],
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    manifest_path: str | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to a CSV file via native streaming."""
+    cfg_manifest = resolve_config_manifest_path(kwargs.get("config"), manifest_path)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    kwargs.setdefault("sanitize", True)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=cfg_manifest or str(Path(path).with_suffix(".manifest.jsonl")),
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    sink = TabularCSVSink(path, config)
+    await _async_tabular_export(
+        sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="csv"
+    )
 
 
 def export_to_excel(
@@ -5550,8 +6060,19 @@ def export_to_excel(
             legacy_sink.write_batch([1], batch_id=f"{study_key}/excel/0")
         return
 
-    excel_kwargs = dict(config.pandas_kwargs)
     excel_study_forms = _try_fetch_study_forms(sdk, study_key) if config.as_sdtm else []
+    sink = _build_excel_collecting_sink(path, study_key, config, excel_study_forms)
+    _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel")
+
+
+def _build_excel_collecting_sink(
+    path: str | os.PathLike[str],
+    study_key: str,
+    config: TabularSinkConfig,
+    excel_study_forms: list[Any],
+) -> _TabularCollectingSink:
+    """Build the shared Excel collecting/reconciling sink for sync and async exports."""
+    excel_kwargs = dict(config.pandas_kwargs)
     excel_inferred_domains = (
         _infer_study_sdtm_domains(
             excel_study_forms,
@@ -5792,7 +6313,40 @@ def export_to_excel(
         pass_voided_ids=True,
         seed_counters_fn=_seed_excel_sdtm_counters if config.as_sdtm else None,
     )
-    _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel")
+    return sink
+
+
+async def async_export_to_excel(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    path: str | os.PathLike[str],
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to an Excel workbook via native streaming."""
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    kwargs.setdefault("sanitize", True)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    excel_study_forms = await _async_try_fetch_study_forms(sdk, study_key) if config.as_sdtm else []
+    sink = _build_excel_collecting_sink(path, study_key, config, excel_study_forms)
+    await _async_tabular_export(
+        sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel"
+    )
 
 
 def _apply_json_enrichment(
@@ -6605,6 +7159,43 @@ def export_to_json(
             legacy_sink.write_batch([1], batch_id=f"{study_key}/json/0")
         return
 
+    sink = _build_json_collecting_sink(path, study_key, config)
+    _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
+
+
+class _HierarchyMetadataFacade:
+    """Lightweight metadata-only facade for ``RecordMapper.build_hierarchy`` without prefetching records."""
+
+    def __init__(
+        self,
+        *,
+        forms: list[Any],
+        variables: list[Any],
+        intervals: list[Any],
+    ) -> None:
+        self._forms = forms
+        self._variables = variables
+        self._intervals = intervals
+
+    def get_forms(self, study_key: str | None = None, **_filters: Any) -> list[Any]:
+        _ = study_key
+        return list(self._forms)
+
+    def get_variables(self, study_key: str | None = None, **_filters: Any) -> list[Any]:
+        _ = study_key
+        return list(self._variables)
+
+    def get_intervals(self, study_key: str | None = None, **_filters: Any) -> list[Any]:
+        _ = study_key
+        return list(self._intervals)
+
+
+def _build_json_collecting_sink(
+    path: str | os.PathLike[str],
+    study_key: str,
+    config: TabularSinkConfig,
+) -> _TabularCollectingSink:
+    """Build the shared flat JSON collecting/reconciling sink for sync and async exports."""
     is_incremental_json = _is_incremental_config(config)
 
     def _write_or_reconcile_json(combined: pd.DataFrame, voided_ids: set[str]) -> None:
@@ -6739,7 +7330,105 @@ def export_to_json(
         pass_voided_ids=True,
         seed_counters_fn=_seed_json_sdtm_counters if config.as_sdtm else None,
     )
-    _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
+    return sink
+
+
+async def async_export_to_json(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    path: str | os.PathLike[str],
+    *,
+    use_labels_as_columns: bool = False,
+    hierarchical: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to a JSON file via native streaming."""
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+
+    if hierarchical:
+        if config.as_sdtm:
+            raise ExportConfigurationError(
+                "Hierarchical JSON export cannot be combined with SDTM domain transformation "
+                "(as_sdtm=True)."
+            )
+        forms, variables, intervals = await asyncio.gather(
+            _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms"),
+            _async_safe_fetch_sdk_items(sdk, study_key, "variables", "get_variables"),
+            _async_safe_fetch_sdk_items(sdk, study_key, "intervals", "get_intervals"),
+        )
+        meta_facade = _HierarchyMetadataFacade(
+            forms=forms,
+            variables=variables,
+            intervals=intervals,
+        )
+        canonical_hier_conv = normalize_naming_convention(config.naming_convention)
+        mapper = _create_record_mapper(meta_facade, mask_phi=config.mask_phi)
+        await _async_prime_mapper_lookup_caches(mapper, sdk, study_key)
+        is_mock_hier_mapper = _is_mock_mapper(mapper) or not callable(
+            getattr(mapper, "_get_enrichment_pipeline", None)
+        )
+        hier_kwargs: dict[str, Any] = {"use_labels_as_keys": config.use_labels_as_columns}
+        if config.variable_whitelist is not None:
+            hier_kwargs["variable_whitelist"] = config.variable_whitelist
+        if config.form_whitelist is not None:
+            hier_kwargs["form_whitelist"] = config.form_whitelist
+        if _config_has_streaming_options(config):
+            hier_kwargs["include_deleted"] = config.include_deleted
+        if not config.mask_phi and not _is_mock_mapper(mapper):
+            hier_kwargs["mask_phi"] = False
+        if canonical_hier_conv is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                hier_sig = inspect.signature(mapper.build_hierarchy)
+                if "naming_convention" in hier_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in hier_sig.parameters.values()
+                ):
+                    hier_kwargs["naming_convention"] = canonical_hier_conv
+                    if config.sdtm_domain is not None:
+                        hier_kwargs["domain"] = config.sdtm_domain
+
+        with sdk_governance_context(sdk):
+            hier_pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
+            _seed_mapper_enrichment(mapper, study_key, hier_pipeline, config=config)
+
+        hier_sink = _HierarchicalJSONSink(
+            path,
+            study_key,
+            mapper,
+            hier_kwargs,
+            config,
+            is_mock_hier_mapper=is_mock_hier_mapper,
+        )
+        records_source = _make_async_records_source(sdk, study_key, config)
+        await async_run_streaming_export(
+            sdk,
+            study_key,
+            _SyncExportSinkAdapter(hier_sink, offload_to_thread=True),
+            config,
+            stream_name="json_hierarchical",
+            batch_id_prefix=f"{study_key}/json_hierarchical",
+            records_source=records_source,
+            quality_gate_fn=async_apply_quality_gate,
+            iter_batches_fn=async_iter_batches,
+        )
+        return
+
+    sink = _build_json_collecting_sink(path, study_key, config)
+    await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
 
 
 def export_to_sql(
@@ -6796,6 +7485,45 @@ def export_to_sql(
     engine = create_engine(conn_str)
     sink = TabularSQLSink(table, engine, config)
     _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}")
+
+
+async def async_export_to_sql(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    table: str,
+    conn_str: str,
+    if_exists: Literal["fail", "replace", "append", "delete_rows"] | None = None,
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    manifest_path: str | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to a SQL table via native streaming."""
+    from sqlalchemy import create_engine
+
+    manifest_path = kwargs.pop("manifest_path", manifest_path)
+    if if_exists is not None:
+        kwargs["if_exists"] = if_exists
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    engine = await maybe_to_thread(create_engine, conn_str)
+    sink = TabularSQLSink(table, engine, config)
+    await _async_tabular_export(
+        sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}"
+    )
 
 
 def export_to_duckdb(
@@ -6911,6 +7639,52 @@ def export_to_duckdb(
     )
 
 
+async def async_export_to_duckdb(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    db_path: str | os.PathLike[str],
+    table_name: str,
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to a DuckDB table via native streaming."""
+    try:
+        import duckdb  # noqa: F401
+    except ImportError as error:
+        raise ImportError(
+            "DuckDB export requires the optional 'duckdb' dependency. "
+            "Install with `pip install 'imednet[duckdb]'`."
+        ) from error
+
+    _validate_duckdb_identifier(table_name)
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    sink = TabularDuckDBSink(db_path, table_name, config)
+    await _async_tabular_export(
+        sdk,
+        study_key,
+        sink,
+        config,
+        sanitize=False,
+        stream_name=f"duckdb_{table_name}",
+    )
+
+
 @dataclass
 class _FormExportContext:
     """Per-form metadata and mutable state during a single-pass multi-form export."""
@@ -6949,8 +7723,9 @@ class _FormExportContext:
     domain_group_contexts: list[_FormExportContext] = field(default_factory=list)
 
 
-def _build_form_export_contexts(
-    sdk: Any,
+def _assemble_form_export_contexts(
+    forms: Sequence[Any],
+    all_variables: list[Any],
     study_key: str,
     mapper: Any,
     *,
@@ -6967,17 +7742,7 @@ def _build_form_export_contexts(
     naming_convention: str | None = None,
     preserve_record_id: bool = False,
 ) -> tuple[list[_FormExportContext], list[Any]]:
-    """Fetch study forms and variables once and build per-form export contexts."""
-    forms = list(sdk.forms.list(study_key=study_key))
-    if as_sdtm and sdtm_domain is not None and forms:
-        forms = filter_forms_by_sdtm_domain(forms, sdtm_domain, study_key=study_key)
-    form_filter: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
-    all_variables = (
-        []
-        if (form_whitelist is not None and len(form_whitelist) == 0)
-        or (as_sdtm and sdtm_domain is not None and not forms)
-        else list(sdk.variables.list(study_key=study_key, **form_filter))
-    )
+    """Build per-form export contexts from pre-fetched forms and variables."""
     variables_by_form: dict[int, list[Any]] = {}
     for var in all_variables:
         if var.form_id is not None:
@@ -7068,6 +7833,117 @@ def _build_form_export_contexts(
                 ctx._sdtm_lineage_session = shared_session_map
                 ctx.domain_group_contexts = group_ctxs
     return contexts, all_variables
+
+
+def _build_form_export_contexts(
+    sdk: Any,
+    study_key: str,
+    mapper: Any,
+    *,
+    use_labels_as_columns: bool,
+    variable_whitelist: list[str] | None,
+    form_whitelist: list[int] | None,
+    mask_phi: bool,
+    pipeline: EnrichmentPipeline | None,
+    stream_prefix: str,
+    custom_stream_prefix: str | None,
+    validate_form_key_fn: Callable[[str], None] | None = None,
+    as_sdtm: bool = False,
+    sdtm_domain: str | None = None,
+    naming_convention: str | None = None,
+    preserve_record_id: bool = False,
+) -> tuple[list[_FormExportContext], list[Any]]:
+    """Fetch study forms and variables once and build per-form export contexts."""
+    forms = list(sdk.forms.list(study_key=study_key))
+    if as_sdtm and sdtm_domain is not None and forms:
+        forms = filter_forms_by_sdtm_domain(forms, sdtm_domain, study_key=study_key)
+    form_filter: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
+    all_variables = (
+        []
+        if (form_whitelist is not None and len(form_whitelist) == 0)
+        or (as_sdtm and sdtm_domain is not None and not forms)
+        else list(sdk.variables.list(study_key=study_key, **form_filter))
+    )
+    return _assemble_form_export_contexts(
+        forms,
+        all_variables,
+        study_key,
+        mapper,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        mask_phi=mask_phi,
+        pipeline=pipeline,
+        stream_prefix=stream_prefix,
+        custom_stream_prefix=custom_stream_prefix,
+        validate_form_key_fn=validate_form_key_fn,
+        as_sdtm=as_sdtm,
+        sdtm_domain=sdtm_domain,
+        naming_convention=naming_convention,
+        preserve_record_id=preserve_record_id,
+    )
+
+
+async def _async_build_form_export_contexts(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    mapper: Any,
+    *,
+    use_labels_as_columns: bool,
+    variable_whitelist: list[str] | None,
+    form_whitelist: list[int] | None,
+    mask_phi: bool,
+    pipeline: EnrichmentPipeline | None,
+    stream_prefix: str,
+    custom_stream_prefix: str | None,
+    validate_form_key_fn: Callable[[str], None] | None = None,
+    as_sdtm: bool = False,
+    sdtm_domain: str | None = None,
+    naming_convention: str | None = None,
+    preserve_record_id: bool = False,
+) -> tuple[list[_FormExportContext], list[Any]]:
+    """Asynchronously fetch study forms and variables and build per-form export contexts."""
+    form_filter: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
+    skip_vars_initially = form_whitelist is not None and len(form_whitelist) == 0
+    if as_sdtm and sdtm_domain is not None:
+        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "list_forms")
+        if forms:
+            forms = filter_forms_by_sdtm_domain(forms, sdtm_domain, study_key=study_key)
+        all_variables = (
+            []
+            if skip_vars_initially or not forms
+            else await _async_safe_fetch_sdk_items(
+                sdk, study_key, "variables", "list_variables", extra_kwargs=form_filter
+            )
+        )
+    elif skip_vars_initially:
+        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "list_forms")
+        all_variables = []
+    else:
+        forms, all_variables = await asyncio.gather(
+            _async_safe_fetch_sdk_items(sdk, study_key, "forms", "list_forms"),
+            _async_safe_fetch_sdk_items(
+                sdk, study_key, "variables", "list_variables", extra_kwargs=form_filter
+            ),
+        )
+    return _assemble_form_export_contexts(
+        forms,
+        all_variables,
+        study_key,
+        mapper,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        mask_phi=mask_phi,
+        pipeline=pipeline,
+        stream_prefix=stream_prefix,
+        custom_stream_prefix=custom_stream_prefix,
+        validate_form_key_fn=validate_form_key_fn,
+        as_sdtm=as_sdtm,
+        sdtm_domain=sdtm_domain,
+        naming_convention=naming_convention,
+        preserve_record_id=preserve_record_id,
+    )
 
 
 def _stream_records_across_forms(
@@ -7645,6 +8521,601 @@ def _stream_records_across_forms(
                                     transient_map.clear()
 
 
+async def _async_stream_records_across_forms(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    config: TabularSinkConfig,
+    contexts: list[_FormExportContext],
+    all_variables: list[Any],
+    *,
+    on_active_batch: Callable[[_FormExportContext, list[Any], int], int],
+    on_voided_batch: Callable[[_FormExportContext, list[Any], int], int] | None = None,
+    on_before_checkpoints: Callable[[], None] | None = None,
+) -> None:
+    """Asynchronously stream study records once, route batches per form, and commit checkpoints."""
+    opts = _extract_safe_config_options(config)
+    check_standards = (
+        opts["standards_profile"] is not None or opts["min_standards_score"] is not None
+    )
+    use_checkpoint = opts["incremental"] or opts["state_provider"] is not None
+    provider: StateProviderProtocol | None = None
+    lineage_provider: StateProviderProtocol | None = None
+    if use_checkpoint:
+        provider = (
+            cast(StateProviderProtocol, opts["state_provider"])
+            if opts["state_provider"] is not None
+            else await maybe_to_thread(get_state_provider, ledger_path=opts["ledger_path"])
+        )
+        lineage_provider = provider
+    elif config.as_sdtm and opts["ledger_path"] is not None:
+        lineage_provider = await maybe_to_thread(
+            get_state_provider, ledger_path=opts["ledger_path"]
+        )
+
+    if not contexts:
+        if check_standards:
+            prior_checkpoint_exists = bool(
+                opts["modified_since"] is not None
+                or (
+                    provider is not None
+                    and await maybe_to_thread(
+                        _has_prior_ledger_checkpoint,
+                        provider,
+                        study_key,
+                        opts["cfg_stream_name"] or "records",
+                    )
+                )
+            )
+            empty_gate = _StudyStandardsGateSession(
+                study_key=study_key,
+                config=config,
+                standards_profile=opts["standards_profile"],
+                min_standards_score=opts["min_standards_score"],
+                sdtm_domain=opts["sdtm_domain"],
+                unconfigured_domain_policy=(
+                    opts["unconfigured_domain_policy"]
+                    if opts["unconfigured_domain_policy_explicit"]
+                    else None
+                ),
+                allow_standards_errors=opts["allow_standards_errors"],
+            )
+            await maybe_to_thread(
+                empty_gate.enforce, prior_checkpoint_exists=prior_checkpoint_exists
+            )
+        if on_before_checkpoints is not None:
+            await maybe_to_thread(on_before_checkpoints)
+        return
+
+    stream_failed = False
+    try:
+        async with contextlib.AsyncExitStack() as tx_stack:
+            batch_tx_fn = (
+                getattr(provider, "batch_transaction", None) if provider is not None else None
+            )
+            inst_dict = getattr(provider, "__dict__", {}) if provider is not None else {}
+            has_custom_instance_tx = (
+                "transaction" in inst_dict and "batch_transaction" not in inst_dict
+            )
+            if provider is not None and callable(batch_tx_fn) and not has_custom_instance_tx:
+                tx_map = await tx_stack.enter_async_context(
+                    _async_offload_context_manager(
+                        batch_tx_fn(
+                            study_key,
+                            [ctx.stream_name for ctx in contexts],
+                            fallback_timestamp=opts["modified_since"],
+                        )
+                    )
+                )
+                for ctx in contexts:
+                    ctx.tx = tx_map[ctx.stream_name]
+            elif provider is not None:
+                for ctx in contexts:
+                    ctx.tx = await tx_stack.enter_async_context(
+                        _async_offload_context_manager(
+                            provider.transaction(
+                                study_key,
+                                ctx.stream_name,
+                                fallback_timestamp=opts["modified_since"],
+                            )
+                        )
+                    )
+
+            for ctx in contexts:
+                if ctx.tx is not None:
+                    raw_last = ctx.tx.get("last_timestamp")
+                    ctx.watermark = (
+                        normalize_watermark_datetime(raw_last)
+                        if isinstance(raw_last, (datetime, str))
+                        else None
+                    ) or opts["modified_since"]
+                    raw_meta = ctx.tx.get("metadata")
+                    if isinstance(raw_meta, dict):
+                        ctx_meta = raw_meta
+                    else:
+                        ctx_meta = {}
+                        ctx.tx["metadata"] = ctx_meta
+                    if (
+                        not config.as_sdtm
+                        and ctx.sink is not None
+                        and hasattr(ctx.sink, "bind_stream_metadata")
+                    ):
+                        ctx.sink.bind_stream_metadata(ctx_meta)
+                else:
+                    ctx.watermark = opts["modified_since"]
+
+                ctx._active_state_provider = lineage_provider
+                ctx._active_stream_name = ctx.stream_name
+                ctx._active_study_key = study_key
+                ctx._active_tx = ctx.tx
+                ctx._active_form_domain_map = build_form_sdtm_domain_map(
+                    [ctx.form],
+                    study_key=study_key,
+                )
+
+            domain_sessions_by_group: list[
+                tuple[str, SdtmLineageSession, list[_FormExportContext]]
+            ] = []
+            if config.as_sdtm:
+                grouped_ctxs: dict[str, list[_FormExportContext]] = {}
+                for ctx in contexts:
+                    dom_code = resolve_sdtm_domain(
+                        ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
+                        fallback="AE",
+                    )
+                    grouped_ctxs.setdefault(dom_code, []).append(ctx)
+                for dom_code, group_ctxs in grouped_ctxs.items():
+                    merged_lin: dict[str, dict[str, Any]] = {}
+                    merged_wm: dict[str, int] = {}
+                    merged_seq_counters: dict[str, int] = {}
+                    merged_record_seqs: dict[str, int] = {}
+                    for g_ctx in group_ctxs:
+                        if lineage_provider is not None and (
+                            g_ctx.tx is None or g_ctx.tx.get("_lineage_hydrated") is not True
+                        ):
+                            p_lin, p_wm = await maybe_to_thread(
+                                _read_provider_lineage_payload,
+                                lineage_provider,
+                                study_key,
+                                g_ctx.stream_name,
+                            )
+                            _merge_lineage_mapping(merged_lin, merged_wm, p_lin, p_wm)
+                        if isinstance(g_ctx.tx, dict):
+                            g_meta = g_ctx.tx.get("metadata")
+                            if isinstance(g_meta, Mapping):
+                                _merge_lineage_mapping(
+                                    merged_lin,
+                                    merged_wm,
+                                    g_meta.get("sdtm_lineage"),
+                                    g_meta.get("sdtm_seq_watermarks"),
+                                )
+                                raw_sc = g_meta.get("sdtm_seq_counters")
+                                if isinstance(raw_sc, Mapping):
+                                    for sk, sv in raw_sc.items():
+                                        if isinstance(sv, int) and not isinstance(sv, bool):
+                                            sk_s = str(sk)
+                                            merged_seq_counters[sk_s] = max(
+                                                merged_seq_counters.get(sk_s, 0),
+                                                sv,
+                                            )
+                                raw_rs = g_meta.get("sdtm_record_seqs")
+                                if isinstance(raw_rs, Mapping):
+                                    for rk, rv in raw_rs.items():
+                                        if isinstance(rv, int) and not isinstance(rv, bool):
+                                            merged_record_seqs[str(rk)] = rv
+                    domain_session = SdtmLineageSession.from_payload(
+                        study_key,
+                        f"domain:{dom_code}",
+                        lineage=merged_lin,
+                        watermarks=merged_wm,
+                    )
+                    if dom_code != "DM" and merged_seq_counters:
+                        domain_session.seed_watermarks(dom_code, merged_seq_counters)
+                    shared_sc = (
+                        domain_session.domain_seq_counters.setdefault(dom_code, {})
+                        if dom_code != "DM"
+                        else merged_seq_counters
+                    )
+                    shared_rs = dict(merged_record_seqs)
+                    for g_ctx in group_ctxs:
+                        g_ctx.seq_counters = shared_sc
+                        g_ctx.record_seqs = shared_rs
+                        g_ctx._domain_sdtm_session = domain_session
+                        g_ctx.domain_group_contexts = group_ctxs
+                    domain_sessions_by_group.append((dom_code, domain_session, group_ctxs))
+
+            for ctx in contexts:
+                if ctx.sink is not None:
+                    for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
+                        if target_obj is not None:
+                            with contextlib.suppress(Exception):
+                                target_obj._active_state_provider = lineage_provider
+                                target_obj._active_stream_name = ctx.stream_name
+                                target_obj._active_study_key = study_key
+                                target_obj._active_tx = ctx.tx
+                                target_obj._active_form_domain_map = ctx._active_form_domain_map
+                                target_obj._domain_sdtm_session = ctx._domain_sdtm_session
+
+            if all(ctx.watermark is not None for ctx in contexts):
+                study_watermark: datetime | None = min(
+                    cast(datetime, ctx.watermark) for ctx in contexts
+                )
+            else:
+                study_watermark = None
+
+            any_reconcile_voided = any(
+                (not opts["include_deleted"])
+                and opts["idempotent"]
+                and (use_checkpoint or ctx.watermark is not None)
+                for ctx in contexts
+            )
+            exclude_deleted_upstream = (not opts["include_deleted"]) and (not any_reconcile_voided)
+
+            by_form_id = {ctx.form_id: ctx for ctx in contexts}
+            by_form_key = {ctx.form_key: ctx for ctx in contexts}
+
+            def _resolve_ctx(record: Any) -> _FormExportContext | None:
+                fid, fk = extract_record_form_ref(record)
+                if fid is not None and fid in by_form_id:
+                    return by_form_id[fid]
+                if fk is not None and fk in by_form_key:
+                    return by_form_key[fk]
+                return None
+
+            effective_form_whitelist = (
+                [ctx.form_id for ctx in contexts]
+                if (
+                    config.form_whitelist is not None
+                    or (config.as_sdtm and config.sdtm_domain is not None)
+                )
+                else None
+            )
+            merged_filter = _merge_form_whitelist_into_filter(
+                opts["record_filter"], effective_form_whitelist
+            )
+            sdtm_sort = _SDTM_RECORDS_SORT if config.as_sdtm else None
+            raw_records = async_iter_filtered_sdk_records(
+                sdk,
+                study_key,
+                watermark=study_watermark,
+                record_filter=merged_filter,
+                record_data_filter=opts["record_data_filter"],
+                exclude_deleted_upstream=exclude_deleted_upstream,
+                sort=sdtm_sort,
+            )
+
+            pending_flushes: list[tuple[Literal["active", "voided"], str, list[Any], int]] = []
+
+            def _enqueue_active_flush(fk: str, batch: list[Any], batch_idx: int) -> None:
+                pending_flushes.append(("active", fk, batch, batch_idx))
+
+            def _enqueue_voided_flush(fk: str, batch: list[Any], batch_idx: int) -> None:
+                if on_voided_batch is not None:
+                    pending_flushes.append(("voided", fk, batch, batch_idx))
+
+            async def _drain_pending_flushes() -> None:
+                while pending_flushes:
+                    flushes = list(pending_flushes)
+                    pending_flushes.clear()
+                    for kind, fk, batch, batch_idx in flushes:
+                        ctx = by_form_key[fk]
+                        if kind == "active":
+                            written = await maybe_to_thread(on_active_batch, ctx, batch, batch_idx)
+                            ctx.total_written += written
+                            if written > 0:
+                                ctx.wrote_any = True
+                        elif on_voided_batch is not None:
+                            ctx.total_reconciled += await maybe_to_thread(
+                                on_voided_batch, ctx, batch, batch_idx
+                            )
+
+            router = BoundedFormBufferRouter(
+                [ctx.form_key for ctx in contexts],
+                batch_size=opts["batch_size"],
+                max_buffered_records=opts["max_buffered_records"],
+                on_flush_active=_enqueue_active_flush,
+                on_flush_voided=_enqueue_voided_flush if any_reconcile_voided else None,
+            )
+
+            def _pop_form_accepted_candidate(ctx: _FormExportContext, rec: Any) -> None:
+                bucket = ctx.pending_gate.get(id(rec))
+                if bucket:
+                    bucket.pop(0)
+                    if not bucket:
+                        del ctx.pending_gate[id(rec)]
+                    return
+                rec_id = extract_record_id(rec)
+                if rec_id is None:
+                    return
+                for obj_id, candidate_bucket in list(ctx.pending_gate.items()):
+                    for idx, (cand_rec, _) in enumerate(candidate_bucket):
+                        if extract_record_id(cand_rec) == rec_id:
+                            candidate_bucket.pop(idx)
+                            if not candidate_bucket:
+                                del ctx.pending_gate[obj_id]
+                            return
+
+            if check_standards:
+                study_forms = [ctx.form for ctx in contexts]
+                base_form_map = build_form_sdtm_domain_map(study_forms, study_key=study_key)
+                readiness_form_map = _build_readiness_form_domain_map(
+                    study_forms,
+                    base_form_map,
+                    configured_domain=opts["sdtm_domain"],
+                )
+                gate_session = _StudyStandardsGateSession(
+                    study_key=study_key,
+                    config=config,
+                    standards_profile=opts["standards_profile"],
+                    min_standards_score=opts["min_standards_score"],
+                    sdtm_domain=opts["sdtm_domain"],
+                    form_domain_map=readiness_form_map or None,
+                    unconfigured_domain_policy=(
+                        opts["unconfigured_domain_policy"]
+                        if opts["unconfigured_domain_policy_explicit"]
+                        else None
+                    ),
+                    allow_standards_errors=opts["allow_standards_errors"],
+                )
+                max_buffered = resolve_max_buffered_records(
+                    opts["batch_size"],
+                    opts["max_buffered_records"],
+                )
+                active_spool = _RecordSpool(max_buffered)
+                voided_spool = _RecordSpool(max_buffered)
+                spooled_voided_ts: list[tuple[str, datetime]] = []
+                try:
+
+                    async def _observe_and_spool() -> AsyncIterator[Any]:
+                        async for rec in raw_records:
+                            ctx = _resolve_ctx(rec)
+                            if ctx is None:
+                                continue
+                            rec_ts = extract_record_timestamp(rec)
+                            if ctx.watermark is not None:
+                                if rec_ts is not None:
+                                    if rec_ts < ctx.watermark:
+                                        continue
+                                elif study_watermark is None or study_watermark < ctx.watermark:
+                                    continue
+
+                            if not opts["include_deleted"] and is_record_deleted(rec):
+                                if opts["idempotent"] and (
+                                    use_checkpoint or ctx.watermark is not None
+                                ):
+                                    if rec_ts is not None:
+                                        spooled_voided_ts.append((ctx.form_key, rec_ts))
+                                    voided_spool.append((ctx.form_key, rec))
+                                continue
+
+                            ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+                            yield rec
+
+                    spooled_gated: AsyncIterable[Any] = async_apply_quality_gate(
+                        sdk,
+                        study_key,
+                        _observe_and_spool(),
+                        config,
+                        variables=all_variables,
+                        forms=study_forms,
+                    )
+
+                    if config.as_sdtm:
+                        combined_form_map: dict[Any, str] = {}
+                        for ctx in contexts:
+                            combined_form_map.update(ctx._active_form_domain_map)
+                        spooled_gated = async_iter_subject_ordered_sdtm_records(
+                            spooled_gated,
+                            study_key=study_key,
+                            sdtm_domain=opts["sdtm_domain"],
+                            form_domain_map=combined_form_map or None,
+                            mask_phi=config.mask_phi,
+                            source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
+                        )
+
+                    async for rec in spooled_gated:
+                        matched_ctx = _resolve_ctx(rec)
+                        if matched_ctx is not None:
+                            _pop_form_accepted_candidate(matched_ctx, rec)
+                            rec_ts = extract_record_timestamp(rec)
+                            if rec_ts is not None:
+                                matched_ctx.exported_timestamps.append(rec_ts)
+                            gate_session.add_record(rec)
+                            active_spool.append((matched_ctx.form_key, rec))
+
+                    has_prior_ledger = False
+                    if provider is not None:
+                        for ctx in contexts:
+                            if await maybe_to_thread(
+                                _has_prior_ledger_checkpoint,
+                                provider,
+                                study_key,
+                                ctx.stream_name,
+                            ):
+                                has_prior_ledger = True
+                                break
+                    prior_checkpoint_exists = bool(
+                        opts["modified_since"] is not None
+                        or any(ctx.watermark is not None for ctx in contexts)
+                        or has_prior_ledger
+                    )
+                    await maybe_to_thread(
+                        gate_session.enforce, prior_checkpoint_exists=prior_checkpoint_exists
+                    )
+
+                    for fk, ts in spooled_voided_ts:
+                        by_form_key[fk].exported_timestamps.append(ts)
+                    for fk, v_rec in voided_spool.iter_items():
+                        router.add_voided(fk, v_rec)
+                        await _drain_pending_flushes()
+                    for fk, a_rec in active_spool.iter_items():
+                        router.add_active(fk, a_rec)
+                        await _drain_pending_flushes()
+                    router.flush_all()
+                    await _drain_pending_flushes()
+                finally:
+                    active_spool.close()
+                    voided_spool.close()
+            else:
+
+                async def _observe_and_route() -> AsyncIterator[Any]:
+                    async for rec in raw_records:
+                        ctx = _resolve_ctx(rec)
+                        if ctx is None:
+                            continue
+                        rec_ts = extract_record_timestamp(rec)
+                        if ctx.watermark is not None:
+                            if rec_ts is not None:
+                                if rec_ts < ctx.watermark:
+                                    continue
+                            elif study_watermark is None or study_watermark < ctx.watermark:
+                                continue
+
+                        if not opts["include_deleted"] and is_record_deleted(rec):
+                            if opts["idempotent"] and (use_checkpoint or ctx.watermark is not None):
+                                if rec_ts is not None:
+                                    ctx.exported_timestamps.append(rec_ts)
+                                router.add_voided(ctx.form_key, rec)
+                                await _drain_pending_flushes()
+                            continue
+
+                        ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+                        yield rec
+
+                gated_records: AsyncIterable[Any] = async_apply_quality_gate(
+                    sdk,
+                    study_key,
+                    _observe_and_route(),
+                    config,
+                    variables=all_variables,
+                    forms=[ctx.form for ctx in contexts],
+                )
+
+                if config.as_sdtm:
+                    combined_form_map = {}
+                    for ctx in contexts:
+                        combined_form_map.update(ctx._active_form_domain_map)
+                    gated_records = async_iter_subject_ordered_sdtm_records(
+                        gated_records,
+                        study_key=study_key,
+                        sdtm_domain=opts["sdtm_domain"],
+                        form_domain_map=combined_form_map or None,
+                        mask_phi=config.mask_phi,
+                        source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
+                    )
+
+                async for rec in gated_records:
+                    matched_ctx = _resolve_ctx(rec)
+                    if matched_ctx is not None:
+                        _pop_form_accepted_candidate(matched_ctx, rec)
+                        rec_ts = extract_record_timestamp(rec)
+                        if rec_ts is not None:
+                            matched_ctx.exported_timestamps.append(rec_ts)
+                        router.add_active(matched_ctx.form_key, rec)
+                        await _drain_pending_flushes()
+                router.flush_all()
+                await _drain_pending_flushes()
+
+            for ctx in contexts:
+                rejected_timestamps = [
+                    rec_ts for bucket in ctx.pending_gate.values() for _, rec_ts in bucket
+                ]
+                ctx.pending_gate.clear()
+                if rejected_timestamps:
+                    if any(rec_ts is None for rec_ts in rejected_timestamps):
+                        ctx.max_ts = None
+                    else:
+                        min_rejected_ts = min(ts for ts in rejected_timestamps if ts is not None)
+                        eligible_ts = [
+                            ts for ts in ctx.exported_timestamps if ts <= min_rejected_ts
+                        ]
+                        ctx.max_ts = max(eligible_ts) if eligible_ts else None
+                elif ctx.exported_timestamps:
+                    ctx.max_ts = max(ctx.exported_timestamps)
+                ctx.exported_timestamps.clear()
+
+            if on_before_checkpoints is not None:
+                await maybe_to_thread(on_before_checkpoints)
+
+            if config.as_sdtm and domain_sessions_by_group:
+                for _dom_code, domain_session, group_ctxs in domain_sessions_by_group:
+                    if domain_session.deleted_lineage_ids:
+                        persisted_lineage: dict[str, dict[str, Any] | None] = {
+                            **domain_session.full_lineage,
+                            **dict.fromkeys(domain_session.deleted_lineage_ids, None),
+                        }
+                    else:
+                        persisted_lineage = dict(domain_session.full_lineage)
+                    persisted_wm = dict(domain_session.watermarks)
+                    for g_ctx in group_ctxs:
+                        if isinstance(g_ctx.tx, dict):
+                            g_meta = g_ctx.tx.setdefault("metadata", {})
+                            if not isinstance(g_meta, dict):
+                                g_meta = {}
+                                g_ctx.tx["metadata"] = g_meta
+                            g_meta["sdtm_lineage"] = dict(persisted_lineage)
+                            g_meta["sdtm_seq_watermarks"] = dict(persisted_wm)
+                            g_meta["sdtm_seq_counters"] = dict(g_ctx.seq_counters)
+                            g_meta["sdtm_record_seqs"] = dict(g_ctx.record_seqs)
+                        elif lineage_provider is not None and (persisted_lineage or persisted_wm):
+                            record_fn = getattr(lineage_provider, "record_sdtm_lineage", None)
+                            if callable(record_fn):
+                                with contextlib.suppress(Exception):
+                                    await maybe_to_thread(
+                                        record_fn,
+                                        study_key,
+                                        g_ctx.stream_name,
+                                        lineage_updates=dict(persisted_lineage),
+                                        seq_watermarks=dict(persisted_wm),
+                                    )
+
+            for ctx in contexts:
+                if ctx.tx is not None:
+                    ctx.tx["records_processed"] = ctx.total_written + ctx.total_reconciled
+                    if ctx.max_ts is not None:
+                        ctx.tx["new_timestamp"] = ctx.max_ts
+    except BaseException:
+        stream_failed = True
+        raise
+    finally:
+        for ctx in contexts:
+            if stream_failed:
+                _evict_uncommitted_dm_from_target(ctx)
+            ctx.tx = None
+            ctx._active_tx = None
+            ctx._active_state_provider = None
+            ctx._active_stream_name = None
+            ctx._active_study_key = None
+            ctx._active_form_domain_map.clear()
+            ctx._synced_sdtm_session_id = None
+            ctx._domain_sdtm_session = None
+            if stream_failed:
+                ctx.seq_counters.clear()
+                ctx.record_seqs.clear()
+            if ctx.sink is not None:
+                for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
+                    if target_obj is not None:
+                        if stream_failed:
+                            _evict_uncommitted_dm_from_target(target_obj)
+                        for attr_name in (
+                            "_active_tx",
+                            "_active_state_provider",
+                            "_active_stream_name",
+                            "_active_study_key",
+                            "_active_form_domain_map",
+                            "_domain_sdtm_session",
+                        ):
+                            with contextlib.suppress(Exception):
+                                setattr(target_obj, attr_name, None)
+                        if hasattr(target_obj, "_synced_sdtm_session_id"):
+                            with contextlib.suppress(Exception):
+                                target_obj._synced_sdtm_session_id = None
+                        if stream_failed:
+                            for dict_attr in ("_seq_counters", "_record_seqs"):
+                                transient_map = getattr(target_obj, dict_attr, None)
+                                if isinstance(transient_map, dict):
+                                    transient_map.clear()
+
+
 def _make_form_sink_config(
     study_key: str,
     config: TabularSinkConfig,
@@ -7772,10 +9243,16 @@ def _enter_form_transform_sink(
     *,
     study_key: str | None = None,
     study_variable_whitelist: Sequence[str] | None = None,
+    allow_sync_refresh: bool = True,
 ) -> None:
     """Wrap ``inner_sink`` in ``_TabularTransformSink`` and register it on ``sink_stack``."""
     refresh_fn: Callable[[], tuple[list[str], dict[str, str], Any] | None] | None = None
-    if study_key and not form_config.as_sdtm and not _is_mock_mapper(state.mapper):
+    if (
+        allow_sync_refresh
+        and study_key
+        and not form_config.as_sdtm
+        and not _is_mock_mapper(state.mapper)
+    ):
 
         def _refresh_form_variables() -> tuple[list[str], dict[str, str], Any] | None:
             wl_list = (
@@ -8045,6 +9522,122 @@ def export_to_duckdb_by_form(
             shared_conn.close()
 
 
+async def async_export_to_duckdb_by_form(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    db_path: str | os.PathLike[str],
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to separate DuckDB tables for each form."""
+    try:
+        import duckdb
+    except ImportError as error:
+        raise ImportError(
+            "DuckDB export requires the optional 'duckdb' dependency. "
+            "Install with `pip install 'imednet[duckdb]'`."
+        ) from error
+
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    state = _prepare_form_export_state(sdk, study_key, config)
+    contexts, all_variables = await _async_build_form_export_contexts(
+        sdk,
+        study_key,
+        state.mapper,
+        use_labels_as_columns=config.use_labels_as_columns,
+        variable_whitelist=config.variable_whitelist,
+        form_whitelist=config.form_whitelist,
+        mask_phi=config.mask_phi,
+        pipeline=state.pipeline,
+        stream_prefix="duckdb",
+        custom_stream_prefix=config.stream_name,
+        validate_form_key_fn=_validate_duckdb_identifier,
+        as_sdtm=config.as_sdtm,
+        sdtm_domain=config.sdtm_domain,
+        naming_convention=config.naming_convention,
+        preserve_record_id=should_preserve_sdtm_record_id(config),
+    )
+
+    resolved_db_path = _coerce_path_str(db_path)
+    shared_conn: Any = None
+
+    def _get_shared_conn() -> Any:
+        nonlocal shared_conn
+        if shared_conn is None:
+            shared_conn = duckdb.connect(resolved_db_path, config={"threads": "1"})
+        return shared_conn
+
+    sink_stack = contextlib.ExitStack()
+
+    def _setup_ddb_sinks() -> None:
+        for ctx in contexts:
+            form_config = _make_form_sink_config(
+                study_key,
+                config,
+                ctx,
+                use_labels_as_columns=config.use_labels_as_columns,
+            )
+            inner_ddb_sink = TabularDuckDBSink(
+                db_path,
+                ctx.form_key,
+                form_config,
+                contract_types=ctx.contract_types,
+                conn_factory=_get_shared_conn,
+            )
+            _enter_form_transform_sink(
+                sink_stack,
+                ctx,
+                inner_ddb_sink,
+                form_config,
+                state,
+                study_key=study_key,
+                study_variable_whitelist=config.variable_whitelist,
+                allow_sync_refresh=False,
+            )
+
+    def _finalize_and_flush_ddb_sinks() -> None:
+        for ctx in contexts:
+            if ctx.sink is not None:
+                ctx.sink.flush_pending_sdtm()
+        sink_stack.close()
+
+    try:
+        if contexts and not config.as_sdtm:
+            await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
+        await maybe_to_thread(_setup_ddb_sinks)
+        on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
+        await _async_stream_records_across_forms(
+            sdk,
+            study_key,
+            config,
+            contexts,
+            all_variables,
+            on_active_batch=on_active_batch,
+            on_voided_batch=on_voided_batch,
+            on_before_checkpoints=_finalize_and_flush_ddb_sinks,
+        )
+    finally:
+        await maybe_to_thread(sink_stack.close)
+        if shared_conn is not None:
+            await maybe_to_thread(shared_conn.close)
+
+
 def export_to_sql_by_form(
     sdk: ImednetSDK,
     study_key: str,
@@ -8202,6 +9795,142 @@ def export_to_sql_by_form(
             on_voided_batch=on_voided_batch,
             on_before_checkpoints=_finalize_and_flush_sql_sinks,
         )
+
+
+async def async_export_to_sql_by_form(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    conn_str: str,
+    if_exists: Literal["fail", "replace", "append", "delete_rows"] | None = None,
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to separate SQL tables for each form."""
+    from sqlalchemy import create_engine
+
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    resolved_if_exists: Literal["fail", "replace", "append", "delete_rows"] = (
+        if_exists if if_exists is not None else ("replace" if config.idempotent else "append")
+    )
+
+    state = _prepare_form_export_state(sdk, study_key, config)
+    engine = await maybe_to_thread(create_engine, conn_str)
+    contexts, all_variables = await _async_build_form_export_contexts(
+        sdk,
+        study_key,
+        state.mapper,
+        use_labels_as_columns=config.use_labels_as_columns,
+        variable_whitelist=config.variable_whitelist,
+        form_whitelist=config.form_whitelist,
+        mask_phi=config.mask_phi,
+        pipeline=state.pipeline,
+        stream_prefix="sql",
+        custom_stream_prefix=config.stream_name,
+        as_sdtm=config.as_sdtm,
+        sdtm_domain=config.sdtm_domain,
+        naming_convention=config.naming_convention,
+        preserve_record_id=should_preserve_sdtm_record_id(config),
+    )
+
+    is_incremental = _is_incremental_config(config)
+    sink_stack = contextlib.ExitStack()
+
+    def _setup_sql_sinks() -> None:
+        for ctx in contexts:
+            form_pandas_kwargs = dict(config.pandas_kwargs)
+            if if_exists is not None and not is_incremental:
+                form_pandas_kwargs["if_exists"] = if_exists
+            form_config = _make_form_sink_config(
+                study_key,
+                config,
+                ctx,
+                use_labels_as_columns=config.use_labels_as_columns,
+                pandas_kwargs=form_pandas_kwargs,
+            )
+            inner_sql_sink = TabularSQLSink(ctx.form_key, engine, form_config)
+            inner_sql_sink.set_contract_types(ctx.contract_types)
+            _enter_form_transform_sink(
+                sink_stack,
+                ctx,
+                inner_sql_sink,
+                form_config,
+                state,
+                study_key=study_key,
+                study_variable_whitelist=config.variable_whitelist,
+                allow_sync_refresh=False,
+            )
+
+    def _finalize_and_flush_sql_sinks() -> None:
+        for ctx in contexts:
+            if ctx.sink is not None:
+                ctx.sink.flush_pending_sdtm()
+        if (
+            not is_incremental
+            and config.idempotent
+            and resolved_if_exists != "fail"
+            and not isinstance(engine, NonCallableMock)
+        ):
+            for ctx in contexts:
+                if not ctx.wrote_any and not (
+                    config.as_sdtm and getattr(ctx.sink, "_dm_flush_batch_counter", 0) > 0
+                ):
+                    empty_df = _build_empty_contract_df(ctx.contract_types)
+                    sql_sink = cast(TabularSQLSink, ctx.sink._inner)
+
+                    def _write_empty(
+                        target_df: pd.DataFrame = empty_df,
+                        target_table: str = ctx.form_key,
+                        target_kwargs: Mapping[str, Any] = sql_sink._cfg.pandas_kwargs,
+                    ) -> int:
+                        _to_sql_with_chunking(
+                            target_df,
+                            target_table,
+                            engine,
+                            if_exists=resolved_if_exists,
+                            **target_kwargs,
+                        )
+                        return 0
+
+                    sql_sink._execute_with_retry(
+                        "export_sql_empty",
+                        f"{study_key}/{ctx.form_key}/empty",
+                        _write_empty,
+                    )
+        sink_stack.close()
+
+    try:
+        if contexts and not config.as_sdtm:
+            await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
+        await maybe_to_thread(_setup_sql_sinks)
+        on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
+        await _async_stream_records_across_forms(
+            sdk,
+            study_key,
+            config,
+            contexts,
+            all_variables,
+            on_active_batch=on_active_batch,
+            on_voided_batch=on_voided_batch,
+            on_before_checkpoints=_finalize_and_flush_sql_sinks,
+        )
+    finally:
+        await maybe_to_thread(sink_stack.close)
 
 
 def _resolve_long_sql_column_names(
@@ -8596,11 +10325,89 @@ def export_to_long_sql(
     )
 
 
+async def async_export_to_long_sql(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    table_name: str,
+    conn_str: str,
+    *,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    chunk_size: int = 1000,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to a normalized long-format SQL table."""
+    if pd is None:
+        raise ImportError(
+            "pandas is required for export_to_long_sql. Install with "
+            "\"pip install 'imednet[export]'\"."
+        )
+    from sqlalchemy import create_engine
+
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
+        study_key,
+        kwargs,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    engine = await maybe_to_thread(create_engine, conn_str)
+    with sdk_governance_context(sdk):
+        pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
+
+    if config.as_sdtm:
+        sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
+        await _async_tabular_export(
+            sdk,
+            study_key,
+            sdtm_sql_sink,
+            config,
+            sanitize=False,
+            stream_name=f"long_sql_{table_name}",
+        )
+        return
+
+    records_source = _make_async_records_source(sdk, study_key, config)
+    long_sink = _LongSQLSink(
+        table_name,
+        engine,
+        config,
+        chunk_size=chunk_size,
+        pipeline=pipeline,
+        variable_whitelist=config.variable_whitelist,
+        form_whitelist=config.form_whitelist,
+    )
+    await async_run_streaming_export(
+        sdk,
+        study_key,
+        _SyncExportSinkAdapter(long_sink, offload_to_thread=True),
+        config,
+        stream_name=f"long_sql_{table_name}",
+        batch_id_prefix=f"{study_key}/long_sql/{table_name}",
+        records_source=records_source,
+        quality_gate_fn=async_apply_quality_gate,
+        iter_batches_fn=async_iter_batches,
+    )
+
+
 def export_to_hive_parquet(*args: Any, **kwargs: Any) -> None:
     """Export study records to a Hive-partitioned Parquet directory layout."""
     from .parquet import export_to_hive_parquet as _hive_export
 
     return _hive_export(*args, **kwargs)
+
+
+async def async_export_to_hive_parquet(*args: Any, **kwargs: Any) -> None:
+    """Asynchronously export study records to a Hive-partitioned Parquet directory layout."""
+    from .parquet import async_export_to_hive_parquet as _async_hive_export
+
+    return await _async_hive_export(*args, **kwargs)
 
 
 def export_to_odm(*args: Any, **kwargs: Any) -> None:
@@ -8610,11 +10417,25 @@ def export_to_odm(*args: Any, **kwargs: Any) -> None:
     return _odm_export(*args, **kwargs)
 
 
+async def async_export_to_odm(*args: Any, **kwargs: Any) -> None:
+    """Asynchronously export study snapshot to CDISC ODM 1.3.2 XML."""
+    from .cdisc_export import async_export_to_odm as _async_odm_export
+
+    return await _async_odm_export(*args, **kwargs)
+
+
 def export_to_dataset_json(*args: Any, **kwargs: Any) -> None:
     """Export study clinical datasets to CDISC Dataset-JSON v1.1."""
     from .cdisc_export import export_to_dataset_json as _dsj_export
 
     return _dsj_export(*args, **kwargs)
+
+
+async def async_export_to_dataset_json(*args: Any, **kwargs: Any) -> None:
+    """Asynchronously export study clinical datasets to CDISC Dataset-JSON v1.1."""
+    from .cdisc_export import async_export_to_dataset_json as _async_dsj_export
+
+    return await _async_dsj_export(*args, **kwargs)
 
 
 _UNPATCHED_EXPORTS: dict[str, Callable[..., Any]] = {

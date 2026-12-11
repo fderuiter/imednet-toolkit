@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import hashlib
@@ -10,7 +11,8 @@ import os
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import NonCallableMock
 
 from imednet.core.context import sdk_governance_context
@@ -48,8 +50,13 @@ from imednet.integrations.sink_base import (
     ExportSink,
     SdtmLineageSession,
     SinkConfig,
+    _async_safe_fetch_sdk_items,
     _get_or_create_sdtm_lineage_session,
+    _SyncExportSinkAdapter,
     apply_quality_gate,
+    async_apply_quality_gate,
+    async_iter_batches,
+    async_run_streaming_export,
     commit_sdtm_lineage,
     deduplicate_sdtm_rows,
     extract_record_id,
@@ -64,7 +71,8 @@ from imednet.models.sdtm import build_form_sdtm_domain_map
 from imednet.utils.tabular import MASKED_SENTINEL
 
 if TYPE_CHECKING:
-    from imednet.sdk import ImednetSDK
+    from imednet.sdk import AsyncImednetSDK, ImednetSDK
+    from imednet.spi.facade import AsyncImednetFacade
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +280,7 @@ class _OdmArchiveSink(ExportSink):
         manifest_path: str | None = None,
         enrichment_pipeline: Any = None,
         phi_keys: Collection[str] | None = None,
+        prefetched_metadata: Mapping[str, list[Any]] | None = None,
     ) -> None:
         super().__init__(config)
         self._sdk = sdk
@@ -291,6 +300,9 @@ class _OdmArchiveSink(ExportSink):
         self._manifest_path = manifest_path
         self._pipeline = enrichment_pipeline
         self._phi_keys = set(phi_keys or ())
+        self._prefetched_metadata: dict[str, list[Any]] | None = (
+            dict(prefetched_metadata) if prefetched_metadata is not None else None
+        )
         self._staged_by_id: dict[str, Any] = {}
         self._unkeyed_records: list[Any] = []
         self._voided_ids: set[str] = set()
@@ -395,28 +407,44 @@ class _OdmArchiveSink(ExportSink):
                 )
                 prior_archive = None
 
-        forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
-        variables = _safe_fetch_sdk_items(self._sdk, self._study_key, "variables", "get_variables")
-        intervals = _safe_fetch_sdk_items(self._sdk, self._study_key, "intervals", "get_intervals")
-        sites = _safe_fetch_sdk_items(self._sdk, self._study_key, "sites", "get_sites")
-        users = _safe_fetch_sdk_items(self._sdk, self._study_key, "users", "get_users")
-        subjects = _safe_fetch_sdk_items(self._sdk, self._study_key, "subjects", "get_subjects")
-        visits = _safe_fetch_sdk_items(self._sdk, self._study_key, "visits", "get_visits")
-        revisions = (
-            _safe_fetch_sdk_items(
-                self._sdk,
-                self._study_key,
-                "record_revisions",
-                "get_record_revisions",
+        prefetched = self._prefetched_metadata
+        if prefetched is not None:
+            forms = prefetched.get("forms", [])
+            variables = prefetched.get("variables", [])
+            intervals = prefetched.get("intervals", [])
+            sites = prefetched.get("sites", [])
+            users = prefetched.get("users", [])
+            subjects = prefetched.get("subjects", [])
+            visits = prefetched.get("visits", [])
+            revisions = prefetched.get("record_revisions", [])
+            queries = prefetched.get("queries", [])
+        else:
+            forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
+            variables = _safe_fetch_sdk_items(
+                self._sdk, self._study_key, "variables", "get_variables"
             )
-            if self._include_audit_trail
-            else []
-        )
-        queries = (
-            _safe_fetch_sdk_items(self._sdk, self._study_key, "queries", "get_queries")
-            if self._include_annotations
-            else []
-        )
+            intervals = _safe_fetch_sdk_items(
+                self._sdk, self._study_key, "intervals", "get_intervals"
+            )
+            sites = _safe_fetch_sdk_items(self._sdk, self._study_key, "sites", "get_sites")
+            users = _safe_fetch_sdk_items(self._sdk, self._study_key, "users", "get_users")
+            subjects = _safe_fetch_sdk_items(self._sdk, self._study_key, "subjects", "get_subjects")
+            visits = _safe_fetch_sdk_items(self._sdk, self._study_key, "visits", "get_visits")
+            revisions = (
+                _safe_fetch_sdk_items(
+                    self._sdk,
+                    self._study_key,
+                    "record_revisions",
+                    "get_record_revisions",
+                )
+                if self._include_audit_trail
+                else []
+            )
+            queries = (
+                _safe_fetch_sdk_items(self._sdk, self._study_key, "queries", "get_queries")
+                if self._include_annotations
+                else []
+            )
 
         with sdk_governance_context(self._sdk):
             delta_archive = build_odm_archive(
@@ -911,6 +939,7 @@ class _DatasetJsonSink(ExportSink):
         manifest_path: str | None = None,
         enrichment_pipeline: Any = None,
         phi_keys: Collection[str] | None = None,
+        prefetched_metadata: Mapping[str, list[Any]] | None = None,
     ) -> None:
         super().__init__(config)
         self._sdk = sdk
@@ -932,6 +961,9 @@ class _DatasetJsonSink(ExportSink):
         self._manifest_path = manifest_path
         self._pipeline = enrichment_pipeline
         self._phi_keys = set(phi_keys or ())
+        self._prefetched_metadata: dict[str, list[Any]] | None = (
+            dict(prefetched_metadata) if prefetched_metadata is not None else None
+        )
         self._staged_by_id: dict[str, Any] = {}
         self._unkeyed_records: list[Any] = []
         self._voided_ids: set[str] = set()
@@ -1031,18 +1063,24 @@ class _DatasetJsonSink(ExportSink):
         )
 
         with sdk_governance_context(self._sdk):
-            forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
-            visits = _safe_fetch_sdk_items(self._sdk, self._study_key, "visits", "get_visits")
-            variables = (
-                _safe_fetch_sdk_items(
-                    self._sdk,
-                    self._study_key,
-                    "variables",
-                    "get_variables",
+            prefetched = self._prefetched_metadata
+            if prefetched is not None:
+                forms = prefetched.get("forms", [])
+                visits = prefetched.get("visits", [])
+                variables = prefetched.get("variables", [])
+            else:
+                forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
+                visits = _safe_fetch_sdk_items(self._sdk, self._study_key, "visits", "get_visits")
+                variables = (
+                    _safe_fetch_sdk_items(
+                        self._sdk,
+                        self._study_key,
+                        "variables",
+                        "get_variables",
+                    )
+                    if (not effective_sdtm or self.config.mask_phi)
+                    else []
                 )
-                if (not effective_sdtm or self.config.mask_phi)
-                else []
-            )
             effective_preserve_rec_id = should_preserve_sdtm_record_id(
                 self.config,
                 self._preserve_record_id,
@@ -1403,26 +1441,151 @@ def _reject_unsupported_odm_options(
         )
 
 
-def export_to_odm(
-    sdk: ImednetSDK,
+class _AsyncOdmArchiveSink(_SyncExportSinkAdapter):
+    """Native async CDISC ODM 1.3.2 sink fetching secondary metadata concurrently via ``asyncio.gather``."""
+
+    def __init__(self, sync_sink: _OdmArchiveSink) -> None:
+        super().__init__(sync_sink, offload_to_thread=True)
+
+    async def flush(self) -> None:
+        sync_sink = cast(_OdmArchiveSink, self._sync_sink)
+        if sync_sink._flushed:
+            return
+        is_incremental = is_incremental_sink_config(sync_sink.config)
+        staged_any = bool(sync_sink._staged_by_id or sync_sink._unkeyed_records)
+        if (
+            is_incremental
+            and sync_sink.config.idempotent
+            and not staged_any
+            and not sync_sink._voided_ids
+            and sync_sink._path.exists()
+            and sync_sink._path.stat().st_size > 0
+        ):
+            sync_sink._flushed = True
+            return
+
+        fetches: list[tuple[str, str, str]] = [
+            ("forms", "forms", "get_forms"),
+            ("variables", "variables", "get_variables"),
+            ("intervals", "intervals", "get_intervals"),
+            ("sites", "sites", "get_sites"),
+            ("users", "users", "get_users"),
+            ("subjects", "subjects", "get_subjects"),
+            ("visits", "visits", "get_visits"),
+        ]
+        if sync_sink._include_audit_trail:
+            fetches.append(("record_revisions", "record_revisions", "get_record_revisions"))
+        if sync_sink._include_annotations:
+            fetches.append(("queries", "queries", "get_queries"))
+
+        results = await asyncio.gather(
+            *(
+                _async_safe_fetch_sdk_items(sync_sink._sdk, sync_sink._study_key, ep, method)
+                for _, ep, method in fetches
+            )
+        )
+        sync_sink._prefetched_metadata = {
+            key: items for (key, _, _), items in zip(fetches, results, strict=True)
+        }
+        await super().flush()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        try:
+            if exc_type is None:
+                await self.flush()
+        finally:
+            await self.close()
+
+
+class _AsyncDatasetJsonSink(_SyncExportSinkAdapter):
+    """Native async CDISC Dataset-JSON v1.1 sink fetching secondary metadata concurrently."""
+
+    def __init__(self, sync_sink: _DatasetJsonSink) -> None:
+        super().__init__(sync_sink, offload_to_thread=True)
+
+    async def flush(self) -> None:
+        sync_sink = cast(_DatasetJsonSink, self._sync_sink)
+        if sync_sink._flushed:
+            return
+        if sync_sink._creation_datetime is not None:
+            normalize_odm_datetime(sync_sink._creation_datetime, strict=True)
+        is_incremental = is_incremental_sink_config(sync_sink.config)
+        staged_any = bool(sync_sink._staged_by_id or sync_sink._unkeyed_records)
+        has_voided = bool(
+            sync_sink._voided_ids or sync_sink._voided_sdtm_keys or sync_sink._voided_records
+        )
+        is_dir_target = sync_sink._path.is_dir() or sync_sink._path.suffix == ""
+        if (
+            is_incremental
+            and sync_sink.config.idempotent
+            and not staged_any
+            and not has_voided
+            and sync_sink._path.exists()
+            and (is_dir_target or sync_sink._path.stat().st_size > 0)
+        ):
+            sync_sink._flushed = True
+            return
+
+        effective_sdtm = (
+            bool(sync_sink.config.as_sdtm)
+            if getattr(sync_sink.config, "_as_sdtm_explicit", False)
+            else bool(sync_sink.config.as_sdtm or sync_sink.config.sdtm_domain)
+        )
+        fetches: list[tuple[str, str, str]] = [
+            ("forms", "forms", "get_forms"),
+            ("visits", "visits", "get_visits"),
+        ]
+        if not effective_sdtm or sync_sink.config.mask_phi:
+            fetches.append(("variables", "variables", "get_variables"))
+        results = await asyncio.gather(
+            *(
+                _async_safe_fetch_sdk_items(sync_sink._sdk, sync_sink._study_key, ep, method)
+                for _, ep, method in fetches
+            )
+        )
+        sync_sink._prefetched_metadata = {
+            key: items for (key, _, _), items in zip(fetches, results, strict=True)
+        }
+        await super().flush()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        try:
+            if exc_type is None:
+                await self.flush()
+        finally:
+            await self.close()
+
+
+def _prepare_odm_export(
+    sdk: Any,
     study_key: str,
-    path: str | os.PathLike[str] | None = None,
+    path: str | os.PathLike[str] | None,
     *,
-    config: SinkConfig | None = None,
-    data_dictionary: DataDictionary | None = None,
-    reference_data: Sequence[OdmReferenceData] = (),
-    include_audit_trail: bool = True,
-    include_annotations: bool = True,
-    variable_whitelist: list[str] | None = None,
-    form_whitelist: list[int] | None = None,
-    metadata_version_oid: str = "MDV.001",
-    file_oid: str | None = None,
-    creation_datetime: str | None = None,
-    quality_gate_enabled: bool = False,
-    mask_phi: bool = True,
-    **kwargs: Any,
-) -> None:
-    """Export a study snapshot to CDISC ODM 1.3.2 XML with incremental checkpointing and PHI redaction."""
+    config: SinkConfig | None,
+    data_dictionary: DataDictionary | None,
+    reference_data: Sequence[OdmReferenceData],
+    include_audit_trail: bool,
+    include_annotations: bool,
+    variable_whitelist: list[str] | None,
+    form_whitelist: list[int] | None,
+    metadata_version_oid: str,
+    file_oid: str | None,
+    creation_datetime: str | None,
+    quality_gate_enabled: bool,
+    mask_phi: bool,
+    kwargs: dict[str, Any],
+) -> tuple[SinkConfig, _OdmArchiveSink]:
+    """Resolve config, governance rules, and archive sink for sync/async ODM exports."""
     _reject_unsupported_odm_options(config, kwargs)
     manifest_arg = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -1464,41 +1627,32 @@ def export_to_odm(
         enrichment_pipeline=pipeline,
         phi_keys=phi_keys,
     )
-    run_streaming_export(
-        sdk,
-        study_key,
-        sink,
-        resolved_cfg,
-        stream_name=resolved_cfg.stream_name or "odm",
-        batch_id_prefix=f"{study_key}/odm",
-        quality_gate_fn=apply_quality_gate,
-        iter_batches_fn=iter_batches,
-    )
+    return resolved_cfg, sink
 
 
-def export_to_dataset_json(
-    sdk: ImednetSDK,
+def _prepare_dataset_json_export(
+    sdk: Any,
     study_key: str,
-    path: str | os.PathLike[str] | None = None,
+    path: str | os.PathLike[str] | None,
     *,
-    config: SinkConfig | None = None,
-    use_labels_as_columns: bool = False,
-    variable_whitelist: list[str] | None = None,
-    form_whitelist: list[int] | None = None,
-    form_key: str | None = None,
-    as_sdtm: bool | None = None,
-    sdtm_domain: str | None = None,
-    naming_convention: str | None = None,
-    preserve_record_id: bool | None = None,
-    metadata_version_oid: str = "MDV.001",
-    file_oid: str | None = None,
-    creation_datetime: str | None = None,
-    indent: int = 2,
-    quality_gate_enabled: bool = False,
-    mask_phi: bool = True,
-    **kwargs: Any,
-) -> None:
-    """Export study clinical datasets to CDISC Dataset-JSON v1.1 for CDASH Forms or SDTM domains."""
+    config: SinkConfig | None,
+    use_labels_as_columns: bool,
+    variable_whitelist: list[str] | None,
+    form_whitelist: list[int] | None,
+    form_key: str | None,
+    as_sdtm: bool | None,
+    sdtm_domain: str | None,
+    naming_convention: str | None,
+    preserve_record_id: bool | None,
+    metadata_version_oid: str,
+    file_oid: str | None,
+    creation_datetime: str | None,
+    indent: int,
+    quality_gate_enabled: bool,
+    mask_phi: bool,
+    kwargs: dict[str, Any],
+) -> tuple[SinkConfig, _DatasetJsonSink]:
+    """Resolve config, governance rules, and sink for sync/async Dataset-JSON exports."""
     manifest_arg = kwargs.pop("manifest_path", None)
     domain_alias = kwargs.pop("domain", None)
     kw_form_key = kwargs.pop("form_key", None)
@@ -1572,6 +1726,153 @@ def export_to_dataset_json(
         enrichment_pipeline=pipeline,
         phi_keys=phi_keys,
     )
+    return resolved_cfg, sink
+
+
+def export_to_odm(
+    sdk: ImednetSDK,
+    study_key: str,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    config: SinkConfig | None = None,
+    data_dictionary: DataDictionary | None = None,
+    reference_data: Sequence[OdmReferenceData] = (),
+    include_audit_trail: bool = True,
+    include_annotations: bool = True,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    metadata_version_oid: str = "MDV.001",
+    file_oid: str | None = None,
+    creation_datetime: str | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Export a study snapshot to CDISC ODM 1.3.2 XML with incremental checkpointing and PHI redaction."""
+    resolved_cfg, sink = _prepare_odm_export(
+        sdk,
+        study_key,
+        path,
+        config=config,
+        data_dictionary=data_dictionary,
+        reference_data=reference_data,
+        include_audit_trail=include_audit_trail,
+        include_annotations=include_annotations,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        metadata_version_oid=metadata_version_oid,
+        file_oid=file_oid,
+        creation_datetime=creation_datetime,
+        quality_gate_enabled=quality_gate_enabled,
+        mask_phi=mask_phi,
+        kwargs=kwargs,
+    )
+    run_streaming_export(
+        sdk,
+        study_key,
+        sink,
+        resolved_cfg,
+        stream_name=resolved_cfg.stream_name or "odm",
+        batch_id_prefix=f"{study_key}/odm",
+        quality_gate_fn=apply_quality_gate,
+        iter_batches_fn=iter_batches,
+    )
+
+
+async def async_export_to_odm(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    config: SinkConfig | None = None,
+    data_dictionary: DataDictionary | None = None,
+    reference_data: Sequence[OdmReferenceData] = (),
+    include_audit_trail: bool = True,
+    include_annotations: bool = True,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    metadata_version_oid: str = "MDV.001",
+    file_oid: str | None = None,
+    creation_datetime: str | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export a study snapshot to CDISC ODM 1.3.2 XML with concurrent metadata prefetch."""
+    resolved_cfg, sink = _prepare_odm_export(
+        sdk,
+        study_key,
+        path,
+        config=config,
+        data_dictionary=data_dictionary,
+        reference_data=reference_data,
+        include_audit_trail=include_audit_trail,
+        include_annotations=include_annotations,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        metadata_version_oid=metadata_version_oid,
+        file_oid=file_oid,
+        creation_datetime=creation_datetime,
+        quality_gate_enabled=quality_gate_enabled,
+        mask_phi=mask_phi,
+        kwargs=kwargs,
+    )
+    await async_run_streaming_export(
+        sdk,
+        study_key,
+        _AsyncOdmArchiveSink(sink),
+        resolved_cfg,
+        stream_name=resolved_cfg.stream_name or "odm",
+        batch_id_prefix=f"{study_key}/odm",
+        quality_gate_fn=async_apply_quality_gate,
+        iter_batches_fn=async_iter_batches,
+    )
+
+
+def export_to_dataset_json(
+    sdk: ImednetSDK,
+    study_key: str,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    config: SinkConfig | None = None,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    form_key: str | None = None,
+    as_sdtm: bool | None = None,
+    sdtm_domain: str | None = None,
+    naming_convention: str | None = None,
+    preserve_record_id: bool | None = None,
+    metadata_version_oid: str = "MDV.001",
+    file_oid: str | None = None,
+    creation_datetime: str | None = None,
+    indent: int = 2,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Export study clinical datasets to CDISC Dataset-JSON v1.1 for CDASH Forms or SDTM domains."""
+    resolved_cfg, sink = _prepare_dataset_json_export(
+        sdk,
+        study_key,
+        path,
+        config=config,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        form_key=form_key,
+        as_sdtm=as_sdtm,
+        sdtm_domain=sdtm_domain,
+        naming_convention=naming_convention,
+        preserve_record_id=preserve_record_id,
+        metadata_version_oid=metadata_version_oid,
+        file_oid=file_oid,
+        creation_datetime=creation_datetime,
+        indent=indent,
+        quality_gate_enabled=quality_gate_enabled,
+        mask_phi=mask_phi,
+        kwargs=kwargs,
+    )
     run_streaming_export(
         sdk,
         study_key,
@@ -1584,7 +1885,65 @@ def export_to_dataset_json(
     )
 
 
+async def async_export_to_dataset_json(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    config: SinkConfig | None = None,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    form_key: str | None = None,
+    as_sdtm: bool | None = None,
+    sdtm_domain: str | None = None,
+    naming_convention: str | None = None,
+    preserve_record_id: bool | None = None,
+    metadata_version_oid: str = "MDV.001",
+    file_oid: str | None = None,
+    creation_datetime: str | None = None,
+    indent: int = 2,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study clinical datasets to CDISC Dataset-JSON v1.1."""
+    resolved_cfg, sink = _prepare_dataset_json_export(
+        sdk,
+        study_key,
+        path,
+        config=config,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        form_key=form_key,
+        as_sdtm=as_sdtm,
+        sdtm_domain=sdtm_domain,
+        naming_convention=naming_convention,
+        preserve_record_id=preserve_record_id,
+        metadata_version_oid=metadata_version_oid,
+        file_oid=file_oid,
+        creation_datetime=creation_datetime,
+        indent=indent,
+        quality_gate_enabled=quality_gate_enabled,
+        mask_phi=mask_phi,
+        kwargs=kwargs,
+    )
+    await async_run_streaming_export(
+        sdk,
+        study_key,
+        _AsyncDatasetJsonSink(sink),
+        resolved_cfg,
+        stream_name=resolved_cfg.stream_name or "dataset_json",
+        batch_id_prefix=f"{study_key}/dataset_json",
+        quality_gate_fn=async_apply_quality_gate,
+        iter_batches_fn=async_iter_batches,
+    )
+
+
 __all__ = [
+    "async_export_to_dataset_json",
+    "async_export_to_odm",
     "export_to_dataset_json",
     "export_to_odm",
 ]
