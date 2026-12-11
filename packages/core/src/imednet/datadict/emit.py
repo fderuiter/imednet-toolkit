@@ -1342,7 +1342,6 @@ def _resolve_signature_id_attr(
     inline_sig: OdmSignature | None,
     *,
     used_xml_ids: set[str],
-    known_target_xml_ids: set[str] | None,
     id_scope: _ContainerIdScope | None = None,
 ) -> tuple[str | None, str | None]:
     """Pre-allocate inline Signature/@ID if needed and resolve @SignatureID IDREF."""
@@ -1356,16 +1355,13 @@ def _resolve_signature_id_attr(
 
     resolved_sig_ref: str | None = None
     if sig_id:
-        valid_idrefs = (
-            used_xml_ids if known_target_xml_ids is None else (used_xml_ids | known_target_xml_ids)
-        )
         if inline_sig is not None and inline_sig.id == sig_id and inline_sig_id:
             candidate = inline_sig_id
         elif id_scope is not None and sig_id in id_scope.sig_id_remap:
             candidate = id_scope.sig_id_remap[sig_id]
         else:
             candidate = sig_id
-        if candidate in valid_idrefs:
+        if candidate in used_xml_ids:
             resolved_sig_ref = candidate
     return inline_sig_id, resolved_sig_ref
 
@@ -1435,7 +1431,6 @@ def _build_item_data_elem(
     *,
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
-    known_target_xml_ids: set[str] | None = None,
     id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
@@ -1481,7 +1476,6 @@ def _build_item_data_elem(
         item.signature_id,
         item.signature,
         used_xml_ids=used_xml_ids,
-        known_target_xml_ids=known_target_xml_ids,
         id_scope=id_scope,
     )
 
@@ -1499,9 +1493,6 @@ def _build_item_data_elem(
         else:
             inline_ann_ids.append(None)
 
-    valid_idrefs = (
-        used_xml_ids if known_target_xml_ids is None else (used_xml_ids | known_target_xml_ids)
-    )
     if item.audit_record_id:
         if (
             item.audit_record is not None
@@ -1513,7 +1504,7 @@ def _build_item_data_elem(
             resolved_ar_ref = id_scope.audit_id_remap[item.audit_record_id]
         else:
             resolved_ar_ref = item.audit_record_id
-        if resolved_ar_ref in valid_idrefs:
+        if resolved_ar_ref in used_xml_ids:
             attribs["AuditRecordID"] = resolved_ar_ref
 
     if resolved_sig_ref:
@@ -1526,7 +1517,7 @@ def _build_item_data_elem(
             resolved_ann_ref = id_scope.ann_id_remap[item.annotation_id]
         else:
             resolved_ann_ref = item.annotation_id
-        if resolved_ann_ref in valid_idrefs:
+        if resolved_ann_ref in used_xml_ids:
             attribs["AnnotationID"] = resolved_ann_ref
             if is_sensitive_item and id_scope is not None:
                 id_scope.sensitive_ann_ids.add(resolved_ann_ref)
@@ -1577,7 +1568,6 @@ def _build_item_group_data_elem(
     *,
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
-    known_target_xml_ids: set[str] | None = None,
     id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
@@ -1596,7 +1586,6 @@ def _build_item_group_data_elem(
         ig.signature_id,
         ig.signature,
         used_xml_ids=used_xml_ids,
-        known_target_xml_ids=known_target_xml_ids,
         id_scope=id_scope,
     )
     if resolved_sig_ref:
@@ -1635,7 +1624,6 @@ def _build_item_group_data_elem(
             item,
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
-            known_target_xml_ids=known_target_xml_ids,
             id_scope=id_scope,
             sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
@@ -1651,7 +1639,6 @@ def _build_form_data_elem(
     *,
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
-    known_target_xml_ids: set[str] | None = None,
     id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
@@ -1670,7 +1657,6 @@ def _build_form_data_elem(
         fd.signature_id,
         fd.signature,
         used_xml_ids=used_xml_ids,
-        known_target_xml_ids=known_target_xml_ids,
         id_scope=id_scope,
     )
     if resolved_sig_ref:
@@ -1709,7 +1695,6 @@ def _build_form_data_elem(
             ig,
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
-            known_target_xml_ids=known_target_xml_ids,
             id_scope=id_scope,
             sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
@@ -1724,7 +1709,6 @@ def _build_subject_data_elem(
     *,
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
-    known_target_xml_ids: set[str] | None = None,
     id_scope: _ContainerIdScope | None = None,
     sensitive_oid_cache: dict[str, bool] | None = None,
     allow_remove: bool = True,
@@ -1741,7 +1725,6 @@ def _build_subject_data_elem(
         subj.signature_id,
         subj.signature,
         used_xml_ids=used_xml_ids,
-        known_target_xml_ids=known_target_xml_ids,
         id_scope=id_scope,
     )
     if resolved_subj_sig_ref:
@@ -1800,7 +1783,6 @@ def _build_subject_data_elem(
             se.signature_id,
             se.signature,
             used_xml_ids=used_xml_ids,
-            known_target_xml_ids=known_target_xml_ids,
             id_scope=id_scope,
         )
         if resolved_se_sig_ref:
@@ -1845,7 +1827,6 @@ def _build_subject_data_elem(
                 fd,
                 item_meta_by_oid=item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
-                known_target_xml_ids=known_target_xml_ids,
                 id_scope=id_scope,
                 sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
@@ -1865,7 +1846,6 @@ def _build_subject_data_elem(
                 fd,
                 item_meta_by_oid=item_meta_by_oid,
                 used_xml_ids=used_xml_ids,
-                known_target_xml_ids=known_target_xml_ids,
                 id_scope=id_scope,
                 sensitive_oid_cache=sensitive_oid_cache,
                 allow_remove=allow_remove,
@@ -1970,7 +1950,6 @@ def _build_reference_data_elem(
     *,
     item_meta_by_oid: dict[str, tuple[str, str | None]],
     used_xml_ids: set[str],
-    known_target_xml_ids: set[str] | None = None,
     preallocated_ar_ids: Sequence[str | None] = (),
     preallocated_sig_ids: Sequence[str | None] = (),
     preallocated_ann_ids: Sequence[str | None] = (),
@@ -1994,7 +1973,6 @@ def _build_reference_data_elem(
             ig,
             item_meta_by_oid=item_meta_by_oid,
             used_xml_ids=used_xml_ids,
-            known_target_xml_ids=known_target_xml_ids,
             id_scope=active_scope,
             sensitive_oid_cache=sensitive_oid_cache,
             allow_remove=allow_remove,
@@ -3284,7 +3262,6 @@ def write_odm_xml_stream(
         pool_ann_ids_by_clin.append(clin_ann_resolved)
         clin_scopes.append(clin_scope)
 
-    reserved_pool_ids: set[str] = set(used_xml_ids)
     clin_for_scan = (
         [effective_clin_list[0].model_copy(update={"subjects": ()}), *effective_clin_list[1:]]
         if (subject_stream is not None and effective_clin_list)
@@ -3356,7 +3333,6 @@ def write_odm_xml_stream(
                     ref,
                     item_meta_by_oid=pre_item_meta_by_oid,
                     used_xml_ids=used_xml_ids,
-                    known_target_xml_ids=reserved_pool_ids,
                     preallocated_ar_ids=pool_ar_ids_by_ref[r_idx],
                     preallocated_sig_ids=pool_sig_ids_by_ref[r_idx],
                     preallocated_ann_ids=pool_ann_ids_by_ref[r_idx],
@@ -3394,7 +3370,6 @@ def write_odm_xml_stream(
                         subj,
                         item_meta_by_oid=pre_item_meta_by_oid,
                         used_xml_ids=used_xml_ids,
-                        known_target_xml_ids=reserved_pool_ids,
                         id_scope=stream_scope,
                         sensitive_oid_cache=sensitive_oid_cache,
                         allow_remove=allow_remove,
@@ -3520,7 +3495,6 @@ def write_odm_xml_stream(
                             subj,
                             item_meta_by_oid=item_meta_by_oid,
                             used_xml_ids=used_xml_ids,
-                            known_target_xml_ids=reserved_pool_ids,
                             id_scope=clin_scope,
                             sensitive_oid_cache=sensitive_oid_cache,
                             allow_remove=allow_remove,

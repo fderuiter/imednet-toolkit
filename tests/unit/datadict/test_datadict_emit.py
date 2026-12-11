@@ -1860,3 +1860,341 @@ def test_odm_emitters_enforce_default_xsd_gate_before_committing_output(tmp_path
     # Explicit validate_xsd=False bypasses XSD gate when requested
     raw_unvalidated = to_odm_xml(dd, file_type="InvalidType", validate_xsd=False)
     assert 'FileType="InvalidType"' in raw_unvalidated
+
+
+def test_write_odm_xml_stream_resolves_forward_pool_idrefs_and_masks_phi() -> None:
+    """write_odm_xml_stream resolves forward AuditRecordID, SignatureID, and AnnotationID pool refs in both in-memory and streamed modes."""
+    import io
+
+    from imednet.datadict.cdisc_builders import validate_odm_xml
+    from imednet.datadict.exchange import (
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmLocation,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+    )
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="POOL_STUDY", source="cdisc_odm"),
+        forms=[
+            Form(
+                formKey="AE",
+                formName="Adverse Events",
+                variables=[
+                    Variable(
+                        variableName="AETERM",
+                        label="AE Term",
+                        variableType="Text",
+                        sequence=1,
+                    ),
+                    Variable(
+                        variableName="PATNAME",
+                        label="Patient Legal Name",
+                        variableType="Text",
+                        sequence=2,
+                    ),
+                ],
+            )
+        ],
+    )
+    subject = OdmSubjectData(
+        subjectKey="SUBJ-001",
+        siteLocationOID="LOC.1",
+        signatureID="SIG_SUBJ",
+        studyEvents=(
+            OdmStudyEventData(
+                studyEventOID="SE.VISIT1",
+                signatureID="SIG_SE",
+                forms=(
+                    OdmFormData(
+                        formOID="AE",
+                        signatureID="SIG_FORM",
+                        itemGroups=(
+                            OdmItemGroupData(
+                                itemGroupOID="IG_AE",
+                                itemGroupRepeatKey="1",
+                                signatureID="SIG_IG",
+                                items=(
+                                    OdmItemData(
+                                        itemOID="AETERM",
+                                        value="Headache",
+                                        auditRecordID="AR_POOL_1",
+                                        signatureID="SIG_ITEM",
+                                        annotationID="ANN_POOL_1",
+                                    ),
+                                    OdmItemData(
+                                        itemOID="PATNAME",
+                                        value="Jane Secret",
+                                        annotationID="ANN_SENSITIVE_1",
+                                    ),
+                                    OdmItemData(
+                                        itemOID="AETERM",
+                                        value="NoRefs",
+                                    ),
+                                    OdmItemData(
+                                        itemOID="AETERM",
+                                        value="DanglingRefs",
+                                        auditRecordID="AR_MISSING",
+                                        signatureID="SIG_MISSING",
+                                        annotationID="ANN_MISSING",
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    pool_audits = (
+        OdmAuditRecord(
+            id="AR_POOL_1",
+            userOID="USR.1",
+            locationOID="LOC.1",
+            dateTimeStamp="2026-03-15T12:00:00Z",
+            reasonForChange="Verified source",
+        ),
+    )
+    pool_sigs = tuple(
+        OdmSignature(
+            id=sig_id,
+            userOID="USR.1",
+            locationOID="LOC.1",
+            signatureOID="SIGDEF.1",
+            dateTimeStamp="2026-03-15T12:05:00Z",
+        )
+        for sig_id in ("SIG_SUBJ", "SIG_SE", "SIG_FORM", "SIG_IG", "SIG_ITEM")
+    )
+    pool_anns = (
+        OdmAnnotation(seqNum=1, id="ANN_POOL_1", comment="General query note"),
+        OdmAnnotation(seqNum=2, id="ANN_SENSITIVE_1", comment="Sensitive PHI note"),
+    )
+    admin = (
+        OdmAdminData(
+            studyOID="POOL_STUDY",
+            users=(OdmUser(oid="USR.1", fullName="Investigator One"),),
+            locations=(OdmLocation(oid="LOC.1", name="Site One"),),
+            signatureDefs=(
+                OdmSignatureDef(
+                    oid="SIGDEF.1",
+                    meaning="Approval",
+                    legalReason="Electronic signature",
+                ),
+            ),
+        ),
+    )
+    archive = OdmArchive(
+        fileOID="OID.POOL.01",
+        creationDateTime="2026-03-15T12:00:00Z",
+        metaDataVersionOID="MDV.POOL",
+        dataDictionary=dd,
+        adminData=admin,
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="POOL_STUDY",
+                metaDataVersionOID="MDV.POOL",
+                subjects=(subject,),
+                auditRecords=pool_audits,
+                signatures=pool_sigs,
+                annotations=pool_anns,
+            ),
+        ),
+    )
+
+    mem_buf = io.StringIO()
+    write_odm_xml_stream(archive, mem_buf)
+    mem_xml = mem_buf.getvalue()
+
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(archive, stream_buf, subject_stream=iter([subject]))
+    stream_xml = stream_buf.getvalue()
+
+    assert mem_xml == stream_xml
+    assert validate_odm_xml(mem_xml) == []
+
+    root = fromstring(mem_xml)
+    ns = {"odm": "http://www.cdisc.org/ns/odm/v1.3"}
+    subj_el = root.find(".//odm:SubjectData", ns)
+    se_el = root.find(".//odm:StudyEventData", ns)
+    form_el = root.find(".//odm:FormData", ns)
+    ig_el = root.find(".//odm:ItemGroupData", ns)
+    item_els = root.findall(".//odm:ItemData", ns)
+
+    assert subj_el is not None and subj_el.attrib.get("SignatureID") == "SIG_SUBJ"
+    assert se_el is not None and se_el.attrib.get("SignatureID") == "SIG_SE"
+    assert form_el is not None and form_el.attrib.get("SignatureID") == "SIG_FORM"
+    assert ig_el is not None and ig_el.attrib.get("SignatureID") == "SIG_IG"
+
+    assert item_els[0].attrib.get("AuditRecordID") == "AR_POOL_1"
+    assert item_els[0].attrib.get("SignatureID") == "SIG_ITEM"
+    assert item_els[0].attrib.get("AnnotationID") == "ANN_POOL_1"
+    assert item_els[1].attrib.get("Value") == "***MASKED***"
+    assert item_els[1].attrib.get("AnnotationID") == "ANN_SENSITIVE_1"
+    assert "AuditRecordID" not in item_els[2].attrib
+    assert "SignatureID" not in item_els[2].attrib
+    assert "AnnotationID" not in item_els[2].attrib
+    assert "AuditRecordID" not in item_els[3].attrib
+    assert "SignatureID" not in item_els[3].attrib
+    assert "AnnotationID" not in item_els[3].attrib
+
+    comments_by_id = {
+        el.attrib["ID"]: (
+            el.find("odm:Comment", ns).text if el.find("odm:Comment", ns) is not None else None
+        )
+        for el in root.findall(".//odm:Annotations/odm:Annotation", ns)
+    }
+    assert comments_by_id["ANN_POOL_1"] == "General query note"
+    assert comments_by_id["ANN_SENSITIVE_1"] == "***MASKED***"
+
+    reloaded = load_odm_archive(mem_xml, strict=True)
+    assert len(reloaded.clinical_data[0].subjects) == 1
+
+
+def test_write_odm_xml_stream_scales_linearly_with_large_unreferenced_pools() -> None:
+    """write_odm_xml_stream avoids quadratic slowdown when emitting many ItemData elements alongside large audit/annotation pools."""
+    import io
+    import time
+
+    from imednet.datadict.exchange import (
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmLocation,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+    )
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="SCALE_STUDY", source="cdisc_odm"),
+        forms=[
+            Form(
+                formKey="AE",
+                formName="Adverse Events",
+                variables=[
+                    Variable(
+                        variableName="AETERM",
+                        label="AE Term",
+                        variableType="Text",
+                        sequence=1,
+                    ),
+                ],
+            )
+        ],
+    )
+    admin = (
+        OdmAdminData(
+            studyOID="SCALE_STUDY",
+            users=(OdmUser(oid="USR.1", fullName="User One"),),
+            locations=(OdmLocation(oid="LOC.1", name="Site One"),),
+            signatureDefs=(
+                OdmSignatureDef(
+                    oid="SIGDEF.1",
+                    meaning="Approval",
+                    legalReason="Electronic signature",
+                ),
+            ),
+        ),
+    )
+
+    def _emit_elapsed(pool_size: int) -> tuple[float, str]:
+        audits = tuple(
+            OdmAuditRecord(
+                id=f"AR_{i}",
+                userOID="USR.1",
+                locationOID="LOC.1",
+                dateTimeStamp="2026-03-15T12:00:00Z",
+            )
+            for i in range(pool_size)
+        )
+        sigs = (
+            (
+                OdmSignature(
+                    id="SIG_0",
+                    userOID="USR.1",
+                    locationOID="LOC.1",
+                    signatureOID="SIGDEF.1",
+                    dateTimeStamp="2026-03-15T12:00:00Z",
+                ),
+            )
+            if pool_size > 0
+            else ()
+        )
+        anns = tuple(
+            OdmAnnotation(seqNum=i + 1, id=f"ANN_{i}", comment=f"Note {i}")
+            for i in range(min(pool_size, 500))
+        )
+        items = tuple(
+            OdmItemData(
+                itemOID="AETERM",
+                value=f"Term {i}",
+                auditRecordID="AR_0" if (i == 0 and pool_size > 0) else None,
+                signatureID="SIG_0" if (i == 0 and pool_size > 0) else None,
+                annotationID="ANN_0" if (i == 0 and pool_size > 0) else None,
+            )
+            for i in range(5000)
+        )
+        subj = OdmSubjectData(
+            subjectKey="SUBJ-1",
+            studyEvents=(
+                OdmStudyEventData(
+                    studyEventOID="SE.1",
+                    forms=(
+                        OdmFormData(
+                            formOID="AE",
+                            itemGroups=(OdmItemGroupData(itemGroupOID="IG_AE", items=items),),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        archive = OdmArchive(
+            fileOID="OID.SCALE",
+            creationDateTime="2026-03-15T12:00:00Z",
+            metaDataVersionOID="MDV.1",
+            dataDictionary=dd,
+            adminData=admin,
+            clinicalData=(
+                OdmClinicalData(
+                    studyOID="SCALE_STUDY",
+                    metaDataVersionOID="MDV.1",
+                    subjects=(subj,),
+                    auditRecords=audits,
+                    signatures=sigs,
+                    annotations=anns,
+                ),
+            ),
+        )
+        buf = io.StringIO()
+        start = time.perf_counter()
+        write_odm_xml_stream(archive, buf, validate_xsd=False)
+        return time.perf_counter() - start, buf.getvalue()
+
+    # Warm up and measure M=0 baseline vs M=4,000 unreferenced pool
+    base_elapsed, _ = _emit_elapsed(0)
+    large_elapsed, large_xml = _emit_elapsed(4000)
+
+    assert 'AuditRecordID="AR_0"' in large_xml
+    assert 'SignatureID="SIG_0"' in large_xml
+    assert 'AnnotationID="ANN_0"' in large_xml
+    # Quadratic set unions made M=4,000 ~25-30x slower; linear emission stays well within a modest bound
+    assert large_elapsed < max(base_elapsed * 10.0, 2.0), (
+        f"Expected linear scaling with large pool, got base={base_elapsed:.3f}s, large={large_elapsed:.3f}s"
+    )
