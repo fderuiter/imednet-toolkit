@@ -3041,8 +3041,8 @@ def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_lo
         ),
         Variable(
             variable_id=2,
-            variable_name="SECRET_VAR",
-            label="Secret Variable",
+            variable_name="EXCLUDED_VAR",
+            label="Excluded Variable",
             variable_type="text",
             form_id=1,
             form_key="DM",
@@ -3090,7 +3090,7 @@ def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_lo
             interval_id=10,
             form_id=1,
             form_key="DM",
-            record_data={"AGE": 42, "SECRET_VAR": "classified"},
+            record_data={"AGE": 42, "EXCLUDED_VAR": "excluded_value"},
             date_created=datetime(2025, 1, 10, 9, 0, tzinfo=UTC),
             date_modified=datetime(2025, 1, 10, 9, 5, tzinfo=UTC),
         ),
@@ -3144,11 +3144,11 @@ def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_lo
             annotation_id=9002,
             record_id=1,
             subject_key="SUBJ-01",
-            variable="SECRET_VAR",
-            description="Check secret variable",
+            variable="EXCLUDED_VAR",
+            description="Check excluded variable",
             status=QueryStatus.OPEN,
             query_comments=[
-                QueryComment(sequence=1, comment="Secret query", user="secret_query_user")
+                QueryComment(sequence=1, comment="Excluded query", user="excluded_query_user")
             ],
         ),
         Query(
@@ -3213,8 +3213,8 @@ def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_lo
 
     xml_text = out_path.read_text(encoding="utf-8")
     for forbidden in (
-        "SECRET_VAR",
-        "classified",
+        "EXCLUDED_VAR",
+        "excluded_value",
         "AETERM",
         "Headache",
         "SUBJ-02",
@@ -3226,7 +3226,7 @@ def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_lo
         "AR.2",
         "AR_2",
         "out_of_scope_cra",
-        "secret_query_user",
+        "excluded_query_user",
         "ae_query_user",
         "LOC.99",
     ):

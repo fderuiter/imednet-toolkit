@@ -3529,7 +3529,9 @@ def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_loa
     from imednet.datadict.models import ItemGroup
 
     dm_age = DictVar(variableName="AGE", variableType="Integer", label="Age", sequence=1)
-    dm_secret = DictVar(variableName="SECRET_VAR", variableType="Text", label="Secret", sequence=2)
+    dm_excluded = DictVar(
+        variableName="EXCLUDED_VAR", variableType="Text", label="Excluded", sequence=2
+    )
     ae_term = DictVar(variableName="AETERM", variableType="Text", label="AE Term", sequence=1)
     dd = DataDictionary(
         metadata=Metadata(
@@ -3554,8 +3556,10 @@ def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_loa
                 formId=1,
                 formKey="DM",
                 formName="Demographics",
-                variables=[dm_age, dm_secret],
-                itemGroups=[ItemGroup(oid="IG_DM", name="DM Group", variables=[dm_age, dm_secret])],
+                variables=[dm_age, dm_excluded],
+                itemGroups=[
+                    ItemGroup(oid="IG_DM", name="DM Group", variables=[dm_age, dm_excluded])
+                ],
             ),
             DictForm(
                 formId=2,
@@ -3574,7 +3578,7 @@ def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_loa
             visit_id=10,
             form_id=1,
             form_key="DM",
-            record_data={"AGE": 35, "SECRET_VAR": "top-secret"},
+            record_data={"AGE": 35, "EXCLUDED_VAR": "excluded-value"},
         ),
         Record(
             study_key="S_DIRECT_WL",
@@ -3615,10 +3619,10 @@ def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_loa
             annotation_id=9002,
             record_id=1,
             subject_key="SUBJ-01",
-            variable="SECRET_VAR",
-            description="Check secret",
+            variable="EXCLUDED_VAR",
+            description="Check excluded",
             status=QueryStatus.OPEN,
-            query_comments=[QueryComment(sequence=1, comment="Leak", user="dm_secret")],
+            query_comments=[QueryComment(sequence=1, comment="Leak", user="dm_excluded")],
         ),
         Query(
             annotation_id=9003,
@@ -3658,8 +3662,8 @@ def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_loa
 
     xml_text = out_path.read_text(encoding="utf-8")
     for forbidden in (
-        "SECRET_VAR",
-        "top-secret",
+        "EXCLUDED_VAR",
+        "excluded-value",
         "AETERM",
         "Fever",
         "SUBJ-02",
@@ -3671,7 +3675,7 @@ def test_build_odm_archive_whitelists_with_caller_data_dictionary_and_strict_loa
         "cra_out",
         "subj_rev_out",
         "unattached_rev_out",
-        "dm_secret",
+        "dm_excluded",
         "LOC.2",
     ):
         assert forbidden not in xml_text
