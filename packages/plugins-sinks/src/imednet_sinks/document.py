@@ -77,12 +77,14 @@ Usage
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import Any, Self
 from unittest.mock import NonCallableMock
@@ -100,6 +102,7 @@ from imednet.spi.sinks import (
     SinkConfig,
     apply_quality_gate,
     async_apply_quality_gate,
+    async_commit_sdtm_lineage,
     async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_sink_mapper,
@@ -109,7 +112,6 @@ from imednet.spi.sinks import (
     extract_record_id,
     extract_sdtm_composite_key,
     get_or_create_sdtm_lineage_session,
-    normalize_sink_value,
     rehydrate_sdtm_lineage,
     require_optional_dep,
     resolve_form_sdtm_domain,
@@ -165,12 +167,19 @@ def _make_non_idempotent_id() -> Any:
     return str(uuid.uuid4())
 
 
-def _encode_bson_scalars(value: Any) -> Any:
-    """Recursively encode pure ``date`` values to ISO strings and ``Decimal`` to ``Decimal128``."""
-    if isinstance(value, dict):
-        return {k: _encode_bson_scalars(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_encode_bson_scalars(item) for item in value]
+def _encode_bson_scalars(value: Any, *, by_alias: bool = False) -> Any:
+    """Normalize sink values and encode BSON scalars in a single recursive pass.
+
+    Dumps Pydantic models, ``Enum`` values, mappings, and tuples into plain
+    ``dict``/``list`` containers while encoding pure ``date`` values to ISO
+    strings, ``Decimal`` to ``bson.Decimal128``, and preserving ``datetime``.
+    """
+    if value is None or value.__class__ in (str, int, float, bool, datetime):
+        return value
+    if isinstance(value, NonCallableMock):
+        return value
+    if isinstance(value, Enum):
+        return _encode_bson_scalars(value.value, by_alias=by_alias)
     if isinstance(value, datetime):
         return value
     if isinstance(value, date):
@@ -178,6 +187,34 @@ def _encode_bson_scalars(value: Any) -> Any:
     if isinstance(value, Decimal):
         bson_mod = require_optional_dep("bson", "mongodb")
         return bson_mod.Decimal128(value)
+    if value.__class__ is dict:
+        return {
+            str(_encode_bson_scalars(k.value, by_alias=by_alias))
+            if isinstance(k, Enum)
+            else (k if k.__class__ is str else str(k)): _encode_bson_scalars(v, by_alias=by_alias)
+            for k, v in value.items()
+        }
+    if value.__class__ in (list, tuple):
+        return [_encode_bson_scalars(item, by_alias=by_alias) for item in value]
+    model_dump = getattr(type(value), "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = value.model_dump(mode="json", by_alias=by_alias)
+        except TypeError:
+            dumped = value.model_dump()
+        if dumped is not value and isinstance(
+            dumped, (Mapping, list, tuple, str, int, float, bool)
+        ):
+            return _encode_bson_scalars(dumped, by_alias=by_alias)
+    if isinstance(value, Mapping):
+        return {
+            str(_encode_bson_scalars(k.value, by_alias=by_alias))
+            if isinstance(k, Enum)
+            else str(k): _encode_bson_scalars(v, by_alias=by_alias)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_encode_bson_scalars(item, by_alias=by_alias) for item in value]
     return value
 
 
@@ -197,8 +234,7 @@ def _post_process_document(doc: dict[str, Any]) -> dict[str, Any]:
         doc["EXPORTED_AT"] = exported_ts
     else:
         doc["exported_at"] = exported_ts
-    normalized: dict[str, Any] = normalize_sink_value(doc)
-    return _encode_bson_scalars(normalized)  # type: ignore[no-any-return]
+    return _encode_bson_scalars(doc)  # type: ignore[no-any-return]
 
 
 def _attach_sdtm_document_id(doc: dict[str, Any], record: Any, study_key: str) -> dict[str, Any]:
@@ -219,8 +255,7 @@ def _attach_sdtm_document_id(doc: dict[str, Any], record: Any, study_key: str) -
     else:
         seq_val = next((doc[k] for k in doc if k.endswith("SEQ")), 1)
         doc["_id"] = f"{resolved_study}/{domain}/{usubjid}/{seq_val}"
-    normalized: dict[str, Any] = normalize_sink_value(doc)
-    return _encode_bson_scalars(normalized)  # type: ignore[no-any-return]
+    return _encode_bson_scalars(doc)  # type: ignore[no-any-return]
 
 
 def _sdtm_composite_mongo_filter(entry: dict[str, Any]) -> dict[str, Any] | None:
@@ -508,14 +543,41 @@ class _MongoDbSinkCoreMixin:
         if seq_int > 0:
             seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
 
+    def _build_watermark_aggregation_pipeline(self, dom: str, seq_col: str) -> list[dict[str, Any]]:
+        """Build a server-side MongoDB aggregation pipeline computing max sequence per USUBJID."""
+        return [
+            {"$match": {"STUDYID": self._study_key, "DOMAIN": dom}},
+            {"$group": {"_id": "$USUBJID", "max_seq": {"$max": f"${seq_col}"}}},
+        ]
+
+    @staticmethod
+    def _extract_seeded_seq_from_agg_doc(
+        doc: Mapping[str, Any],
+        seeded: dict[str, int],
+    ) -> None:
+        raw_usubj = doc.get("_id")
+        raw_seq = doc.get("max_seq")
+        if raw_usubj is None or raw_seq is None or isinstance(raw_seq, bool):
+            return
+        usubj = str(raw_usubj).strip()
+        if not usubj:
+            return
+        try:
+            seq_int = int(raw_seq)
+        except (TypeError, ValueError):
+            return
+        if seq_int > 0:
+            seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+
     def _seed_target_watermarks_sync(self, records: Sequence[Any], collection: Any) -> None:
         """Seed missing domain sequence watermarks from existing MongoDB documents."""
         if not self.config.as_sdtm or not (
             self.config.incremental or self.config.modified_since is not None
         ):
             return
+        aggregate_fn = getattr(collection, "aggregate", None)
         find_fn = getattr(collection, "find", None)
-        if not callable(find_fn):
+        if not callable(aggregate_fn) and not callable(find_fn):
             return
         session = get_or_create_sdtm_lineage_session(self)
         for dom in self._resolve_batch_non_dm_domains(records):
@@ -525,16 +587,35 @@ class _MongoDbSinkCoreMixin:
             if session.has_domain_watermarks(dom):
                 continue
             seq_col = f"{dom}SEQ"
-            cursor = find_fn(
-                {"STUDYID": self._study_key, "DOMAIN": dom},
-                {"USUBJID": 1, seq_col: 1},
-            )
-            if isinstance(cursor, NonCallableMock) or not hasattr(cursor, "__iter__"):
-                continue
             seeded: dict[str, int] = {}
-            for doc in cursor:
-                if isinstance(doc, Mapping):
-                    self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+            used_aggregate = False
+            if callable(aggregate_fn):
+                pipeline = self._build_watermark_aggregation_pipeline(dom, seq_col)
+                try:
+                    agg_cursor = aggregate_fn(pipeline)
+                    if not isinstance(agg_cursor, NonCallableMock) and hasattr(
+                        agg_cursor, "__iter__"
+                    ):
+                        for doc in agg_cursor:
+                            if isinstance(doc, Mapping):
+                                self._extract_seeded_seq_from_agg_doc(doc, seeded)
+                        used_aggregate = True
+                except Exception as exc:
+                    logger.debug(
+                        "MongoDB watermark aggregation failed for domain %s (%s); "
+                        "falling back to find()",
+                        dom,
+                        type(exc).__name__,
+                    )
+            if not used_aggregate and callable(find_fn):
+                cursor = find_fn(
+                    {"STUDYID": self._study_key, "DOMAIN": dom},
+                    {"USUBJID": 1, seq_col: 1},
+                )
+                if not isinstance(cursor, NonCallableMock) and hasattr(cursor, "__iter__"):
+                    for doc in cursor:
+                        if isinstance(doc, Mapping):
+                            self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
             if seeded:
                 session.seed_watermarks(dom, seeded)
 
@@ -544,8 +625,9 @@ class _MongoDbSinkCoreMixin:
             self.config.incremental or self.config.modified_since is not None
         ):
             return
+        aggregate_fn = getattr(collection, "aggregate", None)
         find_fn = getattr(collection, "find", None)
-        if not callable(find_fn):
+        if not callable(aggregate_fn) and not callable(find_fn):
             return
         session = get_or_create_sdtm_lineage_session(self)
         for dom in self._resolve_batch_non_dm_domains(records):
@@ -555,21 +637,46 @@ class _MongoDbSinkCoreMixin:
             if session.has_domain_watermarks(dom):
                 continue
             seq_col = f"{dom}SEQ"
-            cursor = find_fn(
-                {"STUDYID": self._study_key, "DOMAIN": dom},
-                {"USUBJID": 1, seq_col: 1},
-            )
-            if isinstance(cursor, NonCallableMock):
-                continue
             seeded: dict[str, int] = {}
-            if hasattr(cursor, "__aiter__"):
-                async for doc in cursor:
-                    if isinstance(doc, Mapping):
-                        self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
-            elif hasattr(cursor, "__iter__"):
-                for doc in cursor:
-                    if isinstance(doc, Mapping):
-                        self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+            used_aggregate = False
+            if callable(aggregate_fn):
+                pipeline = self._build_watermark_aggregation_pipeline(dom, seq_col)
+                try:
+                    agg_cursor = aggregate_fn(pipeline)
+                    if inspect.isawaitable(agg_cursor):
+                        agg_cursor = await agg_cursor
+                    if not isinstance(agg_cursor, NonCallableMock):
+                        if hasattr(agg_cursor, "__aiter__"):
+                            async for doc in agg_cursor:
+                                if isinstance(doc, Mapping):
+                                    self._extract_seeded_seq_from_agg_doc(doc, seeded)
+                            used_aggregate = True
+                        elif hasattr(agg_cursor, "__iter__"):
+                            for doc in agg_cursor:
+                                if isinstance(doc, Mapping):
+                                    self._extract_seeded_seq_from_agg_doc(doc, seeded)
+                            used_aggregate = True
+                except Exception as exc:
+                    logger.debug(
+                        "Async MongoDB watermark aggregation failed for domain %s (%s); "
+                        "falling back to find()",
+                        dom,
+                        type(exc).__name__,
+                    )
+            if not used_aggregate and callable(find_fn):
+                cursor = find_fn(
+                    {"STUDYID": self._study_key, "DOMAIN": dom},
+                    {"USUBJID": 1, seq_col: 1},
+                )
+                if not isinstance(cursor, NonCallableMock):
+                    if hasattr(cursor, "__aiter__"):
+                        async for doc in cursor:
+                            if isinstance(doc, Mapping):
+                                self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+                    elif hasattr(cursor, "__iter__"):
+                        for doc in cursor:
+                            if isinstance(doc, Mapping):
+                                self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
             if seeded:
                 session.seed_watermarks(dom, seeded)
 
@@ -1091,25 +1198,41 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
             return 0
 
         await self._seed_target_watermarks_async(records, self._collection)
-        mapper, lineage_out, is_incremental = self._prepare_batch_mapper()
+        mapper, lineage_out, is_incremental = await self._run_cpu_bound(
+            len(records), self._prepare_batch_mapper
+        )
         mapped_docs: list[dict[str, Any]] | None = None
 
         async def execute_export() -> int:
             nonlocal mapped_docs
             if mapped_docs is None:
-                mapped_docs = self._map_batch_documents(records, mapper)
+                mapped_docs = await self._run_cpu_bound(
+                    len(records), self._map_batch_documents, records, mapper
+                )
             if not mapped_docs:
                 return 0
             if self.config.idempotent:
                 pymongo = _require_optional_dep("pymongo", "mongodb")
-                if self.config.as_sdtm and is_incremental:
-                    prune_q = _build_sdtm_superseded_prune_query(mapped_docs)
-                    if prune_q is not None:
-                        await self._collection.delete_many(prune_q)
-                ops = [
-                    self._build_mongo_upsert_op(pymongo, doc, self._stale_dm_fields_by_id)
-                    for doc in mapped_docs
-                ]
+
+                def _build_upsert_plan(
+                    docs: list[dict[str, Any]],
+                ) -> tuple[dict[str, Any] | None, list[Any]]:
+                    prune_q = (
+                        _build_sdtm_superseded_prune_query(docs)
+                        if (self.config.as_sdtm and is_incremental)
+                        else None
+                    )
+                    ops = [
+                        self._build_mongo_upsert_op(pymongo, doc, self._stale_dm_fields_by_id)
+                        for doc in docs
+                    ]
+                    return prune_q, ops
+
+                prune_q, ops = await self._run_cpu_bound(
+                    len(mapped_docs), _build_upsert_plan, mapped_docs
+                )
+                if prune_q is not None:
+                    await self._collection.delete_many(prune_q)
                 await self._collection.bulk_write(ops, ordered=False)
                 written = len(mapped_docs)
             else:
@@ -1121,10 +1244,12 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
 
         written_total = await self._execute_with_retry("export_mongodb", batch_id, execute_export)
         if self.config.as_sdtm and lineage_out:
-            commit_sdtm_lineage(self, lineage_out)
+            await async_commit_sdtm_lineage(self, lineage_out)
             if mapped_docs:
-                sup_q, reproj_docs, reproj_stale, reproj_muts = (
-                    self._collect_post_commit_reassignment_plan(mapped_docs)
+                sup_q, reproj_docs, reproj_stale, reproj_muts = await self._run_cpu_bound(
+                    len(mapped_docs),
+                    self._collect_post_commit_reassignment_plan,
+                    mapped_docs,
                 )
                 if sup_q is not None or reproj_docs:
                     pymongo = _require_optional_dep("pymongo", "mongodb")
@@ -1137,7 +1262,7 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
                         ]
                         await self._collection.bulk_write(reproj_ops, ordered=False)
                 if reproj_muts:
-                    commit_sdtm_lineage(self, reproj_muts)
+                    await async_commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     async def flush(self) -> None:
@@ -1155,10 +1280,10 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
             reproj_docs,
             reproj_stale,
             lineage_mutations,
-        ) = self._prepare_reconcile_plan(records)
+        ) = await self._run_cpu_bound(len(records), self._prepare_reconcile_plan, records)
         if delete_query is None and not reproj_docs:
             if self.config.as_sdtm and lineage_mutations:
-                commit_sdtm_lineage(self, lineage_mutations)
+                await async_commit_sdtm_lineage(self, lineage_mutations)
             return 0
 
         async def execute_reconcile() -> int:
@@ -1186,7 +1311,7 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
             execute_reconcile,
         )
         if self.config.as_sdtm and lineage_mutations:
-            commit_sdtm_lineage(self, lineage_mutations)
+            await async_commit_sdtm_lineage(self, lineage_mutations)
         return reconciled
 
     async def close(self) -> None:

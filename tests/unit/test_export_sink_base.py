@@ -1618,3 +1618,173 @@ class TestQualityGatePrefetchedVariablesAndBufferRouter:
                 MagicMock(), "STUDY", [empty_aq_rec, empty_req_rec], cfg
             )
         ] == [empty_aq_rec]
+
+
+# ---------------------------------------------------------------------------
+# AsyncExportSink._run_cpu_bound & async_commit_sdtm_lineage
+# ---------------------------------------------------------------------------
+
+
+class TestAsyncExportSinkOffloadHooks:
+    """Unit tests for AsyncExportSink._run_cpu_bound and async_commit_sdtm_lineage."""
+
+    @staticmethod
+    def _make_dummy_sink(cfg: SinkConfig) -> sink_base_mod.AsyncExportSink:
+        class _DummyAsyncSink(sink_base_mod.AsyncExportSink):
+            async def write_batch(self, records: Any, *, batch_id: str) -> int:
+                _ = batch_id
+                return len(records)
+
+            async def flush(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        return _DummyAsyncSink(cfg)
+
+    def test_spi_sinks_exports_async_commit_sdtm_lineage(self) -> None:
+        """Verify async_commit_sdtm_lineage is exported from imednet.spi.sinks."""
+        import imednet.spi.sink_base as spi_sink_base
+        import imednet.spi.sinks as spi_sinks
+
+        assert "async_commit_sdtm_lineage" in spi_sinks.__all__
+        assert spi_sinks.async_commit_sdtm_lineage is sink_base_mod.async_commit_sdtm_lineage
+        assert "async_commit_sdtm_lineage" in spi_sink_base.__all__
+        assert spi_sink_base.async_commit_sdtm_lineage is sink_base_mod.async_commit_sdtm_lineage
+
+    @pytest.mark.asyncio
+    async def test_run_cpu_bound_inline_offloaded_contextvars_and_emscripten(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify _run_cpu_bound inline, worker-thread offload, ContextVar, and Emscripten modes."""
+        import contextvars
+        import threading
+
+        import imednet.utils.async_bridge as bridge_mod
+
+        sink = self._make_dummy_sink(SinkConfig(study_key="STUDY1"))
+        main_tid = threading.get_ident()
+        ctx_marker: contextvars.ContextVar[str] = contextvars.ContextVar(
+            "ctx_marker", default="unset"
+        )
+        token = ctx_marker.set("phi-ctx-active")
+        try:
+            # 1. Below default threshold (64): executes inline on event-loop thread
+            inline_tid, inline_ctx = await sink._run_cpu_bound(
+                63,
+                lambda mult: (threading.get_ident(), f"{ctx_marker.get()}:{mult}"),
+                2,
+            )
+            assert inline_tid == main_tid
+            assert inline_ctx == "phi-ctx-active:2"
+
+            # 2. At or above default threshold (64): offloads to worker thread with ContextVar propagation
+            offload_tid, offload_ctx = await sink._run_cpu_bound(
+                64,
+                lambda *, label: (threading.get_ident(), f"{ctx_marker.get()}:{label}"),
+                label="worker",
+            )
+            assert offload_tid != main_tid
+            assert offload_ctx == "phi-ctx-active:worker"
+
+            # 3. Emscripten fallback mode: runs inline even when batch_size >= 64
+            monkeypatch.setattr(bridge_mod.sys, "platform", "emscripten")
+            wasm_tid, wasm_ctx = await sink._run_cpu_bound(
+                1000,
+                lambda: (threading.get_ident(), ctx_marker.get()),
+            )
+            assert wasm_tid == main_tid
+            assert wasm_ctx == "phi-ctx-active"
+        finally:
+            ctx_marker.reset(token)
+
+    @pytest.mark.asyncio
+    async def test_async_commit_sdtm_lineage_inline_offloaded_and_emscripten(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify async_commit_sdtm_lineage runs inline in-memory and offloads for persistent backends."""
+        import asyncio
+        import threading
+
+        import imednet.utils.async_bridge as bridge_mod
+
+        main_tid = threading.get_ident()
+        updates = {
+            "101": {
+                "study_id": "STUDY1",
+                "domain": "VS",
+                "usubjid": "SUBJ-1",
+                "seq_col": "VSSEQ",
+                "seq_val": 1,
+            }
+        }
+
+        # Empty updates short-circuit without touching threads
+        sink_mem = self._make_dummy_sink(SinkConfig(study_key="STUDY1", as_sdtm=True))
+        await sink_base_mod.async_commit_sdtm_lineage(sink_mem, {})
+        assert sink_mem._sdtm_lineage == {}
+
+        # 1. Purely in-memory sink: executes inline without asyncio.to_thread
+        def _forbid_to_thread(*_args: Any, **_kwargs: Any) -> Any:
+            pytest.fail("In-memory async_commit_sdtm_lineage must not use asyncio.to_thread")
+
+        monkeypatch.setattr(asyncio, "to_thread", _forbid_to_thread)
+        await sink_base_mod.async_commit_sdtm_lineage(sink_mem, updates)
+        assert "101" in sink_mem._sdtm_lineage
+        assert sink_mem._sdtm_seq_watermarks["VS:SUBJ-1"] == 1
+        monkeypatch.undo()
+
+        # 2. Persistent state_provider: offloads to worker thread
+        recorded_tids: list[int] = []
+
+        class _StubProvider:
+            def get_sdtm_lineage(
+                self, _study: str, _stream: str
+            ) -> tuple[dict[str, Any], dict[str, int]]:
+                return {}, {}
+
+            def record_sdtm_lineage(
+                self,
+                _study: str,
+                _stream: str,
+                *,
+                lineage_updates: dict[str, Any],
+                seq_watermarks: dict[str, int],
+            ) -> None:
+                _ = (lineage_updates, seq_watermarks)
+                recorded_tids.append(threading.get_ident())
+
+        cfg_prov = SinkConfig(study_key="STUDY1", as_sdtm=True, state_provider=_StubProvider())
+        sink_prov = self._make_dummy_sink(cfg_prov)
+        await sink_base_mod.async_commit_sdtm_lineage(sink_prov, updates)
+        assert recorded_tids and recorded_tids[-1] != main_tid
+
+        # 3. Persistent ledger_path: offloads via maybe_to_thread
+        ledger_file = tmp_path / "lineage_ledger.json"
+        cfg_ledger = SinkConfig(study_key="STUDY1", as_sdtm=True)
+        cfg_ledger.ledger_path = ledger_file  # type: ignore[attr-defined]
+        sink_ledger = self._make_dummy_sink(cfg_ledger)
+        called_offload: list[bool] = []
+        orig_maybe_to_thread = sink_base_mod.maybe_to_thread
+
+        async def _spy_maybe_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            called_offload.append(True)
+            return await orig_maybe_to_thread(fn, *args, **kwargs)
+
+        monkeypatch.setattr(sink_base_mod, "maybe_to_thread", _spy_maybe_to_thread)
+        await sink_base_mod.async_commit_sdtm_lineage(sink_ledger, updates)
+        assert called_offload == [True]
+        assert "101" in sink_ledger._sdtm_lineage
+
+        # 4. Emscripten fallback mode: runs inline on main thread even with state_provider
+        monkeypatch.setattr(sink_base_mod, "maybe_to_thread", orig_maybe_to_thread)
+        monkeypatch.setattr(bridge_mod.sys, "platform", "emscripten")
+        recorded_tids.clear()
+        sink_wasm = self._make_dummy_sink(
+            SinkConfig(study_key="STUDY1", as_sdtm=True, state_provider=_StubProvider())
+        )
+        await sink_base_mod.async_commit_sdtm_lineage(sink_wasm, updates)
+        assert recorded_tids == [main_tid]

@@ -103,6 +103,7 @@ from imednet.spi.sinks import (
     SinkConfig,
     apply_quality_gate,
     async_apply_quality_gate,
+    async_commit_sdtm_lineage,
     async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_sink_mapper,
@@ -2953,40 +2954,36 @@ class _SnowflakeSinkCoreMixin:
         if not cfg.as_sdtm or not self.config.idempotent:
             return [], [], {}
         session_obj = get_or_create_sdtm_lineage_session(self)
-        active_comps: set[tuple[Any, ...]] = set()
-        if hasattr(arrow_table, "to_pylist"):
-            for row in arrow_table.to_pylist():
-                comp = extract_sdtm_composite_key(row)
-                if comp is not None:
-                    active_comps.add(comp)
+        superseded_keys = session_obj.consume_superseded_sdtm_keys()
         superseded: list[dict[str, Any]] = []
-        for (
-            raw_st,
-            raw_dom,
-            raw_usubj,
-            seq_col,
-            seq_val,
-        ) in session_obj.consume_superseded_sdtm_keys():
-            dom = str(raw_dom or "").strip().upper()
-            st_id = str(raw_st or cfg.study_key).strip() or cfg.study_key
-            usubj = str(raw_usubj or "").strip()
-            comp_sig = (
-                st_id,
-                dom,
-                usubj,
-                None if dom == "DM" else seq_col,
-                None if dom == "DM" else seq_val,
-            )
-            if comp_sig not in active_comps:
-                superseded.append(
-                    {
-                        "study_id": st_id,
-                        "domain": dom,
-                        "usubjid": usubj,
-                        "seq_col": None if dom == "DM" else seq_col,
-                        "seq_val": None if dom == "DM" else seq_val,
-                    }
+        if superseded_keys:
+            active_comps: set[tuple[Any, ...]] = set()
+            if hasattr(arrow_table, "to_pylist"):
+                for row in arrow_table.to_pylist():
+                    comp = extract_sdtm_composite_key(row)
+                    if comp is not None:
+                        active_comps.add(comp)
+            for raw_st, raw_dom, raw_usubj, seq_col, seq_val in superseded_keys:
+                dom = str(raw_dom or "").strip().upper()
+                st_id = str(raw_st or cfg.study_key).strip() or cfg.study_key
+                usubj = str(raw_usubj or "").strip()
+                comp_sig = (
+                    st_id,
+                    dom,
+                    usubj,
+                    None if dom == "DM" else seq_col,
+                    None if dom == "DM" else seq_val,
                 )
+                if comp_sig not in active_comps:
+                    superseded.append(
+                        {
+                            "study_id": st_id,
+                            "domain": dom,
+                            "usubjid": usubj,
+                            "seq_col": None if dom == "DM" else seq_col,
+                            "seq_val": None if dom == "DM" else seq_val,
+                        }
+                    )
         reproj_rows: list[dict[str, Any]] = []
         reproj_muts: dict[str, dict[str, Any] | None] = {}
         if session_obj.has_pending_dm_work():
@@ -3357,11 +3354,17 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
                 return 0
 
         await maybe_to_thread(self._seed_target_watermarks_sync, active_records)
-        arrow_table, merge_columns, lineage_out = self._prepare_arrow_batch(active_records)
+        arrow_table, merge_columns, lineage_out = await self._run_cpu_bound(
+            len(active_records), self._prepare_arrow_batch, active_records
+        )
         stale_dm_deletes = list(self._stale_dm_delete_entries)
         local_path = Path(self._staging_dir) / f"{safe_batch}.parquet"
-        pq = _require_optional_dep("pyarrow.parquet", "snowflake")
-        await maybe_to_thread(pq.write_table, arrow_table, str(local_path))
+
+        def _stage_parquet_sync() -> None:
+            pq = _require_optional_dep("pyarrow.parquet", "snowflake")
+            pq.write_table(arrow_table, str(local_path))
+
+        await maybe_to_thread(_stage_parquet_sync)
 
         stage_path = f"@{cfg.stage}/{cfg.stage_prefix}/{safe_batch}.parquet"
         target_table = (
@@ -3390,9 +3393,11 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
 
         written_total = await self._execute_with_retry("export_warehouse", batch_id, execute_export)
         if cfg.as_sdtm and lineage_out:
-            commit_sdtm_lineage(self, lineage_out)
-            superseded, reproj_rows, reproj_muts = self._collect_post_commit_reassignment_plan(
-                arrow_table
+            await async_commit_sdtm_lineage(self, lineage_out)
+            superseded, reproj_rows, reproj_muts = await self._run_cpu_bound(
+                len(active_records),
+                self._collect_post_commit_reassignment_plan,
+                arrow_table,
             )
             if superseded:
 
@@ -3426,7 +3431,7 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
                     _reproj_dm,
                 )
             if reproj_muts:
-                commit_sdtm_lineage(self, reproj_muts)
+                await async_commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     async def flush(self) -> None:
@@ -3446,13 +3451,13 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
         )
 
         if cfg.as_sdtm:
-            record_ids, sdtm_entries, reproj_dm_rows, lineage_mutations = (
-                self._prepare_sdtm_reconcile_plan(records)
+            record_ids, sdtm_entries, reproj_dm_rows, lineage_mutations = await self._run_cpu_bound(
+                len(records), self._prepare_sdtm_reconcile_plan, records
             )
             preserve_rid = should_preserve_sdtm_record_id(cfg)
             if not record_ids and not sdtm_entries and not reproj_dm_rows:
                 if lineage_mutations:
-                    commit_sdtm_lineage(self, lineage_mutations)
+                    await async_commit_sdtm_lineage(self, lineage_mutations)
                 return 0
 
             def _run_sdtm_reconcile_sync() -> int:
@@ -3487,7 +3492,7 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
                 execute_sdtm_reconcile,
             )
             if lineage_mutations:
-                commit_sdtm_lineage(self, lineage_mutations)
+                await async_commit_sdtm_lineage(self, lineage_mutations)
             return reconciled
 
         record_ids = [rid for r in records if (rid := extract_record_id(r)) is not None]
