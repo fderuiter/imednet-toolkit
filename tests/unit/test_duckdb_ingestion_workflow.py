@@ -1379,3 +1379,289 @@ def test_silver_records_history_sorts_null_revisions_and_ties_first() -> None:
             "ORDER BY record_id ASC"
         ).fetchall()
         assert history_active_current_ids == current_ids
+
+
+@pytest.mark.asyncio
+async def test_silver_views_preserve_distinct_null_record_id_rows_with_phi_masked_record_oid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Null-record_id revisions with PHI-masked record_oid stay separate in sync and async silver views."""
+    pytest.importorskip("duckdb")
+    from imednet.spi.utils import MASKED_SENTINEL
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    monkeypatch.setattr(
+        "imednet_workflows.duckdb_centralizer.resolve_cli_phi_fields",
+        lambda study_key, sdk=None: ["record_oid"] if study_key == "STUDY1" else [],
+    )
+
+    t0 = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc)
+    revisions = [
+        RecordRevision(
+            study_key="STUDY1",
+            record_revision_id=1001,
+            record_id=None,
+            record_oid="OID-ALPHA",
+            form_key="AE",
+            record_status="Record Incomplete",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY1",
+            record_revision_id=1002,
+            record_id=None,
+            record_oid="OID-BETA",
+            form_key="AE",
+            record_status="Record Complete",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        ),
+    ]
+
+    expected_current = [
+        (1001, None, MASKED_SENTINEL, "Record Incomplete"),
+        (1002, None, MASKED_SENTINEL, "Record Complete"),
+    ]
+    expected_history = [
+        (1001, MASKED_SENTINEL, "Record Incomplete", None, "created", None, True),
+        (1002, MASKED_SENTINEL, "Record Complete", None, "created", None, True),
+    ]
+
+    def _assert_views(conn: Any) -> None:
+        for current_view in ("silver_current_state_STUDY1", "silver_current_state"):
+            rows = conn.execute(
+                f"SELECT record_revision_id, record_id, record_oid, record_status "
+                f"FROM {current_view} WHERE study_key = 'STUDY1' "
+                f"ORDER BY record_revision_id ASC"
+            ).fetchall()
+            assert rows == expected_current
+
+        for history_view in ("silver_records_history_STUDY1", "silver_records_history"):
+            rows = conn.execute(
+                f"SELECT record_revision_id, record_oid, record_status, prev_record_status, "
+                f"change_type, valid_to, is_current "
+                f"FROM {history_view} WHERE study_key = 'STUDY1' "
+                f"ORDER BY record_revision_id ASC"
+            ).fetchall()
+            assert rows == expected_history
+
+    sync_sdk = MagicMock()
+    sync_sdk.is_async = False
+    with DuckDBIngestionWorkflow(sync_sdk, ":memory:", mask_phi=True) as sync_wf:
+        with patch.object(DataExtractionWorkflow, "extract_audit_trail", return_value=revisions):
+            assert sync_wf.ingest_revisions("STUDY1", mode="replace", validate_chain=True) == 2
+        sync_wf.build_silver_view("STUDY1")
+        _assert_views(sync_wf._connection)
+
+    async_sdk = MagicMock()
+    async_sdk.is_async = True
+    async with AsyncDuckDBIngestionWorkflow(async_sdk, ":memory:", mask_phi=True) as async_wf:
+        with patch.object(
+            AsyncDataExtractionWorkflow,
+            "extract_audit_trail",
+            AsyncMock(return_value=revisions),
+        ):
+            assert (
+                await async_wf.ingest_revisions("STUDY1", mode="replace", validate_chain=True) == 2
+            )
+        await async_wf.build_silver_view("STUDY1")
+        _assert_views(async_wf._connection)
+
+
+def test_silver_views_preserve_unmasked_oid_record_id_and_namespace_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unmasked OIDs, non-null record_ids, and id/oid/rev namespaces stay isolated."""
+    pytest.importorskip("duckdb")
+    from imednet.spi.utils import MASKED_SENTINEL
+    from imednet_workflows.duckdb_centralizer import _build_record_identity_sql_expr
+
+    # Single quotes inside a sentinel literal must be SQL-escaped.
+    quoted_expr = _build_record_identity_sql_expr("O'MASKED")
+    assert "''O''MASKED''" not in quoted_expr
+    assert "'O''MASKED'" in quoted_expr
+
+    monkeypatch.setattr(
+        "imednet_workflows.duckdb_centralizer.resolve_cli_phi_fields",
+        lambda study_key, sdk=None: ["record_oid"] if study_key == "STUDY_MASKED_ID" else [],
+    )
+
+    t0 = datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 3, 2, 9, 0, tzinfo=timezone.utc)
+
+    # 1. STUDY_NS: unmasked record_oid grouping + numeric id/oid/rev namespace isolation
+    ns_revisions = [
+        # Unmasked record_oid chain with null record_id -> should group into one record
+        RecordRevision(
+            study_key="STUDY_NS",
+            record_revision_id=201,
+            record_id=None,
+            record_oid="OID-SHARED",
+            form_key="VS",
+            record_status="Record Incomplete",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_NS",
+            record_revision_id=202,
+            record_id=None,
+            record_oid="OID-SHARED",
+            form_key="VS",
+            record_status="Record Complete",
+            record_revision=2,
+            data_revision=1,
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        ),
+        # Numeric collision check: record_id=100 vs record_oid='100' vs record_revision_id=100
+        RecordRevision(
+            study_key="STUDY_NS",
+            record_revision_id=401,
+            record_id=100,
+            record_oid="OID-REC100",
+            form_key="DM",
+            record_status="Record Incomplete",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_NS",
+            record_revision_id=402,
+            record_id=None,
+            record_oid="100",
+            form_key="DM",
+            record_status="Record Complete",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision.model_construct(
+            study_key="STUDY_NS",
+            record_revision_id=100,
+            record_id=None,
+            record_oid="",
+            form_key="DM",
+            record_status="Verified",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+    ]
+
+    # 2. STUDY_MASKED_ID: non-null record_id still groups revisions even when record_oid is masked
+    masked_id_revisions = [
+        RecordRevision(
+            study_key="STUDY_MASKED_ID",
+            record_revision_id=301,
+            record_id=55,
+            record_oid="OID-55",
+            form_key="AE",
+            record_status="Record Incomplete",
+            record_revision=1,
+            data_revision=1,
+            deleted=False,
+            date_created=t0,
+            last_updated=t0,
+        ),
+        RecordRevision(
+            study_key="STUDY_MASKED_ID",
+            record_revision_id=302,
+            record_id=55,
+            record_oid="OID-55",
+            form_key="AE",
+            record_status="Record Complete",
+            record_revision=2,
+            data_revision=1,
+            deleted=False,
+            date_created=t1,
+            last_updated=t1,
+        ),
+    ]
+
+    sdk = MagicMock()
+    sdk.is_async = False
+    with DuckDBIngestionWorkflow(sdk, ":memory:", mask_phi=True) as workflow:
+        with patch.object(
+            DataExtractionWorkflow,
+            "extract_audit_trail",
+            side_effect=[ns_revisions, masked_id_revisions],
+        ):
+            assert workflow.ingest_revisions("STUDY_NS", mode="replace", validate_chain=True) == 5
+            assert (
+                workflow.ingest_revisions("STUDY_MASKED_ID", mode="replace", validate_chain=True)
+                == 2
+            )
+
+        workflow.build_silver_view("STUDY_NS")
+        workflow.build_silver_view("STUDY_MASKED_ID")
+
+        # STUDY_NS current state has 4 distinct records (202 for OID-SHARED, plus 100, 401, 402)
+        ns_current = workflow._connection.execute(
+            "SELECT record_revision_id, record_id, record_oid, record_status "
+            "FROM silver_current_state_STUDY_NS ORDER BY record_revision_id ASC"
+        ).fetchall()
+        assert ns_current == [
+            (100, None, "", "Verified"),
+            (202, None, "OID-SHARED", "Record Complete"),
+            (401, 100, "OID-REC100", "Record Incomplete"),
+            (402, None, "100", "Record Complete"),
+        ]
+
+        # Unmasked OID-SHARED forms a 2-revision chain with status_changed transition
+        oid_history = workflow._connection.execute(
+            "SELECT record_revision_id, prev_record_status, change_type, is_current "
+            "FROM silver_records_history_STUDY_NS WHERE record_oid = 'OID-SHARED' "
+            "ORDER BY record_revision_id ASC"
+        ).fetchall()
+        assert oid_history == [
+            (201, None, "created", False),
+            (202, "Record Incomplete", "status_changed", True),
+        ]
+
+        # Numeric id/oid/rev rows stay isolated as independent created/is_current records
+        ns_isolated = workflow._connection.execute(
+            "SELECT record_revision_id, prev_record_status, change_type, is_current "
+            "FROM silver_records_history_STUDY_NS WHERE record_revision_id IN (100, 401, 402) "
+            "ORDER BY record_revision_id ASC"
+        ).fetchall()
+        assert ns_isolated == [
+            (100, None, "created", True),
+            (401, None, "created", True),
+            (402, None, "created", True),
+        ]
+
+        # STUDY_MASKED_ID groups both revisions of record_id=55 despite masked record_oid
+        masked_id_current = workflow._connection.execute(
+            "SELECT record_revision_id, record_id, record_oid, record_status "
+            "FROM silver_current_state_STUDY_MASKED_ID"
+        ).fetchall()
+        assert masked_id_current == [(302, 55, MASKED_SENTINEL, "Record Complete")]
+
+        masked_id_history = workflow._connection.execute(
+            "SELECT record_revision_id, prev_record_status, change_type, is_current "
+            "FROM silver_records_history_STUDY_MASKED_ID ORDER BY record_revision_id ASC"
+        ).fetchall()
+        assert masked_id_history == [
+            (301, None, "created", False),
+            (302, "Record Incomplete", "status_changed", True),
+        ]

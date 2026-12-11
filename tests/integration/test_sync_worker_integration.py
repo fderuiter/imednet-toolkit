@@ -242,37 +242,59 @@ def test_high_concurrency_no_exceptions(tmp_path: Path, n_readers: int, n_cycles
 
 def test_parallel_sync_workers_no_timeout_under_network_delay(tmp_path: Path) -> None:
     """Parallel workers must not timeout when network requests experience latency."""
-    import time
-
     records = [_make_record(i) for i in range(1, 6)]
 
-    def _slow_fetch(*args, **kwargs):
-        # 0.15s latency simulates slow remote EDC API response
-        time.sleep(0.15)
-        return records
-
+    worker0_in_network = threading.Event()
+    worker1_completed_cycle = threading.Event()
+    worker0_unblocked_by_worker1 = False
+    worker0_blocked_once = False
     errors: list[Exception] = []
     barrier = threading.Barrier(2)
 
     def _run_worker(worker_id: int) -> None:
+        nonlocal worker0_blocked_once, worker0_unblocked_by_worker1
+
+        def _fetch(*args: Any, **kwargs: Any) -> list[Record]:
+            nonlocal worker0_blocked_once, worker0_unblocked_by_worker1
+            if worker_id == 0 and not worker0_blocked_once:
+                worker0_blocked_once = True
+                worker0_in_network.set()
+                # Hold Worker 0 inside the simulated network call until Worker 1
+                # completes its FileLock acquisition and SQLite commit. The 5.0s
+                # wait strictly exceeds lock_timeout_seconds (0.5s), so holding
+                # the lock across network I/O triggers a deterministic Timeout.
+                worker0_unblocked_by_worker1 = worker1_completed_cycle.wait(timeout=5.0)
+            return records
+
         sdk = MagicMock()
-        sdk.records.list.side_effect = _slow_fetch
-        sdk.get_records.side_effect = _slow_fetch
+        sdk.records.list.side_effect = _fetch
+        sdk.get_records.side_effect = _fetch
         loader = CachedRecordsLoader(sdk, cache_dir=tmp_path)
-        # Lock timeout is 50ms, strictly LESS than the 150ms network delay.
-        # If the lock were held across the network call, the second worker would time out.
+        # 0.5s gives 10x headroom over filelock's default 50ms poll_interval for
+        # normal SQLite commits under CI load while staying strictly below the
+        # 5.0s simulated network wait in Worker 0.
         worker = SyncWorker(
             loader,
             config=SyncWorkerConfig(
                 study_key="PROT-01",
                 interval_seconds=1,
-                lock_timeout_seconds=0.05,
+                lock_timeout_seconds=0.5,
             ),
         )
         barrier.wait()
         try:
-            for _ in range(2):
+            if worker_id == 1:
+                try:
+                    assert worker0_in_network.wait(timeout=5.0), (
+                        "Worker 0 never entered simulated network call"
+                    )
+                    worker.run_once()
+                finally:
+                    worker1_completed_cycle.set()
                 worker.run_once()
+            else:
+                for _ in range(2):
+                    worker.run_once()
         except Exception as exc:  # pragma: no cover
             errors.append(exc)
 
@@ -282,7 +304,11 @@ def test_parallel_sync_workers_no_timeout_under_network_delay(tmp_path: Path) ->
     for t in threads:
         t.join(timeout=15)
 
+    assert all(not t.is_alive() for t in threads), "Sync worker threads did not finish in time"
     assert errors == [], f"Workers raised timeout or other exceptions under network delay: {errors}"
+    assert worker0_unblocked_by_worker1, (
+        "Worker 1 did not complete its cache commit while Worker 0 was in its network call"
+    )
 
 
 def test_concurrent_readers_during_slow_remote_sync(tmp_path: Path) -> None:
