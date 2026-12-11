@@ -3241,3 +3241,225 @@ def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_lo
     assert clinical.audit_records[0].id == "AR_1_1"
     assert len(clinical.annotations) == 1
     assert clinical.annotations[0].id == "ANN_9001_1"
+
+
+def test_export_to_odm_include_deleted_emits_transactional_remove_and_validates_xsd(
+    tmp_path: Path,
+) -> None:
+    """export_to_odm(include_deleted=True) emits FileType=Transactional with TransactionType=Remove, while default include_deleted=False emits Snapshot and filters removed records."""
+    records: dict[int, Record] = {
+        1: Record(
+            record_id=1,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=101,
+            form_key="DM",
+            visit_id=None,
+            date_modified="2026-02-01T10:00:00Z",
+            deleted=False,
+            record_data={"SUBJID": "100", "SEX": "F"},
+        ),
+        2: Record(
+            record_id=2,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=102,
+            form_key="VS",
+            visit_id=600,
+            interval_id=201,
+            date_modified="2026-02-01T10:05:00Z",
+            deleted=False,
+            record_data={"SYSBP": 120},
+        ),
+        3: Record(
+            record_id=3,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=102,
+            form_key="VS",
+            visit_id=600,
+            interval_id=201,
+            date_modified="2026-02-01T10:10:00Z",
+            deleted=True,
+            record_data={"SYSBP": 135},
+        ),
+    }
+    sdk = _build_stateful_cdisc_sdk(records)
+
+    # Full export with include_deleted=True retains deleted record with TransactionType="Remove"
+    transactional_path = tmp_path / "full_with_deleted.odm.xml"
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        transactional_path,
+        include_deleted=True,
+        mask_phi=False,
+    )
+    assert validate_odm_xml(transactional_path) == []
+    xml_text = transactional_path.read_text(encoding="utf-8")
+    assert 'FileType="Transactional"' in xml_text
+    assert 'TransactionType="Remove"' in xml_text
+
+    transactional_arch = load_odm_archive(transactional_path, strict=True)
+    assert transactional_arch.file_type == "Transactional"
+    subj = transactional_arch.clinical_data[0].subjects[0]
+    vs_event = next(se for se in subj.study_events if se.study_event_oid == "SE.Visit_1")
+    vs_groups = {ig.item_group_repeat_key: ig for ig in vs_event.forms[0].item_groups}
+    assert set(vs_groups) == {"2", "3"}
+    assert vs_groups["2"].transaction_type != "Remove"
+    assert vs_groups["3"].transaction_type == "Remove"
+
+    # Default include_deleted=False preserves FileType="Snapshot" and filters removed records
+    snapshot_path = tmp_path / "full_snapshot_default.odm.xml"
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        snapshot_path,
+        mask_phi=False,
+    )
+    assert validate_odm_xml(snapshot_path) == []
+    snapshot_xml = snapshot_path.read_text(encoding="utf-8")
+    assert 'FileType="Snapshot"' in snapshot_xml
+    assert 'TransactionType="Remove"' not in snapshot_xml
+
+    snapshot_arch = load_odm_archive(snapshot_path, strict=True)
+    assert snapshot_arch.file_type == "Snapshot"
+    snap_subj = snapshot_arch.clinical_data[0].subjects[0]
+    snap_vs_event = next(se for se in snap_subj.study_events if se.study_event_oid == "SE.Visit_1")
+    snap_vs_groups = {ig.item_group_repeat_key: ig for ig in snap_vs_event.forms[0].item_groups}
+    assert list(snap_vs_groups) == ["2"]
+    assert snap_vs_groups["2"].transaction_type != "Remove"
+
+
+def test_incremental_export_to_odm_include_deleted_preserves_remove_across_deltas(
+    tmp_path: Path,
+) -> None:
+    """Incremental export_to_odm(include_deleted=True) preserves prior TransactionType=Remove records across delta batches without deleted records and when active records are later deleted."""
+    records: dict[int, Record] = {
+        1: Record(
+            record_id=1,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=102,
+            form_key="VS",
+            visit_id=600,
+            interval_id=201,
+            date_modified="2026-02-01T10:00:00Z",
+            deleted=False,
+            record_data={"SYSBP": 118},
+        ),
+        2: Record(
+            record_id=2,
+            study_key="CDISC_STUDY",
+            subject_id=500,
+            subject_key="SUBJ-100",
+            site_id=1,
+            form_id=102,
+            form_key="VS",
+            visit_id=600,
+            interval_id=201,
+            date_modified="2026-02-01T10:05:00Z",
+            deleted=True,
+            record_data={"SYSBP": 132},
+        ),
+    }
+    sdk = _build_stateful_cdisc_sdk(records)
+    odm_file = tmp_path / "incremental_deleted.odm.xml"
+    ledger_path = tmp_path / "incremental_deleted_ledger.json"
+
+    # Step 1: Initial incremental export containing one active and one deleted record
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        include_deleted=True,
+        ledger_path=ledger_path,
+        stream_name="odm_deleted_sync",
+        mask_phi=False,
+    )
+    assert validate_odm_xml(odm_file) == []
+    arch1 = load_odm_archive(odm_file, strict=True)
+    assert arch1.file_type == "Transactional"
+    vs1 = {
+        ig.item_group_repeat_key: ig
+        for ig in arch1.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups
+    }
+    assert set(vs1) == {"1", "2"}
+    assert vs1["1"].transaction_type != "Remove"
+    assert vs1["2"].transaction_type == "Remove"
+
+    # Step 2: Delta batch with NO deleted records must still preserve prior Remove record 2
+    records[3] = Record(
+        record_id=3,
+        study_key="CDISC_STUDY",
+        subject_id=501,
+        subject_key="SUBJ-200",
+        site_id=1,
+        form_id=101,
+        form_key="DM",
+        visit_id=None,
+        date_modified="2026-02-02T10:00:00Z",
+        deleted=False,
+        record_data={"SUBJID": "200", "SEX": "M"},
+    )
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        include_deleted=True,
+        ledger_path=ledger_path,
+        stream_name="odm_deleted_sync",
+        mask_phi=False,
+    )
+    assert validate_odm_xml(odm_file) == []
+    arch2 = load_odm_archive(odm_file, strict=True)
+    assert arch2.file_type == "Transactional"
+    subjs2 = {s.subject_key: s for s in arch2.clinical_data[0].subjects}
+    assert set(subjs2) == {"SUBJ-100", "SUBJ-200"}
+    vs2 = {
+        ig.item_group_repeat_key: ig
+        for ig in subjs2["SUBJ-100"].study_events[0].forms[0].item_groups
+    }
+    assert set(vs2) == {"1", "2"}
+    assert vs2["1"].transaction_type != "Remove"
+    assert vs2["2"].transaction_type == "Remove"
+
+    # Step 3: Deleting previously active record 1 transitions it to Remove while keeping record 2 and SUBJ-200
+    records[1] = records[1].model_copy(
+        update={"deleted": True, "date_modified": "2026-02-03T10:00:00Z"}
+    )
+    export_to_odm(
+        sdk,
+        "CDISC_STUDY",
+        odm_file,
+        incremental=True,
+        include_deleted=True,
+        ledger_path=ledger_path,
+        stream_name="odm_deleted_sync",
+        mask_phi=False,
+    )
+    assert validate_odm_xml(odm_file) == []
+    arch3 = load_odm_archive(odm_file, strict=True)
+    assert arch3.file_type == "Transactional"
+    subjs3 = {s.subject_key: s for s in arch3.clinical_data[0].subjects}
+    vs3 = {
+        ig.item_group_repeat_key: ig
+        for ig in subjs3["SUBJ-100"].study_events[0].forms[0].item_groups
+    }
+    assert set(vs3) == {"1", "2"}
+    assert vs3["1"].transaction_type == "Remove"
+    assert vs3["2"].transaction_type == "Remove"
+    dm3 = subjs3["SUBJ-200"].study_events[0].forms[0].item_groups
+    assert len(dm3) == 1
+    assert dm3[0].item_group_repeat_key == "3"
+    assert dm3[0].transaction_type != "Remove"

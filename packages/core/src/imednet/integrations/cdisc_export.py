@@ -470,6 +470,7 @@ class _OdmArchiveSink(ExportSink):
                 custom_phi_keys=self._phi_keys or None,
                 enrichment_pipeline=self._pipeline,
                 include_deleted=self.config.include_deleted,
+                file_type="Transactional" if self.config.include_deleted else "Snapshot",
             )
             archive = (
                 merge_odm_archives(
