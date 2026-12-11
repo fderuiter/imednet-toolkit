@@ -92,13 +92,21 @@ strict ``mypy``, and non-mutating ``imednet.models.engine --check`` plus
 ``--typecheck``; skipped only on ``docs/``, ``.agents/``, or non-packaged
 ``*.md`` diffs), the fast Python 3.12 path (4 sharded ``test-core`` jobs +
 ``core-coverage`` >=90%, and impacted ``test-plugins``), ``build``,
-``test-supported-python`` (Python 3.13 and 3.14 reusing built wheels and the
-impacted-package plan for any change affecting packages, dependencies, Python
-configuration, or CI, and on ``merge_group`` runs; skipped on PRs only for
+``test-core-supported-python`` and ``test-supported-python`` (Python 3.13 and
+3.14 reusing built wheels via ``scripts/install_and_verify_wheels.py``—which
+fails on missing distributions and proves test imports resolve to installed
+``site-packages``—for any change affecting packages, dependencies, Python
+configuration, or CI, and on ``merge_group`` runs, with explicit source-mode
+logging when ``build_matrix`` is empty; skipped on PRs only for
 docs/Markdown/``.agents/``-only, ``examples/``-only, ``tests/live/``-only, or
 pure test-only diffs), conditional ``validate-package-consumption``,
 ``integration-sandbox``, and ``docs`` run behind ``ci-gate``, which blocks on
 any failed, cancelled, unexpectedly skipped, or missing required upstream job.
+When migrating the ``main`` branch ruleset from legacy individual check names
+to the single aggregate ``CI Gate``, add ``CI Gate`` alongside the existing
+required checks first, verify ``CI Gate`` on both a pull request and a
+``merge_group`` run, and only then retire the legacy individual contexts so
+required coverage stays continuously enforced during cutover.
 ``uvx hatch run quality:all`` runs the single strict ``lint:symilar-check``
 ``duplicate-code`` gate (with ``lint:pylint-sim`` and ``duplication:check`` kept as
 standalone aliases targeting the same ``--rcfile=pyproject.toml`` command).

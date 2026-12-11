@@ -395,14 +395,24 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Install Built Wheels
+      - name: Install and Verify Built Wheels
         if: needs.plan.outputs.build_matrix != '[]'
+        env:
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+          PACKAGE: ${{ matrix.package }}
         run: |
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          if [ "${#wheels[@]}" -gt 0 ]; then
-            uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
-          fi
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$BUILD_MATRIX" \
+            --target-package "$PACKAGE"
+
+      - name: Verify Intentional Source-Mode Execution
+        if: needs.plan.outputs.build_matrix == '[]'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          echo "No workspace distributions in build_matrix (event=${EVENT_NAME}, package=${PACKAGE}); running intentional editable source-mode tests."
 
       - name: Run Tests
         env:

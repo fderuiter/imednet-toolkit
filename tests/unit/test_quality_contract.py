@@ -78,7 +78,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "core-coverage": 5,
         "test-plugins": 20,
         "build": 10,
-        "test-core-supported-python": 20,
+        "test-core-supported-python": 30,
         "test-supported-python": 25,
         "validate-package-consumption": 15,
         "integration-sandbox": 15,
@@ -394,6 +394,18 @@ def _assert_guardrail_contract(
         s for s in core_supported_steps if s.get("uses") == SETUP_WORKSPACE_USES
     )
     assert core_supported_setup.get("with", {}).get("extra-groups") == "docs"
+    core_supported_install = next(
+        s for s in core_supported_steps if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert core_supported_install.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assert "scripts/install_and_verify_wheels.py" in core_supported_install["run"]
+    assert "--target-package core" in core_supported_install["run"]
+    core_supported_source_mode = next(
+        s
+        for s in core_supported_steps
+        if s.get("name") == "Verify Intentional Source-Mode Execution"
+    )
+    assert core_supported_source_mode.get("if") == "needs.plan.outputs.build_matrix == '[]'"
     core_supported_run = next(
         s for s in core_supported_steps if s.get("name") == "Run Sharded Core Tests"
     )
@@ -418,8 +430,16 @@ def _assert_guardrail_contract(
         s for s in supported_steps if s.get("name") == "Download Built Artifacts"
     )
     assert supported_download.get("if") == "needs.plan.outputs.build_matrix != '[]'"
-    supported_install = next(s for s in supported_steps if s.get("name") == "Install Built Wheels")
-    assert "uv pip install --force-reinstall --no-cache --no-deps" in supported_install["run"]
+    supported_install = next(
+        s for s in supported_steps if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert supported_install.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assert "scripts/install_and_verify_wheels.py" in supported_install["run"]
+    assert '--target-package "$PACKAGE"' in supported_install["run"]
+    supported_source_mode = next(
+        s for s in supported_steps if s.get("name") == "Verify Intentional Source-Mode Execution"
+    )
+    assert supported_source_mode.get("if") == "needs.plan.outputs.build_matrix == '[]'"
     supported_run = next(s for s in supported_steps if s.get("name") == "Run Tests")
     assert 'python scripts/run_package_tests.py "$PACKAGE"' in supported_run["run"]
 

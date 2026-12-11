@@ -272,3 +272,116 @@ def test_package_tests_sharding_partitions_deterministically_and_validates_bound
     )
     assert rc_empty == 0
     assert not called
+
+
+def test_install_and_verify_wheels_rejects_missing_or_empty_wheels(tmp_path: Path) -> None:
+    """Missing wheel dir, empty wheel dir, or missing build_matrix distribution must fail."""
+    from scripts import install_and_verify_wheels as wheel_verifier
+
+    # Non-existent wheel dir fails
+    assert (
+        wheel_verifier.main(
+            ["--wheel-dir", str(tmp_path / "missing"), "--build-matrix", '["core"]']
+        )
+        == 1
+    )
+
+    # Empty wheel dir fails (never exits green silently)
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    assert wheel_verifier.main(["--wheel-dir", str(dist_dir), "--build-matrix", '["core"]']) == 1
+
+    # Partial wheel dir missing a distribution from build_matrix fails
+    (dist_dir / "imednet-1.0.0-py3-none-any.whl").write_bytes(b"wheel")
+    assert (
+        wheel_verifier.main(
+            [
+                "--wheel-dir",
+                str(dist_dir),
+                "--build-matrix",
+                '["core", "plugins-sinks"]',
+                "--target-package",
+                "plugins-sinks",
+            ]
+        )
+        == 1
+    )
+
+    # Empty build_matrix fails
+    assert wheel_verifier.main(["--wheel-dir", str(dist_dir), "--build-matrix", "[]"]) == 1
+
+
+def test_install_and_verify_wheels_checks_install_and_site_packages_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify wheel install invocation and rejection of editable source-tree imports."""
+    import subprocess
+
+    from scripts import install_and_verify_wheels as wheel_verifier
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    core_whl = dist_dir / "imednet-1.0.0-py3-none-any.whl"
+    sinks_whl = dist_dir / "imednet_sinks-1.0.0-py3-none-any.whl"
+    core_whl.write_bytes(b"wheel")
+    sinks_whl.write_bytes(b"wheel")
+
+    site_packages = tmp_path / "venv" / "lib" / "python3.13" / "site-packages"
+    repo_root = tmp_path / "repo"
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        if cmd[0] == "uv":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        # Import probe for site-packages
+        probe = cmd[-1]
+        mod_name = "imednet_sinks" if "imednet_sinks" in probe else "imednet"
+        resolved = site_packages / mod_name / "__init__.py"
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f"{resolved}\n{site_packages}\n{site_packages}\n", stderr=""
+        )
+
+    monkeypatch.setattr(wheel_verifier.subprocess, "run", _fake_run)
+
+    verified = wheel_verifier.install_and_verify(
+        wheel_dir=dist_dir,
+        build_matrix=["core", "plugins-sinks"],
+        target_package="plugins-sinks",
+        python_executable="/fake/python",
+        repo_root=repo_root,
+    )
+    assert len(verified) == 2
+    assert recorded_cmds[0][:7] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        "/fake/python",
+        "--force-reinstall",
+        "--no-cache",
+    ]
+    assert "--no-deps" in recorded_cmds[0]
+    assert str(core_whl) in recorded_cmds[0]
+    assert str(sinks_whl) in recorded_cmds[0]
+
+    # Editable source-tree import must be rejected
+    def _fake_editable_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "uv":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        editable_path = repo_root / "packages" / "core" / "src" / "imednet" / "__init__.py"
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f"{editable_path}\n{site_packages}\n{site_packages}\n", stderr=""
+        )
+
+    monkeypatch.setattr(wheel_verifier.subprocess, "run", _fake_editable_run)
+    with pytest.raises(RuntimeError, match="editable source tree"):
+        wheel_verifier.install_and_verify(
+            wheel_dir=dist_dir,
+            build_matrix=["core"],
+            target_package="core",
+            python_executable="/fake/python",
+            repo_root=repo_root,
+        )
