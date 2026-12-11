@@ -1154,6 +1154,9 @@ class ExportSink(ABC):
             self.close()
 
 
+_T = TypeVar("_T")
+
+
 class AsyncExportSink(ABC):
     """Abstract base class for native asynchronous export sinks.
 
@@ -1165,6 +1168,7 @@ class AsyncExportSink(ABC):
     _skip_auto_redact_batch: bool = False
     _delegates_sdtm_redaction: bool = False
     reconciles_deleted_on_full_sync: bool = False
+    _cpu_offload_threshold: int = 64
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Automatically wrap concrete ``write_batch`` coroutines with PHI redaction."""
@@ -1184,7 +1188,8 @@ class AsyncExportSink(ABC):
             *,
             batch_id: str,
         ) -> int:
-            redacted = self.redact_batch(records)
+            batch_size = len(records) if hasattr(records, "__len__") else 0
+            redacted = await self._run_cpu_bound(batch_size, self.redact_batch, records)
             return cast(int, await raw_write_batch(self, redacted, batch_id=batch_id))
 
         _wrapped_write_batch._phi_redaction_wrapped = True  # type: ignore[attr-defined]
@@ -1234,6 +1239,19 @@ class AsyncExportSink(ABC):
             config=active_cfg,
             phi_keys=phi_keys,
         )
+
+    async def _run_cpu_bound(
+        self,
+        batch_size: int,
+        func: Callable[..., _T],
+        *args: Any,
+        **kwargs: Any,
+    ) -> _T:
+        """Execute CPU-bound *func* inline below the offload threshold or via ``maybe_to_thread``."""
+        threshold = getattr(self, "_cpu_offload_threshold", 64)
+        if batch_size < threshold:
+            return func(*args, **kwargs)
+        return await maybe_to_thread(func, *args, **kwargs)
 
     @abstractmethod
     async def write_batch(self, records: Sequence[Any], *, batch_id: str) -> int:
@@ -5376,6 +5394,63 @@ def commit_sdtm_lineage(
                                 if isinstance(wv, int) and not isinstance(wv, bool):
                                     fb_wm[wk] = max(fb_wm.get(wk, 0), wv)
                             fb_meta["sdtm_seq_watermarks"] = fb_wm
+
+
+def _has_persistent_sdtm_lineage_backend(sink_or_config: Any) -> bool:
+    """Return True when *sink_or_config* is backed by a persistent state provider or ledger path."""
+    is_sink = _is_sink_like(sink_or_config)
+    cfg = getattr(sink_or_config, "config", sink_or_config) if is_sink else sink_or_config
+    if is_sink and getattr(sink_or_config, "_active_state_provider", None) is not None:
+        return True
+    explicit_prov = getattr(cfg, "state_provider", None)
+    has_explicit_attr = not isinstance(cfg, NonCallableMock) or (
+        "state_provider" in vars(cfg) or "state_provider" in getattr(cfg, "_mock_children", {})
+    )
+    if (
+        has_explicit_attr
+        and explicit_prov is not None
+        and (
+            not isinstance(explicit_prov, NonCallableMock)
+            or hasattr(explicit_prov, "get_sdtm_lineage")
+            or hasattr(explicit_prov, "record_sdtm_lineage")
+            or hasattr(explicit_prov, "transaction")
+        )
+    ):
+        return True
+    ledger_path = getattr(cfg, "ledger_path", None)
+    return isinstance(ledger_path, (str, Path)) and bool(str(ledger_path).strip())
+
+
+async def async_commit_sdtm_lineage(
+    sink_or_config: Any,
+    lineage_updates: Mapping[str, dict[str, Any] | None],
+    *,
+    study_key: str | None = None,
+    stream_name: str | None = None,
+) -> None:
+    """Asynchronously record SDTM lineage entries and sequence watermarks.
+
+    Delegates to :func:`maybe_to_thread` when a persistent ``state_provider``
+    or ``ledger_path`` is active on *sink_or_config*, and executes inline for
+    purely in-memory lineage sessions.
+    """
+    if not lineage_updates:
+        return
+    if _has_persistent_sdtm_lineage_backend(sink_or_config):
+        await maybe_to_thread(
+            commit_sdtm_lineage,
+            sink_or_config,
+            lineage_updates,
+            study_key=study_key,
+            stream_name=stream_name,
+        )
+        return
+    commit_sdtm_lineage(
+        sink_or_config,
+        lineage_updates,
+        study_key=study_key,
+        stream_name=stream_name,
+    )
 
 
 def resolve_voided_sdtm_keys(

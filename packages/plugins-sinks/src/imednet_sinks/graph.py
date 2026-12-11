@@ -93,6 +93,7 @@ from imednet.spi.sinks import (
     SinkConfig,
     apply_quality_gate,
     async_apply_quality_gate,
+    async_commit_sdtm_lineage,
     async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_sink_mapper,
@@ -1366,7 +1367,9 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
             return 0
 
         await self._seed_target_watermarks_async(records, self._driver)
-        mapped_rows, cypher_batches, lineage_out, database = self._prepare_cypher_batches(records)
+        mapped_rows, cypher_batches, lineage_out, database = await self._run_cpu_bound(
+            len(records), self._prepare_cypher_batches, records
+        )
         if mapped_rows is None:
 
             async def _raise_malformed() -> int:
@@ -1390,8 +1393,12 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
 
         written_total = await self._execute_with_retry("export_graph", batch_id, execute_export)
         if self.config.as_sdtm and lineage_out:
-            commit_sdtm_lineage(self, lineage_out)
-            post_stmts, reproj_muts = self._collect_post_commit_reassignment_plan(mapped_rows)
+            await async_commit_sdtm_lineage(self, lineage_out)
+            post_stmts, reproj_muts = await self._run_cpu_bound(
+                len(mapped_rows),
+                self._collect_post_commit_reassignment_plan,
+                mapped_rows,
+            )
             if post_stmts:
                 async with self._driver.session(database=database) as session:
                     for stmt_cypher, stmt_params in post_stmts:
@@ -1402,7 +1409,7 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
                             if inspect.isawaitable(maybe_coro):
                                 await maybe_coro
             if reproj_muts:
-                commit_sdtm_lineage(self, reproj_muts)
+                await async_commit_sdtm_lineage(self, reproj_muts)
         return written_total
 
     async def flush(self) -> None:
@@ -1413,12 +1420,16 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
         if not self.config.idempotent or not records:
             return 0
         await self._connect()
-        database, statements, expected_count, is_sdtm, lineage_mutations = (
-            self._prepare_reconcile_execution(records)
-        )
+        (
+            database,
+            statements,
+            expected_count,
+            is_sdtm,
+            lineage_mutations,
+        ) = await self._run_cpu_bound(len(records), self._prepare_reconcile_execution, records)
         if not statements:
             if self.config.as_sdtm and lineage_mutations:
-                commit_sdtm_lineage(self, lineage_mutations)
+                await async_commit_sdtm_lineage(self, lineage_mutations)
             return 0
 
         async def execute_reconcile() -> int:
@@ -1446,7 +1457,7 @@ class AsyncNeo4jExportSink(_Neo4jSinkCoreMixin, AsyncExportSink):
             execute_reconcile,
         )
         if self.config.as_sdtm and lineage_mutations:
-            commit_sdtm_lineage(self, lineage_mutations)
+            await async_commit_sdtm_lineage(self, lineage_mutations)
         return reconciled
 
     async def close(self) -> None:
