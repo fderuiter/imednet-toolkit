@@ -12,7 +12,7 @@ from contextlib import suppress
 from datetime import UTC, date, datetime
 from enum import Enum
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self
 from uuid import uuid4
 
 from imednet.spi.models import validate_record_revision_chain
@@ -22,7 +22,6 @@ from imednet.spi.utils import (
     build_study_sensitivity_registry,
     global_sensitivity_registry,
     is_async_facade,
-    mask_clinical_phi,
     maybe_to_thread,
     parse_revision_timestamp_utc,
     resolve_cli_phi_fields,
@@ -106,6 +105,24 @@ _BRONZE_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 
+class _StudyPhiMaskPlan(NamedTuple):
+    """Cached per-Study sensitivity registry and column mask flags for ``_to_rows``."""
+
+    registry: SensitivityRegistry
+    mask_record_oid: bool
+    mask_form_key: bool
+    mask_subject_key: bool
+    mask_record_status: bool
+    mask_user: bool
+    mask_role: bool
+    mask_reason_for_change: bool
+    mask_record_revision_id: bool
+    mask_site_id: bool
+    mask_interval_id: bool
+    mask_date_created: bool
+    mask_last_updated: bool
+
+
 class _DuckDBCentralizerBase:
     """Shared bronze/silver DuckDB table, PHI masking, and view materialization engine."""
 
@@ -174,30 +191,85 @@ class _DuckDBCentralizerBase:
         *,
         allow_partial: bool,
         allow_window_baseline: bool = False,
+        staging_view: str | None = None,
     ) -> None:
         """Validate monotonic chain and tombstone invariants across merged bronze_revisions."""
         for sk in study_keys:
-            merged_query = f"""
-                SELECT
-                    study_key,
-                    record_revision_id,
-                    record_id,
-                    record_oid,
-                    record_revision,
-                    data_revision,
-                    record_status,
-                    deleted,
-                    date_created
-                FROM bronze_revisions
-                WHERE study_key = ?
-                ORDER BY
-                    {_RECORD_IDENTITY_SQL_EXPR} ASC NULLS LAST,
-                    record_revision ASC NULLS FIRST,
-                    data_revision ASC NULLS LAST,
-                    date_created ASC NULLS LAST,
-                    record_revision_id ASC NULLS LAST
-                """
-            merged_rows = self._connection.execute(merged_query, [sk]).fetchall()  # nosem
+            if staging_view is None:
+                merged_query = f"""
+                    SELECT
+                        study_key,
+                        record_revision_id,
+                        record_id,
+                        record_oid,
+                        record_revision,
+                        data_revision,
+                        record_status,
+                        deleted,
+                        date_created
+                    FROM bronze_revisions
+                    WHERE study_key = ?
+                    ORDER BY
+                        {_RECORD_IDENTITY_SQL_EXPR} ASC NULLS LAST,
+                        record_revision ASC NULLS FIRST,
+                        data_revision ASC NULLS LAST,
+                        date_created ASC NULLS LAST,
+                        record_revision_id ASC NULLS LAST
+                    """
+                query_params: list[Any] = [sk]
+            else:
+                merged_query = f"""
+                    WITH staged_typed AS (
+                        SELECT
+                            CAST(study_key AS VARCHAR) AS study_key,
+                            CAST(record_revision_id AS BIGINT) AS record_revision_id,
+                            CAST(record_id AS BIGINT) AS record_id,
+                            CAST(record_oid AS VARCHAR) AS record_oid
+                        FROM "{staging_view}"
+                        WHERE CAST(study_key AS VARCHAR) = ?
+                    ),
+                    touched_identities AS (
+                        SELECT DISTINCT
+                            {_RECORD_IDENTITY_SQL_EXPR} AS record_identity
+                        FROM staged_typed
+                    ),
+                    bronze_scoped AS (
+                        SELECT
+                            study_key,
+                            record_revision_id,
+                            record_id,
+                            record_oid,
+                            record_revision,
+                            data_revision,
+                            record_status,
+                            deleted,
+                            date_created,
+                            {_RECORD_IDENTITY_SQL_EXPR} AS record_identity
+                        FROM bronze_revisions
+                        WHERE study_key = ?
+                    )
+                    SELECT
+                        b.study_key,
+                        b.record_revision_id,
+                        b.record_id,
+                        b.record_oid,
+                        b.record_revision,
+                        b.data_revision,
+                        b.record_status,
+                        b.deleted,
+                        b.date_created
+                    FROM bronze_scoped AS b
+                    SEMI JOIN touched_identities AS t
+                      ON b.record_identity IS NOT DISTINCT FROM t.record_identity
+                    ORDER BY
+                        b.record_identity ASC NULLS LAST,
+                        b.record_revision ASC NULLS FIRST,
+                        b.data_revision ASC NULLS LAST,
+                        b.date_created ASC NULLS LAST,
+                        b.record_revision_id ASC NULLS LAST
+                    """
+                query_params = [sk, sk]
+            merged_rows = self._connection.execute(merged_query, query_params).fetchall()  # nosem
             if not merged_rows:
                 continue
             merged_payloads = [
@@ -380,6 +452,7 @@ class _DuckDBCentralizerBase:
                         affected_keys,
                         allow_partial=resolved_merged_partial,
                         allow_window_baseline=allow_window_baseline,
+                        staging_view=view_name,
                     )
                 self._connection.execute("COMMIT")
             except BaseException:
@@ -685,11 +758,12 @@ class _DuckDBCentralizerBase:
         """Internal helper to convert RecordRevision models into database rows."""
         self._validate_study_key(study_key)
         effective_mask_phi = self._mask_phi if mask_phi is None else bool(mask_phi)
-        phi_context_cache: dict[str, SensitivityRegistry] = {}
+        phi_plan_cache: dict[str, _StudyPhiMaskPlan] = {}
         sdk_ref = getattr(self, "_sdk", None)
 
-        def _resolve_phi_context(sk: str) -> SensitivityRegistry:
-            if sk not in phi_context_cache:
+        def _resolve_phi_plan(sk: str) -> _StudyPhiMaskPlan:
+            plan = phi_plan_cache.get(sk)
+            if plan is None:
                 custom_keys = set(resolve_cli_phi_fields(sk, sdk=sdk_ref))
                 if resolve_enrichment_pipeline is not _ORIG_RESOLVE_PIPELINE:
                     with sdk_governance_context(sdk_ref):
@@ -700,8 +774,24 @@ class _DuckDBCentralizerBase:
                             for k in pipeline.phi_keys
                             if not global_sensitivity_registry.is_exempt(str(k))
                         )
-                phi_context_cache[sk] = build_study_sensitivity_registry(custom_keys)
-            return phi_context_cache[sk]
+                active_registry = build_study_sensitivity_registry(custom_keys)
+                plan = _StudyPhiMaskPlan(
+                    registry=active_registry,
+                    mask_record_oid=active_registry.is_sensitive("record_oid"),
+                    mask_form_key=active_registry.is_sensitive("form_key"),
+                    mask_subject_key=active_registry.is_sensitive("subject_key"),
+                    mask_record_status=active_registry.is_sensitive("record_status"),
+                    mask_user=active_registry.is_sensitive("user"),
+                    mask_role=active_registry.is_sensitive("role"),
+                    mask_reason_for_change=active_registry.is_sensitive("reason_for_change"),
+                    mask_record_revision_id=active_registry.is_sensitive("record_revision_id"),
+                    mask_site_id=active_registry.is_sensitive("site_id"),
+                    mask_interval_id=active_registry.is_sensitive("interval_id"),
+                    mask_date_created=active_registry.is_sensitive("date_created"),
+                    mask_last_updated=active_registry.is_sensitive("last_updated"),
+                )
+                phi_plan_cache[sk] = plan
+            return plan
 
         for revision in revisions:
             raw_study_key = getattr(revision, "study_key", None)
@@ -725,40 +815,33 @@ class _DuckDBCentralizerBase:
             reason_val = self._optional_str(getattr(revision, "reason_for_change", None))
 
             if effective_mask_phi:
-                active_registry = _resolve_phi_context(rev_study_str)
-                raw_str_map: dict[str, Any] = {
-                    k: v
-                    for k, v in (
-                        ("record_oid", record_oid),
-                        ("form_key", form_key),
-                        ("subject_key", subject_key),
-                        ("record_status", record_status),
-                        ("user", user_val),
-                        ("role", role_val),
-                        ("reason_for_change", reason_val),
-                    )
-                    if v is not None
-                }
-                if raw_str_map:
-                    masked_map = mask_clinical_phi(raw_str_map, registry=active_registry)
-                    record_oid = masked_map.get("record_oid")
-                    form_key = masked_map.get("form_key")
-                    subject_key = masked_map.get("subject_key")
-                    record_status = masked_map.get("record_status")
-                    user_val = masked_map.get("user")
-                    role_val = masked_map.get("role")
-                    reason_val = masked_map.get("reason_for_change")
-                    if isinstance(reason_val, str) and reason_val != MASKED_SENTINEL:
-                        reason_val = sanitize_diagnostic_text(reason_val, registry=active_registry)
-                if active_registry.is_sensitive("record_revision_id"):
+                plan = _resolve_phi_plan(rev_study_str)
+                if plan.mask_record_oid and record_oid is not None:
+                    record_oid = MASKED_SENTINEL
+                if plan.mask_form_key and form_key is not None:
+                    form_key = MASKED_SENTINEL
+                if plan.mask_subject_key and subject_key is not None:
+                    subject_key = MASKED_SENTINEL
+                if plan.mask_record_status and record_status is not None:
+                    record_status = MASKED_SENTINEL
+                if plan.mask_user and user_val is not None:
+                    user_val = MASKED_SENTINEL
+                if plan.mask_role and role_val is not None:
+                    role_val = MASKED_SENTINEL
+                if reason_val is not None:
+                    if plan.mask_reason_for_change:
+                        reason_val = MASKED_SENTINEL
+                    elif reason_val != MASKED_SENTINEL:
+                        reason_val = sanitize_diagnostic_text(reason_val, registry=plan.registry)
+                if plan.mask_record_revision_id:
                     record_revision_id = None
-                if active_registry.is_sensitive("site_id"):
+                if plan.mask_site_id:
                     site_id = None
-                if active_registry.is_sensitive("interval_id"):
+                if plan.mask_interval_id:
                     interval_id = None
-                if active_registry.is_sensitive("date_created"):
+                if plan.mask_date_created:
                     date_created = None
-                if active_registry.is_sensitive("last_updated"):
+                if plan.mask_last_updated:
                     last_updated = None
 
             yield (
