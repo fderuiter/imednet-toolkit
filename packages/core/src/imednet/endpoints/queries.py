@@ -11,6 +11,7 @@ from imednet.core.endpoint.operations.list import ListOperation
 from imednet.models.queries import Query
 from imednet.utils.filters import (
     QUERY_STATUS_ATTRIBUTES,
+    is_always_empty_query_status_predicates,
     matches_query_status_bounds,
     split_query_status_filters,
 )
@@ -56,6 +57,7 @@ class QueriesOperationDef:
                 params=state.params,
                 page_size=self.PAGE_SIZE,
                 parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
+                always_empty=state.always_empty,
             )
 
         slice_plan = extract_post_filter_slice(
@@ -69,6 +71,7 @@ class QueriesOperationDef:
             else self.PAGE_SIZE
         )
         predicates = tuple(local_predicates)
+        always_empty = state.always_empty or is_always_empty_query_status_predicates(predicates)
         return PostFilterListOperation[Query](
             path=state.path,
             params=state.params,
@@ -76,6 +79,7 @@ class QueriesOperationDef:
             parse_func=self._resolve_parse_func(),  # type: ignore[attr-defined]
             predicate=lambda item: matches_query_status_bounds(item, predicates),
             slice_plan=slice_plan,
+            always_empty=always_empty,
         )
 
     @execute_list  # type: ignore[arg-type]

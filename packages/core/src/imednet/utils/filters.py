@@ -1324,7 +1324,12 @@ def _build_filter_part(
         )
         return f"{camel_key}{op}{formatted_val}"
     if isinstance(value, list):
-        if value and any(isinstance(item, tuple) for item in value):
+        if not value:
+            raise ValueError(
+                f"Filter list for '{key}' cannot be empty; empty list filters cannot be "
+                "serialized as an iMednet filter string."
+            )
+        if any(isinstance(item, tuple) for item in value):
             if not all(isinstance(item, tuple) for item in value):
                 raise ValueError(
                     f"Filter list for '{key}' cannot mix operator tuples and scalar values"
@@ -1474,6 +1479,13 @@ def _validate_status_operator(op: str, *, ctx: str | None = None) -> str:
     return "==" if op == "=" else op
 
 
+def is_always_empty_query_status_predicates(
+    local_predicates: Sequence[tuple[str, Any]],
+) -> bool:
+    """Return True when *local_predicates* contains an unsatisfiable empty status list."""
+    return any(op in ("==", "=") and target == () for op, target in local_predicates)
+
+
 def _extract_kwarg_query_status_predicates(raw_val: Any) -> list[tuple[str, Any]]:
     """Convert a ``status`` keyword argument into local ``(op, target)`` predicates."""
     if isinstance(raw_val, tuple):
@@ -1487,7 +1499,7 @@ def _extract_kwarg_query_status_predicates(raw_val: Any) -> list[tuple[str, Any]
         return [(norm_op, coerce_query_status(val))]
     if isinstance(raw_val, list):
         if not raw_val:
-            raise ValueError("Filter list for 'status' cannot be empty")
+            return [("==", ())]
         if any(isinstance(item, tuple) for item in raw_val):
             if not all(isinstance(item, tuple) for item in raw_val):
                 raise ValueError(

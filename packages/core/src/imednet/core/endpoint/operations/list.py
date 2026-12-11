@@ -88,6 +88,52 @@ class _AsyncPaginatedIterator(AsyncIterator[T]):
             await self._iterator.aclose()
 
 
+class _EmptyPaginatedIterator(Iterator[T]):
+    """Exhausted synchronous iterator returned when a filter is unsatisfiable."""
+
+    @property
+    def cursor(self) -> int | None:
+        """Return ``None`` because no pages are fetched or remaining."""
+        return None
+
+    @property
+    def has_more(self) -> bool:
+        """Return ``False`` because this iterator is already exhausted."""
+        return False
+
+    def __iter__(self) -> _EmptyPaginatedIterator[T]:
+        return self
+
+    def __next__(self) -> T:
+        raise StopIteration
+
+    def close(self) -> None:
+        """No-op close for an already exhausted iterator."""
+
+
+class _AsyncEmptyPaginatedIterator(AsyncIterator[T]):
+    """Exhausted asynchronous iterator returned when a filter is unsatisfiable."""
+
+    @property
+    def cursor(self) -> int | None:
+        """Return ``None`` because no pages are fetched or remaining."""
+        return None
+
+    @property
+    def has_more(self) -> bool:
+        """Return ``False`` because this async iterator is already exhausted."""
+        return False
+
+    def __aiter__(self) -> _AsyncEmptyPaginatedIterator[T]:
+        return self
+
+    async def __anext__(self) -> T:
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        """No-op async close for an already exhausted iterator."""
+
+
 class ListOperation(Generic[T]):
     """Operation for executing list requests.
 
@@ -103,6 +149,7 @@ class ListOperation(Generic[T]):
         parse_func: Callable[[Any], T],
         *,
         max_concurrency: int | None = None,
+        always_empty: bool = False,
     ) -> None:
         """Initialize the list operation.
 
@@ -112,11 +159,14 @@ class ListOperation(Generic[T]):
             page_size: The number of items per page.
             parse_func: A function to parse a raw JSON item into the model T.
             max_concurrency: Optional concurrency limit for async page prefetching (>= 1).
+            always_empty: When ``True``, short-circuit execution to an exhausted empty iterator
+                without issuing any HTTP requests.
         """
         self.path = path
         self.params = params
         self.page_size = page_size
         self.parse_func = parse_func
+        self.always_empty = always_empty
         if max_concurrency is not None:
             parsed_concurrency = _parse_int_param("max_concurrency", max_concurrency)
             if parsed_concurrency < 1:
@@ -145,6 +195,8 @@ class ListOperation(Generic[T]):
         Returns:
             An iterator of parsed items.
         """
+        if self.always_empty:
+            return _EmptyPaginatedIterator[T]()
         paginator = paginator_cls(
             client,
             self.path,
@@ -172,6 +224,8 @@ class ListOperation(Generic[T]):
         Returns:
             An async iterator of parsed items.
         """
+        if self.always_empty:
+            return _AsyncEmptyPaginatedIterator[T]()
         paginator_kwargs: dict[str, Any] = {
             "params": self.params,
             "page_size": self.page_size,
