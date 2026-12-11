@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from imednet.spi.models import validate_record_revision_chain
 from imednet.spi.utils import (
+    MASKED_SENTINEL,
     SensitivityRegistry,
     build_study_sensitivity_registry,
     global_sensitivity_registry,
@@ -40,6 +41,23 @@ if TYPE_CHECKING:
 
 _ORIG_RESOLVE_PIPELINE = resolve_enrichment_pipeline
 _SAFE_STUDY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def _build_record_identity_sql_expr(masked_sentinel: str = MASKED_SENTINEL) -> str:
+    """Build a prefixed SQL identity key excluding empty and PHI-masked record OIDs."""
+    escaped_sentinel = masked_sentinel.replace("'", "''")
+    return (
+        "CASE "
+        "WHEN record_id IS NOT NULL THEN 'id:' || CAST(record_id AS VARCHAR) "
+        f"WHEN record_oid IS NOT NULL AND record_oid NOT IN ('', '{escaped_sentinel}') "
+        "THEN 'oid:' || record_oid "
+        "WHEN record_revision_id IS NOT NULL THEN 'rev:' || CAST(record_revision_id AS VARCHAR) "
+        "ELSE NULL "
+        "END"
+    )
+
+
+_RECORD_IDENTITY_SQL_EXPR = _build_record_identity_sql_expr()
 
 
 def _extractor_accepts_kwarg(fn: Any, kwarg: str) -> bool:
@@ -159,8 +177,7 @@ class _DuckDBCentralizerBase:
     ) -> None:
         """Validate monotonic chain and tombstone invariants across merged bronze_revisions."""
         for sk in study_keys:
-            merged_rows = self._connection.execute(
-                """
+            merged_query = f"""
                 SELECT
                     study_key,
                     record_revision_id,
@@ -174,18 +191,13 @@ class _DuckDBCentralizerBase:
                 FROM bronze_revisions
                 WHERE study_key = ?
                 ORDER BY
-                    COALESCE(
-                        CAST(record_id AS VARCHAR),
-                        NULLIF(record_oid, ''),
-                        CAST(record_revision_id AS VARCHAR)
-                    ) ASC NULLS LAST,
+                    {_RECORD_IDENTITY_SQL_EXPR} ASC NULLS LAST,
                     record_revision ASC NULLS FIRST,
                     data_revision ASC NULLS LAST,
                     date_created ASC NULLS LAST,
                     record_revision_id ASC NULLS LAST
-                """,
-                [sk],
-            ).fetchall()
+                """
+            merged_rows = self._connection.execute(merged_query, [sk]).fetchall()  # nosem
             if not merged_rows:
                 continue
             merged_payloads = [
@@ -196,7 +208,7 @@ class _DuckDBCentralizerBase:
                     "record_oid": (
                         f"rev:{row[1]}"
                         if row[2] is None
-                        and (not row[3] or row[3] == "***MASKED***")
+                        and (not row[3] or row[3] == MASKED_SENTINEL)
                         and row[1] is not None
                         else row[3]
                     ),
@@ -415,10 +427,7 @@ class _DuckDBCentralizerBase:
         self._validate_study_key(study_key)
         self._ensure_bronze_table()
         escaped_study_key = study_key.replace("'", "''")
-        record_partition_expr = (
-            "study_key, COALESCE(CAST(record_id AS VARCHAR), "
-            "NULLIF(record_oid, ''), CAST(record_revision_id AS VARCHAR))"
-        )
+        record_partition_expr = f"study_key, {_RECORD_IDENTITY_SQL_EXPR}"
         per_study_view = f"silver_current_state_{study_key}"
         deleted_clause = (
             "" if include_deleted else "\n            WHERE NOT COALESCE(deleted, FALSE)"
@@ -739,7 +748,7 @@ class _DuckDBCentralizerBase:
                     user_val = masked_map.get("user")
                     role_val = masked_map.get("role")
                     reason_val = masked_map.get("reason_for_change")
-                    if isinstance(reason_val, str) and reason_val != "***MASKED***":
+                    if isinstance(reason_val, str) and reason_val != MASKED_SENTINEL:
                         reason_val = sanitize_diagnostic_text(reason_val, registry=active_registry)
                 if active_registry.is_sensitive("record_revision_id"):
                     record_revision_id = None
