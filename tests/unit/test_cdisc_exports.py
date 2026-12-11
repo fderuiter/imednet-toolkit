@@ -3019,3 +3019,225 @@ def test_export_to_dataset_json_sdtm_masks_label_identified_phi_single_file_and_
     all_text = "".join(jf.read_text(encoding="utf-8") for jf in json_files)
     for leak in ("John Secret", "john.secret@example.org", "1982-07-04"):
         assert leak not in all_text
+
+
+def test_export_to_odm_whitelists_prune_out_of_scope_entities_and_pass_strict_load(
+    tmp_path: Path,
+) -> None:
+    """Filtered export_to_odm prunes out-of-scope forms, vars, subjects, queries, and revisions."""
+    forms = [
+        Form(form_id=1, form_key="DM", form_name="Demographics", form_type="Subject"),
+        Form(form_id=2, form_key="AE", form_name="Adverse Events", form_type="Visit"),
+    ]
+    variables = [
+        Variable(
+            variable_id=1,
+            variable_name="AGE",
+            label="Age",
+            variable_type="integer",
+            form_id=1,
+            form_key="DM",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="SECRET_VAR",
+            label="Secret Variable",
+            variable_type="text",
+            form_id=1,
+            form_key="DM",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="AETERM",
+            label="Adverse Event Term",
+            variable_type="text",
+            form_id=2,
+            form_key="AE",
+            sequence=1,
+        ),
+    ]
+    intervals = [
+        Interval(
+            interval_id=10,
+            interval_name="Screening",
+            interval_sequence=1,
+            forms=[
+                FormSummary(form_id=1, form_key="DM", form_name="Demographics"),
+                FormSummary(form_id=2, form_key="AE", form_name="Adverse Events"),
+            ],
+        )
+    ]
+    subjects = [
+        Subject(subject_key="SUBJ-01", site_id=1, site_name="Site Alpha"),
+        Subject(subject_key="SUBJ-02", site_id=99, site_name="Excluded Site"),
+        Subject(subject_key="SUBJ-03", site_id=1, site_name="Site Alpha"),
+    ]
+    visits = [
+        Visit(visit_id=100, subject_key="SUBJ-01", interval_id=10, interval_name="Screening"),
+        Visit(visit_id=200, subject_key="SUBJ-02", interval_id=10, interval_name="Screening"),
+    ]
+    records = [
+        Record(
+            study_key="WHITELIST_STUDY",
+            record_id=1,
+            record_oid="REC-1",
+            subject_key="SUBJ-01",
+            site_id=1,
+            site_name="Site Alpha",
+            visit_id=100,
+            interval_id=10,
+            form_id=1,
+            form_key="DM",
+            record_data={"AGE": 42, "SECRET_VAR": "classified"},
+            date_created=datetime(2025, 1, 10, 9, 0, tzinfo=UTC),
+            date_modified=datetime(2025, 1, 10, 9, 5, tzinfo=UTC),
+        ),
+        Record(
+            study_key="WHITELIST_STUDY",
+            record_id=2,
+            record_oid="REC-2",
+            subject_key="SUBJ-02",
+            site_id=99,
+            site_name="Excluded Site",
+            visit_id=200,
+            interval_id=10,
+            form_id=2,
+            form_key="AE",
+            record_data={"AETERM": "Headache"},
+            date_created=datetime(2025, 1, 11, 9, 0, tzinfo=UTC),
+            date_modified=datetime(2025, 1, 11, 9, 5, tzinfo=UTC),
+        ),
+    ]
+    revisions = [
+        RecordRevision(
+            record_revision_id=101,
+            record_id=1,
+            record_revision=1,
+            user="in_scope_cra",
+            site_id=1,
+            reason_for_change="Verified age",
+            date_created=datetime(2025, 1, 10, 10, 0, tzinfo=UTC),
+        ),
+        RecordRevision(
+            record_revision_id=102,
+            record_id=2,
+            record_revision=1,
+            user="out_of_scope_cra",
+            site_id=99,
+            reason_for_change="Verified AE",
+            date_created=datetime(2025, 1, 11, 10, 0, tzinfo=UTC),
+        ),
+    ]
+    queries = [
+        Query(
+            annotation_id=9001,
+            record_id=1,
+            subject_key="SUBJ-01",
+            variable="AGE",
+            description="Confirm age",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Age confirmed", user="in_scope_dm")],
+        ),
+        Query(
+            annotation_id=9002,
+            record_id=1,
+            subject_key="SUBJ-01",
+            variable="SECRET_VAR",
+            description="Check secret variable",
+            status=QueryStatus.OPEN,
+            query_comments=[
+                QueryComment(sequence=1, comment="Secret query", user="secret_query_user")
+            ],
+        ),
+        Query(
+            annotation_id=9003,
+            record_id=2,
+            subject_key="SUBJ-02",
+            variable="AETERM",
+            description="Confirm AE term",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="AE query", user="ae_query_user")],
+        ),
+        Query(
+            annotation_id=9004,
+            record_id=None,
+            subject_key="SUBJ-02",
+            variable=None,
+            description="Excluded subject query",
+            status=QueryStatus.OPEN,
+        ),
+        Query(
+            annotation_id=9005,
+            record_id=2,
+            subject_key="SUBJ-02",
+            variable=None,
+            description="Excluded record query",
+            status=QueryStatus.OPEN,
+        ),
+    ]
+
+    sdk = _build_stateful_cdisc_sdk(
+        {r.record_id: r for r in records if r.record_id is not None},
+        study_key="WHITELIST_STUDY",
+    )
+    sdk.forms.list.return_value = forms
+    sdk.get_forms.return_value = forms
+    sdk.variables.list.return_value = variables
+    sdk.get_variables.return_value = variables
+    sdk.intervals.list.return_value = intervals
+    sdk.get_intervals.return_value = intervals
+    sdk.subjects.list.return_value = subjects
+    sdk.get_subjects.return_value = subjects
+    sdk.visits.list.return_value = visits
+    sdk.get_visits.return_value = visits
+    sdk.record_revisions.list.return_value = revisions
+    sdk.get_record_revisions.return_value = revisions
+    sdk.queries.list.return_value = queries
+    sdk.get_queries.return_value = queries
+
+    out_path = tmp_path / "scoped.odm.xml"
+    export_to_odm(
+        sdk,
+        "WHITELIST_STUDY",
+        out_path,
+        form_whitelist=[1],
+        variable_whitelist=["AGE"],
+        mask_phi=False,
+    )
+
+    assert out_path.is_file()
+    assert validate_odm_xml(out_path) == []
+    loaded = load_odm_archive(out_path, strict=True)
+
+    xml_text = out_path.read_text(encoding="utf-8")
+    for forbidden in (
+        "SECRET_VAR",
+        "classified",
+        "AETERM",
+        "Headache",
+        "SUBJ-02",
+        "SUBJ-03",
+        "9002",
+        "9003",
+        "9004",
+        "9005",
+        "AR.2",
+        "AR_2",
+        "out_of_scope_cra",
+        "secret_query_user",
+        "ae_query_user",
+        "LOC.99",
+    ):
+        assert forbidden not in xml_text
+
+    assert [f.formKey for f in loaded.data_dictionary.forms] == ["DM"]
+    assert [v.variableName for v in loaded.data_dictionary.forms[0].variables] == ["AGE"]
+    assert len(loaded.clinical_data) == 1
+    clinical = loaded.clinical_data[0]
+    assert [s.subject_key for s in clinical.subjects] == ["SUBJ-01"]
+    assert len(clinical.audit_records) == 1
+    assert clinical.audit_records[0].id == "AR_1_1"
+    assert len(clinical.annotations) == 1
+    assert clinical.annotations[0].id == "ANN_9001_1"

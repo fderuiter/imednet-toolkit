@@ -1001,6 +1001,129 @@ def _collect_renamed_variable_pairs(
     return renamed
 
 
+def _extract_optional_int(val: Any) -> int | None:
+    """Extract an integer identifier, rejecting booleans and parsing digit strings."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return int(val)
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
+def _extract_clean_str(val: Any) -> str | None:
+    """Return a non-empty stripped string token, rejecting booleans."""
+    if val is None or isinstance(val, bool):
+        return None
+    cleaned = str(val).strip()
+    return cleaned or None
+
+
+def _resolve_odm_subject_key(obj: Any) -> str | None:
+    """Extract a normalized subject key from a record, subject, revision, or query."""
+    return _extract_clean_str(
+        _attr_or_key(obj, "subject_key", "subjectKey", "subject_id", "subjectId")
+    )
+
+
+def _filter_datadict_by_whitelists(
+    dd: DataDictionary,
+    *,
+    allowed_form_ids: set[int] | None,
+    allowed_var_names: set[str] | None,
+    form_key_to_id: Mapping[str, int],
+) -> DataDictionary:
+    """Return a copy of *dd* scoped to *allowed_form_ids* and *allowed_var_names*."""
+    scoped_forms: list[Form] = []
+    for f_obj in dd.forms:
+        if allowed_form_ids is not None:
+            fid = _extract_optional_int(f_obj.formId)
+            if fid is None:
+                fid = form_key_to_id.get(f_obj.formKey)
+            if fid not in allowed_form_ids:
+                continue
+        if allowed_var_names is not None:
+            filtered_vars = [v for v in f_obj.variables if v.variableName in allowed_var_names]
+            updates: dict[str, Any] = {"variables": filtered_vars}
+            if f_obj.itemGroups:
+                filtered_igs = [
+                    ig.model_copy(
+                        update={
+                            "variables": [
+                                v for v in ig.variables if v.variableName in allowed_var_names
+                            ]
+                        }
+                    )
+                    for ig in f_obj.itemGroups
+                ]
+                updates["itemGroups"] = filtered_igs
+            scoped_forms.append(f_obj.model_copy(update=updates))
+        else:
+            scoped_forms.append(f_obj)
+
+    surviving_form_keys = {f.formKey for f in scoped_forms}
+    dd_updates: dict[str, Any] = {"forms": scoped_forms}
+    raw_visits = dd.metadata.extraAttributes.get("visits")
+    if isinstance(raw_visits, list):
+        pruned_visits: list[Any] = []
+        visits_changed = False
+        for visit in raw_visits:
+            if isinstance(visit, Mapping) and isinstance(visit.get("forms"), list):
+                orig_forms = visit["forms"]
+                kept_refs = [
+                    vf
+                    for vf in orig_forms
+                    if not isinstance(vf, Mapping)
+                    or str(vf.get("formOid") or "").strip() in surviving_form_keys
+                ]
+                if len(kept_refs) != len(orig_forms):
+                    visits_changed = True
+                    v_copy = dict(visit)
+                    v_copy["forms"] = kept_refs
+                    pruned_visits.append(v_copy)
+                else:
+                    pruned_visits.append(visit)
+            else:
+                pruned_visits.append(visit)
+        if visits_changed:
+            new_extra = dict(dd.metadata.extraAttributes)
+            new_extra["visits"] = pruned_visits
+            dd_updates["metadata"] = dd.metadata.model_copy(update={"extraAttributes": new_extra})
+
+    return dd.model_copy(update=dd_updates)
+
+
+def _prune_odm_queries_by_scope(
+    queries: Sequence[Any],
+    *,
+    in_scope_record_ids: set[int],
+    in_scope_subject_keys: set[str],
+    allowed_var_names: set[str] | None,
+) -> list[Any]:
+    """Prune queries targeting out-of-scope records, subjects, or variables."""
+    pruned: list[Any] = []
+    for query in queries:
+        rec_id = _extract_optional_int(_attr_or_key(query, "record_id", "recordId"))
+        var_name = _extract_clean_str(_attr_or_key(query, "variable"))
+        subj_key = _extract_clean_str(_attr_or_key(query, "subject_key", "subjectKey"))
+        if (
+            var_name is not None
+            and allowed_var_names is not None
+            and var_name not in allowed_var_names
+        ):
+            continue
+        if rec_id is not None:
+            if rec_id not in in_scope_record_ids:
+                continue
+            pruned.append(query)
+        elif subj_key is not None:
+            if subj_key not in in_scope_subject_keys:
+                continue
+            pruned.append(query)
+    return pruned
+
+
 def build_odm_archive(
     study_key: str,
     *,
@@ -1017,6 +1140,8 @@ def build_odm_archive(
     sites: Iterable[Any] = (),
     users: Iterable[Any] = (),
     reference_data: Sequence[OdmReferenceData] = (),
+    form_whitelist: Collection[int] | None = None,
+    variable_whitelist: Collection[str] | None = None,
     metadata_version_oid: str = "MDV.001",
     metadata_version_name: str | None = None,
     file_oid: str | None = None,
@@ -1043,6 +1168,108 @@ def build_odm_archive(
     users_list = list(users)
     subjects_list = list(subjects)
     visits_list = list(visits)
+
+    allowed_form_ids: set[int] | None = (
+        {fid for raw_fid in form_whitelist if (fid := _extract_optional_int(raw_fid)) is not None}
+        if form_whitelist is not None
+        else None
+    )
+    allowed_var_names: set[str] | None = (
+        {str(v) for v in variable_whitelist} if variable_whitelist is not None else None
+    )
+    is_whitelisted = allowed_form_ids is not None or allowed_var_names is not None
+
+    if is_whitelisted:
+        raw_form_key_to_id: dict[str, int] = {}
+        if data_dictionary is not None:
+            for f_obj in data_dictionary.forms:
+                fid_dd = _extract_optional_int(f_obj.formId)
+                if fid_dd is not None and f_obj.formKey:
+                    raw_form_key_to_id[f_obj.formKey] = fid_dd
+        for raw_f in forms_list:
+            fid_raw = _extract_optional_int(_attr_or_key(raw_f, "form_id", "formId"))
+            fk_raw = _extract_clean_str(_attr_or_key(raw_f, "form_key", "formKey"))
+            if fid_raw is not None and fk_raw:
+                raw_form_key_to_id[fk_raw] = fid_raw
+
+        def _resolve_entity_form_id(obj: Any) -> int | None:
+            fid_val = _extract_optional_int(_attr_or_key(obj, "form_id", "formId"))
+            if fid_val is not None:
+                return fid_val
+            fk_val = _extract_clean_str(_attr_or_key(obj, "form_key", "formKey"))
+            return raw_form_key_to_id.get(fk_val) if fk_val is not None else None
+
+        if allowed_form_ids is not None:
+            forms_list = [f for f in forms_list if _resolve_entity_form_id(f) in allowed_form_ids]
+            variables_list = [
+                v for v in variables_list if _resolve_entity_form_id(v) in allowed_form_ids
+            ]
+            records_list = [
+                rec for rec in records_list if _resolve_entity_form_id(rec) in allowed_form_ids
+            ]
+        if allowed_var_names is not None:
+            variables_list = [
+                v
+                for v in variables_list
+                if str(_attr_or_key(v, "variable_name", "variableName", "name") or "")
+                in allowed_var_names
+            ]
+        if data_dictionary is not None:
+            data_dictionary = _filter_datadict_by_whitelists(
+                data_dictionary,
+                allowed_form_ids=allowed_form_ids,
+                allowed_var_names=allowed_var_names,
+                form_key_to_id=raw_form_key_to_id,
+            )
+
+        in_scope_record_ids: set[int] = {
+            rid
+            for rec in records_list
+            if (rid := _extract_optional_int(_attr_or_key(rec, "record_id", "recordId")))
+            is not None
+        }
+        in_scope_subject_keys: set[str] = {
+            sk for rec in records_list if (sk := _resolve_odm_subject_key(rec)) is not None
+        }
+        in_scope_visit_ids: set[int] = {
+            vid
+            for rec in records_list
+            if (vid := _extract_optional_int(_attr_or_key(rec, "visit_id", "visitId"))) is not None
+        }
+
+        subjects_list = [
+            subj
+            for subj in subjects_list
+            if (subj_sk := _resolve_odm_subject_key(subj)) is not None
+            and subj_sk in in_scope_subject_keys
+        ]
+        visits_list = [
+            vis
+            for vis in visits_list
+            if (vis_id := _extract_optional_int(_attr_or_key(vis, "visit_id", "visitId")))
+            is not None
+            and vis_id in in_scope_visit_ids
+        ]
+        revisions_list = [
+            rev
+            for rev in revisions_list
+            if (
+                (rev_rid := _extract_optional_int(_attr_or_key(rev, "record_id", "recordId")))
+                is not None
+                and rev_rid in in_scope_record_ids
+            )
+            or (
+                rev_rid is None
+                and (rev_sk := _resolve_odm_subject_key(rev)) is not None
+                and rev_sk in in_scope_subject_keys
+            )
+        ]
+        queries_list = _prune_odm_queries_by_scope(
+            queries_list,
+            in_scope_record_ids=in_scope_record_ids,
+            in_scope_subject_keys=in_scope_subject_keys,
+            allowed_var_names=allowed_var_names,
+        )
 
     s_name = _attr_or_key(study, "study_name", "studyName", "name") if study is not None else None
     s_desc = (
@@ -1089,6 +1316,7 @@ def build_odm_archive(
 
     extra_forms: list[Form] = []
     discovered_vars_by_fk: dict[str, set[str]] = {}
+    form_key_by_record_id: dict[int, str] = {}
     enriched_rdata_by_rec_id: dict[int, dict[str, Any]] = {}
     inherited_sensitive_by_rec_id: dict[int, set[str]] = {}
     dd_var_labels: dict[tuple[str, str], str | None] = {
@@ -1104,8 +1332,13 @@ def build_odm_archive(
             if rfk
             else (form_id_to_key.get(rfid, f"FORM_{rfid}") if rfid is not None else "FORM_DEFAULT")
         )
+        rid_for_fk = _extract_optional_int(_attr_or_key(rec, "record_id", "recordId"))
+        if rid_for_fk is not None:
+            form_key_by_record_id[rid_for_fk] = fk_resolved
         rec_data = _attr_or_key(rec, "record_data", "recordData")
         raw_map = dict(rec_data) if isinstance(rec_data, Mapping) else {}
+        if allowed_var_names is not None:
+            raw_map = {k: v for k, v in raw_map.items() if str(k) in allowed_var_names}
         renamed_pairs = _collect_renamed_variable_pairs(enrichment_pipeline, form_key=fk_resolved)
         inherited_sens: set[str] = set()
         if mask_phi and renamed_pairs:
@@ -1136,6 +1369,13 @@ def build_odm_archive(
                 variables=[],
             )
             extra_forms.append(existing_form_keys[fk_resolved])
+
+    if not is_whitelisted:
+        for q in queries_list:
+            q_rid = _extract_optional_int(_attr_or_key(q, "record_id", "recordId"))
+            q_var = _extract_clean_str(_attr_or_key(q, "variable"))
+            if q_rid is not None and q_var is not None and q_rid in form_key_by_record_id:
+                discovered_vars_by_fk.setdefault(form_key_by_record_id[q_rid], set()).add(q_var)
 
     updated_dd_forms: list[Form] = []
     for f_model in [*dd.forms, *extra_forms]:
@@ -1397,7 +1637,13 @@ def build_odm_archive(
 
         item_objs: list[OdmItemData] = []
         for var_name in all_var_names:
-            item_oid, var_label = item_oid_lookup.get((form_oid, var_name), (var_name, None))
+            lookup_entry = item_oid_lookup.get((form_oid, var_name))
+            if lookup_entry is None:
+                if is_whitelisted:
+                    continue
+                item_oid, var_label = var_name, None
+            else:
+                item_oid, var_label = lookup_entry
             raw_val = rec_data_map.get(var_name)
             if mask_phi and raw_val is not None and var_name in inherited_sens_vars:
                 masked_val: Any = MASKED_SENTINEL
