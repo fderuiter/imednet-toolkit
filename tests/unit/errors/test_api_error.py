@@ -627,3 +627,68 @@ def test_local_validation_errors_bridge_client_and_api_error_without_status_code
     assert isinstance(bad_req, ApiError)
     assert bad_req.status_code == 400
     assert "Status Code: 400" in str(bad_req)
+
+
+def test_api_error_formats_status_only_envelopes_without_raw_dict_repr():
+    """metadata.status and top-level status envelopes render human-readable text without dict repr."""
+    unauth = UnauthorizedError({"metadata": {"status": "UNAUTHORIZED"}}, status_code=401)
+    assert str(unauth) == "Unauthorized (Status Code: 401)"
+    assert "{" not in str(unauth)
+    assert "\n" not in str(unauth)
+    assert unauth.hint is not None
+
+    top_status = ApiError({"status": "TOO_MANY_REQUESTS"}, status_code=429)
+    assert str(top_status) == "Too Many Requests (Status Code: 429)"
+    assert "{" not in str(top_status)
+    assert top_status.hint is not None
+
+    numeric_status = ApiError({"metadata": {"status": "401"}}, status_code=401)
+    assert str(numeric_status) == "HTTP 401 Unauthorized (Status Code: 401)"
+    assert "{" not in str(numeric_status)
+
+
+def test_default_recovery_hints_and_resolver_for_http_and_network_errors():
+    """All core HTTP and network error classes attach default recovery hints via shared resolver."""
+    from imednet.errors import (
+        AuthorizationError,
+        CircuitBreakerError,
+        DiagnosticContext,
+        RateLimitError,
+        RequestError,
+        resolve_recovery_hint,
+    )
+
+    instances = [
+        UnauthorizedError("bad creds", status_code=401),
+        AuthenticationError("bad creds", status_code=401),
+        ForbiddenError("no access", status_code=403),
+        AuthorizationError("no access", status_code=403),
+        NotFoundError("missing", status_code=404),
+        RateLimitError("slow down", status_code=429),
+        RequestError("timeout"),
+        CircuitBreakerError("circuit open"),
+    ]
+    for err in instances:
+        assert err.hint is not None and err.hint.strip()
+        assert resolve_recovery_hint(err) == err.hint
+        assert "\n" not in str(err)
+
+    rate_with_retry = RateLimitError(
+        "slow down",
+        status_code=429,
+        diagnostic_context=DiagnosticContext(retry_after=12.0),
+    )
+    assert rate_with_retry.hint is not None
+    assert "12s" in rate_with_retry.hint
+
+    custom = NotFoundError("missing", status_code=404, hint="Check custom study slug.")
+    assert custom.hint == "Check custom study slug."
+    assert resolve_recovery_hint(custom) == "Check custom study slug."
+
+    for err in instances:
+        err.hint = None
+        fallback_hint = resolve_recovery_hint(err)
+        assert fallback_hint is not None and fallback_hint.strip()
+
+    assert resolve_recovery_hint(ApiError("unauth", status_code=401)) is not None
+    assert resolve_recovery_hint(RuntimeError("unrelated")) is None

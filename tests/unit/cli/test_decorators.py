@@ -300,3 +300,106 @@ def test_with_sdk_export_error_without_cause_omits_parentheses(
     err = capsys.readouterr().err
     assert "Export Error: Export aborted" in err
     assert "()" not in err
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_prefix"),
+    [
+        (
+            lambda: __import__("imednet.errors", fromlist=["UnauthorizedError"]).UnauthorizedError(
+                {"metadata": {"status": "UNAUTHORIZED"}}, status_code=401
+            ),
+            "Authentication Failed:",
+        ),
+        (
+            lambda: __import__("imednet.errors", fromlist=["ForbiddenError"]).ForbiddenError(
+                {"metadata": {"status": "FORBIDDEN"}}, status_code=403
+            ),
+            "Permission Denied:",
+        ),
+        (
+            lambda: __import__("imednet.errors", fromlist=["NotFoundError"]).NotFoundError(
+                {"metadata": {"status": "NOT_FOUND"}}, status_code=404
+            ),
+            "Not Found:",
+        ),
+        (
+            lambda: __import__("imednet.errors", fromlist=["RateLimitError"]).RateLimitError(
+                {"metadata": {"status": "TOO_MANY_REQUESTS"}},
+                status_code=429,
+                diagnostic_context=__import__(
+                    "imednet.errors", fromlist=["DiagnosticContext"]
+                ).DiagnosticContext(retry_after=15.0),
+            ),
+            "Rate Limit Exceeded:",
+        ),
+        (
+            lambda: __import__("imednet.errors", fromlist=["RequestError"]).RequestError(
+                "Connection reset"
+            ),
+            "Network Error:",
+        ),
+        (
+            lambda: __import__(
+                "imednet.errors", fromlist=["CircuitBreakerError"]
+            ).CircuitBreakerError("Circuit open"),
+            "Network Error:",
+        ),
+    ],
+)
+def test_with_sdk_prints_redacted_hint_for_http_and_network_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc_factory: object,
+    expected_prefix: str,
+) -> None:
+    """@with_sdk prints existing error prefix plus a redacted Hint: line and exits 1."""
+    from imednet.cli.decorators import with_sdk
+
+    fake_sdk = MagicMock()
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
+
+    @with_sdk
+    def cmd(_sdk: object) -> None:
+        raise exc_factory()  # type: ignore[operator]
+
+    with pytest.raises(SystemExit) as exc_info:
+        cmd()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert expected_prefix in err
+    assert "Hint:" in err
+    assert "{'metadata':" not in err
+
+
+def test_with_sdk_redacts_secrets_in_error_hint(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """@with_sdk runs rendered Hint: lines through _redact_secrets."""
+    from imednet.cli.decorators import with_sdk
+    from imednet.errors import UnauthorizedError
+
+    secret_token = "super-secret-hint-token-12345"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", secret_token)
+    fake_sdk = MagicMock()
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
+
+    @with_sdk
+    def cmd(_sdk: object) -> None:
+        raise UnauthorizedError(
+            "Invalid credentials",
+            status_code=401,
+            hint=f"Check token {secret_token} before retrying.",
+        )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cmd()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "Authentication Failed:" in err
+    assert "Hint:" in err
+    assert secret_token not in err
+    assert "********" in err

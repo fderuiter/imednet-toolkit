@@ -35,6 +35,8 @@ class DiagnosticContext:
 class ImednetError(Exception):
     """Base exception for all iMednet SDK errors."""
 
+    default_hint: str | None = None
+
     def __init__(
         self,
         message: str = "",
@@ -43,6 +45,7 @@ class ImednetError(Exception):
         status: Any = None,
         *,
         diagnostic_context: DiagnosticContext | None = None,
+        hint: str | None = None,
     ) -> None:
         """Initialize the error."""
         super().__init__(message)
@@ -52,6 +55,12 @@ class ImednetError(Exception):
         self.status: Any = status
         self.diagnostic_context: DiagnosticContext = (
             diagnostic_context if diagnostic_context is not None else DiagnosticContext()
+        )
+        resolved_hint = hint if hint is not None else self.default_hint
+        self.hint: str | None = (
+            resolved_hint.strip()
+            if isinstance(resolved_hint, str) and resolved_hint.strip()
+            else None
         )
 
     @property

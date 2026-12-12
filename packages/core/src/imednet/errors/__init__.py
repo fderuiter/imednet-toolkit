@@ -19,6 +19,7 @@ from .export import (
     ExportError,
     StandardsValidationError,
 )
+from .hints import resolve_recovery_hint
 from .network import CircuitBreakerError, RequestError
 from .orchestration import FilterConflictError, OrchestratorError
 from .plugin import PluginLoadError
@@ -64,4 +65,5 @@ __all__ = [
     "UnknownVariableTypeError",
     "ValidationError",
     "get_error_class",
+    "resolve_recovery_hint",
 ]

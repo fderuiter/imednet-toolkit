@@ -1466,7 +1466,51 @@ def test_workflows_stub_uninstalled_mocked(monkeypatch, capsys):
         args.func(args)
     assert e.value.code == 1
     _out, err = capsys.readouterr()
-    assert "The workflows plugin is not installed" in err
+    assert "The workflows plugin is not installed." in err
+    assert "pip install imednet-workflows" in err
+    assert "imednet[export]" in err
+
+
+def test_cli_subcommand_typo_suggestion(runner: CliRunner) -> None:
+    """Mistyped top-level and nested subcommands exit 2 with a Did you mean suggestion."""
+    typo_cmd = "stude" + "is"
+    result = runner.invoke(cli.app, [typo_cmd])
+    assert result.exit_code == 2
+    assert "Did you mean 'studies'?" in result.stderr
+
+    nested = runner.invoke(cli.app, ["studies", "lst"])
+    assert nested.exit_code == 2
+    assert "Did you mean 'list'?" in nested.stderr
+
+    no_match = runner.invoke(cli.app, ["zzzzzzzzzz"])
+    assert no_match.exit_code == 2
+    assert "Did you mean" not in no_match.stderr
+
+
+def test_format_config_error_consumes_structured_hint_and_redacts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_format_config_error uses ConfigurationError.hint, appends --simulation, and redacts secrets."""
+    from imednet.cli.utils.context import _format_config_error
+    from imednet.errors import ConfigurationError
+    from imednet.errors.hints import resolve_config_recovery_hint
+
+    secret = "secret-config-val-999"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_API_KEY", secret)
+    err = ConfigurationError(
+        f"Invalid credential {secret}",
+        hint=resolve_config_recovery_hint("both"),
+    )
+    rendered = _format_config_error(err)
+    assert "IMEDNET_API_KEY" in rendered
+    assert "IMEDNET_SECURITY_KEY" in rendered
+    assert "IMEDNET_OIDC_TOKEN" in rendered
+    assert "--simulation" in rendered
+    assert secret not in rendered
+
+    plain = _format_config_error(ValueError("plain value error"))
+    assert "plain value error" in plain
+    assert "--simulation" in plain
 
 
 def test_plugin_load_exception(monkeypatch, capsys):

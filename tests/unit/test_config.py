@@ -188,3 +188,49 @@ def test_load_config_and_merge_raise_configuration_error(monkeypatch):
         load_config(credential_source=BrokenCredentialSource())
     assert source_exc.value.__suppress_context__ is True
     assert source_exc.value.cause_type == "KeyError"
+
+
+@pytest.mark.parametrize(
+    ("api_key", "security_key", "expected_msg"),
+    [
+        (None, None, "Either OIDC token or both API key and security key are required"),
+        (None, "sec_only", "API key is required when not using OIDC"),
+        ("api_only", None, "Security key is required when not using OIDC"),
+    ],
+)
+def test_configuration_error_attaches_recovery_hint_and_includes_in_str(
+    monkeypatch, api_key, security_key, expected_msg
+):
+    """ConfigurationError exposes structured hint and includes it in str() while preserving message."""
+    from imednet.errors import ConfigurationError, resolve_recovery_hint
+    from imednet.sdk import ImednetSDK
+
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_config(api_key=api_key, security_key=security_key)
+
+    err = exc_info.value
+    assert err.message == expected_msg
+    assert err.hint is not None
+    assert resolve_recovery_hint(err) == err.hint
+    for token in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "simulation_mode=True",
+        "IMEDNET_SIMULATION_MODE=true",
+    ):
+        assert token in err.hint
+        assert token in str(err)
+    assert expected_msg in str(err)
+
+    if api_key is None and security_key is None:
+        with pytest.raises(ConfigurationError) as sdk_exc:
+            ImednetSDK()
+        assert sdk_exc.value.hint is not None
+        assert "IMEDNET_OIDC_TOKEN" in str(sdk_exc.value)
+        assert "simulation_mode=True" in str(sdk_exc.value)

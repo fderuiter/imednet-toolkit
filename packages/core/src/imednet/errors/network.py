@@ -1,10 +1,13 @@
 """Network errors."""
 
 from .base import ImednetError
+from .hints import CIRCUIT_BREAKER_RECOVERY_HINT, NETWORK_RECOVERY_HINT
 
 
 class RequestError(ImednetError):
     """Raised when an HTTP transport request fails."""
+
+    default_hint = NETWORK_RECOVERY_HINT
 
     def __str__(self) -> str:
         """Format transport error message with sanitized request context when available."""
@@ -27,3 +30,5 @@ class RequestError(ImednetError):
 
 class CircuitBreakerError(ImednetError):
     """Raised when the circuit breaker is open and a request is blocked."""
+
+    default_hint = CIRCUIT_BREAKER_RECOVERY_HINT

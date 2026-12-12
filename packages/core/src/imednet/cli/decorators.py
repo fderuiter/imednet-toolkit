@@ -27,6 +27,7 @@ from imednet.errors import (
     RequestError,
     UnauthorizedError,
     ValidationError,
+    resolve_recovery_hint,
 )
 from imednet.utils.security import sanitize_diagnostic_text
 
@@ -134,6 +135,25 @@ def validate_cli_path_segment(value: Any, name: str = "segment") -> None:
         sys.exit(1)
 
 
+def _print_cli_error(
+    prefix: str,
+    exc: BaseException,
+    *,
+    sdk: Any = None,
+    include_hint: bool = True,
+) -> None:
+    """Print a secret-redacted CLI error line and optional recovery hint line."""
+    from .utils.output import print_error
+
+    msg = _redact_secrets(str(exc), sdk=sdk)
+    print_error(f"{prefix}: {msg}")
+    if include_hint:
+        hint = resolve_recovery_hint(exc)
+        if hint:
+            redacted_hint = _redact_secrets(hint, sdk=sdk)
+            print_error(f"Hint: {redacted_hint}")
+
+
 def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
     """Initialize the SDK and pass it to the wrapped command function."""
     sig = inspect.signature(func)
@@ -207,24 +227,19 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                 print_error(f"Error: {msg}")
                 sys.exit(1)
             except (AuthenticationError, UnauthorizedError) as exc:
-                msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"Authentication Failed: {msg}")
+                _print_cli_error("Authentication Failed", exc, sdk=sdk)
                 sys.exit(1)
             except (AuthorizationError, ForbiddenError) as exc:
-                msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"Permission Denied: {msg}")
+                _print_cli_error("Permission Denied", exc, sdk=sdk)
                 sys.exit(1)
             except RateLimitError as exc:
-                msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"Rate Limit Exceeded: {msg}")
+                _print_cli_error("Rate Limit Exceeded", exc, sdk=sdk)
                 sys.exit(1)
             except NotFoundError as exc:
-                msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"Not Found: {msg}")
+                _print_cli_error("Not Found", exc, sdk=sdk)
                 sys.exit(1)
             except (RequestError, CircuitBreakerError) as exc:
-                msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"Network Error: {msg}")
+                _print_cli_error("Network Error", exc, sdk=sdk)
                 sys.exit(1)
             except ConfigurationError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)
@@ -233,15 +248,14 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
             except ClientError as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)
                 if isinstance(exc, ApiError) and exc.status_code is not None:
-                    print_error(f"API Error: {msg}")
+                    _print_cli_error("API Error", exc, sdk=sdk)
                 elif isinstance(exc, ValidationError):
                     print_error(f"Validation Error: {msg}")
                 else:
                     print_error(f"Error: {msg}")
                 sys.exit(1)
             except ApiError as exc:
-                msg = _redact_secrets(str(exc), sdk=sdk)
-                print_error(f"API Error: {msg}")
+                _print_cli_error("API Error", exc, sdk=sdk)
                 sys.exit(1)
             except (JobFailedError, JobTimeoutError, TimeoutError) as exc:
                 msg = _redact_secrets(str(exc), sdk=sdk)

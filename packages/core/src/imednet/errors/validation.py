@@ -17,6 +17,7 @@ class ValidationError(ClientError, ApiError):
         *,
         validation_report: Any | None = None,
         diagnostic_context: DiagnosticContext | None = None,
+        hint: str | None = None,
     ) -> None:
         """Initialize validation error, preserving upstream status when present."""
         ApiError.__init__(
@@ -24,6 +25,7 @@ class ValidationError(ClientError, ApiError):
             response,
             status_code=status_code,
             diagnostic_context=diagnostic_context,
+            hint=hint,
         )
         if not self.status:
             self.status = "validation_error"
@@ -40,6 +42,7 @@ class BadRequestError(ValidationError):
         *,
         validation_report: Any | None = None,
         diagnostic_context: DiagnosticContext | None = None,
+        hint: str | None = None,
     ) -> None:
         """Initialize HTTP 400 bad request error."""
         super().__init__(
@@ -47,6 +50,7 @@ class BadRequestError(ValidationError):
             status_code=status_code,
             validation_report=validation_report,
             diagnostic_context=diagnostic_context,
+            hint=hint,
         )
 
 
@@ -56,6 +60,16 @@ class UnknownVariableTypeError(ValidationError):
 
 class ConfigurationError(ClientError, ValueError):
     """Raised when required SDK/client configuration is missing."""
+
+    def __str__(self) -> str:
+        """Return the configuration error message, appending any recovery hint."""
+        base = super().__str__().strip()
+        if self.hint:
+            if base:
+                separator = " " if base.endswith((".", "!", "?")) else ". "
+                return f"{base}{separator}Hint: {self.hint}"
+            return f"Hint: {self.hint}"
+        return base
 
 
 class PathTraversalValidationError(ClientError):

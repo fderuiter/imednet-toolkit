@@ -6,6 +6,13 @@ from typing import Any
 from imednet.utils.secrets import redact_sensitive_payload as _redact_sensitive_value
 
 from .base import DiagnosticContext, ImednetError
+from .hints import (
+    AUTHENTICATION_RECOVERY_HINT,
+    AUTHORIZATION_RECOVERY_HINT,
+    NOT_FOUND_RECOVERY_HINT,
+    RATE_LIMIT_RECOVERY_HINT,
+    resolve_http_recovery_hint,
+)
 
 
 def _parse_int_code(raw_code: Any) -> int | None:
@@ -35,6 +42,16 @@ def _http_status_fallback(status_code: int | None) -> str:
         except ValueError:
             return f"HTTP {status_code}"
     return "API error"
+
+
+def _format_status_message(status: str, status_code: int | None) -> str:
+    """Format an API envelope status token into a readable message."""
+    normalized = " ".join(status.replace("_", " ").replace("-", " ").split())
+    if not normalized or not any(ch.isalpha() for ch in normalized):
+        return _http_status_fallback(status_code)
+    if normalized.isupper() or normalized.islower():
+        return normalized.title()
+    return normalized
 
 
 def _normalize_error_entries(raw_error: Any) -> list[dict[str, Any]]:
@@ -100,6 +117,7 @@ class ApiError(ImednetError):
         status_code: int | None = None,
         *,
         diagnostic_context: DiagnosticContext | None = None,
+        hint: str | None = None,
     ) -> None:
         """Initialize an API error.
 
@@ -107,6 +125,7 @@ class ApiError(ImednetError):
             response: The error response from the API.
             status_code: Optional HTTP status code.
             diagnostic_context: Optional HTTP diagnostic context.
+            hint: Optional recovery hint overriding the default hint.
         """
         sanitized_response = _redact_sensitive_value(response)
 
@@ -174,6 +193,9 @@ class ApiError(ImednetError):
                     else:
                         parsed_message = str(top_error)
 
+            if parsed_message is None and status is not None:
+                parsed_message = _format_status_message(status, status_code)
+
         has_diag = diagnostic_context is not None and bool(
             diagnostic_context.method or diagnostic_context.url
         )
@@ -194,12 +216,19 @@ class ApiError(ImednetError):
         else:
             effective_message = str(sanitized_response)
 
+        resolved_hint = (
+            hint
+            if hint is not None
+            else self._resolve_default_hint(status_code, diagnostic_context)
+        )
+
         super().__init__(
             effective_message,
             status_code=status_code,
             code=code,
             status=status,
             diagnostic_context=diagnostic_context,
+            hint=resolved_hint,
         )
         self.response = sanitized_response
         self._has_structured_message = parsed_message is not None
@@ -212,6 +241,17 @@ class ApiError(ImednetError):
             self.variable = _non_empty_str(field.get("variable")) or _non_empty_str(
                 field.get("attribute")
             )
+
+    def _resolve_default_hint(
+        self,
+        status_code: int | None,
+        diagnostic_context: DiagnosticContext | None,
+    ) -> str | None:
+        """Resolve the default recovery hint for this API error."""
+        if self.default_hint is not None:
+            return self.default_hint
+        retry_after = diagnostic_context.retry_after if diagnostic_context is not None else None
+        return resolve_http_recovery_hint(status_code, retry_after=retry_after)
 
     @property
     def field_attribute(self) -> str | None:
@@ -284,17 +324,34 @@ class ApiError(ImednetError):
 class AuthenticationError(ApiError):
     """Raised when authentication to the API fails (HTTP 401)."""
 
+    default_hint = AUTHENTICATION_RECOVERY_HINT
+
 
 class AuthorizationError(ApiError):
     """Raised when access to the API is forbidden (HTTP 403)."""
+
+    default_hint = AUTHORIZATION_RECOVERY_HINT
 
 
 class NotFoundError(ApiError):
     """Raised when a requested resource is not found (HTTP 404)."""
 
+    default_hint = NOT_FOUND_RECOVERY_HINT
+
 
 class RateLimitError(ApiError):
     """Raised when the API rate limit is exceeded (HTTP 429)."""
+
+    default_hint = RATE_LIMIT_RECOVERY_HINT
+
+    def _resolve_default_hint(
+        self,
+        status_code: int | None,
+        diagnostic_context: DiagnosticContext | None,
+    ) -> str | None:
+        """Resolve a rate-limit recovery hint incorporating Retry-After when available."""
+        retry_after = diagnostic_context.retry_after if diagnostic_context is not None else None
+        return resolve_http_recovery_hint(429, retry_after=retry_after)
 
 
 class ServerError(ApiError):
@@ -304,9 +361,13 @@ class ServerError(ApiError):
 class UnauthorizedError(AuthenticationError):
     """Raised for HTTP 401 unauthorized errors."""
 
+    default_hint = AUTHENTICATION_RECOVERY_HINT
+
 
 class ForbiddenError(AuthorizationError):
     """Raised for HTTP 403 forbidden errors."""
+
+    default_hint = AUTHORIZATION_RECOVERY_HINT
 
 
 class ConflictError(ApiError):
