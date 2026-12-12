@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
+import re
 import sys
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import __version__
 from .utils.args import add_high_contrast, add_no_interactive, add_simulation_arg
@@ -124,9 +126,37 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
 
 
+_INVALID_CHOICE_RE = re.compile(r"invalid choice:\s+'([^']+)'")
+
+
+class _ImednetArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that suggests close subcommand names on typos."""
+
+    def error(self, message: str) -> NoReturn:
+        """Print usage and error message with subcommand typo suggestions when applicable."""
+        if "Did you mean" not in message and not message.startswith("argument -"):
+            match = _INVALID_CHOICE_RE.search(message)
+            if match is not None:
+                invalid_choice = match.group(1)
+                subcommand_choices: list[str] = []
+                for action in self._actions:
+                    if isinstance(action, argparse._SubParsersAction) and action.choices:
+                        subcommand_choices.extend(str(choice) for choice in action.choices)
+                if subcommand_choices:
+                    suggestions = difflib.get_close_matches(
+                        invalid_choice,
+                        subcommand_choices,
+                        n=1,
+                        cutoff=0.6,
+                    )
+                    if suggestions:
+                        message = f"{message}\nDid you mean '{suggestions[0]}'?"
+        super().error(message)
+
+
 def _create_root_parser() -> argparse.ArgumentParser:
     """Create the root CLI ArgumentParser with top-level flags."""
-    parser = argparse.ArgumentParser(
+    parser = _ImednetArgumentParser(
         description="iMednet SDK Command Line Interface",
         epilog="Install optional CLI features: pip install 'imednet[cli]'",
     )
@@ -269,7 +299,15 @@ def _populate_subparsers(
         workflows_parser.add_argument("args", nargs=argparse.REMAINDER)
 
         def workflows_stub(args: argparse.Namespace) -> None:
-            print("The workflows plugin is not installed.", file=sys.stderr)
+            print(
+                "The workflows plugin is not installed. Install it with:\n"
+                "  pip install imednet-workflows\n"
+                "Or install the export extra (which includes imednet-workflows):\n"
+                "  pip install 'imednet[export]'\n"
+                "From a repository source checkout:\n"
+                '  pip install -e ./packages/plugins-workflows -e "./packages/core[export]"',
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         workflows_parser.set_defaults(func=workflows_stub)

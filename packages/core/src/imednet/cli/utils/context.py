@@ -85,20 +85,22 @@ def simulation_mode_context(enabled: bool = False) -> Iterator[None]:
 
 
 def _format_config_error(exc: ValueError) -> str:
+    from imednet.errors.validation import ConfigurationError
+
     from ..decorators import redact_cli_secrets
 
+    cli_tip = "Tip: Pass --simulation or set IMEDNET_SIMULATION_MODE=true for offline simulation."
+    if isinstance(exc, ConfigurationError):
+        base = redact_cli_secrets(exc.message.strip())
+        hint = redact_cli_secrets(exc.hint.strip()) if exc.hint else ""
+        if base and hint:
+            return f"Error: {hint} ({base})\n{cli_tip}"
+        if hint:
+            return f"Error: {hint}\n{cli_tip}"
+        if base:
+            return f"Error: {base}\n{cli_tip}"
     detail = redact_cli_secrets(str(exc))
-    hint = "Tip: Pass --simulation or set IMEDNET_SIMULATION_MODE=true for offline simulation."
-    if "Security key is required" in detail:
-        return f"Error: IMEDNET_SECURITY_KEY environment variable must be set ({detail}). {hint}"
-    if "API key is required" in detail:
-        return f"Error: IMEDNET_API_KEY environment variable must be set ({detail}). {hint}"
-    if "both API key and security key are required" in detail:
-        return (
-            "Error: IMEDNET_API_KEY and IMEDNET_SECURITY_KEY environment variables must be set. "
-            f"({detail}) {hint}"
-        )
-    return f"Error: {detail}. {hint}"
+    return f"Error: {detail}. {cli_tip}"
 
 
 def get_sdk() -> ImednetSDK:

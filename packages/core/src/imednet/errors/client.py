@@ -14,6 +14,7 @@ class ClientError(ImednetError):
         status: str | None = "client_error",
         *,
         diagnostic_context: DiagnosticContext | None = None,
+        hint: str | None = None,
     ) -> None:
         """Initialize the client error."""
         super().__init__(
@@ -22,6 +23,7 @@ class ClientError(ImednetError):
             code=code,
             status=status,
             diagnostic_context=diagnostic_context,
+            hint=hint,
         )
 
 

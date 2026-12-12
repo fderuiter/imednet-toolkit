@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 
 from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.errors.base import DiagnosticContext
+from imednet.errors.hints import resolve_config_recovery_hint
 from imednet.errors.validation import ConfigurationError
 from imednet.utils.validators import parse_bool
 
@@ -89,12 +90,19 @@ def _finalize_credentials(
     elif require_credentials and not has_transport and not oidc_token:
         if not api_key and not security_key:
             raise ConfigurationError(
-                "Either OIDC token or both API key and security key are required"
+                "Either OIDC token or both API key and security key are required",
+                hint=resolve_config_recovery_hint("both"),
             )
         if not api_key:
-            raise ConfigurationError("API key is required when not using OIDC")
+            raise ConfigurationError(
+                "API key is required when not using OIDC",
+                hint=resolve_config_recovery_hint("api_key"),
+            )
         if not security_key:
-            raise ConfigurationError("Security key is required when not using OIDC")
+            raise ConfigurationError(
+                "Security key is required when not using OIDC",
+                hint=resolve_config_recovery_hint("security_key"),
+            )
     return api_key, security_key, base_url, oidc_token
 
 
