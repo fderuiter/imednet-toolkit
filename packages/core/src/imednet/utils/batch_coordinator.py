@@ -13,11 +13,13 @@ from imednet.core.context import (
     sdk_governance_context,
     study_context,
 )
-from imednet.errors import ValidationError
+from imednet.errors import ImednetError, ValidationError
 from imednet.models.jobs import FAILED_JOB_STATES, Job, JobStatus
 from imednet.utils.batch_results import NormalizedBatchResult
 from imednet.utils.job_poller import (
     BaseJobPoller,
+    BatchPartialFailureError,
+    BatchRecoveryContext,
     JobFailedError,
     JobPollSummary,
     JobProgressHandler,
@@ -45,6 +47,8 @@ __all__ = [
     "DEFAULT_BATCH_CHUNK_SIZE",
     "AsyncBatchCoordinator",
     "BatchCoordinator",
+    "BatchPartialFailureError",
+    "BatchRecoveryContext",
     "BatchSubmissionSummary",
     "chunk_records",
     "extract_single_submitted_job",
@@ -546,27 +550,61 @@ def _apply_poll_summary_to_jobs(jobs: list[Job], poll_summary: JobPollSummary | 
             jobs[idx] = terminal_map[job.batch_id]
 
 
-def _attach_committed_jobs_context(
-    exc: BaseException,
-    jobs: Sequence[Job],
+def _build_recovery_context(
+    summary: BatchSubmissionSummary,
+    *,
+    jobs: Sequence[Job] | None = None,
     chunk_sizes: Sequence[int] | None = None,
-) -> None:
-    """Attach committed chunk ``Job`` objects and ``batch_id`` values onto *exc*."""
-    if not jobs:
+    unsubmitted_chunks: Sequence[Sequence[dict[str, Any]]] | None = None,
+    poll_summary: JobPollSummary | None = None,
+) -> BatchRecoveryContext:
+    """Build an immutable :class:`BatchRecoveryContext` from a :class:`BatchSubmissionSummary`."""
+    resolved_jobs = tuple(jobs if jobs is not None else summary.jobs)
+    resolved_sizes = tuple(chunk_sizes if chunk_sizes is not None else summary.chunk_sizes)
+    raw_chunks = (
+        unsubmitted_chunks if unsubmitted_chunks is not None else summary.unsubmitted_chunks
+    )
+    resolved_chunks = tuple(tuple(chunk) for chunk in raw_chunks)
+    resolved_poll = poll_summary if poll_summary is not None else summary.poll_summary
+    return BatchRecoveryContext(
+        partial_summary=summary,
+        submitted_jobs=resolved_jobs,
+        unsubmitted_chunks=resolved_chunks,
+        record_errors=tuple(summary.record_errors),
+        poll_summary=resolved_poll,
+        chunk_sizes=resolved_sizes,
+    )
+
+
+def _attach_recovery_to_exception(exc: BaseException, recovery: BatchRecoveryContext) -> None:
+    """Attach ``recovery`` to *exc* via typed :meth:`ImednetError.attach_recovery` or fallback."""
+    if isinstance(exc, ImednetError):
+        exc.attach_recovery(recovery)
         return
-    committed = list(jobs)
-    batch_ids = [j.batch_id for j in committed if j.batch_id]
-    try:
-        exc.jobs = committed  # type: ignore[attr-defined]
-        exc.committed_jobs = committed  # type: ignore[attr-defined]
-        exc.batch_ids = batch_ids  # type: ignore[attr-defined]
-        exc.committed_batch_ids = batch_ids  # type: ignore[attr-defined]
+    committed = list(recovery.submitted_jobs)
+    batch_ids = list(recovery.batch_ids)
+    legacy_attrs: dict[str, Any] = {
+        "recovery": recovery,
+        "partial_summary": recovery.partial_summary,
+        "batch_summary": recovery.partial_summary,
+        "submitted_jobs": committed,
+        "unsubmitted_chunks": [list(chunk) for chunk in recovery.unsubmitted_chunks],
+        "unsubmitted_records": list(recovery.unsubmitted_records),
+        "poll_summary": recovery.poll_summary,
+    }
+    if committed:
+        legacy_attrs["jobs"] = committed
+        legacy_attrs["committed_jobs"] = committed
+        legacy_attrs["batch_ids"] = batch_ids
+        legacy_attrs["committed_batch_ids"] = batch_ids
+        legacy_attrs["chunk_sizes"] = list(recovery.chunk_sizes)
         if batch_ids and not getattr(exc, "batch_id", None):
-            exc.batch_id = batch_ids[0]  # type: ignore[attr-defined]
-        if chunk_sizes is not None:
-            exc.chunk_sizes = list(chunk_sizes)  # type: ignore[attr-defined]
-    except (AttributeError, TypeError):
-        pass
+            legacy_attrs["batch_id"] = batch_ids[0]
+    for attr_name, attr_val in legacy_attrs.items():
+        try:
+            setattr(exc, attr_name, attr_val)
+        except (AttributeError, TypeError):
+            break
 
 
 def _attach_validation_error_summary(
@@ -578,7 +616,7 @@ def _attach_validation_error_summary(
     dry_run: bool,
     report: BatchValidationReport | None = None,
 ) -> None:
-    """Attach an errored :class:`BatchSubmissionSummary` onto validation exceptions."""
+    """Attach an errored :class:`BatchRecoveryContext` onto validation exceptions."""
     resolved_report = report or getattr(exc, "validation_report", None)
     summary = BatchSubmissionSummary(
         study_key=study_key,
@@ -590,8 +628,7 @@ def _attach_validation_error_summary(
         validation_report=resolved_report,
         has_error=True,
     )
-    exc.partial_summary = summary  # type: ignore[attr-defined]
-    exc.batch_summary = summary  # type: ignore[attr-defined]
+    exc.attach_recovery(_build_recovery_context(summary))
 
 
 def _attach_mid_batch_error(
@@ -607,7 +644,7 @@ def _attach_mid_batch_error(
     remaining_chunks: list[list[dict[str, Any]]],
     wait_for_completion: bool,
 ) -> None:
-    """Attach sanitized partial summary and unsubmitted slices onto ``exc``."""
+    """Attach a sanitized :class:`BatchRecoveryContext` onto ``exc``."""
     reg = resolve_active_study_sensitivity_registry(study_key)
     sanitized_poll = _sanitize_poll_summary(poll_summary, study_key=study_key, registry=reg)
     sanitized_jobs = [sanitize_job_diagnostics(j, study_key=study_key, registry=reg) for j in jobs]
@@ -627,13 +664,14 @@ def _attach_mid_batch_error(
         wait_for_completion=wait_for_completion,
         has_error=True,
     )
-    exc.partial_summary = partial_summary  # type: ignore[attr-defined]
-    exc.batch_summary = partial_summary  # type: ignore[attr-defined]
-    exc.unsubmitted_chunks = sanitized_chunks  # type: ignore[attr-defined]
-    exc.unsubmitted_records = partial_summary.unsubmitted_records  # type: ignore[attr-defined]
-    exc.submitted_jobs = list(sanitized_jobs)  # type: ignore[attr-defined]
-    exc.poll_summary = sanitized_poll  # type: ignore[attr-defined]
-    _attach_committed_jobs_context(exc, sanitized_jobs, chunk_sizes)
+    recovery = _build_recovery_context(
+        partial_summary,
+        jobs=sanitized_jobs,
+        chunk_sizes=chunk_sizes,
+        unsubmitted_chunks=sanitized_chunks,
+        poll_summary=sanitized_poll,
+    )
+    _attach_recovery_to_exception(exc, recovery)
 
 
 def _extract_batch_ids(jobs: list[Job], *, require_batch_id: bool) -> list[str]:
@@ -648,7 +686,7 @@ def _raise_from_poll_summary(
     *,
     partial_summary: BatchSubmissionSummary,
 ) -> None:
-    """Attach settled batch summaries and raise the recorded polling failure."""
+    """Attach settled :class:`BatchRecoveryContext` and raise the recorded polling failure."""
     reg = resolve_active_study_sensitivity_registry(partial_summary.study_key)
     sanitized_poll = _sanitize_poll_summary(
         poll_summary, study_key=partial_summary.study_key, registry=reg
@@ -671,33 +709,50 @@ def _raise_from_poll_summary(
         wait_for_completion=partial_summary.wait_for_completion,
         has_error=True,
     )
+    recovery = _build_recovery_context(
+        attached_summary,
+        jobs=sanitized_jobs,
+        chunk_sizes=partial_summary.chunk_sizes,
+        unsubmitted_chunks=partial_summary.unsubmitted_chunks,
+        poll_summary=sanitized_poll,
+    )
 
-    target_exc: Exception | None = None
     if sanitized_poll.failures:
         target_exc = next(iter(sanitized_poll.failures.values()))
-    else:
-        for batch_id, status in sanitized_poll.results.items():
-            if (
-                getattr(status, "is_failed", False)
-                or (getattr(status, "failed_records", None) or 0) > 0
-                or bool(getattr(status, "result_error", None))
-            ):
-                target_exc = JobFailedError(
-                    f"Job {batch_id} ended in state {status.state}",
-                    status,
-                    poll_summary=sanitized_poll,
-                    partial_summary=attached_summary,
-                    registry=reg,
-                )
-                break
-
-    if target_exc is not None:
-        target_exc.poll_summary = sanitized_poll  # type: ignore[attr-defined]
-        target_exc.partial_summary = attached_summary  # type: ignore[attr-defined]
-        target_exc.batch_summary = attached_summary  # type: ignore[attr-defined]
-        target_exc.submitted_jobs = list(sanitized_jobs)  # type: ignore[attr-defined]
-        _attach_committed_jobs_context(target_exc, sanitized_jobs, partial_summary.chunk_sizes)
+        if isinstance(target_exc, BatchPartialFailureError):
+            target_exc.attach_recovery(recovery)
+            raise target_exc
+        if isinstance(target_exc, JobFailedError):
+            base_msg = getattr(target_exc, "_base_message", None) or str(target_exc)
+            raise BatchPartialFailureError(
+                base_msg,
+                target_exc.status,
+                recovery=recovery,
+                record_errors=list(target_exc.record_errors)
+                if target_exc.record_errors
+                else list(recovery.record_errors),
+                result_error=target_exc.result_error,
+                poll_summary=sanitized_poll,
+                partial_summary=attached_summary,
+                registry=reg,
+            ) from target_exc
+        _attach_recovery_to_exception(target_exc, recovery)
         raise target_exc
+
+    for batch_id, status in sanitized_poll.results.items():
+        if (
+            getattr(status, "is_failed", False)
+            or (getattr(status, "failed_records", None) or 0) > 0
+            or bool(getattr(status, "result_error", None))
+        ):
+            raise BatchPartialFailureError(
+                f"Job {batch_id} ended in state {status.state}",
+                status,
+                recovery=recovery,
+                poll_summary=sanitized_poll,
+                partial_summary=attached_summary,
+                registry=reg,
+            )
 
 
 def _finalize_submission_summary(
@@ -1503,7 +1558,7 @@ class _RecordsBatchOptions(TypedDict, total=False):
     on_progress: JobProgressHandler | None
     dry_run: bool
     collect_errors: bool
-    resolve_results: bool
+    resolve_results: bool | None
 
 
 def _bind_study_poller(
@@ -1513,7 +1568,7 @@ def _bind_study_poller(
     interval: float,
     timeout: float,
     *,
-    resolve_results: bool = True,
+    resolve_results: bool | None = None,
 ) -> Callable[..., Any] | None:
     if not enabled or poll_fn is None:
         return None
@@ -1525,7 +1580,7 @@ def _bind_study_poller(
             "timeout": timeout,
             "on_progress": on_progress,
         }
-        if supports_resolve:
+        if supports_resolve and resolve_results is not None:
             kwargs["resolve_results"] = resolve_results
         return poll_fn(study_key, target, **kwargs)
 
@@ -1558,7 +1613,7 @@ def _prepare_records_batch_execution(
     wait = options.get("wait_for_completion", False)
     timeout = options.get("timeout", 300.0)
     interval = options.get("interval", 5.0)
-    resolve_results = options.get("resolve_results", True)
+    resolve_results = options.get("resolve_results")
 
     sim_kw = extract_sequence_keywords(records_data)
     normalized = normalize_records_input(
@@ -1693,7 +1748,7 @@ def _facade_poll_kwargs(
     on_progress: JobProgressHandler | None,
     *,
     coerce_float: bool = False,
-    resolve_results: bool = False,
+    resolve_results: bool | None = None,
     target_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
@@ -1702,8 +1757,10 @@ def _facade_poll_kwargs(
     }
     if on_progress is not None:
         kwargs["on_progress"] = on_progress
-    if resolve_results and (target_fn is None or _accepts_kwarg(target_fn, "resolve_results")):
-        kwargs["resolve_results"] = True
+    if resolve_results is not None and (
+        target_fn is None or _accepts_kwarg(target_fn, "resolve_results")
+    ):
+        kwargs["resolve_results"] = resolve_results
     return kwargs
 
 
@@ -1716,7 +1773,7 @@ def _call_facade_poll_many(
     poll_interval: float,
     on_progress: JobProgressHandler | None,
     *,
-    resolve_results: bool = False,
+    resolve_results: bool | None = None,
 ) -> Any:
     poll_jobs_fn = getattr(sdk, attr_name, None)
     if not callable(poll_jobs_fn):
@@ -1743,7 +1800,7 @@ def poll_facade_single_sync(
     timeout: float,
     poll_interval: float,
     on_progress: JobProgressHandler | None = None,
-    resolve_results: bool = False,
+    resolve_results: bool | None = None,
 ) -> Any:
     """Poll a single batch ID via ``sdk.poll_job``, omitting ``on_progress`` when ``None``."""
     poll_job_fn = sdk.poll_job
@@ -1768,7 +1825,7 @@ async def poll_facade_single_async(
     timeout: float,
     poll_interval: float,
     on_progress: JobProgressHandler | None = None,
-    resolve_results: bool = False,
+    resolve_results: bool | None = None,
 ) -> Any:
     """Asynchronously poll a single batch ID via ``sdk.poll_job``."""
     from imednet.utils.async_bridge import call_async_facade_method
@@ -1797,7 +1854,7 @@ def poll_facade_many_sync(
     timeout: float,
     poll_interval: float,
     on_progress: JobProgressHandler | None = None,
-    resolve_results: bool = False,
+    resolve_results: bool | None = None,
 ) -> JobPollSummary:
     """Poll multiple batch IDs via ``sdk.poll_jobs`` with fallback to ``sdk.poll_job``."""
     candidate = _call_facade_poll_many(
@@ -1836,7 +1893,7 @@ async def poll_facade_many_async(
     timeout: float,
     poll_interval: float,
     on_progress: JobProgressHandler | None = None,
-    resolve_results: bool = False,
+    resolve_results: bool | None = None,
 ) -> JobPollSummary:
     """Asynchronously poll multiple batch IDs via ``sdk.poll_jobs`` with fallback."""
     from imednet.sdk_convenience import _is_instance_attr_overridden

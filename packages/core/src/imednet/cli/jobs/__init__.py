@@ -20,15 +20,18 @@ from ..utils.args import (
     resolve_output_format,
     resolve_study_key,
 )
+from ..utils.diagnostics import (
+    emit_cli_error,
+    emit_cli_record_errors,
+    format_cli_diagnostic_text,
+)
 from ..utils.export import (
     resolve_cli_sensitivity_registry,
-    sanitize_cli_diagnostic_text,
     sanitize_cli_job,
 )
-from ..utils.output import display_list, emit_json, print_error
+from ..utils.output import display_list, emit_json
 from ..utils.write_helpers import (
     _serialize_job_for_json,
-    format_bounded_record_error_lines,
     make_job_progress_callback,
 )
 
@@ -111,9 +114,16 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     wait_parser.add_argument("--timeout", type=int, default=300, help="Maximum time to wait.")
     wait_parser.add_argument(
         "--resolve-results",
+        dest="resolve_results",
         action="store_true",
-        default=False,
-        help="Fetch and attach terminal resultUrl payloads after polling completes.",
+        default=None,
+        help="Force fetching and attaching terminal resultUrl payloads (overrides policy).",
+    )
+    wait_parser.add_argument(
+        "--no-resolve-results",
+        dest="resolve_results",
+        action="store_false",
+        help="Skip fetching terminal resultUrl payloads after polling completes (overrides policy).",
     )
 
     add_output_format(wait_parser)
@@ -128,7 +138,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         interval: int,
         timeout: int,
         output_format: str | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
         mask_phi: bool = True,
     ) -> None:
         resolved_format = resolve_output_format(output_format)
@@ -137,17 +147,18 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             mask_phi=mask_phi,
             sdk=sdk,
         )
+        explicit_resolve = resolve_results is True
         try:
             with fetching_status("job result", study_key) as status_ctrl:
                 progress_cb = make_job_progress_callback(status_ctrl)
-                if resolve_results:
+                if resolve_results is not None:
                     job = sdk.poll_job(
                         study_key,
                         batch_id,
                         interval=interval,
                         timeout=timeout,
                         on_progress=progress_cb,
-                        resolve_results=True,
+                        resolve_results=resolve_results,
                     )
                 else:
                     job = sdk.poll_job(
@@ -158,14 +169,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                         on_progress=progress_cb,
                     )
         except JobFailedError as exc:
-            redacted_msg = sanitize_cli_diagnostic_text(
-                str(exc),
-                study_key=study_key,
-                mask_phi=mask_phi,
-                sdk=sdk,
-                registry=active_reg,
-            )
-            if resolve_results:
+            if explicit_resolve:
                 rendered_failed = sanitize_cli_job(
                     exc.status,
                     study_key=study_key,
@@ -192,24 +196,30 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                         details=[rendered_failed],
                         interactive=False,
                     )
-            print_error(f"Job Error: {redacted_msg}")
-            if resolve_results and resolved_format != "json" and exc.record_errors:
-                for rec_line in format_bounded_record_error_lines(
+            emit_cli_error(
+                str(exc),
+                prefix="Job Error",
+                study_key=study_key,
+                mask_phi=mask_phi,
+                sdk=sdk,
+                registry=active_reg,
+            )
+            if resolved_format != "json" and exc.record_errors:
+                emit_cli_record_errors(
                     exc.record_errors,
                     study_key=study_key,
                     registry=active_reg,
-                ):
-                    print_error(rec_line)
+                )
             sys.exit(1)
         except (JobTimeoutError, TimeoutError) as exc:
-            redacted_msg = sanitize_cli_diagnostic_text(
+            redacted_msg = format_cli_diagnostic_text(
                 str(exc),
                 study_key=study_key,
                 mask_phi=mask_phi,
                 sdk=sdk,
                 registry=active_reg,
             )
-            if resolve_results and resolved_format == "json":
+            if explicit_resolve and resolved_format == "json":
                 emit_json(
                     [
                         {
@@ -222,7 +232,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                     "jobs",
                     status="failed",
                 )
-            print_error(f"Job Error: {redacted_msg}")
+            emit_cli_error(
+                redacted_msg,
+                prefix="Job Error",
+                study_key=study_key,
+                mask_phi=mask_phi,
+                sdk=sdk,
+                registry=active_reg,
+            )
             sys.exit(1)
 
         rendered_job = sanitize_cli_job(
@@ -232,14 +249,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             sdk=sdk,
             registry=active_reg,
         )
-        if resolve_results and resolved_format == "json":
+        if explicit_resolve and resolved_format == "json":
             emit_json(
                 [_serialize_job_for_json(rendered_job, study_key=study_key, registry=active_reg)],
                 "jobs",
                 status="complete",
             )
             return
-        summary_fields = JOB_RESOLVED_SUMMARY_FIELDS if resolve_results else JOB_SUMMARY_FIELDS
+        summary_fields = JOB_RESOLVED_SUMMARY_FIELDS if explicit_resolve else JOB_SUMMARY_FIELDS
         display_list(
             [rendered_job],
             "jobs",
@@ -261,7 +278,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 interval=args.interval,
                 timeout=args.timeout,
                 output_format=resolve_output_format(args.output_format),
-                resolve_results=bool(getattr(args, "resolve_results", False)),
+                resolve_results=getattr(args, "resolve_results", None),
                 mask_phi=bool(getattr(args, "mask_phi", True)),
             )
 

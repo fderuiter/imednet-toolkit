@@ -56,6 +56,8 @@ class _PollState:
 __all__ = [
     "AsyncJobPoller",
     "BaseJobPoller",
+    "BatchPartialFailureError",
+    "BatchRecoveryContext",
     "InvalidJobStateError",
     "InvalidJobTransitionError",
     "InvalidStateTransitionError",
@@ -405,6 +407,32 @@ def _format_job_failure_details(
     return base_message
 
 
+@dataclass(frozen=True)
+class BatchRecoveryContext:
+    """Immutable recovery payload for batch validation, submission, and polling failures."""
+
+    partial_summary: Any | None = None
+    submitted_jobs: tuple[Any, ...] = ()
+    unsubmitted_chunks: tuple[tuple[dict[str, Any], ...], ...] = ()
+    record_errors: tuple[dict[str, Any], ...] = ()
+    poll_summary: JobPollSummary | None = None
+    chunk_sizes: tuple[int, ...] = ()
+
+    @property
+    def batch_ids(self) -> tuple[str, ...]:
+        """Return all non-empty batch IDs from ``submitted_jobs``."""
+        return tuple(
+            bid
+            for job in self.submitted_jobs
+            if isinstance((bid := getattr(job, "batch_id", None)), str) and bid
+        )
+
+    @property
+    def unsubmitted_records(self) -> tuple[dict[str, Any], ...]:
+        """Return flattened unsubmitted record dicts across ``unsubmitted_chunks``."""
+        return tuple(rec for chunk in self.unsubmitted_chunks for rec in chunk)
+
+
 class JobFailedError(ImednetError):
     """Raised when a job fails, is cancelled, has failed records, or fails fetching resultUrl."""
 
@@ -417,6 +445,7 @@ class JobFailedError(ImednetError):
         result_error: str | None = None,
         poll_summary: JobPollSummary | None = None,
         partial_summary: Any | None = None,
+        recovery: BatchRecoveryContext | None = None,
         registry: Any = None,
     ) -> None:
         """Initialize the JobFailedError with attached record and batch diagnostics."""
@@ -452,11 +481,53 @@ class JobFailedError(ImednetError):
             registry=resolved_registry,
         )
         super().__init__(formatted_message)
+        self._base_message = sanitized_base
         self.status = status
         self.record_errors = resolved_errors
         self.result_error = resolved_result_error
         self.poll_summary = poll_summary
         self.partial_summary = partial_summary
+        if recovery is not None:
+            self.attach_recovery(recovery)
+
+
+class BatchPartialFailureError(JobFailedError):
+    """Raised when one or more jobs in a batch fail, carrying typed :class:`BatchRecoveryContext`."""
+
+    recovery: BatchRecoveryContext
+
+    def __init__(
+        self,
+        message: str,
+        status: JobStatus,
+        *,
+        recovery: BatchRecoveryContext,
+        record_errors: list[dict[str, Any]] | None = None,
+        result_error: str | None = None,
+        poll_summary: JobPollSummary | None = None,
+        partial_summary: Any | None = None,
+        registry: Any = None,
+    ) -> None:
+        """Initialize a typed partial batch failure error with immutable recovery context."""
+        resolved_poll = poll_summary if poll_summary is not None else recovery.poll_summary
+        resolved_partial = (
+            partial_summary if partial_summary is not None else recovery.partial_summary
+        )
+        resolved_errors = (
+            record_errors
+            if record_errors is not None
+            else (list(recovery.record_errors) if recovery.record_errors else None)
+        )
+        super().__init__(
+            message,
+            status,
+            record_errors=resolved_errors,
+            result_error=result_error,
+            poll_summary=resolved_poll,
+            partial_summary=resolved_partial,
+            recovery=recovery,
+            registry=registry,
+        )
 
 
 def evaluate_job_state(

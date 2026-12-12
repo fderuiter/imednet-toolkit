@@ -1843,7 +1843,7 @@ class BatchValidationReport:
             f"across {self.invalid_records}/{self.total_records} record(s):"
         ]
         for issue in self.errors:
-            loc = f"Row {issue.record_index}"
+            loc = f"Row {issue.record_index + 1}"
             if issue.form_key:
                 loc += f" [form={issue.form_key}]"
             if issue.variable_name:

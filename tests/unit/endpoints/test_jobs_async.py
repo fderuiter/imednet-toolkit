@@ -46,7 +46,7 @@ def test_async_jobs_endpoint_has_no_list_method():
 
 @pytest.mark.asyncio
 async def test_async_poll_and_poll_many_do_not_fetch_result_url(response_factory):
-    """AsyncJobsEndpoint.poll and poll_many return six-field JobStatus without polling resultUrl."""
+    """AsyncJobsEndpoint.poll and poll_many return six-field JobStatus without polling resultUrl when resolve_results=False."""
     async_client = AsyncMock()
     async_client.get.return_value = response_factory(
         {
@@ -61,14 +61,14 @@ async def test_async_poll_and_poll_many_do_not_fetch_result_url(response_factory
     )
     ep = jobs.AsyncJobsEndpoint(async_client)
 
-    res = await ep.poll("S1", "B1", interval=0.01, timeout=1.0)
+    res = await ep.poll("S1", "B1", interval=0.01, timeout=1.0, resolve_results=False)
     assert res.state == "COMPLETED"
     assert res.total_records is None
     assert res.failed_records is None
     async_client.get.assert_called_once_with("/api/v1/edc/studies/S1/jobs/B1")
 
     async_client.get.reset_mock()
-    summary = await ep.poll_many("S1", ["B1"], interval=0.01, timeout=1.0)
+    summary = await ep.poll_many("S1", ["B1"], interval=0.01, timeout=1.0, resolve_results=False)
     assert summary.all_successful is True
     assert summary.any_failed is False
     async_client.get.assert_called_once_with("/api/v1/edc/studies/S1/jobs/B1")
@@ -113,8 +113,10 @@ async def test_async_poll_and_poll_many_resolve_results_fetches_result_url_and_r
             transport=httpx.MockTransport(handler),
         )
     ) as async_sdk:
-        default_status = await async_sdk.poll_job("S1", "AB-FAIL", interval=0, timeout=2.0)
-        assert default_status.state == "COMPLETED"
+        skipped_status = await async_sdk.poll_job(
+            "S1", "AB-FAIL", interval=0, timeout=2.0, resolve_results=False
+        )
+        assert skipped_status.state == "COMPLETED"
         assert result_hits == []
 
         with pytest.raises(JobFailedError):

@@ -508,11 +508,17 @@ async def test_six_attribute_jobs_response_fetches_result_url_strips_cross_origi
         assert s3_after == s3_before
         assert no_res_summary.created_record_ids == []
 
-        # 4. JobsEndpoint.poll and poll_many preserve resolve_results=False default
-        polled = sdk.jobs.poll("STUDY1", "BATCH-1", interval=0.0)
-        assert polled.results is None
-        polled_many = sdk.jobs.poll_many("STUDY1", ["BATCH-1"], interval=0.0)
-        assert polled_many.results["BATCH-1"].results is None
+        # 4. JobsEndpoint.poll and poll_many inherit IF_RESULT_URL by default and honor resolve_results=False
+        polled_default = sdk.jobs.poll("STUDY1", "BATCH-1", interval=0.0)
+        assert polled_default.results is not None
+        polled_many_default = sdk.jobs.poll_many("STUDY1", ["BATCH-1"], interval=0.0)
+        assert polled_many_default.results["BATCH-1"].results is not None
+        polled_skipped = sdk.jobs.poll("STUDY1", "BATCH-1", interval=0.0, resolve_results=False)
+        assert polled_skipped.results is None
+        polled_many_skipped = sdk.jobs.poll_many(
+            "STUDY1", ["BATCH-1"], interval=0.0, resolve_results=False
+        )
+        assert polled_many_skipped.results["BATCH-1"].results is None
 
         # 5. import_records_csv forwards resolve_results=True by default
         csv_file = tmp_path / "import.csv"
@@ -828,7 +834,9 @@ async def test_workflow_helpers_support_expanded_identifiers_audit_fields_update
         resolve_results=False,
         poll_interval=0,
     )
-    reg_sdk.poll_job.assert_called_once_with("STUDY", "B-REG", timeout=300, interval=0)
+    reg_sdk.poll_job.assert_called_once_with(
+        "STUDY", "B-REG", timeout=300, interval=0, resolve_results=False
+    )
 
     # BulkRecordSubmissionWorkflow & AsyncBulkRecordSubmissionWorkflow forward resolve_results
     from imednet.utils.job_poller import JobPollSummary
@@ -846,7 +854,7 @@ async def test_workflow_helpers_support_expanded_identifiers_audit_fields_update
     bulk_wf._poll_registration_batches("STUDY", ["B-UAT"])
     assert uat_sdk.poll_jobs.call_args.kwargs["resolve_results"] is True
     bulk_wf._poll_registration_batches("STUDY", ["B-UAT"], resolve_results=False)
-    assert "resolve_results" not in uat_sdk.poll_jobs.call_args.kwargs
+    assert uat_sdk.poll_jobs.call_args.kwargs["resolve_results"] is False
 
     auat_sdk = MagicMock()
     auat_sdk.poll_jobs = AsyncMock(
@@ -1178,7 +1186,9 @@ async def test_enrollment_defaults_job_status_summary_and_tabular_edge_cases(
         resolve_results=False,
         poll_interval=0,
     )
-    async_reg_sdk.poll_job.assert_awaited_once_with("S", "AB-REG", timeout=300, interval=0)
+    async_reg_sdk.poll_job.assert_awaited_once_with(
+        "S", "AB-REG", timeout=300, interval=0, resolve_results=False
+    )
 
 
 def test_created_job_state_six_field_payload_and_monotonic_transitions() -> None:

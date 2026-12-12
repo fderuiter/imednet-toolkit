@@ -112,6 +112,7 @@ class BaseClient:
         )
         self._strict_mode_tokens: list[contextvars.Token[bool | None]] = []
         self.simulation_mode = resolved_config.simulation_mode
+        self.result_resolution_policy = resolved_config.result_resolution_policy
         self._transport = transport
         if self.simulation_mode and self._transport is None:
             from imednet.simulation import create_simulation_transport

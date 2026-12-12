@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from enum import StrEnum
 
 from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.errors.base import DiagnosticContext
@@ -14,7 +15,58 @@ from imednet.errors.hints import resolve_config_recovery_hint
 from imednet.errors.validation import ConfigurationError
 from imednet.utils.validators import parse_bool
 
-__all__ = ["Config", "load_config"]
+__all__ = [
+    "Config",
+    "ResultResolutionPolicy",
+    "load_config",
+    "parse_result_resolution_policy",
+    "should_resolve_results",
+]
+
+
+class ResultResolutionPolicy(StrEnum):
+    """Policy controlling automatic ``resultUrl`` verification for terminal jobs."""
+
+    ALWAYS = "always"
+    IF_RESULT_URL = "if_result_url"
+    NEVER = "never"
+
+
+def parse_result_resolution_policy(
+    value: ResultResolutionPolicy | str | None,
+    *,
+    default: ResultResolutionPolicy = ResultResolutionPolicy.IF_RESULT_URL,
+) -> ResultResolutionPolicy:
+    """Parse a :class:`ResultResolutionPolicy` from an enum member or string."""
+    if value is None:
+        return default
+    if isinstance(value, ResultResolutionPolicy):
+        return value
+    if not isinstance(value, str):
+        raise ConfigurationError(
+            "Invalid result_resolution_policy: expected ResultResolutionPolicy or string, "
+            f"got {type(value).__name__}"
+        )
+    normalized = value.strip().lower().replace("-", "_")
+    if not normalized:
+        return default
+    try:
+        return ResultResolutionPolicy(normalized)
+    except ValueError:
+        allowed = ", ".join(member.value for member in ResultResolutionPolicy)
+        raise ConfigurationError(
+            f"Invalid result_resolution_policy {value!r}; expected one of: {allowed}"
+        ) from None
+
+
+def should_resolve_results(
+    policy: ResultResolutionPolicy,
+    override: bool | None = None,
+) -> bool:
+    """Return whether ``resultUrl`` should be fetched for *policy* and optional *override*."""
+    if override is not None:
+        return bool(override)
+    return policy is not ResultResolutionPolicy.NEVER
 
 
 @dataclass(frozen=True)
@@ -29,6 +81,7 @@ class Config:
         timeout: The default timeout for network requests.
         strict_mode: Toggle strict mode for data validation.
         simulation_mode: Toggle offline simulation mode.
+        result_resolution_policy: Policy for resolving terminal job ``resultUrl`` payloads.
     """
 
     api_key: str | None = None
@@ -38,6 +91,7 @@ class Config:
     timeout: float = 30.0
     strict_mode: bool = False
     simulation_mode: bool = False
+    result_resolution_policy: ResultResolutionPolicy = ResultResolutionPolicy.IF_RESULT_URL
 
     def __repr__(self) -> str:
         """Return a string representation of the configuration.
@@ -47,7 +101,12 @@ class Config:
         Returns:
             A string representation of the configuration.
         """
-        return f"Config(api_key='********', security_key='********', oidc_token='********', base_url={self.base_url!r}, timeout={self.timeout!r}, strict_mode={self.strict_mode!r}, simulation_mode={self.simulation_mode!r})"
+        return (
+            "Config(api_key='********', security_key='********', oidc_token='********', "
+            f"base_url={self.base_url!r}, timeout={self.timeout!r}, "
+            f"strict_mode={self.strict_mode!r}, simulation_mode={self.simulation_mode!r}, "
+            f"result_resolution_policy={self.result_resolution_policy!r})"
+        )
 
 
 def _read_credential_source(credential_source: CredentialSource | None) -> Credentials:
@@ -116,6 +175,7 @@ def merge_config_overrides(
     timeout: float | None = None,
     strict_mode: bool | None = None,
     simulation_mode: bool | None = None,
+    result_resolution_policy: ResultResolutionPolicy | str | None = None,
     credential_source: CredentialSource | None = None,
     require_credentials: bool = True,
     has_transport: bool = False,
@@ -147,6 +207,11 @@ def merge_config_overrides(
     resolved_simulation_mode = (
         simulation_mode if simulation_mode is not None else config.simulation_mode
     )
+    resolved_result_policy = (
+        parse_result_resolution_policy(result_resolution_policy)
+        if result_resolution_policy is not None
+        else config.result_resolution_policy
+    )
 
     resolved_api_key, resolved_security_key, resolved_base_url, resolved_oidc_token = (
         _finalize_credentials(
@@ -168,6 +233,7 @@ def merge_config_overrides(
         timeout=resolved_timeout,
         strict_mode=resolved_strict_mode,
         simulation_mode=resolved_simulation_mode,
+        result_resolution_policy=resolved_result_policy,
     )
     return config if updated == config else updated
 
@@ -181,6 +247,7 @@ def load_config(
     strict_mode: bool | None = None,
     simulation_mode: bool | None = None,
     *,
+    result_resolution_policy: ResultResolutionPolicy | str | None = None,
     credential_source: CredentialSource | None = None,
     require_credentials: bool = True,
     has_transport: bool = False,
@@ -195,6 +262,8 @@ def load_config(
         timeout: HTTP request timeout in seconds. Defaults to IMEDNET_TIMEOUT environment variable or 30.0.
         strict_mode: Toggle strict mode for data validation. Defaults to IMEDNET_STRICT_MODE environment variable or False.
         simulation_mode: Toggle offline simulation mode. Defaults to IMEDNET_SIMULATION_MODE environment variable or False.
+        result_resolution_policy: Policy governing automatic terminal ``resultUrl`` verification.
+            Defaults to IMEDNET_RESULT_RESOLUTION_POLICY environment variable or ``if_result_url``.
         credential_source: Optional caller-owned source, consulted before the environment.
         require_credentials: Validate default credential requirements. Custom authentication
             or an injected client owns authentication when this is False.
@@ -239,6 +308,12 @@ def load_config(
         else:
             simulation_mode = False
 
+    resolved_result_policy = parse_result_resolution_policy(
+        result_resolution_policy
+        if result_resolution_policy is not None
+        else os.getenv("IMEDNET_RESULT_RESOLUTION_POLICY")
+    )
+
     api_key, security_key, base_url, oidc_token = _finalize_credentials(
         api_key,
         security_key,
@@ -257,4 +332,5 @@ def load_config(
         timeout=timeout,
         strict_mode=strict_mode,
         simulation_mode=simulation_mode,
+        result_resolution_policy=resolved_result_policy,
     )

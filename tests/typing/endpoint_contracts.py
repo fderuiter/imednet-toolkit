@@ -16,6 +16,7 @@ from imednet import (
     ImednetSDK,
     NotFoundError,
     RecordsInput,
+    ResultResolutionPolicy,
     SimulationTransport,
     SinksNamespaceProtocol,
     SyncWorkflowsNamespaceProtocol,
@@ -82,7 +83,11 @@ from imednet.plugins import (
 from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
 from imednet.spi.sinks import ExportSink
 from imednet.utils.batch_coordinator import BatchSubmissionSummary
-from imednet.utils.job_poller import JobPollSummary
+from imednet.utils.job_poller import (
+    BatchPartialFailureError,
+    BatchRecoveryContext,
+    JobPollSummary,
+)
 from imednet.validation.cache import SchemaCache, validate_record_entry
 from imednet_sinks.plugin import SinksNamespace, create_sinks
 from imednet_workflows import Workflows
@@ -98,11 +103,22 @@ def sync_contract(sdk: ImednetSDK) -> None:
     assert_type(sdk.forms.get('S', 1), Form)
     assert_type(sdk.intervals.list('S'), Iterator[Interval])
     assert_type(sdk.intervals.get('S', 1), Interval)
+    assert_type(sdk.result_resolution_policy, ResultResolutionPolicy)
     assert_type(sdk.jobs.get('S', 'B'), JobStatus)
     assert_type(sdk.jobs.poll('S', 'B'), JobStatus)
     assert_type(sdk.jobs.poll('S', 'B', resolve_results=True), JobStatus)
+    assert_type(sdk.jobs.poll('S', 'B', resolve_results=False), JobStatus)
+    assert_type(sdk.jobs.poll('S', 'B', resolve_results=None), JobStatus)
     assert_type(sdk.jobs.poll_many('S', ['B1', 'B2']), JobPollSummary)
     assert_type(sdk.jobs.poll_many('S', ['B1', 'B2'], resolve_results=True), JobPollSummary)
+    assert_type(sdk.jobs.poll_many('S', ['B1', 'B2'], resolve_results=False), JobPollSummary)
+    assert_type(sdk.jobs.poll_many('S', ['B1', 'B2'], resolve_results=None), JobPollSummary)
+    err = BatchPartialFailureError(
+        'partial',
+        JobStatus(jobId='J', batchId='B', state='FAILED'),
+        recovery=BatchRecoveryContext(),
+    )
+    assert_type(err.recovery, BatchRecoveryContext)
     assert_type(sdk.queries.list('S'), Iterator[Query])
     assert_type(sdk.record_revisions.list('S'), Iterator[RecordRevision])
     assert_type(sdk.record_revisions.get('S', 1), RecordRevision)

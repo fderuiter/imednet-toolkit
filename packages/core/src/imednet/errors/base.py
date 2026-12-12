@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from imednet.utils.job_poller import BatchRecoveryContext, JobPollSummary
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,106 @@ class ImednetError(Exception):
             if isinstance(resolved_hint, str) and resolved_hint.strip()
             else None
         )
+        self.recovery: BatchRecoveryContext | None = None
+        self._poll_summary: JobPollSummary | None = None
+        self._partial_summary: Any | None = None
+        self._batch_id: str | None = None
+
+    def attach_recovery(self, recovery: BatchRecoveryContext) -> None:
+        """Attach an immutable :class:`BatchRecoveryContext` to this exception."""
+        self.recovery = recovery
+        if recovery.partial_summary is not None:
+            self._partial_summary = recovery.partial_summary
+        if recovery.poll_summary is not None:
+            self._poll_summary = recovery.poll_summary
+        if not self._batch_id and recovery.batch_ids:
+            self._batch_id = recovery.batch_ids[0]
+
+    @property
+    def partial_summary(self) -> Any | None:
+        """Return the attached partial batch summary, if present."""
+        if self._partial_summary is not None:
+            return self._partial_summary
+        return self.recovery.partial_summary if self.recovery is not None else None
+
+    @partial_summary.setter
+    def partial_summary(self, value: Any | None) -> None:
+        self._partial_summary = value
+
+    @property
+    def batch_summary(self) -> Any | None:
+        """Alias for :attr:`partial_summary`."""
+        return self.partial_summary
+
+    @batch_summary.setter
+    def batch_summary(self, value: Any | None) -> None:
+        self._partial_summary = value
+
+    @property
+    def poll_summary(self) -> JobPollSummary | None:
+        """Return the attached :class:`JobPollSummary`, if present."""
+        if self._poll_summary is not None:
+            return self._poll_summary
+        return self.recovery.poll_summary if self.recovery is not None else None
+
+    @poll_summary.setter
+    def poll_summary(self, value: JobPollSummary | None) -> None:
+        self._poll_summary = value
+
+    @property
+    def batch_id(self) -> str | None:
+        """Return the first committed or failing batch ID, if present."""
+        if self._batch_id:
+            return self._batch_id
+        if self.recovery is not None and self.recovery.batch_ids:
+            return self.recovery.batch_ids[0]
+        return None
+
+    @batch_id.setter
+    def batch_id(self, value: str | None) -> None:
+        self._batch_id = value
+
+    @property
+    def submitted_jobs(self) -> list[Any]:
+        """Return committed chunk Job objects from :attr:`recovery`."""
+        return list(self.recovery.submitted_jobs) if self.recovery is not None else []
+
+    @property
+    def jobs(self) -> list[Any]:
+        """Alias for :attr:`submitted_jobs`."""
+        return self.submitted_jobs
+
+    @property
+    def committed_jobs(self) -> list[Any]:
+        """Alias for :attr:`submitted_jobs`."""
+        return self.submitted_jobs
+
+    @property
+    def batch_ids(self) -> list[str]:
+        """Return committed batch IDs from :attr:`recovery`."""
+        return list(self.recovery.batch_ids) if self.recovery is not None else []
+
+    @property
+    def committed_batch_ids(self) -> list[str]:
+        """Alias for :attr:`batch_ids`."""
+        return self.batch_ids
+
+    @property
+    def chunk_sizes(self) -> list[int]:
+        """Return committed chunk sizes from :attr:`recovery`."""
+        return list(self.recovery.chunk_sizes) if self.recovery is not None else []
+
+    @property
+    def unsubmitted_chunks(self) -> list[list[dict[str, Any]]]:
+        """Return unsubmitted record chunks from :attr:`recovery`."""
+        if self.recovery is None:
+            return []
+        return [list(chunk) for chunk in self.recovery.unsubmitted_chunks]
+
+    @property
+    def unsubmitted_records(self) -> list[dict[str, Any]]:
+        """Return flattened unsubmitted records from :attr:`recovery`."""
+        return list(self.recovery.unsubmitted_records) if self.recovery is not None else []
 
     @property
     def method(self) -> str | None:

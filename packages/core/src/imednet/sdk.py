@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Never, Self, TypeVar, cast
 
 from .auth.credentials import CredentialSource
 from .auth.strategy import AuthStrategy
-from .config import Config, load_config, merge_config_overrides
+from .config import Config, ResultResolutionPolicy, load_config, merge_config_overrides
 from .constants import DEFAULT_BACKOFF_FACTOR, DEFAULT_RETRIES
 from .core.context import (
     reset_strict_mode_context,
@@ -249,6 +249,7 @@ class _BaseSDK:
         timeout: float | None,
         strict_mode: bool | None,
         simulation_mode: bool | None,
+        result_resolution_policy: ResultResolutionPolicy | str | None = None,
         auth: AuthStrategy | None,
         credential_source: CredentialSource | None,
         injected_client: Client | AsyncClient | None = None,
@@ -270,6 +271,7 @@ class _BaseSDK:
                 timeout=timeout,
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
+                result_resolution_policy=result_resolution_policy,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=has_injected_transport,
@@ -283,6 +285,7 @@ class _BaseSDK:
                 timeout=timeout,
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
+                result_resolution_policy=result_resolution_policy,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=has_injected_transport,
@@ -312,16 +315,28 @@ class _BaseSDK:
                 _safe_optional_attr(injected_client, "simulation_mode") is True
             )
 
+            new_result_policy = resolved.result_resolution_policy
+            if (
+                result_resolution_policy is None
+                and config is None
+                and os.getenv("IMEDNET_RESULT_RESOLUTION_POLICY") is None
+            ):
+                injected_policy = _safe_optional_attr(injected_client, "result_resolution_policy")
+                if isinstance(injected_policy, ResultResolutionPolicy):
+                    new_result_policy = injected_policy
+
             if (
                 new_base_url != resolved.base_url
                 or new_strict_mode != resolved.strict_mode
                 or new_simulation_mode != resolved.simulation_mode
+                or new_result_policy != resolved.result_resolution_policy
             ):
                 resolved = replace(
                     resolved,
                     base_url=new_base_url,
                     strict_mode=new_strict_mode,
                     simulation_mode=new_simulation_mode,
+                    result_resolution_policy=new_result_policy,
                 )
 
         self.config = resolved
@@ -437,6 +452,11 @@ class _BaseSDK:
                 "Failed to instantiate sinks from the discovered plugin entry point."
             ) from error
 
+    @property
+    def result_resolution_policy(self) -> ResultResolutionPolicy:
+        """Return the configured policy for terminal job ``resultUrl`` verification."""
+        return self.config.result_resolution_policy
+
     def study_context(self, study_key: str) -> _StudyContextManager[Self]:
         """Set a temporary default study key for the current thread/task context.
 
@@ -487,6 +507,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
         oidc_token: str | None = None,
         auth: AuthStrategy | None = None,
         credential_source: CredentialSource | None = None,
+        result_resolution_policy: ResultResolutionPolicy | str | None = None,
     ) -> None:
         """Initialize the SDK with credentials and configuration.
 
@@ -507,6 +528,8 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             oidc_token: Explicit OIDC bearer token.
             auth: Explicit authentication strategy, used instead of default credentials.
             credential_source: Caller-owned credential source for client construction.
+            result_resolution_policy: Optional policy governing automatic terminal ``resultUrl``
+                verification (defaults to ``ResultResolutionPolicy.IF_RESULT_URL``).
         """
         resolved_config = self._init_sdk_config(
             config=config,
@@ -517,6 +540,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             timeout=timeout,
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
+            result_resolution_policy=result_resolution_policy,
             auth=auth,
             credential_source=credential_source,
             injected_client=client,
@@ -581,6 +605,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
                 ) from None
             endpoint = endpoint_cls(self._client)
             endpoint._strict_mode = getattr(self, "_endpoint_strict_mode", None)
+            endpoint._result_resolution_policy = self.config.result_resolution_policy
             setattr(self, name, endpoint)
             return endpoint
 
@@ -672,6 +697,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
         oidc_token: str | None = None,
         auth: AuthStrategy | None = None,
         credential_source: CredentialSource | None = None,
+        result_resolution_policy: ResultResolutionPolicy | str | None = None,
     ) -> None:
         """Initialize the asynchronous SDK."""
         resolved_config = self._init_sdk_config(
@@ -683,6 +709,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             timeout=timeout,
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
+            result_resolution_policy=result_resolution_policy,
             auth=auth,
             credential_source=credential_source,
             injected_client=async_client,
@@ -749,6 +776,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
                 ) from None
             endpoint = endpoint_cls(self._async_client)
             endpoint._strict_mode = getattr(self, "_endpoint_strict_mode", None)
+            endpoint._result_resolution_policy = self.config.result_resolution_policy
             setattr(self, name, endpoint)
             return endpoint
 

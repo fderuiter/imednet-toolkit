@@ -1711,12 +1711,13 @@ def test_simulation_get_job_omits_inline_results_and_serves_result_url_rejection
             assert status_model.results is None
             assert status_model.result_url is not None
 
-            # Default resolve_results=False skips resultUrl when status counts are absent
+            # Explicit resolve_results=False skips resultUrl when status counts are absent
             unresolved_poll = sdk.poll_job(
                 "STUDY",
                 "BATCH-URL-ONLY-SIM",
                 interval=0.001,
                 timeout=5.0,
+                resolve_results=False,
             )
             assert unresolved_poll.results is None
 

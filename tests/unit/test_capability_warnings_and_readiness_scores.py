@@ -420,7 +420,8 @@ def test_cli_records_create_dry_run_and_schema_api_surface_warnings(
             ]
         )
         assert code == 0, stderr
-        assert UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID in stdout
+        assert UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID in stderr
+        assert UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID not in stdout
 
         # 2. --dry-run --format json
         code_json, stdout_json, stderr_json = _invoke_cli(
@@ -460,7 +461,8 @@ def test_cli_records_create_dry_run_and_schema_api_surface_warnings(
             ]
         )
         assert code_api == 0, stderr_api
-        assert UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID in stdout_api
+        assert UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID in stderr_api
+        assert UNVERIFIED_SCHEMA_CONSTRAINTS_RULE_ID not in stdout_api
 
         code_api_json, stdout_api_json, stderr_api_json = _invoke_cli(
             [
