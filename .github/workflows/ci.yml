@@ -56,6 +56,7 @@ jobs:
       plugin_matrix: ${{ steps.set-matrix.outputs.plugin_matrix }}
       build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
       run_quality: ${{ steps.set-matrix.outputs.run_quality }}
+      run_contracts: ${{ steps.set-matrix.outputs.run_contracts }}
       run_supported_python: ${{ steps.set-matrix.outputs.run_supported_python }}
       run_docs: ${{ steps.set-matrix.outputs.run_docs }}
       run_docs_pr: ${{ steps.filter.outputs.docs_pr }}
@@ -126,6 +127,7 @@ jobs:
           echo "plugin_matrix=$(echo "$PLAN" | jq -c '[.test[] | select(. != "core")]')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
           echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
+          echo "run_contracts=$(echo "$PLAN" | jq -r '.contracts')" >> "$GITHUB_OUTPUT"
           if [ "$(echo "$PLAN" | jq -r '(.build | length) > 0 and (.test | length) > 0')" = "true" ] || \
              { [ "${EVENT_NAME:-}" = "merge_group" ] && [ "$(echo "$PLAN" | jq -r '(.test | length) > 0')" = "true" ]; }; then
             echo "run_supported_python=true" >> "$GITHUB_OUTPUT"
@@ -408,6 +410,35 @@ jobs:
           IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
           IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
         run: python scripts/run_package_tests.py "$PACKAGE"
+
+  # ------------------------------------------------------------------
+  # JOB 4C2: SHARED WORKSPACE CONTRACT TESTS (Python 3.12)
+  # ------------------------------------------------------------------
+  workspace-contracts:
+    name: Workspace Contract Tests (Python 3.12)
+    needs: [plan]
+    if: needs.plan.outputs.matrix != '[]' || needs.plan.outputs.run_contracts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+
+      - name: Run Workspace Contract Tests
+        env:
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: python scripts/run_package_tests.py --contracts
 
   # ------------------------------------------------------------------
   # JOB 5A: BUILD DISTRIBUTION (Reused by 3.13/3.14 & consumption)
@@ -821,6 +852,7 @@ jobs:
       - test-core
       - core-coverage
       - test-plugins
+      - workspace-contracts
       - build
       - test-core-supported-python
       - test-supported-python
@@ -841,6 +873,7 @@ jobs:
           PLUGIN_MATRIX: ${{ needs.plan.outputs.plugin_matrix }}
           BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
           RUN_QUALITY: ${{ needs.plan.outputs.run_quality }}
+          RUN_CONTRACTS: ${{ needs.plan.outputs.run_contracts }}
           RUN_SUPPORTED_PYTHON: ${{ needs.plan.outputs.run_supported_python }}
           RUN_PACKAGING: ${{ needs.plan.outputs.run_packaging }}
           RUN_INTEGRATION: ${{ needs.plan.outputs.run_integration }}
@@ -876,6 +909,9 @@ jobs:
           fi
           if [ "${PLUGIN_MATRIX:-[]}" != "[]" ]; then
             require_success test-plugins
+          fi
+          if [ "${TEST_MATRIX:-[]}" != "[]" ] || [ "${RUN_CONTRACTS:-false}" = "true" ]; then
+            require_success workspace-contracts
           fi
           if [ "${BUILD_MATRIX:-[]}" != "[]" ]; then
             require_success build

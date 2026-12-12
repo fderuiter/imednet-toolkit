@@ -161,6 +161,7 @@ ignore_missing_imports = true
 "examples/**/*.py" = ["SLF001", "S", "D", "RUF"]
 "packages/plugins-sinks/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
 "packages/plugins-tui/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+"packages/providers-airflow/tests/**/*.py" = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
 
 [tool.ruff.format]
 quote-style = "preserve"

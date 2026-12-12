@@ -316,7 +316,7 @@ def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
         runner=_capture,
     )
     assert rc == 0
-    assert len(captured) == 5
+    assert len(captured) == 6
     expected_cov_flags = [
         "--cov=imednet",
         "--cov=imednet_workflows",
@@ -324,13 +324,17 @@ def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
         "--cov=imednet_sinks",
         "--cov=imednet_tui",
     ]
-    for (cmd, env), expected_cov in zip(captured, expected_cov_flags, strict=True):
+    for (cmd, env), expected_cov in zip(captured[:5], expected_cov_flags, strict=True):
         assert expected_cov in cmd
         assert "--cov-fail-under=90" in cmd
         assert "--ignore=tests/live/" in cmd
         assert "IMEDNET_TEST_WHEELS" not in env
+    contracts_cmd, contracts_env = captured[5]
+    assert not any(part.startswith("--cov") for part in contracts_cmd)
+    assert "tests/unit/test_workspace_pep561_contracts.py" in contracts_cmd
+    assert "IMEDNET_TEST_WHEELS" not in contracts_env
 
-    # Wheel mode propagates to every package run in --all mode.
+    # Wheel mode propagates to every package run and workspace contracts in --all mode.
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
     (dist_dir / "imednet-1.2.0-py3-none-any.whl").write_bytes(b"wheel")
@@ -349,7 +353,7 @@ def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
         )
         == 0
     )
-    assert len(wheel_runs) == 5
+    assert len(wheel_runs) == 6
     assert all(env.get("IMEDNET_TEST_WHEELS") == "1" for env in wheel_runs)
 
     # Fails fast on the first failing package.
@@ -381,8 +385,11 @@ def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
 
     for bad_args in (
         ["--all", "core"],
+        ["--all", "--contracts"],
         ["--all", "--shard-index", "1", "--shard-total", "4"],
         ["--all", "--shard-index", "1"],
+        ["--contracts", "core"],
+        ["--contracts", "--shard-index", "1", "--shard-total", "4"],
     ):
         assert (
             run_package_tests.main(
@@ -394,6 +401,56 @@ def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
             == 1
         )
     assert not called
+
+
+def test_package_tests_contracts_mode_runs_shared_suite_without_coverage(tmp_path: Path) -> None:
+    captured: list[tuple[list[str], dict[str, str]]] = []
+
+    def _capture(cmd, _cwd, env):
+        captured.append((list(cmd), dict(env)))
+        return 0
+
+    empty_wheel_dir = tmp_path / "empty-dist"
+    rc = run_package_tests.main(
+        ["--contracts", "--wheel-dir", str(empty_wheel_dir)],
+        cwd=ROOT,
+        base_env={},
+        runner=_capture,
+    )
+    assert rc == 0
+    assert len(captured) == 1
+    cmd, env = captured[0]
+    assert not any(part.startswith("--cov") for part in cmd)
+    assert "--ignore=tests/live/" in cmd
+    for contract_file in (
+        "tests/unit/architecture/test_architecture.py",
+        "tests/unit/test_pyproject_metadata.py",
+        "tests/unit/test_workspace_dependency_ranges.py",
+        "tests/unit/test_workspace_pep561_contracts.py",
+    ):
+        assert contract_file in cmd
+    assert "IMEDNET_TEST_WHEELS" not in env
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "imednet-1.2.0-py3-none-any.whl").write_bytes(b"wheel")
+    wheel_captured: list[dict[str, str]] = []
+
+    def _capture_wheel(_cmd, _cwd, env):
+        wheel_captured.append(dict(env))
+        return 0
+
+    assert (
+        run_package_tests.main(
+            ["--contracts", "--require-wheels", "--wheel-dir", str(dist_dir)],
+            cwd=ROOT,
+            base_env={},
+            runner=_capture_wheel,
+        )
+        == 0
+    )
+    assert len(wheel_captured) == 1
+    assert wheel_captured[0]["IMEDNET_TEST_WHEELS"] == "1"
 
 
 def test_install_and_verify_wheels_rejects_missing_or_empty_wheels(tmp_path: Path) -> None:
