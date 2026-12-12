@@ -21,6 +21,7 @@ from .args import (
     prepare_list_query,
     resolve_output_format,
     resolve_study_key,
+    warn_deprecated_output_format_token,
 )
 from .context import fetching_status, simulation_mode_context
 from .output import display_list, print_error
@@ -197,6 +198,8 @@ def register_list_command(
                 "Explicit '.json' and '.csv' file paths are also supported."
             )
             sys.exit(1)
+        command_label = f"{parser.prog.split()[-1]} list" if parser.prog else f"{name} list"
+        warn_deprecated_output_format_token(output, command=command_label)
 
     subparsers: argparse._SubParsersAction[Any] | None = None
     for action in parser._actions:
@@ -224,7 +227,11 @@ def register_list_command(
             "--output",
             dest="output",
             default=None,
-            help=f"Save {name} to a CSV or JSON file (csv, json, or a .csv/.json path).",
+            help=(
+                f"Save {name} to a .csv/.json file path "
+                "(format tokens 'csv'/'json' are deprecated; prefer --format csv/json "
+                "for stdout or an explicit file path)."
+            ),
         )
 
     def _prepare_query(

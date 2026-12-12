@@ -74,29 +74,29 @@ __all__ = [
 ]
 
 _CORE_COMMAND_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("codings", ".codings", "Manage medical codings within a study."),
     ("datadict", ".datadict", "Manage, transform, and validate study data dictionaries."),
-    ("studies", ".studies", "Manage studies."),
-    ("queries", ".queries", "Manage queries."),
-    ("variables", ".variables", "Manage variables."),
-    ("record-revisions", ".record_revisions", "Manage record revisions."),
-    ("sites", ".sites", "Manage sites."),
     ("export", ".export", "Export study data to various formats."),
-    ("subjects", ".subjects", "Manage subjects within a study."),
+    ("forms", ".forms", "Manage forms."),
     ("intervals", ".intervals", "Manage intervals."),
     ("jobs", ".jobs", "Manage background jobs."),
+    ("queries", ".queries", "Manage queries."),
+    ("record-revisions", ".record_revisions", "Manage record revisions."),
     ("records", ".records", "Manage records within a study."),
-    ("forms", ".forms", "Manage forms."),
-    ("visits", ".visits", "Manage visits."),
-    ("codings", ".codings", "Manage medical codings within a study."),
+    ("sites", ".sites", "Manage sites."),
+    ("studies", ".studies", "Manage studies."),
+    ("subjects", ".subjects", "Manage subjects within a study."),
     ("users", ".users", "Manage users within a study."),
+    ("variables", ".variables", "Manage variables."),
+    ("visits", ".visits", "Manage visits."),
 )
 
 _KNOWN_PLUGIN_SPECS: dict[str, tuple[str, str]] = {
-    "imednet_tui.cli:setup_parser": ("tui", "Launch interactive terminal interface."),
     "imednet_workflows.cli:setup_subject_parser": (
         "subject-data",
         "Retrieve all data for a single subject.",
     ),
+    "imednet_tui.cli:setup_parser": ("tui", "Launch interactive terminal interface."),
     "imednet_workflows.cli:setup_parser": ("workflows", "Execute common data workflows."),
 }
 
@@ -216,22 +216,36 @@ def _populate_subparsers(
     active_command: str | None = None,
     load_all: bool = False,
 ) -> argparse.ArgumentParser:
-    """Register core and plugin subparsers, loading only *active_command* unless *load_all*."""
+    """Register core and plugin subparsers in alphabetical order with lazy module loading."""
     import importlib.metadata
 
     subparsers = parser.add_subparsers(dest="command")
 
-    for cmd_name, mod_name, cmd_help in _CORE_COMMAND_SPECS:
-        if load_all or active_command == cmd_name:
-            mod = import_module(mod_name, __name__)  # nosem
-            mod.setup_parser(subparsers)
-        else:
-            subparsers.add_parser(cmd_name, help=cmd_help)
+    registrations: list[tuple[str, str, Any]] = [
+        (cmd_name, "core", (cmd_name, mod_name, cmd_help))
+        for cmd_name, mod_name, cmd_help in _CORE_COMMAND_SPECS
+    ]
 
-    registered_plugins: set[str] = set()
     for entry_point in importlib.metadata.entry_points(group="imednet.cli_plugins"):
         ep_value = getattr(entry_point, "value", None)
         known_spec = _KNOWN_PLUGIN_SPECS.get(ep_value) if isinstance(ep_value, str) else None
+        sort_key = known_spec[0] if known_spec is not None else entry_point.name
+        registrations.append((sort_key, "plugin", (entry_point, known_spec)))
+
+    registrations.sort(key=lambda item: item[0])
+
+    registered_plugins: set[str] = set()
+    for _, kind, payload in registrations:
+        if kind == "core":
+            cmd_name, mod_name, cmd_help = payload
+            if load_all or active_command == cmd_name:
+                mod = import_module(mod_name, __name__)  # nosem
+                mod.setup_parser(subparsers)
+            else:
+                subparsers.add_parser(cmd_name, help=cmd_help)
+            continue
+
+        entry_point, known_spec = payload
         if not load_all and known_spec is not None and active_command != known_spec[0]:
             subparsers.add_parser(known_spec[0], help=known_spec[1])
             registered_plugins.add(entry_point.name)
@@ -276,6 +290,11 @@ def _populate_subparsers(
             sys.exit(1)
 
         tui_parser.set_defaults(func=tui_stub)
+
+    subparsers._choices_actions.sort(key=lambda action: action.dest)
+    sorted_choices = sorted(subparsers._name_parser_map.items())
+    subparsers._name_parser_map.clear()
+    subparsers._name_parser_map.update(sorted_choices)
 
     _attach_global_flags_to_leaves(parser)
     return parser

@@ -27,6 +27,7 @@ from imednet.spi.cli import (
     resolve_study_key,
     simulation_mode_context,
     validate_cli_path_segment,
+    warn_deprecated_output_format_token,
     with_sdk,
 )
 from imednet.spi.utils import (
@@ -132,7 +133,11 @@ def setup_audit_parsers(
         "-o",
         "--output",
         default=None,
-        help="Export audit trail directly to file ('csv', 'json', 'odm', or a .csv/.json/.xml path).",
+        help=(
+            "Export audit trail directly to a .csv/.json/.xml file path "
+            "(format tokens 'csv', 'json', 'odm' are deprecated; prefer --format json "
+            "for stdout or an explicit file path)."
+        ),
     )
     add_output_format(audit_parser)
     add_simulation_arg(audit_parser)
@@ -311,6 +316,14 @@ def setup_audit_parsers(
                         f"Invalid output format: '{output_arg}'. Supported: csv, json, odm, "
                         "or explicit .csv/.json/.xml file paths."
                     )
+                warn_deprecated_output_format_token(
+                    output_arg,
+                    command="workflows extract-audit-trail",
+                    format_tokens=("csv", "json", "odm"),
+                    recommendation=(
+                        "use '--format json' for stdout or an explicit '.csv'/'.json'/'.xml' file path"
+                    ),
+                )
         except ValueError as exc:
             sanitized_err = redact_cli_secrets(
                 sanitize_diagnostic_text(
@@ -430,7 +443,10 @@ def setup_audit_parsers(
         "-o",
         "--output",
         default=None,
-        help="Export materialized silver_records_history rows for the study to CSV or JSON.",
+        help=(
+            "Export materialized silver_records_history rows for the study to a .csv/.json file path "
+            "(format tokens 'csv'/'json' are deprecated; prefer an explicit file path)."
+        ),
     )
     add_output_format(ingest_parser)
     add_simulation_arg(ingest_parser)
@@ -623,6 +639,12 @@ def setup_audit_parsers(
                         f"Invalid output format: '{output_arg}'. Supported: csv, json, "
                         "or explicit .csv/.json file paths."
                     )
+                warn_deprecated_output_format_token(
+                    output_arg,
+                    command="workflows ingest-revisions",
+                    format_tokens=("csv", "json"),
+                    recommendation="use an explicit '.csv' or '.json' file path",
+                )
         except ValueError as exc:
             sanitized_err = redact_cli_secrets(
                 sanitize_diagnostic_text(

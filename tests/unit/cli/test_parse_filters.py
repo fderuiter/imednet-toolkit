@@ -257,17 +257,29 @@ def test_parse_filter_args_disallow_study_key(capfd: pytest.CaptureFixture[str])
 
 
 def test_parse_record_data_filter_valid_and_none() -> None:
-    """parse_record_data_filter accepts valid expressions, regex =~, and literal none bypass."""
+    """parse_record_data_filter accepts valid expressions, single '=' shorthand, sequences, regex =~, and literal none."""
+    from imednet.utils.filters import validate_record_filter
+
     assert parse_record_data_filter(None) is None
+    assert parse_record_data_filter([]) is None
     assert parse_record_data_filter("none") == "none"
     assert parse_record_data_filter("NONE") == "NONE"
     assert parse_record_data_filter("  none  ") == "none"
-    assert parse_record_data_filter("AESER==Serious;AGE>=18") == "AESER==Serious;AGE>=18"
+    assert parse_record_data_filter(["none"]) == "none"
+    assert parse_record_data_filter("AESER=Serious") == "AESER==Serious"
+    assert parse_record_data_filter("AESER=Serious;AGE>=18") == "AESER==Serious;AGE>=18"
+    assert parse_record_data_filter(["AESER=Serious", "AGE>=18"]) == "AESER==Serious;AGE>=18"
+    assert parse_record_data_filter('AETERM="A=B;C=D"') == 'AETERM=="A=B;C=D"'
+    assert parse_record_data_filter('AETERM=="A=B"') == 'AETERM=="A=B"'
     assert parse_record_data_filter('AETERM=~"^Headache"') == 'AETERM=~"^Headache"'
+    assert parse_record_data_filter("AETERM=~^a=b$") == "AETERM=~^a=b$"
     assert (
-        parse_record_data_filter('AETERM=="Smith; John",AESER==Serious')
+        parse_record_data_filter('AETERM=="Smith; John",AESER=Serious')
         == 'AETERM=="Smith; John",AESER==Serious'
     )
+    # SDK validate_record_filter remains strict for single '='
+    with pytest.raises(ValueError, match="Invalid filter operator '='"):
+        validate_record_filter("AESER=Serious")
 
 
 @pytest.mark.parametrize(
@@ -275,20 +287,25 @@ def test_parse_record_data_filter_valid_and_none() -> None:
     [
         ("", "cannot be empty"),
         ("   ", "cannot be empty"),
+        (["AESER==Serious", ""], "cannot be empty"),
+        (["AESER==Serious", "   "], "cannot be empty"),
+        (["none", "AGE>=18"], "cannot combine 'none'"),
+        (["AGE>=18", "NONE"], "cannot combine 'none'"),
         ("badfilter", "missing comparison operator"),
-        ("AESER=Serious", "Invalid filter operator '='"),
         ("AGE >= 18", "contains whitespace"),
         ("AESER==Serious;AGE>=18,SEX==F", "cannot combine both ';' (AND) and ',' (OR)"),
+        (["AESER==Serious,SEX==F", "AGE>=18"], "cannot combine both ';' (AND) and ',' (OR)"),
         ('AETERM=="Unclosed', "unclosed quotation marks"),
         ("AGE>=18;AGE<=65", "Duplicate filter attribute 'AGE'"),
+        (["AGE>=18", "AGE<=65"], "Duplicate filter attribute 'AGE'"),
     ],
 )
 def test_parse_record_data_filter_invalid(
-    bad_expr: str,
+    bad_expr: str | list[str],
     expected_fragment: str,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Invalid recordDataFilter strings exit with code 1 and write diagnostic to stderr."""
+    """Invalid recordDataFilter inputs exit with code 1 and write diagnostic to stderr."""
     with pytest.raises(SystemExit) as exc_info:
         parse_record_data_filter(bad_expr)
     assert exc_info.value.code == 1

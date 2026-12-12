@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
@@ -30,6 +30,7 @@ from imednet.spi.cli import (
     UniqueStoreAction,
     add_no_interactive,
     add_output_format,
+    add_record_data_filter_arg,
     add_simulation_arg,
     add_study_key_args,
     clear_line,
@@ -872,7 +873,10 @@ def _configure_state_subparsers(state_parser: argparse.ArgumentParser) -> None:
         "-f",
         "--force",
         action="store_true",
-        help="Force state transition override even when the current status disallows it.",
+        help=(
+            "Force state transition override even when the current status disallows it. "
+            "Prefer --force over -f."
+        ),
     )
     set_parser.add_argument(
         "--interactive", action="store_true", help="Run in interactive wizard mode."
@@ -916,7 +920,9 @@ def _configure_state_subparsers(state_parser: argparse.ArgumentParser) -> None:
         "-f",
         "--force",
         action="store_true",
-        help="Force state reset even when an active RUNNING lease is held.",
+        help=(
+            "Force state reset even when an active RUNNING lease is held. Prefer --force over -f."
+        ),
     )
     reset_parser.add_argument(
         "--interactive", action="store_true", help="Run in interactive wizard mode."
@@ -955,15 +961,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         action="append",
         help="Record filter criteria (e.g., 'form_key=DEMO'). Repeat for multiple filters.",
     )
-    extract_parser.add_argument(
-        "--record-data-filter",
-        dest="record_data_filter",
-        action="append",
-        help=(
-            "Filter by form variable values (e.g., 'AGE>25', 'RACE==White'). "
-            "Repeatable; combined with AND."
-        ),
-    )
+    add_record_data_filter_arg(extract_parser)
     extract_parser.add_argument(
         "--subject-filter",
         action="append",
@@ -1019,21 +1017,12 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             "Created": getattr(rec_obj, "date_created", None),
         }
 
-    def _coalesce_record_data_filter(raw: str | list[str] | None) -> str | None:
-        if raw is None:
-            return None
-        if isinstance(raw, str):
-            stripped = raw.strip()
-            return stripped or None
-        joined = ";".join(part.strip() for part in raw if part and part.strip())
-        return joined or None
-
     @with_sdk
     def extract_records(
         sdk: ImednetSDK,
         study_key: str | None,
         record_filter: list[str] | None = None,
-        record_data_filter: str | list[str] | None = None,
+        record_data_filter: str | Sequence[str] | None = None,
         subject_filter: list[str] | None = None,
         visit_filter: list[str] | None = None,
         limit: int | None = None,
@@ -1083,13 +1072,12 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         assert study_key is not None
         validate_path_segment(study_key, name="study_key")
         workflow = _resolve_attr("DataExtractionWorkflow")(sdk)
-        coalesced_rdf = _coalesce_record_data_filter(record_data_filter)
         req_kwargs, effective_limit = (
             (dict(_prepared_query[0]), _prepared_query[1])
             if _prepared_query is not None
             else prepare_list_query(
                 filter_args=record_filter,
-                record_data_filter=coalesced_rdf,
+                record_data_filter=record_data_filter,
                 limit=limit,
                 fetch_all=fetch_all,
                 output_format=resolved_format,
@@ -1197,14 +1185,14 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         output_format = resolve_output_format(raw_format)
         study_key = resolve_study_key(extract_parser, args, required=not args.interactive)
         prepared_query: tuple[dict[str, Any], int | None] | None = None
-        coalesced_rdf = _coalesce_record_data_filter(getattr(args, "record_data_filter", None))
+        raw_rdf = getattr(args, "record_data_filter", None)
         if args.interactive:
             from .wizard import ensure_interactive_stdin
 
             if getattr(args, "limit", None) is not None and getattr(args, "fetch_all", False):
                 print_error("Error: Cannot combine --limit with --all.")
                 sys.exit(1)
-            parse_record_data_filter(coalesced_rdf)
+            parse_record_data_filter(raw_rdf)
             ensure_interactive_stdin(force_non_interactive=no_interactive)
         else:
             assert study_key is not None
@@ -1213,7 +1201,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
 
             prepared_query = prepare_list_query(
                 filter_args=args.record_filter,
-                record_data_filter=coalesced_rdf,
+                record_data_filter=raw_rdf,
                 limit=getattr(args, "limit", None),
                 fetch_all=bool(getattr(args, "fetch_all", False)),
                 output_format=output_format,

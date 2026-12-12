@@ -472,6 +472,8 @@ def _is_dataset_json_cli_file(file_path: Path) -> bool:
 def _handle_validate(args: argparse.Namespace) -> None:
     """Handle `imednet datadict validate` command."""
     output_format = resolve_output_format(getattr(args, "format", None), default="text")
+    if output_format == "table":
+        output_format = "text"
     schema_dict = None
     if args.schema:
         try:
@@ -552,6 +554,8 @@ def _handle_diff(args: argparse.Namespace) -> None:
 
     report = diff(old_dd, new_dd)
     output_format = resolve_output_format(args.format, default="text")
+    if output_format == "table":
+        output_format = "text"
 
     if output_format == "json":
         rendered_diff = report.to_json()
@@ -752,9 +756,9 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     )
     val_parser.add_argument(
         "--format",
-        choices=["text", "json"],
+        choices=["text", "table", "json"],
         default=None,
-        help="Output format: text or json (default: text).",
+        help="Output format: text (alias: table) or json (default: text).",
     )
     val_parser.set_defaults(func=_handle_validate)
 
@@ -773,9 +777,9 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     )
     diff_parser.add_argument(
         "--format",
-        choices=["text", "json", "md"],
+        choices=["text", "table", "json", "md"],
         default=None,
-        help="Output format: text, json, or md (default: text).",
+        help="Output format: text (alias: table), json, or md (default: text).",
     )
     diff_parser.set_defaults(func=_handle_diff)
 

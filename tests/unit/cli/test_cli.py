@@ -2136,7 +2136,6 @@ def test_records_list_record_data_filter_and_none_bypass(
         "",
         "   ",
         "badfilter",
-        "AESER=Serious",
         "AGE >= 18",
         "AESER==Serious;AGE>=18,SEX==F",
         'AETERM=="Unclosed',

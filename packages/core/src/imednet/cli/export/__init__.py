@@ -21,6 +21,7 @@ from ...spi.models import PROFILE_REGISTRY
 from ..decorators import cli_secret_context, validate_cli_path_segment, with_sdk
 from ..utils import (
     add_no_interactive,
+    add_record_data_filter_arg,
     add_simulation_arg,
     add_study_key_args,
     fetching_status,
@@ -114,6 +115,7 @@ def _add_streaming_export_args(
         help="Export records modified on or after this ISO-8601 timestamp or date.",
     )
     parser.add_argument(
+        "-f",
         "--filter",
         dest="filters",
         action="append",
@@ -123,15 +125,7 @@ def _add_streaming_export_args(
             "or ',' (OR) connectors (e.g. 'subjectKey==SUBJ-01'). Repeatable."
         ),
     )
-    parser.add_argument(
-        "--record-data-filter",
-        dest="record_data_filter",
-        default=None,
-        help=(
-            "Clinical variable recordDataFilter expression using ==, !=, <, <=, >, >=, =~ "
-            "(e.g. 'AESER==Serious;AGE>=18' or 'AETERM=~^Head')."
-        ),
-    )
+    add_record_data_filter_arg(parser)
     parser.add_argument(
         "--incremental",
         action="store_true",

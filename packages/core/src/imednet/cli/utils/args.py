@@ -200,27 +200,129 @@ def parse_filter_args(
     return parsed
 
 
-def parse_record_data_filter(record_data_filter: str | None) -> str | None:
-    """Validate a CLI ``--record-data-filter`` string via ``validate_record_filter``.
+_RECORD_DATA_OPERATORS_ORDERED: tuple[str, ...] = (
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "=~",
+    "<",
+    ">",
+    "=",
+)
 
-    Supports comparison operators including ``=~``, exclusive ``;`` (AND) or
-    ``,`` (OR) connectors, and literal ``none`` (case-insensitive) bypass.
+
+def _normalize_record_data_clause_equality(clause: str) -> str:
+    """Normalize an unquoted single ``=`` operator to ``==`` in a single filter clause."""
+    in_quotes = False
+    escape = False
+    length = len(clause)
+    for idx, ch in enumerate(clause):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_quotes:
+            escape = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes:
+            for op in _RECORD_DATA_OPERATORS_ORDERED:
+                if clause.startswith(op, idx) and idx + len(op) <= length:
+                    if op == "=" and idx > 0:
+                        return f"{clause[:idx]}=={clause[idx + 1 :]}"
+                    return clause
+    return clause
+
+
+def _normalize_cli_record_data_filter_equality(expr: str) -> str:
+    """Normalize unquoted single ``=`` clause operators to ``==`` across a CLI filter string.
+
+    Preserves quoted string values, compound operators (``==``, ``!=``, ``<=``,
+    ``>=``, ``=~``), and any ``=`` characters inside values (such as regex patterns).
+    """
+    parts: list[str] = []
+    start = 0
+    in_quotes = False
+    escape = False
+    for idx, ch in enumerate(expr):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_quotes:
+            escape = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes and ch in ";,":
+            parts.append(_normalize_record_data_clause_equality(expr[start:idx]))
+            parts.append(ch)
+            start = idx + 1
+    parts.append(_normalize_record_data_clause_equality(expr[start:]))
+    return "".join(parts)
+
+
+def parse_record_data_filter(record_data_filter: str | Sequence[str] | None) -> str | None:
+    """Validate CLI ``--record-data-filter`` input(s) via ``validate_record_filter``.
+
+    Accepts a single string or a sequence of repeated filter strings, rejects
+    empty items and mixing literal ``none`` with other clauses, joins repeated
+    clauses with ``;`` (AND), and normalizes unquoted single ``=`` equality
+    shorthand to ``==`` before strict validation.
     Exits with status code ``1`` on ``stderr`` if validation fails.
     """
     if record_data_filter is None:
         return None
-    stripped = record_data_filter.strip()
-    if not stripped:
-        print_error("Error: Invalid record data filter: cannot be empty.")
-        sys.exit(1)
+    if isinstance(record_data_filter, str):
+        raw_items: Sequence[str] = (record_data_filter,)
+    else:
+        if len(record_data_filter) == 0:
+            return None
+        raw_items = record_data_filter
+
+    stripped_items: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str) or not item.strip():
+            print_error("Error: Invalid record data filter: cannot be empty.")
+            sys.exit(1)
+        stripped_items.append(item.strip())
+
+    if any(item.lower() == "none" for item in stripped_items):
+        if len(stripped_items) > 1:
+            print_error(
+                "Error: Invalid record data filter: cannot combine 'none' with other filter clauses."
+            )
+            sys.exit(1)
+        return stripped_items[0]
+
+    combined = ";".join(stripped_items)
+    normalized = _normalize_cli_record_data_filter_equality(combined)
     try:
-        validate_record_filter(record_data_filter)
+        validate_record_filter(normalized)
     except ValueError as exc:
         print_error(f"Error: Invalid record data filter: {_sanitize_cli_arg_error(str(exc))}")
         sys.exit(1)
-    if stripped.lower() == "none":
-        return stripped
-    return normalize_filter_connectors(stripped)
+    return normalize_filter_connectors(normalized)
+
+
+def warn_deprecated_output_format_token(
+    output: str | None,
+    *,
+    command: str,
+    format_tokens: Collection[str] = ("csv", "json"),
+    recommendation: str = "use '--format json' or '--format csv' for stdout, or an explicit '.json'/'.csv' file path",
+) -> None:
+    """Emit a standardized stderr deprecation notice when *output* is a bare format token."""
+    if output is None:
+        return
+    token = output.strip().lower()
+    if token in {t.lower() for t in format_tokens}:
+        print_error(
+            f"Warning: Passing format token '{token}' to '-o/--output' on '{command}' "
+            f"is deprecated; {recommendation}."
+        )
 
 
 def positive_int(value: str) -> int:
@@ -522,6 +624,29 @@ def resolve_output_format(
     return default
 
 
+def add_record_data_filter_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    dest: str = "record_data_filter",
+    help: str | None = None,
+) -> None:
+    """Attach repeatable ``--record-data-filter`` option to *parser*."""
+    if "--record-data-filter" in parser._option_string_actions:
+        return
+    parser.add_argument(
+        "--record-data-filter",
+        dest=dest,
+        action="append",
+        default=None,
+        help=help
+        or (
+            "Server recordDataFilter expression for Form Variable values using "
+            "=, ==, !=, <, <=, >, >=, =~ (e.g., 'AESER==Serious;AGE>=18' or 'AETERM=~^Head'). "
+            "Repeat for multiple AND filters."
+        ),
+    )
+
+
 def add_list_query_args(
     parser: argparse.ArgumentParser,
     *,
@@ -545,15 +670,7 @@ def add_list_query_args(
             ),
         )
     if include_record_data_filter:
-        parser.add_argument(
-            "--record-data-filter",
-            dest="record_data_filter",
-            default=None,
-            help=(
-                "Server recordDataFilter expression for Form Variable values using "
-                "==, !=, <, <=, >, >=, =~ (e.g., 'AESER==Serious;AGE>=18' or 'AETERM=~^Head')."
-            ),
-        )
+        add_record_data_filter_arg(parser)
     parser.add_argument(
         "--sort",
         dest="sort",
@@ -623,7 +740,7 @@ def _has_local_model_predicates(
 def prepare_list_query(
     *,
     filter_args: list[str] | None = None,
-    record_data_filter: str | None = None,
+    record_data_filter: str | Sequence[str] | None = None,
     sort: str | None = None,
     limit: int | None = None,
     fetch_all: bool = False,
