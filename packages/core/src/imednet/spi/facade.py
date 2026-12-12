@@ -268,7 +268,7 @@ class ImednetFacade(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -286,7 +286,7 @@ class ImednetFacade(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     def create_records_batch(
@@ -304,7 +304,7 @@ class ImednetFacade(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Submit records in bounded chunks with optional multi-job polling."""
         ...
@@ -318,7 +318,7 @@ class ImednetFacade(Protocol):
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -329,7 +329,7 @@ class ImednetFacade(Protocol):
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     def poll_job(
@@ -340,7 +340,7 @@ class ImednetFacade(Protocol):
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
         """Wait for a background job to reach a terminal state.
 
@@ -350,7 +350,7 @@ class ImednetFacade(Protocol):
             interval: Time between poll attempts in seconds.
             timeout: Maximum time to wait in seconds.
             on_progress: Optional callback invoked on each poll cycle.
-            resolve_results: Whether to fetch and validate terminal ``resultUrl`` payloads.
+            resolve_results: Optional override for terminal ``resultUrl`` verification (defaults to client policy).
 
         Returns:
             The final JobStatus of the operation.
@@ -367,7 +367,7 @@ class ImednetFacade(Protocol):
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -379,7 +379,7 @@ class ImednetFacade(Protocol):
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     def poll_jobs(
@@ -391,7 +391,7 @@ class ImednetFacade(Protocol):
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
         """Wait for multiple background jobs concurrently, optionally resolving ``resultUrl`` payloads."""
         ...
@@ -644,7 +644,7 @@ class AsyncImednetFacade(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -662,7 +662,7 @@ class AsyncImednetFacade(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     async def create_records_batch(
@@ -680,7 +680,7 @@ class AsyncImednetFacade(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Asynchronously submit records in bounded chunks with optional multi-job polling."""
         ...
@@ -694,7 +694,7 @@ class AsyncImednetFacade(Protocol):
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -705,7 +705,7 @@ class AsyncImednetFacade(Protocol):
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     async def poll_job(
@@ -716,7 +716,7 @@ class AsyncImednetFacade(Protocol):
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
         """Asynchronously wait for a background job to reach a terminal state.
 
@@ -726,7 +726,7 @@ class AsyncImednetFacade(Protocol):
             interval: Time between poll attempts in seconds.
             timeout: Maximum time to wait in seconds.
             on_progress: Optional callback invoked on each poll cycle.
-            resolve_results: Whether to fetch and validate terminal ``resultUrl`` payloads.
+            resolve_results: Optional override for terminal ``resultUrl`` verification (defaults to client policy).
 
         Returns:
             The final JobStatus of the operation.
@@ -743,7 +743,7 @@ class AsyncImednetFacade(Protocol):
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -755,7 +755,7 @@ class AsyncImednetFacade(Protocol):
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     async def poll_jobs(
@@ -767,7 +767,7 @@ class AsyncImednetFacade(Protocol):
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
         """Asynchronously wait for multiple background jobs, optionally resolving ``resultUrl`` payloads."""
         ...

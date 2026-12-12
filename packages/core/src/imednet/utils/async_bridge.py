@@ -576,7 +576,7 @@ class SyncToAsyncFacadeAdapter:
             on_progress: JobProgressHandler | None = None,
             dry_run: bool = False,
             collect_errors: bool = False,
-            resolve_results: bool = True,
+            resolve_results: bool | None = None,
         ) -> BatchSubmissionSummary: ...
 
         @overload
@@ -594,7 +594,7 @@ class SyncToAsyncFacadeAdapter:
             on_progress: JobProgressHandler | None = None,
             dry_run: bool = False,
             collect_errors: bool = False,
-            resolve_results: bool = True,
+            resolve_results: bool | None = None,
         ) -> BatchSubmissionSummary: ...
 
         async def create_records_batch(
@@ -612,7 +612,7 @@ class SyncToAsyncFacadeAdapter:
             on_progress: JobProgressHandler | None = None,
             dry_run: bool = False,
             collect_errors: bool = False,
-            resolve_results: bool = True,
+            resolve_results: bool | None = None,
         ) -> BatchSubmissionSummary:
             """Delegate ``create_records_batch`` to the wrapped synchronous facade."""
             ...
@@ -626,7 +626,7 @@ class SyncToAsyncFacadeAdapter:
             interval: float = 5,
             timeout: float = 300,
             on_progress: JobProgressHandler | None = None,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobStatus: ...
 
         @overload
@@ -637,7 +637,7 @@ class SyncToAsyncFacadeAdapter:
             interval: float = 5,
             timeout: float = 300,
             on_progress: JobProgressHandler | None = None,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobStatus: ...
 
         async def poll_job(
@@ -648,7 +648,7 @@ class SyncToAsyncFacadeAdapter:
             interval: float = 5,
             timeout: float = 300,
             on_progress: JobProgressHandler | None = None,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobStatus:
             """Delegate ``poll_job`` to the wrapped synchronous facade."""
             ...
@@ -663,7 +663,7 @@ class SyncToAsyncFacadeAdapter:
             timeout: float = 300.0,
             on_progress: JobProgressHandler | None = None,
             fail_fast: bool = False,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobPollSummary: ...
 
         @overload
@@ -675,7 +675,7 @@ class SyncToAsyncFacadeAdapter:
             timeout: float = 300.0,
             on_progress: JobProgressHandler | None = None,
             fail_fast: bool = False,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobPollSummary: ...
 
         async def poll_jobs(
@@ -687,7 +687,7 @@ class SyncToAsyncFacadeAdapter:
             timeout: float = 300.0,
             on_progress: JobProgressHandler | None = None,
             fail_fast: bool = False,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobPollSummary:
             """Delegate ``poll_jobs`` to the wrapped synchronous facade."""
             ...

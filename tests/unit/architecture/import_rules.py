@@ -39,6 +39,7 @@ PUBLIC_SYMBOLS = {
     "ImednetClient",
     "ItemId",
     "JsonDict",
+    "ResultResolutionPolicy",
     "RetryPolicy",
     "RetryState",
     "load_config",

@@ -1350,8 +1350,8 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         poll_jobs_fn = getattr(self.sdk, "poll_jobs", None)
         if callable(poll_jobs_fn):
             facade_kwargs = dict(poll_kwargs)
-            if effective_resolve and _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
-                facade_kwargs["resolve_results"] = True
+            if _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
+                facade_kwargs["resolve_results"] = effective_resolve
             candidate = poll_jobs_fn(
                 study_key,
                 batch_ids,
@@ -1607,8 +1607,8 @@ class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
             target_poll = getattr(self.sdk, "poll_jobs", None) or getattr(
                 self.sdk, "async_poll_jobs", None
             )
-            if effective_resolve and _callable_accepts_kwarg(target_poll, "resolve_results"):
-                facade_kwargs["resolve_results"] = True
+            if _callable_accepts_kwarg(target_poll, "resolve_results"):
+                facade_kwargs["resolve_results"] = effective_resolve
             candidate = await call_async_facade_method(
                 self.sdk, "poll_jobs", study_key, batch_ids, **facade_kwargs
             )

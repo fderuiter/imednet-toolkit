@@ -151,10 +151,13 @@ connections):
    imednet subjects register STUDY --form-id 10 --site-id 1 \
        --record-status "Record Complete" --reason-for-change "Enrollment" --wait --format json
 
-When ``--wait`` is supplied on write commands, terminal ``resultUrl`` payloads are resolved
-automatically (opt out with ``--no-resolve-results``) and JSON batch summaries include
-``createdRecordIds``, ``enrolledSubjectKeys``, and sanitized ``recordErrors``; ``imednet jobs wait``
-keeps read-only polling by default unless ``--resolve-results`` is passed.
+When ``--wait`` is supplied on write commands, or when running ``imednet jobs wait``,
+terminal ``resultUrl`` payloads are verified automatically according to the active
+``IMEDNET_RESULT_RESOLUTION_POLICY`` (default ``if_result_url``; override per command with
+``--resolve-results`` or ``--no-resolve-results``). JSON batch summaries include
+``createdRecordIds``, ``enrolledSubjectKeys``, and sanitized ``recordErrors``, while all
+validation warnings and job error diagnostics are emitted to ``stderr`` with consistent PHI
+redaction.
 
 ``records create`` and ``records update`` accept all 14 iMednet ``POST /records`` write
 attributes via inline flags (``--form-key`` / ``--form-id``, ``--site-name`` / ``--site-id``,

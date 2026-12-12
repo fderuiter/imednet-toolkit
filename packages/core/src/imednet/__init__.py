@@ -13,7 +13,7 @@ if not any(isinstance(handler, logging.NullHandler) for handler in _pkg_logger.h
     _pkg_logger.addHandler(logging.NullHandler())
 
 if TYPE_CHECKING:
-    from .config import Config, load_config
+    from .config import Config, ResultResolutionPolicy, load_config
     from .core.base_client import BaseClient
     from .core.retry import DefaultRetryPolicy, RetryPolicy, RetryState
     from .errors import ApiError, ImednetError, NotFoundError, PluginLoadError
@@ -76,6 +76,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "PluginLoadError": ("imednet.errors", "PluginLoadError"),
     "PluginProtocol": ("imednet.plugins", "PluginProtocol"),
     "RecordsInput": ("imednet.utils.typing", "RecordsInput"),
+    "ResultResolutionPolicy": ("imednet.config", "ResultResolutionPolicy"),
     "RetryPolicy": ("imednet.core.retry", "RetryPolicy"),
     "RetryState": ("imednet.core.retry", "RetryState"),
     "SimulationState": ("imednet.simulation", "SimulationState"),
@@ -134,6 +135,7 @@ __all__ = [
     "PluginLoadError",
     "PluginProtocol",
     "RecordsInput",
+    "ResultResolutionPolicy",
     "RetryPolicy",
     "RetryState",
     "SimulationState",

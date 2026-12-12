@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from imednet.config import ResultResolutionPolicy, should_resolve_results
 from imednet.core.context import (
     _UNSET_ARG,
     require_bound_argument,
@@ -105,6 +106,28 @@ class JobsOperationDef:
             not_found_func=lambda: self._raise_not_found(resolved_study_key, bound_item_id),  # type: ignore
         )
 
+    def _resolve_results_policy(self) -> ResultResolutionPolicy:
+        """Return the active ResultResolutionPolicy inherited from the endpoint or client."""
+        policy = getattr(self, "_result_resolution_policy", None)
+        if isinstance(policy, ResultResolutionPolicy):
+            return policy
+        for client_attr in ("_client", "_async_client"):
+            client = getattr(self, client_attr, None)
+            if client is None:
+                continue
+            client_policy = getattr(client, "result_resolution_policy", None)
+            if isinstance(client_policy, ResultResolutionPolicy):
+                return client_policy
+            cfg = getattr(client, "config", None)
+            cfg_policy = getattr(cfg, "result_resolution_policy", None)
+            if isinstance(cfg_policy, ResultResolutionPolicy):
+                return cfg_policy
+        return ResultResolutionPolicy.IF_RESULT_URL
+
+    def _resolve_results_flag(self, resolve_results: bool | None) -> bool:
+        """Resolve effective resultUrl fetching flag from explicit override or active policy."""
+        return should_resolve_results(self._resolve_results_policy(), resolve_results)
+
 
 class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ignore[misc]
     """Synchronous endpoint for managing Jobs."""
@@ -163,7 +186,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         interval: float = 5.0,
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -174,7 +197,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         interval: float = 5.0,
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     def poll(
@@ -185,16 +208,17 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         interval: float = 5.0,
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
-        """Wait for a terminal Job, optionally inspecting its ``resultUrl`` when ``resolve_results`` is True."""
+        """Wait for a terminal Job, inspecting its ``resultUrl`` per policy or explicit override."""
         from imednet.utils.job_poller import JobPoller
 
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         self._validate_study_key(resolved_study_key)
         validate_path_segment(bound_batch_id, name="batch_id")
-        poller = JobPoller(self.get, fetch_result=self.fetch_result if resolve_results else None)
+        should_resolve = self._resolve_results_flag(resolve_results)
+        poller = JobPoller(self.get, fetch_result=self.fetch_result if should_resolve else None)
         with sdk_governance_context(self):
             if on_progress is None:
                 return poller.run(resolved_study_key, bound_batch_id, interval, timeout)
@@ -212,7 +236,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -224,7 +248,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     def poll_many(
@@ -236,9 +260,9 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
-        """Collect terminal statuses and per-job failures, optionally resolving ``resultUrl`` payloads."""
+        """Collect terminal statuses and per-job failures, resolving ``resultUrl`` per policy or override."""
         from imednet.utils.job_poller import JobPoller
 
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_many")
@@ -246,10 +270,11 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         self._validate_study_key(resolved_study_key)
         for batch_id in bound_batch_ids:
             validate_path_segment(batch_id, name="batch_id")
+        should_resolve = self._resolve_results_flag(resolve_results)
         with sdk_governance_context(self):
             return JobPoller(
                 self.get,
-                fetch_result=self.fetch_result if resolve_results else None,
+                fetch_result=self.fetch_result if should_resolve else None,
             ).poll_many(
                 resolved_study_key,
                 bound_batch_ids,
@@ -317,7 +342,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         interval: float = 5.0,
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -328,7 +353,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         interval: float = 5.0,
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     async def poll(
@@ -339,18 +364,19 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         interval: float = 5.0,
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
-        """Wait asynchronously for a terminal Job, optionally inspecting ``resultUrl`` payloads."""
+        """Wait asynchronously for a terminal Job, inspecting ``resultUrl`` per policy or override."""
         from imednet.utils.job_poller import AsyncJobPoller
 
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         self._validate_study_key(resolved_study_key)
         validate_path_segment(bound_batch_id, name="batch_id")
+        should_resolve = self._resolve_results_flag(resolve_results)
         poller = AsyncJobPoller(
             self.get,
-            fetch_result=self.fetch_result if resolve_results else None,
+            fetch_result=self.fetch_result if should_resolve else None,
         )
         with sdk_governance_context(self):
             if on_progress is None:
@@ -369,7 +395,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -381,7 +407,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     async def poll_many(
@@ -393,9 +419,9 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
-        """Collect async terminal statuses and failures, optionally resolving ``resultUrl`` payloads."""
+        """Collect async terminal statuses and failures, resolving ``resultUrl`` per policy or override."""
         from imednet.utils.job_poller import AsyncJobPoller
 
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_many")
@@ -403,10 +429,11 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         self._validate_study_key(resolved_study_key)
         for batch_id in bound_batch_ids:
             validate_path_segment(batch_id, name="batch_id")
+        should_resolve = self._resolve_results_flag(resolve_results)
         with sdk_governance_context(self):
             return await AsyncJobPoller(
                 self.get,
-                fetch_result=self.fetch_result if resolve_results else None,
+                fetch_result=self.fetch_result if should_resolve else None,
             ).async_poll_many(
                 resolved_study_key,
                 bound_batch_ids,

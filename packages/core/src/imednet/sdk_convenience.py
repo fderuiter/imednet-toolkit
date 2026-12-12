@@ -503,7 +503,7 @@ async def _submit_async_convenience_batch(
     on_progress: JobProgressHandler | None = None,
     dry_run: bool = False,
     collect_errors: bool = False,
-    resolve_results: bool = True,
+    resolve_results: bool | None = None,
 ) -> BatchSubmissionSummary:
     """Resolve canonical pollers first (honoring instance ``__dict__`` overrides) and submit."""
     from imednet.core.context import _safe_context_attr
@@ -688,7 +688,7 @@ class SyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -706,7 +706,7 @@ class SyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @_trace_method
@@ -725,7 +725,7 @@ class SyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once and submit records in bounded chunks (default 100 per POST)."""
         from imednet.core.context import _safe_context_attr
@@ -775,7 +775,7 @@ class SyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -786,7 +786,7 @@ class SyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @_trace_method
@@ -798,12 +798,12 @@ class SyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
-        """Poll a job until it reaches a terminal state, optionally resolving ``resultUrl`` payloads."""
+        """Poll a job until it reaches a terminal state, resolving ``resultUrl`` per policy or override."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll_job")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
-        if resolve_results:
+        if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll, "resolve_results"):
@@ -813,7 +813,7 @@ class SyncSDKConvenienceMixin:
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
-                    resolve_results=True,
+                    resolve_results=resolve_results,
                 )
         return self.jobs.poll(
             resolved_study_key,
@@ -833,7 +833,7 @@ class SyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -845,7 +845,7 @@ class SyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @_trace_method
@@ -858,12 +858,12 @@ class SyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
-        """Poll multiple jobs concurrently until terminal states, optionally resolving ``resultUrl`` payloads."""
+        """Poll multiple jobs concurrently until terminal states, resolving ``resultUrl`` per policy or override."""
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_jobs")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
-        if resolve_results:
+        if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll_many, "resolve_results"):
@@ -874,7 +874,7 @@ class SyncSDKConvenienceMixin:
                     timeout=timeout,
                     on_progress=on_progress,
                     fail_fast=fail_fast,
-                    resolve_results=True,
+                    resolve_results=resolve_results,
                 )
         return self.jobs.poll_many(
             resolved_study_key,
@@ -1029,7 +1029,7 @@ class AsyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -1047,7 +1047,7 @@ class AsyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @_async_trace_method
@@ -1066,7 +1066,7 @@ class AsyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate once and submit records in bounded chunks."""
         bound_records_data = require_bound_argument(
@@ -1098,7 +1098,7 @@ class AsyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -1109,7 +1109,7 @@ class AsyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @_async_trace_method
@@ -1121,12 +1121,12 @@ class AsyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
-        """Asynchronously poll a job until terminal state, optionally resolving ``resultUrl`` payloads."""
+        """Asynchronously poll a job until terminal state, resolving ``resultUrl`` per policy or override."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll_job")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
-        if resolve_results:
+        if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll, "resolve_results"):
@@ -1136,7 +1136,7 @@ class AsyncSDKConvenienceMixin:
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
-                    resolve_results=True,
+                    resolve_results=resolve_results,
                 )
         return await self.jobs.poll(
             resolved_study_key,
@@ -1156,7 +1156,7 @@ class AsyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -1168,7 +1168,7 @@ class AsyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @_async_trace_method
@@ -1181,12 +1181,12 @@ class AsyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
-        """Asynchronously poll multiple jobs concurrently, optionally resolving ``resultUrl`` payloads."""
+        """Asynchronously poll multiple jobs concurrently, resolving ``resultUrl`` per policy or override."""
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_jobs")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
-        if resolve_results:
+        if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll_many, "resolve_results"):
@@ -1197,7 +1197,7 @@ class AsyncSDKConvenienceMixin:
                     timeout=timeout,
                     on_progress=on_progress,
                     fail_fast=fail_fast,
-                    resolve_results=True,
+                    resolve_results=resolve_results,
                 )
         return await self.jobs.poll_many(
             resolved_study_key,
@@ -1366,7 +1366,7 @@ class AsyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -1384,7 +1384,7 @@ class AsyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @deprecated("Use 'await sdk.create_records_batch(...)' instead.")
@@ -1404,7 +1404,7 @@ class AsyncSDKConvenienceMixin:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`create_records_batch`."""
         bound_records_data = require_bound_argument(
@@ -1436,7 +1436,7 @@ class AsyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @overload
@@ -1447,7 +1447,7 @@ class AsyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus: ...
 
     @deprecated("Use 'await sdk.poll_job(...)' instead.")
@@ -1460,12 +1460,12 @@ class AsyncSDKConvenienceMixin:
         interval: float = 5,
         timeout: float = 300,
         on_progress: JobProgressHandler | None = None,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
         """Deprecated alias for :meth:`poll_job`."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="async_poll_job")
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
-        if resolve_results:
+        if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll, "resolve_results"):
@@ -1475,7 +1475,7 @@ class AsyncSDKConvenienceMixin:
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
-                    resolve_results=True,
+                    resolve_results=resolve_results,
                 )
         return await self.jobs.poll(
             resolved_study_key,
@@ -1495,7 +1495,7 @@ class AsyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @overload
@@ -1507,7 +1507,7 @@ class AsyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary: ...
 
     @deprecated("Use 'await sdk.poll_jobs(...)' instead.")
@@ -1521,14 +1521,14 @@ class AsyncSDKConvenienceMixin:
         timeout: float = 300.0,
         on_progress: JobProgressHandler | None = None,
         fail_fast: bool = False,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobPollSummary:
         """Deprecated alias for :meth:`poll_jobs`."""
         bound_batch_ids = require_bound_argument(
             batch_ids, name="batch_ids", method="async_poll_jobs"
         )
         resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
-        if resolve_results:
+        if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll_many, "resolve_results"):
@@ -1539,7 +1539,7 @@ class AsyncSDKConvenienceMixin:
                     timeout=timeout,
                     on_progress=on_progress,
                     fail_fast=fail_fast,
-                    resolve_results=True,
+                    resolve_results=resolve_results,
                 )
         return await self.jobs.poll_many(
             resolved_study_key,

@@ -228,7 +228,9 @@ def test_sdk_create_records_batch_and_poll_jobs_with_transport() -> None:
         assert len(jobs) == 3
         assert [len(chunk) for chunk in post_payloads] == [100, 100, 50]
 
-        poll_summary = sdk.poll_jobs("STUDY", [j.batch_id for j in jobs], interval=0)
+        poll_summary = sdk.poll_jobs(
+            "STUDY", [j.batch_id for j in jobs], interval=0, resolve_results=False
+        )
         assert poll_summary.all_successful is True
         assert results_fetched is False
         for job in jobs:
@@ -282,7 +284,9 @@ async def test_async_sdk_create_records_batch_and_async_poll_jobs() -> None:
         assert len(jobs) == 3
         assert post_counts == [100, 100, 5]
 
-        summary = await sdk.poll_jobs("STUDY", [j.batch_id for j in jobs], interval=0)
+        summary = await sdk.poll_jobs(
+            "STUDY", [j.batch_id for j in jobs], interval=0, resolve_results=False
+        )
         assert summary.all_successful is True
         assert results_fetched is False
         assert summary.results["ABATCH-1"].state == "COMPLETED"
@@ -1096,7 +1100,6 @@ async def test_sdk_convenience_batch_preserves_nested_spans_and_partial_mocks(
             timeout=15.0,
             on_progress=None,
             fail_fast=False,
-            resolve_results=True,
         )
         assert span_events == [
             ("create_records_batch", ("create_records_batch",)),
@@ -1141,7 +1144,6 @@ async def test_sdk_convenience_batch_preserves_nested_spans_and_partial_mocks(
             timeout=20.0,
             on_progress=None,
             fail_fast=False,
-            resolve_results=True,
         )
         assert span_events == [
             ("create_records_batch", ("create_records_batch",)),

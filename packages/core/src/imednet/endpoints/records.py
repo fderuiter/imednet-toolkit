@@ -190,7 +190,7 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -208,7 +208,7 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     def create_batch(
@@ -226,21 +226,26 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once, submit records in bounded chunks, and optionally poll jobs."""
         bound_records_data = require_bound_argument(
             records_data, name="records_data", method="create_batch"
         )
+        inherited_policy = getattr(self, "_result_resolution_policy", None)
 
         def _poll_one(sk: str, bid: str, **kw: Any) -> Any:
             ep = JobsEndpoint(client=self._require_sync_client())
+            if inherited_policy is not None:
+                ep._result_resolution_policy = inherited_policy  # type: ignore[attr-defined]
             if not _accepts_kwarg(ep.poll, "resolve_results"):
                 kw.pop("resolve_results", None)
             return ep.poll(sk, bid, **kw)
 
         def _poll_many(sk: str, bids: list[str], **kw: Any) -> Any:
             ep = JobsEndpoint(client=self._require_sync_client())
+            if inherited_policy is not None:
+                ep._result_resolution_policy = inherited_policy  # type: ignore[attr-defined]
             if not _accepts_kwarg(ep.poll_many, "resolve_results"):
                 kw.pop("resolve_results", None)
             return ep.poll_many(sk, bids, **kw)
@@ -362,7 +367,7 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     @overload
@@ -380,7 +385,7 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary: ...
 
     async def create_batch(
@@ -398,21 +403,26 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once, asynchronously submit records in bounded chunks, and optionally poll."""
         bound_records_data = require_bound_argument(
             records_data, name="records_data", method="create_batch"
         )
+        inherited_policy = getattr(self, "_result_resolution_policy", None)
 
         def _poll_one(sk: str, bid: str, **kw: Any) -> Any:
             ep = AsyncJobsEndpoint(async_client=self._require_async_client())
+            if inherited_policy is not None:
+                ep._result_resolution_policy = inherited_policy  # type: ignore[attr-defined]
             if not _accepts_kwarg(ep.poll, "resolve_results"):
                 kw.pop("resolve_results", None)
             return ep.poll(sk, bid, **kw)
 
         def _poll_many(sk: str, bids: list[str], **kw: Any) -> Any:
             ep = AsyncJobsEndpoint(async_client=self._require_async_client())
+            if inherited_policy is not None:
+                ep._result_resolution_policy = inherited_policy  # type: ignore[attr-defined]
             if not _accepts_kwarg(ep.poll_many, "resolve_results"):
                 kw.pop("resolve_results", None)
             return ep.poll_many(sk, bids, **kw)
