@@ -635,22 +635,22 @@ def build_spi_export_resolver(
 def extract_spi_imports_from_source(
     source: str,
     filename: str,
-) -> list[tuple[str, str, str | None]]:
-    """Extract ``(filename, spi_module, symbol_or_None)`` references from an extension file."""
+) -> list[tuple[str, str, str | None, bool]]:
+    """Extract ``(filename, spi_module, symbol_or_None, is_attribute_lookup)`` references from an extension file."""
     tree = ast.parse(source, filename=filename)
-    extracted: list[tuple[str, str, str | None]] = []
+    extracted: list[tuple[str, str, str | None, bool]] = []
     module_aliases: dict[str, str] = {}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "imednet.spi" or alias.name.startswith("imednet.spi."):
-                    extracted.append((filename, alias.name, None))
+                    extracted.append((filename, alias.name, None, False))
                     module_aliases[alias.asname or alias.name] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.module:
             if node.module == "imednet.spi" or node.module.startswith("imednet.spi."):
                 for alias in node.names:
-                    extracted.append((filename, node.module, alias.name))
+                    extracted.append((filename, node.module, alias.name, False))
                     if node.module == "imednet.spi" and alias.name != "*":
                         module_aliases[alias.asname or alias.name] = f"imednet.spi.{alias.name}"
         elif (
@@ -666,7 +666,7 @@ def extract_spi_imports_from_source(
             if (
                 mod_str == "imednet.spi" or mod_str.startswith("imednet.spi.")
             ) and sym_str.isidentifier():
-                extracted.append((filename, mod_str, sym_str))
+                extracted.append((filename, mod_str, sym_str, False))
 
     if module_aliases:
         sorted_alias_keys = sorted(module_aliases, key=len, reverse=True)
@@ -686,17 +686,19 @@ def extract_spi_imports_from_source(
                 if dotted.startswith(alias_key + "."):
                     rest_parts = dotted[len(alias_key) + 1 :].split(".")
                     base_mod = module_aliases[alias_key]
-                    extracted.append((filename, base_mod, rest_parts[0]))
+                    extracted.append((filename, base_mod, rest_parts[0], True))
                     if len(rest_parts) >= 2 and base_mod == "imednet.spi":
-                        extracted.append((filename, f"{base_mod}.{rest_parts[0]}", rest_parts[1]))
+                        extracted.append(
+                            (filename, f"{base_mod}.{rest_parts[0]}", rest_parts[1], True)
+                        )
                     break
 
     return extracted
 
 
-def extract_wheel_spi_imports(wheel_path: Path) -> list[tuple[str, str, str | None]]:
+def extract_wheel_spi_imports(wheel_path: Path) -> list[tuple[str, str, str | None, bool]]:
     """Extract all ``imednet.spi`` AST imports across packaged ``.py`` files in *wheel_path*."""
-    collected: list[tuple[str, str, str | None]] = []
+    collected: list[tuple[str, str, str | None, bool]] = []
     with zipfile.ZipFile(wheel_path) as zf:
         for entry in sorted(zf.namelist()):
             if not entry.endswith(".py") or ".dist-info/" in entry:
@@ -798,14 +800,16 @@ def _check_spi_reference(
     mod_name: str,
     sym_name: str | None,
     resolve_exports: Callable[[str], set[str] | None],
+    *,
+    allow_parent_symbol_fallback: bool = False,
 ) -> str | None:
     mod_exports = resolve_exports(mod_name)
     if mod_exports is None:
-        if sym_name is not None and "." in mod_name:
+        if allow_parent_symbol_fallback and sym_name is not None and "." in mod_name:
             parent_mod, candidate_sym = mod_name.rsplit(".", 1)
             if parent_mod == "imednet.spi" or parent_mod.startswith("imednet.spi."):
                 parent_exports = resolve_exports(parent_mod)
-                if parent_exports is not None:
+                if parent_exports is not None and candidate_sym in parent_exports:
                     return None
         return f"{location}: missing module '{mod_name}'"
     if sym_name is None or sym_name == "*":
@@ -851,8 +855,16 @@ def verify_wheel_spi_compatibility(
 
         missing = [
             err
-            for location, mod_name, sym_name in spi_imports
-            if (err := _check_spi_reference(location, mod_name, sym_name, resolve_exports))
+            for location, mod_name, sym_name, is_attr_lookup in spi_imports
+            if (
+                err := _check_spi_reference(
+                    location,
+                    mod_name,
+                    sym_name,
+                    resolve_exports,
+                    allow_parent_symbol_fallback=is_attr_lookup,
+                )
+            )
             is not None
         ]
 
@@ -1008,8 +1020,16 @@ def verify_published_plugin_tags_against_core(
                 uv_bin, plugin_tag, pkg_folder, wheels_dir, repo_root
             )
 
-            for location, mod_name, sym_name in extract_wheel_spi_imports(tagged_wheel):
-                err = _check_spi_reference(location, mod_name, sym_name, resolve_head_exports)
+            for location, mod_name, sym_name, is_attr_lookup in extract_wheel_spi_imports(
+                tagged_wheel
+            ):
+                err = _check_spi_reference(
+                    location,
+                    mod_name,
+                    sym_name,
+                    resolve_head_exports,
+                    allow_parent_symbol_fallback=is_attr_lookup,
+                )
                 if err is not None:
                     raise ConsumptionValidationError(
                         f"Published plugin tag '{plugin_tag}' fails imednet.spi compatibility "
