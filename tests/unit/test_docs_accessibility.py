@@ -142,10 +142,11 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
 
     require_pw = os.environ.get("IMEDNET_REQUIRE_PLAYWRIGHT") == "1"
     if require_pw:
-        from playwright.sync_api import sync_playwright
+        import playwright.sync_api as sync_pw_mod
     else:
         sync_pw_mod = pytest.importorskip("playwright.sync_api")
-        sync_playwright = sync_pw_mod.sync_playwright
+    sync_playwright = sync_pw_mod.sync_playwright
+    playwright_timeout_error = sync_pw_mod.TimeoutError
 
     mermaid_xz = REPO_ROOT / "tests" / "fixtures" / "mermaid-10.2.0.min.js.xz"
     assert mermaid_xz.is_file(), f"Offline Mermaid bundle missing: {mermaid_xz}"
@@ -3655,15 +3656,27 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
 
                 def _focus_toggle_via_keyboard(page: Any, sel: str) -> dict[str, Any]:
                     page.locator(sel).wait_for(state="visible")
-                    page.evaluate(
-                        "() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }"
-                    )
-                    page.keyboard.press("Shift")
-                    page.locator(sel).focus()
-                    page.keyboard.press("Shift")
+                    # Wait for responsive drawer matchMedia/resize handlers to clear
+                    # any ancestor `inert` attribute after viewport changes.
                     page.wait_for_function(
-                        f"() => {{ const el = document.querySelector({sel!r}); return Boolean(el && el.matches(':focus-visible')); }}"
+                        f"() => {{ const el = document.querySelector({sel!r}); return Boolean(el && !el.closest('[inert]')); }}"
                     )
+                    for attempt in range(4):
+                        page.evaluate(
+                            "() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }"
+                        )
+                        page.keyboard.press("Tab" if attempt > 0 else "Shift")
+                        page.locator(sel).focus()
+                        page.keyboard.press("Shift")
+                        try:
+                            page.wait_for_function(
+                                f"() => {{ const el = document.querySelector({sel!r}); return Boolean(el && document.activeElement === el && el.matches(':focus-visible')); }}",
+                                timeout=2500,
+                            )
+                            break
+                        except playwright_timeout_error:
+                            if attempt == 3:
+                                raise
                     return page.evaluate(f"window.__checkToggleOutline({sel!r})")
 
                 for theme in ("light", "dark"):
