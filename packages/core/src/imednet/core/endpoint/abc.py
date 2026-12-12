@@ -54,28 +54,11 @@ class EndpointABC(ABC, ClientProvider, Generic[T]):
         Must be implemented by the base endpoint logic.
         """
 
-    def _validate_study_key(self, study_key: Any) -> None:
-        """Validate that a study key is provided if required and safe for URL paths."""
-        from imednet.errors.validation import ConfigurationError
-        from imednet.utils.url import validate_path_segment
+    def _validate_study_key(self, study_key: Any) -> str | None:
+        """Resolve and validate that a study key is provided if required and safe for URL paths."""
+        from imednet.core.context import resolve_study_key
 
-        if self.requires_study_key:
-            if study_key is None:
-                raise ConfigurationError(
-                    "No study key provided. You must either pass 'study_key' explicitly "
-                    "to the endpoint method or set it using ImednetSDK.study_context(...)."
-                )
-            validate_path_segment(study_key, name="study_key")
-            return
-
-        if study_key is not None:
-            if isinstance(study_key, (list, tuple, set, frozenset)):
-                if not study_key:
-                    validate_path_segment("", name="study_key")
-                for item in study_key:
-                    validate_path_segment(item, name="study_key")
-            else:
-                validate_path_segment(study_key, name="study_key")
+        return resolve_study_key(study_key, requires_study_key=self.requires_study_key)
 
     @staticmethod
     def _normalize_static_path(static_path: str) -> list[str]:
@@ -89,10 +72,10 @@ class EndpointABC(ABC, ClientProvider, Generic[T]):
         """Build the endpoint path separating static PATH prefixes from dynamic identifiers."""
         from imednet.utils.url import validate_path_segment
 
-        self._validate_study_key(study_key)
+        resolved_study_key = self._validate_study_key(study_key)
         segments: list[str] = []
         if self.requires_study_key:
-            segments.append(validate_path_segment(study_key, name="study_key"))
+            segments.append(validate_path_segment(resolved_study_key, name="study_key"))
         if self.PATH:
             segments.extend(self._normalize_static_path(self.PATH))
         for segment in extra_segments:

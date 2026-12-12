@@ -6,11 +6,11 @@ import contextvars
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal, overload
 from unittest.mock import NonCallableMock
 
 from imednet.errors.validation import ConfigurationError
-from imednet.utils.url import sanitize_base_url
+from imednet.utils.url import sanitize_base_url, validate_path_segment
 from imednet.utils.validators import parse_bool
 
 _active_study: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -299,6 +299,78 @@ def get_current_study() -> str:
             "to the endpoint method or set it using ImednetSDK.study_context(...)."
         )
     return study
+
+
+_UNSET_ARG: Any = object()
+
+
+def require_bound_argument(value: Any, *, name: str, method: str) -> Any:
+    """Validate that an optional-positional argument was bound by the caller."""
+    if value is _UNSET_ARG:
+        raise TypeError(f"{method}() missing 1 required argument: '{name}'")
+    return value
+
+
+@overload
+def resolve_study_key(
+    study_key: Any = None,
+    *,
+    requires_study_key: Literal[True] = True,
+    allow_missing: Literal[False] = False,
+    validate: bool = True,
+) -> str: ...
+
+
+@overload
+def resolve_study_key(
+    study_key: Any = None,
+    *,
+    requires_study_key: bool = True,
+    allow_missing: bool = False,
+    validate: bool = True,
+) -> str | None: ...
+
+
+def resolve_study_key(
+    study_key: Any = None,
+    *,
+    requires_study_key: bool = True,
+    allow_missing: bool = False,
+    validate: bool = True,
+) -> str | None:
+    """Resolve and validate a study key from an explicit argument or active study context.
+
+    When ``requires_study_key`` is ``True`` and ``study_key`` is ``None``, falls back to
+    :func:`get_study_context`. When ``requires_study_key`` is ``False``, ambient study
+    context is never consulted so study-independent endpoints remain exempt.
+    """
+    if requires_study_key:
+        candidate = get_study_context() if study_key is None else study_key
+        if candidate is None:
+            if allow_missing:
+                return None
+            raise ConfigurationError(
+                "No study key provided. You must either pass 'study_key' explicitly "
+                "to the endpoint method or set it using ImednetSDK.study_context(...)."
+            )
+        if validate:
+            validate_path_segment(candidate, name="study_key")
+        return candidate if isinstance(candidate, str) else str(candidate)
+
+    if study_key is None:
+        return None
+
+    if isinstance(study_key, (list, tuple, set, frozenset)):
+        if validate:
+            if not study_key:
+                validate_path_segment("", name="study_key")
+            for item in study_key:
+                validate_path_segment(item, name="study_key")
+        return None
+
+    if validate:
+        validate_path_segment(study_key, name="study_key")
+    return study_key if isinstance(study_key, str) else str(study_key)
 
 
 @contextmanager

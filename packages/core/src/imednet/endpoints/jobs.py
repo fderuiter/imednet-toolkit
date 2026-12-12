@@ -1,11 +1,16 @@
 """Endpoint for checking job status in a study."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, overload
 from urllib.parse import urlsplit
 
 import httpx
 
-from imednet.core.context import sdk_governance_context
+from imednet.core.context import (
+    _UNSET_ARG,
+    require_bound_argument,
+    resolve_study_key,
+    sdk_governance_context,
+)
 from imednet.core.endpoint.dispatch import execute_operation
 from imednet.core.endpoint.edc_mixin import EdcAsyncGetEndpoint, EdcSyncGetEndpoint
 from imednet.core.endpoint.operations.get import PathGetOperation
@@ -82,21 +87,43 @@ class JobsOperationDef:
     MODEL = JobStatus
 
     @execute_operation
-    def get(self, study_key: str | None, item_id: ItemId) -> PathGetOperation[JobStatus]:
+    def get(
+        self,
+        study_key: str | None = None,
+        item_id: ItemId = _UNSET_ARG,
+    ) -> PathGetOperation[JobStatus]:
         """Get a single Job by ID."""
-        self._require_item_id(item_id)  # type: ignore
-        self._validate_study_key(study_key)  # type: ignore
-        validate_path_segment(item_id, name="batch_id")
-        path = self._get_endpoint_path(study_key, item_id)  # type: ignore
+        bound_item_id = require_bound_argument(item_id, name="item_id", method="get")
+        self._require_item_id(bound_item_id)  # type: ignore
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        self._validate_study_key(resolved_study_key)  # type: ignore
+        validate_path_segment(bound_item_id, name="batch_id")
+        path = self._get_endpoint_path(resolved_study_key, bound_item_id)  # type: ignore
         return PathGetOperation[JobStatus](
             path=path,
             parse_func=self._parse_item,  # type: ignore
-            not_found_func=lambda: self._raise_not_found(study_key, item_id),  # type: ignore
+            not_found_func=lambda: self._raise_not_found(resolved_study_key, bound_item_id),  # type: ignore
         )
 
 
 class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ignore[misc]
     """Synchronous endpoint for managing Jobs."""
+
+    if TYPE_CHECKING:
+
+        @overload  # type: ignore[override]
+        def get(self, study_key: str | None, item_id: ItemId) -> JobStatus: ...
+
+        @overload
+        def get(self, *, item_id: ItemId) -> JobStatus: ...
+
+        def get(
+            self,
+            study_key: str | None = None,
+            item_id: ItemId = ...,
+        ) -> JobStatus:
+            """Retrieve job status by batch ID."""
+            ...
 
     def _fetch_result_url(self, url: str) -> Any:
         """Fetch a job resultUrl via same-origin client.get or hardened external HTTPS helper."""
@@ -127,10 +154,33 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         """Fetch a terminal Job ``resultUrl`` payload via the hardened endpoint helper."""
         return self._fetch_result_url(result_url)
 
+    @overload
     def poll(
         self,
-        study_key: str,
+        study_key: str | None,
         batch_id: str,
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    def poll(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    def poll(
+        self,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -140,18 +190,47 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         """Wait for a terminal Job, optionally inspecting its ``resultUrl`` when ``resolve_results`` is True."""
         from imednet.utils.job_poller import JobPoller
 
-        self._validate_study_key(study_key)
-        validate_path_segment(batch_id, name="batch_id")
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        self._validate_study_key(resolved_study_key)
+        validate_path_segment(bound_batch_id, name="batch_id")
         poller = JobPoller(self.get, fetch_result=self.fetch_result if resolve_results else None)
         with sdk_governance_context(self):
             if on_progress is None:
-                return poller.run(study_key, batch_id, interval, timeout)
-            return poller.run(study_key, batch_id, interval, timeout, on_progress=on_progress)
+                return poller.run(resolved_study_key, bound_batch_id, interval, timeout)
+            return poller.run(
+                resolved_study_key, bound_batch_id, interval, timeout, on_progress=on_progress
+            )
+
+    @overload
+    def poll_many(
+        self,
+        study_key: str | None,
+        batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    def poll_many(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
 
     def poll_many(
         self,
-        study_key: str,
-        batch_ids: list[str],
+        study_key: str | None = None,
+        batch_ids: list[str] = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -162,16 +241,18 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         """Collect terminal statuses and per-job failures, optionally resolving ``resultUrl`` payloads."""
         from imednet.utils.job_poller import JobPoller
 
-        self._validate_study_key(study_key)
-        for batch_id in batch_ids:
+        bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_many")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        self._validate_study_key(resolved_study_key)
+        for batch_id in bound_batch_ids:
             validate_path_segment(batch_id, name="batch_id")
         with sdk_governance_context(self):
             return JobPoller(
                 self.get,
                 fetch_result=self.fetch_result if resolve_results else None,
             ).poll_many(
-                study_key,
-                batch_ids,
+                resolved_study_key,
+                bound_batch_ids,
                 interval,
                 timeout,
                 on_progress=on_progress,
@@ -181,6 +262,22 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
 
 class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # type: ignore[misc]
     """Asynchronous endpoint for managing Jobs."""
+
+    if TYPE_CHECKING:
+
+        @overload  # type: ignore[override]
+        async def get(self, study_key: str | None, item_id: ItemId) -> JobStatus: ...
+
+        @overload
+        async def get(self, *, item_id: ItemId) -> JobStatus: ...
+
+        async def get(
+            self,
+            study_key: str | None = None,
+            item_id: ItemId = ...,
+        ) -> JobStatus:
+            """Asynchronously retrieve job status by batch ID."""
+            ...
 
     async def _fetch_result_url(self, url: str) -> Any:
         """Asynchronously fetch a job resultUrl via same-origin client.get or external HTTPS helper."""
@@ -211,10 +308,33 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         """Asynchronously fetch a terminal Job ``resultUrl`` payload via the hardened helper."""
         return await self._fetch_result_url(result_url)
 
+    @overload
     async def poll(
         self,
-        study_key: str,
+        study_key: str | None,
         batch_id: str,
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    async def poll(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    async def poll(
+        self,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -224,21 +344,50 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         """Wait asynchronously for a terminal Job, optionally inspecting ``resultUrl`` payloads."""
         from imednet.utils.job_poller import AsyncJobPoller
 
-        self._validate_study_key(study_key)
-        validate_path_segment(batch_id, name="batch_id")
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        self._validate_study_key(resolved_study_key)
+        validate_path_segment(bound_batch_id, name="batch_id")
         poller = AsyncJobPoller(
             self.get,
             fetch_result=self.fetch_result if resolve_results else None,
         )
         with sdk_governance_context(self):
             if on_progress is None:
-                return await poller.run(study_key, batch_id, interval, timeout)
-            return await poller.run(study_key, batch_id, interval, timeout, on_progress=on_progress)
+                return await poller.run(resolved_study_key, bound_batch_id, interval, timeout)
+            return await poller.run(
+                resolved_study_key, bound_batch_id, interval, timeout, on_progress=on_progress
+            )
+
+    @overload
+    async def poll_many(
+        self,
+        study_key: str | None,
+        batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    async def poll_many(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
 
     async def poll_many(
         self,
-        study_key: str,
-        batch_ids: list[str],
+        study_key: str | None = None,
+        batch_ids: list[str] = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -249,16 +398,18 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         """Collect async terminal statuses and failures, optionally resolving ``resultUrl`` payloads."""
         from imednet.utils.job_poller import AsyncJobPoller
 
-        self._validate_study_key(study_key)
-        for batch_id in batch_ids:
+        bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_many")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        self._validate_study_key(resolved_study_key)
+        for batch_id in bound_batch_ids:
             validate_path_segment(batch_id, name="batch_id")
         with sdk_governance_context(self):
             return await AsyncJobPoller(
                 self.get,
                 fetch_result=self.fetch_result if resolve_results else None,
             ).async_poll_many(
-                study_key,
-                batch_ids,
+                resolved_study_key,
+                bound_batch_ids,
                 interval,
                 timeout,
                 on_progress=on_progress,
