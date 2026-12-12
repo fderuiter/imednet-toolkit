@@ -18,7 +18,6 @@ from imednet.utils.security import (
 )
 
 from ..decorators import _redact_secrets
-from .export import sanitize_cli_diagnostic_text
 from .output import print_error
 
 MAX_DISPLAYED_RECORD_ERRORS = 10
@@ -47,6 +46,8 @@ def format_cli_diagnostic_text(
 ) -> str:
     """Return secret-redacted and PHI-sanitized diagnostic text for CLI stderr output."""
     if sdk is not None or not mask_phi:
+        from .export import sanitize_cli_diagnostic_text
+
         return sanitize_cli_diagnostic_text(
             text,
             study_key=study_key,
