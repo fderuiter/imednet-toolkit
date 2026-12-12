@@ -34,7 +34,7 @@ def test_jobs_endpoint_has_no_list_method(dummy_client):
 
 
 def test_poll_and_poll_many_do_not_fetch_result_url(dummy_client, response_factory):
-    """JobsEndpoint.poll and poll_many return six-field JobStatus without polling resultUrl."""
+    """JobsEndpoint.poll and poll_many return six-field JobStatus without polling resultUrl when resolve_results=False."""
     ep = jobs.JobsEndpoint(dummy_client)
     dummy_client.get.return_value = response_factory(
         {
@@ -48,14 +48,14 @@ def test_poll_and_poll_many_do_not_fetch_result_url(dummy_client, response_facto
         }
     )
 
-    res = ep.poll("S1", "B1", interval=0.01, timeout=1.0)
+    res = ep.poll("S1", "B1", interval=0.01, timeout=1.0, resolve_results=False)
     assert res.state == "COMPLETED"
     assert res.total_records is None
     assert res.failed_records is None
     dummy_client.get.assert_called_once_with("/api/v1/edc/studies/S1/jobs/B1")
 
     dummy_client.get.reset_mock()
-    summary = ep.poll_many("S1", ["B1"], interval=0.01, timeout=1.0)
+    summary = ep.poll_many("S1", ["B1"], interval=0.01, timeout=1.0, resolve_results=False)
     assert summary.all_successful is True
     assert summary.any_failed is False
     dummy_client.get.assert_called_once_with("/api/v1/edc/studies/S1/jobs/B1")
@@ -123,9 +123,11 @@ def test_poll_and_poll_many_resolve_results_fetches_result_url_and_raises_on_fai
         )
     )
     try:
-        # Default resolve_results=False skips resultUrl
-        default_status = sdk.poll_job("S1", "B-REC-FAIL", interval=0, timeout=2.0)
-        assert default_status.state == "COMPLETED"
+        # Explicit resolve_results=False skips resultUrl
+        skipped_status = sdk.poll_job(
+            "S1", "B-REC-FAIL", interval=0, timeout=2.0, resolve_results=False
+        )
+        assert skipped_status.state == "COMPLETED"
         assert result_hits == []
 
         # resolve_results=True succeeds when all records pass

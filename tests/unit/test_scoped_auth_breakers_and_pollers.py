@@ -117,9 +117,11 @@ def test_sync_poll_job_strips_credentials_on_cross_origin_s3_result_url(
         base_url=EDC_BASE_URL,
         transport=httpx.MockTransport(handler),
     ) as sdk:
-        # Default SDK polling does not fetch unbacked resultUrl
-        default_status = sdk.poll_job("STUDY1", "BATCH-1", interval=0, timeout=5)
-        assert default_status.results is None
+        # Explicit resolve_results=False skips unbacked resultUrl
+        skipped_status = sdk.poll_job(
+            "STUDY1", "BATCH-1", interval=0, timeout=5, resolve_results=False
+        )
+        assert skipped_status.results is None
         assert captured_s3_headers == []
 
         # Explicit opt-in via JobPoller(..., fetch_result=sdk.jobs.fetch_result) strips credentials
@@ -181,10 +183,12 @@ async def test_async_poll_job_strips_credentials_on_cross_origin_s3_result_url(
         base_url=EDC_BASE_URL,
         transport=httpx.MockTransport(handler),
     ) as sdk:
-        # Default async SDK polling does not fetch unbacked resultUrl
-        default_summary = await sdk.poll_jobs("STUDY1", ["BATCH-1"], interval=0, timeout=5)
-        assert default_summary.all_successful is True
-        assert default_summary.results["BATCH-1"].results is None
+        # Explicit resolve_results=False skips unbacked resultUrl
+        skipped_summary = await sdk.poll_jobs(
+            "STUDY1", ["BATCH-1"], interval=0, timeout=5, resolve_results=False
+        )
+        assert skipped_summary.all_successful is True
+        assert skipped_summary.results["BATCH-1"].results is None
         assert captured_s3_headers == []
 
         # Explicit opt-in via AsyncJobPoller(..., fetch_result=sdk.jobs.fetch_result) strips auth
