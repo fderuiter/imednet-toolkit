@@ -41,6 +41,14 @@ imednet.errors.export module
    :members:
    :show-inheritance:
 
+imednet.errors.hints module
+---------------------------
+
+.. automodule:: imednet.errors.hints
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.errors.network module
 -----------------------------
 

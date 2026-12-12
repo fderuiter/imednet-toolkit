@@ -33,6 +33,14 @@ imednet.cli.utils.context module
    :members:
    :show-inheritance:
 
+imednet.cli.utils.diagnostics module
+------------------------------------
+
+.. automodule:: imednet.cli.utils.diagnostics
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.cli.utils.export module
 -------------------------------
 
