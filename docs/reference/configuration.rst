@@ -48,6 +48,9 @@ Environment Variables
    * - IMEDNET_TIMEOUT
      - HTTP request timeout in seconds for synchronous and asynchronous SDK clients.
      - ``30.0``
+   * - IMEDNET_RESULT_RESOLUTION_POLICY
+     - Policy governing automatic terminal ``resultUrl`` verification during job polling (``always``, ``if_result_url``, or ``never``).
+     - ``if_result_url``
    * - IMEDNET_STRICT_MODE
      - Enable strict SDK response-drift validation when parsing API payloads and untyped primitives.
      - ``false``

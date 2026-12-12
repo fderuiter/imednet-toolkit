@@ -35,11 +35,9 @@ from imednet.utils.job_poller import (
     JobPollSummary,
     JobProgressHandler,
     JobTimeoutError,
-    format_record_error_line,
 )
 from imednet.utils.security import (
     SensitivityRegistry,
-    build_study_sensitivity_registry,
     sanitize_diagnostic_payload,
     sanitize_diagnostic_text,
 )
@@ -60,6 +58,16 @@ from imednet.validation.cache import BaseSchemaCache, SchemaCache, ValidationSch
 from ..decorators import _redact_secrets
 from .args import add_output_format, add_simulation_arg, resolve_output_format
 from .context import fetching_status
+from .diagnostics import (
+    MAX_DISPLAYED_RECORD_ERRORS,  # noqa: F401
+    emit_cli_error,
+    emit_cli_record_errors,
+    emit_cli_validation_warnings,
+    format_bounded_record_error_lines,  # noqa: F401
+)
+from .diagnostics import (
+    resolve_cli_study_registry as _resolve_cli_study_registry,
+)
 from .output import display_list, emit_json, format_job_progress, print_error
 from .terminal import is_json_output_mode, is_non_interactive, is_tty, supports_live_status
 
@@ -138,14 +146,14 @@ def add_write_common_args(
         "--resolve-results",
         dest="resolve_results",
         action="store_true",
-        default=True,
-        help="Fetch external resultUrl payloads when --wait is enabled (default).",
+        default=None,
+        help="Force fetching external resultUrl payloads when --wait is enabled (overrides policy).",
     )
     parser.add_argument(
         "--no-resolve-results",
         dest="resolve_results",
         action="store_false",
-        help="Skip fetching external resultUrl payloads when --wait is enabled.",
+        help="Skip fetching external resultUrl payloads when --wait is enabled (overrides policy).",
     )
     add_output_format(parser)
     add_simulation_arg(parser)
@@ -969,48 +977,6 @@ def _plain_job_state(state: Any) -> str | None:
     return str(raw_val)
 
 
-MAX_DISPLAYED_RECORD_ERRORS = 10
-
-
-def _resolve_cli_study_registry(study_key: str | None) -> SensitivityRegistry | None:
-    """Build a study-scoped SensitivityRegistry including configured custom PHI fields."""
-    if not study_key or not str(study_key).strip():
-        return None
-    try:
-        from .export import resolve_cli_phi_fields
-
-        phi_fields = resolve_cli_phi_fields(str(study_key).strip())
-        return build_study_sensitivity_registry(phi_fields)
-    except Exception:
-        return None
-
-
-def format_bounded_record_error_lines(
-    record_errors: Sequence[Any],
-    *,
-    study_key: str | None = None,
-    max_lines: int = MAX_DISPLAYED_RECORD_ERRORS,
-    registry: SensitivityRegistry | None = None,
-) -> list[str]:
-    """Format PHI-sanitized per-record error items bounded to ``max_lines`` plus overflow count."""
-    if not record_errors:
-        return []
-    reg = registry if registry is not None else _resolve_cli_study_registry(study_key)
-    formatted: list[str] = []
-    for idx, raw_item in enumerate(record_errors, start=1):
-        if raw_item is None:
-            continue
-        formatted.append(
-            _redact_secrets(f"  - {format_record_error_line(raw_item, index=idx, registry=reg)}")
-        )
-
-    bounded = formatted[:max_lines]
-    remaining = len(formatted) - len(bounded)
-    if remaining > 0:
-        bounded.append(f"  ... and {remaining} more record error(s) omitted.")
-    return bounded
-
-
 def _format_summary_failure_message(summary: BatchSubmissionSummary) -> str:
     reg = _resolve_cli_study_registry(summary.study_key)
     details: list[str] = []
@@ -1130,20 +1096,15 @@ def _format_cli_write_exception(
 
 
 def _render_validation_warnings(summary: BatchSubmissionSummary) -> None:
-    """Print deduplicated, PHI-sanitized validation warnings in text output mode."""
+    """Emit deduplicated, PHI-sanitized validation warnings to ``stderr``."""
     report = summary.validation_report
     if report is None or not report.warnings:
         return
-    reg = _resolve_cli_study_registry(summary.study_key)
-    seen: set[tuple[str | None, str]] = set()
-    for warn in report.warnings:
-        safe_msg = _redact_secrets(sanitize_diagnostic_text(warn.message, registry=reg))
-        key = (warn.rule_id, safe_msg)
-        if key in seen:
-            continue
-        seen.add(key)
-        prefix = f"Warning [{warn.rule_id}]: " if warn.rule_id else "Warning: "
-        print(f"{prefix}{safe_msg}")
+    emit_cli_validation_warnings(
+        report.warnings,
+        study_key=summary.study_key,
+        registry=_resolve_cli_study_registry(summary.study_key),
+    )
 
 
 def render_write_summary(
@@ -1155,13 +1116,12 @@ def render_write_summary(
     """Render a :class:`BatchSubmissionSummary` and exit 1 when validation or jobs fail."""
     resolved_format = resolve_output_format(output_format)
     if summary.validation_report is not None and not summary.validation_report.is_valid:
-        reg = _resolve_cli_study_registry(summary.study_key)
         if resolved_format == "json":
             emit_json([_summary_to_json_item(summary)], resource, status="failed")
-        print_error(
-            _redact_secrets(
-                sanitize_diagnostic_text(summary.validation_report.format_summary(), registry=reg)
-            )
+        emit_cli_error(
+            summary.validation_report.format_summary(),
+            study_key=summary.study_key,
+            registry=_resolve_cli_study_registry(summary.study_key),
         )
         if resolved_format != "json":
             _render_validation_warnings(summary)
@@ -1174,11 +1134,11 @@ def render_write_summary(
             _render_committed_jobs_table(summary, resource=resource)
         print_error(f"Error: {_format_summary_failure_message(summary)}")
         if resolved_format != "json":
-            for rec_line in format_bounded_record_error_lines(
+            emit_cli_record_errors(
                 summary.record_errors,
                 study_key=summary.study_key,
-            ):
-                print_error(rec_line)
+                registry=_resolve_cli_study_registry(summary.study_key),
+            )
         sys.exit(1)
 
     if resolved_format == "json":
@@ -1223,6 +1183,13 @@ def _extract_failure_summary(
     total_records: int = 0,
 ) -> BatchSubmissionSummary | None:
     """Extract or synthesize a partial :class:`BatchSubmissionSummary` from ``exc`` if present."""
+    recovery = getattr(exc, "recovery", None)
+    recovery_summary = getattr(recovery, "partial_summary", None)
+    if isinstance(recovery_summary, BatchSubmissionSummary):
+        if skipped_count and not recovery_summary.skipped_count:
+            recovery_summary.skipped_count = skipped_count
+        return recovery_summary
+
     for attr in ("batch_summary", "partial_summary"):
         attached = getattr(exc, attr, None)
         if isinstance(attached, BatchSubmissionSummary):
@@ -1285,16 +1252,15 @@ def execute_cli_write(
         if partial is not None and (
             partial.validation_report is not None and not partial.validation_report.is_valid
         ):
-            reg = _resolve_cli_study_registry(partial.study_key)
             if resolved_format == "json":
                 emit_json([_summary_to_json_item(partial)], resource, status="failed")
-            print_error(
-                _redact_secrets(
-                    sanitize_diagnostic_text(
-                        partial.validation_report.format_summary(), registry=reg
-                    )
-                )
+            emit_cli_error(
+                partial.validation_report.format_summary(),
+                study_key=partial.study_key,
+                registry=_resolve_cli_study_registry(partial.study_key),
             )
+            if resolved_format != "json":
+                _render_validation_warnings(partial)
             sys.exit(1)
 
         if partial is not None and (partial.jobs or partial.unsubmitted_chunks):
@@ -1305,11 +1271,11 @@ def execute_cli_write(
             full_line, _ = _format_cli_write_exception(exc, partial=partial)
             print_error(full_line)
             if resolved_format != "json":
-                for rec_line in format_bounded_record_error_lines(
+                emit_cli_record_errors(
                     partial.record_errors,
                     study_key=partial.study_key,
-                ):
-                    print_error(rec_line)
+                    registry=_resolve_cli_study_registry(partial.study_key),
+                )
             sys.exit(1)
 
         if isinstance(exc, PathTraversalValidationError):
@@ -1396,11 +1362,11 @@ def exit_cli_write_error(
     print_error(full_line)
     resolved_out_fmt = resolve_output_format(output_format)
     if resolved_out_fmt != "json" and partial is not None and partial.record_errors:
-        for rec_line in format_bounded_record_error_lines(
+        emit_cli_record_errors(
             partial.record_errors,
             study_key=partial.study_key,
-        ):
-            print_error(rec_line)
+            registry=_resolve_cli_study_registry(partial.study_key),
+        )
     if (
         resolved_out_fmt == "json"
         and partial is not None
