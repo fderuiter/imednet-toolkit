@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -79,8 +80,8 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "-o",
         "--output",
         help=(
-            "Deprecated: save records to a file (json, csv, or a .json/.csv path); "
-            "prefer --format json or 'imednet export'."
+            "Deprecated: save records to a file (format tokens 'json'/'csv' or a .json/.csv path); "
+            "prefer --format json/csv for stdout or 'imednet export' for file exports."
         ),
     )
     list_parser.add_argument(
@@ -127,7 +128,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         output: str | None = None,
         output_format: str | None = None,
         record_filter: list[str] | None = None,
-        record_data_filter: str | None = None,
+        record_data_filter: str | Sequence[str] | None = None,
         sort: str | None = None,
         limit: int | None = None,
         fetch_all: bool = False,
@@ -255,7 +256,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             "--file",
             dest="input_file",
             default=None,
-            help="Path to JSON or CSV file of record payloads ('-' for stdin JSON or CSV).",
+            help=(
+                "Path to JSON or CSV file of record payloads ('-' for stdin JSON or CSV). "
+                "Prefer --file over -f."
+            ),
         )
         target_parser.add_argument(
             "--json",

@@ -11,6 +11,7 @@ from .args import (
     add_mask_phi_arg,
     add_no_interactive,
     add_output_format,
+    add_record_data_filter_arg,
     add_simulation_arg,
     add_study_key_args,
     parse_filter_args,
@@ -20,6 +21,7 @@ from .args import (
     resolve_hybrid_study_and_key,
     resolve_output_format,
     resolve_study_key,
+    warn_deprecated_output_format_token,
 )
 from .output import (
     _HC_STATUS_COLOR_MAP,
@@ -89,6 +91,7 @@ __all__ = [
     "add_mask_phi_arg",
     "add_no_interactive",
     "add_output_format",
+    "add_record_data_filter_arg",
     "add_simulation_arg",
     "add_study_key_args",
     "clear_line",
@@ -123,6 +126,7 @@ __all__ = [
     "supports_fullscreen_ui",
     "supports_interactive_stdin",
     "supports_live_status",
+    "warn_deprecated_output_format_token",
     "write_stdout",
 ]
 

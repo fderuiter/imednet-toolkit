@@ -66,7 +66,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "--file",
         dest="input_file",
         default=None,
-        help="Path to CSV or JSON file of subject registration requests ('-' for stdin JSON or CSV).",
+        help=(
+            "Path to CSV or JSON file of subject registration requests ('-' for stdin JSON or CSV). "
+            "Prefer --file over -f."
+        ),
     )
     register_parser.add_argument(
         "--json",
