@@ -819,9 +819,10 @@ def test_verify_wheel_spi_compatibility_resolves_head_and_rejects_incompatible_b
         version=head_core_ver,
         requires_dist=[f"imednet>={head_core_ver},{head_upper}"],
         module_source=(
+            "import imednet.spi as spi\n"
             "from imednet.spi import async_export\n"
             "from imednet.spi.sinks import ExportSink\n"
-            "NAMES = (async_export.__name__, ExportSink.__name__)\n"
+            "NAMES = (async_export.__name__, spi.async_export.__name__, ExportSink.__name__)\n"
         ),
     )
     vpc.verify_wheel_spi_compatibility(
@@ -840,6 +841,85 @@ def test_verify_wheel_spi_compatibility_resolves_head_and_rejects_incompatible_b
         vpc.verify_wheel_spi_compatibility(
             bad_sub_attr_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT
         )
+
+    # Nonexistent SPI submodules and non-module ImportFrom targets must be rejected
+    invalid_spi_import_cases = [
+        (
+            "missing_submodule",
+            "from imednet.spi.nonexistent import MissingSymbol\n",
+            "missing module 'imednet.spi.nonexistent'",
+        ),
+        (
+            "missing_submodule_star",
+            "from imednet.spi.nonexistent import *\n",
+            "missing module 'imednet.spi.nonexistent'",
+        ),
+        (
+            "missing_nested_submodule",
+            "from imednet.spi.facade.also_missing import MissingSymbol\n",
+            "missing module 'imednet.spi.facade.also_missing'",
+        ),
+        (
+            "non_module_symbol_import_from_sinks",
+            "from imednet.spi.sinks.ExportSink import Something\n",
+            "missing module 'imednet.spi.sinks.ExportSink'",
+        ),
+        (
+            "non_module_symbol_import_from_spi",
+            "from imednet.spi.ExportSink import X\n",
+            "missing module 'imednet.spi.ExportSink'",
+        ),
+    ]
+    for case_name, bad_source, expected_match in invalid_spi_import_cases:
+        bad_case_dir = tmp_path / case_name
+        bad_case_dir.mkdir()
+        _write_spi_extension_wheel(
+            bad_case_dir / f"imednet_workflows-{head_core_ver}-py3-none-any.whl",
+            version=head_core_ver,
+            requires_dist=[f"imednet>={head_core_ver},{head_upper}"],
+            module_source=bad_source,
+        )
+        with pytest.raises(vpc.ConsumptionValidationError, match=expected_match):
+            vpc.verify_wheel_spi_compatibility(
+                bad_case_dir, packages_dir=vpc.PACKAGES_DIR, repo_root=vpc.ROOT
+            )
+
+    # Parent-symbol fallback requires allow_parent_symbol_fallback=True AND symbol in parent exports
+    fallback_resolver = vpc.build_spi_export_resolver(
+        {
+            "imednet.spi": "class SomeClass:\n    pass\n",
+        }
+    )
+    assert (
+        vpc._check_spi_reference(
+            "ext.py",
+            "imednet.spi.SomeClass",
+            "__name__",
+            fallback_resolver,
+            allow_parent_symbol_fallback=True,
+        )
+        is None
+    )
+    assert (
+        vpc._check_spi_reference(
+            "ext.py",
+            "imednet.spi.SomeClass",
+            "__name__",
+            fallback_resolver,
+            allow_parent_symbol_fallback=False,
+        )
+        == "ext.py: missing module 'imednet.spi.SomeClass'"
+    )
+    assert (
+        vpc._check_spi_reference(
+            "ext.py",
+            "imednet.spi.MissingClass",
+            "__name__",
+            fallback_resolver,
+            allow_parent_symbol_fallback=True,
+        )
+        == "ext.py: missing module 'imednet.spi.MissingClass'"
+    )
 
     # Standalone extension release when core does NOT co-release requires git tag imednet-v{lower_bound}
     untagged_dir = tmp_path / "untagged_core"

@@ -1380,7 +1380,11 @@ def test_cli_from_odm_archive_masks_phi_by_default_and_honors_no_mask_phi(
     capsys.readouterr()
     app(["datadict", "from-odm", str(odm_file), "--no-mask-phi", "-o", str(meta_nomask)])
     capsys.readouterr()
-    assert meta_default.read_text(encoding="utf-8") == meta_nomask.read_text(encoding="utf-8")
+    meta_default_payload = json.loads(meta_default.read_text(encoding="utf-8"))
+    meta_nomask_payload = json.loads(meta_nomask.read_text(encoding="utf-8"))
+    assert meta_default_payload["metadata"].pop("generatedAt")
+    assert meta_nomask_payload["metadata"].pop("generatedAt")
+    assert meta_default_payload == meta_nomask_payload
 
 
 def test_cli_validate_collects_all_redcap_errors_in_one_pass(
