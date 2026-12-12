@@ -4049,11 +4049,13 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                             const bttR = btt && getComputedStyle(btt).display !== 'none'
                                                 ? btt.getBoundingClientRect()
                                                 : null;
+                                            const isBtt = !!el.closest('a.back-to-top');
 
                                             const completelyUnderMh = !!(
                                                 mhR && r.bottom <= mhR.bottom + 0.5 && r.top < mhR.bottom
                                             );
                                             const completelyUnderBtt = !!(
+                                                !isBtt &&
                                                 bttR &&
                                                 r.left >= bttR.left - 0.5 &&
                                                 r.right <= bttR.right + 0.5 &&
@@ -4076,7 +4078,7 @@ def test_built_html_wcag_and_diagrams_in_chromium(tmp_path: Path) -> None:
                                                         if (
                                                             hit &&
                                                             !hit.closest('header.mobile-header') &&
-                                                            !hit.closest('a.back-to-top')
+                                                            (isBtt || !hit.closest('a.back-to-top'))
                                                         ) {
                                                             anyUncoveredPoint = true;
                                                         }
