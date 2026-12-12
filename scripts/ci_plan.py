@@ -31,6 +31,14 @@ _DOCS_IMPACTING_FILES = frozenset(
 _SHARED_TEST_PREFIXES = ("tests/fixtures/", "tests/utils/", "tests/typing/")
 _SHARED_TEST_FILES = frozenset({"tests/__init__.py", "tests/conftest.py"})
 
+WORKSPACE_CONTRACT_TESTS: tuple[str, ...] = (
+    "tests/unit/architecture/test_architecture.py",
+    "tests/unit/test_pyproject_metadata.py",
+    "tests/unit/test_workspace_dependency_ranges.py",
+    "tests/unit/test_workspace_pep561_contracts.py",
+)
+_WORKSPACE_CONTRACT_TEST_SET: frozenset[str] = frozenset(WORKSPACE_CONTRACT_TESTS)
+
 PACKAGE_COVERAGE_TARGETS: dict[str, str] = {
     "core": "imednet",
     "plugins-workflows": "imednet_workflows",
@@ -119,6 +127,21 @@ def is_live_test_path(file_path: str) -> bool:
     """Return True when a path lies inside tests/live/."""
     normalized = _normalize_path(file_path)
     return normalized == "tests/live" or normalized.startswith("tests/live/")
+
+
+def is_workspace_contract_test(file_path: str) -> bool:
+    """Return True when a path belongs to the shared workspace contract test suite."""
+    normalized = _normalize_path(file_path)
+    return normalized in _WORKSPACE_CONTRACT_TEST_SET
+
+
+def select_workspace_contract_tests(
+    *,
+    repo_root: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Return the canonical sorted list of existing shared workspace contract test files."""
+    root = _resolve_repo_root(repo_root)
+    return sorted(path for path in WORKSPACE_CONTRACT_TESTS if (root / path).is_file())
 
 
 def parse_dependency_name(dep_str: str) -> str:
@@ -486,6 +509,9 @@ def select_package_tests(
     selected: list[str] = []
 
     for rel_path in discover_non_live_test_files(root):
+        if is_workspace_contract_test(rel_path):
+            continue
+
         local_pkg: str | None = None
         if rel_path.startswith("packages/"):
             parts = rel_path.split("/")
@@ -662,7 +688,13 @@ def plan_ci_impact(
 
     def fallback(*, run_docs: bool = True) -> dict[str, Any]:
         all_pkgs = list(packages.keys())
-        return {"test": all_pkgs, "build": list(all_pkgs), "quality": True, "docs": run_docs}
+        return {
+            "test": all_pkgs,
+            "build": list(all_pkgs),
+            "quality": True,
+            "docs": run_docs,
+            "contracts": True,
+        }
 
     if not cleaned_files:
         return fallback(run_docs=True)
@@ -671,7 +703,13 @@ def plan_ci_impact(
     run_docs = any(is_docs_impacting_path(path) for path in cleaned_files)
 
     if all(is_ignored_path(path) for path in cleaned_files):
-        return {"test": [], "build": [], "quality": run_quality, "docs": run_docs}
+        return {
+            "test": [],
+            "build": [],
+            "quality": run_quality,
+            "docs": run_docs,
+            "contracts": False,
+        }
 
     root = _resolve_repo_root(repo_root)
     name_to_dir = {
@@ -680,6 +718,7 @@ def plan_ci_impact(
     conftest_cache: dict[Path, dict[str, set[str]]] = {}
     build_impacted: set[str] = set()
     test_only_impacted: set[str] = set()
+    contracts_impacted = False
 
     for file_path in cleaned_files:
         normalized = _normalize_path(file_path)
@@ -700,6 +739,9 @@ def plan_ci_impact(
         if normalized.startswith("tests/"):
             if is_live_test_path(normalized):
                 continue
+            if is_workspace_contract_test(normalized):
+                contracts_impacted = True
+                continue
             owners = _owners_for_top_level_test_ast(
                 normalized,
                 packages,
@@ -717,7 +759,14 @@ def plan_ci_impact(
     test_impacted = expanded_build_tests.union(test_only_impacted)
     ordered_build = [pkg for pkg in packages if pkg in build_impacted]
     ordered_test = [pkg for pkg in packages if pkg in test_impacted]
-    return {"build": ordered_build, "test": ordered_test, "quality": run_quality, "docs": run_docs}
+    run_contracts = bool(ordered_test or ordered_build or contracts_impacted)
+    return {
+        "build": ordered_build,
+        "test": ordered_test,
+        "quality": run_quality,
+        "docs": run_docs,
+        "contracts": run_contracts,
+    }
 
 
 def plan_release_test_packages(
@@ -794,6 +843,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print JSON with coverage argument (--cov=<module>) and sorted test paths for PACKAGE.",
     )
     mode.add_argument(
+        "--select-contracts",
+        action="store_true",
+        help="Print JSON with sorted shared workspace contract test paths.",
+    )
+    mode.add_argument(
         "--release-test-packages",
         metavar="PACKAGES_JSON",
         default=None,
@@ -806,6 +860,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for CI impact planning, test selection, and release test planning."""
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     root = _resolve_repo_root(args.repo_root)
+
+    if args.select_contracts:
+        print(json.dumps({"tests": select_workspace_contract_tests(repo_root=root)}))
+        return 0
 
     if args.select_tests is not None:
         package = args.select_tests.strip()

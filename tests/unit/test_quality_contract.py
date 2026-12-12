@@ -22,6 +22,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "test-core",
         "core-coverage",
         "test-plugins",
+        "workspace-contracts",
         "test-core-supported-python",
         "test-supported-python",
         "build",
@@ -34,6 +35,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "quality",
         "build",
         "test",
+        "workspace-contracts",
         "validate-package-consumption",
         "deep-fuzzing",
         "docs",
@@ -43,6 +45,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "build",
         "verify-quality",
         "verify-test",
+        "verify-contracts",
         "verify-consumption",
     ),
     "copilot-setup-steps.yml": ("copilot-setup-steps",),
@@ -77,6 +80,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "test-core": 15,
         "core-coverage": 5,
         "test-plugins": 20,
+        "workspace-contracts": 15,
         "build": 10,
         "test-core-supported-python": 30,
         "test-supported-python": 25,
@@ -91,6 +95,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "quality": 15,
         "build": 10,
         "test": 35,
+        "workspace-contracts": 15,
         "validate-package-consumption": 15,
         "scorecard": 15,
         "deep-fuzzing": 45,
@@ -112,6 +117,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "build": 15,
         "verify-quality": 20,
         "verify-test": 35,
+        "verify-contracts": 15,
         "verify-consumption": 20,
         "verify": 5,
         "publish": 15,
@@ -547,6 +553,7 @@ def _assert_guardrail_contract(
         "test-core",
         "core-coverage",
         "test-plugins",
+        "workspace-contracts",
         "test-core-supported-python",
         "test-supported-python",
         "build",
@@ -1940,7 +1947,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 36
+    assert total_jobs == 39
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2004,7 +2011,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 25
+    assert setup_job_count == 28
 
     # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
     ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]
@@ -2265,7 +2272,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
 
     gate_script = pipeline["jobs"]["ci-gate"]["steps"][0]["run"]
     for gate_env, needs_payload, expected_rc in (
-        # Docs-only PR: skips tests, build, and supported-python -> passes
+        # Docs-only PR: skips tests, contracts, build, and supported-python -> passes
         (
             {
                 "EVENT_NAME": "pull_request",
@@ -2274,6 +2281,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "PLUGIN_MATRIX": "[]",
                 "BUILD_MATRIX": "[]",
                 "RUN_QUALITY": "false",
+                "RUN_CONTRACTS": "false",
                 "RUN_SUPPORTED_PYTHON": "false",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
@@ -2282,14 +2290,15 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
-            '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
+            '"build":{"result":"skipped"},'
             '"test-core-supported-python":{"result":"skipped"},'
             '"test-supported-python":{"result":"skipped"},'
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
         ),
-        # Test-only PR: runs 3.12 tests + quality, skips build & supported-python -> passes
+        # Test-only PR: runs 3.12 tests + workspace-contracts + quality -> passes
         (
             {
                 "EVENT_NAME": "pull_request",
@@ -2298,6 +2307,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "PLUGIN_MATRIX": "[]",
                 "BUILD_MATRIX": "[]",
                 "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
                 "RUN_SUPPORTED_PYTHON": "false",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
@@ -2306,14 +2316,41 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
-            '"test-plugins":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
+            '"build":{"result":"skipped"},'
             '"test-core-supported-python":{"result":"skipped"},'
             '"test-supported-python":{"result":"skipped"},'
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
             0,
         ),
-        # Package change PR: supported-python succeeds -> passes
+        # Workspace-contract-only PR: skips package matrices but requires workspace-contracts -> passes
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
+            '"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
+            0,
+        ),
+        # Package change PR: supported-python + workspace-contracts succeed -> passes
         (
             {
                 "EVENT_NAME": "pull_request",
@@ -2322,6 +2359,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "PLUGIN_MATRIX": '["providers-airflow"]',
                 "BUILD_MATRIX": '["providers-airflow"]',
                 "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
@@ -2330,12 +2368,34 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
-            '"test-plugins":{"result":"success"},"build":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"build":{"result":"success"},'
             '"test-core-supported-python":{"result":"skipped"},'
             '"test-supported-python":{"result":"success"},'
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
             0,
+        ),
+        # Package change PR: workspace-contracts unexpectedly skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": '["providers-airflow"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["providers-airflow"]',
+                "BUILD_MATRIX": '["providers-airflow"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"skipped"},'
+            '"build":{"result":"success"},"test-supported-python":{"result":"success"}}',
+            1,
         ),
         # Package change PR: supported-python fails -> blocks
         (
@@ -2405,6 +2465,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "PLUGIN_MATRIX": "[]",
                 "BUILD_MATRIX": '["core"]',
                 "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "true",
                 "RUN_INTEGRATION": "false",
@@ -2413,7 +2474,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
-            '"test-plugins":{"result":"skipped"},"build":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
+            '"build":{"result":"success"},'
             '"test-core-supported-python":{"result":"success"},'
             '"test-supported-python":{"result":"skipped"},'
             '"validate-package-consumption":{"result":"success"},'
@@ -2524,7 +2586,13 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
     assert "core" in core_readme_plan["test"]
 
     changelog_plan = plan_ci_impact(["packages/core/CHANGELOG.md"], workspace_packages)
-    assert changelog_plan == {"build": [], "test": [], "quality": False, "docs": False}
+    assert changelog_plan == {
+        "build": [],
+        "test": [],
+        "quality": False,
+        "docs": False,
+        "contracts": False,
+    }
 
     assert BUILD_CONSTRAINTS_PATH == ROOT / "build-constraints.txt"
     assert BUILD_CONSTRAINTS_PATH.read_text(encoding="utf-8").strip() == "hatchling==1.33.0"

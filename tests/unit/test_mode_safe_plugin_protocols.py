@@ -1,8 +1,7 @@
-"""Unit tests for mode-safe plugin protocols, bound sink helpers, and PEP 561 markers."""
+"""Unit tests for mode-safe plugin protocols and bound sink helpers."""
 
 from __future__ import annotations
 
-import tomllib
 import warnings
 from importlib.metadata import EntryPoint
 from importlib.metadata import entry_points as real_entry_points
@@ -716,24 +715,6 @@ def test_workflows_top_level_exports_and_sdk_auth_and_study_context_self() -> No
         assert injected_sdk.auth is None
     finally:
         injected_sdk.close()
-
-
-def test_all_five_packages_ship_pep561_py_typed_and_typed_classifier() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    expected_packages = [
-        ("core", "imednet"),
-        ("plugins-workflows", "imednet_workflows"),
-        ("plugins-sinks", "imednet_sinks"),
-        ("plugins-tui", "imednet_tui"),
-        ("providers-airflow", "apache_airflow_providers_imednet"),
-    ]
-    for dist_dir, pkg_name in expected_packages:
-        pkg_root = repo_root / "packages" / dist_dir
-        py_typed = pkg_root / "src" / pkg_name / "py.typed"
-        assert py_typed.is_file(), f"Missing PEP 561 marker: {py_typed}"
-        pyproject_data = tomllib.loads((pkg_root / "pyproject.toml").read_text(encoding="utf-8"))
-        classifiers = pyproject_data["project"].get("classifiers", [])
-        assert "Typing :: Typed" in classifiers, f"Missing Typing :: Typed in {dist_dir}"
 
 
 def test_sink_config_factories_expose_max_buffered_records() -> None:

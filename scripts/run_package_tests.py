@@ -12,9 +12,17 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 try:
-    from scripts.ci_plan import PACKAGE_COVERAGE_TARGETS, select_package_tests
+    from scripts.ci_plan import (
+        PACKAGE_COVERAGE_TARGETS,
+        select_package_tests,
+        select_workspace_contract_tests,
+    )
 except ModuleNotFoundError:
-    from ci_plan import PACKAGE_COVERAGE_TARGETS, select_package_tests  # type: ignore[no-redef]
+    from ci_plan import (  # type: ignore[no-redef]
+        PACKAGE_COVERAGE_TARGETS,
+        select_package_tests,
+        select_workspace_contract_tests,
+    )
 
 CommandRunner = Callable[[Sequence[str], Path, Mapping[str, str]], int]
 
@@ -83,6 +91,27 @@ def build_pytest_command(
     ]
 
 
+def build_workspace_contracts_pytest_command(
+    *,
+    cwd: Path,
+    selected_tests: Sequence[str] | None = None,
+) -> list[str]:
+    """Build the canonical pytest command for shared workspace contract tests."""
+    tests = (
+        list(selected_tests)
+        if selected_tests is not None
+        else select_workspace_contract_tests(repo_root=cwd)
+    )
+    return [
+        *resolve_pytest_command(cwd),
+        "-q",
+        "-m",
+        "not live",
+        "--ignore=tests/live/",
+        *tests,
+    ]
+
+
 def _default_runner(cmd: Sequence[str], cwd: Path, env: Mapping[str, str]) -> int:
     completed = subprocess.run(list(cmd), cwd=cwd, env=dict(env), check=False)
     return int(completed.returncode)
@@ -104,7 +133,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Run per-package coverage checks sequentially for all workspace packages.",
+        help=(
+            "Run per-package coverage checks sequentially for all workspace packages "
+            "followed by shared workspace contract tests."
+        ),
+    )
+    parser.add_argument(
+        "--contracts",
+        action="store_true",
+        help="Run the shared workspace contract test suite once without per-package coverage.",
     )
     parser.add_argument(
         "--wheel-dir",
@@ -151,16 +188,24 @@ def main(
     env = dict(os.environ if base_env is None else base_env)
     execute = runner or _default_runner
 
-    if args.all:
+    if args.all and args.contracts:
+        print(
+            "Cannot combine --all with --contracts.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.all or args.contracts:
+        flag = "--all" if args.all else "--contracts"
         if args.package is not None:
             print(
-                "Cannot combine --all with a specific package argument.",
+                f"Cannot combine {flag} with a specific package argument.",
                 file=sys.stderr,
             )
             return 1
         if args.shard_index is not None or args.shard_total is not None:
             print(
-                "Cannot combine --all with --shard-index or --shard-total.",
+                f"Cannot combine {flag} with --shard-index or --shard-total.",
                 file=sys.stderr,
             )
             return 1
@@ -189,6 +234,18 @@ def main(
     if wheels_present:
         env["IMEDNET_TEST_WHEELS"] = "1"
 
+    if args.contracts:
+        contract_tests = select_workspace_contract_tests(repo_root=work_dir)
+        if not contract_tests:
+            print("No workspace contract tests found.", file=sys.stderr)
+            return 1
+        cmd = build_workspace_contracts_pytest_command(
+            cwd=work_dir,
+            selected_tests=contract_tests,
+        )
+        print(f"==> [workspace-contracts] {' '.join(cmd)}", flush=True)
+        return execute(cmd, work_dir, env)
+
     if args.all:
         for pkg in PACKAGE_COVERAGE_TARGETS:
             selected_tests = select_package_tests(pkg, repo_root=work_dir)
@@ -199,6 +256,16 @@ def main(
                 selected_tests=selected_tests,
             )
             print(f"==> [package-tests:{pkg}] {' '.join(cmd)}", flush=True)
+            rc = execute(cmd, work_dir, env)
+            if rc != 0:
+                return rc
+        contract_tests = select_workspace_contract_tests(repo_root=work_dir)
+        if contract_tests:
+            cmd = build_workspace_contracts_pytest_command(
+                cwd=work_dir,
+                selected_tests=contract_tests,
+            )
+            print(f"==> [workspace-contracts] {' '.join(cmd)}", flush=True)
             rc = execute(cmd, work_dir, env)
             if rc != 0:
                 return rc

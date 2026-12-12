@@ -76,6 +76,7 @@ def test_release_workflow_permissions(release_workflow: dict) -> None:
     assert jobs["build"]["permissions"] == {"contents": "read"}
     assert jobs["verify-quality"]["permissions"] == {"contents": "read"}
     assert jobs["verify-test"]["permissions"] == {"contents": "read"}
+    assert jobs["verify-contracts"]["permissions"] == {"contents": "read"}
     assert jobs["verify-consumption"]["permissions"] == {"contents": "read"}
     assert jobs["verify"]["permissions"] == {}
     assert jobs["publish"]["permissions"] == {
@@ -1082,6 +1083,18 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     assert "uv pip install --force-reinstall --no-cache --no-deps" in test_runs
     assert 'python scripts/run_package_tests.py --require-wheels "$PACKAGE"' in test_runs
 
+    verify_contracts = jobs["verify-contracts"]
+    assert verify_contracts["needs"] == ["plan", "build"]
+    verify_contracts_setup = next(
+        s for s in verify_contracts["steps"] if s.get("uses") == "./.github/actions/setup-workspace"
+    )
+    assert verify_contracts_setup.get("with", {}).get("use-cache") == "false"
+    assert verify_contracts_setup.get("with", {}).get("extra-groups") == "docs"
+    contracts_runs = "\n".join(s.get("run", "") for s in verify_contracts["steps"] if "run" in s)
+    assert "sha256sum --check --strict SHA256SUMS" in contracts_runs
+    assert "uv pip install --force-reinstall --no-cache --no-deps" in contracts_runs
+    assert "python scripts/run_package_tests.py --require-wheels --contracts" in contracts_runs
+
     consumption_runs = "\n".join(
         s.get("run", "") for s in jobs["verify-consumption"]["steps"] if "run" in s
     )
@@ -1097,6 +1110,7 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         "build",
         "verify-quality",
         "verify-test",
+        "verify-contracts",
         "verify-consumption",
     }
     gate_script = verify_job["steps"][0]["run"]
@@ -1104,19 +1118,25 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         (
             '{"plan":{"result":"success"},"build":{"result":"success"},'
             '"verify-quality":{"result":"success"},"verify-test":{"result":"success"},'
-            '"verify-consumption":{"result":"success"}}',
+            '"verify-contracts":{"result":"success"},"verify-consumption":{"result":"success"}}',
             0,
         ),
         (
             '{"plan":{"result":"success"},"build":{"result":"success"},'
             '"verify-quality":{"result":"failure"},"verify-test":{"result":"success"},'
-            '"verify-consumption":{"result":"success"}}',
+            '"verify-contracts":{"result":"success"},"verify-consumption":{"result":"success"}}',
             1,
         ),
         (
             '{"plan":{"result":"success"},"build":{"result":"success"},'
             '"verify-quality":{"result":"success"},"verify-test":{"result":"skipped"},'
-            '"verify-consumption":{"result":"success"}}',
+            '"verify-contracts":{"result":"success"},"verify-consumption":{"result":"success"}}',
+            1,
+        ),
+        (
+            '{"plan":{"result":"success"},"build":{"result":"success"},'
+            '"verify-quality":{"result":"success"},"verify-test":{"result":"success"},'
+            '"verify-contracts":{"result":"skipped"},"verify-consumption":{"result":"success"}}',
             1,
         ),
         (

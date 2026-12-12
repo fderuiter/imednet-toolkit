@@ -4,17 +4,20 @@ from pathlib import Path
 import pytest
 from scripts.ci_plan import (
     PACKAGE_COVERAGE_TARGETS,
+    WORKSPACE_CONTRACT_TESTS,
     discover_non_live_test_files,
     is_docs_impacting_path,
     is_ignored_path,
     is_live_test_path,
     is_quality_ignored_path,
+    is_workspace_contract_test,
     load_workspace_packages,
     parse_dependency_name,
     plan_ci_impact,
     plan_release_test_packages,
     scan_test_file_packages,
     select_package_tests,
+    select_workspace_contract_tests,
 )
 from scripts.ci_plan import (
     main as ci_plan_main,
@@ -95,7 +98,7 @@ def test_plan_ci_impact_skips_packages_and_quality_for_docs_agents_and_markdown(
         ],
         packages,
     )
-    assert result == {"test": [], "build": [], "quality": False, "docs": True}
+    assert result == {"test": [], "build": [], "quality": False, "docs": True, "contracts": False}
 
 
 def test_plan_ci_impact_runs_quality_without_building_packages_for_examples():
@@ -108,12 +111,14 @@ def test_plan_ci_impact_runs_quality_without_building_packages_for_examples():
         "build": [],
         "quality": True,
         "docs": False,
+        "contracts": False,
     }
     assert plan_ci_impact(["docs/index.rst", "examples/airflow/dag.py"], packages) == {
         "test": [],
         "build": [],
         "quality": True,
         "docs": True,
+        "contracts": False,
     }
 
 
@@ -151,6 +156,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "test": ["core", "plugins-workflows", "providers-airflow"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(
         [
@@ -166,6 +172,7 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "test": ["core", "plugins-workflows"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(
         ["tests/unit/tui/test_app_structure.py", "tests/unit/cli/test_tui_cli.py"],
@@ -175,30 +182,35 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "test": ["core", "plugins-tui"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["tests/unit/test_client.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["tests/unit/test_export_sinks_and_schema_caches.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["tests/unit/test_airflow_state_provider.py"], packages) == {
         "build": [],
         "test": ["core", "plugins-workflows"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["tests/unit/test_job_poller.py"], packages) == {
         "build": [],
         "test": ["core"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(
         [
@@ -217,24 +229,37 @@ def test_plan_ci_impact_maps_top_level_tests_without_building_wheels():
         "test": ["core", "plugins-sinks", "plugins-workflows", "providers-airflow"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["tests/unit/test_airflow_cas_and_wildcards.py"], packages) == {
         "build": [],
         "test": ["plugins-workflows", "providers-airflow"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["tests/unit/test_sink_phi_resolution_unification.py"], packages) == {
         "build": [],
         "test": ["core", "plugins-workflows"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     shared_test = plan_ci_impact(["tests/conftest.py"], packages)
     assert shared_test["build"] == []
     assert shared_test["test"] == list(packages.keys())
     assert shared_test["quality"] is True
     assert shared_test["docs"] is False
+    assert shared_test["contracts"] is True
+
+    for contract_test in WORKSPACE_CONTRACT_TESTS:
+        assert plan_ci_impact([contract_test], packages) == {
+            "build": [],
+            "test": [],
+            "quality": True,
+            "docs": False,
+            "contracts": True,
+        }
 
 
 def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_release_planner():
@@ -256,6 +281,7 @@ def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_relea
             "build": list(packages.keys()),
             "quality": True,
             "docs": expected_docs,
+            "contracts": True,
         }
 
 
@@ -276,6 +302,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "test": ["core", "plugins-sinks", "plugins-tui", "plugins-workflows"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
     deleted_leaf_with_docs = plan_ci_impact(
@@ -287,6 +314,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "test": ["plugins-tui"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
     renamed_code_to_docs = plan_ci_impact(
@@ -302,6 +330,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "test": ["core", "plugins-sinks", "plugins-tui", "plugins-workflows"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
     renamed_across_packages = plan_ci_impact(
@@ -317,6 +346,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "test": ["plugins-sinks", "plugins-tui"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
     deleted_removed_package = plan_ci_impact(
@@ -328,6 +358,7 @@ def test_plan_ci_impact_handles_deleted_package_paths_and_cross_boundary_renames
         "test": list(packages.keys()),
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
 
@@ -364,6 +395,7 @@ def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks
         "test": ["core", "plugins-sinks", "providers-airflow"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
     sinks_test_plan = plan_ci_impact(["packages/plugins-sinks/tests/test_plugin.py"], packages)
@@ -372,6 +404,7 @@ def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks
         "test": ["plugins-sinks"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
 
     tui_src_plan = plan_ci_impact(["packages/plugins-tui/src/imednet_tui/app.py"], packages)
@@ -380,6 +413,7 @@ def test_plan_ci_impact_propagates_one_hop_optional_dependents_for_plugins_sinks
         "test": ["core", "plugins-tui"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
 
@@ -441,6 +475,7 @@ dependencies = ["imednet>=1.0.0,<2.0.0"]
         "test": ["core", "plugins-sinks", "providers-airflow"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
 
@@ -479,24 +514,28 @@ def test_packaged_markdown_files_are_not_ignored_and_trigger_package_gates():
         "test": ["core", "plugins-workflows", "plugins-tui"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["packages/core/src/imednet/guide.md"], packages) == {
         "build": ["core"],
         "test": ["core", "plugins-workflows", "plugins-tui"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
     assert plan_ci_impact(["packages/plugins-tui/README.md"], packages) == {
         "build": ["plugins-tui"],
         "test": ["plugins-tui"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact(["packages/core/CHANGELOG.md"], packages) == {
         "build": [],
         "test": [],
         "quality": False,
         "docs": False,
+        "contracts": False,
     }
 
 
@@ -545,12 +584,14 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
         "test": ["core", "plugins-workflows"],
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     assert plan_ci_impact([], packages) == {
         "build": ["core", "plugins-workflows", "plugins-tui"],
         "test": ["core", "plugins-workflows", "plugins-tui"],
         "quality": True,
         "docs": True,
+        "contracts": True,
     }
 
 
@@ -627,6 +668,7 @@ def test_uses_sink(sink_fixture):
         "test": list(packages.keys()),
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
     broken_plan = plan_ci_impact(["tests/unit/test_syntax_error.py"], packages, repo_root=tmp_path)
     assert broken_plan == {
@@ -634,6 +676,7 @@ def test_uses_sink(sink_fixture):
         "test": list(packages.keys()),
         "quality": True,
         "docs": False,
+        "contracts": True,
     }
 
     # tests/live/ is excluded from discovery, test selection, and AST routing.
@@ -647,6 +690,7 @@ def test_uses_sink(sink_fixture):
         "test": [],
         "quality": True,
         "docs": False,
+        "contracts": False,
     }
 
 
@@ -657,8 +701,22 @@ def test_ci_plan_cli_select_tests_and_release_test_packages(capsys: pytest.Captu
     assert payload["cov"] == "--cov=apache_airflow_providers_imednet"
     assert payload["cov_target"] == "apache_airflow_providers_imednet"
     assert payload["tests"] == sorted(payload["tests"])
-    assert len(payload["tests"]) == 19
+    assert len(payload["tests"]) == 20
+    assert (
+        "packages/providers-airflow/tests/test_export_operator_airflow3_dag.py"
+        in (payload["tests"])
+    )
     assert "tests/unit/test_airflow_state_provider.py" not in payload["tests"]
+
+    assert ci_plan_main(["--repo-root", str(REPO_ROOT), "--select-contracts"]) == 0
+    contracts_payload = json.loads(capsys.readouterr().out)
+    assert contracts_payload["tests"] == sorted(WORKSPACE_CONTRACT_TESTS)
+    assert set(contracts_payload["tests"]) == {
+        "tests/unit/architecture/test_architecture.py",
+        "tests/unit/test_pyproject_metadata.py",
+        "tests/unit/test_workspace_dependency_ranges.py",
+        "tests/unit/test_workspace_pep561_contracts.py",
+    }
 
     assert (
         ci_plan_main(
@@ -678,9 +736,18 @@ def test_ast_routing_audit_zero_skipped_and_zero_wrong_package_routings():
     all_non_live = discover_non_live_test_files(REPO_ROOT)
     assert all(not is_live_test_path(path) for path in all_non_live)
 
+    contract_tests = set(select_workspace_contract_tests(repo_root=REPO_ROOT))
+    assert contract_tests == set(WORKSPACE_CONTRACT_TESTS)
+    assert contract_tests <= set(all_non_live)
+
     selected_by_pkg = {
         pkg: set(select_package_tests(pkg, repo_root=REPO_ROOT)) for pkg in PACKAGE_COVERAGE_TARGETS
     }
+
+    # Workspace contract tests run once in the shared contract job, never inside package matrices.
+    for pkg, selected in selected_by_pkg.items():
+        overlap = selected & contract_tests
+        assert not overlap, f"Workspace contract tests leaked into {pkg}: {sorted(overlap)}"
 
     # Verify zero accidental wrong-package executions for known regression files.
     assert "tests/unit/test_job_poller.py" not in selected_by_pkg["plugins-workflows"]
@@ -688,6 +755,10 @@ def test_ast_routing_audit_zero_skipped_and_zero_wrong_package_routings():
     assert "tests/unit/test_airflow_state_provider.py" not in selected_by_pkg["providers-airflow"]
     assert "tests/unit/test_airflow_state_provider.py" in selected_by_pkg["core"]
     assert "tests/unit/test_airflow_state_provider.py" in selected_by_pkg["plugins-workflows"]
+    assert (
+        "packages/providers-airflow/tests/test_export_operator_airflow3_dag.py"
+        in selected_by_pkg["providers-airflow"]
+    )
 
     # Map every non-live test file to the workspace packages it imports.
     imports_by_test = {
@@ -699,6 +770,7 @@ def test_ast_routing_audit_zero_skipped_and_zero_wrong_package_routings():
     #    (except unowned repo-level meta tests in core and local packages/<pkg>/tests/).
     for pkg, selected in selected_by_pkg.items():
         for rel_path in selected:
+            assert not is_workspace_contract_test(rel_path)
             imported = imports_by_test[rel_path]
             is_local_pkg_test = rel_path.startswith(f"packages/{pkg}/tests/")
             is_unowned_meta_in_core = (
@@ -708,23 +780,31 @@ def test_ast_routing_audit_zero_skipped_and_zero_wrong_package_routings():
                 f"{rel_path} routed to {pkg} without importing it (imports={sorted(imported)})"
             )
 
-    # 2. Zero skipped suites for every single-package PR and single-package release.
+    # 2. Zero skipped suites for every single-package PR and single-package release
+    #    (combining package matrices with the shared workspace contract suite).
     for pkg in workspace_packages:
         importing_tests = {
-            rel_path for rel_path, imported in imports_by_test.items() if pkg in imported
+            rel_path
+            for rel_path, imported in imports_by_test.items()
+            if pkg in imported or rel_path.startswith(f"packages/{pkg}/tests/")
         }
         pr_plan = plan_ci_impact(
             [f"packages/{pkg}/src/dummy.py"], workspace_packages, repo_root=REPO_ROOT
         )
-        pr_executed = set().union(*(selected_by_pkg[p] for p in pr_plan["test"]))
+        assert pr_plan["contracts"] is True
+        pr_executed = set().union(*(selected_by_pkg[p] for p in pr_plan["test"])) | contract_tests
         assert importing_tests <= pr_executed, (
             f"Single-package PR for {pkg} skipped: {sorted(importing_tests - pr_executed)}"
         )
+        assert contract_tests <= pr_executed
 
         release_test_pkgs = plan_release_test_packages(
             [pkg], workspace_packages, repo_root=REPO_ROOT
         )
-        release_executed = set().union(*(selected_by_pkg[p] for p in release_test_pkgs))
+        release_executed = (
+            set().union(*(selected_by_pkg[p] for p in release_test_pkgs)) | contract_tests
+        )
         assert importing_tests <= release_executed, (
             f"Single-package release for {pkg} skipped: {sorted(importing_tests - release_executed)}"
         )
+        assert contract_tests <= release_executed

@@ -38,6 +38,7 @@ jobs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
       run_quality: ${{ steps.set-matrix.outputs.run_quality }}
+      run_contracts: ${{ steps.set-matrix.outputs.run_contracts }}
       run_docs: ${{ steps.set-matrix.outputs.run_docs }}
       run_integration: ${{ steps.filter.outputs.export_logic }}
       run_fuzzing: ${{ steps.filter.outputs.fuzzing }}
@@ -88,6 +89,7 @@ jobs:
           echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
           echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
+          echo "run_contracts=$(echo "$PLAN" | jq -r '.contracts')" >> "$GITHUB_OUTPUT"
           echo "run_docs=$(echo "$PLAN" | jq -r '.docs')" >> "$GITHUB_OUTPUT"
 
   # ------------------------------------------------------------------
@@ -423,6 +425,57 @@ jobs:
         run: python scripts/run_package_tests.py "$PACKAGE"
 
   # ------------------------------------------------------------------
+  # JOB 4B: SHARED WORKSPACE CONTRACT TESTS (Python 3.12)
+  # ------------------------------------------------------------------
+  workspace-contracts:
+    name: Workspace Contract Tests (Python 3.12)
+    needs: [plan, build]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.plan.outputs.matrix != '[]' || needs.plan.outputs.run_contracts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+
+      - name: Download Built Artifacts
+        if: needs.plan.outputs.build_matrix != '[]'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install and Verify Built Wheels
+        if: needs.plan.outputs.build_matrix != '[]'
+        env:
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+        run: |
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$BUILD_MATRIX"
+
+      - name: Run Workspace Contract Tests
+        env:
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: python scripts/run_package_tests.py --contracts
+
+  # ------------------------------------------------------------------
   # JOB 5: VALIDATE PACKAGE CONSUMPTION
   # ------------------------------------------------------------------
   validate-package-consumption:
@@ -670,7 +723,7 @@ jobs:
   # ------------------------------------------------------------------
   deploy-docs:
     name: Deploy to GH Pages
-    needs: [plan, fast-checks, quality, build, test, docs]
+    needs: [plan, fast-checks, quality, build, test, workspace-contracts, docs]
     concurrency:
       group: pages
       cancel-in-progress: false

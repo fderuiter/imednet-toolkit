@@ -359,6 +359,68 @@ jobs:
         run: python scripts/run_package_tests.py --require-wheels "$PACKAGE"
 
   # ------------------------------------------------------------------
+  # JOB 3B2: VERIFY WORKSPACE CONTRACTS (Wheel-mode, cache-free)
+  # ------------------------------------------------------------------
+  verify-contracts:
+    name: Verify Workspace Contracts
+    needs: [plan, build]
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          extra-groups: "docs"
+          use-cache: "false"
+
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Verify Artifact Checksums and Stage Wheels
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          artifact_dirs=(release-artifacts/dist-*)
+          if (( ${#artifact_dirs[@]} == 0 )); then
+            echo "No built release artifacts found under release-artifacts/" >&2
+            exit 1
+          fi
+          for dir in "${artifact_dirs[@]}"; do
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            cp "$dir"/*.whl dist/
+          done
+
+      - name: Install Built Wheels
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if (( ${#wheels[@]} == 0 )); then
+            echo "No staged release wheels found in dist/" >&2
+            exit 1
+          fi
+          uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+
+      - name: Run Workspace Contract Tests
+        env:
+          IMEDNET_API_KEY: dummy # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: python scripts/run_package_tests.py --require-wheels --contracts
+
+  # ------------------------------------------------------------------
   # JOB 3C: VERIFY ARTIFACT METADATA, SDISTS & CLEAN-ROOM CONSUMPTION
   # ------------------------------------------------------------------
   verify-consumption:
@@ -430,6 +492,7 @@ jobs:
       - build
       - verify-quality
       - verify-test
+      - verify-contracts
       - verify-consumption
     if: >-
       always() &&
