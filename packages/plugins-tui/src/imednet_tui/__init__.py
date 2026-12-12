@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .app import (
         DashboardScreen,
+        HelpModalScreen,
+        ImednetCommandPalette,
+        ImednetGlobalSearchProvider,
+        ImednetScopedSearchProvider,
         ImednetTuiApp,
         JobDetailPanel,
         JobMonitor,
@@ -22,6 +26,10 @@ if TYPE_CHECKING:
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "DashboardScreen": ("imednet_tui.app", "DashboardScreen"),
+    "HelpModalScreen": ("imednet_tui.palette", "HelpModalScreen"),
+    "ImednetCommandPalette": ("imednet_tui.palette", "ImednetCommandPalette"),
+    "ImednetGlobalSearchProvider": ("imednet_tui.palette", "ImednetGlobalSearchProvider"),
+    "ImednetScopedSearchProvider": ("imednet_tui.palette", "ImednetScopedSearchProvider"),
     "ImednetTuiApp": ("imednet_tui.app", "ImednetTuiApp"),
     "JobDetailPanel": ("imednet_tui.app", "JobDetailPanel"),
     "JobMonitor": ("imednet_tui.app", "JobMonitor"),
@@ -55,6 +63,10 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DashboardScreen",
+    "HelpModalScreen",
+    "ImednetCommandPalette",
+    "ImednetGlobalSearchProvider",
+    "ImednetScopedSearchProvider",
     "ImednetTuiApp",
     "JobDetailPanel",
     "JobMonitor",

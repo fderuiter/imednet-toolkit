@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import threading
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -20,6 +21,7 @@ from unittest.mock import NonCallableMock
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
+from textual.command import CommandPalette, Provider
 from textual.containers import Container, VerticalScroll
 from textual.events import Resize
 from textual.message import Message
@@ -65,11 +67,25 @@ from imednet.spi.utils import (
     validate_path_segment,
 )
 
+from .palette import (
+    SERVER_SEARCH_RESULT_LIMIT,
+    HelpModalScreen,
+    ImednetCommandPalette,
+    ImednetGlobalSearchProvider,
+    ImednetScopedSearchProvider,
+    SearchScope,
+    ServerSearchCoordinator,
+)
 from .terminal import is_interactive_terminal
 
 __all__ = [
     "DEFAULT_FETCH_LIMIT",
+    "DEFAULT_LOG_BUFFER_SIZE",
     "DashboardScreen",
+    "HelpModalScreen",
+    "ImednetCommandPalette",
+    "ImednetGlobalSearchProvider",
+    "ImednetScopedSearchProvider",
     "ImednetTuiApp",
     "JobDetailPanel",
     "JobMonitor",
@@ -84,10 +100,12 @@ __all__ = [
 ]
 
 DEFAULT_FETCH_LIMIT = 100
+DEFAULT_LOG_BUFFER_SIZE = 1000
 
 _INVALID_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]")
 _VALID_ID_START_RE = re.compile(r"^[A-Za-z_]")
 _BATCH_TOKEN_SPLIT_RE = re.compile(r"[\s,]+")
+_LOG_LEVEL_RE = re.compile(r"\b(CRITICAL|ERROR|WARNING|WARN|INFO|DEBUG)\b")
 _SUCCESS_STATE_NAMES: frozenset[str] = frozenset({"COMPLETED", "COMPLETE", "SUCCESS"})
 _ACTIVE_STATE_NAMES: frozenset[str] = frozenset(
     {"CREATED", "PROCESSING", "PENDING", "RUNNING", "QUEUED", "OPEN", "ACTIVE", "POLL_ERROR"}
@@ -547,7 +565,7 @@ class TextualLogHandler(logging.Handler):
     def _write_sanitized_message(self, msg: str) -> None:
         """Write an already-sanitized log message directly to the target widget."""
         if isinstance(self.log_widget, LogViewer):
-            Log.write_lines(self.log_widget, [msg])
+            self.log_widget.write_sanitized_line(msg)
         else:
             self.log_widget.write_line(msg)
 
@@ -643,6 +661,10 @@ class StudyList(ListView):
         self.item_count: int = 0
         self._study_items: dict[str, tuple[str, str]] = {}
         self._request_id = 0
+
+    def searchable_studies(self) -> list[tuple[str, str]]:
+        """Return masked in-memory ``(study_key, study_name)`` pairs for search."""
+        return list(self._study_items.values())
 
     def sync_selected_study(self, study_key: str | None) -> None:
         """Synchronize highlighted study index with ``study_key`` when loaded."""
@@ -853,6 +875,7 @@ class SiteList(ListView):
         self.mask_phi = bool(mask_phi)
         self.current_study_key: str | None = None
         self.active_site_id: str | None = None
+        self.loaded = False
         self.load_all_active = False
         self.truncated = False
         self.status_notice = ""
@@ -863,6 +886,13 @@ class SiteList(ListView):
         self._site_items: dict[str, tuple[str, str]] = {}
         self._site_display_ids: dict[str, str] = {}
         self._request_id = 0
+
+    def searchable_sites(self) -> list[tuple[str, str, str]]:
+        """Return masked in-memory ``(site_id, site_name, display_site_id)`` tuples."""
+        return [
+            (site_id, site_name, self._site_display_ids.get(item_id, site_id))
+            for item_id, (site_id, site_name) in self._site_items.items()
+        ]
 
     def _format_site_label(
         self,
@@ -919,6 +949,7 @@ class SiteList(ListView):
         limit = None if load_all else DEFAULT_FETCH_LIMIT
         try:
             if not same_study:
+                self.loaded = False
                 if self.children:
                     await self.clear()
                 if request_id != self._request_id or self.current_study_key != study_key:
@@ -1002,6 +1033,7 @@ class SiteList(ListView):
                     return
                 if items:
                     self.index = target_index
+            self.loaded = True
             self.item_count = len(items)
             self.pane_state = "ready" if items else "empty"
             self.error_message = ""
@@ -1098,6 +1130,7 @@ class SubjectTable(DataTable[Text]):
         self.cursor_type = "row"
         self.current_study_key: str | None = None
         self.current_site_id: str | None = None
+        self.loaded = False
         self.load_all_active = False
         self.truncated = False
         self.status_notice = ""
@@ -1105,7 +1138,38 @@ class SubjectTable(DataTable[Text]):
         self.error_message: str = ""
         self.item_count: int = 0
         self.study_not_found: bool = False
+        self._masked_rows: list[tuple[str, str, str, str]] = []
         self._request_id = 0
+
+    def searchable_subjects(self) -> list[tuple[int, str, str, str, str]]:
+        """Return masked in-memory ``(row_index, subject_key, site, status, created)`` tuples."""
+        return [(idx, *row) for idx, row in enumerate(self._masked_rows)]
+
+    def select_or_add_subject(
+        self,
+        subject_key: str,
+        site_label: str,
+        status: str,
+        created: str,
+    ) -> int:
+        """Highlight an existing subject row or append a masked server match and focus it."""
+        for idx, (existing_key, _, _, _) in enumerate(self._masked_rows):
+            if existing_key == subject_key:
+                if self.is_mounted and idx < self.row_count:
+                    self.move_cursor(row=idx)
+                return idx
+        if not self.columns:
+            self.add_columns("Subject Key", "Site", "Status", "Created")
+        row_tuple = (subject_key, site_label, status, created)
+        self._masked_rows.append(row_tuple)
+        self.add_row(Text(subject_key), Text(site_label), Text(status), Text(created))
+        self.item_count = len(self._masked_rows)
+        self.pane_state = "ready"
+        _sync_pane_state(self)
+        new_idx = len(self._masked_rows) - 1
+        if self.is_mounted and new_idx < self.row_count:
+            self.move_cursor(row=new_idx)
+        return new_idx
 
     def on_mount(self) -> None:
         """Initialize table columns when widget is mounted."""
@@ -1132,8 +1196,11 @@ class SubjectTable(DataTable[Text]):
         self.current_study_key = study_key
         self.current_site_id = site_id
         self.load_all_active = bool(load_all)
-        if not same_scope and self.is_mounted:
-            self.clear()
+        if not same_scope:
+            self.loaded = False
+            self._masked_rows.clear()
+            if self.is_mounted:
+                self.clear()
         self.loading = True
         self.pane_state = "loading"
         self.error_message = ""
@@ -1176,7 +1243,11 @@ class SubjectTable(DataTable[Text]):
             ]
             if self.is_mounted:
                 self.clear()
+            self._masked_rows = [
+                (row[0].plain, row[1].plain, row[2].plain, row[3].plain) for row in rows
+            ]
             self.add_rows(rows)
+            self.loaded = True
             self.item_count = len(rows)
             self.pane_state = "ready" if rows else "empty"
             self.error_message = ""
@@ -1703,6 +1774,44 @@ class JobMonitor(Container):
         self._detail_tasks: set[asyncio.Task[Any]] = set()
         self._summary_renderable = Text("Job Monitor: Select a study to view background jobs.")
         self._summary_text = self._summary_renderable.markup
+
+    def searchable_jobs(self) -> list[tuple[str, str, str]]:
+        """Return sanitized ``(job_id, batch_id, status)`` tuples for tracked jobs."""
+        reg = self._active_registry()
+        if self.current_study_key is None:
+            return [
+                (jid, _sanitize_text(jid, registry=reg), "QUEUED")
+                for jid in self._unassigned_job_ids
+            ]
+        entries = self._study_jobs.get(self.current_study_key, {})
+        results: list[tuple[str, str, str]] = []
+        for job_id, entry in entries.items():
+            batch_id, state_str, _, _, _, _ = _extract_entry_row(entry)
+            results.append(
+                (
+                    job_id,
+                    _sanitize_text(batch_id, registry=reg),
+                    _sanitize_text(state_str, registry=reg),
+                )
+            )
+        return results
+
+    def focus_job(self, job_id: str) -> bool:
+        """Focus ``#job_table`` and move the cursor to the tracked job matching ``job_id``."""
+        with contextlib.suppress(Exception):
+            table = self.query_one("#job_table", JobTable)
+            table.focus()
+            target_ids = self.tracked_job_ids
+            for idx, tracked_id in enumerate(target_ids):
+                if tracked_id == job_id and idx < table.row_count:
+                    table.move_cursor(row=idx)
+                    return True
+            for idx in range(table.row_count):
+                if str(table.get_row_at(idx)[0]).strip() == job_id:
+                    table.move_cursor(row=idx)
+                    return True
+            return True
+        return False
 
     def _active_registry(self, study_key: str | None = None) -> SensitivityRegistry:
         """Return the isolated ``SensitivityRegistry`` for ``study_key`` or active study."""
@@ -2937,17 +3046,52 @@ class LogViewer(Log):
         self,
         *,
         registry_resolver: Callable[[], SensitivityRegistry | None] | None = None,
+        max_buffer_lines: int = DEFAULT_LOG_BUFFER_SIZE,
         **kwargs: Any,
     ) -> None:
         """Initialize the LogViewer widget.
 
         Args:
             registry_resolver: Optional callable resolving the active study registry.
+            max_buffer_lines: Maximum sanitized log entries retained for search.
             **kwargs: Additional widget arguments.
         """
         super().__init__(**kwargs)
         self.border_title = "Logs"
         self._registry_resolver = registry_resolver
+        self._log_buffer: deque[tuple[int, str, str]] = deque(maxlen=max(1, int(max_buffer_lines)))
+
+    @property
+    def log_buffer(self) -> tuple[tuple[int, str, str], ...]:
+        """Return an immutable snapshot of buffered ``(line_index, level, text)`` entries."""
+        return tuple(self._log_buffer)
+
+    def searchable_logs(self) -> list[tuple[int, str, str]]:
+        """Return buffered sanitized log entries for command palette search."""
+        return list(self._log_buffer)
+
+    @staticmethod
+    def _extract_log_level(line: str) -> str:
+        """Extract normalized severity level from a sanitized log line."""
+        match = _LOG_LEVEL_RE.search(line)
+        if match is not None:
+            level = match.group(1)
+            return "WARNING" if level == "WARN" else level
+        return "INFO"
+
+    def _record_sanitized_text(self, sanitized: str, *, start_line: int) -> None:
+        """Append already-sanitized log line(s) to the bounded search ring buffer."""
+        if not sanitized:
+            return
+        for offset, line in enumerate(sanitized.splitlines()):
+            if line:
+                self._log_buffer.append((start_line + offset, self._extract_log_level(line), line))
+
+    def write_sanitized_line(self, line: str, *, scroll_end: bool | None = None) -> Self:
+        """Buffer and write an already-sanitized log line without double-sanitizing."""
+        start_line = self.line_count
+        self._record_sanitized_text(line, start_line=start_line)
+        return Log.write_lines(self, [line], scroll_end=scroll_end)
 
     def active_registry(self) -> SensitivityRegistry | None:
         """Resolve active study ``SensitivityRegistry`` when attached to a dashboard."""
@@ -2962,6 +3106,8 @@ class LogViewer(Log):
     def write(self, data: str, scroll_end: bool | None = None) -> Self:
         """Sanitize and write raw text to the log widget."""
         sanitized = _sanitize_text(data, registry=self.active_registry()) if data else data
+        if sanitized:
+            self._record_sanitized_text(sanitized, start_line=self.line_count)
         return super().write(sanitized, scroll_end=scroll_end)
 
     def write_lines(self, lines: Iterable[str], scroll_end: bool | None = None) -> Self:
@@ -2971,6 +3117,7 @@ class LogViewer(Log):
             return super().write_lines(raw_list, scroll_end=scroll_end)
         combined = "\n".join(str(line) for line in raw_list)
         sanitized = _sanitize_text(combined, registry=self.active_registry())
+        self._record_sanitized_text(sanitized, start_line=self.line_count)
         return super().write_lines([sanitized], scroll_end=scroll_end)
 
 
@@ -3374,6 +3521,8 @@ class DashboardScreen(Screen[None]):
         self._log_handler: TextualLogHandler | None = None
         self._previous_logger_settings: dict[str, tuple[int, bool]] = {}
         self._app_thread_id: int | None = None
+        self.search_coordinator = ServerSearchCoordinator()
+        self.pending_search_scope: SearchScope | None = None
 
     def _is_app_thread(self) -> bool:
         """Return True when executing on the Textual application thread."""
@@ -3387,17 +3536,17 @@ class DashboardScreen(Screen[None]):
             return True
         return threading.get_ident() == app_thread_id
 
-    def active_phi_registry(self) -> SensitivityRegistry:
-        """Resolve the isolated ``SensitivityRegistry`` for the active study."""
+    def active_phi_registry(self, study_key: str | None = None) -> SensitivityRegistry:
+        """Resolve the isolated ``SensitivityRegistry`` for ``study_key`` or the active study."""
         if not self.mask_phi:
             return resolve_cli_sensitivity_registry(mask_phi=False)
-        study_key = self.selected_study_key
-        if not study_key and self._is_app_thread():
+        target_study_key = study_key if study_key is not None else self.selected_study_key
+        if not target_study_key and self._is_app_thread():
             with contextlib.suppress(Exception):
-                study_key = self.query_one(JobMonitor).current_study_key
-        if not study_key:
-            study_key = self.initial_study_key
-        return self._phi_cache.registry_for(study_key)
+                target_study_key = self.query_one(JobMonitor).current_study_key
+        if not target_study_key:
+            target_study_key = self.initial_study_key
+        return self._phi_cache.registry_for(target_study_key)
 
     def invalidate_phi_cache(self) -> None:
         """Clear cached per-study ``phi_fields`` registries on explicit refresh."""
@@ -3780,7 +3929,8 @@ class DashboardScreen(Screen[None]):
             self._pending_batch_ids.clear()
 
     def on_unmount(self) -> None:
-        """Detach the SDK/TUI log handler and restore original logger settings on unmount."""
+        """Detach the SDK/TUI log handler, cancel pending searches, and restore logger settings."""
+        self.search_coordinator.cancel_pending()
         for logger_name, (prev_level, prev_propagate) in self._previous_logger_settings.items():
             target_logger = logging.getLogger(logger_name)
             if self._log_handler is not None:
@@ -3833,9 +3983,215 @@ class DashboardScreen(Screen[None]):
         with contextlib.suppress(Exception):
             self.app.refresh_bindings()
 
+    def active_search_scope(self) -> SearchScope:
+        """Resolve the active search scope corresponding to the currently focused pane."""
+        focused = self.focused
+        if focused is not None:
+            for node in focused.ancestors_with_self:
+                if isinstance(node, StudyList) or getattr(node, "id", None) == "studies-box":
+                    return "study"
+                if isinstance(node, SiteList) or getattr(node, "id", None) == "sites-box":
+                    return "site"
+                if isinstance(node, SubjectTable) or getattr(node, "id", None) == "subjects-box":
+                    return "subject"
+                if isinstance(node, (JobMonitor, JobTable, JobDetailPanel)) or (
+                    getattr(node, "id", None) == "jobs-tab"
+                ):
+                    return "job"
+                if isinstance(node, LogViewer) or getattr(node, "id", None) == "logs-tab":
+                    return "log"
+        return "study"
+
+    def jump_to_pane(self, pane_number: int) -> None:
+        """Focus one of the 5 dashboard panes directly (switching bottom tabs for 4 and 5)."""
+        with contextlib.suppress(Exception):
+            if pane_number == 1:
+                self.query_one(StudyList).focus()
+            elif pane_number == 2:
+                self.query_one(SiteList).focus()
+            elif pane_number == 3:
+                self.query_one(SubjectTable).focus()
+            elif pane_number == 4:
+                self.query_one("#bottom-pane", TabbedContent).active = "jobs-tab"
+                self.query_one("#job_table", JobTable).focus()
+            elif pane_number == 5:
+                self.query_one("#bottom-pane", TabbedContent).active = "logs-tab"
+                self.log_viewer.focus()
+
+    def get_searchable_studies(self) -> list[tuple[str, str]]:
+        """Return masked in-memory studies for command palette search."""
+        with contextlib.suppress(Exception):
+            return self.query_one(StudyList).searchable_studies()
+        return []
+
+    def get_searchable_sites(self) -> list[tuple[str, str, str]]:
+        """Return masked in-memory sites for command palette search."""
+        with contextlib.suppress(Exception):
+            return self.query_one(SiteList).searchable_sites()
+        return []
+
+    def get_searchable_subjects(self) -> list[tuple[int, str, str, str, str]]:
+        """Return masked in-memory subjects for command palette search."""
+        with contextlib.suppress(Exception):
+            return self.query_one(SubjectTable).searchable_subjects()
+        return []
+
+    def get_searchable_jobs(self) -> list[tuple[str, str, str]]:
+        """Return sanitized tracked jobs for command palette search."""
+        with contextlib.suppress(Exception):
+            return self.query_one(JobMonitor).searchable_jobs()
+        return []
+
+    def get_searchable_logs(self) -> list[tuple[int, str, str]]:
+        """Return buffered sanitized log entries for command palette search."""
+        return self.log_viewer.searchable_logs()
+
+    def is_scope_truncated(self, scope: SearchScope) -> bool:
+        """Return True when the widget corresponding to ``scope`` is truncated."""
+        with contextlib.suppress(Exception):
+            if scope == "study":
+                return bool(self.query_one(StudyList).truncated)
+            if scope == "site":
+                return bool(self.query_one(SiteList).truncated)
+            if scope == "subject":
+                return bool(self.query_one(SubjectTable).truncated)
+        return False
+
+    async def fetch_server_search_items(
+        self,
+        scope: SearchScope,
+        filters: dict[str, Any],
+        *,
+        limit: int = SERVER_SEARCH_RESULT_LIMIT,
+    ) -> list[Any]:
+        """Issue a bounded server-backed lookup for ``scope`` using verified SDK filters."""
+        if scope == "study":
+            items, _ = await _fetch_bounded_facade_items(
+                self.sdk,
+                "get_studies",
+                limit=limit,
+                **filters,
+            )
+            return items
+        study_key = self.selected_study_key
+        if not study_key:
+            return []
+        if scope == "site":
+            items, _ = await _fetch_bounded_facade_items(
+                self.sdk,
+                "get_sites",
+                study_key,
+                limit=limit,
+                **filters,
+            )
+            return items
+        if scope == "subject":
+            items, _ = await _fetch_bounded_facade_items(
+                self.sdk,
+                "get_subjects",
+                study_key,
+                limit=limit,
+                **filters,
+            )
+            return items
+        return []
+
+    def format_masked_server_study(self, study: Any) -> tuple[str, str]:
+        """Format a masked server ``Study`` model into ``(study_key, study_name)``."""
+        key = _clean_scalar(getattr(study, "study_key", None)) or "no-key"
+        eff_key = key if key != "no-key" else None
+        reg = (
+            self._phi_cache.registry_for(eff_key)
+            if self.mask_phi
+            else resolve_cli_sensitivity_registry(mask_phi=False)
+        )
+        name = _format_masked_attr(
+            study,
+            ("study_name", "name"),
+            registry=reg,
+            mask_phi=self.mask_phi,
+            fallback="Unknown Study",
+        )
+        return key, name
+
+    def format_masked_server_site(self, raw_site: Any, masked_site: Any) -> tuple[str, str, str]:
+        """Format a masked server ``Site`` model into ``(site_id, site_name, display_site_id)``."""
+        reg = self.active_phi_registry()
+        raw_site_id = getattr(raw_site, "site_id", None)
+        cleaned_site_id = _clean_scalar(raw_site_id) if raw_site_id is not None else None
+        site_id = cleaned_site_id if cleaned_site_id is not None else "no-id"
+        display_site_id = _format_masked_attr(
+            masked_site,
+            ("site_id",),
+            registry=reg,
+            mask_phi=self.mask_phi,
+            fallback="no-id",
+        )
+        name = _format_masked_attr(
+            masked_site,
+            ("site_name",),
+            registry=reg,
+            mask_phi=self.mask_phi,
+            fallback="Unknown Site",
+        )
+        return site_id, name, display_site_id
+
+    def format_masked_server_subject(
+        self,
+        masked_subject: Any,
+        registry: SensitivityRegistry,
+    ) -> tuple[str, str, str, str]:
+        """Format a masked server ``Subject`` model into 4 display cell strings."""
+        row = _format_subject_row(masked_subject, registry=registry, mask_phi=self.mask_phi)
+        return (row[0].plain, row[1].plain, row[2].plain, row[3].plain)
+
+    def select_study_from_search(self, study_key: str, study_name: str) -> None:
+        """Focus ``StudyList`` and activate ``study_key`` from a command palette hit."""
+        self.jump_to_pane(1)
+        self._activate_study(study_key, study_name)
+
+    def select_site_from_search(
+        self,
+        site_id: str,
+        site_name: str,
+        display_site_id: str | None = None,
+    ) -> None:
+        """Focus ``SiteList`` and apply the selected site filter from a command palette hit."""
+        self.jump_to_pane(2)
+        if self.selected_site_id != site_id:
+            self.on_site_list_site_selected(
+                SiteList.SiteSelected(site_id, site_name, display_site_id=display_site_id)
+            )
+
+    def select_subject_from_search(
+        self,
+        subject_key: str,
+        site_label: str,
+        status: str,
+        created: str,
+    ) -> None:
+        """Focus ``SubjectTable`` and highlight (or append) the matching subject row."""
+        with contextlib.suppress(Exception):
+            subject_table = self.query_one(SubjectTable)
+            subject_table.select_or_add_subject(subject_key, site_label, status, created)
+            subject_table.focus()
+
+    def select_job_from_search(self, job_id: str) -> None:
+        """Switch to the Jobs tab, focus ``JobTable``, and highlight ``job_id``."""
+        with contextlib.suppress(Exception):
+            self.query_one("#bottom-pane", TabbedContent).active = "jobs-tab"
+            self.query_one(JobMonitor).focus_job(job_id)
+
+    def select_log_from_search(self, line_index: int) -> None:
+        """Switch to the Logs tab, focus ``LogViewer``, and scroll to ``line_index``."""
+        with contextlib.suppress(Exception):
+            self.query_one("#bottom-pane", TabbedContent).active = "logs-tab"
+            self.log_viewer.focus()
+            self.log_viewer.scroll_to(y=max(0, line_index), animate=False)
+
     async def load_all_data(self) -> None:
-        """Fetch remaining pages for truncated or active Study, Site, and Subject views."""
-        self.log_viewer.write_line("Loading all items for active views...")
+        """Fetch remaining pages only for truncated or unloaded Study, Site, and Subject views."""
+        self.log_viewer.write_line("Loading all items for truncated or unloaded views...")
         study_list = self.query_one(StudyList)
         site_list = self.query_one(SiteList)
         subject_table = self.query_one(SubjectTable)
@@ -3844,9 +4200,11 @@ class DashboardScreen(Screen[None]):
         tasks = []
         if study_list.truncated or not study_list.loaded:
             tasks.append(study_list.load_studies(load_all=True))
-        if site_list.current_study_key:
+        if site_list.current_study_key and (site_list.truncated or not site_list.loaded):
             tasks.append(site_list.load_sites(site_list.current_study_key, load_all=True))
-        if subject_table.current_study_key:
+        if subject_table.current_study_key and (
+            subject_table.truncated or not subject_table.loaded
+        ):
             tasks.append(
                 subject_table.load_subjects(
                     subject_table.current_study_key,
@@ -4026,19 +4384,93 @@ class ImednetTuiApp(App[None]):
     .high-contrast FooterKey.-command-palette {
         border-left: vkey #FFFFFF;
     }
+
+    CommandPalette.high-contrast,
+    .high-contrast CommandPalette {
+        background: #000000 85%;
+        color: #FFFFFF;
+    }
+
+    CommandPalette.high-contrast > Vertical,
+    .high-contrast CommandPalette > Vertical,
+    CommandPalette.high-contrast #--container,
+    .high-contrast CommandPalette #--container {
+        background: #000000;
+        color: #FFFFFF;
+        border: heavy #FFFFFF;
+    }
+
+    CommandPalette.high-contrast #--input,
+    .high-contrast CommandPalette #--input,
+    CommandPalette.high-contrast CommandInput,
+    .high-contrast CommandPalette CommandInput {
+        background: #000000;
+        color: #FFFFFF;
+        border: heavy #FFFFFF;
+    }
+
+    CommandPalette.high-contrast CommandList,
+    .high-contrast CommandPalette CommandList {
+        background: #000000;
+        color: #FFFFFF;
+        border: solid #FFFFFF;
+    }
+
+    CommandPalette.high-contrast CommandList > .option-list--option-highlighted,
+    .high-contrast CommandPalette CommandList > .option-list--option-highlighted {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+
+    CommandPalette.high-contrast > .command-palette--highlight,
+    .high-contrast CommandPalette > .command-palette--highlight {
+        text-style: bold underline;
+    }
+
+    CommandPalette.high-contrast > .command-palette--help-text,
+    .high-contrast CommandPalette > .command-palette--help-text {
+        text-style: italic;
+    }
+
+    CommandPalette.high-contrast LoadingIndicator,
+    .high-contrast CommandPalette LoadingIndicator {
+        background: #000000;
+        color: #FFFFFF;
+    }
     """
+
+    COMMANDS: ClassVar[set[type[Provider] | Callable[[], type[Provider]]]] = App.COMMANDS | {
+        ImednetGlobalSearchProvider
+    }
 
     BINDINGS: ClassVar[list[BindingType]] = [
         ("q", "quit", "Quit"),
+        ("/", "open_scoped_search", "Search"),
+        ("?", "toggle_help", "Help"),
         ("d", "toggle_dark", "Dark"),
         ("h", "toggle_high_contrast", "Contrast"),
         ("r", "refresh_data", "Refresh"),
         ("a", "load_all", "All"),
         ("escape", "handle_escape", "Clear"),
+        Binding("1", "jump_pane(1)", "Studies", show=False),
+        Binding("2", "jump_pane(2)", "Sites", show=False),
+        Binding("3", "jump_pane(3)", "Subjects", show=False),
+        Binding("4", "jump_pane(4)", "Jobs", show=False),
+        Binding("5", "jump_pane(5)", "Logs", show=False),
     ]
 
     _SINGLE_KEY_ACTIONS: ClassVar[frozenset[str]] = frozenset(
-        {"quit", "toggle_dark", "toggle_high_contrast", "refresh_data", "load_all"}
+        {
+            "quit",
+            "open_scoped_search",
+            "toggle_help",
+            "toggle_dark",
+            "toggle_high_contrast",
+            "refresh_data",
+            "load_all",
+            "jump_pane",
+        }
     )
 
     def __init__(
@@ -4073,10 +4505,19 @@ class ImednetTuiApp(App[None]):
             else os.environ.get("IMEDNET_HIGH_CONTRAST") == "1"
         )
 
+    def _is_palette_open(self) -> bool:
+        """Return True when Textual's CommandPalette screen is currently open."""
+        return CommandPalette.is_open(cast(App[object], self))
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Gate single-key shortcuts while typing and hide inactive Load All / Escape bindings."""
         del parameters
-        if action in self._SINGLE_KEY_ACTIONS and isinstance(self.focused, Input):
+        if action in self._SINGLE_KEY_ACTIONS and (
+            isinstance(self.focused, Input) or self._is_palette_open()
+        ):
+            return False
+        current_screen: object = self.screen
+        if isinstance(current_screen, HelpModalScreen) and action in self._SINGLE_KEY_ACTIONS:
             return False
         if action == "toggle_dark" and self.high_contrast_enabled:
             return False
@@ -4112,10 +4553,10 @@ class ImednetTuiApp(App[None]):
         self._rerender_job_monitors()
 
     def _sync_high_contrast_classes(self) -> None:
-        """Synchronize the ``high-contrast`` class across the app and dashboard screens."""
+        """Synchronize the ``high-contrast`` class across the app and all active screens."""
         self.set_class(self.high_contrast_enabled, "high-contrast")
         for screen in self.screen_stack:
-            if isinstance(screen, DashboardScreen):
+            if isinstance(screen, (DashboardScreen, HelpModalScreen, CommandPalette)):
                 screen.set_class(self.high_contrast_enabled, "high-contrast")
         self._rerender_job_monitors()
         with contextlib.suppress(Exception):
@@ -4223,6 +4664,56 @@ class ImednetTuiApp(App[None]):
                 group="load-subjects",
             )
             job_monitor.schedule_refresh(retry_placeholders=True)
+
+    def action_command_palette(self) -> None:
+        """Open the global cross-pane command palette (``ctrl+p``)."""
+        if not self.use_command_palette or self._is_palette_open():
+            return
+        dashboard = self._get_dashboard()
+        if dashboard is not None:
+            dashboard.pending_search_scope = None
+        palette = ImednetCommandPalette(
+            placeholder="Search studies, sites, subjects, jobs, logs (or use study:/site:/subject:/job:/log:)...",
+            id="--command-palette",
+        )
+        if self.high_contrast_enabled:
+            palette.add_class("high-contrast")
+        self.push_screen(palette)
+
+    def action_open_scoped_search(self) -> None:
+        """Open the command palette scoped to the active dashboard pane (``/``)."""
+        if not self.use_command_palette or self._is_palette_open():
+            return
+        dashboard = self._get_dashboard()
+        if dashboard is None:
+            return
+        scope = dashboard.active_search_scope()
+        dashboard.pending_search_scope = scope
+        palette = ImednetCommandPalette(
+            providers=[ImednetScopedSearchProvider],
+            placeholder=f"Search {scope}s (or prefix study:/site:/subject:/job:/log:)...",
+            id="--command-palette",
+        )
+        if self.high_contrast_enabled:
+            palette.add_class("high-contrast")
+        self.push_screen(palette)
+
+    def action_toggle_help(self) -> None:
+        """Open or close the scrollable keyboard shortcuts help modal (``?``)."""
+        current_screen: object = self.screen
+        if isinstance(current_screen, HelpModalScreen):
+            current_screen.dismiss(None)
+            return
+        modal = HelpModalScreen()
+        if self.high_contrast_enabled:
+            modal.add_class("high-contrast")
+        self.push_screen(modal)
+
+    def action_jump_pane(self, pane_number: int) -> None:
+        """Jump focus directly to dashboard pane ``1`` through ``5``."""
+        dashboard = self._get_dashboard()
+        if dashboard is not None:
+            dashboard.jump_to_pane(pane_number)
 
     def action_load_all(self) -> None:
         """Load all remaining items across bounded Study, Site, and Subject views."""

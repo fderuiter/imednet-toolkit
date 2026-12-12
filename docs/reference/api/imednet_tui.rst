@@ -25,6 +25,14 @@ imednet\_tui.cli module
    :members:
    :show-inheritance:
 
+imednet\_tui.palette module
+---------------------------
+
+.. automodule:: imednet_tui.palette
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet\_tui.terminal module
 ----------------------------
 
