@@ -1533,32 +1533,38 @@ def _bind_study_poller(
 
 
 def _prepare_records_batch_execution(
-    study_key: str,
+    study_key: str | None,
     records_data: RecordsInput,
     email_notify: bool | str | None,
-    validate_study_key_fn: Callable[[str], None] | None,
+    validate_study_key_fn: Callable[[str | None], Any] | None,
     create_records_fn: Callable[..., Any],
     poll_single_fn: Callable[..., Any] | None,
     poll_many_fn: Callable[..., Any] | None,
     options: _RecordsBatchOptions,
     *,
     prefer_poll_many: bool = False,
-) -> tuple[int, list[dict[str, Any]], Callable[[list[dict[str, Any]]], Any], dict[str, Any]]:
+) -> tuple[str, int, list[dict[str, Any]], Callable[[list[dict[str, Any]]], Any], dict[str, Any]]:
+    from imednet.core.context import (
+        extract_sequence_keywords,
+        resolve_study_key,
+        simulated_record_keywords_context,
+    )
+
+    resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
     if validate_study_key_fn is not None:
-        validate_study_key_fn(study_key)
+        validate_study_key_fn(resolved_study_key)
     schema = options.get("schema")
     skip_val = options.get("skip_validation", False)
     wait = options.get("wait_for_completion", False)
     timeout = options.get("timeout", 300.0)
     interval = options.get("interval", 5.0)
     resolve_results = options.get("resolve_results", True)
-    from imednet.core.context import extract_sequence_keywords, simulated_record_keywords_context
 
     sim_kw = extract_sequence_keywords(records_data)
     normalized = normalize_records_input(
         records_data,
         schema=schema,
-        study_key=study_key,
+        study_key=resolved_study_key,
         skip_validation=skip_val,
     )
     chunk_offset = 0
@@ -1569,7 +1575,11 @@ def _prepare_records_batch_execution(
         chunk_offset += len(chunk)
         with simulated_record_keywords_context(chunk_kw):
             res = create_records_fn(
-                study_key, chunk, email_notify=email_notify, schema=schema, skip_validation=True
+                resolved_study_key,
+                chunk,
+                email_notify=email_notify,
+                schema=schema,
+                skip_validation=True,
             )
         if chunk_kw is not None and inspect.isawaitable(res):
 
@@ -1585,10 +1595,20 @@ def _prepare_records_batch_execution(
         "skip_validation": options.get("skip_validation", False),
         "wait_for_completion": wait,
         "poll_single": _bind_study_poller(
-            study_key, poll_single_fn, wait, interval, timeout, resolve_results=resolve_results
+            resolved_study_key,
+            poll_single_fn,
+            wait,
+            interval,
+            timeout,
+            resolve_results=resolve_results,
         ),
         "poll_many": _bind_study_poller(
-            study_key, poll_many_fn, wait, interval, timeout, resolve_results=resolve_results
+            resolved_study_key,
+            poll_many_fn,
+            wait,
+            interval,
+            timeout,
+            resolve_results=resolve_results,
         ),
         "on_progress": options.get("on_progress"),
         "require_batch_id": wait,
@@ -1597,6 +1617,7 @@ def _prepare_records_batch_execution(
         "prefer_poll_many": prefer_poll_many,
     }
     return (
+        resolved_study_key,
         options.get("chunk_size", DEFAULT_BATCH_CHUNK_SIZE),
         normalized,
         _submit_chunk,
@@ -1605,60 +1626,64 @@ def _prepare_records_batch_execution(
 
 
 def _submit_records_batch_sync(
-    study_key: str,
+    study_key: str | None,
     records_data: RecordsInput,
     email_notify: bool | str | None = None,
     *,
     create_records_fn: Callable[..., Job],
-    validate_study_key_fn: Callable[[str], None] | None = None,
+    validate_study_key_fn: Callable[[str | None], Any] | None = None,
     poll_single_fn: Callable[..., JobStatus] | None = None,
     poll_many_fn: Callable[..., JobPollSummary] | None = None,
     sdk: Any = None,
     prefer_poll_many: bool = False,
     **options: Unpack[_RecordsBatchOptions],
 ) -> BatchSubmissionSummary:
-    chunk_size, normalized, submit_chunk, submit_kwargs = _prepare_records_batch_execution(
-        study_key,
-        records_data,
-        email_notify,
-        validate_study_key_fn,
-        create_records_fn,
-        poll_single_fn,
-        poll_many_fn,
-        options,
-        prefer_poll_many=prefer_poll_many,
+    resolved_study_key, chunk_size, normalized, submit_chunk, submit_kwargs = (
+        _prepare_records_batch_execution(
+            study_key,
+            records_data,
+            email_notify,
+            validate_study_key_fn,
+            create_records_fn,
+            poll_single_fn,
+            poll_many_fn,
+            options,
+            prefer_poll_many=prefer_poll_many,
+        )
     )
     return BatchCoordinator(chunk_size=chunk_size, sdk=sdk).submit(
-        study_key, normalized, submit_chunk, **submit_kwargs
+        resolved_study_key, normalized, submit_chunk, **submit_kwargs
     )
 
 
 async def _submit_records_batch_async(
-    study_key: str,
+    study_key: str | None,
     records_data: RecordsInput,
     email_notify: bool | str | None = None,
     *,
     create_records_fn: Callable[..., Awaitable[Job]],
-    validate_study_key_fn: Callable[[str], None] | None = None,
+    validate_study_key_fn: Callable[[str | None], Any] | None = None,
     poll_single_fn: Callable[..., Awaitable[JobStatus]] | None = None,
     poll_many_fn: Callable[..., Awaitable[JobPollSummary]] | None = None,
     sdk: Any = None,
     prefer_poll_many: bool = False,
     **options: Unpack[_RecordsBatchOptions],
 ) -> BatchSubmissionSummary:
-    chunk_size, normalized, submit_chunk, submit_kwargs = _prepare_records_batch_execution(
-        study_key,
-        records_data,
-        email_notify,
-        validate_study_key_fn,
-        create_records_fn,
-        poll_single_fn,
-        poll_many_fn,
-        options,
-        prefer_poll_many=prefer_poll_many,
+    resolved_study_key, chunk_size, normalized, submit_chunk, submit_kwargs = (
+        _prepare_records_batch_execution(
+            study_key,
+            records_data,
+            email_notify,
+            validate_study_key_fn,
+            create_records_fn,
+            poll_single_fn,
+            poll_many_fn,
+            options,
+            prefer_poll_many=prefer_poll_many,
+        )
     )
     return await AsyncBatchCoordinator(chunk_size=chunk_size, sdk=sdk).submit(
-        study_key, normalized, submit_chunk, **submit_kwargs
+        resolved_study_key, normalized, submit_chunk, **submit_kwargs
     )
 
 

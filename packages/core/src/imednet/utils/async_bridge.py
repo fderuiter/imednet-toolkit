@@ -15,7 +15,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from unittest.mock import NonCallableMock
 
 from imednet.utils.typing import FilterValue, RecordsInput
@@ -465,7 +465,13 @@ class SyncToAsyncFacadeAdapter:
             """Delegate ``get_intervals`` to the wrapped synchronous facade."""
             ...
 
-        async def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+        @overload
+        async def get_job(self, study_key: str | None, batch_id: str) -> JobStatus: ...
+
+        @overload
+        async def get_job(self, *, batch_id: str) -> JobStatus: ...
+
+        async def get_job(self, study_key: str | None = None, batch_id: str = ...) -> JobStatus:
             """Delegate ``get_job`` to the wrapped synchronous facade."""
             ...
 
@@ -521,10 +527,31 @@ class SyncToAsyncFacadeAdapter:
             """Delegate ``get_visits`` to the wrapped synchronous facade."""
             ...
 
+        @overload
         async def create_record(
             self,
-            study_key: str,
+            study_key: str | None,
             records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            *,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job: ...
+
+        @overload
+        async def create_record(
+            self,
+            *,
+            records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job: ...
+
+        async def create_record(
+            self,
+            study_key: str | None = None,
+            records_data: RecordsInput = ...,
             email_notify: bool | str | None = None,
             *,
             schema: ValidationSchemaProtocol | None = None,
@@ -533,10 +560,47 @@ class SyncToAsyncFacadeAdapter:
             """Delegate ``create_record`` to the wrapped synchronous facade."""
             ...
 
+        @overload
         async def create_records_batch(
             self,
-            study_key: str,
+            study_key: str | None,
             records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            *,
+            schema: ValidationSchemaProtocol | None = None,
+            chunk_size: int = 100,
+            skip_validation: bool = False,
+            wait_for_completion: bool = False,
+            timeout: float = 300.0,
+            interval: float = 5.0,
+            on_progress: JobProgressHandler | None = None,
+            dry_run: bool = False,
+            collect_errors: bool = False,
+            resolve_results: bool = True,
+        ) -> BatchSubmissionSummary: ...
+
+        @overload
+        async def create_records_batch(
+            self,
+            *,
+            records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            schema: ValidationSchemaProtocol | None = None,
+            chunk_size: int = 100,
+            skip_validation: bool = False,
+            wait_for_completion: bool = False,
+            timeout: float = 300.0,
+            interval: float = 5.0,
+            on_progress: JobProgressHandler | None = None,
+            dry_run: bool = False,
+            collect_errors: bool = False,
+            resolve_results: bool = True,
+        ) -> BatchSubmissionSummary: ...
+
+        async def create_records_batch(
+            self,
+            study_key: str | None = None,
+            records_data: RecordsInput = ...,
             email_notify: bool | str | None = None,
             *,
             schema: ValidationSchemaProtocol | None = None,
@@ -553,10 +617,33 @@ class SyncToAsyncFacadeAdapter:
             """Delegate ``create_records_batch`` to the wrapped synchronous facade."""
             ...
 
+        @overload
         async def poll_job(
             self,
-            study_key: str,
+            study_key: str | None,
             batch_id: str,
+            *,
+            interval: float = 5,
+            timeout: float = 300,
+            on_progress: JobProgressHandler | None = None,
+            resolve_results: bool = False,
+        ) -> JobStatus: ...
+
+        @overload
+        async def poll_job(
+            self,
+            *,
+            batch_id: str,
+            interval: float = 5,
+            timeout: float = 300,
+            on_progress: JobProgressHandler | None = None,
+            resolve_results: bool = False,
+        ) -> JobStatus: ...
+
+        async def poll_job(
+            self,
+            study_key: str | None = None,
+            batch_id: str = ...,
             *,
             interval: float = 5,
             timeout: float = 300,
@@ -566,10 +653,35 @@ class SyncToAsyncFacadeAdapter:
             """Delegate ``poll_job`` to the wrapped synchronous facade."""
             ...
 
+        @overload
         async def poll_jobs(
             self,
-            study_key: str,
+            study_key: str | None,
             batch_ids: list[str],
+            *,
+            interval: float = 5.0,
+            timeout: float = 300.0,
+            on_progress: JobProgressHandler | None = None,
+            fail_fast: bool = False,
+            resolve_results: bool = False,
+        ) -> JobPollSummary: ...
+
+        @overload
+        async def poll_jobs(
+            self,
+            *,
+            batch_ids: list[str],
+            interval: float = 5.0,
+            timeout: float = 300.0,
+            on_progress: JobProgressHandler | None = None,
+            fail_fast: bool = False,
+            resolve_results: bool = False,
+        ) -> JobPollSummary: ...
+
+        async def poll_jobs(
+            self,
+            study_key: str | None = None,
+            batch_ids: list[str] = ...,
             *,
             interval: float = 5.0,
             timeout: float = 300.0,

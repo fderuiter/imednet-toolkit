@@ -21,6 +21,7 @@ from typing import (
 
 from typing_extensions import deprecated
 
+from imednet.core.context import _UNSET_ARG, require_bound_argument, resolve_study_key
 from imednet.utils.typing import FilterValue, RecordsInput
 
 DEFAULT_BATCH_CHUNK_SIZE = 100
@@ -392,24 +393,17 @@ class _ListOperation(Generic[T, R_co]):
         )
 
 
-def _validate_convenience_study_key(records_endpoint: Any, study_key: str) -> None:
-    """Validate ``study_key`` using the endpoint validator or URL path segment guard."""
+def _validate_convenience_study_key(records_endpoint: Any, study_key: str | None) -> str:
+    """Resolve and validate ``study_key`` using the shared resolver and endpoint validator."""
     from unittest.mock import NonCallableMock
 
     from imednet.core.context import _safe_context_attr
-    from imednet.errors.validation import ConfigurationError
-    from imednet.utils.url import validate_path_segment
 
+    resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
     validate_fn = _safe_context_attr(records_endpoint, "_validate_study_key")
     if callable(validate_fn) and not isinstance(validate_fn, NonCallableMock):
-        validate_fn(study_key)
-        return
-    if study_key is None:
-        raise ConfigurationError(
-            "No study key provided. You must either pass 'study_key' explicitly "
-            "to the endpoint method or set it using ImednetSDK.study_context(...)."
-        )
-    validate_path_segment(study_key, name="study_key")
+        validate_fn(resolved_study_key)
+    return resolved_study_key
 
 
 def _resolve_convenience_schema_adapter(instance: Any, *, is_async: bool) -> Any:
@@ -496,7 +490,7 @@ def _should_prefer_convenience_poll_many(instance: Any, *, is_async: bool) -> bo
 
 async def _submit_async_convenience_batch(
     instance: Any,
-    study_key: str,
+    study_key: str | None,
     records_data: RecordsInput,
     email_notify: bool | str | None = None,
     *,
@@ -596,16 +590,49 @@ class SyncSDKConvenienceMixin:
     )
     get_visits: _ListOperation[Visit, list[Visit]] = _ListOperation("visits", "get_visits")
 
+    @overload
+    def get_job(self, study_key: str | None, batch_id: str) -> JobStatus: ...
+
+    @overload
+    def get_job(self, *, batch_id: str) -> JobStatus: ...
+
     @_trace_method
-    def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+    def get_job(
+        self,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
+    ) -> JobStatus:
         """Get job status."""
-        return self.jobs.get(study_key, batch_id)
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="get_job")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        return self.jobs.get(resolved_study_key, bound_batch_id)
+
+    @overload
+    def create_record(
+        self,
+        study_key: str | None,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    @overload
+    def create_record(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
 
     @_trace_method
     def create_record(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -618,34 +645,75 @@ class SyncSDKConvenienceMixin:
         )
         from imednet.utils.tabular import normalize_records_input
 
-        sim_kw = extract_sequence_keywords(records_data)
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create_record"
+        )
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        sim_kw = extract_sequence_keywords(bound_records_data)
         normalized = normalize_records_input(
-            records_data,
+            bound_records_data,
             schema=schema,
-            study_key=study_key,
+            study_key=resolved_study_key,
             skip_validation=skip_validation,
         )
         with simulated_record_keywords_context(sim_kw):
             if skip_validation:
                 return self.records.create(
-                    study_key,
+                    resolved_study_key,
                     normalized,
                     email_notify=email_notify,
                     schema=schema,
                     skip_validation=True,
                 )
             return self.records.create(
-                study_key,
+                resolved_study_key,
                 normalized,
                 email_notify=email_notify,
                 schema=schema,
             )
 
+    @overload
+    def create_records_batch(
+        self,
+        study_key: str | None,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    def create_records_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
     @_trace_method
     def create_records_batch(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -663,6 +731,9 @@ class SyncSDKConvenienceMixin:
         from imednet.core.context import _safe_context_attr
         from imednet.utils.batch_coordinator import _submit_records_batch_sync
 
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create_records_batch"
+        )
         poll_single_fn = (
             (lambda *args, **kwargs: self.poll_job(*args, **kwargs))
             if callable(_safe_context_attr(self, "poll_job"))
@@ -675,7 +746,7 @@ class SyncSDKConvenienceMixin:
         )
         return _submit_records_batch_sync(
             study_key,
-            records_data,
+            bound_records_data,
             email_notify,
             validate_study_key_fn=lambda sk: _validate_convenience_study_key(self.records, sk),
             create_records_fn=lambda *args, **kwargs: self.records.create(*args, **kwargs),
@@ -695,11 +766,34 @@ class SyncSDKConvenienceMixin:
             resolve_results=resolve_results,
         )
 
+    @overload
+    def poll_job(
+        self,
+        study_key: str | None,
+        batch_id: str,
+        *,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    def poll_job(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
     @_trace_method
     def poll_job(
         self,
-        study_key: str,
-        batch_id: str,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
         *,
         interval: float = 5,
         timeout: float = 300,
@@ -707,27 +801,58 @@ class SyncSDKConvenienceMixin:
         resolve_results: bool = False,
     ) -> JobStatus:
         """Poll a job until it reaches a terminal state, optionally resolving ``resultUrl`` payloads."""
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll_job")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         if resolve_results:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll, "resolve_results"):
                 return self.jobs.poll(
-                    study_key,
-                    batch_id,
+                    resolved_study_key,
+                    bound_batch_id,
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
                     resolve_results=True,
                 )
         return self.jobs.poll(
-            study_key, batch_id, interval=interval, timeout=timeout, on_progress=on_progress
+            resolved_study_key,
+            bound_batch_id,
+            interval=interval,
+            timeout=timeout,
+            on_progress=on_progress,
         )
+
+    @overload
+    def poll_jobs(
+        self,
+        study_key: str | None,
+        batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    def poll_jobs(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
 
     @_trace_method
     def poll_jobs(
         self,
-        study_key: str,
-        batch_ids: list[str],
+        study_key: str | None = None,
+        batch_ids: list[str] = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -736,13 +861,15 @@ class SyncSDKConvenienceMixin:
         resolve_results: bool = False,
     ) -> JobPollSummary:
         """Poll multiple jobs concurrently until terminal states, optionally resolving ``resultUrl`` payloads."""
+        bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_jobs")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         if resolve_results:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll_many, "resolve_results"):
                 return self.jobs.poll_many(
-                    study_key,
-                    batch_ids,
+                    resolved_study_key,
+                    bound_batch_ids,
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
@@ -750,8 +877,8 @@ class SyncSDKConvenienceMixin:
                     resolve_results=True,
                 )
         return self.jobs.poll_many(
-            study_key,
-            batch_ids,
+            resolved_study_key,
+            bound_batch_ids,
             interval=interval,
             timeout=timeout,
             on_progress=on_progress,
@@ -804,16 +931,49 @@ class AsyncSDKConvenienceMixin:
         "visits", "get_visits", is_async=True
     )
 
+    @overload
+    async def get_job(self, study_key: str | None, batch_id: str) -> JobStatus: ...
+
+    @overload
+    async def get_job(self, *, batch_id: str) -> JobStatus: ...
+
     @_async_trace_method
-    async def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+    async def get_job(
+        self,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
+    ) -> JobStatus:
         """Asynchronously get job status."""
-        return await self.jobs.get(study_key, batch_id)
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="get_job")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        return await self.jobs.get(resolved_study_key, bound_batch_id)
+
+    @overload
+    async def create_record(
+        self,
+        study_key: str | None,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    @overload
+    async def create_record(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
 
     @_async_trace_method
     async def create_record(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -826,34 +986,75 @@ class AsyncSDKConvenienceMixin:
         )
         from imednet.utils.tabular import normalize_records_input
 
-        sim_kw = extract_sequence_keywords(records_data)
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create_record"
+        )
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        sim_kw = extract_sequence_keywords(bound_records_data)
         normalized = normalize_records_input(
-            records_data,
+            bound_records_data,
             schema=schema,
-            study_key=study_key,
+            study_key=resolved_study_key,
             skip_validation=skip_validation,
         )
         with simulated_record_keywords_context(sim_kw):
             if skip_validation:
                 return await self.records.create(
-                    study_key,
+                    resolved_study_key,
                     normalized,
                     email_notify=email_notify,
                     schema=schema,
                     skip_validation=True,
                 )
             return await self.records.create(
-                study_key,
+                resolved_study_key,
                 normalized,
                 email_notify=email_notify,
                 schema=schema,
             )
 
+    @overload
+    async def create_records_batch(
+        self,
+        study_key: str | None,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    async def create_records_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
     @_async_trace_method
     async def create_records_batch(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -868,10 +1069,13 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate once and submit records in bounded chunks."""
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create_records_batch"
+        )
         return await _submit_async_convenience_batch(
             self,
             study_key,
-            records_data,
+            bound_records_data,
             email_notify,
             schema=schema,
             chunk_size=chunk_size,
@@ -885,11 +1089,34 @@ class AsyncSDKConvenienceMixin:
             resolve_results=resolve_results,
         )
 
+    @overload
+    async def poll_job(
+        self,
+        study_key: str | None,
+        batch_id: str,
+        *,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    async def poll_job(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
     @_async_trace_method
     async def poll_job(
         self,
-        study_key: str,
-        batch_id: str,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
         *,
         interval: float = 5,
         timeout: float = 300,
@@ -897,27 +1124,58 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = False,
     ) -> JobStatus:
         """Asynchronously poll a job until terminal state, optionally resolving ``resultUrl`` payloads."""
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll_job")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         if resolve_results:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll, "resolve_results"):
                 return await self.jobs.poll(
-                    study_key,
-                    batch_id,
+                    resolved_study_key,
+                    bound_batch_id,
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
                     resolve_results=True,
                 )
         return await self.jobs.poll(
-            study_key, batch_id, interval=interval, timeout=timeout, on_progress=on_progress
+            resolved_study_key,
+            bound_batch_id,
+            interval=interval,
+            timeout=timeout,
+            on_progress=on_progress,
         )
+
+    @overload
+    async def poll_jobs(
+        self,
+        study_key: str | None,
+        batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    async def poll_jobs(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
 
     @_async_trace_method
     async def poll_jobs(
         self,
-        study_key: str,
-        batch_ids: list[str],
+        study_key: str | None = None,
+        batch_ids: list[str] = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -926,13 +1184,15 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = False,
     ) -> JobPollSummary:
         """Asynchronously poll multiple jobs concurrently, optionally resolving ``resultUrl`` payloads."""
+        bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_jobs")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         if resolve_results:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll_many, "resolve_results"):
                 return await self.jobs.poll_many(
-                    study_key,
-                    batch_ids,
+                    resolved_study_key,
+                    bound_batch_ids,
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
@@ -940,8 +1200,8 @@ class AsyncSDKConvenienceMixin:
                     resolve_results=True,
                 )
         return await self.jobs.poll_many(
-            study_key,
-            batch_ids,
+            resolved_study_key,
+            bound_batch_ids,
             interval=interval,
             timeout=timeout,
             on_progress=on_progress,
@@ -1006,18 +1266,51 @@ class AsyncSDKConvenienceMixin:
         "visits", "async_get_visits", is_async=True, deprecated_instead="get_visits"
     )
 
+    @overload
+    async def async_get_job(self, study_key: str | None, batch_id: str) -> JobStatus: ...
+
+    @overload
+    async def async_get_job(self, *, batch_id: str) -> JobStatus: ...
+
     @deprecated("Use 'await sdk.get_job(...)' instead.")
     @_async_trace_method
-    async def async_get_job(self, study_key: str, batch_id: str) -> JobStatus:
+    async def async_get_job(
+        self,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
+    ) -> JobStatus:
         """Deprecated alias for :meth:`get_job`."""
-        return await self.jobs.get(study_key, batch_id)
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="async_get_job")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        return await self.jobs.get(resolved_study_key, bound_batch_id)
+
+    @overload
+    async def async_create_record(
+        self,
+        study_key: str | None,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    @overload
+    async def async_create_record(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
 
     @deprecated("Use 'await sdk.create_record(...)' instead.")
     @_async_trace_method
     async def async_create_record(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -1030,35 +1323,76 @@ class AsyncSDKConvenienceMixin:
         )
         from imednet.utils.tabular import normalize_records_input
 
-        sim_kw = extract_sequence_keywords(records_data)
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="async_create_record"
+        )
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        sim_kw = extract_sequence_keywords(bound_records_data)
         normalized = normalize_records_input(
-            records_data,
+            bound_records_data,
             schema=schema,
-            study_key=study_key,
+            study_key=resolved_study_key,
             skip_validation=skip_validation,
         )
         with simulated_record_keywords_context(sim_kw):
             if skip_validation:
                 return await self.records.create(
-                    study_key,
+                    resolved_study_key,
                     normalized,
                     email_notify=email_notify,
                     schema=schema,
                     skip_validation=True,
                 )
             return await self.records.create(
-                study_key,
+                resolved_study_key,
                 normalized,
                 email_notify=email_notify,
                 schema=schema,
             )
 
+    @overload
+    async def async_create_records_batch(
+        self,
+        study_key: str | None,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    async def async_create_records_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
     @deprecated("Use 'await sdk.create_records_batch(...)' instead.")
     @_async_trace_method
     async def async_create_records_batch(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -1073,10 +1407,13 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`create_records_batch`."""
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="async_create_records_batch"
+        )
         return await _submit_async_convenience_batch(
             self,
             study_key,
-            records_data,
+            bound_records_data,
             email_notify,
             schema=schema,
             chunk_size=chunk_size,
@@ -1090,12 +1427,35 @@ class AsyncSDKConvenienceMixin:
             resolve_results=resolve_results,
         )
 
+    @overload
+    async def async_poll_job(
+        self,
+        study_key: str | None,
+        batch_id: str,
+        *,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    async def async_poll_job(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
     @deprecated("Use 'await sdk.poll_job(...)' instead.")
     @_async_trace_method
     async def async_poll_job(
         self,
-        study_key: str,
-        batch_id: str,
+        study_key: str | None = None,
+        batch_id: str = _UNSET_ARG,
         *,
         interval: float = 5,
         timeout: float = 300,
@@ -1103,28 +1463,59 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = False,
     ) -> JobStatus:
         """Deprecated alias for :meth:`poll_job`."""
+        bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="async_poll_job")
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         if resolve_results:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll, "resolve_results"):
                 return await self.jobs.poll(
-                    study_key,
-                    batch_id,
+                    resolved_study_key,
+                    bound_batch_id,
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
                     resolve_results=True,
                 )
         return await self.jobs.poll(
-            study_key, batch_id, interval=interval, timeout=timeout, on_progress=on_progress
+            resolved_study_key,
+            bound_batch_id,
+            interval=interval,
+            timeout=timeout,
+            on_progress=on_progress,
         )
+
+    @overload
+    async def async_poll_jobs(
+        self,
+        study_key: str | None,
+        batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    async def async_poll_jobs(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
 
     @deprecated("Use 'await sdk.poll_jobs(...)' instead.")
     @_async_trace_method
     async def async_poll_jobs(
         self,
-        study_key: str,
-        batch_ids: list[str],
+        study_key: str | None = None,
+        batch_ids: list[str] = _UNSET_ARG,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -1133,13 +1524,17 @@ class AsyncSDKConvenienceMixin:
         resolve_results: bool = False,
     ) -> JobPollSummary:
         """Deprecated alias for :meth:`poll_jobs`."""
+        bound_batch_ids = require_bound_argument(
+            batch_ids, name="batch_ids", method="async_poll_jobs"
+        )
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
         if resolve_results:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
             if _accepts_kwarg(self.jobs.poll_many, "resolve_results"):
                 return await self.jobs.poll_many(
-                    study_key,
-                    batch_ids,
+                    resolved_study_key,
+                    bound_batch_ids,
                     interval=interval,
                     timeout=timeout,
                     on_progress=on_progress,
@@ -1147,8 +1542,8 @@ class AsyncSDKConvenienceMixin:
                     resolve_results=True,
                 )
         return await self.jobs.poll_many(
-            study_key,
-            batch_ids,
+            resolved_study_key,
+            bound_batch_ids,
             interval=interval,
             timeout=timeout,
             on_progress=on_progress,

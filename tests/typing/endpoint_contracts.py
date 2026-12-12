@@ -159,11 +159,11 @@ def sync_contract(sdk: ImednetSDK) -> None:
     assert_type(batch_summary.successful_records, list[dict[str, Any]])
     assert_type(batch_summary.record_errors, list[dict[str, Any]])
     # Invalid scalar RecordsInput values must be rejected under mypy --strict
-    sdk.records.create('S', 123)  # type: ignore[arg-type]
-    sdk.records.create('S', None)  # type: ignore[arg-type]
+    sdk.records.create('S', 123)  # type: ignore[call-overload]
+    sdk.records.create('S', None)  # type: ignore[call-overload]
     sdk.records.create('S', b'raw-bytes')  # type: ignore[arg-type]
-    sdk.records.create('S', BaseRecordRequest(form_key='DEMOG'))  # type: ignore[arg-type]
-    sdk.records.create_batch('S', {'formKey': 'DEMOG'})  # type: ignore[arg-type]
+    sdk.records.create('S', BaseRecordRequest(form_key='DEMOG'))  # type: ignore[call-overload]
+    sdk.records.create_batch('S', {'formKey': 'DEMOG'})  # type: ignore[call-overload]
     assert_type(sdk.sites.list('S'), Iterator[Site])
     assert_type(sdk.sites.get('S', 1), Site)
     assert_type(sdk.studies.list(), Iterator[Study])
@@ -208,8 +208,8 @@ def sync_contract(sdk: ImednetSDK) -> None:
     assert_type(sdk.create_record('S', req_seq), Job)
     assert_type(sdk.create_records_batch('S', [{'a': 1}]), BatchSubmissionSummary)
     assert_type(sdk.create_records_batch('S', list(req_seq)), BatchSubmissionSummary)
-    sdk.create_record('S', 42)  # type: ignore[arg-type]
-    sdk.create_records_batch('S', BaseRecordRequest(formKey='DEMOG'))  # type: ignore[arg-type]
+    sdk.create_record('S', 42)  # type: ignore[call-overload]
+    sdk.create_records_batch('S', BaseRecordRequest(formKey='DEMOG'))  # type: ignore[call-overload]
     assert_type(sdk.poll_job('S', 'B', interval=1.0, timeout=30.0), JobStatus)
     assert_type(sdk.poll_job('S', 'B', resolve_results=True), JobStatus)
     assert_type(facade.poll_job('S', 'B', resolve_results=True), JobStatus)
@@ -301,6 +301,32 @@ def sync_contract(sdk: ImednetSDK) -> None:
     assert _sync_cm
     with sdk.study_context('S') as scoped_sdk:
         assert_type(scoped_sdk, ImednetSDK)
+        assert_type(scoped_sdk.records.create(None, [{'formKey': 'DEMOG'}]), Job)
+        assert_type(scoped_sdk.records.create(records_data=[{'formKey': 'DEMOG'}]), Job)
+        assert_type(scoped_sdk.records.create_batch(None, [{'a': 1}]), BatchSubmissionSummary)
+        assert_type(
+            scoped_sdk.records.create_batch(records_data=[{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(scoped_sdk.jobs.get(None, 'B'), JobStatus)
+        assert_type(scoped_sdk.jobs.get(item_id='B'), JobStatus)
+        assert_type(scoped_sdk.jobs.poll(None, 'B'), JobStatus)
+        assert_type(scoped_sdk.jobs.poll(batch_id='B'), JobStatus)
+        assert_type(scoped_sdk.jobs.poll_many(None, ['B1']), JobPollSummary)
+        assert_type(scoped_sdk.jobs.poll_many(batch_ids=['B1']), JobPollSummary)
+        assert_type(scoped_sdk.get_job(None, 'B'), JobStatus)
+        assert_type(scoped_sdk.get_job(batch_id='B'), JobStatus)
+        assert_type(scoped_sdk.create_record(None, [{'formKey': 'DEMOG'}]), Job)
+        assert_type(scoped_sdk.create_record(records_data=[{'formKey': 'DEMOG'}]), Job)
+        assert_type(scoped_sdk.create_records_batch(None, [{'a': 1}]), BatchSubmissionSummary)
+        assert_type(
+            scoped_sdk.create_records_batch(records_data=[{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(scoped_sdk.poll_job(None, 'B'), JobStatus)
+        assert_type(scoped_sdk.poll_job(batch_id='B'), JobStatus)
+        assert_type(scoped_sdk.poll_jobs(None, ['B1']), JobPollSummary)
+        assert_type(scoped_sdk.poll_jobs(batch_ids=['B1']), JobPollSummary)
     _facade_sync_cm: AbstractContextManager[ImednetFacade] = facade.study_context('S')
     assert _facade_sync_cm
     with facade.study_context('S') as scoped_facade:
@@ -316,6 +342,19 @@ def sync_contract(sdk: ImednetSDK) -> None:
         assert_type(scoped_facade.get_users(), list[User])
         assert_type(scoped_facade.get_variables(), list[Variable])
         assert_type(scoped_facade.get_visits(), list[Visit])
+        assert_type(scoped_facade.get_job(None, 'B'), JobStatus)
+        assert_type(scoped_facade.get_job(batch_id='B'), JobStatus)
+        assert_type(scoped_facade.create_record(None, [{'formKey': 'DEMOG'}]), Job)
+        assert_type(scoped_facade.create_record(records_data=[{'formKey': 'DEMOG'}]), Job)
+        assert_type(scoped_facade.create_records_batch(None, [{'a': 1}]), BatchSubmissionSummary)
+        assert_type(
+            scoped_facade.create_records_batch(records_data=[{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(scoped_facade.poll_job(None, 'B'), JobStatus)
+        assert_type(scoped_facade.poll_job(batch_id='B'), JobStatus)
+        assert_type(scoped_facade.poll_jobs(None, ['B1']), JobPollSummary)
+        assert_type(scoped_facade.poll_jobs(batch_ids=['B1']), JobPollSummary)
 
     assert_type(sdk.workflows, SyncWorkflowsNamespaceProtocol)
     assert_type(sdk.workflows.data_extraction.extract_records_by_criteria('S'), list[Record])
@@ -452,7 +491,7 @@ async def async_contract(sdk: AsyncImednetSDK) -> None:
         Job,
     )
     assert_type(await sdk.records.create_batch('S', [{'a': 1}]), BatchSubmissionSummary)
-    await sdk.records.create('S', 123)  # type: ignore[arg-type]
+    await sdk.records.create('S', 123)  # type: ignore[call-overload]
     assert_type(sdk.sites.list('S'), AsyncIterator[Site])
     assert_type(await sdk.sites.get('S', 1), Site)
     assert_type(sdk.studies.list(), AsyncIterator[Study])
@@ -528,6 +567,38 @@ async def async_contract(sdk: AsyncImednetSDK) -> None:
     assert _async_cm
     with sdk.study_context('S') as scoped_async_sdk:
         assert_type(scoped_async_sdk, AsyncImednetSDK)
+        assert_type(await scoped_async_sdk.records.create(None, [{'formKey': 'DEMOG'}]), Job)
+        assert_type(await scoped_async_sdk.records.create(records_data=[{'formKey': 'DEMOG'}]), Job)
+        assert_type(
+            await scoped_async_sdk.records.create_batch(None, [{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(
+            await scoped_async_sdk.records.create_batch(records_data=[{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(await scoped_async_sdk.jobs.get(None, 'B'), JobStatus)
+        assert_type(await scoped_async_sdk.jobs.get(item_id='B'), JobStatus)
+        assert_type(await scoped_async_sdk.jobs.poll(None, 'B'), JobStatus)
+        assert_type(await scoped_async_sdk.jobs.poll(batch_id='B'), JobStatus)
+        assert_type(await scoped_async_sdk.jobs.poll_many(None, ['B1']), JobPollSummary)
+        assert_type(await scoped_async_sdk.jobs.poll_many(batch_ids=['B1']), JobPollSummary)
+        assert_type(await scoped_async_sdk.get_job(None, 'B'), JobStatus)
+        assert_type(await scoped_async_sdk.get_job(batch_id='B'), JobStatus)
+        assert_type(await scoped_async_sdk.create_record(None, [{'formKey': 'DEMOG'}]), Job)
+        assert_type(await scoped_async_sdk.create_record(records_data=[{'formKey': 'DEMOG'}]), Job)
+        assert_type(
+            await scoped_async_sdk.create_records_batch(None, [{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(
+            await scoped_async_sdk.create_records_batch(records_data=[{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(await scoped_async_sdk.poll_job(None, 'B'), JobStatus)
+        assert_type(await scoped_async_sdk.poll_job(batch_id='B'), JobStatus)
+        assert_type(await scoped_async_sdk.poll_jobs(None, ['B1']), JobPollSummary)
+        assert_type(await scoped_async_sdk.poll_jobs(batch_ids=['B1']), JobPollSummary)
     _facade_async_cm: AbstractContextManager[AsyncImednetFacade] = facade.study_context('S')
     assert _facade_async_cm
     with facade.study_context('S') as scoped_async_facade:
@@ -543,6 +614,25 @@ async def async_contract(sdk: AsyncImednetSDK) -> None:
         assert_type(await scoped_async_facade.get_users(), list[User])
         assert_type(await scoped_async_facade.get_variables(), list[Variable])
         assert_type(await scoped_async_facade.get_visits(), list[Visit])
+        assert_type(await scoped_async_facade.get_job(None, 'B'), JobStatus)
+        assert_type(await scoped_async_facade.get_job(batch_id='B'), JobStatus)
+        assert_type(await scoped_async_facade.create_record(None, [{'formKey': 'DEMOG'}]), Job)
+        assert_type(
+            await scoped_async_facade.create_record(records_data=[{'formKey': 'DEMOG'}]),
+            Job,
+        )
+        assert_type(
+            await scoped_async_facade.create_records_batch(None, [{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(
+            await scoped_async_facade.create_records_batch(records_data=[{'a': 1}]),
+            BatchSubmissionSummary,
+        )
+        assert_type(await scoped_async_facade.poll_job(None, 'B'), JobStatus)
+        assert_type(await scoped_async_facade.poll_job(batch_id='B'), JobStatus)
+        assert_type(await scoped_async_facade.poll_jobs(None, ['B1']), JobPollSummary)
+        assert_type(await scoped_async_facade.poll_jobs(batch_ids=['B1']), JobPollSummary)
 
     assert_type(sdk.workflows, AsyncWorkflowsNamespaceProtocol)
     assert_type(await sdk.workflows.data_extraction.extract_records_by_criteria('S'), list[Record])

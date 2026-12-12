@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from imednet.core.context import get_study_context, sdk_governance_context
+from imednet.core.context import resolve_study_key, sdk_governance_context
 from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEndpoint
 from imednet.core.endpoint.strategies import MappingParamProcessor
 from imednet.core.endpoint.structs import ParamState
@@ -149,7 +149,12 @@ class UsersEndpoint(UsersOperationDef, EdcSyncListEndpoint[User]):  # type: igno
 
         check_pandas("users_to_dataframe")
         with sdk_governance_context(self):
-            resolved_study_key = study_key or get_study_context()
+            resolved_study_key = resolve_study_key(
+                study_key if study_key is not None else filters.get("studyKey"),
+                requires_study_key=self.requires_study_key,
+                allow_missing=True,
+                validate=False,
+            )
             users = list(self.list(study_key=study_key, **filters))
             return users_to_dataframe(users, mask_phi=mask_phi, study_key=resolved_study_key)
 
@@ -181,6 +186,11 @@ class AsyncUsersEndpoint(UsersOperationDef, EdcAsyncListEndpoint[User]):  # type
 
         check_pandas("users_to_dataframe")
         with sdk_governance_context(self):
-            resolved_study_key = study_key or get_study_context()
+            resolved_study_key = resolve_study_key(
+                study_key if study_key is not None else filters.get("studyKey"),
+                requires_study_key=self.requires_study_key,
+                allow_missing=True,
+                validate=False,
+            )
             users = [user async for user in self.list(study_key=study_key, **filters)]
             return users_to_dataframe(users, mask_phi=mask_phi, study_key=resolved_study_key)

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 from unittest.mock import NonCallableMock
 
 from imednet.constants import LARGE_PAGE_SIZE
-from imednet.core.context import get_study_context, sdk_governance_context
+from imednet.core.context import (
+    _UNSET_ARG,
+    require_bound_argument,
+    resolve_study_key,
+    sdk_governance_context,
+)
 from imednet.core.endpoint.dispatch import execute_operation
 from imednet.core.endpoint.edc_mixin import EdcAsyncListGetEndpoint, EdcSyncListGetEndpoint
 from imednet.core.endpoint.operations.record_create import RecordCreateOperation
@@ -80,8 +85,8 @@ class RecordsOperationDef:
     @execute_operation
     def create(
         self,
-        study_key: str,
-        records_data: RecordsInput,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -90,7 +95,7 @@ class RecordsOperationDef:
         """Create one or more records in a study.
 
         Args:
-            study_key: The study key.
+            study_key: The study key, or ``None`` / omitted to resolve from active ``study_context``.
             records_data: Record dicts, a pandas DataFrame, or a CSV file path.
             email_notify: Whether to send email notifications.
             schema: Optional validation schema (SchemaCache or DataDictionary).
@@ -105,22 +110,28 @@ class RecordsOperationDef:
             simulated_record_keywords_context,
         )
 
-        self._validate_study_key(study_key)  # type: ignore
-        sim_kw = extract_sequence_keywords(records_data) or get_simulated_record_keywords_context()
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create"
+        )
+        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        self._validate_study_key(resolved_study_key)  # type: ignore
+        sim_kw = (
+            extract_sequence_keywords(bound_records_data) or get_simulated_record_keywords_context()
+        )
         normalized = normalize_records_input(
-            records_data,
+            bound_records_data,
             schema=schema,
-            study_key=study_key,
+            study_key=resolved_study_key,
             skip_validation=skip_validation,
         )
-        path = self._get_endpoint_path(study_key)  # type: ignore
+        path = self._get_endpoint_path(resolved_study_key)  # type: ignore
         with simulated_record_keywords_context(sim_kw):
             return RecordCreateOperation[Job](
                 path=path,
                 records_data=normalized,
                 email_notify=email_notify,
                 schema=schema,
-                study_key=study_key,
+                study_key=resolved_study_key,
                 skip_validation=skip_validation,
             )
 
@@ -128,10 +139,82 @@ class RecordsOperationDef:
 class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # type: ignore[misc]
     """API endpoint for interacting with records (form instances)."""
 
+    if TYPE_CHECKING:
+
+        @overload  # type: ignore[override]
+        def create(
+            self,
+            study_key: str | None,
+            records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            *,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job: ...
+
+        @overload
+        def create(
+            self,
+            *,
+            records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job: ...
+
+        def create(
+            self,
+            study_key: str | None = None,
+            records_data: RecordsInput = ...,
+            email_notify: bool | str | None = None,
+            *,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job:
+            """Create or update records in a study."""
+            ...
+
+    @overload
     def create_batch(
         self,
-        study_key: str,
+        study_key: str | None,
         records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    def create_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    def create_batch(
+        self,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -146,6 +229,9 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
         """Validate once, submit records in bounded chunks, and optionally poll jobs."""
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create_batch"
+        )
 
         def _poll_one(sk: str, bid: str, **kw: Any) -> Any:
             ep = JobsEndpoint(client=self._require_sync_client())
@@ -162,7 +248,7 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
         with sdk_governance_context(self):
             return _submit_records_batch_sync(
                 study_key,
-                records_data,
+                bound_records_data,
                 email_notify,
                 validate_study_key_fn=self._validate_study_key,
                 create_records_fn=self.create,
@@ -207,7 +293,12 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
 
         check_pandas("records_to_dataframe")
         with sdk_governance_context(self):
-            resolved_study_key = study_key or get_study_context()
+            resolved_study_key = resolve_study_key(
+                study_key if study_key is not None else filters.get("studyKey"),
+                requires_study_key=self.requires_study_key,
+                allow_missing=True,
+                validate=False,
+            )
             records = list(self.list(study_key=study_key, **filters))
             return records_to_dataframe(
                 records,
@@ -220,10 +311,82 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
 class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record]):  # type: ignore[misc]
     """Async API endpoint for interacting with records (form instances)."""
 
+    if TYPE_CHECKING:
+
+        @overload  # type: ignore[override]
+        async def create(
+            self,
+            study_key: str | None,
+            records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            *,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job: ...
+
+        @overload
+        async def create(
+            self,
+            *,
+            records_data: RecordsInput,
+            email_notify: bool | str | None = None,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job: ...
+
+        async def create(
+            self,
+            study_key: str | None = None,
+            records_data: RecordsInput = ...,
+            email_notify: bool | str | None = None,
+            *,
+            schema: ValidationSchemaProtocol | None = None,
+            skip_validation: bool = False,
+        ) -> Job:
+            """Asynchronously create or update records in a study."""
+            ...
+
+    @overload
     async def create_batch(
         self,
-        study_key: str,
+        study_key: str | None,
         records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    async def create_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: ValidationSchemaProtocol | None = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    async def create_batch(
+        self,
+        study_key: str | None = None,
+        records_data: RecordsInput = _UNSET_ARG,
         email_notify: bool | str | None = None,
         *,
         schema: ValidationSchemaProtocol | None = None,
@@ -238,6 +401,9 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
         resolve_results: bool = True,
     ) -> BatchSubmissionSummary:
         """Validate once, asynchronously submit records in bounded chunks, and optionally poll."""
+        bound_records_data = require_bound_argument(
+            records_data, name="records_data", method="create_batch"
+        )
 
         def _poll_one(sk: str, bid: str, **kw: Any) -> Any:
             ep = AsyncJobsEndpoint(async_client=self._require_async_client())
@@ -254,7 +420,7 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
         with sdk_governance_context(self):
             return await _submit_records_batch_async(
                 study_key,
-                records_data,
+                bound_records_data,
                 email_notify,
                 validate_study_key_fn=self._validate_study_key,
                 create_records_fn=self.create,
@@ -299,7 +465,12 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
 
         check_pandas("records_to_dataframe")
         with sdk_governance_context(self):
-            resolved_study_key = study_key or get_study_context()
+            resolved_study_key = resolve_study_key(
+                study_key if study_key is not None else filters.get("studyKey"),
+                requires_study_key=self.requires_study_key,
+                allow_missing=True,
+                validate=False,
+            )
             records = [record async for record in self.list(study_key=study_key, **filters)]
             return records_to_dataframe(
                 records,

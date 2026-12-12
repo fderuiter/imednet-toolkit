@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from imednet.core.context import get_study_context, sdk_governance_context
+from imednet.core.context import resolve_study_key, sdk_governance_context
 from imednet.core.endpoint.base import (
     AsyncGetEndpoint,
     AsyncListEndpoint,
@@ -25,9 +25,15 @@ _EDC_BASE_PATH = "/api/v1/edc/studies"
 
 def _inject_study_key(filters: dict[str, Any]) -> dict[str, Any]:
     """Inject the default study key from context into filters if absent."""
-    study_key = get_study_context()
-    if "studyKey" not in filters and study_key:
-        filters["studyKey"] = study_key
+    if "studyKey" not in filters:
+        study_key = resolve_study_key(
+            None,
+            requires_study_key=True,
+            allow_missing=True,
+            validate=False,
+        )
+        if study_key:
+            filters["studyKey"] = study_key
     return filters
 
 
@@ -103,10 +109,11 @@ class EdcSyncListEndpoint(_EdcEndpointBase, SyncListEndpoint[T]):
         feature_name = _dataframe_feature_name(self.PATH)
         check_pandas(feature_name)
         with sdk_governance_context(self):
-            resolved_study_key = (
-                study_key
-                if isinstance(study_key, str) and study_key
-                else (get_study_context() if getattr(self, "requires_study_key", True) else None)
+            resolved_study_key = resolve_study_key(
+                study_key if study_key is not None else filters.get("studyKey"),
+                requires_study_key=getattr(self, "requires_study_key", True),
+                allow_missing=True,
+                validate=False,
             )
             items = list(self.list(study_key=study_key, **filters))
             return _models_to_dataframe(
@@ -147,10 +154,11 @@ class EdcAsyncListEndpoint(_EdcEndpointBase, AsyncListEndpoint[T]):
         feature_name = _dataframe_feature_name(self.PATH)
         check_pandas(feature_name)
         with sdk_governance_context(self):
-            resolved_study_key = (
-                study_key
-                if isinstance(study_key, str) and study_key
-                else (get_study_context() if getattr(self, "requires_study_key", True) else None)
+            resolved_study_key = resolve_study_key(
+                study_key if study_key is not None else filters.get("studyKey"),
+                requires_study_key=getattr(self, "requires_study_key", True),
+                allow_missing=True,
+                validate=False,
             )
             items = [item async for item in self.list(study_key=study_key, **filters)]
             return _models_to_dataframe(

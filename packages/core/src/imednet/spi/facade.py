@@ -5,7 +5,7 @@ allowing for easier mocking and decoupling in dependent packages.
 """
 
 from contextlib import AbstractContextManager
-from typing import TYPE_CHECKING, Protocol, Self
+from typing import TYPE_CHECKING, Protocol, Self, overload
 
 from imednet.auth import AuthStrategy
 from imednet.models.codings import Coding
@@ -81,11 +81,17 @@ class ImednetFacade(Protocol):
         """
         ...
 
-    def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+    @overload
+    def get_job(self, study_key: str | None, batch_id: str) -> JobStatus: ...
+
+    @overload
+    def get_job(self, *, batch_id: str) -> JobStatus: ...
+
+    def get_job(self, study_key: str | None = None, batch_id: str = ...) -> JobStatus:
         """Fetch the status of a specific background job.
 
         Args:
-            study_key: The unique identifier for the study.
+            study_key: The unique identifier for the study, or omitted inside ``study_context``.
             batch_id: The unique identifier for the job batch.
 
         Returns:
@@ -202,10 +208,31 @@ class ImednetFacade(Protocol):
         """
         ...
 
+    @overload
     def create_record(
         self,
-        study_key: str,
+        study_key: str | None,
         records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: "ValidationSchemaProtocol | None" = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    @overload
+    def create_record(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: "ValidationSchemaProtocol | None" = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    def create_record(
+        self,
+        study_key: str | None = None,
+        records_data: RecordsInput = ...,
         email_notify: bool | str | None = None,
         *,
         schema: "ValidationSchemaProtocol | None" = None,
@@ -214,7 +241,7 @@ class ImednetFacade(Protocol):
         """Submit a request to create one or more data records.
 
         Args:
-            study_key: The unique identifier for the study.
+            study_key: The unique identifier for the study, or omitted inside ``study_context``.
             records_data: Record dicts, a pandas DataFrame, or a CSV file path.
             email_notify: Optional email notification settings.
             schema: Optional validation schema.
@@ -225,10 +252,47 @@ class ImednetFacade(Protocol):
         """
         ...
 
+    @overload
     def create_records_batch(
         self,
-        study_key: str,
+        study_key: str | None,
         records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: "ValidationSchemaProtocol | None" = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    def create_records_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: "ValidationSchemaProtocol | None" = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    def create_records_batch(
+        self,
+        study_key: str | None = None,
+        records_data: RecordsInput = ...,
         email_notify: bool | str | None = None,
         *,
         schema: "ValidationSchemaProtocol | None" = None,
@@ -245,10 +309,33 @@ class ImednetFacade(Protocol):
         """Submit records in bounded chunks with optional multi-job polling."""
         ...
 
+    @overload
     def poll_job(
         self,
-        study_key: str,
+        study_key: str | None,
         batch_id: str,
+        *,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    def poll_job(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    def poll_job(
+        self,
+        study_key: str | None = None,
+        batch_id: str = ...,
         *,
         interval: float = 5,
         timeout: float = 300,
@@ -258,7 +345,7 @@ class ImednetFacade(Protocol):
         """Wait for a background job to reach a terminal state.
 
         Args:
-            study_key: The unique identifier for the study.
+            study_key: The unique identifier for the study, or omitted inside ``study_context``.
             batch_id: The unique identifier for the job batch.
             interval: Time between poll attempts in seconds.
             timeout: Maximum time to wait in seconds.
@@ -270,10 +357,35 @@ class ImednetFacade(Protocol):
         """
         ...
 
+    @overload
     def poll_jobs(
         self,
-        study_key: str,
+        study_key: str | None,
         batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    def poll_jobs(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    def poll_jobs(
+        self,
+        study_key: str | None = None,
+        batch_ids: list[str] = ...,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
@@ -337,11 +449,17 @@ class AsyncImednetFacade(Protocol):
         """
         ...
 
-    async def get_job(self, study_key: str, batch_id: str) -> JobStatus:
+    @overload
+    async def get_job(self, study_key: str | None, batch_id: str) -> JobStatus: ...
+
+    @overload
+    async def get_job(self, *, batch_id: str) -> JobStatus: ...
+
+    async def get_job(self, study_key: str | None = None, batch_id: str = ...) -> JobStatus:
         """Asynchronously fetch the status of a specific background job.
 
         Args:
-            study_key: The unique identifier for the study.
+            study_key: The unique identifier for the study, or omitted inside ``study_context``.
             batch_id: The unique identifier for the job batch.
 
         Returns:
@@ -466,10 +584,31 @@ class AsyncImednetFacade(Protocol):
         """
         ...
 
+    @overload
     async def create_record(
         self,
-        study_key: str,
+        study_key: str | None,
         records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: "ValidationSchemaProtocol | None" = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    @overload
+    async def create_record(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: "ValidationSchemaProtocol | None" = None,
+        skip_validation: bool = False,
+    ) -> Job: ...
+
+    async def create_record(
+        self,
+        study_key: str | None = None,
+        records_data: RecordsInput = ...,
         email_notify: bool | str | None = None,
         *,
         schema: "ValidationSchemaProtocol | None" = None,
@@ -478,7 +617,7 @@ class AsyncImednetFacade(Protocol):
         """Asynchronously submit a request to create one or more data records.
 
         Args:
-            study_key: The unique identifier for the study.
+            study_key: The unique identifier for the study, or omitted inside ``study_context``.
             records_data: Record dicts, a pandas DataFrame, or a CSV file path.
             email_notify: Optional email notification settings.
             schema: Optional validation schema.
@@ -489,10 +628,47 @@ class AsyncImednetFacade(Protocol):
         """
         ...
 
+    @overload
     async def create_records_batch(
         self,
-        study_key: str,
+        study_key: str | None,
         records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        *,
+        schema: "ValidationSchemaProtocol | None" = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    @overload
+    async def create_records_batch(
+        self,
+        *,
+        records_data: RecordsInput,
+        email_notify: bool | str | None = None,
+        schema: "ValidationSchemaProtocol | None" = None,
+        chunk_size: int = DEFAULT_BATCH_CHUNK_SIZE,
+        skip_validation: bool = False,
+        wait_for_completion: bool = False,
+        timeout: float = 300.0,
+        interval: float = 5.0,
+        on_progress: JobProgressHandler | None = None,
+        dry_run: bool = False,
+        collect_errors: bool = False,
+        resolve_results: bool = True,
+    ) -> BatchSubmissionSummary: ...
+
+    async def create_records_batch(
+        self,
+        study_key: str | None = None,
+        records_data: RecordsInput = ...,
         email_notify: bool | str | None = None,
         *,
         schema: "ValidationSchemaProtocol | None" = None,
@@ -509,10 +685,33 @@ class AsyncImednetFacade(Protocol):
         """Asynchronously submit records in bounded chunks with optional multi-job polling."""
         ...
 
+    @overload
     async def poll_job(
         self,
-        study_key: str,
+        study_key: str | None,
         batch_id: str,
+        *,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    @overload
+    async def poll_job(
+        self,
+        *,
+        batch_id: str,
+        interval: float = 5,
+        timeout: float = 300,
+        on_progress: JobProgressHandler | None = None,
+        resolve_results: bool = False,
+    ) -> JobStatus: ...
+
+    async def poll_job(
+        self,
+        study_key: str | None = None,
+        batch_id: str = ...,
         *,
         interval: float = 5,
         timeout: float = 300,
@@ -522,7 +721,7 @@ class AsyncImednetFacade(Protocol):
         """Asynchronously wait for a background job to reach a terminal state.
 
         Args:
-            study_key: The unique identifier for the study.
+            study_key: The unique identifier for the study, or omitted inside ``study_context``.
             batch_id: The unique identifier for the job batch.
             interval: Time between poll attempts in seconds.
             timeout: Maximum time to wait in seconds.
@@ -534,10 +733,35 @@ class AsyncImednetFacade(Protocol):
         """
         ...
 
+    @overload
     async def poll_jobs(
         self,
-        study_key: str,
+        study_key: str | None,
         batch_ids: list[str],
+        *,
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    @overload
+    async def poll_jobs(
+        self,
+        *,
+        batch_ids: list[str],
+        interval: float = 5.0,
+        timeout: float = 300.0,
+        on_progress: JobProgressHandler | None = None,
+        fail_fast: bool = False,
+        resolve_results: bool = False,
+    ) -> JobPollSummary: ...
+
+    async def poll_jobs(
+        self,
+        study_key: str | None = None,
+        batch_ids: list[str] = ...,
         *,
         interval: float = 5.0,
         timeout: float = 300.0,
