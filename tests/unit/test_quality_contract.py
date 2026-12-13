@@ -540,8 +540,15 @@ def _assert_guardrail_contract(
     assert "packages/*/pyproject.toml" in parsed_filters["packaging"]
     assert "docs/**" in parsed_filters["docs_pr"]
 
+    changed_files_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "changed-files")
+    assert (
+        " ".join(str(changed_files_step.get("if", "")).split())
+        == "github.event_name != 'workflow_dispatch'"
+    )
+
     set_matrix_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "set-matrix")
     set_matrix_env = set_matrix_step.get("env", {})
+    assert set_matrix_env.get("EVENT_NAME") == "${{ github.event_name }}"
     assert (
         set_matrix_env.get("ALL_CHANGED_FILES")
         == "${{ steps.changed-files.outputs.all_modified_files }}"
@@ -551,7 +558,10 @@ def _assert_guardrail_contract(
         == "${{ steps.changed-files.outputs.all_old_new_renamed_files }}"
     )
     assert "all_changed_files" not in str(set_matrix_env)
-    assert "ALL_OLD_NEW_RENAMED_FILES" in str(set_matrix_step.get("run", ""))
+    set_matrix_run = str(set_matrix_step.get("run", ""))
+    assert "ALL_OLD_NEW_RENAMED_FILES" in set_matrix_run
+    assert "workflow_dispatch" in set_matrix_run
+    assert "printf '' | python3 scripts/ci_plan.py" in set_matrix_run
 
     ci_gate = jobs["ci-gate"]
     ci_gate_if = " ".join(str(ci_gate.get("if", "")).split())
@@ -1104,6 +1114,8 @@ def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
         sandbox_if = " ".join(str(sandbox_job["if"]).split())
         assert "needs.plan.outputs.run_integration == 'true'" in sandbox_if
         assert "needs.plan.outputs.matrix != '[]'" in sandbox_if
+        if wf_name == "ci.yml":
+            assert "github.event_name == 'workflow_dispatch'" in sandbox_if
         if wf_name == "main-assurance.yml":
             assert "github.event_name == 'schedule'" in sandbox_if
             assert "github.event_name == 'push'" in sandbox_if
@@ -2394,6 +2406,26 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             all_packages_json,
             "true",
         ),
+        (
+            "workflow_dispatch",
+            "README.md",
+            "",
+            "true",
+            "true",
+            all_packages_json,
+            all_packages_json,
+            "true",
+        ),
+        (
+            "workflow_dispatch",
+            "README.md",
+            "AGENTS.md,README.md",
+            "true",
+            "true",
+            all_packages_json,
+            all_packages_json,
+            "true",
+        ),
     ):
         out_file = tmp_path / "github_output.txt"
         out_file.write_text("", encoding="utf-8")
@@ -2667,6 +2699,62 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-core-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Manual workflow_dispatch run: full matrix and integration-sandbox succeed -> passes
+        (
+            {
+                "EVENT_NAME": "workflow_dispatch",
+                "TEST_MATRIX": all_packages_json,
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": (
+                    '["plugins-sinks","plugins-tui","plugins-workflows","providers-airflow"]'
+                ),
+                "BUILD_MATRIX": all_packages_json,
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"build":{"result":"success"},'
+            '"test-core-supported-python":{"result":"success"},'
+            '"test-supported-python":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"success"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Manual workflow_dispatch run: integration-sandbox skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "workflow_dispatch",
+                "TEST_MATRIX": all_packages_json,
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": (
+                    '["plugins-sinks","plugins-tui","plugins-workflows","providers-airflow"]'
+                ),
+                "BUILD_MATRIX": all_packages_json,
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_SUPPORTED_PYTHON": "true",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS_PR": "false",
+            },
+            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"build":{"result":"success"},'
+            '"test-core-supported-python":{"result":"success"},'
+            '"test-supported-python":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             1,
         ),
         # Any cancelled job -> blocks
