@@ -1,5 +1,71 @@
 # Changelog
 
+## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v1.2.0...apache-airflow-providers-imednet-v2.0.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* retire scheduled smoke tests and harden validation ([#1702](https://github.com/fderuiter/imednet-toolkit/issues/1702))
+
+### Features
+
+* **airflow:** add provider metadata, deferrable trigger, and SDK parity ([#2004](https://github.com/fderuiter/imednet-toolkit/issues/2004)) ([2763e22](https://github.com/fderuiter/imednet-toolkit/commit/2763e22cfe08226230345de354731620d22909cf))
+* **airflow:** align Airflow 3 provider UI metadata, template fields, and SQL exports ([#1999](https://github.com/fderuiter/imednet-toolkit/issues/1999)) ([fb5b4c0](https://github.com/fderuiter/imednet-toolkit/commit/fb5b4c0dcf68200855f79f00e0bf75ef07e3eb65))
+* centralize default PHI masking across enrichment and exports ([#1936](https://github.com/fderuiter/imednet-toolkit/issues/1936)) ([99a0bc0](https://github.com/fderuiter/imednet-toolkit/commit/99a0bc0aef9d389c48a53d1841ddb10f23516d33))
+* **core:** implement built-in simulation transport and in-memory fixture state ([#1735](https://github.com/fderuiter/imednet-toolkit/issues/1735)) ([193ea00](https://github.com/fderuiter/imednet-toolkit/commit/193ea008c01545b3c562e66f3bef6c5f3580d7b5))
+* dynamic sdk sinks resolution with architectural import guard ([#1865](https://github.com/fderuiter/imednet-toolkit/issues/1865)) ([50ef9e7](https://github.com/fderuiter/imednet-toolkit/commit/50ef9e728bde341e322b58a25adaea3dec5283dc))
+* embed CDISC SDTM transformation and standards readiness in core SPI ([#2002](https://github.com/fderuiter/imednet-toolkit/issues/2002)) ([1d7ca31](https://github.com/fderuiter/imednet-toolkit/commit/1d7ca3164a958194be9aae5e3e5746912de78112))
+* enforce mode-safe plugin protocols and static types ([#2000](https://github.com/fderuiter/imednet-toolkit/issues/2000)) ([5c46bfa](https://github.com/fderuiter/imednet-toolkit/commit/5c46bfaf7f321e7026f5d6fbabfcec5acee2e954))
+* gate study readiness via bounded pre-write spool ([#2229](https://github.com/fderuiter/imednet-toolkit/issues/2229)) ([eb956cd](https://github.com/fderuiter/imednet-toolkit/commit/eb956cd270089577b0cb6407c1fee682a6f1069f))
+* **jobs:** implement pydantic job lifecycle state machine with monotonic transition validation ([#1674](https://github.com/fderuiter/imednet-toolkit/issues/1674)) ([a8f171e](https://github.com/fderuiter/imednet-toolkit/commit/a8f171eeb48df2108c2ad3b26716f9b4792fa047))
+* merge tabular records with Snowflake schema evolution ([a596cc1](https://github.com/fderuiter/imednet-toolkit/commit/a596cc154cc426f5c3c51139139b281e0951c1ca))
+* unify CDISC ODM 1.3.2 and Dataset-JSON v1.1 exchange ([#2188](https://github.com/fderuiter/imednet-toolkit/issues/2188)) ([06fc815](https://github.com/fderuiter/imednet-toolkit/commit/06fc815163d5f5c8e56c439297b3d4ad437903ef))
+* unify streaming batches and ledger checkpoints via SPI ([#1912](https://github.com/fderuiter/imednet-toolkit/issues/1912)) ([820d2b6](https://github.com/fderuiter/imednet-toolkit/commit/820d2b621ec78ff2f7b10d6ea9a62174a578d94e))
+* **validation:** enforce structured hard-error blocking in quality gate ([#2332](https://github.com/fderuiter/imednet-toolkit/issues/2332)) ([2bd069e](https://github.com/fderuiter/imednet-toolkit/commit/2bd069eb6cbb499302406e2d8aa95ffbad6c9692))
+
+
+### Bug Fixes
+
+* **airflow:** enforce optimistic Variable CAS and target-scoped stream names ([#2152](https://github.com/fderuiter/imednet-toolkit/issues/2152)) ([fd55407](https://github.com/fderuiter/imednet-toolkit/commit/fd55407d6543aa4a2d4dbb1d5838b24d77c43a88))
+* **airflow:** fail fast on malformed connection extra JSON ([#2293](https://github.com/fderuiter/imednet-toolkit/issues/2293)) ([81f497a](https://github.com/fderuiter/imednet-toolkit/commit/81f497ab5b3f76969206e52ebee8fcc275babeee))
+* **airflow:** isolate sensor summaries and credential guards ([#2053](https://github.com/fderuiter/imednet-toolkit/issues/2053)) ([9ddbb06](https://github.com/fderuiter/imednet-toolkit/commit/9ddbb06782ffbceeeb1375dc5847323590d3f000))
+* **airflow:** repair Airflow 3 provider discovery, XCom checkpoints, and DuckDB dispatch ([#1970](https://github.com/fderuiter/imednet-toolkit/issues/1970)) ([e778b17](https://github.com/fderuiter/imednet-toolkit/commit/e778b17e91025a11e0aeb11d8eee8d558cb09700))
+* **airflow:** restore export delegation and core 1.x installation ([#1709](https://github.com/fderuiter/imednet-toolkit/issues/1709)) ([1d17233](https://github.com/fderuiter/imednet-toolkit/commit/1d172334ae24553d69b8941d9fc0fa13a02d19d9))
+* **airflow:** restore get_conn method on ImednetHook ([#1826](https://github.com/fderuiter/imednet-toolkit/issues/1826)) ([263678f](https://github.com/fderuiter/imednet-toolkit/commit/263678f4332f56ab966b33b2b1f872fe3abd8ec2))
+* **airflow:** sync provider aliases and isolate dummy-Airflow test modules ([#2007](https://github.com/fderuiter/imednet-toolkit/issues/2007)) ([c4236be](https://github.com/fderuiter/imednet-toolkit/commit/c4236be941cb2d1281b7d3870378debee74e1b73))
+* **airflow:** unify destination resolution and deprecate export_func ([#2233](https://github.com/fderuiter/imednet-toolkit/issues/2233)) ([4a8c429](https://github.com/fderuiter/imednet-toolkit/commit/4a8c429fe70965a95c9ed79e2b424d31a2548fc8))
+* **airflow:** use Airflow Variable checkpoints and verify Job resultUrl ([#1995](https://github.com/fderuiter/imednet-toolkit/issues/1995)) ([ce2e65c](https://github.com/fderuiter/imednet-toolkit/commit/ce2e65c14ce46ad999d80498d4f78d9d0fcbc7d2))
+* **airflow:** wrap DuckDB export delegation in provider ([#1741](https://github.com/fderuiter/imednet-toolkit/issues/1741)) ([d0cd1b7](https://github.com/fderuiter/imednet-toolkit/commit/d0cd1b727ad5151d12170bdebe991268f49f8dd3))
+* align export contracts across SDK, CLI, and Airflow ([#2150](https://github.com/fderuiter/imednet-toolkit/issues/2150)) ([05702c6](https://github.com/fderuiter/imednet-toolkit/commit/05702c63d18abc56879be6a821e4796760ddebc2))
+* align package manifests, contributor docs, and drift validators ([#2038](https://github.com/fderuiter/imednet-toolkit/issues/2038)) ([d0fa6a5](https://github.com/fderuiter/imednet-toolkit/commit/d0fa6a51660645035f8f77607302c63ee8d30cd5))
+* **core,airflow:** guard optional pandas import and stabilize Airflow 3.4 CI suites ([#2005](https://github.com/fderuiter/imednet-toolkit/issues/2005)) ([b0e99ff](https://github.com/fderuiter/imednet-toolkit/commit/b0e99ff852d5e19c3d88b5d312a0a4cb39da344f))
+* **docs:** fix examples and expand docs verification scripts ([#1945](https://github.com/fderuiter/imednet-toolkit/issues/1945)) ([78b3ad8](https://github.com/fderuiter/imednet-toolkit/commit/78b3ad859e67b930bbb396c12622914cca1d0892))
+* **export:** enforce idempotent incremental syncs and retain SDTM lineage ([#2068](https://github.com/fderuiter/imednet-toolkit/issues/2068)) ([29f9857](https://github.com/fderuiter/imednet-toolkit/commit/29f9857e2b5ad022a6a3c3bd6dc2ab860a0635a8))
+* pass resolved Config and scope HTTP client lifecycles ([#1929](https://github.com/fderuiter/imednet-toolkit/issues/1929)) ([ff6775b](https://github.com/fderuiter/imednet-toolkit/commit/ff6775b444dac188d128533afa0e5cdc87c48f14))
+* **providers-airflow:** guard lazy provider imports and forward subprocess env ([#1719](https://github.com/fderuiter/imednet-toolkit/issues/1719)) ([6842ca4](https://github.com/fderuiter/imednet-toolkit/commit/6842ca475d224d0e4f69fccc0b9d792371995363))
+* repair core and Airflow runtime contracts ([#2176](https://github.com/fderuiter/imednet-toolkit/issues/2176)) ([df53a15](https://github.com/fderuiter/imednet-toolkit/commit/df53a15205b5bf73aef35d8a04987b9448453325))
+* resolve Airflow destination connections and merge Snowflake batches ([c2a1b79](https://github.com/fderuiter/imednet-toolkit/commit/c2a1b7955b86c5c58e9339a80ffd90f3ddf94c07))
+* resolve explicit authentication without placeholder credentials ([#1749](https://github.com/fderuiter/imednet-toolkit/issues/1749)) ([154e593](https://github.com/fderuiter/imednet-toolkit/commit/154e593c141b96e1233f072e7d9f4a9ee5ceee0d))
+* retire scheduled smoke tests and harden validation ([#1702](https://github.com/fderuiter/imednet-toolkit/issues/1702)) ([a46cce8](https://github.com/fderuiter/imednet-toolkit/commit/a46cce8759edd1fe4035cdf3075a441d8fe1b8a6))
+* **retries:** enforce pagination ownership and configured sink attempts ([#1710](https://github.com/fderuiter/imednet-toolkit/issues/1710)) ([ac185b2](https://github.com/fderuiter/imednet-toolkit/commit/ac185b275ee9055e46f9e62f0650a1c720ae99a5))
+* **sdtm:** unify SPI SDTM pipeline and standards CLI ([#2105](https://github.com/fderuiter/imednet-toolkit/issues/2105)) ([a6d0dc4](https://github.com/fderuiter/imednet-toolkit/commit/a6d0dc4294408e91dfd8e0aa7a8010335c2d4f90))
+* **security:** standardize PHI redaction on SensitivityRegistry ([#1923](https://github.com/fderuiter/imednet-toolkit/issues/1923)) ([cb52acc](https://github.com/fderuiter/imednet-toolkit/commit/cb52accc22789ee6f805bc8f8d6cc1f2c9379dad))
+* **security:** validate and encode API path segments strictly ([#1968](https://github.com/fderuiter/imednet-toolkit/issues/1968)) ([78e605b](https://github.com/fderuiter/imednet-toolkit/commit/78e605bea40845d6a3130aafe432091b58357b49))
+* tighten internal lower bounds and validate SPI compatibility ([#2214](https://github.com/fderuiter/imednet-toolkit/issues/2214)) ([72a88d2](https://github.com/fderuiter/imednet-toolkit/commit/72a88d223d77cbc65de900c3c51a95ab16f68bde))
+* unify opt-in quality gates and optional variable readiness scoring ([#2046](https://github.com/fderuiter/imednet-toolkit/issues/2046)) ([f2c54b8](https://github.com/fderuiter/imednet-toolkit/commit/f2c54b89084f84d6e482ed7eaa2795e529336131))
+* unify SDTM, naming convention, and CDISC exchange contracts ([#2205](https://github.com/fderuiter/imednet-toolkit/issues/2205)) ([321ce1e](https://github.com/fderuiter/imednet-toolkit/commit/321ce1e6018218ec175225ba5d6a27dade290ca0))
+
+
+### Performance Improvements
+
+* **export:** stream study records once across per-form exports ([#1996](https://github.com/fderuiter/imednet-toolkit/issues/1996)) ([3fec197](https://github.com/fderuiter/imednet-toolkit/commit/3fec1974fecc1f27f55c220aefc744910cbe2d8a))
+
+
+### Documentation
+
+* align guides, demos, and READMEs to current fixtures ([#2016](https://github.com/fderuiter/imednet-toolkit/issues/2016)) ([86c2aec](https://github.com/fderuiter/imednet-toolkit/commit/86c2aec01ba3cd2f1a640e23e39f53b3c019cc8b))
+* curate README routes, wheel metadata, and validation gates ([#2045](https://github.com/fderuiter/imednet-toolkit/issues/2045)) ([17e94e4](https://github.com/fderuiter/imednet-toolkit/commit/17e94e4fbab0953f66dccdf4c79079947f08b7d6))
+
 ## [1.2.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v1.1.0...apache-airflow-providers-imednet-v1.2.0) (2026-11-23)
 
 
