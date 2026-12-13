@@ -1,3 +1,4 @@
+import gc
 import json
 import logging
 import statistics
@@ -57,6 +58,7 @@ def calibrate_runner_cpu(runs: int = BENCHMARK_RUNS, iterations: int = 5000) -> 
     """Measure median CPU speed on a deterministic synthetic Python/Pydantic workload."""
     samples: list[float] = []
     for _ in range(runs):
+        gc.collect()
         start = time.perf_counter()
         items = [
             _CalibrationItem.model_validate(
@@ -87,12 +89,14 @@ def run_benchmarks(record_count: int = 10000) -> dict[str, float]:
     results = {}
     cache = SchemaCache()
 
+    gc.collect()
     start = time.perf_counter()
     records = generate_records(record_count, cache)
     elapsed = time.perf_counter() - start
     results["record_generation_latency"] = elapsed
     print(f"Generated {record_count} records in {elapsed:.4f}s")
 
+    gc.collect()
     start = time.perf_counter()
     for r in records:
         if isinstance(r, BaseModel):
@@ -103,6 +107,7 @@ def run_benchmarks(record_count: int = 10000) -> dict[str, float]:
     results["mongo_conversion_latency"] = elapsed
     print(f"Mongo conversion (serialization) for {record_count} records in {elapsed:.4f}s")
 
+    gc.collect()
     start = time.perf_counter()
     _to_snake_case.cache_clear()
     _records_to_arrow_table(records)
@@ -114,6 +119,7 @@ def run_benchmarks(record_count: int = 10000) -> dict[str, float]:
         f"(cache hits: {cache_info.hits}, misses: {cache_info.misses})"
     )
 
+    gc.collect()
     start = time.perf_counter()
     nodes = []
     edges = []
