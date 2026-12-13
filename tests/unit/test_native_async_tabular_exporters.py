@@ -23,6 +23,10 @@ import pytest
 from imednet.integrations import (
     SinkConfig,
     async_export,
+    async_export_to_csv,
+    async_export_to_duckdb_by_form,
+    async_export_to_hive_parquet,
+    async_export_to_sql_by_form,
     export,
     register_tabular_target,
 )
@@ -38,6 +42,7 @@ from imednet.models.studies import Study
 from imednet.models.subjects import Subject
 from imednet.models.variables import Variable
 from imednet.models.visits import Visit
+from imednet.utils.async_bridge import SyncToAsyncFacadeAdapter
 from imednet.utils.tabular import MASKED_SENTINEL
 
 ALL_12_TARGETS: tuple[str, ...] = (
@@ -934,5 +939,231 @@ async def test_async_quality_gate_executes_on_native_tabular_export(tmp_path: Pa
         path=str(out),
         quality_gate_enabled=True,
     )
+    df = pd.read_csv(out)
+    assert len(df) == 2
+
+
+# ---------------------------------------------------------------------------
+# 7. Strict AsyncImednetFacade & SyncToAsyncFacadeAdapter Canonical Methods
+# ---------------------------------------------------------------------------
+
+
+class _StrictAsyncFacade:
+    """Strict AsyncImednetFacade double exposing only canonical get_* methods.
+
+    Intentionally omits raw endpoint attributes (`.forms`, `.variables`, `.sites`,
+    `.intervals`, `.visits`, `.records`) and any legacy `list_*` methods.
+    """
+
+    def __init__(self, data: dict[str, list[Any]]) -> None:
+        self._data = {k: list(v) for k, v in data.items()}
+        self.calls: list[tuple[str, str | None, dict[str, Any]]] = []
+
+    def _filter_by_form_id(self, items: list[Any], kwargs: dict[str, Any]) -> list[Any]:
+        form_ids = kwargs.get("formId")
+        if form_ids is not None:
+            allowed = {form_ids} if isinstance(form_ids, int) else set(form_ids)
+            return [x for x in items if getattr(x, "form_id", None) in allowed]
+        return list(items)
+
+    async def get_forms(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        self.calls.append(("get_forms", study_key, dict(kwargs)))
+        return list(self._data["forms"])
+
+    async def get_variables(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        self.calls.append(("get_variables", study_key, dict(kwargs)))
+        return self._filter_by_form_id(self._data["variables"], kwargs)
+
+    async def get_sites(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        self.calls.append(("get_sites", study_key, dict(kwargs)))
+        return list(self._data["sites"])
+
+    async def get_intervals(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        self.calls.append(("get_intervals", study_key, dict(kwargs)))
+        return list(self._data["intervals"])
+
+    async def get_visits(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        self.calls.append(("get_visits", study_key, dict(kwargs)))
+        return list(self._data["visits"])
+
+    async def get_records(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        self.calls.append(("get_records", study_key, dict(kwargs)))
+        return self._filter_by_form_id(self._data["records"], kwargs)
+
+
+class _StrictSyncFacade:
+    """Strict synchronous ImednetFacade double exposing only canonical get_* methods."""
+
+    def __init__(self, data: dict[str, list[Any]]) -> None:
+        self._data = {k: list(v) for k, v in data.items()}
+
+    def _filter_by_form_id(self, items: list[Any], kwargs: dict[str, Any]) -> list[Any]:
+        form_ids = kwargs.get("formId")
+        if form_ids is not None:
+            allowed = {form_ids} if isinstance(form_ids, int) else set(form_ids)
+            return [x for x in items if getattr(x, "form_id", None) in allowed]
+        return list(items)
+
+    def get_forms(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["forms"])
+
+    def get_variables(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return self._filter_by_form_id(self._data["variables"], kwargs)
+
+    def get_sites(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["sites"])
+
+    def get_intervals(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["intervals"])
+
+    def get_visits(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["visits"])
+
+    def get_records(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return self._filter_by_form_id(self._data["records"], kwargs)
+
+
+class _PartialStrictAsyncFacade:
+    """Partial async stub omitting optional metadata lookup methods."""
+
+    def __init__(self, data: dict[str, list[Any]]) -> None:
+        self._data = {k: list(v) for k, v in data.items()}
+
+    async def get_forms(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["forms"])
+
+    async def get_variables(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["variables"])
+
+    async def get_records(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        return list(self._data["records"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facade_kind", ["strict_facade", "sync_to_async_adapter"])
+async def test_strict_facade_and_sync_to_async_adapter_exporters(
+    tmp_path: Path,
+    facade_kind: str,
+) -> None:
+    """Async tabular exporters work via canonical get_* methods without raw endpoints."""
+    data = _sample_study_fixtures()
+    facade: Any
+    if facade_kind == "strict_facade":
+        facade = _StrictAsyncFacade(data)
+    else:
+        facade = SyncToAsyncFacadeAdapter(_StrictSyncFacade(data))  # type: ignore[arg-type]
+
+    for endpoint_attr in ("forms", "variables", "sites", "intervals", "visits", "records"):
+        assert not hasattr(facade, endpoint_attr)
+
+    # 1. CSV populates siteName and intervalName via _async_prime_mapper_lookup_caches
+    csv_path = tmp_path / f"{facade_kind}.csv"
+    await async_export_to_csv(facade, "STUDY1", str(csv_path))
+    df_csv = pd.read_csv(csv_path)
+    assert len(df_csv) == 2
+    assert df_csv["siteName"].tolist() == ["Boston General", "Boston General"]
+    assert df_csv["intervalName"].tolist() == ["Screening", "Screening"]
+
+    # 2. Hive Parquet writes DM and AE partitions with hydrated lookup fields
+    hive_dir = tmp_path / f"{facade_kind}_hive"
+    await async_export_to_hive_parquet(facade, "STUDY1", str(hive_dir))
+    for fk in ("DM", "AE"):
+        part_dir = hive_dir / "study_key=STUDY1" / f"form_key={fk}"
+        assert list(part_dir.rglob("*.parquet")), f"Missing parquet files for {fk}"
+        df_part = ds.dataset(part_dir, ignore_prefixes=[]).to_table().to_pandas()
+        assert len(df_part) == 1
+        assert df_part["siteName"].tolist() == ["Boston General"]
+        assert df_part["intervalName"].tolist() == ["Screening"]
+
+    # 3. DuckDB by form writes DM and AE tables
+    duckdb_path = tmp_path / f"{facade_kind}_forms.duckdb"
+    await async_export_to_duckdb_by_form(facade, "STUDY1", str(duckdb_path))
+    with duckdb.connect(str(duckdb_path)) as conn:
+        tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+        assert {"DM", "AE"}.issubset(tables)
+        df_dm = conn.execute('SELECT * FROM "DM"').fetchdf()
+        df_ae = conn.execute('SELECT * FROM "AE"').fetchdf()
+        assert len(df_dm) == 1
+        assert len(df_ae) == 1
+        assert df_dm["siteName"].tolist() == ["Boston General"]
+        assert df_ae["intervalName"].tolist() == ["Screening"]
+
+    # 4. SQL by form writes DM and AE tables
+    sqlite_path = tmp_path / f"{facade_kind}_forms.db"
+    await async_export_to_sql_by_form(facade, "STUDY1", f"sqlite:///{sqlite_path}")
+    with sqlite3.connect(sqlite_path) as sconn:
+        sql_tables = {
+            row[0]
+            for row in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert {"DM", "AE"}.issubset(sql_tables)
+        df_sql_dm = pd.read_sql('SELECT * FROM "DM"', sconn)
+        df_sql_ae = pd.read_sql('SELECT * FROM "AE"', sconn)
+        assert len(df_sql_dm) == 1
+        assert len(df_sql_ae) == 1
+        assert df_sql_dm["siteName"].tolist() == ["Boston General"]
+        assert df_sql_ae["intervalName"].tolist() == ["Screening"]
+
+
+@pytest.mark.asyncio
+async def test_strict_facade_form_whitelist_and_sdtm_domain_branches(tmp_path: Path) -> None:
+    """All three branches of _async_build_form_export_contexts use canonical get_* methods."""
+    data = _sample_study_fixtures()
+
+    # Branch 1 (default with populated form_whitelist): passes formId filter to get_variables
+    facade_whitelist = _StrictAsyncFacade(data)
+    db_wl = tmp_path / "whitelist.db"
+    await async_export_to_sql_by_form(
+        facade_whitelist,
+        "STUDY1",
+        f"sqlite:///{db_wl}",
+        form_whitelist=[10],
+    )
+    with sqlite3.connect(db_wl) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert tables == {"DM"}
+        assert len(pd.read_sql('SELECT * FROM "DM"', conn)) == 1
+    var_calls = [c for c in facade_whitelist.calls if c[0] == "get_variables"]
+    assert var_calls and var_calls[0][2].get("formId") == [10]
+
+    # Branch 2 (empty form_whitelist): fetches forms via get_forms and skips get_variables
+    facade_empty = _StrictAsyncFacade(data)
+    db_empty = tmp_path / "empty_wl.db"
+    await async_export_to_sql_by_form(
+        facade_empty,
+        "STUDY1",
+        f"sqlite:///{db_empty}",
+        form_whitelist=[],
+    )
+    assert any(c[0] == "get_forms" for c in facade_empty.calls)
+    assert not any(c[0] == "get_variables" for c in facade_empty.calls)
+
+    # Branch 3 (as_sdtm=True with sdtm_domain): filters forms and fetches variables via get_*
+    facade_sdtm = _StrictAsyncFacade(data)
+    hive_sdtm = tmp_path / "sdtm_ae_hive"
+    await async_export_to_hive_parquet(
+        facade_sdtm,
+        "STUDY1",
+        str(hive_sdtm),
+        as_sdtm=True,
+        sdtm_domain="AE",
+    )
+    ae_dir = hive_sdtm / "study_key=STUDY1" / "form_key=AE"
+    dm_dir = hive_sdtm / "study_key=STUDY1" / "form_key=DM"
+    assert list(ae_dir.rglob("*.parquet"))
+    assert not dm_dir.exists()
+    df_ae = ds.dataset(ae_dir, ignore_prefixes=[]).to_table().to_pandas()
+    assert len(df_ae) == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_strict_facade_omitting_optional_metadata_methods(tmp_path: Path) -> None:
+    """Partial stubs omitting optional get_sites/get_intervals/get_visits still export cleanly."""
+    facade = _PartialStrictAsyncFacade(_sample_study_fixtures())
+    out = tmp_path / "partial.csv"
+    await async_export_to_csv(facade, "STUDY1", str(out))
     df = pd.read_csv(out)
     assert len(df) == 2
