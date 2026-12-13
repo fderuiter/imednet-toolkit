@@ -249,7 +249,7 @@ Configuration requirements:
 - Automated Release PR creation, lockfile commits, and GitHub Release creation in
   `.github/workflows/release-please.yml` work out of the box using `github.token` as a fallback
   (and support manual `workflow_dispatch` on `main`). Configuring a repository-scoped GitHub App is
-  **optional**—when using `github.token`, Release PR updates do not automatically trigger
+  **optional**. When using `github.token`, Release PR updates do not automatically trigger
   `pull_request` CI checks until a maintainer reopens the PR or configures the optional GitHub App
   (granted `Contents`, `Issues`, and `Pull requests` read/write permissions on `imednet-toolkit`)
   with `RELEASE_PLEASE_CLIENT_ID` (from the App's Client ID field) and `RELEASE_PLEASE_PRIVATE_KEY`
