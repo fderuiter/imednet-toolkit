@@ -2671,3 +2671,96 @@ def test_unknown_destination_with_export_func_none_cites_unsupported_destination
         op.execute({})
     assert "export_func" not in str(exc_info.value)
     get_sdk_spy.assert_not_called()
+
+
+def test_operator_forwards_allow_schema_errors_to_sink_and_tabular_exports(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ImednetExportOperator forwards allow_schema_errors to SinkConfig, sinks, and tabular exports."""
+    import apache_airflow_providers_imednet.operators.export as op_mod
+    import imednet.integrations.export as core_export
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    # 1. Tabular export via operator init param
+    csv_spy = MagicMock()
+    monkeypatch.setattr(core_export, "export_to_csv", csv_spy)
+    captured_configs: list[object] = []
+    orig_sink_config = op_mod.sink_base.SinkConfig
+
+    def spy_sink_config(*args: object, **kwargs: object) -> object:
+        cfg = orig_sink_config(*args, **kwargs)  # type: ignore[arg-type]
+        captured_configs.append(cfg)
+        return cfg
+
+    monkeypatch.setattr(op_mod.sink_base, "SinkConfig", spy_sink_config)
+
+    sdk = MagicMock(sinks=None)
+    csv_target = tmp_path / "allow_schema.csv"
+    op_tabular = ImednetExportOperator(
+        task_id="allow_schema_tabular",
+        study_key="STUDY-SCHEMA",
+        destination="csv",
+        output_path=str(csv_target),
+        quality_gate_enabled=True,
+        min_schema_readiness_score=80.0,
+        allow_schema_errors=True,
+    )
+    monkeypatch.setattr(op_tabular, "_get_sdk", lambda: sdk)
+
+    op_tabular.execute({})
+    assert len(captured_configs) == 1
+    assert captured_configs[0].allow_schema_errors is True
+    csv_spy.assert_called_once_with(
+        sdk,
+        "STUDY-SCHEMA",
+        str(csv_target),
+        quality_gate_enabled=True,
+        min_schema_readiness_score=80.0,
+        allow_schema_errors=True,
+    )
+
+    # 2. Tabular export via runtime export_kwargs override
+    csv_spy.reset_mock()
+    captured_configs.clear()
+    op_runtime = ImednetExportOperator(
+        task_id="allow_schema_runtime_kwargs",
+        study_key="STUDY-SCHEMA",
+        destination="csv",
+        output_path=str(csv_target),
+        export_kwargs={"quality_gate_enabled": True, "allow_schema_errors": True},
+    )
+    monkeypatch.setattr(op_runtime, "_get_sdk", lambda: sdk)
+    op_runtime.execute({})
+    assert captured_configs[0].allow_schema_errors is True
+    assert csv_spy.call_args.kwargs["allow_schema_errors"] is True
+
+    # 3. Sink destination (MongoDB) receives allow_schema_errors=True on MongoDbSinkConfig
+    from imednet_sinks import MongoDbSinkConfig
+
+    captured_sink_configs: list[MongoDbSinkConfig] = []
+    fake_sink = MagicMock()
+    fake_sink.export_study.return_value = None
+
+    def make_mongo_sink(*, config: MongoDbSinkConfig) -> MagicMock:
+        captured_sink_configs.append(config)
+        return fake_sink
+
+    sinks_ns = MagicMock()
+    sinks_ns.MongoDbSinkConfig = MongoDbSinkConfig
+    sinks_ns.MongoDbExportSink = make_mongo_sink
+    sdk_mongo = MagicMock(sinks=sinks_ns)
+
+    op_mongo = ImednetExportOperator(
+        task_id="allow_schema_mongo",
+        study_key="STUDY-SCHEMA",
+        destination="mongodb",
+        quality_gate_enabled=True,
+        min_schema_readiness_score=75.0,
+        allow_schema_errors=True,
+        export_kwargs={"uri": "mongodb://localhost:27017", "database": "db", "collection": "col"},
+    )
+    monkeypatch.setattr(op_mongo, "_get_sdk", lambda: sdk_mongo)
+    op_mongo.execute({})
+    assert len(captured_sink_configs) == 1
+    assert captured_sink_configs[0].allow_schema_errors is True
+    assert captured_sink_configs[0].min_schema_readiness_score == 75.0

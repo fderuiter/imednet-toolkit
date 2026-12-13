@@ -470,6 +470,15 @@ class SinkConfig:
             raise ValueError("allow_standards_errors must be a boolean")
         if not isinstance(self.allow_schema_errors, bool):
             raise ValueError("allow_schema_errors must be a boolean")
+        if (
+            isinstance(self.min_schema_readiness_score, bool)
+            or not isinstance(self.min_schema_readiness_score, (int, float))
+            or not math.isfinite(self.min_schema_readiness_score)
+            or self.min_schema_readiness_score < 0.0
+            or self.min_schema_readiness_score > 100.0
+        ):
+            raise ValueError("min_schema_readiness_score must be a finite number between 0 and 100")
+        self.min_schema_readiness_score = float(self.min_schema_readiness_score)
         if not self.idempotent and (self.incremental or self.state_provider is not None):
             raise ExportConfigurationError(
                 "SinkConfig(idempotent=False) cannot be combined with incremental=True or "
@@ -2344,8 +2353,8 @@ def _evaluate_quality_gate_record(
     gate_form_map: Mapping[Any, str],
     seen_gate_cdash: set[tuple[str, str]],
     active_reg: Any = None,
-) -> bool:
-    """Return True if ``record`` passes schema readiness and log optional CDASH warnings."""
+) -> tuple[bool, bool]:
+    """Return ``(passed, dropped_due_to_hard_errors)`` and log optional CDASH warnings."""
     from imednet.core.context import reset_study_context, set_study_context
     from imednet.validation import evaluate_readiness
 
@@ -2374,7 +2383,7 @@ def _evaluate_quality_gate_record(
 
         if not fk:
             logger.info("Dropped record %s: Unknown form", rec_dict.get("record_id", "Unknown"))
-            return False
+            return False, False
 
         data = rec_dict.get("record_data")
         if data is None:
@@ -2430,7 +2439,7 @@ def _evaluate_quality_gate_record(
                 len(hard_errors),
                 "; ".join(safe_reasons),
             )
-        return False
+        return False, has_blocking_errors
 
     if isinstance(data, Mapping):
         domain_for_cdash = (
@@ -2450,7 +2459,37 @@ def _evaluate_quality_gate_record(
                 valid_cdash, cdash_msg = validate_cdash_variable(str(field_key), domain_for_cdash)
                 if not valid_cdash and cdash_msg:
                     logger.warning("CDASH naming warning (%s): %s", domain_for_cdash, cdash_msg)
-    return True
+    return True, False
+
+
+def _log_quality_gate_drop_summary(
+    *,
+    dropped_count: int,
+    evaluated_count: int,
+    hard_error_dropped_count: int,
+) -> None:
+    """Emit a WARNING summary whenever the quality gate drops records."""
+    if dropped_count <= 0:
+        return
+    if hard_error_dropped_count > 0:
+        logger.warning(
+            "Quality gate dropped %d records in total. "
+            "(%d/%d evaluated; %d with blocking schema hard errors). "
+            "Pass --allow-schema-errors (CLI) or allow_schema_errors=True (SDK/Airflow) "
+            "to allow records with schema errors that meet min_schema_readiness_score.",
+            dropped_count,
+            dropped_count,
+            evaluated_count,
+            hard_error_dropped_count,
+        )
+    else:
+        logger.warning(
+            "Quality gate dropped %d records in total. "
+            "(%d/%d evaluated; 0 with blocking schema hard errors).",
+            dropped_count,
+            dropped_count,
+            evaluated_count,
+        )
 
 
 def _resolve_quality_gate_schema(
@@ -2584,10 +2623,13 @@ def apply_quality_gate(
     _warn_if_unverified_quality_gate_schema(active_schema, study_key=study_key)
 
     seen_gate_cdash: set[tuple[str, str]] = set()
+    evaluated_count = 0
     dropped_count = 0
+    hard_error_dropped_count = 0
 
     for record in records:
-        if _evaluate_quality_gate_record(
+        evaluated_count += 1
+        passed, hard_error_drop = _evaluate_quality_gate_record(
             record,
             schema=active_schema,
             study_key=study_key,
@@ -2597,13 +2639,19 @@ def apply_quality_gate(
             gate_form_map=gate_form_map,
             seen_gate_cdash=seen_gate_cdash,
             active_reg=active_reg,
-        ):
+        )
+        if passed:
             yield record
         else:
             dropped_count += 1
+            if hard_error_drop:
+                hard_error_dropped_count += 1
 
-    if dropped_count > 0:
-        logger.info("Quality gate dropped %d records in total.", dropped_count)
+    _log_quality_gate_drop_summary(
+        dropped_count=dropped_count,
+        evaluated_count=evaluated_count,
+        hard_error_dropped_count=hard_error_dropped_count,
+    )
 
 
 async def async_apply_quality_gate(
@@ -2709,10 +2757,13 @@ async def async_apply_quality_gate(
     _warn_if_unverified_quality_gate_schema(active_schema, study_key=study_key)
 
     seen_gate_cdash: set[tuple[str, str]] = set()
+    evaluated_count = 0
     dropped_count = 0
+    hard_error_dropped_count = 0
 
     async for record in _as_async(records):
-        if _evaluate_quality_gate_record(
+        evaluated_count += 1
+        passed, hard_error_drop = _evaluate_quality_gate_record(
             record,
             schema=active_schema,
             study_key=study_key,
@@ -2722,13 +2773,19 @@ async def async_apply_quality_gate(
             gate_form_map=gate_form_map,
             seen_gate_cdash=seen_gate_cdash,
             active_reg=active_reg,
-        ):
+        )
+        if passed:
             yield record
         else:
             dropped_count += 1
+            if hard_error_drop:
+                hard_error_dropped_count += 1
 
-    if dropped_count > 0:
-        logger.info("Quality gate dropped %d records in total.", dropped_count)
+    _log_quality_gate_drop_summary(
+        dropped_count=dropped_count,
+        evaluated_count=evaluated_count,
+        hard_error_dropped_count=hard_error_dropped_count,
+    )
 
 
 _SPOOL_TAG = "__imednet_spool_type__"

@@ -1295,6 +1295,122 @@ class TestQualityGatePrefetchedVariablesAndBufferRouter:
         with pytest.raises(ValueError, match="allow_schema_errors must be a boolean"):
             SinkConfig(study_key="STUDY", allow_schema_errors="yes")  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize(
+        "valid_score,expected",
+        [(0, 0.0), (0.0, 0.0), (87.5, 87.5), (100, 100.0), (100.0, 100.0)],
+    )
+    def test_sink_config_min_schema_readiness_score_valid(self, valid_score, expected):
+        """SinkConfig accepts finite min_schema_readiness_score values in [0, 100]."""
+        cfg = SinkConfig(study_key="STUDY", min_schema_readiness_score=valid_score)
+        assert cfg.min_schema_readiness_score == expected
+        assert isinstance(cfg.min_schema_readiness_score, float)
+
+    @pytest.mark.parametrize(
+        "invalid_score",
+        [-5, -0.1, 100.1, 150, float("nan"), float("inf"), float("-inf"), True, False, "80", None],
+    )
+    def test_sink_config_min_schema_readiness_score_invalid(self, invalid_score):
+        """SinkConfig rejects out-of-range, non-finite, bool, or non-numeric readiness scores."""
+        with pytest.raises(
+            ValueError, match="min_schema_readiness_score must be a finite number between 0 and 100"
+        ):
+            SinkConfig(study_key="STUDY", min_schema_readiness_score=invalid_score)  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_quality_gate_warning_level_drop_summary_sync_and_async(self, caplog):
+        """Verify sync/async quality gate emits WARNING summaries with counts and override hint."""
+        import logging
+
+        from imednet.datadict import DataDictionary
+        from imednet.datadict import Form as DDForm
+        from imednet.datadict import Variable as DDVariable
+
+        dd = DataDictionary(
+            forms=[
+                DDForm(
+                    formKey="F_SUM",
+                    formName="Summary Form",
+                    variables=[
+                        DDVariable(variableName="V1", variableType="Integer", required="Yes"),
+                    ],
+                )
+            ]
+        )
+        hard_error_rec = {"record_id": "r1", "form_key": "F_SUM", "record_data": {"V1": "bad_int"}}
+        valid_rec = {"record_id": "r2", "form_key": "F_SUM", "record_data": {"V1": 42}}
+        missing_form_rec = {"record_id": "r3", "record_data": {"V1": 1}}
+
+        # 1. Hard-error drop includes total, evaluated, hard-error count, and override hint at WARNING
+        cfg_hard = SinkConfig(
+            study_key="STUDY",
+            quality_gate_enabled=True,
+            min_schema_readiness_score=0.0,
+            schema=dd,
+        )
+        for is_async in (False, True):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="imednet.integrations.sink_base"):
+                if is_async:
+                    kept = [
+                        r
+                        async for r in sink_base_mod.async_apply_quality_gate(
+                            MagicMock(),
+                            "STUDY",
+                            [hard_error_rec, valid_rec, missing_form_rec],
+                            cfg_hard,
+                        )
+                    ]
+                else:
+                    kept = list(
+                        sink_base_mod.apply_quality_gate(
+                            MagicMock(),
+                            "STUDY",
+                            [hard_error_rec, valid_rec, missing_form_rec],
+                            cfg_hard,
+                        )
+                    )
+            assert kept == [valid_rec]
+            warning_msgs = [
+                rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING
+            ]
+            assert any(
+                "Quality gate dropped 2 records in total." in msg
+                and "2/3 evaluated" in msg
+                and "1 with blocking schema hard errors" in msg
+                and "--allow-schema-errors" in msg
+                and "allow_schema_errors=True" in msg
+                for msg in warning_msgs
+            ), warning_msgs
+
+        # 2. Non-hard-error drop (missing form key only) emits WARNING without override hint
+        for is_async in (False, True):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="imednet.integrations.sink_base"):
+                if is_async:
+                    kept = [
+                        r
+                        async for r in sink_base_mod.async_apply_quality_gate(
+                            MagicMock(), "STUDY", [valid_rec, missing_form_rec], cfg_hard
+                        )
+                    ]
+                else:
+                    kept = list(
+                        sink_base_mod.apply_quality_gate(
+                            MagicMock(), "STUDY", [valid_rec, missing_form_rec], cfg_hard
+                        )
+                    )
+            assert kept == [valid_rec]
+            warning_msgs = [
+                rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING
+            ]
+            assert any(
+                "Quality gate dropped 1 records in total." in msg
+                and "1/2 evaluated" in msg
+                and "0 with blocking schema hard errors" in msg
+                and "--allow-schema-errors" not in msg
+                for msg in warning_msgs
+            ), warning_msgs
+
     @pytest.mark.asyncio
     async def test_quality_gate_hard_error_blocking_allow_schema_errors_warnings_and_phi(
         self, caplog

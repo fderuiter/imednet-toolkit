@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import importlib.util
+import math
 import os
 import sys
 from pathlib import Path
@@ -194,6 +195,16 @@ def _add_streaming_export_args(
         ),
     )
     parser.add_argument(
+        "--allow-schema-errors",
+        dest="allow_schema_errors",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow hard schema validation errors when --quality-gate is enabled and the "
+            "record score meets --min-readiness-score."
+        ),
+    )
+    parser.add_argument(
         "--as-sdtm",
         dest="as_sdtm",
         action="store_true",
@@ -325,9 +336,13 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         opts["quality_gate_enabled"] = quality_gate
     min_readiness = getattr(args, "min_schema_readiness_score", None)
     if min_readiness is not None:
+        if not math.isfinite(min_readiness) or min_readiness < 0.0 or min_readiness > 100.0:
+            print_error("Error: --min-readiness-score must be a finite number between 0 and 100.")
+            sys.exit(1)
         opts["min_schema_readiness_score"] = min_readiness
     schema_source = getattr(args, "schema_source", None)
-    if schema_source is not None and str(schema_source).strip():
+    has_schema_source = schema_source is not None and bool(str(schema_source).strip())
+    if has_schema_source:
         cleaned_source = str(schema_source).strip()
         if cleaned_source.lower() != "api":
             try:
@@ -338,6 +353,20 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
             except ValueError as exc:
                 print_error(f"Error: {exc}")
                 sys.exit(1)
+    allow_schema_errors = bool(getattr(args, "allow_schema_errors", False))
+    if allow_schema_errors:
+        opts["allow_schema_errors"] = True
+    inactive_gate_flags: list[str] = []
+    if min_readiness is not None:
+        inactive_gate_flags.append("--min-readiness-score")
+    if has_schema_source:
+        inactive_gate_flags.append("--schema")
+    if allow_schema_errors:
+        inactive_gate_flags.append("--allow-schema-errors")
+    if inactive_gate_flags and not quality_gate:
+        flags_display = ", ".join(inactive_gate_flags)
+        verb = "has" if len(inactive_gate_flags) == 1 else "have"
+        print_error(f"Warning: {flags_display} {verb} no effect unless --quality-gate is enabled.")
     if getattr(args, "as_sdtm", False):
         opts["as_sdtm"] = True
     sdtm_domain = getattr(args, "sdtm_domain", None)
