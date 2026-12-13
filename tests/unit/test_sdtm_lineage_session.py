@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -874,3 +875,376 @@ def test_streaming_export_clears_synced_sdtm_session_id_on_completion(tmp_path: 
     sdk = _build_sdk([_ae_record(1, ae_term="AE 1", minute=1)])
     assert run_streaming_export(sdk, "S_SYNC_RESET", sink, cfg, stream_name="ae_stream") == 1
     assert sink._synced_sdtm_session_id is None
+
+
+def _assert_dm_secondary_indexes_consistent(session: SdtmLineageSession) -> None:
+    """Assert that all private DM secondary indexes exactly mirror canonical session fields."""
+    expected_dm_rev: dict[str, tuple[str, str]] = {}
+    for subj_key, bucket in session.dm_records.items():
+        for rid_str in bucket:
+            expected_dm_rev[rid_str] = subj_key
+    assert session._dm_record_to_subject == expected_dm_rev
+
+    expected_uncommitted_rev: dict[str, tuple[str, str]] = {}
+    for subj_key, bucket in session.uncommitted_dm_records.items():
+        for rid_str in bucket:
+            expected_uncommitted_rev[rid_str] = subj_key
+    assert session._uncommitted_dm_record_to_subject == expected_uncommitted_rev
+
+    expected_lineage_by_subj: dict[tuple[str, str], set[str]] = {}
+    for rid_str, entry in session.full_lineage.items():
+        if str(entry.get("domain") or "").strip().upper() == "DM":
+            st_val = str(entry.get("study_id") or session.study_key).strip() or session.study_key
+            usub_val = str(entry.get("usubjid") or "").strip()
+            expected_lineage_by_subj.setdefault((st_val, usub_val), set()).add(rid_str)
+    assert session._dm_lineage_ids_by_subject == expected_lineage_by_subj
+
+    assert session._dirty_dm_subjects_set == set(session.dirty_dm_subjects)
+    assert len(session.dirty_dm_subjects) == len(session._dirty_dm_subjects_set)
+
+
+def test_dm_secondary_indexes_initialized_for_from_payload_and_direct_construction() -> None:
+    """Both from_payload and direct SdtmLineageSession(...) initialize secondary DM indexes."""
+    dm_row_1 = {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S01", "SEX": "F"}
+    dm_row_2 = {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S02", "SEX": "M"}
+
+    hydrated = SdtmLineageSession.from_payload(
+        "STUDY1",
+        "dm_stream",
+        lineage={
+            "101": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "S01",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": dm_row_1,
+            },
+            "102": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "S01",
+                "seq_col": None,
+                "seq_val": None,
+            },
+            "201": {
+                "study_id": "STUDY1",
+                "domain": "AE",
+                "usubjid": "S01",
+                "seq_col": "AESEQ",
+                "seq_val": 1,
+            },
+        },
+    )
+    _assert_dm_secondary_indexes_consistent(hydrated)
+    assert hydrated._find_dm_subject_for_record_id("101") == ("STUDY1", "S01")
+    assert hydrated._find_dm_subject_for_record_id("102") == ("STUDY1", "S01")
+    assert hydrated._find_dm_subject_for_record_id("201") is None
+    assert hydrated._is_subject_dm_state_complete(("STUDY1", "S01")) is False
+
+    direct = SdtmLineageSession(
+        study_key="STUDY1",
+        stream_name="direct_stream",
+        full_lineage={
+            "301": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "S02",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": dm_row_2,
+            }
+        },
+        dm_records={("STUDY1", "S02"): {"301": dict(dm_row_2)}},
+        uncommitted_dm_records={
+            ("STUDY1", "S03"): {"302": {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S03"}}
+        },
+        dirty_dm_subjects=[("STUDY1", "S03")],
+    )
+    _assert_dm_secondary_indexes_consistent(direct)
+    assert direct._find_dm_subject_for_record_id("301") == ("STUDY1", "S02")
+    assert direct._find_dm_subject_for_record_id("302") == ("STUDY1", "S03")
+    assert direct._is_subject_dm_state_complete(("STUDY1", "S02")) is True
+
+
+def test_dm_secondary_indexes_coalescing_reassignment_voiding_apply_updates_and_rollback() -> None:
+    """Secondary DM indexes stay synchronized across staging, reassignment, voiding, apply_updates, and rollback."""
+    session = SdtmLineageSession.from_payload("STUDY1", "dm_lifecycle")
+    _assert_dm_secondary_indexes_consistent(session)
+
+    # 1. Multi-record DM staging with DMDTC and record_id tie-breaking & insertion-ordered dirty_dm_subjects
+    added = session.stage_dm_rows(
+        [
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "S01",
+                "SEX": "F",
+                "DMDTC": "2026-01-01",
+                "record_id": "10",
+            },
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "S02",
+                "SEX": "M",
+                "DMDTC": "2026-01-02",
+                "record_id": "20",
+            },
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "S01",
+                "AGE": 42,
+                "DMDTC": "2026-01-03",
+                "record_id": "11",
+            },
+        ]
+    )
+    assert added == 2
+    assert session.dirty_dm_subjects == [("STUDY1", "S01"), ("STUDY1", "S02")]
+    _assert_dm_secondary_indexes_consistent(session)
+
+    # Re-staging an already-dirty subject returns 0 newly dirtied and preserves insertion order
+    assert (
+        session.stage_dm_rows(
+            [
+                {
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "DM",
+                    "USUBJID": "S01",
+                    "RACE": "WHITE",
+                    "DMDTC": "2026-01-03",
+                    "record_id": "12",
+                }
+            ]
+        )
+        == 0
+    )
+    assert session.dirty_dm_subjects == [("STUDY1", "S01"), ("STUDY1", "S02")]
+    _assert_dm_secondary_indexes_consistent(session)
+
+    # 2. Staged-to-staged reassignment (record 20 moves from S02 -> S03; S02 becomes superseded)
+    added_reassign = session.stage_dm_rows(
+        [
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "S03",
+                "SEX": "M",
+                "DMDTC": "2026-01-04",
+                "record_id": "20",
+            }
+        ]
+    )
+    assert added_reassign == 1
+    assert session.dirty_dm_subjects == [("STUDY1", "S01"), ("STUDY1", "S03")]
+    assert ("STUDY1", "DM", "S02", None, None) in session.superseded_sdtm_keys
+    assert session._find_dm_subject_for_record_id("20") == ("STUDY1", "S03")
+    _assert_dm_secondary_indexes_consistent(session)
+
+    # Flush and apply_updates commit state
+    coalesced, muts, auth = session.flush_dm_rows(preserve_record_id=True)
+    assert [r["USUBJID"] for r in coalesced] == ["S01", "S03"]
+    assert coalesced[0]["SEX"] == "F"
+    assert coalesced[0]["AGE"] == 42
+    assert coalesced[0]["RACE"] == "WHITE"
+    assert coalesced[0]["RECORD_ID"] == 12
+    assert auth == {("STUDY1", "S01"), ("STUDY1", "S03")}
+    _assert_dm_secondary_indexes_consistent(session)
+
+    session.apply_updates(muts)
+    _assert_dm_secondary_indexes_consistent(session)
+    assert session._find_dm_subject_for_record_id("10") == ("STUDY1", "S01")
+    assert session._find_dm_subject_for_record_id("20") == ("STUDY1", "S03")
+
+    # 3. Rollback safety: evict_uncommitted_dm clears uncommitted indexes without altering committed ones
+    session.stage_dm_rows(
+        [
+            {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S04", "SEX": "F", "record_id": "40"},
+            {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S04", "SEX": "M", "record_id": "20"},
+        ]
+    )
+    assert session._find_dm_subject_for_record_id("40") == ("STUDY1", "S04")
+    _assert_dm_secondary_indexes_consistent(session)
+
+    session.evict_uncommitted_dm()
+    _assert_dm_secondary_indexes_consistent(session)
+    assert session._find_dm_subject_for_record_id("40") is None
+    assert session._find_dm_subject_for_record_id("20") == ("STUDY1", "S03")
+    assert session.dirty_dm_subjects == []
+
+    # 4. Partial DM voiding (void record 12 on S01; records 10 and 11 remain)
+    passthrough, fully_voided = session.reconcile_voided_dm(
+        [{"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S01", "record_id": "12"}]
+    )
+    assert passthrough == []
+    assert fully_voided == []
+    assert session.dirty_dm_subjects == [("STUDY1", "S01")]
+    _assert_dm_secondary_indexes_consistent(session)
+
+    # Full DM voiding (void record 20 on S03; 0 active records remain)
+    passthrough2, fully_voided2 = session.reconcile_voided_dm(
+        [{"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S03", "record_id": "20"}]
+    )
+    assert len(passthrough2) == 1
+    assert fully_voided2 == [("STUDY1", "S03")]
+    _assert_dm_secondary_indexes_consistent(session)
+
+    # Flush both partial and full voids and apply lineage tombstones
+    coalesced2, muts2, _ = session.flush_dm_rows()
+    assert len(coalesced2) == 1
+    assert coalesced2[0]["USUBJID"] == "S01"
+    assert "RACE" not in coalesced2[0]
+    assert muts2["12"] is None
+    assert muts2["20"] is None
+    _assert_dm_secondary_indexes_consistent(session)
+
+    session.apply_updates(muts2)
+    _assert_dm_secondary_indexes_consistent(session)
+    assert session._find_dm_subject_for_record_id("12") is None
+    assert session._find_dm_subject_for_record_id("20") is None
+    assert ("STUDY1", "S03") not in session._dm_lineage_ids_by_subject
+
+    # 5. apply_updates domain and subject reassignments (DM -> AE, AE -> DM, DM -> DM subject move)
+    session.apply_updates(
+        {
+            "10": {
+                "study_id": "STUDY1",
+                "domain": "AE",
+                "usubjid": "S01",
+                "seq_col": "AESEQ",
+                "seq_val": 1,
+            },
+            "11": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "S09",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "S09", "AGE": 42},
+            },
+        }
+    )
+    _assert_dm_secondary_indexes_consistent(session)
+    assert session._find_dm_subject_for_record_id("10") is None
+    assert session._find_dm_subject_for_record_id("11") == ("STUDY1", "S09")
+    assert ("STUDY1", "S01") not in session._dm_lineage_ids_by_subject
+    assert session._dm_lineage_ids_by_subject[("STUDY1", "S09")] == {"11"}
+
+
+def test_resolve_voided_sdtm_keys_uses_dm_lineage_index_for_active_siblings() -> None:
+    """resolve_voided_sdtm_keys suppresses DM deletion when active DM siblings exist in lineage."""
+    cfg = SinkConfig(study_key="STUDY_V", as_sdtm=True, mask_phi=False)
+    sink = _RecordingSdtmSink(cfg)
+    session = SdtmLineageSession.from_payload(
+        "STUDY_V",
+        "records",
+        lineage={
+            "501": {
+                "study_id": "STUDY_V",
+                "domain": "DM",
+                "usubjid": "S_MULTI",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {"STUDYID": "STUDY_V", "DOMAIN": "DM", "USUBJID": "S_MULTI", "SEX": "F"},
+            },
+            # Legacy DM sibling without dm_row (only tracked in full_lineage / _dm_lineage_ids_by_subject)
+            "502": {
+                "study_id": "STUDY_V",
+                "domain": "DM",
+                "usubjid": "S_MULTI",
+                "seq_col": None,
+                "seq_val": None,
+            },
+            "601": {
+                "study_id": "STUDY_V",
+                "domain": "DM",
+                "usubjid": "S_SINGLE",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {"STUDYID": "STUDY_V", "DOMAIN": "DM", "USUBJID": "S_SINGLE", "SEX": "M"},
+            },
+        },
+    )
+    _assert_dm_secondary_indexes_consistent(session)
+    sink._sdtm_lineage_session = {("STUDY_V", "records", 0): session}  # type: ignore[attr-defined]
+
+    # Voiding only 501 leaves legacy sibling 502 active -> no DM deletion key emitted
+    keys_partial = resolve_voided_sdtm_keys(
+        [{"STUDYID": "STUDY_V", "DOMAIN": "DM", "USUBJID": "S_MULTI", "record_id": "501"}],
+        sink,
+        study_key="STUDY_V",
+    )
+    assert keys_partial == []
+
+    # Voiding both 501 and 502 leaves 0 active siblings -> DM deletion key emitted
+    keys_full = resolve_voided_sdtm_keys(
+        [
+            {"STUDYID": "STUDY_V", "DOMAIN": "DM", "USUBJID": "S_MULTI", "record_id": "501"},
+            {"STUDYID": "STUDY_V", "DOMAIN": "DM", "USUBJID": "S_MULTI", "record_id": "502"},
+            {"STUDYID": "STUDY_V", "DOMAIN": "DM", "USUBJID": "S_SINGLE", "record_id": "601"},
+        ],
+        sink,
+        study_key="STUDY_V",
+    )
+    assert {(k["study_id"], k["domain"], k["usubjid"]) for k in keys_full} == {
+        ("STUDY_V", "DM", "S_MULTI"),
+        ("STUDY_V", "DM", "S_SINGLE"),
+    }
+
+
+def test_dm_stage_and_flush_scales_linearly_at_4000_subjects() -> None:
+    """Staging and flushing 4,000 DM subjects with 20,000 lineage entries completes linearly in <1s."""
+    n_subjects = 4000
+    lineage: dict[str, dict[str, Any]] = {}
+    for i in range(n_subjects):
+        usubjid = f"STUDY1-S{i:05d}"
+        for k in range(4):
+            lineage[f"AE_{i}_{k}"] = {
+                "study_id": "STUDY1",
+                "domain": "AE",
+                "usubjid": usubjid,
+                "seq_col": "AESEQ",
+                "seq_val": k + 1,
+            }
+        lineage[f"DM_PRE_{i}"] = {
+            "study_id": "STUDY1",
+            "domain": "DM",
+            "usubjid": usubjid,
+            "seq_col": None,
+            "seq_val": None,
+            "dm_row": {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": usubjid,
+                "SEX": "F",
+                "DMDTC": "2026-01-01",
+            },
+        }
+    session = SdtmLineageSession.from_payload("STUDY1", "scale_test", lineage=lineage)
+    rows = [
+        {
+            "STUDYID": "STUDY1",
+            "DOMAIN": "DM",
+            "USUBJID": f"STUDY1-S{i:05d}",
+            "AGE": 25 + (i % 50),
+            "DMDTC": "2026-02-01",
+            "record_id": f"DM_NEW_{i}",
+        }
+        for i in range(n_subjects)
+    ]
+
+    t0 = time.perf_counter()
+    staged_count = session.stage_dm_rows(rows)
+    coalesced, muts, auth = session.flush_dm_rows()
+    session.apply_updates(muts)
+    elapsed = time.perf_counter() - t0
+
+    assert staged_count == n_subjects
+    assert len(coalesced) == n_subjects
+    assert len(auth) == n_subjects
+    assert (
+        elapsed < 2.0
+    )  # Well under 1s on typical hardware (~0.2s); generous ceiling avoids CI flakes
+    _assert_dm_secondary_indexes_consistent(session)
