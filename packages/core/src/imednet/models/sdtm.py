@@ -19,6 +19,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from types import MappingProxyType
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -2049,10 +2050,319 @@ class _PreparedSdtmRow:
 class _FormLabelContext:
     """Cached per-form variable label lookup and derived sensitive mapping targets."""
 
-    form_exact: dict[str, str] | None
-    form_lower: dict[str, str] | None
+    form_exact: Mapping[str, str] | None
+    form_lower: Mapping[str, str] | None
     sensitive_mapped_targets: frozenset[str]
     key_label_sensitive: dict[str, bool]
+
+
+def _extract_meta_attr(item: Any, *names: str) -> Any:
+    """Return the first non-None attribute or mapping entry matching *names*."""
+    if isinstance(item, Mapping):
+        for name in names:
+            if name in item and item[name] is not None:
+                return item[name]
+        return None
+    for name in names:
+        val = getattr(item, name, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _freeze_label_pair(
+    exact_map: dict[str, str],
+    lower_map: dict[str, str],
+) -> tuple[Mapping[str, str], Mapping[str, str]]:
+    """Return immutable read-only views for an exact/lowercase label dictionary pair."""
+    return (MappingProxyType(exact_map), MappingProxyType(lower_map))
+
+
+@dataclass(frozen=True, slots=True)
+class VariableLabelIndex:
+    """Immutable index of EDC variable labels scoped by ``form_key``, ``form_id``, and study."""
+
+    global_labels: Mapping[str, str]
+    global_labels_lower: Mapping[str, str]
+    by_form_key: Mapping[str, tuple[Mapping[str, str], Mapping[str, str]]]
+    by_form_key_collapsed: Mapping[str, tuple[Mapping[str, str], Mapping[str, str]]]
+    by_form_id: Mapping[int, tuple[Mapping[str, str], Mapping[str, str]]]
+    form_key_by_id: Mapping[int, str]
+
+    def __bool__(self) -> bool:
+        """Return True when the index contains at least one variable label mapping."""
+        return bool(self.global_labels or self.by_form_key or self.by_form_id)
+
+    @classmethod
+    def empty(cls) -> VariableLabelIndex:
+        """Return an empty immutable :class:`VariableLabelIndex`."""
+        empty_str_map: Mapping[str, str] = MappingProxyType({})
+        return cls(
+            global_labels=empty_str_map,
+            global_labels_lower=empty_str_map,
+            by_form_key=MappingProxyType({}),
+            by_form_key_collapsed=MappingProxyType({}),
+            by_form_id=MappingProxyType({}),
+            form_key_by_id=MappingProxyType({}),
+        )
+
+    @classmethod
+    def from_mappings(
+        cls,
+        *,
+        variable_labels: Mapping[str, str] | None = None,
+        variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+    ) -> VariableLabelIndex:
+        """Construct a :class:`VariableLabelIndex` from explicit global and per-form mappings."""
+        return cls.from_metadata(
+            variable_labels=variable_labels,
+            variable_labels_by_form=variable_labels_by_form,
+        )
+
+    @classmethod
+    def from_metadata(
+        cls,
+        variables: Iterable[Any] = (),
+        forms: Iterable[Any] = (),
+        *,
+        variable_labels: Mapping[str, str] | None = None,
+        variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+    ) -> VariableLabelIndex:
+        """Construct an immutable :class:`VariableLabelIndex` from study variables and forms."""
+        global_exact: dict[str, str] = {}
+        global_lower: dict[str, str] = {}
+        form_key_by_id: dict[int, str] = {}
+        by_fk_mut: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+        by_fid_mut: dict[int, tuple[dict[str, str], dict[str, str]]] = {}
+
+        for form in forms:
+            raw_fk = _extract_meta_attr(form, "form_key", "formKey")
+            raw_fid = _extract_meta_attr(form, "form_id", "formId")
+            fk_clean = str(raw_fk).strip() if raw_fk else ""
+            fid_int = _coerce_form_id_int(raw_fid)
+            if fk_clean and fid_int is not None:
+                form_key_by_id[fid_int] = fk_clean
+
+        def _add_global(var_name: str, label: str, *, overwrite: bool) -> None:
+            if overwrite:
+                global_exact[var_name] = label
+                global_lower[var_name.lower()] = label
+            else:
+                global_exact.setdefault(var_name, label)
+                global_lower.setdefault(var_name.lower(), label)
+
+        def _add_form_key(fk_clean: str, var_name: str, label: str) -> None:
+            exact_m, lower_m = by_fk_mut.setdefault(fk_clean, ({}, {}))
+            exact_m[var_name] = label
+            lower_m.setdefault(var_name.lower(), label)
+
+        def _add_form_id(fid_int: int, var_name: str, label: str) -> None:
+            exact_m, lower_m = by_fid_mut.setdefault(fid_int, ({}, {}))
+            exact_m[var_name] = label
+            lower_m.setdefault(var_name.lower(), label)
+
+        for var in variables:
+            raw_vn = _extract_meta_attr(var, "variable_name", "variableName", "name")
+            if not raw_vn:
+                continue
+            vn_clean = str(raw_vn).strip()
+            if not vn_clean:
+                continue
+            raw_lbl = _extract_meta_attr(var, "label", "description")
+            lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
+            if not lbl_clean:
+                continue
+            _add_global(vn_clean, lbl_clean, overwrite=False)
+            raw_fid = _extract_meta_attr(var, "form_id", "formId")
+            fid_int = _coerce_form_id_int(raw_fid)
+            raw_fk = _extract_meta_attr(var, "form_key", "formKey")
+            fk_clean = str(raw_fk).strip() if raw_fk else ""
+            if not fk_clean and fid_int is not None:
+                fk_clean = form_key_by_id.get(fid_int, "")
+            if fid_int is not None:
+                _add_form_id(fid_int, vn_clean, lbl_clean)
+            if fk_clean:
+                _add_form_key(fk_clean, vn_clean, lbl_clean)
+
+        if variable_labels:
+            for raw_k, raw_lbl in variable_labels.items():
+                k_clean = str(raw_k).strip()
+                lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
+                if k_clean and lbl_clean:
+                    _add_global(k_clean, lbl_clean, overwrite=True)
+
+        if variable_labels_by_form:
+            for raw_form_ref, raw_map in variable_labels_by_form.items():
+                if not raw_map:
+                    continue
+                is_int_ref = isinstance(raw_form_ref, int) and not isinstance(raw_form_ref, bool)
+                fid_ref = raw_form_ref if is_int_ref and raw_form_ref > 0 else None
+                fk_ref = "" if is_int_ref else str(raw_form_ref).strip()
+                if not fk_ref and fid_ref is not None:
+                    fk_ref = form_key_by_id.get(fid_ref, "")
+                if fid_ref is None and not fk_ref:
+                    continue
+                for raw_k, raw_lbl in raw_map.items():
+                    k_clean = str(raw_k).strip()
+                    lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
+                    if not (k_clean and lbl_clean):
+                        continue
+                    if fid_ref is not None:
+                        _add_form_id(fid_ref, k_clean, lbl_clean)
+                    if fk_ref:
+                        _add_form_key(fk_ref, k_clean, lbl_clean)
+
+        frozen_fk: dict[str, tuple[Mapping[str, str], Mapping[str, str]]] = {}
+        frozen_fk_collapsed: dict[str, tuple[Mapping[str, str], Mapping[str, str]]] = {}
+        for fk_clean, (exact_m, lower_m) in by_fk_mut.items():
+            pair = _freeze_label_pair(exact_m, lower_m)
+            frozen_fk[fk_clean] = pair
+            fk_collapsed = _collapse_alnum_key(fk_clean)
+            if fk_collapsed:
+                frozen_fk_collapsed.setdefault(fk_collapsed, pair)
+
+        frozen_fid: dict[int, tuple[Mapping[str, str], Mapping[str, str]]] = {
+            fid_int: _freeze_label_pair(exact_m, lower_m)
+            for fid_int, (exact_m, lower_m) in by_fid_mut.items()
+        }
+
+        return cls(
+            global_labels=MappingProxyType(global_exact),
+            global_labels_lower=MappingProxyType(global_lower),
+            by_form_key=MappingProxyType(frozen_fk),
+            by_form_key_collapsed=MappingProxyType(frozen_fk_collapsed),
+            by_form_id=MappingProxyType(frozen_fid),
+            form_key_by_id=MappingProxyType(form_key_by_id),
+        )
+
+    def resolve_form_key(
+        self,
+        *,
+        form_id: int | None = None,
+        form_key: str | None = None,
+    ) -> str | None:
+        """Resolve a canonical ``form_key`` from explicit ``form_key`` or indexed ``form_id``."""
+        if form_key:
+            fk_clean = form_key.strip()
+            if fk_clean:
+                return fk_clean
+        if form_id is not None:
+            return self.form_key_by_id.get(form_id)
+        return None
+
+    def resolve_form_maps(
+        self,
+        *,
+        form_id: int | None = None,
+        form_key: str | None = None,
+    ) -> tuple[Mapping[str, str] | None, Mapping[str, str] | None]:
+        """Return ``(exact_map, lower_map)`` for ``form_key`` or ``form_id`` if indexed."""
+        pair: tuple[Mapping[str, str], Mapping[str, str]] | None = None
+        if form_key:
+            fk_clean = form_key.strip()
+            if fk_clean:
+                pair = self.by_form_key.get(fk_clean)
+                if pair is None:
+                    fk_collapsed = _collapse_alnum_key(fk_clean)
+                    if fk_collapsed:
+                        pair = self.by_form_key_collapsed.get(fk_collapsed)
+        if pair is None and form_id is not None:
+            pair = self.by_form_id.get(form_id)
+            if pair is None:
+                mapped_fk = self.form_key_by_id.get(form_id)
+                if mapped_fk:
+                    pair = self.by_form_key.get(mapped_fk)
+                    if pair is None:
+                        fk_collapsed = _collapse_alnum_key(mapped_fk)
+                        if fk_collapsed:
+                            pair = self.by_form_key_collapsed.get(fk_collapsed)
+        if pair is None:
+            return None, None
+        return pair[0], pair[1]
+
+    def resolve_label(
+        self,
+        key: str,
+        *,
+        form_id: int | None = None,
+        form_key: str | None = None,
+    ) -> str | None:
+        """Resolve *key*'s label from form-scoped metadata first, falling back to study-wide."""
+        form_exact, form_lower = self.resolve_form_maps(form_id=form_id, form_key=form_key)
+        if form_exact is not None:
+            lbl = form_exact.get(key)
+            if lbl is not None:
+                return lbl
+            if form_lower is not None:
+                lbl_l = form_lower.get(key.lower())
+                if lbl_l is not None:
+                    return lbl_l
+        if self.global_labels:
+            lbl = self.global_labels.get(key)
+            if lbl is not None:
+                return lbl
+            return self.global_labels_lower.get(key.lower())
+        return None
+
+    def with_updates(
+        self,
+        *,
+        variables: Iterable[Any] = (),
+        forms: Iterable[Any] = (),
+        variable_labels: Mapping[str, str] | None = None,
+        variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+    ) -> VariableLabelIndex:
+        """Return a new :class:`VariableLabelIndex` merging existing entries with updates."""
+        merged_global: dict[str, str] = dict(self.global_labels)
+        merged_by_form: dict[Any, dict[str, str]] = {
+            fk: dict(pair[0]) for fk, pair in self.by_form_key.items()
+        }
+        for fid, pair in self.by_form_id.items():
+            merged_by_form[fid] = dict(pair[0])
+
+        delta = VariableLabelIndex.from_metadata(
+            variables=variables,
+            forms=forms,
+            variable_labels=variable_labels,
+            variable_labels_by_form=variable_labels_by_form,
+        )
+        merged_global.update(delta.global_labels)
+        for fk, pair in delta.by_form_key.items():
+            merged_by_form.setdefault(fk, {}).update(pair[0])
+        for fid, pair in delta.by_form_id.items():
+            merged_by_form.setdefault(fid, {}).update(pair[0])
+
+        merged_forms: list[dict[str, Any]] = [
+            {"formId": fid, "formKey": fk}
+            for fid, fk in {**self.form_key_by_id, **delta.form_key_by_id}.items()
+        ]
+        return VariableLabelIndex.from_metadata(
+            forms=merged_forms,
+            variable_labels=merged_global,
+            variable_labels_by_form=merged_by_form,
+        )
+
+
+def _resolve_variable_label_index(
+    variable_label_index: VariableLabelIndex | None,
+    variable_labels: Mapping[str, str] | None,
+    variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None,
+) -> VariableLabelIndex | None:
+    """Resolve an optional :class:`VariableLabelIndex` from index and/or legacy label dicts."""
+    if variable_label_index is not None:
+        if variable_labels or variable_labels_by_form:
+            return variable_label_index.with_updates(
+                variable_labels=variable_labels,
+                variable_labels_by_form=variable_labels_by_form,
+            )
+        return variable_label_index if variable_label_index else None
+    if variable_labels or variable_labels_by_form:
+        built = VariableLabelIndex.from_mappings(
+            variable_labels=variable_labels,
+            variable_labels_by_form=variable_labels_by_form,
+        )
+        return built if built else None
+    return None
 
 
 class _SdtmNormalizer:
@@ -2070,7 +2380,8 @@ class _SdtmNormalizer:
         registry: SensitivityRegistry | None = None,
         preserve_record_id: bool = False,
         variable_labels: Mapping[str, str] | None = None,
-        variable_labels_by_form: Mapping[str, Mapping[str, str]] | None = None,
+        variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
         _spec_override: Mapping[str, Any] | None = None,
     ) -> None:
         domain_clean = resolve_sdtm_domain(domain)
@@ -2151,9 +2462,16 @@ class _SdtmNormalizer:
                 if rule_dom and rule_dom != domain_clean:
                     continue
                 src_var = getattr(rule, "source_variable_name", "") or ""
-                if rule.target_field and rule.target_field.strip().upper() == "USUBJID":
+                is_usubjid_target = bool(
+                    rule.target_field and rule.target_field.strip().upper() == "USUBJID"
+                )
+                if is_usubjid_target:
                     remaps_usubjid = True
-                if rule.target_field and src_var and not self._is_exempt_key(rule.target_field):
+                if (
+                    rule.target_field
+                    and src_var
+                    and (is_usubjid_target or not self._is_exempt_key(rule.target_field))
+                ):
                     target_collapsed = _collapse_alnum_key(rule.target_field)
                     if self._is_sensitive_key(src_var):
                         sensitive_targets.add(target_collapsed)
@@ -2168,40 +2486,13 @@ class _SdtmNormalizer:
         self._domain_label_rules: tuple[tuple[str | None, str, str], ...] = tuple(
             domain_label_rules
         )
-        self._global_var_labels: dict[str, str] = {}
-        self._global_var_labels_lower: dict[str, str] = {}
-        if variable_labels:
-            for raw_k, raw_lbl in variable_labels.items():
-                k_clean = str(raw_k).strip()
-                lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
-                if k_clean and lbl_clean:
-                    self._global_var_labels[k_clean] = lbl_clean
-                    self._global_var_labels_lower.setdefault(k_clean.lower(), lbl_clean)
-        self._form_var_labels: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
-        self._form_var_labels_collapsed: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
-        if variable_labels_by_form:
-            for raw_fk, raw_map in variable_labels_by_form.items():
-                fk_clean = str(raw_fk).strip()
-                if not fk_clean or not raw_map:
-                    continue
-                exact_map: dict[str, str] = {}
-                lower_map: dict[str, str] = {}
-                for raw_k, raw_lbl in raw_map.items():
-                    k_clean = str(raw_k).strip()
-                    lbl_clean = str(raw_lbl).strip() if raw_lbl is not None else ""
-                    if k_clean and lbl_clean:
-                        exact_map[k_clean] = lbl_clean
-                        lower_map.setdefault(k_clean.lower(), lbl_clean)
-                if exact_map:
-                    pair = (exact_map, lower_map)
-                    self._form_var_labels[fk_clean] = pair
-                    fk_collapsed = _collapse_alnum_key(fk_clean)
-                    if fk_collapsed:
-                        self._form_var_labels_collapsed.setdefault(fk_collapsed, pair)
-        self._has_variable_labels: bool = bool(
-            self.mask_phi and (self._global_var_labels or self._form_var_labels)
+        self._variable_label_index: VariableLabelIndex | None = _resolve_variable_label_index(
+            variable_label_index,
+            variable_labels,
+            variable_labels_by_form,
         )
-        self._form_label_ctx_cache: dict[str | None, _FormLabelContext] = {}
+        self._has_variable_labels: bool = bool(self.mask_phi and self._variable_label_index)
+        self._form_label_ctx_cache: dict[tuple[int | None, str | None], _FormLabelContext] = {}
         self._sens_cache.clear()
         self.remaps_usubjid = remaps_usubjid
         self._usubjid_is_sensitive = self._is_sensitive_key("USUBJID")
@@ -2298,11 +2589,11 @@ class _SdtmNormalizer:
                 lbl_l = ctx.form_lower.get(key.lower())
                 if lbl_l is not None:
                     return lbl_l
-        if self._global_var_labels:
-            lbl = self._global_var_labels.get(key)
+        if self._variable_label_index is not None and self._variable_label_index.global_labels:
+            lbl = self._variable_label_index.global_labels.get(key)
             if lbl is not None:
                 return lbl
-            return self._global_var_labels_lower.get(key.lower())
+            return self._variable_label_index.global_labels_lower.get(key.lower())
         return None
 
     def _is_key_label_sensitive(self, key: str, ctx: _FormLabelContext) -> bool:
@@ -2317,20 +2608,29 @@ class _SdtmNormalizer:
         ctx.key_label_sensitive[key] = res
         return res
 
-    def _get_form_label_context(self, form_key: str | None) -> _FormLabelContext:
+    def _get_form_label_context(
+        self,
+        form_key: str | None = None,
+        form_id: int | None = None,
+    ) -> _FormLabelContext:
         """Build and cache per-form label lookup and inherited sensitive mapping targets."""
-        cached = self._form_label_ctx_cache.get(form_key)
+        cache_key = (form_id, form_key)
+        cached = self._form_label_ctx_cache.get(cache_key)
         if cached is not None:
             return cached
-        pair: tuple[dict[str, str], dict[str, str]] | None = None
-        fk_collapsed = ""
-        if form_key:
-            pair = self._form_var_labels.get(form_key)
-            fk_collapsed = _collapse_alnum_key(form_key)
-            if pair is None and fk_collapsed:
-                pair = self._form_var_labels_collapsed.get(fk_collapsed)
-        form_exact = pair[0] if pair is not None else None
-        form_lower = pair[1] if pair is not None else None
+        form_exact: Mapping[str, str] | None = None
+        form_lower: Mapping[str, str] | None = None
+        effective_form_key = form_key
+        if self._variable_label_index is not None:
+            form_exact, form_lower = self._variable_label_index.resolve_form_maps(
+                form_id=form_id,
+                form_key=form_key,
+            )
+            effective_form_key = self._variable_label_index.resolve_form_key(
+                form_id=form_id,
+                form_key=form_key,
+            )
+        fk_collapsed = _collapse_alnum_key(effective_form_key) if effective_form_key else ""
         temp_ctx = _FormLabelContext(
             form_exact=form_exact,
             form_lower=form_lower,
@@ -2350,7 +2650,7 @@ class _SdtmNormalizer:
             sensitive_mapped_targets=frozenset(sens_targets),
             key_label_sensitive=temp_ctx.key_label_sensitive,
         )
-        self._form_label_ctx_cache[form_key] = ctx
+        self._form_label_ctx_cache[cache_key] = ctx
         return ctx
 
     def _apply_var_terminology(self, var_name: str, val: Any) -> Any:
@@ -2723,19 +3023,27 @@ class _SdtmNormalizer:
         need_pipeline = self.pipeline is not None and (
             self.has_enrichment_transforms or not hasattr(self.pipeline, "terminology")
         )
+        rec_form_id: int | None = None
         rec_form_key: str | None = None
         if need_pipeline or self._has_variable_labels:
-            _, rec_form_key = extract_record_form_ref(rec)
+            rec_form_id, rec_form_key = extract_record_form_ref(rec)
         form_label_ctx: _FormLabelContext | None = (
-            self._get_form_label_context(rec_form_key) if self._has_variable_labels else None
+            self._get_form_label_context(rec_form_key, rec_form_id)
+            if self._has_variable_labels
+            else None
         )
         if need_pipeline and self.pipeline is not None:
+            resolved_pipeline_fk = rec_form_key or (
+                self._variable_label_index.resolve_form_key(form_id=rec_form_id)
+                if self._variable_label_index is not None
+                else None
+            )
             try:
                 rec_dict = self.pipeline.process(
                     rec_dict,
                     mask_phi=False,
                     domain=self.domain_clean,
-                    form_key=rec_form_key,
+                    form_key=resolved_pipeline_fk,
                 )
             except TypeError:
                 rec_dict = self.pipeline.process(rec_dict, mask_phi=False)
@@ -2765,6 +3073,7 @@ class _SdtmNormalizer:
             and (
                 self._usubjid_is_sensitive
                 or (not explicit_usubjid and self._subject_key_is_sensitive)
+                or "usubjid" in self.sensitive_mapped_targets
                 or (
                     form_label_ctx is not None
                     and "usubjid" in form_label_ctx.sensitive_mapped_targets
@@ -3150,10 +3459,18 @@ class _SdtmSubjectStreamOrderer:
         pipeline: Any = _UNSET_PIPELINE,
         mask_phi: bool = True,
         source_is_ordered: bool = False,
+        variable_label_index: VariableLabelIndex | None = None,
+        variable_labels: Mapping[str, str] | None = None,
+        variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
     ) -> None:
         self.study_key = study_key
         self.form_domain_map = form_domain_map
         self.mask_phi = mask_phi
+        self.variable_label_index = _resolve_variable_label_index(
+            variable_label_index,
+            variable_labels,
+            variable_labels_by_form,
+        )
         self.resolved_pipeline = _resolve_sdtm_pipeline(study_key, pipeline)
         resolved_cfg = study_config
         if resolved_cfg is None and self.resolved_pipeline is not None:
@@ -3199,6 +3516,7 @@ class _SdtmSubjectStreamOrderer:
                 include_deleted=True,
                 mask_phi=self.mask_phi,
                 pipeline=self.resolved_pipeline,
+                variable_label_index=self.variable_label_index,
             )
             self.normalizers[dom] = norm
         return norm
@@ -3266,6 +3584,9 @@ def iter_subject_ordered_sdtm_records(
     pipeline: Any = _UNSET_PIPELINE,
     mask_phi: bool = True,
     source_is_ordered: bool = False,
+    variable_label_index: VariableLabelIndex | None = None,
+    variable_labels: Mapping[str, str] | None = None,
+    variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
 ) -> Iterator[Any]:
     """Yield active Study Records grouped by Subject and ordered chronologically per SDTM domain.
 
@@ -3282,6 +3603,9 @@ def iter_subject_ordered_sdtm_records(
         pipeline=pipeline,
         mask_phi=mask_phi,
         source_is_ordered=source_is_ordered,
+        variable_label_index=variable_label_index,
+        variable_labels=variable_labels,
+        variable_labels_by_form=variable_labels_by_form,
     )
 
     if not orderer.effective_ordered or isinstance(records, (list, tuple)):
@@ -3351,6 +3675,9 @@ async def async_iter_subject_ordered_sdtm_records(
     pipeline: Any = _UNSET_PIPELINE,
     mask_phi: bool = True,
     source_is_ordered: bool = False,
+    variable_label_index: VariableLabelIndex | None = None,
+    variable_labels: Mapping[str, str] | None = None,
+    variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
 ) -> AsyncIterator[Any]:
     """Asynchronously yield Study Records grouped by Subject and ordered chronologically per domain."""
     orderer = _SdtmSubjectStreamOrderer(
@@ -3361,6 +3688,9 @@ async def async_iter_subject_ordered_sdtm_records(
         pipeline=pipeline,
         mask_phi=mask_phi,
         source_is_ordered=source_is_ordered,
+        variable_label_index=variable_label_index,
+        variable_labels=variable_labels,
+        variable_labels_by_form=variable_labels_by_form,
     )
 
     async def _as_async(source: AsyncIterable[Any] | Iterable[Any]) -> AsyncIterator[Any]:
@@ -3572,7 +3902,8 @@ def transform_records_to_sdtm_rows(
     pipeline: Any = _UNSET_PIPELINE,
     enrichment_pipeline: Any = _UNSET_PIPELINE,
     variable_labels: Mapping[str, str] | None = None,
-    variable_labels_by_form: Mapping[str, Mapping[str, str]] | None = None,
+    variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+    variable_label_index: VariableLabelIndex | None = None,
 ) -> list[dict[str, Any]]:
     """Transform clinical records into normalized CDISC SDTM row dictionaries.
 
@@ -3607,6 +3938,7 @@ def transform_records_to_sdtm_rows(
         preserve_record_id=preserve_record_id,
         variable_labels=variable_labels,
         variable_labels_by_form=variable_labels_by_form,
+        variable_label_index=variable_label_index,
         _spec_override=spec_override,
     )
     counters = seq_counters if seq_counters is not None else {}
@@ -3650,7 +3982,8 @@ def transform_records_to_sdtm(
     pipeline: Any = _UNSET_PIPELINE,
     enrichment_pipeline: Any = _UNSET_PIPELINE,
     variable_labels: Mapping[str, str] | None = None,
-    variable_labels_by_form: Mapping[str, Mapping[str, str]] | None = None,
+    variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+    variable_label_index: VariableLabelIndex | None = None,
 ) -> pd.DataFrame:
     """Transform clinical records into a normalized CDISC SDTM domain DataFrame.
 
@@ -3690,6 +4023,7 @@ def transform_records_to_sdtm(
         preserve_record_id=preserve_record_id,
         variable_labels=variable_labels,
         variable_labels_by_form=variable_labels_by_form,
+        variable_label_index=variable_label_index,
         _spec_override=spec_override,
     )
     counters = seq_counters if seq_counters is not None else {}
@@ -3722,6 +4056,7 @@ __all__ = [
     "VALID_NAMING_CONVENTIONS",
     "_SDTM_RECORDS_SORT",
     "_UNSET_PIPELINE",
+    "VariableLabelIndex",
     "_SdtmNormalizer",
     "_collapse_alnum_key",
     "_extract_stream_usubjid_and_id",

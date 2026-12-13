@@ -17,6 +17,9 @@ from unittest.mock import NonCallableMock
 
 from imednet.models.engine import ResourceRegistry
 from imednet.models.sdtm import (
+    VariableLabelIndex,
+    _collapse_alnum_key,
+    extract_record_form_ref,
     format_nested_variable_name,
     format_variable_name,
     normalize_naming_convention,
@@ -780,6 +783,7 @@ class CentralizedMapper:
         lineage_out: dict[str, dict[str, Any]] | None = None,
         record_seqs: dict[str, int] | None = None,
         preserve_record_id: bool = False,
+        variable_label_index: VariableLabelIndex | None = None,
     ):
         """Initialize the mapper.
 
@@ -798,6 +802,7 @@ class CentralizedMapper:
             lineage_out: Optional dictionary populated with record_id -> SDTM lineage metadata.
             record_seqs: Optional per-Record sequence map for idempotent incremental reruns.
             preserve_record_id: When True, retain RECORD_ID in transformed SDTM rows.
+            variable_label_index: Optional immutable index of variable labels for PHI masking.
         """
         self.mode = mode
         self.post_processor = post_processor
@@ -832,6 +837,7 @@ class CentralizedMapper:
         self._lineage_out: dict[str, dict[str, Any]] | None = lineage_out
         self._record_seqs: dict[str, int] | None = record_seqs
         self._preserve_record_id = bool(preserve_record_id)
+        self.variable_label_index: VariableLabelIndex | None = variable_label_index
         self._pipeline_cache: dict[str, Any] = {}
         self._store_keys_token: Any = None
         self._store_known_keys: frozenset[str] | None = None
@@ -1198,6 +1204,7 @@ class CentralizedMapper:
                 preserve_record_id=self._preserve_record_id,
                 pipeline=active_pipeline if has_active_rules else None,
                 phi_keys=pipeline_phi_keys or None,
+                variable_label_index=self.variable_label_index,
             )
             counters = self._counters_for_domain(dom)
             grouped: dict[str, list[_PreparedSdtmRow]] = {}
@@ -1248,6 +1255,36 @@ class CentralizedMapper:
                 out_row = self.post_processor(row_dict) if self.post_processor else row_dict
                 results.append((src, out_row))
         return results
+
+    def _mask_label_sensitive_record_data(
+        self,
+        data: dict[str, Any],
+        record: Any,
+        phi_keys: set[str],
+    ) -> dict[str, Any]:
+        """Mask coded variable values whose resolved label indicates PHI."""
+        label_idx = self.variable_label_index
+        if not label_idx or not data:
+            return data
+        rec_fid, rec_fk = extract_record_form_ref(record)
+        collapsed_phi = {_collapse_alnum_key(pk) for pk in phi_keys if pk}
+        masked_copy: dict[str, Any] | None = None
+        for key, value in data.items():
+            if value == _MASKED_VALUE or global_sensitivity_registry.is_exempt(key):
+                continue
+            label = label_idx.resolve_label(key, form_id=rec_fid, form_key=rec_fk)
+            if not label:
+                continue
+            is_sens = global_sensitivity_registry.is_sensitive(label) or (
+                bool(collapsed_phi)
+                and not global_sensitivity_registry.is_exempt(label)
+                and _collapse_alnum_key(label) in collapsed_phi
+            )
+            if is_sens:
+                if masked_copy is None:
+                    masked_copy = dict(data)
+                masked_copy[key] = _MASKED_VALUE
+        return masked_copy if masked_copy is not None else data
 
     def map_record(self, record: Any, study_key: str | None = None) -> dict[str, Any]:
         """Map a clinical record to the unified destination format."""
@@ -1304,6 +1341,7 @@ class CentralizedMapper:
                 lineage_out=self._lineage_out,
                 phi_keys=pipeline_phi_keys or None,
                 pipeline=active_pipeline if has_active_rules else None,
+                variable_label_index=self.variable_label_index,
             )
             mapped_sdtm = (
                 sdtm_rows[0]
@@ -1360,6 +1398,8 @@ class CentralizedMapper:
                 val = dict(val or {})
                 if self.mask_phi and val:
                     val = mask_clinical_phi(val)
+                    if self.variable_label_index:
+                        val = self._mask_label_sensitive_record_data(val, record, pipeline_phi_keys)
                 if has_active_rules:
                     rec_fk = (
                         record.get("form_key") or record.get("formKey")
