@@ -47,7 +47,6 @@ def test_cached_loader_applies_delta_sync_and_reconciliation(tmp_path: Path) -> 
 
     sdk.get_records.side_effect = [
         first_batch,
-        first_batch,
         [first_batch[1], second_batch[0]],
     ]
     sdk.records.list.side_effect = [second_batch]
@@ -73,7 +72,7 @@ def test_cached_loader_applies_delta_sync_and_reconciliation(tmp_path: Path) -> 
         "filter": "dateModified>=2024-01-02T00:00:00Z",
         "record_data_filter": None,
     }
-    assert sdk.get_records.call_args_list[2].kwargs == {
+    assert sdk.get_records.call_args_list[1].kwargs == {
         "study_key": "STUDY",
         "record_data_filter": "none",
         "deleted": False,
@@ -84,14 +83,14 @@ def test_cached_loader_retries_record_fetches(tmp_path: Path) -> None:
     """Test that cached loader retries record fetches."""
     sdk = MagicMock()
     record = _record(1, "2024-01-01 00:00:00+00:00")
-    sdk.get_records.side_effect = [RuntimeError("temporary"), [record], [record]]
+    sdk.get_records.side_effect = [RuntimeError("temporary"), [record]]
 
     loader = CachedRecordsLoader(sdk, cache_dir=tmp_path, retry_attempts=2)
 
     records = loader.load_records("STUDY")
 
     assert [item.record_id for item in records] == [1]
-    assert sdk.get_records.call_count == 3
+    assert sdk.get_records.call_count == 2
 
 
 def test_iter_cached_records_yields_chunked_rows(tmp_path: Path) -> None:
@@ -285,15 +284,21 @@ def test_cache_sync_minimal_network_overhead_with_lightweight_projection(tmp_pat
     payload_reduction = (full_bytes - projected_bytes) / full_bytes
     assert payload_reduction > 0.90, f"Payload reduction was only {payload_reduction:.2%}"
 
-    # Verify loader uses projected records during sync reconciliation
+    # Verify loader skips redundant initial projection and uses projected records on incremental reconciliation
     sdk.get_records.side_effect = [
-        [Record(**p) for p in full_payloads],  # Initial delta sync
-        [Record(**p) for p in projected_payloads],  # Reconciliation with record_data_filter="none"
+        [Record(**p) for p in full_payloads],  # Initial full sync (1 fetch only)
+        [
+            Record(**p) for p in projected_payloads
+        ],  # Incremental reconciliation with record_data_filter="none"
     ]
+    sdk.records.list.side_effect = [[]]
 
     loader = CachedRecordsLoader(sdk, cache_dir=tmp_path)
     loader.sync_records("STUDY", reconcile=True)
+    assert sdk.get_records.call_count == 1
+    assert loader.count_cached_records("STUDY") == 50
 
+    loader.sync_records("STUDY", reconcile=True)
     reconcile_call = sdk.get_records.call_args_list[1]
     assert reconcile_call.kwargs["record_data_filter"] == "none"
     assert loader.count_cached_records("STUDY") == 50
@@ -305,7 +310,11 @@ def test_remote_fetches_execute_outside_file_lock(tmp_path: Path) -> None:
 
     sdk = MagicMock()
     r1 = _record(1, "2024-01-01 00:00:00+00:00")
-    projected = [Record(study_key="STUDY", record_id=1, form_key="FORM", record_data=None)]
+    r2 = _record(2, "2024-01-02 00:00:00+00:00")
+    projected = [
+        Record(study_key="STUDY", record_id=1, form_key="FORM", record_data=None),
+        Record(study_key="STUDY", record_id=2, form_key="FORM", record_data=None),
+    ]
 
     lock_held_during_delta = None
     external_can_acquire_during_delta = None
@@ -336,8 +345,10 @@ def test_remote_fetches_execute_outside_file_lock(tmp_path: Path) -> None:
         return projected
 
     sdk.get_records.side_effect = _mock_fetch
+    sdk.records.list.side_effect = [[r2]]
 
     loader = CachedRecordsLoader(sdk, cache_dir=tmp_path)
+    loader.sync_records("STUDY", reconcile=True)
     loader.sync_records("STUDY", reconcile=True)
 
     assert lock_held_during_delta is False
@@ -471,10 +482,9 @@ def test_cached_loader_http_contract_iso_timestamp_and_lowercase_bool(tmp_path: 
         loader.sync_records("STUDY", reconcile=True)
         loader.sync_records("STUDY", reconcile=False)
 
+        assert len(calls) == 2
         assert calls[0]["filter"] == "deleted==false"
-        assert calls[1]["filter"] == "deleted==false"
-        assert calls[1]["recordDataFilter"] == "none"
-        assert calls[2]["filter"] == "dateModified>=2024-01-02T00:00:00Z"
+        assert calls[1]["filter"] == "dateModified>=2024-01-02T00:00:00Z"
 
 
 def test_cached_loader_incremental_sync_with_simulation_transport(tmp_path: Path) -> None:
@@ -604,10 +614,6 @@ def test_study_with_only_null_timestamps_uses_lightweight_reconcile_after_initia
     r2 = _null_timestamp_record(2)
     r3 = _null_timestamp_record(3)
 
-    proj_cycle_1 = [
-        Record(study_key="STUDY", record_id=1, form_key="DRAFT_FORM", record_data=None),
-        Record(study_key="STUDY", record_id=2, form_key="DRAFT_FORM", record_data=None),
-    ]
     # Cycle 2: record 1 deleted upstream, record 3 created with date_modified=None
     proj_cycle_2 = [
         Record(study_key="STUDY", record_id=2, form_key="DRAFT_FORM", record_data=None),
@@ -616,8 +622,7 @@ def test_study_with_only_null_timestamps_uses_lightweight_reconcile_after_initia
     proj_cycle_3 = proj_cycle_2
 
     sdk.get_records.side_effect = [
-        [r1, r2],  # Cycle 1: initial full load (record_data_filter=None)
-        proj_cycle_1,  # Cycle 1: active ID projection (record_data_filter="none")
+        [r1, r2],  # Cycle 1: initial full load (record_data_filter=None, 1 fetch only)
         proj_cycle_2,  # Cycle 2: lightweight active ID projection only (NO unfiltered full load!)
         [r3],  # Cycle 2: targeted backfill for missing record_id=[3]
         proj_cycle_3,  # Cycle 3: lightweight active ID projection only, zero missing IDs
@@ -635,7 +640,7 @@ def test_study_with_only_null_timestamps_uses_lightweight_reconcile_after_initia
     loader.sync_records("STUDY", reconcile=True)
     assert [r.record_id for r in loader.get_cached_records("STUDY")] == [2, 3]
 
-    assert sdk.get_records.call_count == 5
+    assert sdk.get_records.call_count == 4
     assert sdk.records.list.call_count == 0
     # Unfiltered full study load happened strictly once (call 0)
     assert sdk.get_records.call_args_list[0].kwargs == {
@@ -643,17 +648,17 @@ def test_study_with_only_null_timestamps_uses_lightweight_reconcile_after_initia
         "record_data_filter": None,
         "deleted": False,
     }
-    assert sdk.get_records.call_args_list[2].kwargs == {
+    assert sdk.get_records.call_args_list[1].kwargs == {
         "study_key": "STUDY",
         "record_data_filter": "none",
         "deleted": False,
     }
-    assert sdk.get_records.call_args_list[3].kwargs == {
+    assert sdk.get_records.call_args_list[2].kwargs == {
         "study_key": "STUDY",
         "record_id": 3,
         "record_data_filter": None,
     }
-    assert sdk.get_records.call_args_list[4].kwargs == {
+    assert sdk.get_records.call_args_list[3].kwargs == {
         "study_key": "STUDY",
         "record_data_filter": "none",
         "deleted": False,
@@ -671,11 +676,7 @@ def test_timestamped_study_backfills_new_null_timestamp_record_during_reconcilia
     r4_stamped = _record(4, "2024-01-05 00:00:00+00:00")
 
     sdk.get_records.side_effect = [
-        [r1, r2],  # Cycle 1 full load
-        [
-            Record(study_key="STUDY", record_id=1, form_key="FORM", record_data=None),
-            Record(study_key="STUDY", record_id=2, form_key="FORM", record_data=None),
-        ],  # Cycle 1 active IDs
+        [r1, r2],  # Cycle 1 full load (1 fetch only)
         [
             Record(study_key="STUDY", record_id=1, form_key="FORM", record_data=None),
             Record(study_key="STUDY", record_id=2, form_key="FORM", record_data=None),
@@ -1838,3 +1839,340 @@ def test_in_place_migration_backfills_materialized_columns_and_is_idempotent(
     assert state.sync_epoch == 7
     assert state.high_water_mark == "2025-05-02T10:00:00Z"
     assert state.initial_sync_complete is True
+
+
+def test_initial_sync_fetches_once_for_50_records_and_prunes_stale_cache_rows(
+    tmp_path: Path,
+) -> None:
+    """Initial sync_records fetches all 50 active records once and prunes pre-existing stale rows."""
+    sdk = MagicMock()
+    study_records = [_record(i, f"2024-01-{(i % 28) + 1:02d} 00:00:00+00:00") for i in range(1, 51)]
+    sdk.get_records.return_value = study_records
+
+    loader = CachedRecordsLoader(sdk, cache_dir=tmp_path)
+
+    # Seed pre-existing stale orphan row before initial sync completes
+    stale_orphan = _record(999, "2023-12-31 00:00:00+00:00")
+    with get_sqlite_connection(loader.db_path) as conn:
+        with loader.lock, conn:
+            loader._upsert_records_unlocked(conn, [stale_orphan])
+        assert loader.count_cached_records("STUDY", conn=conn) == 1
+        assert loader.get_study_sync_state("STUDY", conn=conn).initial_sync_complete is False
+        assert loader.get_study_sync_state("STUDY", conn=conn).high_water_mark is None
+
+    loader.sync_records("STUDY", reconcile=True)
+
+    assert sdk.get_records.call_count == 1
+    assert sdk.get_records.call_args_list[0].kwargs == {
+        "study_key": "STUDY",
+        "record_data_filter": None,
+        "deleted": False,
+    }
+    cached_ids = [record.record_id for record in loader.get_cached_records("STUDY")]
+    assert cached_ids == list(range(1, 51))
+    assert 999 not in cached_ids
+    state = loader.get_study_sync_state("STUDY")
+    assert state.initial_sync_complete is True
+
+
+def test_boundary_echo_preflight_skips_projection_and_keeps_sync_epoch_unchanged(
+    tmp_path: Path,
+) -> None:
+    """Unchanged dateModified>= boundary echo runs size=1 preflight, skips projection and upserts."""
+    import httpx
+    import respx
+
+    from imednet import ImednetSDK
+    from imednet.constants import DEFAULT_BASE_URL
+    from imednet_workflows.cached_loader import StudySyncStatus
+    from imednet_workflows.sync_worker import SyncWorker, SyncWorkerConfig
+
+    records_url = f"{DEFAULT_BASE_URL}/api/v1/edc/studies/STUDY/records"
+    active_records: dict[int, dict[str, object]] = {
+        1: _record(1, "2024-01-01 00:00:00+00:00").model_dump(mode="json", by_alias=True),
+        2: _record(2, "2024-01-02 00:00:00+00:00").model_dump(mode="json", by_alias=True),
+        3: _record(3, "2024-01-03 00:00:00+00:00").model_dump(mode="json", by_alias=True),
+    }
+    observed_queries: list[dict[str, str]] = []
+
+    def _records_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        observed_queries.append(params)
+        filt = params.get("filter", "")
+        rdf = params.get("recordDataFilter")
+        size = int(params.get("size", "100"))
+        items = [active_records[k] for k in sorted(active_records)]
+
+        if "dateModified>=" in filt:
+            # Realistic EDC behavior: inclusive >= echoes the boundary record (record 3)
+            boundary_items = [r for r in items if r["recordId"] == 3]
+            return httpx.Response(
+                200,
+                json={
+                    "data": boundary_items,
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": size,
+                        "totalPages": 1 if boundary_items else 0,
+                        "totalElements": len(boundary_items),
+                    },
+                },
+            )
+        if rdf == "none" and size == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": (
+                        [{"studyKey": "STUDY", "recordId": items[0]["recordId"], "formKey": "FORM"}]
+                        if items
+                        else []
+                    ),
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": 1,
+                        "totalPages": len(items),
+                        "totalElements": len(items),
+                    },
+                },
+            )
+        if rdf == "none":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"studyKey": "STUDY", "recordId": r["recordId"], "formKey": "FORM"}
+                        for r in items
+                    ],
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": size,
+                        "totalPages": 1 if items else 0,
+                        "totalElements": len(items),
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": items,
+                "pagination": {
+                    "currentPage": 0,
+                    "size": size,
+                    "totalPages": 1 if items else 0,
+                    "totalElements": len(items),
+                },
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(records_url).mock(side_effect=_records_handler)
+        sdk = ImednetSDK(
+            api_key="echo-key",  # pragma: allowlist secret
+            security_key="echo-sec",  # pragma: allowlist secret
+        )
+        loader = CachedRecordsLoader(sdk, cache_dir=tmp_path)
+
+        # Cycle 1: Initial full sync (1 fetch only, no projection)
+        loader.sync_records("STUDY", reconcile=True)
+        assert len(observed_queries) == 1
+        state_after_initial = loader.get_study_sync_state("STUDY")
+        assert state_after_initial.sync_epoch == 1
+        assert state_after_initial.status == StudySyncStatus.SYNCED
+        assert state_after_initial.last_synced_at is not None
+
+        # Cycle 2: Direct sync_records with unchanged boundary echo
+        observed_queries.clear()
+        loader.sync_records("STUDY", reconcile=True)
+        assert len(observed_queries) == 2
+        assert observed_queries[0]["filter"] == "dateModified>=2024-01-03T00:00:00Z"
+        assert observed_queries[1] == {
+            "page": "0",
+            "size": "1",
+            "filter": "deleted==false",
+            "recordDataFilter": "none",
+        }
+        state_after_poll = loader.get_study_sync_state("STUDY")
+        assert state_after_poll.sync_epoch == 1
+        assert state_after_poll.status == StudySyncStatus.SYNCED
+        assert state_after_poll.last_synced_at is not None
+        assert state_after_poll.last_synced_at >= state_after_initial.last_synced_at
+
+        # Cycle 3: SyncWorker.run_once() with default reconcile=True on unchanged boundary echo
+        observed_queries.clear()
+        worker = SyncWorker(loader, config=SyncWorkerConfig(study_key="STUDY"))
+        count = worker.run_once()
+        assert count == 3
+        assert len(observed_queries) == 2
+        assert observed_queries[0]["filter"] == "dateModified>=2024-01-03T00:00:00Z"
+        assert observed_queries[1]["recordDataFilter"] == "none"
+        assert observed_queries[1]["size"] == "1"
+        assert loader.get_study_sync_state("STUDY").sync_epoch == 1
+
+
+def test_boundary_echo_same_second_edit_upserts_and_hard_delete_reconciles(
+    tmp_path: Path,
+) -> None:
+    """Same-second boundary edits upsert; upstream hard deletions trigger projection reconciliation."""
+    import httpx
+    import respx
+
+    from imednet import ImednetSDK
+    from imednet.constants import DEFAULT_BASE_URL
+
+    records_url = f"{DEFAULT_BASE_URL}/api/v1/edc/studies/STUDY/records"
+    active_records: dict[int, dict[str, object]] = {
+        1: _record(1, "2024-01-01 00:00:00+00:00").model_dump(mode="json", by_alias=True),
+        2: _record(2, "2024-01-02 00:00:00+00:00").model_dump(mode="json", by_alias=True),
+        3: _record(3, "2024-01-03 00:00:00+00:00").model_dump(mode="json", by_alias=True),
+    }
+    observed_queries: list[dict[str, str]] = []
+
+    def _records_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        observed_queries.append(params)
+        filt = params.get("filter", "")
+        rdf = params.get("recordDataFilter")
+        size = int(params.get("size", "100"))
+        items = [active_records[k] for k in sorted(active_records)]
+
+        if "dateModified>=" in filt:
+            boundary_items = [r for r in items if r["recordId"] == 3]
+            return httpx.Response(
+                200,
+                json={
+                    "data": boundary_items,
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": size,
+                        "totalPages": 1 if boundary_items else 0,
+                        "totalElements": len(boundary_items),
+                    },
+                },
+            )
+        if rdf == "none" and size == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": (
+                        [{"studyKey": "STUDY", "recordId": items[0]["recordId"], "formKey": "FORM"}]
+                        if items
+                        else []
+                    ),
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": 1,
+                        "totalPages": len(items),
+                        "totalElements": len(items),
+                    },
+                },
+            )
+        if rdf == "none":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"studyKey": "STUDY", "recordId": r["recordId"], "formKey": "FORM"}
+                        for r in items
+                    ],
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": size,
+                        "totalPages": 1 if items else 0,
+                        "totalElements": len(items),
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": items,
+                "pagination": {
+                    "currentPage": 0,
+                    "size": size,
+                    "totalPages": 1 if items else 0,
+                    "totalElements": len(items),
+                },
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(records_url).mock(side_effect=_records_handler)
+        sdk = ImednetSDK(
+            api_key="edit-key",  # pragma: allowlist secret
+            security_key="edit-sec",  # pragma: allowlist secret
+        )
+        loader = CachedRecordsLoader(sdk, cache_dir=tmp_path)
+        loader.sync_records("STUDY", reconcile=True)
+        assert loader.get_study_sync_state("STUDY").sync_epoch == 1
+
+        # 1. Same-second edit to boundary record 3 (same dateModified, changed record_data)
+        edited_r3 = Record(
+            study_key="STUDY",
+            form_id=10,
+            form_key="FORM",
+            record_id=3,
+            subject_key="S3",
+            date_modified=datetime.fromisoformat("2024-01-03 00:00:00+00:00"),
+            record_data={"value": 300},
+        )
+        active_records[3] = edited_r3.model_dump(mode="json", by_alias=True)
+        loader.sync_records("STUDY", reconcile=True)
+
+        cached = {r.record_id: r for r in loader.get_cached_records("STUDY")}
+        assert cached[3].record_data == {"value": 300}
+        assert loader.get_study_sync_state("STUDY").sync_epoch == 2
+
+        # 2. Upstream hard delete of record 2 while record 3 is echoed unchanged
+        del active_records[2]
+        observed_queries.clear()
+        loader.sync_records("STUDY", reconcile=True)
+
+        assert [r.record_id for r in loader.get_cached_records("STUDY")] == [1, 3]
+        assert any(
+            q.get("recordDataFilter") == "none" and q.get("size") == "1" for q in observed_queries
+        )
+        assert any(
+            q.get("recordDataFilter") == "none" and q.get("size") != "1" for q in observed_queries
+        )
+
+
+def test_upsert_prepared_rows_unlocked_streams_chunked_generators_to_executemany(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_upsert_prepared_rows_unlocked streams generator chunks without materializing a payloads list."""
+    from types import GeneratorType
+
+    import imednet_workflows.cached_loader as cached_loader_mod
+
+    monkeypatch.setattr(cached_loader_mod, "DEFAULT_CHUNK_SIZE", 2)
+    loader = CachedRecordsLoader(MagicMock(), cache_dir=tmp_path)
+    records = [_record(i, f"2024-01-0{i} 00:00:00+00:00") for i in range(1, 6)]
+    prepared = loader._prepare_upsert_rows(records, default_study_key="STUDY")
+
+    observed_batches: list[tuple[type, int]] = []
+
+    class _SpyConnection:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def execute(self, *args: object, **kwargs: object) -> object:
+            return self._inner.execute(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def executemany(self, sql: str, params: object) -> object:
+            param_type = type(params)
+            materialized = list(params)  # type: ignore[arg-type]
+            observed_batches.append((param_type, len(materialized)))
+            return self._inner.executemany(sql, materialized)  # type: ignore[attr-defined]
+
+    with get_sqlite_connection(loader.db_path) as conn:
+        spy_conn = _SpyConnection(conn)
+        with loader.lock, conn:
+            loader._upsert_prepared_rows_unlocked(spy_conn, prepared)  # type: ignore[arg-type]
+
+    assert observed_batches == [
+        (GeneratorType, 2),
+        (GeneratorType, 2),
+        (GeneratorType, 1),
+    ]
+    assert [r.record_id for r in loader.get_cached_records("STUDY")] == [1, 2, 3, 4, 5]
