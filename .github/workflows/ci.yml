@@ -109,6 +109,7 @@ jobs:
 
       - name: Get changed files
         id: changed-files
+        if: github.event_name != 'workflow_dispatch'
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
         with:
           separator: ","
@@ -120,7 +121,11 @@ jobs:
           ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_modified_files }}
           ALL_OLD_NEW_RENAMED_FILES: ${{ steps.changed-files.outputs.all_old_new_renamed_files }}
         run: |
-          PLAN=$(printf '%s\n%s\n' "${ALL_CHANGED_FILES:-}" "${ALL_OLD_NEW_RENAMED_FILES:-}" | tr ',' '\n' | python3 scripts/ci_plan.py)
+          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            PLAN=$(printf '' | python3 scripts/ci_plan.py)
+          else
+            PLAN=$(printf '%s\n%s\n' "${ALL_CHANGED_FILES:-}" "${ALL_OLD_NEW_RENAMED_FILES:-}" | tr ',' '\n' | python3 scripts/ci_plan.py)
+          fi
           echo "Impacted packages: $PLAN"
           echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
           echo "core_impacted=$(echo "$PLAN" | jq -r '.test | any(. == "core")')" >> "$GITHUB_OUTPUT"
@@ -711,7 +716,7 @@ jobs:
   integration-sandbox:
     name: Hermetic Integration Sandbox
     needs: [plan]
-    if: needs.plan.outputs.run_integration == 'true' && needs.plan.outputs.matrix != '[]'
+    if: (needs.plan.outputs.run_integration == 'true' || github.event_name == 'workflow_dispatch') && needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -930,7 +935,8 @@ jobs:
              { [ "${RUN_PACKAGING:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; }; then
             require_success validate-package-consumption
           fi
-          if [ "${RUN_INTEGRATION:-false}" = "true" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; then
+          if { [ "${RUN_INTEGRATION:-false}" = "true" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; } && \
+             [ "${TEST_MATRIX:-[]}" != "[]" ]; then
             require_success integration-sandbox
           fi
           if [ "${RUN_DOCS_PR:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; then
