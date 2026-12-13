@@ -208,6 +208,27 @@ def test_performance_suite_update_baseline_rewrites_committed_ratios(
     assert report.status == "passed"
 
 
+def test_performance_benchmarks_isolate_gc_between_timed_phases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gc_calls = 0
+
+    def fake_collect() -> int:
+        nonlocal gc_calls
+        gc_calls += 1
+        return 0
+
+    monkeypatch.setattr(test_performance.gc, "collect", fake_collect)
+
+    test_performance.calibrate_runner_cpu(runs=2, iterations=10)
+    assert gc_calls == 2
+
+    gc_calls = 0
+    results = test_performance.run_benchmarks(record_count=10)
+    assert set(results) == set(test_performance.BENCHMARK_METRICS)
+    assert gc_calls == len(test_performance.BENCHMARK_METRICS)
+
+
 def test_postman_drift_checks_all_endpoints_and_records_every_mismatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
