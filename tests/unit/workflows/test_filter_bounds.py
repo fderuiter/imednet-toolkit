@@ -519,3 +519,86 @@ def test_plan_record_criteria_pushdown_rules_and_conflicts() -> None:
         {"filter": 123},
         matching_subject_keys={"S1"},
     ) == {"filter": 123}
+
+
+def test_build_delta_watermark_filter_stays_inclusive_and_unlocks_boundary_echo_preflight(
+    tmp_path: Path,
+) -> None:
+    """build_delta_watermark_filter keeps dateModified>= and boundary echoes still trigger count preflight."""
+    from imednet_workflows._filter_bounds import build_delta_watermark_filter
+
+    assert (
+        build_delta_watermark_filter("2026-02-01T14:30:45.999999+02:00")
+        == "dateModified>=2026-02-01T12:30:45Z"
+    )
+
+    boundary_record = Record(
+        study_key="STUDY",
+        record_id=1,
+        form_id=10,
+        form_key="FORM",
+        subject_key="S1",
+        date_modified="2024-01-01 00:00:00+00:00",
+        record_data={"v": 1},
+    ).model_dump(mode="json", by_alias=True)
+    observed_params: list[dict[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        observed_params.append(params)
+        filt = params.get("filter", "")
+        rdf = params.get("recordDataFilter")
+        size = int(params.get("size", "100"))
+        if "dateModified>=" in filt:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [boundary_record],
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": size,
+                        "totalPages": 1,
+                        "totalElements": 1,
+                    },
+                },
+            )
+        if rdf == "none" and size == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"studyKey": "STUDY", "recordId": 1, "formKey": "FORM"}],
+                    "pagination": {
+                        "currentPage": 0,
+                        "size": 1,
+                        "totalPages": 1,
+                        "totalElements": 1,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": [boundary_record],
+                "pagination": {
+                    "currentPage": 0,
+                    "size": size,
+                    "totalPages": 1,
+                    "totalElements": 1,
+                },
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(side_effect=_handler)
+        with ImednetSDK(api_key="k", security_key="s", base_url="https://api.test") as sdk:
+            loader = CachedRecordsLoader(sdk, cache_dir=tmp_path / "boundary-echo-preflight")
+            loader.sync_records("STUDY", reconcile=True)
+            assert len(observed_params) == 1
+
+            observed_params.clear()
+            loader.sync_records("STUDY", reconcile=True)
+            assert len(observed_params) == 2
+            assert observed_params[0]["filter"] == "dateModified>=2024-01-01T00:00:00Z"
+            assert observed_params[1]["recordDataFilter"] == "none"
+            assert observed_params[1]["size"] == "1"
+            assert loader.get_study_sync_state("STUDY").sync_epoch == 1

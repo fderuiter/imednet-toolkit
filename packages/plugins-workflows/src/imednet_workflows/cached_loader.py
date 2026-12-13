@@ -13,6 +13,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from unittest.mock import NonCallableMock
@@ -395,13 +396,17 @@ class CachedRecordsLoader:
 
             try:
                 delta_records: list[Record] = []
-                if not sync_state.initial_sync_complete and sync_state.high_water_mark is None:
+                is_initial_full_fetch = (
+                    not sync_state.initial_sync_complete and sync_state.high_water_mark is None
+                )
+                if is_initial_full_fetch:
                     delta_records = self._fetch_delta_records(study_key, None)
                 elif sync_state.high_water_mark is not None:
                     delta_records = self._fetch_delta_records(study_key, sync_state.high_water_mark)
                 elif not reconcile:
                     delta_records = self._fetch_delta_records(study_key, _EPOCH_FLOOR_WATERMARK)
 
+                delta_record_count = len(delta_records)
                 active_delta_records: list[Record] = []
                 voided_delta_ids: set[int] = set()
                 for record in delta_records:
@@ -411,6 +416,32 @@ class CachedRecordsLoader:
                             voided_delta_ids.add(record.record_id)
                     else:
                         active_delta_records.append(record)
+                delta_records.clear()
+
+                delta_active_ids = {
+                    record.record_id
+                    for record in active_delta_records
+                    if record.record_id is not None
+                }
+                prepared_delta = (
+                    self._prepare_upsert_rows(
+                        active_delta_records,
+                        default_study_key=study_key,
+                    )
+                    if active_delta_records
+                    else []
+                )
+                active_delta_records.clear()
+
+                is_boundary_noop_delta = (
+                    sync_state.initial_sync_complete
+                    and delta_record_count > 0
+                    and not voided_delta_ids
+                    and len(prepared_delta) == delta_record_count
+                    and self._is_boundary_noop_delta(conn, study_key, prepared_delta)
+                )
+                if is_boundary_noop_delta:
+                    prepared_delta = []
 
                 pre_reconcile_epoch: int | None = None
                 active_record_ids: set[int] = set()
@@ -419,9 +450,13 @@ class CachedRecordsLoader:
                 if reconcile:
                     pre_reconcile_epoch = self._get_sync_epoch(conn, study_key)
                     skip_full_projection = False
-                    if (
+                    if is_initial_full_fetch:
+                        active_record_ids = set(delta_active_ids)
+                        run_reconcile_commit = True
+                        skip_full_projection = True
+                    elif (
                         sync_state.initial_sync_complete
-                        and not delta_records
+                        and (delta_record_count == 0 or is_boundary_noop_delta)
                         and self._count_local_untimestamped_drafts(conn, study_key) == 0
                     ):
                         local_active_count = self.count_cached_records(study_key, conn=conn)
@@ -443,11 +478,6 @@ class CachedRecordsLoader:
                             if record.record_id is not None and not is_record_deleted(record)
                         }
                         local_meta = self._get_local_record_metadata(conn, study_key)
-                        delta_active_ids = {
-                            record.record_id
-                            for record in active_delta_records
-                            if record.record_id is not None
-                        }
                         missing_ids = active_record_ids - set(local_meta.keys()) - delta_active_ids
                         stale_ids = {
                             proj.record_id
@@ -458,6 +488,7 @@ class CachedRecordsLoader:
                             and proj.record_id not in delta_active_ids
                             and _is_projected_record_updated(proj, local_meta[proj.record_id])
                         }
+                        projected_records.clear()
                         ids_to_fetch = missing_ids | stale_ids
                         if ids_to_fetch:
                             fetched_missing = self._fetch_missing_records(study_key, ids_to_fetch)
@@ -471,14 +502,6 @@ class CachedRecordsLoader:
                                 else:
                                     backfill_records.append(record)
 
-                prepared_delta = (
-                    self._prepare_upsert_rows(
-                        active_delta_records,
-                        default_study_key=study_key,
-                    )
-                    if active_delta_records
-                    else []
-                )
                 prepared_backfill = (
                     self._prepare_upsert_rows(
                         backfill_records,
@@ -487,6 +510,7 @@ class CachedRecordsLoader:
                     if backfill_records
                     else []
                 )
+                backfill_records.clear()
                 candidate_hwm = _max_timestamp(cycle_timestamps)
                 completed_at_iso = datetime.now(UTC).isoformat()
 
@@ -1152,6 +1176,74 @@ class CachedRecordsLoader:
             return 0
         return int(row["sync_epoch"])
 
+    def _is_boundary_noop_delta(
+        self,
+        conn: sqlite3.Connection,
+        study_key: str,
+        prepared_rows: list[_PreparedUpsertRow],
+    ) -> bool:
+        """Return True when every prepared delta row matches its cached metadata and payload."""
+        if not prepared_rows:
+            return False
+
+        record_ids: set[int] = set()
+        for row in prepared_rows:
+            if row[0] != study_key:
+                return False
+            record_ids.add(row[1])
+
+        cached_rows = conn.execute(
+            """
+            SELECT
+                record_id,
+                form_key,
+                date_modified,
+                payload,
+                record_status,
+                last_updated,
+                subject_sort_key
+            FROM record_cache
+            WHERE base_url = ? AND study_key = ?
+              AND record_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+            """,
+            (self._base_url, study_key, json.dumps(sorted(record_ids))),
+        ).fetchall()
+        if len(cached_rows) != len(record_ids):
+            return False
+
+        cached_by_id: dict[int, tuple[str, str | None, str, str, str | None, str]] = {
+            int(row["record_id"]): (
+                str(row["form_key"] or ""),
+                _serialize_date_modified(row["date_modified"]),
+                cast(str, row["payload"]),
+                _normalize_status_token(row["record_status"]),
+                _serialize_date_modified(row["last_updated"]),
+                str(row["subject_sort_key"] or ""),
+            )
+            for row in cached_rows
+        }
+        return all(
+            cached_by_id.get(record_id)
+            == (
+                form_key,
+                date_modified,
+                payload,
+                record_status,
+                last_updated,
+                subject_sort_key,
+            )
+            for (
+                _study_key,
+                record_id,
+                form_key,
+                date_modified,
+                payload,
+                record_status,
+                last_updated,
+                subject_sort_key,
+            ) in prepared_rows
+        )
+
     def _get_local_record_metadata(
         self, conn: sqlite3.Connection, study_key: str
     ) -> dict[int, _LocalRecordMeta]:
@@ -1418,32 +1510,7 @@ class CachedRecordsLoader:
                 else self._get_sync_epoch(conn, study_key)
             )
 
-        payloads = [
-            (
-                self._base_url,
-                study_key,
-                record_id,
-                form_key,
-                date_modified,
-                payload,
-                epochs_by_study[study_key],
-                record_status,
-                last_updated,
-                subject_sort_key,
-            )
-            for (
-                study_key,
-                record_id,
-                form_key,
-                date_modified,
-                payload,
-                record_status,
-                last_updated,
-                subject_sort_key,
-            ) in prepared
-        ]
-        conn.executemany(
-            """
+        upsert_sql = """
             INSERT INTO record_cache (
                 base_url,
                 study_key,
@@ -1465,6 +1532,32 @@ class CachedRecordsLoader:
                 record_status = excluded.record_status,
                 last_updated = excluded.last_updated,
                 subject_sort_key = excluded.subject_sort_key
-            """,
-            payloads,
-        )
+            """
+        for start in range(0, len(prepared), DEFAULT_CHUNK_SIZE):
+            conn.executemany(
+                upsert_sql,
+                (
+                    (
+                        self._base_url,
+                        study_key,
+                        record_id,
+                        form_key,
+                        date_modified,
+                        payload,
+                        epochs_by_study[study_key],
+                        record_status,
+                        last_updated,
+                        subject_sort_key,
+                    )
+                    for (
+                        study_key,
+                        record_id,
+                        form_key,
+                        date_modified,
+                        payload,
+                        record_status,
+                        last_updated,
+                        subject_sort_key,
+                    ) in islice(prepared, start, start + DEFAULT_CHUNK_SIZE)
+                ),
+            )
