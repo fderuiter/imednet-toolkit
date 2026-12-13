@@ -36,6 +36,8 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      core_impacted: ${{ steps.set-matrix.outputs.core_impacted }}
+      plugin_matrix: ${{ steps.set-matrix.outputs.plugin_matrix }}
       build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
       run_quality: ${{ steps.set-matrix.outputs.run_quality }}
       run_contracts: ${{ steps.set-matrix.outputs.run_contracts }}
@@ -87,6 +89,8 @@ jobs:
           fi
           echo "Main Assurance plan: $PLAN"
           echo "matrix=$(echo "$PLAN" | jq -c '.test')" >> "$GITHUB_OUTPUT"
+          echo "core_impacted=$(echo "$PLAN" | jq -r '.test | any(. == "core")')" >> "$GITHUB_OUTPUT"
+          echo "plugin_matrix=$(echo "$PLAN" | jq -c '[.test[] | select(. != "core")]')" >> "$GITHUB_OUTPUT"
           echo "build_matrix=$(echo "$PLAN" | jq -c '.build')" >> "$GITHUB_OUTPUT"
           echo "run_quality=$(echo "$PLAN" | jq -r '.quality')" >> "$GITHUB_OUTPUT"
           echo "run_contracts=$(echo "$PLAN" | jq -r '.contracts')" >> "$GITHUB_OUTPUT"
@@ -357,9 +361,127 @@ jobs:
         run: python scripts/tighten_dependencies.py --restore
 
   # ------------------------------------------------------------------
-  # JOB 4: FULL CROSS-VERSION TEST MATRIX (Python 3.12, 3.13, 3.14)
+  # JOB 4A: SHARDED CORE TEST MATRIX (Python 3.12, 3.13, 3.14 x 4 shards)
   # ------------------------------------------------------------------
-  test:
+  test-core:
+    name: Test core Shard ${{ matrix.shard }}/4 (Python ${{ matrix.python-version }})
+    needs: [plan, build]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.plan.outputs.core_impacted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: ${{ matrix.python-version }}
+          extra-groups: "docs"
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && (matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14') }}
+
+      - name: Download Built Artifacts
+        if: needs.plan.outputs.build_matrix != '[]'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install and Verify Built Wheels
+        if: needs.plan.outputs.build_matrix != '[]'
+        env:
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+        run: |
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$BUILD_MATRIX" \
+            --target-package core
+
+      - name: Verify Intentional Source-Mode Execution
+        if: needs.plan.outputs.build_matrix == '[]'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          echo "No workspace distributions in build_matrix (event=${EVENT_NAME}, package=core); running intentional editable source-mode tests."
+
+      - name: Run Sharded Core Tests
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: |
+          if [ "$PYTHON_VERSION" = "3.12" ]; then
+            mkdir -p reports/verification/coverage
+            export COVERAGE_FILE="reports/verification/coverage/core-shard-${SHARD_INDEX}.cov"
+          fi
+          python scripts/run_package_tests.py core \
+            --shard-index "$SHARD_INDEX" \
+            --shard-total 4 \
+            --cov-fail-under 0
+
+      - name: Upload Shard Coverage Data
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-core-shard-${{ matrix.shard }}
+          path: reports/verification/coverage/core-shard-${{ matrix.shard }}.cov
+          if-no-files-found: error
+          retention-days: 1
+
+  # ------------------------------------------------------------------
+  # JOB 4B: COMBINED CORE COVERAGE GATE (>=90% across all 4 shards)
+  # ------------------------------------------------------------------
+  core-coverage:
+    name: Core Coverage Gate
+    needs: [plan, test-core]
+    if: needs.plan.outputs.core_impacted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Download Shard Coverage Data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-core-shard-*
+          path: reports/verification/coverage
+          merge-multiple: true
+
+      - name: Combine Coverage and Enforce 90% Gate
+        run: |
+          export COVERAGE_FILE="reports/verification/coverage/combined.cov"
+          coverage combine reports/verification/coverage/core-shard-*.cov
+          coverage report --fail-under=90
+
+  # ------------------------------------------------------------------
+  # JOB 4C: PLUGINS & PROVIDERS TEST MATRIX (Python 3.12, 3.13, 3.14)
+  # ------------------------------------------------------------------
+  test-plugins:
     name: Test ${{ matrix.package }} (Python ${{ matrix.python-version }})
     needs: [plan, build]
     if: >-
@@ -367,15 +489,15 @@ jobs:
       !cancelled() &&
       needs.plan.result == 'success' &&
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
-      needs.plan.outputs.matrix != '[]'
+      needs.plan.outputs.plugin_matrix != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        package: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
         python-version: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -387,7 +509,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           extra-groups: "docs"
-          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.package == fromJSON(needs.plan.outputs.matrix)[0] && (matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14') }}
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.core_impacted != 'true' && matrix.package == fromJSON(needs.plan.outputs.plugin_matrix)[0] && (matrix.python-version == '3.12' || matrix.python-version == '3.13' || matrix.python-version == '3.14') }}
 
       - name: Download Built Artifacts
         if: needs.plan.outputs.build_matrix != '[]'
@@ -723,7 +845,7 @@ jobs:
   # ------------------------------------------------------------------
   deploy-docs:
     name: Deploy to GH Pages
-    needs: [plan, fast-checks, quality, build, test, workspace-contracts, docs]
+    needs: [plan, fast-checks, quality, build, test-core, core-coverage, test-plugins, workspace-contracts, docs]
     concurrency:
       group: pages
       cancel-in-progress: false

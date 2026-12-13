@@ -34,7 +34,9 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "fast-checks",
         "quality",
         "build",
-        "test",
+        "test-core",
+        "core-coverage",
+        "test-plugins",
         "workspace-contracts",
         "validate-package-consumption",
         "deep-fuzzing",
@@ -44,7 +46,9 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
     "release.yml": (
         "build",
         "verify-quality",
-        "verify-test",
+        "verify-test-core",
+        "verify-core-coverage",
+        "verify-test-plugins",
         "verify-contracts",
         "verify-consumption",
     ),
@@ -94,7 +98,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "fast-checks": 15,
         "quality": 15,
         "build": 10,
-        "test": 35,
+        "test-core": 25,
+        "core-coverage": 5,
+        "test-plugins": 25,
         "workspace-contracts": 15,
         "validate-package-consumption": 15,
         "scorecard": 15,
@@ -116,7 +122,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "plan": 5,
         "build": 15,
         "verify-quality": 20,
-        "verify-test": 35,
+        "verify-test-core": 30,
+        "verify-core-coverage": 10,
+        "verify-test-plugins": 25,
         "verify-contracts": 15,
         "verify-consumption": 20,
         "verify": 5,
@@ -664,15 +672,50 @@ def test_ci_uses_canonical_full_verification():
     assurance = yaml.safe_load(
         (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
     )
-    assurance_test_steps = assurance["jobs"]["test"]["steps"]
-    assurance_setup = next(s for s in assurance_test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
-    assert assurance_setup.get("with", {}).get("extra-groups") == "docs"
-    download_step = next(
-        s for s in assurance_test_steps if s.get("name") == "Download Built Artifacts"
+    assert "test" not in assurance["jobs"]
+    assurance_plan_outputs = assurance["jobs"]["plan"]["outputs"]
+    assert "matrix" in assurance_plan_outputs
+    assert "core_impacted" in assurance_plan_outputs
+    assert "plugin_matrix" in assurance_plan_outputs
+
+    assurance_core = assurance["jobs"]["test-core"]
+    assert assurance_core["strategy"]["matrix"]["python-version"] == ["3.12", "3.13", "3.14"]
+    assert assurance_core["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    assurance_core_steps = assurance_core["steps"]
+    assurance_core_setup = next(
+        s for s in assurance_core_steps if s.get("uses") == SETUP_WORKSPACE_USES
     )
-    assert download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
-    assurance_run = next(s for s in assurance_test_steps if s.get("name") == "Run Tests")
-    assert 'python scripts/run_package_tests.py "$PACKAGE"' in assurance_run["run"]
+    assert assurance_core_setup.get("with", {}).get("extra-groups") == "docs"
+    core_download_step = next(
+        s for s in assurance_core_steps if s.get("name") == "Download Built Artifacts"
+    )
+    assert core_download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assurance_core_run = next(
+        s for s in assurance_core_steps if s.get("name") == "Run Sharded Core Tests"
+    )
+    assert "python scripts/run_package_tests.py core" in assurance_core_run["run"]
+    assert '--shard-index "$SHARD_INDEX"' in assurance_core_run["run"]
+    assert "--shard-total 4" in assurance_core_run["run"]
+    assert "--cov-fail-under 0" in assurance_core_run["run"]
+
+    assurance_cov_steps = assurance["jobs"]["core-coverage"]["steps"]
+    assurance_cov_run = next(
+        s for s in assurance_cov_steps if s.get("name") == "Combine Coverage and Enforce 90% Gate"
+    )
+    assert "coverage combine" in assurance_cov_run["run"]
+    assert "coverage report --fail-under=90" in assurance_cov_run["run"]
+
+    assurance_plugin_steps = assurance["jobs"]["test-plugins"]["steps"]
+    assurance_plugin_setup = next(
+        s for s in assurance_plugin_steps if s.get("uses") == SETUP_WORKSPACE_USES
+    )
+    assert assurance_plugin_setup.get("with", {}).get("extra-groups") == "docs"
+    plugin_download_step = next(
+        s for s in assurance_plugin_steps if s.get("name") == "Download Built Artifacts"
+    )
+    assert plugin_download_step.get("if") == "needs.plan.outputs.build_matrix != '[]'"
+    assurance_plugin_run = next(s for s in assurance_plugin_steps if s.get("name") == "Run Tests")
+    assert 'python scripts/run_package_tests.py "$PACKAGE"' in assurance_plugin_run["run"]
 
 
 def test_ci_docs_job_enforces_clean_working_tree_and_validation():
@@ -839,7 +882,16 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     deploy = assurance["jobs"]["deploy-docs"]
     needs = set(deploy["needs"])
     assert "global-lint" not in needs
-    assert {"plan", "fast-checks", "test", "docs", "quality"} <= needs
+    assert "test" not in needs
+    assert {
+        "plan",
+        "fast-checks",
+        "test-core",
+        "core-coverage",
+        "test-plugins",
+        "docs",
+        "quality",
+    } <= needs
     cond = " ".join(str(deploy["if"]).split())
     assert "needs.docs.result == 'success'" in cond
     assert "needs.fast-checks.result == 'success'" in cond
@@ -1947,7 +1999,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 39
+    assert total_jobs == 43
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2011,7 +2063,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 28
+    assert setup_job_count == 32
 
     # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
     ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]
@@ -2050,13 +2102,34 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert mypy_save["with"]["key"] == expected_mypy_key
     assert f"steps.{mypy_restore['id']}.outputs.cache-hit != 'true'" in str(mypy_save.get("if", ""))
 
-    test_steps = assurance_wf["jobs"]["test"]["steps"]
-    test_setup = next(s for s in test_steps if s.get("uses") == SETUP_WORKSPACE_USES)
-    test_save_cond = " ".join(str(test_setup.get("with", {}).get("save-cache", "")).split())
-    assert "matrix.package == fromJSON(needs.plan.outputs.matrix)[0]" in test_save_cond
-    assert "matrix.python-version == '3.12'" in test_save_cond
-    assert "matrix.python-version == '3.13'" in test_save_cond
-    assert "matrix.python-version == '3.14'" in test_save_cond
+    test_core_steps = assurance_wf["jobs"]["test-core"]["steps"]
+    test_core_setup = next(s for s in test_core_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    test_core_save_cond = " ".join(
+        str(test_core_setup.get("with", {}).get("save-cache", "")).split()
+    )
+    assert "github.event_name == 'push'" in test_core_save_cond
+    assert "github.ref == 'refs/heads/main'" in test_core_save_cond
+    assert "matrix.shard == 1" in test_core_save_cond
+    assert "matrix.python-version == '3.12'" in test_core_save_cond
+    assert "matrix.python-version == '3.13'" in test_core_save_cond
+    assert "matrix.python-version == '3.14'" in test_core_save_cond
+
+    test_plugins_steps = assurance_wf["jobs"]["test-plugins"]["steps"]
+    test_plugins_setup = next(
+        s for s in test_plugins_steps if s.get("uses") == SETUP_WORKSPACE_USES
+    )
+    test_plugins_save_cond = " ".join(
+        str(test_plugins_setup.get("with", {}).get("save-cache", "")).split()
+    )
+    assert "github.event_name == 'push'" in test_plugins_save_cond
+    assert "github.ref == 'refs/heads/main'" in test_plugins_save_cond
+    assert "needs.plan.outputs.core_impacted != 'true'" in test_plugins_save_cond
+    assert (
+        "matrix.package == fromJSON(needs.plan.outputs.plugin_matrix)[0]" in test_plugins_save_cond
+    )
+    assert "matrix.python-version == '3.12'" in test_plugins_save_cond
+    assert "matrix.python-version == '3.13'" in test_plugins_save_cond
+    assert "matrix.python-version == '3.14'" in test_plugins_save_cond
 
     assert not any(
         s.get("uses", "").startswith("actions/cache/save@")
