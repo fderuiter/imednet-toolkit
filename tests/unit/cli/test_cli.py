@@ -1885,7 +1885,7 @@ def test_get_sdk_forwards_resolved_config_once(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_jobs_wait_failed_terminal_state_exit(runner: CliRunner, sdk: MagicMock) -> None:
-    """When a job ends in FAILED state, jobs wait exits with code 1, clean stdout, and diagnostic stderr."""
+    """When a job ends in FAILED state under default policy, jobs wait exits 1 with resolved table stdout and diagnostic stderr."""
     from imednet.utils.job_poller import JobFailedError
 
     job = JobStatus(
@@ -1899,13 +1899,15 @@ def test_jobs_wait_failed_terminal_state_exit(runner: CliRunner, sdk: MagicMock)
 
     result = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-FAIL"])
     assert result.exit_code == 1
-    assert result.stdout == ""
+    assert "BATCH-FAIL" in result.stdout
+    assert "Total Records" in result.stdout
+    assert "Failed Records" in result.stdout
     assert "Job Error: Job BATCH-FAIL ended in state FAILED" in result.stderr
     assert "Unexpected error:" not in result.stderr
 
 
 def test_jobs_wait_cancelled_terminal_state_exit(runner: CliRunner, sdk: MagicMock) -> None:
-    """When a job ends in CANCELLED state, jobs wait exits with code 1, clean stdout, and diagnostic stderr."""
+    """When a job ends in CANCELLED state under default policy, jobs wait exits 1 with resolved table stdout and diagnostic stderr."""
     from imednet.utils.job_poller import JobFailedError
 
     job = JobStatus(
@@ -1918,13 +1920,15 @@ def test_jobs_wait_cancelled_terminal_state_exit(runner: CliRunner, sdk: MagicMo
 
     result = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-CANCEL"])
     assert result.exit_code == 1
-    assert result.stdout == ""
+    assert "BATCH-CANCEL" in result.stdout
+    assert "CANCELLED" in result.stdout
+    assert "Total Records" in result.stdout
     assert "Job Error: Job BATCH-CANCEL ended in state CANCELLED" in result.stderr
     assert "Unexpected error:" not in result.stderr
 
 
 def test_jobs_wait_timeout_error_exit(runner: CliRunner, sdk: MagicMock) -> None:
-    """When job polling times out, jobs wait exits with code 1, clean stdout, and diagnostic stderr."""
+    """When job polling times out, jobs wait exits with code 1, clean stdout in table mode, and diagnostic stderr."""
     from imednet.utils.job_poller import JobTimeoutError
 
     sdk.poll_job.side_effect = JobTimeoutError("Job BATCH-TIMEOUT timed out after 300 seconds")
@@ -1943,7 +1947,7 @@ def test_jobs_wait_timeout_error_exit(runner: CliRunner, sdk: MagicMock) -> None
 
 
 def test_jobs_wait_failure_json_mode_atomic_no_stdout(runner: CliRunner, sdk: MagicMock) -> None:
-    """In JSON mode, poller failures exit 1 with clean stdout and do not emit partial JSON."""
+    """In JSON mode, poller failures exit 1 and emit a single valid status='failed' JSON envelope."""
     from imednet.utils.job_poller import JobFailedError
 
     job = JobStatus(batchId="BATCH-JFAIL", state="FAILED", progress=90)
@@ -1951,7 +1955,13 @@ def test_jobs_wait_failure_json_mode_atomic_no_stdout(runner: CliRunner, sdk: Ma
 
     result = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-JFAIL", "--format", "json"])
     assert result.exit_code == 1
-    assert result.stdout == ""
+    payload = json.loads(result.stdout)
+    assert payload["schemaVersion"] == "1.0"
+    assert payload["resource"] == "jobs"
+    assert payload["status"] == "failed"
+    assert payload["count"] == 1
+    assert payload["items"][0]["batchId"] == "BATCH-JFAIL"
+    assert payload["items"][0]["state"] == "FAILED"
     assert "Job BATCH-JFAIL ended in state FAILED" in result.stderr
 
 
@@ -1998,6 +2008,10 @@ def test_jobs_json_mode_interactive_and_redirected(
     assert payload["status"] == "complete"
     assert payload["count"] == 1
     expected_item = job.model_dump(mode="json", by_alias=True)
+    if command == "wait":
+        expected_item["totalRecords"] = job.total_records
+        expected_item["successfulRecords"] = job.successful_records
+        expected_item["failedRecords"] = job.failed_records
     assert payload["items"] == [expected_item]
     assert payload["items"][0] == expected_item
     assert payload["items"][0]["results"] == job.results
@@ -2653,3 +2667,133 @@ def test_jobs_status_and_wait_mask_phi_by_default_and_honor_no_mask_phi(
     assert "MRN-884422" in res_wait_res_unmasked.stdout
     assert "sk-job-secret-token" not in res_wait_res_unmasked.stdout  # pragma: allowlist secret
     assert "tok-job-secret-val" not in res_wait_res_unmasked.stdout  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize(
+    ("policy", "extra_args", "expect_resolved_table"),
+    [
+        ("mock", [], True),
+        ("mock", ["--no-resolve-results"], False),
+        ("mock", ["--resolve-results"], True),
+        ("if_result_url", [], True),
+        ("if_result_url", ["--no-resolve-results"], False),
+        ("if_result_url", ["--resolve-results"], True),
+        ("never", [], False),
+        ("never", ["--resolve-results"], True),
+        ("never", ["--no-resolve-results"], False),
+    ],
+)
+def test_jobs_wait_effective_resolution_policy_table_and_json(
+    runner: CliRunner,
+    sdk: MagicMock,
+    policy: str,
+    extra_args: list[str],
+    expect_resolved_table: bool,
+) -> None:
+    """jobs wait aligns table columns with effective resolution policy and always emits JSON envelopes."""
+    from imednet.config import ResultResolutionPolicy
+    from imednet.utils.job_poller import JobFailedError, JobTimeoutError
+
+    if policy == "mock":
+        sdk.result_resolution_policy = MagicMock()
+        sdk.config.result_resolution_policy = MagicMock()
+    else:
+        sdk.result_resolution_policy = ResultResolutionPolicy(policy)
+
+    ok_job = JobStatus(
+        batchId="BATCH-POL-OK",
+        jobId="JOB-POL-OK",
+        state="COMPLETED",
+        progress=100,
+        results={
+            "total": 4,
+            "success": 4,
+            "failed": 0,
+        },
+        resultError="Minor warning",
+    )
+    sdk.poll_job.side_effect = None
+    sdk.poll_job.return_value = ok_job
+
+    # 1. Success in table mode
+    res_table_ok = runner.invoke(cli.app, ["jobs", "wait", "STUDY", "BATCH-POL-OK", *extra_args])
+    assert res_table_ok.exit_code == 0, res_table_ok.output
+    assert "Batch ID" in res_table_ok.stdout
+    assert "Date Finished" in res_table_ok.stdout
+    if expect_resolved_table:
+        assert "Total Records" in res_table_ok.stdout
+        assert "Successful Records" in res_table_ok.stdout
+        assert "Failed Records" in res_table_ok.stdout
+        assert "Result Error" in res_table_ok.stdout
+    else:
+        assert "Total Records" not in res_table_ok.stdout
+        assert "Successful Records" not in res_table_ok.stdout
+        assert "Failed Records" not in res_table_ok.stdout
+        assert "Result Error" not in res_table_ok.stdout
+
+    # 2. Success in JSON mode always includes computed counts and resultError
+    res_json_ok = runner.invoke(
+        cli.app, ["jobs", "wait", "STUDY", "BATCH-POL-OK", "--format", "json", *extra_args]
+    )
+    assert res_json_ok.exit_code == 0, res_json_ok.output
+    parsed_ok = json.loads(res_json_ok.stdout)
+    assert parsed_ok["status"] == "complete"
+    assert parsed_ok["items"][0]["totalRecords"] == 4
+    assert parsed_ok["items"][0]["successfulRecords"] == 4
+    assert parsed_ok["items"][0]["failedRecords"] == 0
+    assert parsed_ok["items"][0]["resultError"] == "Minor warning"
+
+    # 3. JobFailedError in table mode and JSON mode
+    failed_job = JobStatus(
+        batchId="BATCH-POL-FAIL",
+        jobId="JOB-POL-FAIL",
+        state="FAILED",
+        totalRecords=3,
+        successfulRecords=1,
+        failedRecords=2,
+        resultError="Two records failed",
+    )
+    sdk.poll_job.side_effect = JobFailedError(
+        "Job BATCH-POL-FAIL failed with 2 rejected record(s)",
+        failed_job,
+    )
+
+    res_table_fail = runner.invoke(
+        cli.app, ["jobs", "wait", "STUDY", "BATCH-POL-FAIL", *extra_args]
+    )
+    assert res_table_fail.exit_code == 1
+    assert "Job Error:" in res_table_fail.stderr
+    if expect_resolved_table:
+        assert "BATCH-POL-FAIL" in res_table_fail.stdout
+        assert "Total Records" in res_table_fail.stdout
+        assert "Failed Records" in res_table_fail.stdout
+    else:
+        assert res_table_fail.stdout == ""
+
+    res_json_fail = runner.invoke(
+        cli.app, ["jobs", "wait", "STUDY", "BATCH-POL-FAIL", "--format", "json", *extra_args]
+    )
+    assert res_json_fail.exit_code == 1
+    assert "Job Error:" in res_json_fail.stderr
+    parsed_fail = json.loads(res_json_fail.stdout)
+    assert parsed_fail["status"] == "failed"
+    assert parsed_fail["resource"] == "jobs"
+    assert parsed_fail["items"][0]["batchId"] == "BATCH-POL-FAIL"
+    assert parsed_fail["items"][0]["totalRecords"] == 3
+    assert parsed_fail["items"][0]["successfulRecords"] == 1
+    assert parsed_fail["items"][0]["failedRecords"] == 2
+    assert parsed_fail["items"][0]["resultError"] == "Two records failed"
+
+    # 4. Timeout in JSON mode always emits status="failed" envelope
+    sdk.poll_job.side_effect = JobTimeoutError("Job BATCH-POL-TO timed out after 30s")
+    res_json_to = runner.invoke(
+        cli.app, ["jobs", "wait", "STUDY", "BATCH-POL-TO", "--format", "json", *extra_args]
+    )
+    assert res_json_to.exit_code == 1
+    assert "Job Error:" in res_json_to.stderr
+    parsed_to = json.loads(res_json_to.stdout)
+    assert parsed_to["status"] == "failed"
+    assert parsed_to["resource"] == "jobs"
+    assert parsed_to["items"][0]["studyKey"] == "STUDY"
+    assert parsed_to["items"][0]["batchId"] == "BATCH-POL-TO"
+    assert parsed_to["items"][0]["state"] == "TIMEOUT"
