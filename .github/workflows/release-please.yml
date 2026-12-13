@@ -10,6 +10,7 @@ on:
       - '**/*.md'
       - '!packages/*/README.md'
       - '!packages/*/src/**/*.md'
+  workflow_dispatch: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,24 +24,39 @@ env:
 jobs:
   release-please:
     name: Release Please
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Keep default GITHUB_TOKEN read-only; all write operations use the
-    # short-lived GitHub App installation token minted below so Release PR
-    # updates automatically trigger pull_request checks and Release PR merges
-    # create package tags and GitHub Releases before invoking release.yml via
-    # workflow_call.
+    # Grant contents and pull-requests write permissions so github.token can
+    # serve as a fallback when optional GitHub App secrets are unset. When
+    # RELEASE_PLEASE_CLIENT_ID and RELEASE_PLEASE_PRIVATE_KEY are configured,
+    # the workflow mints a short-lived GitHub App installation token so
+    # Release PR updates automatically trigger pull_request CI checks.
     permissions:
-      contents: read
+      contents: write
+      pull-requests: write
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       paths_released: ${{ steps.release.outputs.paths_released }}
     steps:
+      - name: Check GitHub App Credentials
+        id: check-app-creds
+        env:
+          APP_CLIENT_ID: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+        run: |
+          if [[ -n "${APP_CLIENT_ID//[[:space:]]/}" && -n "${APP_PRIVATE_KEY//[[:space:]]/}" ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Mint GitHub App Token
         id: app-token
+        if: ${{ steps.check-app-creds.outputs.configured == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          client-id: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
@@ -52,7 +68,7 @@ jobs:
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - name: Checkout Release PR
         if: ${{ steps.release.outputs.prs_created == 'true' }}
@@ -60,7 +76,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: release-please--branches--main
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -73,7 +89,7 @@ jobs:
       - name: Update uv lockfile
         if: ${{ steps.release.outputs.prs_created == 'true' }}
         env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
           uv lock
           if ! git diff --quiet uv.lock; then
@@ -81,7 +97,7 @@ jobs:
             git config --local user.name "github-actions[bot]"
             git add uv.lock
             git commit -m "chore: update uv.lock for release"
-            AUTH_HEADER="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+            AUTH_HEADER="$(printf 'x-access-token:%s' "${RELEASE_TOKEN}" | base64 | tr -d '\n')"
             GIT_CONFIG_COUNT=1 \
               GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \

@@ -488,13 +488,16 @@ def test_fallback_package_list_matches_workspace() -> None:
 
 
 def test_release_please_concurrency(release_please_workflow: dict) -> None:
-    """Verify release-please.yml serializes main runs with cancel-in-progress: false."""
+    """Verify release-please.yml serializes main runs with cancel-in-progress: false and supports workflow_dispatch."""
     concurrency = release_please_workflow.get("concurrency")
     assert isinstance(concurrency, dict)
     assert concurrency.get("group") == "${{ github.workflow }}-${{ github.ref }}"
     assert concurrency.get("cancel-in-progress") == "false"
 
-    push_cfg = release_please_workflow["on"]["push"]
+    on_cfg = release_please_workflow["on"]
+    assert "workflow_dispatch" in on_cfg
+
+    push_cfg = on_cfg["push"]
     paths_ignore = push_cfg.get("paths-ignore", [])
     assert "!packages/*/README.md" in paths_ignore
     assert "!packages/*/src/**/*.md" in paths_ignore
@@ -502,15 +505,20 @@ def test_release_please_concurrency(release_please_workflow: dict) -> None:
 
 def test_release_please_permissions_and_app_token_scoping(
     release_please_workflow: dict,
+    tmp_path: Path,
 ) -> None:
-    """Verify read-only GITHUB_TOKEN permissions and scoped GitHub App token minting."""
+    """Verify fallback permissions, conditional GitHub App token minting with client-id, and main scoping."""
     raw_source = RELEASE_PLEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "secrets.GITHUB_TOKEN" not in raw_source
-    assert "# Keep default GITHUB_TOKEN read-only" in raw_source
+    assert "RELEASE_PLEASE_APP_ID" not in raw_source
 
     assert release_please_workflow.get("permissions") == {}
     job = release_please_workflow["jobs"]["release-please"]
-    assert job["permissions"] == {"contents": "read"}
+    assert job["if"] == "${{ github.ref == 'refs/heads/main' }}"
+    assert job["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+    }
 
     steps = job["steps"]
     for step in steps:
@@ -522,10 +530,46 @@ def test_release_please_permissions_and_app_token_scoping(
                 f"Action '{step['uses']}' must be pinned to a 40-char commit SHA"
             )
 
+    step_ids = [s.get("id") for s in steps]
+    assert step_ids.index("check-app-creds") < step_ids.index("app-token")
+
+    check_step = next(s for s in steps if s.get("id") == "check-app-creds")
+    assert check_step["env"] == {
+        "APP_CLIENT_ID": "${{ secrets.RELEASE_PLEASE_CLIENT_ID }}",
+        "APP_PRIVATE_KEY": "${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}",
+    }
+    assert "${{" not in check_step["run"]
+
+    if shutil.which("bash") is not None:
+        for client_id, private_key, expected in (
+            ("Iv23liExampleClientId", "test-key-material", "configured=true"),
+            ("", "test-key-material", "configured=false"),
+            ("Iv23liExampleClientId", "", "configured=false"),
+            ("", "", "configured=false"),
+            ("   ", "test-key-material", "configured=false"),
+        ):
+            out_file = tmp_path / "cred_check_out"
+            out_file.write_text("", encoding="utf-8")
+            subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", check_step["run"]],
+                env={
+                    **os.environ,
+                    "APP_CLIENT_ID": client_id,
+                    "APP_PRIVATE_KEY": private_key,
+                    "GITHUB_OUTPUT": str(out_file),
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert out_file.read_text(encoding="utf-8").splitlines() == [expected]
+
     token_step = next(s for s in steps if s.get("id") == "app-token")
+    assert token_step["if"] == "${{ steps.check-app-creds.outputs.configured == 'true' }}"
     assert token_step["uses"].startswith("actions/create-github-app-token@")
     token_with = token_step["with"]
-    assert token_with["app-id"] == "${{ secrets.RELEASE_PLEASE_APP_ID }}"
+    assert "app-id" not in token_with
+    assert token_with["client-id"] == "${{ secrets.RELEASE_PLEASE_CLIENT_ID }}"
     assert token_with["private-key"] == "${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}"
     assert token_with["repositories"] == "${{ github.event.repository.name }}"
 
@@ -536,7 +580,7 @@ def test_release_please_permissions_and_app_token_scoping(
         "permission-pull-requests": "write",
     }
 
-    expected_token_expr = "${{ steps.app-token.outputs.token }}"
+    expected_token_expr = "${{ steps.app-token.outputs.token || github.token }}"
     release_step = next(s for s in steps if s.get("id") == "release")
     assert release_step["uses"].startswith("googleapis/release-please-action@")
     assert release_step["with"]["token"] == expected_token_expr
@@ -606,7 +650,9 @@ def test_release_please_lockfile_push_credential_redaction(
     lock_step = next(s for s in steps if s.get("name") == "Update uv lockfile")
     script = lock_step["run"]
 
-    assert lock_step["env"] == {"APP_TOKEN": "${{ steps.app-token.outputs.token }}"}
+    assert lock_step["env"] == {
+        "RELEASE_TOKEN": "${{ steps.app-token.outputs.token || github.token }}"
+    }
     assert "GH_TOKEN" not in script
     assert "https://" not in script
     assert "@github.com" not in script
@@ -679,7 +725,7 @@ sys.exit(subprocess.call([{real_git!r}, *sys.argv[1:]]))
     env = {
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-        "APP_TOKEN": placeholder_credential,
+        "RELEASE_TOKEN": placeholder_credential,
         "GITHUB_SERVER_URL": "https://github.com",
     }
     res = subprocess.run(
@@ -919,8 +965,10 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
     assert app_open_url.group(1) == pypi_open_url.group(1)
 
     stages_section = wizard_text.split("# STAGES:", maxsplit=1)[1]
-    assert "set_secret RELEASE_PLEASE_APP_ID" in stages_section
+    assert "set_secret RELEASE_PLEASE_CLIENT_ID" in stages_section
+    assert "RELEASE_PLEASE_APP_ID" not in stages_section
     assert "set_secret RELEASE_PLEASE_PRIVATE_KEY" in stages_section
+    assert "optional" in stages_section.lower()
     assert "write_env " not in stages_section
 
     if shutil.which("bash") is not None:
@@ -933,9 +981,11 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
         assert syntax.returncode == 0, syntax.stderr
 
     contributing_text = CONTRIBUTING_PATH.read_text(encoding="utf-8")
-    assert "RELEASE_PLEASE_APP_ID" in contributing_text
+    assert "RELEASE_PLEASE_CLIENT_ID" in contributing_text
+    assert "RELEASE_PLEASE_APP_ID" not in contributing_text
     assert "RELEASE_PLEASE_PRIVATE_KEY" in contributing_text
     assert "scripts/wizards/setup-release-please-app.sh" in contributing_text
+    assert "optional" in contributing_text.lower()
 
 
 def test_all_six_workspace_manifests_pin_hatchling_bounds() -> None:
