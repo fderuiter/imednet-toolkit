@@ -36,6 +36,8 @@ from imednet.integrations._export_contracts import (
     filter_records_by_form_whitelist,
     install_callable_export_module,
     record_matches_form_whitelist,
+    require_async_sdk,
+    require_sync_sdk,
     resolve_config_manifest_path,
 )
 from imednet.integrations.enrichment import (
@@ -5848,6 +5850,7 @@ def _resolve_non_streaming_export_df(
     )
 
 
+@require_sync_sdk
 def export_to_parquet(
     sdk: ImednetSDK,
     study_key: str,
@@ -5901,6 +5904,7 @@ def export_to_parquet(
     _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
 
 
+@require_async_sdk
 async def async_export_to_parquet(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -5930,6 +5934,7 @@ async def async_export_to_parquet(
     await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
 
 
+@require_sync_sdk
 def export_to_csv(
     sdk: ImednetSDK,
     study_key: str,
@@ -5977,6 +5982,7 @@ def export_to_csv(
     _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="csv")
 
 
+@require_async_sdk
 async def async_export_to_csv(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -6010,6 +6016,7 @@ async def async_export_to_csv(
     )
 
 
+@require_sync_sdk
 def export_to_excel(
     sdk: ImednetSDK,
     study_key: str,
@@ -6316,6 +6323,7 @@ def _build_excel_collecting_sink(
     return sink
 
 
+@require_async_sdk
 async def async_export_to_excel(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -7014,6 +7022,7 @@ class _HierarchicalJSONSink(ExportSink):
         self._voided_ids.clear()
 
 
+@require_sync_sdk
 def export_to_json(
     sdk: ImednetSDK,
     study_key: str,
@@ -7333,6 +7342,7 @@ def _build_json_collecting_sink(
     return sink
 
 
+@require_async_sdk
 async def async_export_to_json(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -7431,6 +7441,7 @@ async def async_export_to_json(
     await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
 
 
+@require_sync_sdk
 def export_to_sql(
     sdk: ImednetSDK,
     study_key: str,
@@ -7487,6 +7498,7 @@ def export_to_sql(
     _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}")
 
 
+@require_async_sdk
 async def async_export_to_sql(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -7526,6 +7538,7 @@ async def async_export_to_sql(
     )
 
 
+@require_sync_sdk
 def export_to_duckdb(
     sdk: ImednetSDK,
     study_key: str,
@@ -7639,6 +7652,7 @@ def export_to_duckdb(
     )
 
 
+@require_async_sdk
 async def async_export_to_duckdb(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -9353,6 +9367,7 @@ def _make_form_stream_callbacks(
     return _write_form_batch, _reconcile_form_voided
 
 
+@require_sync_sdk
 def export_to_duckdb_by_form(
     sdk: ImednetSDK,
     study_key: str,
@@ -9522,6 +9537,7 @@ def export_to_duckdb_by_form(
             shared_conn.close()
 
 
+@require_async_sdk
 async def async_export_to_duckdb_by_form(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -9638,6 +9654,7 @@ async def async_export_to_duckdb_by_form(
             await maybe_to_thread(shared_conn.close)
 
 
+@require_sync_sdk
 def export_to_sql_by_form(
     sdk: ImednetSDK,
     study_key: str,
@@ -9797,6 +9814,7 @@ def export_to_sql_by_form(
         )
 
 
+@require_async_sdk
 async def async_export_to_sql_by_form(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -10187,6 +10205,7 @@ class _LongSQLSink(ExportSink):
             self.engine.dispose()
 
 
+@require_sync_sdk
 def export_to_long_sql(
     sdk: ImednetClient,
     study_key: str,
@@ -10325,6 +10344,7 @@ def export_to_long_sql(
     )
 
 
+@require_async_sdk
 async def async_export_to_long_sql(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,

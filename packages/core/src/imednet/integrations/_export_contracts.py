@@ -3,17 +3,120 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import sys
 import types
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from unittest.mock import NonCallableMock
 
-from .sink_base import SinkConfig, extract_record_form_ref
+from imednet.utils.async_bridge import SyncToAsyncFacadeAdapter, is_async_facade
 
 if TYPE_CHECKING:
+    from imednet.integrations.sink_base import SinkConfig
     from imednet.sdk import ImednetSDK
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def is_async_sdk_client(sdk: object) -> bool:
+    """Return True when ``sdk`` is an async SDK/facade incompatible with sync entry points.
+
+    Allows ``NonCallableMock`` test doubles and ``SyncToAsyncFacadeAdapter`` instances
+    so existing unit tests and internal streaming delegation continue working.
+    """
+    return type(sdk).__name__ == "AsyncImednetSDK" or (
+        sdk is not None
+        and not isinstance(sdk, (NonCallableMock, SyncToAsyncFacadeAdapter))
+        and is_async_facade(sdk)
+    )
+
+
+def is_sync_sdk_client(sdk: object, *, allow_none: bool = True) -> bool:
+    """Return True when ``sdk`` is a sync SDK/facade incompatible with async entry points.
+
+    Allows ``NonCallableMock`` test doubles and ``SyncToAsyncFacadeAdapter`` instances
+    so existing unit tests and internal streaming delegation continue working.
+    """
+    if sdk is None:
+        return not allow_none
+    return type(sdk).__name__ == "ImednetSDK" or (
+        not isinstance(sdk, (NonCallableMock, SyncToAsyncFacadeAdapter))
+        and not is_async_facade(sdk)
+    )
+
+
+def validate_sync_sdk(
+    sdk: object,
+    *,
+    func_name: str,
+    async_counterpart: str | None = None,
+) -> None:
+    """Raise ``TypeError`` if ``sdk`` is an async client passed to a synchronous entry point."""
+    if is_async_sdk_client(sdk):
+        counterpart = async_counterpart or f"async_{func_name}"
+        raise TypeError(
+            f"{func_name}() does not accept AsyncImednetSDK; use await {counterpart}(...) instead."
+        )
+
+
+def validate_async_sdk(
+    sdk: object,
+    *,
+    func_name: str,
+    sync_counterpart: str | None = None,
+    allow_none: bool = True,
+) -> None:
+    """Raise ``TypeError`` if ``sdk`` is a synchronous client passed to an async entry point."""
+    if is_sync_sdk_client(sdk, allow_none=allow_none):
+        counterpart = sync_counterpart or func_name.removeprefix("async_")
+        raise TypeError(
+            f"{func_name}() requires an AsyncImednetFacade or AsyncImednetSDK; "
+            f"use {counterpart}() for synchronous SDK instances."
+        )
+
+
+def require_sync_sdk(func: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Validate that a public synchronous export entry point is not given an async SDK."""
+    func_name = func.__name__
+    async_counterpart = f"async_{func_name}"
+
+    @functools.wraps(func)
+    def _wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if args or "sdk" in kwargs:
+            sdk = args[0] if args else kwargs["sdk"]
+            validate_sync_sdk(
+                sdk,
+                func_name=func_name,
+                async_counterpart=async_counterpart,
+            )
+        return func(*args, **kwargs)
+
+    return _wrapper
+
+
+def require_async_sdk(
+    func: Callable[_P, Coroutine[Any, Any, _R]],
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    """Validate that a public asynchronous export entry point is not given a synchronous SDK."""
+    func_name = func.__name__
+    sync_counterpart = func_name.removeprefix("async_")
+
+    @functools.wraps(func)
+    async def _wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if args or "sdk" in kwargs:
+            sdk = args[0] if args else kwargs["sdk"]
+            validate_async_sdk(
+                sdk,
+                func_name=func_name,
+                sync_counterpart=sync_counterpart,
+            )
+        return await func(*args, **kwargs)
+
+    return _wrapper
 
 
 class _CallableExportModule(types.ModuleType):
@@ -59,6 +162,8 @@ def resolve_config_manifest_path(
 
 def record_matches_form_whitelist(record: Any, allowed_forms: set[int]) -> bool:
     """Return True when ``record`` belongs to one of the integer Form IDs in ``allowed_forms``."""
+    from .sink_base import extract_record_form_ref
+
     fid_norm, _ = extract_record_form_ref(record)
     if fid_norm is not None:
         return fid_norm in allowed_forms

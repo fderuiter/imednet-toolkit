@@ -29,6 +29,8 @@ from ..utils import validate_partition_key
 from ._export_contracts import (
     append_dataframe_manifest,
     delete_superseded_hive_files,
+    require_async_sdk,
+    require_sync_sdk,
     snapshot_hive_partition_files,
 )
 from .enrichment import resolve_sink_enrichment_pipeline, resolve_sink_phi_keys
@@ -1079,6 +1081,7 @@ def _make_hive_streaming_callbacks(
     return _on_hive_active, _on_hive_voided, _reconcile_partitions_before_checkpoints
 
 
+@require_sync_sdk
 def export_to_hive_parquet(
     sdk: ImednetSDK,
     study_key: str,
@@ -1390,6 +1393,7 @@ def export_to_hive_parquet(
         )
 
 
+@require_async_sdk
 async def async_export_to_hive_parquet(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
