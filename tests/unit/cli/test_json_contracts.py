@@ -250,6 +250,10 @@ def test_jobs_json_preserves_nested_results_and_full_model_equality(sdk, capsys,
     assert response["resource"] == "jobs"
     assert response["count"] == 1
     expected_item = job.model_dump(mode="json", by_alias=True)
+    if command == "wait":
+        expected_item["totalRecords"] = job.total_records
+        expected_item["successfulRecords"] = job.successful_records
+        expected_item["failedRecords"] = job.failed_records
     assert response["items"] == [expected_item]
     assert response["items"][0] == expected_item
     assert response["items"][0]["results"] == job.results

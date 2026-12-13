@@ -434,7 +434,10 @@ def test_cli_dry_run_and_jobs_wait_route_diagnostics_to_stderr_and_inherit_polic
     assert exc_wait.value.code == 1
     assert counts["result"] == 1
     captured_wait = capsys.readouterr()
-    assert captured_wait.out == ""
+    assert "BATCH-1" in captured_wait.out
+    assert "Total Records" in captured_wait.out
+    assert "Failed Records" in captured_wait.out
+    assert "123-45-6789" not in captured_wait.out
     assert "Job Error:" in captured_wait.err
     assert "SUBJ-02" in captured_wait.err
     assert "123-45-6789" not in captured_wait.err
@@ -469,8 +472,145 @@ def test_cli_dry_run_and_jobs_wait_route_diagnostics_to_stderr_and_inherit_polic
     payload: dict[str, Any] = json.loads(captured_skip.out)
     assert payload["status"] == "complete"
     assert payload["items"][0]["batchId"] == "BATCH-1"
+    assert "totalRecords" in payload["items"][0]
+    assert "successfulRecords" in payload["items"][0]
+    assert "failedRecords" in payload["items"][0]
 
     # Keep Job/JobStatus imported for typing completeness
     assert Job(jobId="J", batchId="B", state="QUEUED").batch_id == "B"
     assert JobStatus(jobId="J", batchId="B", state="COMPLETED").state == "COMPLETED"
     assert ValidationError("bad").recovery is None
+
+
+def test_cli_jobs_wait_real_sdk_policy_modes_json_and_table(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real ImednetSDK honors IF_RESULT_URL, NEVER, --resolve-results, and --no-resolve-results in JSON and table modes."""
+    # 1. Default IF_RESULT_URL in JSON mode emits status="failed" envelope with resolved counts
+    transport_json_fail, counts_json_fail = _make_partial_result_transport()
+    sdk_json_fail = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+        transport=transport_json_fail,
+    )
+    monkeypatch.setattr(sdk_json_fail, "close", lambda: None)
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_json_fail)
+
+    with pytest.raises(SystemExit) as exc_json_fail:
+        cli.app(
+            [
+                "jobs",
+                "wait",
+                "STUDY1",
+                "BATCH-1",
+                "--interval",
+                "0",
+                "--format",
+                "json",
+                "--no-interactive",
+            ]
+        )
+    assert exc_json_fail.value.code == 1
+    assert counts_json_fail["result"] == 1
+    captured_json_fail = capsys.readouterr()
+    failed_payload: dict[str, Any] = json.loads(captured_json_fail.out)
+    assert failed_payload["status"] == "failed"
+    assert failed_payload["items"][0]["totalRecords"] == 2
+    assert failed_payload["items"][0]["successfulRecords"] == 1
+    assert failed_payload["items"][0]["failedRecords"] == 1
+    assert "123-45-6789" not in captured_json_fail.out
+    assert "123-45-6789" not in captured_json_fail.err
+
+    # 2. ResultResolutionPolicy.NEVER in table mode skips resultUrl and keeps 6 base columns
+    transport_never, counts_never = _make_partial_result_transport()
+    sdk_never = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+        transport=transport_never,
+        result_resolution_policy=ResultResolutionPolicy.NEVER,
+    )
+    monkeypatch.setattr(sdk_never, "close", lambda: None)
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_never)
+
+    cli.app(
+        [
+            "jobs",
+            "wait",
+            "STUDY1",
+            "BATCH-1",
+            "--interval",
+            "0",
+            "--no-interactive",
+        ]
+    )
+    assert counts_never["result"] == 0
+    captured_never = capsys.readouterr()
+    assert "Batch ID" in captured_never.out
+    assert "Date Finished" in captured_never.out
+    assert "Total Records" not in captured_never.out
+    assert "Failed Records" not in captured_never.out
+
+    # 3. ResultResolutionPolicy.NEVER + --resolve-results fetches resultUrl and renders failed summary table
+    transport_override, counts_override = _make_partial_result_transport()
+    sdk_override = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+        transport=transport_override,
+        result_resolution_policy=ResultResolutionPolicy.NEVER,
+    )
+    monkeypatch.setattr(sdk_override, "close", lambda: None)
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_override)
+
+    with pytest.raises(SystemExit) as exc_override:
+        cli.app(
+            [
+                "jobs",
+                "wait",
+                "STUDY1",
+                "BATCH-1",
+                "--interval",
+                "0",
+                "--resolve-results",
+                "--no-interactive",
+            ]
+        )
+    assert exc_override.value.code == 1
+    assert counts_override["result"] == 1
+    captured_override = capsys.readouterr()
+    assert "Total Records" in captured_override.out
+    assert "Failed Records" in captured_override.out
+    assert "Job Error:" in captured_override.err
+
+    # 4. Default IF_RESULT_URL + --no-resolve-results in table mode keeps 6 base columns
+    transport_no_res, counts_no_res = _make_partial_result_transport()
+    sdk_no_res = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+        transport=transport_no_res,
+    )
+    monkeypatch.setattr(sdk_no_res, "close", lambda: None)
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_no_res)
+
+    cli.app(
+        [
+            "jobs",
+            "wait",
+            "STUDY1",
+            "BATCH-1",
+            "--interval",
+            "0",
+            "--no-resolve-results",
+            "--no-interactive",
+        ]
+    )
+    assert counts_no_res["result"] == 0
+    captured_no_res = capsys.readouterr()
+    assert "Batch ID" in captured_no_res.out
+    assert "Date Finished" in captured_no_res.out
+    assert "Total Records" not in captured_no_res.out
+    assert "Failed Records" not in captured_no_res.out

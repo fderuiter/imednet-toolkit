@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from ...config import ResultResolutionPolicy, should_resolve_results
 from ...sdk import ImednetSDK
 from ...utils.job_poller import JobFailedError, JobTimeoutError
 from ..decorators import validate_cli_path_segment, with_sdk
@@ -51,6 +52,23 @@ JOB_RESOLVED_SUMMARY_FIELDS: list[str] = [
     "failed_records",
     "result_error",
 ]
+
+
+def _resolve_wait_results_flag(
+    sdk: ImednetSDK,
+    resolve_results: bool | None,
+) -> bool:
+    """Return whether ``jobs wait`` effectively resolves terminal ``resultUrl`` payloads."""
+    policy = getattr(sdk, "result_resolution_policy", None)
+    if not isinstance(policy, ResultResolutionPolicy):
+        cfg = getattr(sdk, "config", None)
+        cfg_policy = getattr(cfg, "result_resolution_policy", None)
+        policy = (
+            cfg_policy
+            if isinstance(cfg_policy, ResultResolutionPolicy)
+            else ResultResolutionPolicy.IF_RESULT_URL
+        )
+    return should_resolve_results(policy, resolve_results)
 
 
 def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -147,7 +165,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             mask_phi=mask_phi,
             sdk=sdk,
         )
-        explicit_resolve = resolve_results is True
+        effective_resolve = _resolve_wait_results_flag(sdk, resolve_results)
         try:
             with fetching_status("job result", study_key) as status_ctrl:
                 progress_cb = make_job_progress_callback(status_ctrl)
@@ -169,7 +187,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                         on_progress=progress_cb,
                     )
         except JobFailedError as exc:
-            if explicit_resolve:
+            if resolved_format == "json" or effective_resolve:
                 rendered_failed = sanitize_cli_job(
                     exc.status,
                     study_key=study_key,
@@ -219,7 +237,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 sdk=sdk,
                 registry=active_reg,
             )
-            if explicit_resolve and resolved_format == "json":
+            if resolved_format == "json":
                 emit_json(
                     [
                         {
@@ -249,14 +267,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             sdk=sdk,
             registry=active_reg,
         )
-        if explicit_resolve and resolved_format == "json":
+        if resolved_format == "json":
             emit_json(
                 [_serialize_job_for_json(rendered_job, study_key=study_key, registry=active_reg)],
                 "jobs",
                 status="complete",
             )
             return
-        summary_fields = JOB_RESOLVED_SUMMARY_FIELDS if explicit_resolve else JOB_SUMMARY_FIELDS
+        summary_fields = JOB_RESOLVED_SUMMARY_FIELDS if effective_resolve else JOB_SUMMARY_FIELDS
         display_list(
             [rendered_job],
             "jobs",
