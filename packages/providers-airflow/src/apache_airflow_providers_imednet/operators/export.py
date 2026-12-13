@@ -93,6 +93,7 @@ _TABULAR_OPTION_DEFAULTS: dict[str, Any] = {
     "mask_phi": True,
     "quality_gate_enabled": False,
     "min_schema_readiness_score": 100.0,
+    "allow_schema_errors": False,
     "as_sdtm": False,
     "sdtm_domain": None,
     "standards_profile": None,
@@ -290,6 +291,7 @@ class ImednetExportOperator(BaseOperator):
         mask_phi: bool = True,
         quality_gate_enabled: bool = False,
         min_schema_readiness_score: float = 100.0,
+        allow_schema_errors: bool = False,
         as_sdtm: bool = False,
         domain: str | None = None,
         sdtm_domain: str | None = None,
@@ -324,6 +326,7 @@ class ImednetExportOperator(BaseOperator):
         :param mask_phi: Whether to replace sensitive PHI values with ``***MASKED***`` by default.
         :param quality_gate_enabled: Whether to filter records through the schema readiness quality gate prior to export.
         :param min_schema_readiness_score: Minimum schema readiness score (0-100) required when the quality gate is enabled.
+        :param allow_schema_errors: Whether to allow hard schema validation errors when the quality gate is enabled and the record score meets ``min_schema_readiness_score``.
         :param preserve_record_id: Optional override controlling whether ``RECORD_ID`` is retained in SDTM outputs (defaults to retaining it only when ``incremental=True``).
         :param kwargs: Additional Airflow BaseOperator arguments.
         """
@@ -353,6 +356,7 @@ class ImednetExportOperator(BaseOperator):
         self.mask_phi = mask_phi
         self.quality_gate_enabled = quality_gate_enabled
         self.min_schema_readiness_score = min_schema_readiness_score
+        self.allow_schema_errors = allow_schema_errors
         self.domain = domain
         self.sdtm_domain = sdtm_domain if sdtm_domain is not None else domain
         explicit_opts: frozenset[str] = getattr(self, "_explicit_tabular_options", frozenset())
@@ -626,6 +630,17 @@ class ImednetExportOperator(BaseOperator):
             or "allow_standards_errors" in explicit
         ):
             opts["allow_standards_errors"] = effective_allow_std_errors
+        effective_allow_schema_errors = (
+            bool(runtime_kwargs["allow_schema_errors"])
+            if "allow_schema_errors" in runtime_kwargs
+            else bool(getattr(self, "allow_schema_errors", False))
+        )
+        if (
+            effective_allow_schema_errors
+            or "allow_schema_errors" in runtime_kwargs
+            or "allow_schema_errors" in explicit
+        ):
+            opts["allow_schema_errors"] = effective_allow_schema_errors
         resolved_convention = runtime_kwargs.get(
             "naming_convention", getattr(self, "naming_convention", None)
         )
@@ -1041,7 +1056,9 @@ class ImednetExportOperator(BaseOperator):
             raise self._unsupported_target_error(dest)
 
         stream_opts = self._collect_streaming_options(runtime_kwargs)
-        sink_stream_opts = {k: v for k, v in stream_opts.items() if k != "mask_phi"}
+        sink_stream_opts = {
+            k: v for k, v in stream_opts.items() if k not in ("mask_phi", "allow_schema_errors")
+        }
 
         config = sink_base.SinkConfig(
             study_key=self.study_key,
@@ -1060,6 +1077,9 @@ class ImednetExportOperator(BaseOperator):
                     "min_schema_readiness_score",
                     self.min_schema_readiness_score,
                 )
+            ),
+            allow_schema_errors=bool(
+                runtime_kwargs.get("allow_schema_errors", self.allow_schema_errors)
             ),
             **sink_stream_opts,
         )

@@ -1228,3 +1228,234 @@ def test_cli_export_snowflake_password_resolution_precedence_and_guards(
     assert res_err.exit_code == 1
     assert "sf-secret-pos-888" not in res_err.stderr
     assert "********" in res_err.stderr
+
+
+@pytest.mark.parametrize(
+    "subcommand",
+    [
+        "parquet",
+        "csv",
+        "excel",
+        "json",
+        "odm",
+        "dataset-json",
+        "duckdb",
+        "sql",
+        "mongodb",
+        "neo4j",
+        "snowflake",
+    ],
+)
+def test_cli_export_all_11_subcommands_expose_allow_schema_errors(
+    runner: CliRunner, subcommand: str
+) -> None:
+    """All 11 CLI export subcommands expose --allow-schema-errors in --help."""
+    result = runner.invoke(cli.app, ["export", subcommand, "--help"])
+    assert result.exit_code == 0
+    assert "--allow-schema-errors" in result.stdout
+
+
+def test_cli_export_allow_schema_errors_passthrough(
+    runner: CliRunner, sdk: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --allow-schema-errors forwards allow_schema_errors=True to tabular and sink exports."""
+    sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+
+    csv_func = MagicMock()
+    monkeypatch.setattr(export_mod, "export_to_csv", csv_func)
+    monkeypatch.setattr(cli, "export_to_csv", export_mod.export_to_csv)
+
+    res_csv = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "csv",
+            "STUDY",
+            "out.csv",
+            "--quality-gate",
+            "--min-readiness-score",
+            "80",
+            "--allow-schema-errors",
+        ],
+    )
+    assert res_csv.exit_code == 0, res_csv.output
+    assert "Warning:" not in res_csv.stderr
+    csv_func.assert_called_once_with(
+        sdk,
+        "STUDY",
+        "out.csv",
+        use_labels_as_columns=False,
+        quality_gate_enabled=True,
+        min_schema_readiness_score=80.0,
+        allow_schema_errors=True,
+    )
+
+    res_mongo = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "mongodb",
+            "STUDY",
+            "mongodb://localhost:27017",
+            "db",
+            "col",
+            "--quality-gate",
+            "--allow-schema-errors",
+        ],
+    )
+    assert res_mongo.exit_code == 0, res_mongo.output
+    cfg_mongo = sdk.sinks.export_to_mongodb.call_args.kwargs["config"]
+    assert cfg_mongo.quality_gate_enabled is True
+    assert cfg_mongo.allow_schema_errors is True
+
+
+@pytest.mark.parametrize("bad_score", ["-5", "-0.1", "100.1", "150", "nan", "inf", "-inf"])
+def test_cli_export_min_readiness_score_rejects_invalid_bounds(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_score: str,
+) -> None:
+    """Passing out-of-range or non-finite --min-readiness-score exits with code 1."""
+    csv_func = MagicMock()
+    monkeypatch.setattr(export_mod, "export_to_csv", csv_func)
+    monkeypatch.setattr(cli, "export_to_csv", export_mod.export_to_csv)
+
+    res = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "csv",
+            "STUDY",
+            "out.csv",
+            "--quality-gate",
+            f"--min-readiness-score={bad_score}",
+        ],
+    )
+    assert res.exit_code == 1
+    assert "--min-readiness-score must be a finite number between 0 and 100" in res.stderr
+    csv_func.assert_not_called()
+
+
+def test_cli_export_warns_when_quality_gate_flags_passed_without_quality_gate(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Emit a stderr warning when --min-readiness-score, --schema, or --allow-schema-errors is used without --quality-gate."""
+    csv_func = MagicMock()
+    monkeypatch.setattr(export_mod, "export_to_csv", csv_func)
+    monkeypatch.setattr(cli, "export_to_csv", export_mod.export_to_csv)
+
+    res_score = runner.invoke(
+        cli.app,
+        ["export", "csv", "STUDY", "out.csv", "--min-readiness-score", "80"],
+    )
+    assert res_score.exit_code == 0
+    assert "Warning: --min-readiness-score has no effect unless --quality-gate is enabled." in (
+        res_score.stderr
+    )
+
+    dd_path = tmp_path / "dd.json"
+    dd_path.write_text('{"forms": []}', encoding="utf-8")
+    res_combo = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "csv",
+            "STUDY",
+            "out.csv",
+            "--no-quality-gate",
+            "--min-readiness-score",
+            "0",
+            "--schema",
+            str(dd_path),
+            "--allow-schema-errors",
+        ],
+    )
+    assert res_combo.exit_code == 0
+    assert (
+        "Warning: --min-readiness-score, --schema, --allow-schema-errors "
+        "have no effect unless --quality-gate is enabled." in res_combo.stderr
+    )
+
+
+def test_cli_export_simulation_quality_gate_drop_warning_and_override(
+    runner: CliRunner,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """End-to-end simulation CSV export warns on hard-error drops and exports when --allow-schema-errors is set."""
+    import json
+    import logging
+
+    from imednet.datadict import DataDictionary
+    from imednet.datadict import Form as DDForm
+    from imednet.datadict import Variable as DDVariable
+
+    dd = DataDictionary(
+        forms=[
+            DDForm(
+                formKey="DM",
+                formName="Demographics",
+                variables=[
+                    DDVariable(
+                        variableName="STRICT_REQUIRED_MISSING",
+                        variableType="Integer",
+                        required="Yes",
+                    )
+                ],
+            )
+        ]
+    )
+    dd_path = tmp_path / "dd.json"
+    dd_path.write_text(json.dumps(dd.model_dump(by_alias=True)), encoding="utf-8")
+
+    out_blocked = tmp_path / "blocked.csv"
+    with caplog.at_level(logging.WARNING, logger="imednet.integrations.sink_base"):
+        res_blocked = runner.invoke(
+            cli.app,
+            [
+                "--simulation",
+                "export",
+                "csv",
+                "STUDY",
+                str(out_blocked),
+                "--quality-gate",
+                "--min-readiness-score",
+                "0",
+                "--schema",
+                str(dd_path),
+            ],
+        )
+    assert res_blocked.exit_code == 0, res_blocked.output
+    assert any(
+        "Quality gate dropped" in rec.getMessage() and "--allow-schema-errors" in rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING
+    ), [rec.getMessage() for rec in caplog.records]
+
+    out_allowed = tmp_path / "allowed.csv"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="imednet.integrations.sink_base"):
+        res_allowed = runner.invoke(
+            cli.app,
+            [
+                "--simulation",
+                "export",
+                "csv",
+                "STUDY",
+                str(out_allowed),
+                "--quality-gate",
+                "--min-readiness-score",
+                "0",
+                "--schema",
+                str(dd_path),
+                "--allow-schema-errors",
+            ],
+        )
+    assert res_allowed.exit_code == 0, res_allowed.output
+    assert out_allowed.exists()
+    assert len(out_allowed.read_text(encoding="utf-8").strip().splitlines()) >= 2
