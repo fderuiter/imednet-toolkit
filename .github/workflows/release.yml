@@ -53,6 +53,8 @@ jobs:
     outputs:
       packages: ${{ steps.determine-packages.outputs.packages }}
       test_packages: ${{ steps.determine-packages.outputs.test_packages }}
+      core_in_test_packages: ${{ steps.determine-packages.outputs.core_in_test_packages }}
+      plugin_test_packages: ${{ steps.determine-packages.outputs.plugin_test_packages }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,11 +140,17 @@ jobs:
           fi
 
           TEST_PACKAGES=$(python3 scripts/ci_plan.py --release-test-packages "$PACKAGES")
+          CORE_IN_TEST_PACKAGES=$(echo "$TEST_PACKAGES" | jq -r 'any(. == "core")')
+          PLUGIN_TEST_PACKAGES=$(echo "$TEST_PACKAGES" | jq -c '[.[] | select(. != "core")]')
 
           echo "Release packages: $PACKAGES"
           echo "Test packages: $TEST_PACKAGES"
+          echo "Core in test packages: $CORE_IN_TEST_PACKAGES"
+          echo "Plugin test packages: $PLUGIN_TEST_PACKAGES"
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
           echo "test_packages=$TEST_PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "core_in_test_packages=$CORE_IN_TEST_PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "plugin_test_packages=$PLUGIN_TEST_PACKAGES" >> "$GITHUB_OUTPUT"
 
       - name: Verify GitHub Releases Exist
         id: verify-releases
@@ -291,20 +299,142 @@ jobs:
         run: python scripts/run_quality_gates.py --with-pre-commit
 
   # ------------------------------------------------------------------
-  # JOB 3B: VERIFY WHEEL-MODE TEST MATRIX (Python 3.12–3.14, cache-free)
+  # JOB 3B1: VERIFY SHARDED CORE WHEELS (Python 3.12–3.14 x 4 shards, cache-free)
   # ------------------------------------------------------------------
-  verify-test:
-    name: Verify ${{ matrix.package }} Wheels (Python ${{ matrix.python-version }})
+  verify-test-core:
+    name: Verify core Wheels Shard ${{ matrix.shard }}/4 (Python ${{ matrix.python-version }})
     needs: [plan, build]
-    if: needs.plan.outputs.packages != '[]'
+    if: needs.plan.outputs.packages != '[]' && needs.plan.outputs.core_in_test_packages == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.plan.outputs.test_packages) }}
+        python-version: ["3.12", "3.13", "3.14"]
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: ${{ matrix.python-version }}
+          extra-groups: "docs"
+          use-cache: "false"
+
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Verify Artifact Checksums and Stage Wheels
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          artifact_dirs=(release-artifacts/dist-*)
+          if (( ${#artifact_dirs[@]} == 0 )); then
+            echo "No built release artifacts found under release-artifacts/" >&2
+            exit 1
+          fi
+          for dir in "${artifact_dirs[@]}"; do
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            cp "$dir"/*.whl dist/
+          done
+
+      - name: Install Built Wheels
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if (( ${#wheels[@]} == 0 )); then
+            echo "No staged release wheels found in dist/" >&2
+            exit 1
+          fi
+          uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+
+      - name: Run Sharded Wheel-Mode Core Tests
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          IMEDNET_API_KEY: dummy # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy # pragma: allowlist secret
+          IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
+        run: |
+          if [ "$PYTHON_VERSION" = "3.12" ]; then
+            mkdir -p reports/verification/coverage
+            export COVERAGE_FILE="reports/verification/coverage/core-shard-${SHARD_INDEX}.cov"
+          fi
+          python scripts/run_package_tests.py --require-wheels core \
+            --shard-index "$SHARD_INDEX" \
+            --shard-total 4 \
+            --cov-fail-under 0
+
+      - name: Upload Shard Coverage Data
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-coverage-core-shard-${{ matrix.shard }}
+          path: reports/verification/coverage/core-shard-${{ matrix.shard }}.cov
+          if-no-files-found: error
+          retention-days: 1
+
+  # ------------------------------------------------------------------
+  # JOB 3B2: VERIFY COMBINED CORE COVERAGE GATE (>=90% across all 4 shards)
+  # ------------------------------------------------------------------
+  verify-core-coverage:
+    name: Verify Core Coverage Gate
+    needs: [plan, verify-test-core]
+    if: needs.plan.outputs.packages != '[]' && needs.plan.outputs.core_in_test_packages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+          use-cache: "false"
+
+      - name: Download Shard Coverage Data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-coverage-core-shard-*
+          path: reports/verification/coverage
+          merge-multiple: true
+
+      - name: Combine Coverage and Enforce 90% Gate
+        run: |
+          export COVERAGE_FILE="reports/verification/coverage/combined.cov"
+          coverage combine reports/verification/coverage/core-shard-*.cov
+          coverage report --fail-under=90
+
+  # ------------------------------------------------------------------
+  # JOB 3B3: VERIFY PLUGIN WHEEL-MODE TEST MATRIX (Python 3.12–3.14, cache-free)
+  # ------------------------------------------------------------------
+  verify-test-plugins:
+    name: Verify ${{ matrix.package }} Wheels (Python ${{ matrix.python-version }})
+    needs: [plan, build]
+    if: needs.plan.outputs.packages != '[]' && needs.plan.outputs.plugin_test_packages != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.plugin_test_packages) }}
         python-version: ["3.12", "3.13", "3.14"]
     steps:
       - name: Checkout repository
@@ -491,7 +621,9 @@ jobs:
       - plan
       - build
       - verify-quality
-      - verify-test
+      - verify-test-core
+      - verify-core-coverage
+      - verify-test-plugins
       - verify-contracts
       - verify-consumption
     if: >-
@@ -506,11 +638,36 @@ jobs:
       - name: Verify Upstream Release Gates
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          CORE_IN_TEST_PACKAGES: ${{ needs.plan.outputs.core_in_test_packages }}
+          PLUGIN_TEST_PACKAGES: ${{ needs.plan.outputs.plugin_test_packages }}
         run: |
           echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result != "success")' > /dev/null; then
-            echo "One or more upstream release verification gates did not succeed." >&2
+          if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
+            echo "One or more upstream release verification gates failed or were cancelled." >&2
             exit 1
+          fi
+
+          require_success() {
+            local job_id="$1"
+            local actual
+            actual=$(echo "$NEEDS_JSON" | jq -r --arg j "$job_id" '.[$j].result // "missing"')
+            if [ "$actual" != "success" ]; then
+              echo "Expected required release verification job '${job_id}' to succeed, got '${actual}'." >&2
+              exit 1
+            fi
+          }
+
+          require_success plan
+          require_success build
+          require_success verify-quality
+          require_success verify-contracts
+          require_success verify-consumption
+          if [ "${CORE_IN_TEST_PACKAGES:-false}" = "true" ]; then
+            require_success verify-test-core
+            require_success verify-core-coverage
+          fi
+          if [ "${PLUGIN_TEST_PACKAGES:-[]}" != "[]" ]; then
+            require_success verify-test-plugins
           fi
 
   # ------------------------------------------------------------------
