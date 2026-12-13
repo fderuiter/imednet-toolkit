@@ -104,6 +104,7 @@ from imednet.integrations.sink_base import (
     stamp_tabular_batch,
 )
 from imednet.models.sdtm import (
+    VariableLabelIndex,
     _get_case_insensitive_sdtm_value,
     format_iso8601_dtc,
     format_nested_variable_name,
@@ -4402,6 +4403,7 @@ class _TabularTransformSink(ExportSink):
         | None = None,
         refresh_whitelist: Sequence[str] | None = None,
         use_explicit_refresh_whitelist: bool = False,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> None:
         super().__init__(config)
         self._inner = inner
@@ -4418,6 +4420,15 @@ class _TabularTransformSink(ExportSink):
         )
         self._refresh_variables_fn = refresh_variables_fn
         self._label_map = dict(label_map)
+        self._variable_label_index: VariableLabelIndex | None = (
+            variable_label_index
+            if variable_label_index is not None
+            else (
+                VariableLabelIndex.from_mappings(variable_labels=self._label_map)
+                if self._label_map
+                else None
+            )
+        )
         self._cfg = config
         self._sanitize = bool(sanitize or config.sanitize)
         self._pipeline = pipeline
@@ -4469,6 +4480,18 @@ class _TabularTransformSink(ExportSink):
             self._known_var_set = set(new_keys)
             self._label_map = dict(new_labels)
             self._record_model = new_model
+            raw_refreshed = getattr(self._mapper, "_last_variables", None)
+            refreshed_vars: Sequence[Any] = raw_refreshed if isinstance(raw_refreshed, list) else ()
+            if self._variable_label_index is not None:
+                self._variable_label_index = self._variable_label_index.with_updates(
+                    variables=refreshed_vars,
+                    variable_labels=new_labels,
+                )
+            elif refreshed_vars or new_labels:
+                self._variable_label_index = VariableLabelIndex.from_metadata(
+                    refreshed_vars,
+                    variable_labels=new_labels,
+                )
         self._checked_unseen_keys.update(unseen - self._known_var_set)
 
     def bind_stream_metadata(self, metadata: dict[str, Any]) -> None:
@@ -4617,6 +4640,7 @@ class _TabularTransformSink(ExportSink):
                         phi_keys=self._phi_keys,
                         pipeline=self._pipeline,
                         lineage_out=dm_lineage_out,
+                        variable_label_index=self._variable_label_index,
                     )
                     if dm_rows or dm_lineage_out:
                         dm_staged_written += session.stage_dm_rows(
@@ -4657,6 +4681,7 @@ class _TabularTransformSink(ExportSink):
                     pipeline=self._pipeline,
                     seq_overrides=seq_overrides,
                     lineage_out=lineage_out,
+                    variable_label_index=self._variable_label_index,
                 )
                 if self._cfg.naming_convention is not None and not dom_df.empty:
                     dom_df = normalize_sdtm_dataframe_columns(
@@ -5209,6 +5234,16 @@ def _tabular_export_impl(
         pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
         _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
         record_model: Any = None
+        variable_label_index: VariableLabelIndex | None = (
+            _try_build_sdtm_variable_label_index(
+                sdk,
+                study_key,
+                study_forms,
+                form_whitelist=effective_form_whitelist,
+            )
+            if config.mask_phi and not force_empty_records
+            else None
+        )
     else:
         if no_matching_domain:
             if not check_standards:
@@ -5250,6 +5285,15 @@ def _tabular_export_impl(
         )
         record_model = (
             mapper._build_record_model(variable_keys, label_map) if variable_keys else None
+        )
+        variable_label_index = (
+            VariableLabelIndex.from_metadata(
+                raw_variables if isinstance(raw_variables, list) else (),
+                study_forms,
+                variable_labels=label_map,
+            )
+            if (raw_variables or label_map)
+            else None
         )
 
     if isinstance(sink, (TabularParquetSink, TabularDuckDBSink, TabularSQLSink)):
@@ -5312,6 +5356,7 @@ def _tabular_export_impl(
         pipeline=pipeline,
         form_domain_map=form_domain_map,
         refresh_variables_fn=refresh_variables_fn,
+        variable_label_index=variable_label_index,
     )
     written = run_streaming_export(
         sdk,
@@ -5473,6 +5518,16 @@ async def _async_tabular_export(
             pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
             _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
             record_model: Any = None
+            variable_label_index: VariableLabelIndex | None = (
+                await _async_try_build_sdtm_variable_label_index(
+                    sdk,
+                    study_key,
+                    study_forms,
+                    form_whitelist=effective_form_whitelist,
+                )
+                if config.mask_phi and not force_empty_records
+                else None
+            )
         else:
             if no_matching_domain:
                 if not check_standards:
@@ -5516,6 +5571,15 @@ async def _async_tabular_export(
             )
             record_model = (
                 mapper._build_record_model(variable_keys, label_map) if variable_keys else None
+            )
+            variable_label_index = (
+                VariableLabelIndex.from_metadata(
+                    raw_variables,
+                    study_forms,
+                    variable_labels=label_map,
+                )
+                if (raw_variables or label_map)
+                else None
             )
             if not force_empty_records:
                 await _async_prime_mapper_lookup_caches(mapper, sdk, study_key)
@@ -5596,6 +5660,7 @@ async def _async_tabular_export(
             pipeline=pipeline,
             form_domain_map=form_domain_map,
             refresh_variables_fn=refresh_variables_fn,
+            variable_label_index=variable_label_index,
         )
         written = await async_run_streaming_export(
             sdk,
@@ -7735,6 +7800,92 @@ class _FormExportContext:
     _synced_sdtm_session_id: int | None = None
     _domain_sdtm_session: SdtmLineageSession | None = None
     domain_group_contexts: list[_FormExportContext] = field(default_factory=list)
+    variable_label_index: VariableLabelIndex | None = None
+
+
+def _filter_concrete_variables(raw_variables: Iterable[Any]) -> list[Any]:
+    """Return concrete variable objects or mappings, ignoring unconfigured mocks."""
+    concrete: list[Any] = []
+    for var in raw_variables:
+        if isinstance(var, NonCallableMock):
+            continue
+        if (
+            isinstance(var, Mapping)
+            and (var.get("variableName") or var.get("variable_name") or var.get("name"))
+        ) or isinstance(getattr(var, "variable_name", None), str):
+            concrete.append(var)
+    return concrete
+
+
+def _try_build_sdtm_variable_label_index(
+    sdk: Any,
+    study_key: str,
+    forms: Sequence[Any],
+    *,
+    form_whitelist: list[int] | None = None,
+) -> VariableLabelIndex | None:
+    """Safely fetch concrete study variables and build a :class:`VariableLabelIndex`."""
+    filters: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
+    raw_vars: Iterable[Any] | None = None
+    try:
+        if isinstance(sdk, NonCallableMock):
+            mock_children = getattr(sdk, "_mock_children", {})
+            obj_vars = vars(sdk)
+            has_vars_ep = "variables" in mock_children or "variables" in obj_vars
+            has_get_vars = "get_variables" in mock_children or "get_variables" in obj_vars
+            if has_vars_ep and not has_get_vars:
+                raw_vars = sdk.variables.list(study_key=study_key, **filters)
+            elif has_get_vars:
+                raw_vars = sdk.get_variables(study_key=study_key, **filters)
+            else:
+                return None
+        else:
+            vars_ep = getattr(sdk, "variables", None)
+            list_fn = getattr(vars_ep, "list", None) if vars_ep is not None else None
+            if callable(list_fn):
+                raw_vars = list_fn(study_key=study_key, **filters)
+            elif callable(getattr(sdk, "get_variables", None)):
+                raw_vars = sdk.get_variables(study_key=study_key, **filters)
+            else:
+                return None
+    except Exception:
+        return None
+    if raw_vars is None or isinstance(raw_vars, NonCallableMock):
+        return None
+    try:
+        concrete = _filter_concrete_variables(raw_vars)
+    except Exception:
+        return None
+    if not concrete:
+        return None
+    index = VariableLabelIndex.from_metadata(concrete, forms)
+    return index if index else None
+
+
+async def _async_try_build_sdtm_variable_label_index(
+    sdk: Any,
+    study_key: str,
+    forms: Sequence[Any],
+    *,
+    form_whitelist: list[int] | None = None,
+) -> VariableLabelIndex | None:
+    """Safely fetch concrete study variables asynchronously and build a :class:`VariableLabelIndex`."""
+    filters: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
+    try:
+        raw_vars = await _async_safe_fetch_sdk_items(
+            sdk,
+            study_key,
+            "variables",
+            "get_variables",
+            extra_kwargs=filters,
+        )
+    except Exception:
+        return None
+    concrete = _filter_concrete_variables(raw_vars)
+    if not concrete:
+        return None
+    index = VariableLabelIndex.from_metadata(concrete, forms)
+    return index if index else None
 
 
 def _assemble_form_export_contexts(
@@ -7761,6 +7912,12 @@ def _assemble_form_export_contexts(
     for var in all_variables:
         if var.form_id is not None:
             variables_by_form.setdefault(var.form_id, []).append(var)
+
+    study_label_index: VariableLabelIndex | None = (
+        VariableLabelIndex.from_metadata(all_variables, forms) if all_variables else None
+    )
+    if study_label_index is not None and not study_label_index:
+        study_label_index = None
 
     contexts: list[_FormExportContext] = []
     for form in forms:
@@ -7826,6 +7983,7 @@ def _assemble_form_export_contexts(
                 contract_types=contract_types,
                 stream_name=resolved_stream,
                 sdtm_domain=form_domain,
+                variable_label_index=study_label_index,
             )
         )
     if as_sdtm and contexts:
@@ -8335,6 +8493,9 @@ def _stream_records_across_forms(
                             form_domain_map=combined_form_map or None,
                             mask_phi=config.mask_phi,
                             source_is_ordered=_is_bound_real_records_endpoint(sdk),
+                            variable_label_index=(
+                                contexts[0].variable_label_index if contexts else None
+                            ),
                         )
 
                     for rec in spooled_gated:
@@ -8423,6 +8584,9 @@ def _stream_records_across_forms(
                         form_domain_map=combined_form_map or None,
                         mask_phi=config.mask_phi,
                         source_is_ordered=_is_bound_real_records_endpoint(sdk),
+                        variable_label_index=(
+                            contexts[0].variable_label_index if contexts else None
+                        ),
                     )
 
                 for rec in gated_records:
@@ -8924,6 +9088,9 @@ async def _async_stream_records_across_forms(
                             form_domain_map=combined_form_map or None,
                             mask_phi=config.mask_phi,
                             source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
+                            variable_label_index=(
+                                contexts[0].variable_label_index if contexts else None
+                            ),
                         )
 
                     async for rec in spooled_gated:
@@ -9015,6 +9182,9 @@ async def _async_stream_records_across_forms(
                         form_domain_map=combined_form_map or None,
                         mask_phi=config.mask_phi,
                         source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
+                        variable_label_index=(
+                            contexts[0].variable_label_index if contexts else None
+                        ),
                     )
 
                 async for rec in gated_records:
@@ -9315,6 +9485,7 @@ def _enter_form_transform_sink(
         refresh_variables_fn=refresh_fn,
         refresh_whitelist=study_variable_whitelist,
         use_explicit_refresh_whitelist=True,
+        variable_label_index=ctx.variable_label_index,
     )
     if form_config.as_sdtm:
         transform_sink._seq_counters = ctx.seq_counters

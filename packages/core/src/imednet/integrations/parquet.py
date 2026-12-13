@@ -491,6 +491,7 @@ def _make_hive_streaming_callbacks(
                     phi_keys=phi_keys,
                     pipeline=pipeline,
                     lineage_out=dm_lineage_out,
+                    variable_label_index=ctx.variable_label_index,
                 )
                 if not dm_rows and not dm_lineage_out:
                     return 0
@@ -564,6 +565,7 @@ def _make_hive_streaming_callbacks(
                 pipeline=pipeline,
                 seq_overrides=seq_overrides,
                 lineage_out=lineage_out,
+                variable_label_index=ctx.variable_label_index,
             )
             if config.naming_convention is not None and not df.empty:
                 df = normalize_sdtm_dataframe_columns(

@@ -64,6 +64,7 @@ from imednet.integrations.sink_base import (
 )
 from imednet.models.sdtm import (
     SDTM_DOMAIN_SPECS,
+    VariableLabelIndex,
     format_nested_variable_name,
     format_variable_name,
     get_sdtm_domain_variables,
@@ -88,6 +89,7 @@ __all__ = [
     "SdtmLineageSession",
     "SinkConfig",
     "StateProviderProtocol",
+    "VariableLabelIndex",
     "apply_quality_gate",
     "async_apply_quality_gate",
     "async_commit_sdtm_lineage",
@@ -156,6 +158,7 @@ def build_sink_mapper(
     record_seqs: dict[str, int] | None = None,
     preserve_record_id: bool | None = None,
     lineage_session: SdtmLineageSession | None = None,
+    variable_label_index: VariableLabelIndex | None = None,
 ) -> CentralizedMapper:
     """Create a CentralizedMapper configured with SinkConfig PHI, SDTM, and naming rules."""
     extra = getattr(config, "extra", None)
@@ -170,6 +173,11 @@ def build_sink_mapper(
         seq_overrides
         if seq_overrides is not None
         else (lineage_session.seq_overrides if lineage_session is not None else None)
+    )
+    resolved_label_index = (
+        variable_label_index
+        if variable_label_index is not None
+        else extra_dict.get("variable_label_index")
     )
     mapper = CentralizedMapper(
         mode=mode,
@@ -186,6 +194,7 @@ def build_sink_mapper(
         lineage_out=lineage_out,
         record_seqs=record_seqs,
         preserve_record_id=effective_preserve_record_id,
+        variable_label_index=resolved_label_index,
     )
     custom_pipeline = extra_dict.get("enrichment_pipeline")
     if custom_pipeline is not None and hasattr(custom_pipeline, "process"):

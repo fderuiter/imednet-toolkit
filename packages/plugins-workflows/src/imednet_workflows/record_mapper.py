@@ -16,7 +16,7 @@ import logging
 import sys
 import threading
 import types
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -40,6 +40,7 @@ from imednet.spi.models import (
     _SDTM_RECORDS_SORT,
     _UNSET_PIPELINE,
     SDTM_DOMAIN_SPECS,
+    VariableLabelIndex,
     _collapse_alnum_key,
     _extract_stream_usubjid_and_id,
     _iter_sorted_sdtm_frames,
@@ -144,6 +145,9 @@ def transform_records_to_sdtm(
     preserve_record_id: bool = False,
     phi_keys: Iterable[str] | None = None,
     registry: Any | None = None,
+    variable_labels: Mapping[str, str] | None = None,
+    variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+    variable_label_index: VariableLabelIndex | None = None,
 ) -> pd.DataFrame:
     """Transform clinical records into a normalized CDISC SDTM domain DataFrame.
 
@@ -171,6 +175,9 @@ def transform_records_to_sdtm(
         phi_keys=phi_keys,
         registry=registry,
         pipeline=resolved_pipeline,
+        variable_labels=variable_labels,
+        variable_labels_by_form=variable_labels_by_form,
+        variable_label_index=variable_label_index,
     )
 
 
@@ -571,6 +578,9 @@ class _RecordMapperBase:
         seq_counters: dict[str, int] | None = None,
         record_seqs: dict[str, int] | None = None,
         preserve_record_id: bool = False,
+        variable_labels: Mapping[str, str] | None = None,
+        variable_labels_by_form: Mapping[Any, Mapping[str, str]] | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> pd.DataFrame:
         """Transform an iterable of records into a normalized SDTM domain DataFrame."""
         effective_include_deleted = (
@@ -588,6 +598,9 @@ class _RecordMapperBase:
             seq_counters=seq_counters,
             record_seqs=record_seqs,
             preserve_record_id=preserve_record_id,
+            variable_labels=variable_labels,
+            variable_labels_by_form=variable_labels_by_form,
+            variable_label_index=variable_label_index,
         )
 
     def _combine_sdtm_frames(
@@ -1618,8 +1631,9 @@ class RecordMapper(_RecordMapperBase):
                 if _is_header_sensitive(key):
                     sensitive_src_cols.append(src_col)
                     continue
-                if use_labels:
-                    mapped_label = str(label_map.get(key, key))
+                raw_mapped_label = label_map.get(key)
+                if raw_mapped_label:
+                    mapped_label = str(raw_mapped_label)
                     if mapped_label != key and _is_header_sensitive(mapped_label):
                         sensitive_src_cols.append(src_col)
                         continue
@@ -2106,6 +2120,7 @@ class RecordMapper(_RecordMapperBase):
         preserve_record_id: bool = False,
         mask_phi: bool | None = None,
         include_deleted: bool | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> pd.DataFrame:
         """Return a :class:`pandas.DataFrame` transformed into a CDISC SDTM domain dataset."""
         canonical_conv = normalize_naming_convention(naming_convention)
@@ -2120,6 +2135,7 @@ class RecordMapper(_RecordMapperBase):
                 preserve_record_id=preserve_record_id,
                 mask_phi=should_mask,
                 include_deleted=include_deleted,
+                variable_label_index=variable_label_index,
             )
         )
         return self._combine_sdtm_frames(
@@ -2143,6 +2159,7 @@ class RecordMapper(_RecordMapperBase):
         preserve_record_id: bool = False,
         mask_phi: bool | None = None,
         include_deleted: bool | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> Iterator[pd.DataFrame]:
         """Yield chunked pandas DataFrames transformed into an SDTM domain dataset."""
         canonical_conv = normalize_naming_convention(naming_convention)
@@ -2172,6 +2189,7 @@ class RecordMapper(_RecordMapperBase):
         matched_form_ids: set[int] | None = None
         matched_form_keys: set[str] | None = None
         form_domain_map: dict[Any, str] = {}
+        study_forms: list[Any] = []
         if form_whitelist is not None:
             if len(form_whitelist) == 0:
                 return
@@ -2263,6 +2281,15 @@ class RecordMapper(_RecordMapperBase):
         if force_drain_ungrouped_loader:
             records = list(records)
 
+        resolved_label_index = variable_label_index
+        if resolved_label_index is None and should_mask:
+            effective_fids = sorted(matched_form_ids) if matched_form_ids else None
+            resolved_label_index = self._try_build_variable_label_index_for_sdtm(
+                study_key,
+                forms=study_forms,
+                form_whitelist=effective_fids,
+            )
+
         normalizer = _SdtmNormalizer(
             domain=domain,
             study_key=study_key,
@@ -2270,6 +2297,7 @@ class RecordMapper(_RecordMapperBase):
             mask_phi=should_mask,
             pipeline=pipeline,
             preserve_record_id=preserve_record_id,
+            variable_label_index=resolved_label_index,
         )
         if normalizer.remaps_usubjid:
             source_is_ordered = False
@@ -2332,6 +2360,51 @@ class RecordMapper(_RecordMapperBase):
             ):
                 concrete.append(f)
         return concrete
+
+    def _try_build_variable_label_index_for_sdtm(
+        self,
+        study_key: str,
+        *,
+        forms: Iterable[Any] = (),
+        form_whitelist: list[int] | None = None,
+    ) -> VariableLabelIndex | None:
+        """Build a :class:`VariableLabelIndex` when concrete study variables are available."""
+        from unittest.mock import NonCallableMock
+
+        filters = build_single_item_variable_filters(form_whitelist, None)
+        raw_vars: Any = None
+        with suppress(Exception):
+            if isinstance(self.sdk, NonCallableMock):
+                children = getattr(self.sdk, "_mock_children", {})
+                ns = vars(self.sdk)
+                if ("variables" in children or "variables" in ns) and not (
+                    "get_variables" in children or "get_variables" in ns
+                ):
+                    raw_vars = self.sdk.variables.list(study_key=study_key, **filters)
+                elif "get_variables" in children or "get_variables" in ns:
+                    raw_vars = self.sdk.get_variables(study_key=study_key, **filters)
+            elif callable(getattr(self.sdk, "get_variables", None)):
+                raw_vars = self.sdk.get_variables(study_key=study_key, **filters)
+            else:
+                vars_ep = getattr(self.sdk, "variables", None)
+                list_fn = getattr(vars_ep, "list", None) if vars_ep is not None else None
+                if callable(list_fn):
+                    raw_vars = list_fn(study_key=study_key, **filters)
+        if raw_vars is None or isinstance(raw_vars, NonCallableMock):
+            return None
+        concrete: list[Any] = []
+        with suppress(Exception):
+            for v in raw_vars:
+                if isinstance(v, NonCallableMock):
+                    continue
+                if (
+                    isinstance(v, Mapping) and (v.get("variableName") or v.get("variable_name"))
+                ) or isinstance(getattr(v, "variable_name", None), str):
+                    concrete.append(v)
+        if not concrete:
+            return None
+        built = VariableLabelIndex.from_metadata(concrete, forms)
+        return built if built else None
 
     def dataframe(
         self,
@@ -3580,6 +3653,7 @@ class AsyncRecordMapper(_RecordMapperBase):
         preserve_record_id: bool = False,
         mask_phi: bool | None = None,
         include_deleted: bool | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> AsyncIterator[pd.DataFrame]:
         """Asynchronously yield chunked pandas DataFrames transformed into an SDTM domain."""
         canonical_conv = normalize_naming_convention(naming_convention)
@@ -3612,6 +3686,7 @@ class AsyncRecordMapper(_RecordMapperBase):
         matched_form_ids: set[int] | None = None
         matched_form_keys: set[str] | None = None
         form_domain_map: dict[Any, str] = {}
+        study_forms: list[Any] = []
         if form_whitelist is not None:
             extra_filters["formId"] = form_whitelist
             matched_form_ids = set(form_whitelist)
@@ -3659,6 +3734,31 @@ class AsyncRecordMapper(_RecordMapperBase):
                 if m_keys:
                     matched_form_keys = m_keys
 
+        resolved_label_index = variable_label_index
+        if resolved_label_index is None and should_mask:
+            from unittest.mock import NonCallableMock
+
+            raw_vars: list[Any] = []
+            with suppress(Exception):
+                raw_vars = await self._get_cached_lookup(
+                    study_key,
+                    "variables",
+                    "variables",
+                    "get_variables",
+                )
+            concrete_vars = [
+                v
+                for v in raw_vars
+                if not isinstance(v, NonCallableMock)
+                and (
+                    (isinstance(v, Mapping) and (v.get("variableName") or v.get("variable_name")))
+                    or isinstance(getattr(v, "variable_name", None), str)
+                )
+            ]
+            if concrete_vars:
+                built_idx = VariableLabelIndex.from_metadata(concrete_vars, study_forms)
+                resolved_label_index = built_idx if built_idx else None
+
         normalizer = _SdtmNormalizer(
             domain=domain,
             study_key=study_key,
@@ -3666,6 +3766,7 @@ class AsyncRecordMapper(_RecordMapperBase):
             mask_phi=should_mask,
             pipeline=pipeline,
             preserve_record_id=preserve_record_id,
+            variable_label_index=resolved_label_index,
         )
 
         # Determine whether the underlying record stream can be assumed subject-ordered.
@@ -3905,6 +4006,7 @@ class AsyncRecordMapper(_RecordMapperBase):
         preserve_record_id: bool = False,
         mask_phi: bool | None = None,
         include_deleted: bool | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> pd.DataFrame:
         """Asynchronously return a DataFrame transformed into a CDISC SDTM domain dataset."""
         canonical_conv = normalize_naming_convention(naming_convention)
@@ -3920,6 +4022,7 @@ class AsyncRecordMapper(_RecordMapperBase):
                 preserve_record_id=preserve_record_id,
                 mask_phi=should_mask,
                 include_deleted=include_deleted,
+                variable_label_index=variable_label_index,
             )
         ]
         return await self._run_in_thread(

@@ -21,6 +21,7 @@ from defusedxml.common import DefusedXmlException
 
 from imednet.models.sdtm import (
     _UNSET_PIPELINE,
+    VariableLabelIndex,
     build_form_sdtm_domain_map,
     deduplicate_sdtm_rows,
     format_iso8601_dtc,
@@ -3512,6 +3513,12 @@ def build_dataset_json_bundle(
                 return lbl
             return global_var_labels_lower.get(var_name.lower())
 
+        variable_label_index = VariableLabelIndex.from_metadata(
+            variables,
+            forms,
+            variable_labels=global_var_labels,
+            variable_labels_by_form=var_labels_by_form,
+        )
         ordered_domains = sorted(dict.fromkeys(target_domains))
         multi_ds = len(ordered_domains) > 1
         for dom in ordered_domains:
@@ -3534,8 +3541,7 @@ def build_dataset_json_bundle(
                 registry=reg,
                 enrichment_pipeline=effective_pipeline,
                 preserve_record_id=preserve_record_id,
-                variable_labels=global_var_labels,
-                variable_labels_by_form=var_labels_by_form,
+                variable_label_index=variable_label_index,
             )
             std_dom_vars = list(get_sdtm_domain_variables(dom))
             std_upper_set = {v.upper() for v in std_dom_vars} | {
