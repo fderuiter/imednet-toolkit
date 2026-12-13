@@ -39,6 +39,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "test-plugins",
         "workspace-contracts",
         "validate-package-consumption",
+        "integration-sandbox",
         "deep-fuzzing",
         "docs",
         "capture-assets",
@@ -103,9 +104,11 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "test-plugins": 25,
         "workspace-contracts": 15,
         "validate-package-consumption": 15,
+        "integration-sandbox": 15,
         "scorecard": 15,
         "deep-fuzzing": 45,
         "docs": 25,
+        "assurance-gate": 5,
         "deploy-docs": 10,
         "capture-assets": 20,
     },
@@ -870,6 +873,25 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     )
 
 
+def _assert_all_plan_run_outputs_consumed(wf_name: str, wf: dict) -> None:
+    plan_outputs = wf["jobs"]["plan"].get("outputs", {})
+    run_flags = sorted(key for key in plan_outputs if key.startswith("run_"))
+    assert run_flags, f"{wf_name}:plan must export at least one run_* output"
+
+    execution_jobs_yaml = yaml.safe_dump(
+        {
+            job_id: job
+            for job_id, job in wf["jobs"].items()
+            if job_id not in {"plan", "assurance-gate"}
+        }
+    )
+    for flag in run_flags:
+        expected_ref = f"needs.plan.outputs.{flag}"
+        assert expected_ref in execution_jobs_yaml, (
+            f"{wf_name}:plan exports unused output {flag!r}; no execution job references {expected_ref}"
+        )
+
+
 def test_ci_deploy_docs_gates_and_manual_dispatch():
     assurance = yaml.safe_load(
         (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
@@ -879,20 +901,41 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     assert "schedule" in triggers
     assert "workflow_dispatch" in triggers
 
+    _assert_all_plan_run_outputs_consumed("main-assurance.yml", assurance)
+    mutated = copy.deepcopy(assurance)
+    mutated["jobs"]["plan"]["outputs"]["run_orphaned_check"] = "true"
+    with pytest.raises(AssertionError, match="run_orphaned_check"):
+        _assert_all_plan_run_outputs_consumed("main-assurance.yml", mutated)
+
+    gate = assurance["jobs"]["assurance-gate"]
+    assert gate["name"] == "Assurance Gate"
+    assert gate["permissions"] == {}
+    gate_if = " ".join(str(gate.get("if", "")).split())
+    assert gate_if == "always() && !cancelled()"
+    gate_needs = set(gate["needs"])
+    assert gate_needs == {
+        "plan",
+        "fast-checks",
+        "quality",
+        "build",
+        "test-core",
+        "core-coverage",
+        "test-plugins",
+        "workspace-contracts",
+        "validate-package-consumption",
+        "integration-sandbox",
+        "docs",
+    }
+    assert gate_needs.isdisjoint({"scorecard", "deep-fuzzing", "capture-assets", "deploy-docs"})
+
     deploy = assurance["jobs"]["deploy-docs"]
     needs = set(deploy["needs"])
     assert "global-lint" not in needs
     assert "test" not in needs
-    assert {
-        "plan",
-        "fast-checks",
-        "test-core",
-        "core-coverage",
-        "test-plugins",
-        "docs",
-        "quality",
-    } <= needs
+    assert needs.isdisjoint({"scorecard", "deep-fuzzing", "capture-assets"})
+    assert {"assurance-gate", "fast-checks", "docs"} <= needs
     cond = " ".join(str(deploy["if"]).split())
+    assert "needs.assurance-gate.result == 'success'" in cond
     assert "needs.docs.result == 'success'" in cond
     assert "needs.fast-checks.result == 'success'" in cond
     assert "!contains(needs.*.result, 'failure')" in cond
@@ -994,35 +1037,44 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
 
 
 def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    plan_job = pipeline["jobs"]["plan"]
-    assert plan_job["outputs"]["run_integration"] == "${{ steps.filter.outputs.export_logic }}"
+    for wf_name in ("ci.yml", "main-assurance.yml"):
+        pipeline = yaml.safe_load(
+            (ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8")
+        )
+        plan_job = pipeline["jobs"]["plan"]
+        assert plan_job["outputs"]["run_integration"] == "${{ steps.filter.outputs.export_logic }}"
 
-    filter_step = next(s for s in plan_job["steps"] if s.get("id") == "filter")
-    filters = yaml.safe_load(filter_step["with"]["filters"])
-    export_patterns = filters["export_logic"]
-    assert "packages/plugins-sinks/**" in export_patterns
+        filter_step = next(s for s in plan_job["steps"] if s.get("id") == "filter")
+        filters = yaml.safe_load(filter_step["with"]["filters"])
+        export_patterns = filters["export_logic"]
+        assert "packages/plugins-sinks/**" in export_patterns
 
-    sink_file = PurePosixPath("packages/plugins-sinks/src/imednet_sinks/warehouse.py")
-    assert any(
-        sink_file.match(pattern) or str(sink_file).startswith("packages/plugins-sinks/")
-        for pattern in export_patterns
-        if pattern == "packages/plugins-sinks/**"
-    )
+        sink_file = PurePosixPath("packages/plugins-sinks/src/imednet_sinks/warehouse.py")
+        assert any(
+            sink_file.match(pattern) or str(sink_file).startswith("packages/plugins-sinks/")
+            for pattern in export_patterns
+            if pattern == "packages/plugins-sinks/**"
+        )
 
-    sandbox_job = pipeline["jobs"]["integration-sandbox"]
-    assert sandbox_job["needs"] == ["plan"]
-    assert "needs.plan.outputs.run_integration == 'true'" in sandbox_job["if"]
+        sandbox_job = pipeline["jobs"]["integration-sandbox"]
+        assert sandbox_job["needs"] == ["plan"]
+        assert sandbox_job["permissions"] == {"contents": "read"}
+        sandbox_if = " ".join(str(sandbox_job["if"]).split())
+        assert "needs.plan.outputs.run_integration == 'true'" in sandbox_if
+        assert "needs.plan.outputs.matrix != '[]'" in sandbox_if
+        if wf_name == "main-assurance.yml":
+            assert "github.event_name == 'schedule'" in sandbox_if
+            assert "github.event_name == 'push'" in sandbox_if
 
-    fast_checks_job = pipeline["jobs"]["fast-checks"]
-    assert fast_checks_job["needs"] == ["plan"]
-    fuzz_step = next(
-        s for s in fast_checks_job["steps"] if "25,000 iterations" in s.get("name", "")
-    )
-    assert (
-        fuzz_step["if"]
-        == "needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'"
-    )
+        fast_checks_job = pipeline["jobs"]["fast-checks"]
+        assert fast_checks_job["needs"] == ["plan"]
+        fuzz_step = next(
+            s for s in fast_checks_job["steps"] if "25,000 iterations" in s.get("name", "")
+        )
+        assert (
+            fuzz_step["if"]
+            == "needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'"
+        )
 
 
 @pytest.mark.skipif(
@@ -1999,7 +2051,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 43
+    assert total_jobs == 45
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2063,7 +2115,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 32
+    assert setup_job_count == 33
 
     # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
     ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]
@@ -2626,26 +2678,215 @@ def test_integration_sandbox_uses_compose_healthchecks_and_wait() -> None:
         for key in ("interval", "timeout", "retries", "start_period"):
             assert key in healthcheck, f"{service_name} healthcheck missing {key}"
 
-    pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    sandbox_steps = pipeline["jobs"]["integration-sandbox"]["steps"]
-    sandbox_step = next(
-        s for s in sandbox_steps if s.get("name") == "Run Hermetic Integration Sandbox"
-    )
-    run_script = sandbox_step["run"]
+    for wf_name in ("ci.yml", "main-assurance.yml"):
+        pipeline = yaml.safe_load(
+            (ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8")
+        )
+        sandbox_steps = pipeline["jobs"]["integration-sandbox"]["steps"]
+        sandbox_step = next(
+            s for s in sandbox_steps if s.get("name") == "Run Hermetic Integration Sandbox"
+        )
+        run_script = sandbox_step["run"]
 
-    assert "docker compose up -d --wait" in run_script
-    assert "--wait-timeout" in run_script
-    assert "sleep 15" not in run_script
-    assert "trap 'docker compose down -v' EXIT" in run_script
-    assert run_script.index("trap 'docker compose down -v' EXIT") < run_script.index(
-        "docker compose up -d --wait"
+        assert "docker compose up -d --wait" in run_script, wf_name
+        assert "--wait-timeout" in run_script, wf_name
+        assert "sleep 15" not in run_script, wf_name
+        assert "trap 'docker compose down -v' EXIT" in run_script, wf_name
+        assert run_script.index("trap 'docker compose down -v' EXIT") < run_script.index(
+            "docker compose up -d --wait"
+        ), wf_name
+        assert "docker compose ps" in run_script, wf_name
+        assert "docker compose logs" in run_script, wf_name
+        assert (
+            "IMEDNET_TEST_CONTAINERS=1 pytest "
+            "packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v"
+        ) in run_script, wf_name
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are needed to verify main-assurance assurance-gate script",
+)
+def test_main_assurance_gate_evaluates_upstream_results() -> None:
+    assurance = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
     )
-    assert "docker compose ps" in run_script
-    assert "docker compose logs" in run_script
-    assert (
-        "IMEDNET_TEST_CONTAINERS=1 pytest "
-        "packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v"
-    ) in run_script
+    gate_script = assurance["jobs"]["assurance-gate"]["steps"][0]["run"]
+
+    for gate_env, needs_payload, expected_rc in (
+        # Push touching sinks: integration-sandbox & validate-package-consumption succeed -> passes
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": '["plugins-sinks"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["plugins-sinks"]',
+                "BUILD_MATRIX": '["plugins-sinks"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "true",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"success"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"success"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Push touching sinks: integration-sandbox unexpectedly skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": '["plugins-sinks"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["plugins-sinks"]',
+                "BUILD_MATRIX": '["plugins-sinks"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "true",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"success"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Push touching sinks: validate-package-consumption fails -> blocks
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": '["plugins-sinks"]',
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": '["plugins-sinks"]',
+                "BUILD_MATRIX": '["plugins-sinks"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "true",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"success"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"failure"},'
+            '"integration-sandbox":{"result":"success"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Nightly schedule run: integration-sandbox is required even if RUN_INTEGRATION=false
+        (
+            {
+                "EVENT_NAME": "schedule",
+                "TEST_MATRIX": '["core","plugins-sinks"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": '["plugins-sinks"]',
+                "BUILD_MATRIX": '["core","plugins-sinks"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"success"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Nightly schedule run: integration-sandbox skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "schedule",
+                "TEST_MATRIX": '["core","plugins-sinks"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": '["plugins-sinks"]',
+                "BUILD_MATRIX": '["core","plugins-sinks"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Docs-only push: skips quality/build/tests/consumption/integration -> passes
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_CONTRACTS": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"skipped"},"build":{"result":"skipped"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Manual workflow_dispatch: integration-sandbox skipped is allowed; docs required -> passes
+        (
+            {
+                "EVENT_NAME": "workflow_dispatch",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": '["core"]',
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"success"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"success"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Any cancelled job -> blocks
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_CONTRACTS": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"docs":{"result":"cancelled"}}',
+            1,
+        ),
+    ):
+        res = subprocess.run(
+            [shutil.which("bash"), "-euo", "pipefail", "-c", gate_script],
+            env={**os.environ, **gate_env, "NEEDS_JSON": needs_payload},
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == expected_rc, f"stderr={res.stderr!r} stdout={res.stdout!r}"
 
 
 def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> None:
