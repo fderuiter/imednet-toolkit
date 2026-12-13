@@ -632,6 +632,45 @@ jobs:
         run: python scripts/validate_package_consumption.py --wheel-dir dist
 
   # ------------------------------------------------------------------
+  # JOB 5B: INTEGRATION SANDBOX (Hermetic testing for localizable sinks)
+  # ------------------------------------------------------------------
+  integration-sandbox:
+    name: Hermetic Integration Sandbox
+    needs: [plan]
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' && needs.plan.outputs.run_integration == 'true' && needs.plan.outputs.matrix != '[]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          python-version: "3.12"
+
+      - name: Run Hermetic Integration Sandbox
+        env:
+          IMEDNET_API_KEY: dummy  # pragma: allowlist secret
+          IMEDNET_SECURITY_KEY: dummy  # pragma: allowlist secret
+        run: |
+          trap 'docker compose down -v' EXIT
+          echo "Starting ephemeral containerized databases..."
+          if ! docker compose up -d --wait --wait-timeout 120; then
+            echo "Containerized databases failed to become healthy:"
+            docker compose ps
+            docker compose logs
+            exit 1
+          fi
+          echo "Running integration tests..."
+          IMEDNET_TEST_CONTAINERS=1 pytest packages/plugins-sinks/tests/integration/test_containerized_sinks.py -v
+
+  # ------------------------------------------------------------------
   # JOB 6: OPENSSF SCORECARD
   # ------------------------------------------------------------------
   scorecard:
@@ -841,17 +880,98 @@ jobs:
           path: docs/_build/html
 
   # ------------------------------------------------------------------
+  # JOB 8B: ASSURANCE GATE (Unconditional Single Required Status Summary)
+  # ------------------------------------------------------------------
+  assurance-gate:
+    name: Assurance Gate
+    needs:
+      - plan
+      - fast-checks
+      - quality
+      - build
+      - test-core
+      - core-coverage
+      - test-plugins
+      - workspace-contracts
+      - validate-package-consumption
+      - integration-sandbox
+      - docs
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify Upstream Job Results
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          TEST_MATRIX: ${{ needs.plan.outputs.matrix }}
+          CORE_IMPACTED: ${{ needs.plan.outputs.core_impacted }}
+          PLUGIN_MATRIX: ${{ needs.plan.outputs.plugin_matrix }}
+          BUILD_MATRIX: ${{ needs.plan.outputs.build_matrix }}
+          RUN_QUALITY: ${{ needs.plan.outputs.run_quality }}
+          RUN_CONTRACTS: ${{ needs.plan.outputs.run_contracts }}
+          RUN_INTEGRATION: ${{ needs.plan.outputs.run_integration }}
+          RUN_DOCS: ${{ needs.plan.outputs.run_docs }}
+        run: |
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
+            echo "One or more upstream assurance jobs failed or were cancelled." >&2
+            exit 1
+          fi
+
+          require_success() {
+            local job_id="$1"
+            local actual
+            actual=$(echo "$NEEDS_JSON" | jq -r --arg j "$job_id" '.[$j].result // "missing"')
+            if [ "$actual" != "success" ]; then
+              echo "Expected required assurance job '${job_id}' to succeed, got '${actual}'." >&2
+              exit 1
+            fi
+          }
+
+          require_success plan
+          require_success fast-checks
+          if [ "${RUN_QUALITY:-false}" = "true" ]; then
+            require_success quality
+          fi
+          if [ "${BUILD_MATRIX:-[]}" != "[]" ] || [ "${EVENT_NAME:-}" != "push" ]; then
+            require_success build
+          fi
+          if [ "${CORE_IMPACTED:-false}" = "true" ]; then
+            require_success test-core
+            require_success core-coverage
+          fi
+          if [ "${PLUGIN_MATRIX:-[]}" != "[]" ]; then
+            require_success test-plugins
+          fi
+          if [ "${TEST_MATRIX:-[]}" != "[]" ] || [ "${RUN_CONTRACTS:-false}" = "true" ]; then
+            require_success workspace-contracts
+          fi
+          if [ "${BUILD_MATRIX:-[]}" != "[]" ]; then
+            require_success validate-package-consumption
+          fi
+          if [ "${EVENT_NAME:-}" = "schedule" ] || \
+             { [ "${EVENT_NAME:-}" = "push" ] && [ "${RUN_INTEGRATION:-false}" = "true" ] && [ "${TEST_MATRIX:-[]}" != "[]" ]; }; then
+            require_success integration-sandbox
+          fi
+          if [ "${RUN_DOCS:-false}" = "true" ] || [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            require_success docs
+          fi
+
+  # ------------------------------------------------------------------
   # JOB 9: DEPLOY DOCS TO GITHUB PAGES
   # ------------------------------------------------------------------
   deploy-docs:
     name: Deploy to GH Pages
-    needs: [plan, fast-checks, quality, build, test-core, core-coverage, test-plugins, workspace-contracts, docs]
+    needs: [assurance-gate, fast-checks, docs]
     concurrency:
       group: pages
       cancel-in-progress: false
     if: >-
       always() &&
       !cancelled() &&
+      needs.assurance-gate.result == 'success' &&
       needs.docs.result == 'success' &&
       needs.fast-checks.result == 'success' &&
       !contains(needs.*.result, 'failure') &&
