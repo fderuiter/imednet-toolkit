@@ -5351,13 +5351,13 @@ async def _async_prime_mapper_lookup_caches(
         return []
 
     sites, intervals, visits = await asyncio.gather(
-        _async_safe_fetch_sdk_items(sdk, study_key, "sites", "list_sites")
+        _async_safe_fetch_sdk_items(sdk, study_key, "sites", "get_sites")
         if need_sites
         else _empty(),
-        _async_safe_fetch_sdk_items(sdk, study_key, "intervals", "list_intervals")
+        _async_safe_fetch_sdk_items(sdk, study_key, "intervals", "get_intervals")
         if need_intervals
         else _empty(),
-        _async_safe_fetch_sdk_items(sdk, study_key, "visits", "list_visits")
+        _async_safe_fetch_sdk_items(sdk, study_key, "visits", "get_visits")
         if need_visits
         else _empty(),
     )
@@ -7906,24 +7906,24 @@ async def _async_build_form_export_contexts(
     form_filter: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
     skip_vars_initially = form_whitelist is not None and len(form_whitelist) == 0
     if as_sdtm and sdtm_domain is not None:
-        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "list_forms")
+        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms")
         if forms:
             forms = filter_forms_by_sdtm_domain(forms, sdtm_domain, study_key=study_key)
         all_variables = (
             []
             if skip_vars_initially or not forms
             else await _async_safe_fetch_sdk_items(
-                sdk, study_key, "variables", "list_variables", extra_kwargs=form_filter
+                sdk, study_key, "variables", "get_variables", extra_kwargs=form_filter
             )
         )
     elif skip_vars_initially:
-        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "list_forms")
+        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms")
         all_variables = []
     else:
         forms, all_variables = await asyncio.gather(
-            _async_safe_fetch_sdk_items(sdk, study_key, "forms", "list_forms"),
+            _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms"),
             _async_safe_fetch_sdk_items(
-                sdk, study_key, "variables", "list_variables", extra_kwargs=form_filter
+                sdk, study_key, "variables", "get_variables", extra_kwargs=form_filter
             ),
         )
     return _assemble_form_export_contexts(
