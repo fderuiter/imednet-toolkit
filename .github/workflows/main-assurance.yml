@@ -19,7 +19,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' && (inputs.capture_assets == true || inputs.run_deep_fuzzing == true)) && 'tools' || 'assurance' }}
   cancel-in-progress: false
 
 permissions: {}
@@ -30,6 +30,7 @@ jobs:
   # ------------------------------------------------------------------
   plan:
     name: Plan Main Assurance
+    if: github.event_name != 'workflow_dispatch' || (inputs.capture_assets != true && inputs.run_deep_fuzzing != true)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -275,7 +276,9 @@ jobs:
   build:
     name: Build Distribution
     needs: [plan]
-    if: needs.plan.outputs.build_matrix != '[]' || github.event_name != 'push'
+    if: >-
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.build_matrix != '[]' || github.event_name != 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -675,6 +678,7 @@ jobs:
   # ------------------------------------------------------------------
   scorecard:
     name: OpenSSF Scorecard
+    if: github.event_name != 'workflow_dispatch' || (inputs.capture_assets != true && inputs.run_deep_fuzzing != true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -783,7 +787,9 @@ jobs:
   docs:
     name: Build Documentation
     needs: [plan]
-    if: needs.plan.outputs.run_docs == 'true' || github.event_name == 'workflow_dispatch'
+    if: >-
+      needs.plan.outputs.run_docs == 'true' ||
+      (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -874,7 +880,9 @@ jobs:
           fi
 
       - name: Upload Pages Artifact
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: docs/_build/html
@@ -896,7 +904,10 @@ jobs:
       - validate-package-consumption
       - integration-sandbox
       - docs
-    if: always() && !cancelled()
+    if: >-
+      always() &&
+      !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || (inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -977,7 +988,7 @@ jobs:
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
