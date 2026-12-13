@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v2.0.0...apache-airflow-providers-imednet-v2.0.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+
 ## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v1.2.0...apache-airflow-providers-imednet-v2.0.0) (2026-12-13)
 
 

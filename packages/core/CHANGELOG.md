@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.0.0...imednet-v2.0.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cli:** use effective resolution policy for jobs wait output and JSON errors ([#2355](https://github.com/fderuiter/imednet-toolkit/issues/2355)) ([bbd288a](https://github.com/fderuiter/imednet-toolkit/commit/bbd288abe859f6118a2a424c700e9eca94eb1635))
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+
 ## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v1.2.0...imednet-v2.0.0) (2026-12-13)
 
 

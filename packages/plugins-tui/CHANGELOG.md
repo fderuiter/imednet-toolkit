@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-tui-v1.1.0...imednet-tui-v1.1.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+
 ## [1.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-tui-v1.0.0...imednet-tui-v1.1.0) (2026-12-13)
 
 
