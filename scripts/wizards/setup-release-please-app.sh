@@ -199,9 +199,10 @@ banner "Release-Please GitHub App Credential Setup"
 
 # ── Stage 1: Register Repository-Scoped GitHub App ────────────────────────
 stage "GitHub App: Register Repository-Scoped App"
-say "Automated Release (.github/workflows/release-please.yml) mints a short-lived"
-say "GitHub App installation token so Release PR updates trigger CI checks and"
-say "Release PR merges push package tags that start release.yml."
+say "This GitHub App is optional: Automated Release (.github/workflows/release-please.yml)"
+say "falls back to github.token when App secrets are unset. Configuring this App"
+say "mints a short-lived installation token so Release PR updates automatically"
+say "trigger pull_request CI checks."
 open_url "https://github.com/settings/apps/new"
 step "Fill in the new GitHub App registration form:"
 step "  • GitHub App name:  imednet-toolkit-release-bot (or another unique name)"
@@ -215,15 +216,15 @@ step "Under 'Where can this GitHub App be installed?', choose 'Only on this acco
 step "Click 'Create GitHub App'."
 pause "Press Enter once the GitHub App is created..."
 
-# ── Stage 2: Store GitHub App ID Secret ───────────────────────────────────
-stage "GitHub Secret: RELEASE_PLEASE_APP_ID"
-say "On the GitHub App 'General' settings page, locate the numeric 'App ID' near the top."
-ask_secret RELEASE_PLEASE_APP_ID "Paste the GitHub App ID:"
-if [[ -n "$RELEASE_PLEASE_APP_ID" ]]; then
-  set_secret RELEASE_PLEASE_APP_ID "$RELEASE_PLEASE_APP_ID"
+# ── Stage 2: Store GitHub App Client ID Secret ────────────────────────────
+stage "GitHub Secret: RELEASE_PLEASE_CLIENT_ID"
+say "On the GitHub App 'General' settings page, locate the 'Client ID' near the top."
+ask_secret RELEASE_PLEASE_CLIENT_ID "Paste the GitHub App Client ID:"
+if [[ -n "$RELEASE_PLEASE_CLIENT_ID" ]]; then
+  set_secret RELEASE_PLEASE_CLIENT_ID "$RELEASE_PLEASE_CLIENT_ID"
 else
-  SKIPPED+=("GitHub secret RELEASE_PLEASE_APP_ID (set it manually: gh secret set RELEASE_PLEASE_APP_ID)")
-  warn "RELEASE_PLEASE_APP_ID was left blank; set it manually before running Automated Release."
+  SKIPPED+=("GitHub secret RELEASE_PLEASE_CLIENT_ID (set it manually: gh secret set RELEASE_PLEASE_CLIENT_ID)")
+  warn "RELEASE_PLEASE_CLIENT_ID was left blank; Automated Release will fall back to github.token until set."
 fi
 
 # ── Stage 3: Generate & Store Private Key Secret ──────────────────────────
@@ -264,7 +265,7 @@ if [[ -n "$RELEASE_PLEASE_PRIVATE_KEY" ]]; then
   fi
 else
   SKIPPED+=("GitHub secret RELEASE_PLEASE_PRIVATE_KEY (set it manually: gh secret set RELEASE_PLEASE_PRIVATE_KEY < app-key.pem)")
-  warn "RELEASE_PLEASE_PRIVATE_KEY was empty; set it manually before running Automated Release."
+  warn "RELEASE_PLEASE_PRIVATE_KEY was empty; Automated Release will fall back to github.token until set."
 fi
 
 # ── Stage 4: Install GitHub App on Repository ─────────────────────────────
