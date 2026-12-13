@@ -75,7 +75,10 @@ def test_release_workflow_permissions(release_workflow: dict) -> None:
     assert jobs["plan"]["permissions"] == {"contents": "read"}
     assert jobs["build"]["permissions"] == {"contents": "read"}
     assert jobs["verify-quality"]["permissions"] == {"contents": "read"}
-    assert jobs["verify-test"]["permissions"] == {"contents": "read"}
+    assert "verify-test" not in jobs
+    assert jobs["verify-test-core"]["permissions"] == {"contents": "read"}
+    assert jobs["verify-core-coverage"]["permissions"] == {"contents": "read"}
+    assert jobs["verify-test-plugins"]["permissions"] == {"contents": "read"}
     assert jobs["verify-contracts"]["permissions"] == {"contents": "read"}
     assert jobs["verify-consumption"]["permissions"] == {"contents": "read"}
     assert jobs["verify"]["permissions"] == {}
@@ -1038,6 +1041,13 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
         "plugins-workflows",
         "providers-airflow",
     ]
+    assert outputs["core_in_test_packages"] == "true"
+    assert json.loads(outputs["plugin_test_packages"]) == [
+        "plugins-sinks",
+        "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
+    ]
 
     # Single-package workflows tag expands test_packages via shared planner
     # (required deps, optional deps, and reverse AST test imports).
@@ -1061,6 +1071,12 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
     assert json.loads(wf_outputs["packages"]) == ["plugins-workflows"]
     assert json.loads(wf_outputs["test_packages"]) == [
         "core",
+        "plugins-sinks",
+        "plugins-workflows",
+        "providers-airflow",
+    ]
+    assert wf_outputs["core_in_test_packages"] == "true"
+    assert json.loads(wf_outputs["plugin_test_packages"]) == [
         "plugins-sinks",
         "plugins-workflows",
         "providers-airflow",
@@ -1122,16 +1138,53 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
             f"Unexpected {forbidden_token!r} in verify-quality"
         )
 
-    verify_test = jobs["verify-test"]
-    assert verify_test["strategy"]["matrix"]["python-version"] == ["3.12", "3.13", "3.14"]
-    verify_test_setup = next(
-        s for s in verify_test["steps"] if s.get("uses") == "./.github/actions/setup-workspace"
+    assert "verify-test" not in jobs
+    plan_outputs = jobs["plan"]["outputs"]
+    assert "test_packages" in plan_outputs
+    assert "core_in_test_packages" in plan_outputs
+    assert "plugin_test_packages" in plan_outputs
+
+    verify_test_core = jobs["verify-test-core"]
+    assert verify_test_core["strategy"]["matrix"]["python-version"] == ["3.12", "3.13", "3.14"]
+    assert verify_test_core["strategy"]["matrix"]["shard"] == ["1", "2", "3", "4"]
+    verify_test_core_setup = next(
+        s for s in verify_test_core["steps"] if s.get("uses") == "./.github/actions/setup-workspace"
     )
-    assert verify_test_setup.get("with", {}).get("extra-groups") == "docs"
-    test_runs = "\n".join(s.get("run", "") for s in verify_test["steps"] if "run" in s)
-    assert "sha256sum --check --strict SHA256SUMS" in test_runs
-    assert "uv pip install --force-reinstall --no-cache --no-deps" in test_runs
-    assert 'python scripts/run_package_tests.py --require-wheels "$PACKAGE"' in test_runs
+    assert verify_test_core_setup.get("with", {}).get("extra-groups") == "docs"
+    core_runs = "\n".join(s.get("run", "") for s in verify_test_core["steps"] if "run" in s)
+    assert "sha256sum --check --strict SHA256SUMS" in core_runs
+    assert "uv pip install --force-reinstall --no-cache --no-deps" in core_runs
+    assert "python scripts/run_package_tests.py --require-wheels core" in core_runs
+    assert '--shard-index "$SHARD_INDEX"' in core_runs
+    assert "--shard-total 4" in core_runs
+    assert "--cov-fail-under 0" in core_runs
+    core_cov_upload = next(
+        s for s in verify_test_core["steps"] if s.get("name") == "Upload Shard Coverage Data"
+    )
+    assert core_cov_upload.get("if") == "matrix.python-version == '3.12'"
+
+    verify_core_cov = jobs["verify-core-coverage"]
+    assert verify_core_cov["needs"] == ["plan", "verify-test-core"]
+    cov_runs = "\n".join(s.get("run", "") for s in verify_core_cov["steps"] if "run" in s)
+    assert "coverage combine" in cov_runs
+    assert "coverage report --fail-under=90" in cov_runs
+
+    verify_test_plugins = jobs["verify-test-plugins"]
+    assert verify_test_plugins["strategy"]["matrix"]["python-version"] == ["3.12", "3.13", "3.14"]
+    assert (
+        verify_test_plugins["strategy"]["matrix"]["package"]
+        == "${{ fromJSON(needs.plan.outputs.plugin_test_packages) }}"
+    )
+    verify_test_plugins_setup = next(
+        s
+        for s in verify_test_plugins["steps"]
+        if s.get("uses") == "./.github/actions/setup-workspace"
+    )
+    assert verify_test_plugins_setup.get("with", {}).get("extra-groups") == "docs"
+    plugin_runs = "\n".join(s.get("run", "") for s in verify_test_plugins["steps"] if "run" in s)
+    assert "sha256sum --check --strict SHA256SUMS" in plugin_runs
+    assert "uv pip install --force-reinstall --no-cache --no-deps" in plugin_runs
+    assert 'python scripts/run_package_tests.py --require-wheels "$PACKAGE"' in plugin_runs
 
     verify_contracts = jobs["verify-contracts"]
     assert verify_contracts["needs"] == ["plan", "build"]
@@ -1159,49 +1212,68 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         "plan",
         "build",
         "verify-quality",
-        "verify-test",
+        "verify-test-core",
+        "verify-core-coverage",
+        "verify-test-plugins",
         "verify-contracts",
         "verify-consumption",
     }
-    gate_script = verify_job["steps"][0]["run"]
-    for needs_payload, expected_rc in (
+    gate_step = verify_job["steps"][0]
+    assert (
+        gate_step["env"]["CORE_IN_TEST_PACKAGES"]
+        == "${{ needs.plan.outputs.core_in_test_packages }}"
+    )
+    assert (
+        gate_step["env"]["PLUGIN_TEST_PACKAGES"] == "${{ needs.plan.outputs.plugin_test_packages }}"
+    )
+    gate_script = gate_step["run"]
+    all_success = {
+        "plan": {"result": "success"},
+        "build": {"result": "success"},
+        "verify-quality": {"result": "success"},
+        "verify-test-core": {"result": "success"},
+        "verify-core-coverage": {"result": "success"},
+        "verify-test-plugins": {"result": "success"},
+        "verify-contracts": {"result": "success"},
+        "verify-consumption": {"result": "success"},
+    }
+    for overrides, core_in, plugin_pkgs, expected_rc in (
+        ({}, "true", '["plugins-tui"]', 0),
         (
-            '{"plan":{"result":"success"},"build":{"result":"success"},'
-            '"verify-quality":{"result":"success"},"verify-test":{"result":"success"},'
-            '"verify-contracts":{"result":"success"},"verify-consumption":{"result":"success"}}',
+            {
+                "verify-test-core": {"result": "skipped"},
+                "verify-core-coverage": {"result": "skipped"},
+            },
+            "false",
+            '["plugins-tui"]',
             0,
         ),
-        (
-            '{"plan":{"result":"success"},"build":{"result":"success"},'
-            '"verify-quality":{"result":"failure"},"verify-test":{"result":"success"},'
-            '"verify-contracts":{"result":"success"},"verify-consumption":{"result":"success"}}',
-            1,
-        ),
-        (
-            '{"plan":{"result":"success"},"build":{"result":"success"},'
-            '"verify-quality":{"result":"success"},"verify-test":{"result":"skipped"},'
-            '"verify-contracts":{"result":"success"},"verify-consumption":{"result":"success"}}',
-            1,
-        ),
-        (
-            '{"plan":{"result":"success"},"build":{"result":"success"},'
-            '"verify-quality":{"result":"success"},"verify-test":{"result":"success"},'
-            '"verify-contracts":{"result":"skipped"},"verify-consumption":{"result":"success"}}',
-            1,
-        ),
-        (
-            '{"plan":{"result":"success"},"build":{"result":"cancelled"}}',
-            1,
-        ),
+        ({"verify-test-plugins": {"result": "skipped"}}, "true", "[]", 0),
+        ({"verify-quality": {"result": "failure"}}, "true", '["plugins-tui"]', 1),
+        ({"verify-test-core": {"result": "skipped"}}, "true", '["plugins-tui"]', 1),
+        ({"verify-core-coverage": {"result": "skipped"}}, "true", '["plugins-tui"]', 1),
+        ({"verify-test-plugins": {"result": "skipped"}}, "true", '["plugins-tui"]', 1),
+        ({"verify-contracts": {"result": "skipped"}}, "true", '["plugins-tui"]', 1),
+        ({"verify-test-core": {"result": "cancelled"}}, "false", '["plugins-tui"]', 1),
+        ({"build": {"result": "cancelled"}}, "true", '["plugins-tui"]', 1),
     ):
+        payload = {**all_success, **overrides}
         res = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", gate_script],
-            env={**os.environ, "NEEDS_JSON": needs_payload},
+            env={
+                **os.environ,
+                "NEEDS_JSON": json.dumps(payload),
+                "CORE_IN_TEST_PACKAGES": core_in,
+                "PLUGIN_TEST_PACKAGES": plugin_pkgs,
+            },
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res.returncode == expected_rc
+        assert res.returncode == expected_rc, (
+            f"Unexpected rc={res.returncode} for overrides={overrides}, "
+            f"core_in={core_in}, plugin_pkgs={plugin_pkgs}: {res.stderr}"
+        )
 
 
 @pytest.mark.skipif(
