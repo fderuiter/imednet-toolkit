@@ -735,9 +735,11 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
         == "needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'"
     )
     docs_job = assurance_wf["jobs"]["docs"]
-    assert (
-        docs_job.get("if")
-        == "needs.plan.outputs.run_docs == 'true' || github.event_name == 'workflow_dispatch'"
+    docs_if = " ".join(str(docs_job.get("if", "")).split())
+    assert docs_if == (
+        "needs.plan.outputs.run_docs == 'true' || "
+        "(github.event_name == 'workflow_dispatch' && "
+        "inputs.capture_assets != true && inputs.run_deep_fuzzing != true)"
     )
     steps = docs_job["steps"]
     run_blocks = [s.get("run", "") for s in steps if "run" in s]
@@ -867,7 +869,11 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     )
     assert any(
         s.get("uses", "").startswith("actions/upload-pages-artifact@")
-        and "workflow_dispatch" in s.get("if", "")
+        and (
+            "github.event_name == 'workflow_dispatch' && "
+            "inputs.capture_assets != true && inputs.run_deep_fuzzing != true"
+        )
+        in " ".join(str(s.get("if", "")).split())
         and s.get("with", {}).get("path") == "docs/_build/html"
         for s in steps
     )
@@ -907,11 +913,44 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     with pytest.raises(AssertionError, match="run_orphaned_check"):
         _assert_all_plan_run_outputs_consumed("main-assurance.yml", mutated)
 
+    concurrency = assurance["concurrency"]
+    assert concurrency["cancel-in-progress"] is False
+    concurrency_group = " ".join(str(concurrency["group"]).split())
+    assert (
+        "github.event_name == 'workflow_dispatch' && "
+        "(inputs.capture_assets == true || inputs.run_deep_fuzzing == true)"
+    ) in concurrency_group
+    assert "'tools'" in concurrency_group
+    assert "'assurance'" in concurrency_group
+
+    expected_assurance_guard = (
+        "github.event_name != 'workflow_dispatch' || "
+        "(inputs.capture_assets != true && inputs.run_deep_fuzzing != true)"
+    )
+    assert " ".join(str(assurance["jobs"]["plan"].get("if", "")).split()) == (
+        expected_assurance_guard
+    )
+    assert " ".join(str(assurance["jobs"]["scorecard"].get("if", "")).split()) == (
+        expected_assurance_guard
+    )
+    build_if = " ".join(str(assurance["jobs"]["build"].get("if", "")).split())
+    assert build_if == (
+        "needs.plan.result == 'success' && "
+        "(needs.plan.outputs.build_matrix != '[]' || github.event_name != 'push')"
+    )
+    assert " ".join(str(assurance["jobs"]["deep-fuzzing"].get("if", "")).split()) == (
+        "github.event_name == 'schedule' || "
+        "(github.event_name == 'workflow_dispatch' && inputs.run_deep_fuzzing == true)"
+    )
+    assert " ".join(str(assurance["jobs"]["capture-assets"].get("if", "")).split()) == (
+        "github.event_name == 'workflow_dispatch' && inputs.capture_assets == true"
+    )
+
     gate = assurance["jobs"]["assurance-gate"]
     assert gate["name"] == "Assurance Gate"
     assert gate["permissions"] == {}
     gate_if = " ".join(str(gate.get("if", "")).split())
-    assert gate_if == "always() && !cancelled()"
+    assert gate_if == f"always() && !cancelled() && ({expected_assurance_guard})"
     gate_needs = set(gate["needs"])
     assert gate_needs == {
         "plan",
@@ -941,8 +980,11 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     assert "!contains(needs.*.result, 'failure')" in cond
     assert "!contains(needs.*.result, 'cancelled')" in cond
     assert "github.ref == 'refs/heads/main'" in cond
-    assert "github.event_name == 'push'" in cond
-    assert "github.event_name == 'workflow_dispatch'" in cond
+    assert (
+        "(github.event_name == 'push' || "
+        "(github.event_name == 'workflow_dispatch' && "
+        "inputs.capture_assets != true && inputs.run_deep_fuzzing != true))"
+    ) in cond
 
 
 def test_ruff_versions_and_metadata_are_consistent():
