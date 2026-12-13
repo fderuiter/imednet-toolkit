@@ -114,6 +114,7 @@ from tenacity import wait_exponential
 from imednet.core.operations.circuit_breaker import CircuitBreaker
 from imednet.core.operations.executor import OperationRetryPolicy
 from imednet.errors import ExportConfigurationError, StandardsValidationError
+from imednet.integrations._export_contracts import validate_async_sdk, validate_sync_sdk
 from imednet.integrations.enrichment import resolve_sink_phi_keys
 from imednet.models.sdtm import (
     _dtc_sort_key,
@@ -151,7 +152,6 @@ from imednet.models.standards import (
 from imednet.utils.async_bridge import (
     SyncToAsyncFacadeAdapter,
     call_async_facade_method,
-    is_async_facade,
     maybe_to_thread,
     run_sync_over_async,
 )
@@ -5829,15 +5829,11 @@ async def async_run_streaming_export(
 
     Commits ledger checkpoints strictly after all batches and ``await sink.flush()`` succeed.
     """
-    if type(sdk).__name__ == "ImednetSDK" or (
-        sdk is not None
-        and not isinstance(sdk, (NonCallableMock, SyncToAsyncFacadeAdapter))
-        and not is_async_facade(sdk)
-    ):
-        raise TypeError(
-            "async_run_streaming_export() requires an AsyncImednetFacade or AsyncImednetSDK; "
-            "use run_streaming_export() for synchronous SDK instances."
-        )
+    validate_async_sdk(
+        sdk,
+        func_name="async_run_streaming_export",
+        sync_counterpart="run_streaming_export",
+    )
 
     opts = _extract_safe_config_options(config)
     use_checkpoint = opts["incremental"] or opts["state_provider"] is not None
@@ -6319,15 +6315,11 @@ def run_streaming_export(
 
     Commits ledger checkpoints only after all batches and ``sink.flush()`` succeed.
     """
-    if type(sdk).__name__ == "AsyncImednetSDK" or (
-        sdk is not None
-        and not isinstance(sdk, (NonCallableMock, SyncToAsyncFacadeAdapter))
-        and is_async_facade(sdk)
-    ):
-        raise TypeError(
-            "run_streaming_export() does not accept AsyncImednetSDK; "
-            "use await async_run_streaming_export(...) instead."
-        )
+    validate_sync_sdk(
+        sdk,
+        func_name="run_streaming_export",
+        async_counterpart="async_run_streaming_export",
+    )
 
     adapted_sdk: Any = SyncToAsyncFacadeAdapter(sdk) if sdk is not None else None
 

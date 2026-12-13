@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import NonCallableMock
 
+from imednet.integrations._export_contracts import validate_async_sdk, validate_sync_sdk
 from imednet.integrations._record_timestamp_bounds import (
     _RECORD_TIMESTAMP_FIELD_CANDIDATES,
     _coerce_record_timestamp_clauses,
@@ -41,7 +42,7 @@ from imednet.integrations.sink_base import (
     iter_batches,
     run_streaming_export,
 )
-from imednet.utils.async_bridge import call_async_facade_method, is_async_facade, maybe_to_thread
+from imednet.utils.async_bridge import call_async_facade_method, maybe_to_thread
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -669,12 +670,7 @@ def export(
             keyword arguments are passed alongside an explicit ``config``.
         ValueError: If the target type is not registered or unsupported.
     """
-    if type(sdk).__name__ == "AsyncImednetSDK" or (
-        not isinstance(sdk, NonCallableMock) and is_async_facade(sdk)
-    ):
-        raise TypeError(
-            "export() does not accept AsyncImednetSDK; use await async_export(...) instead."
-        )
+    validate_sync_sdk(sdk, func_name="export", async_counterpart="async_export")
 
     # 1. Try tabular path
     tabular_func = _registry.get_tabular(target)
@@ -721,13 +717,12 @@ async def async_export(
             keyword arguments are passed alongside an explicit ``config``.
         ValueError: If the target type is not registered or unsupported.
     """
-    if type(sdk).__name__ == "ImednetSDK" or (
-        not isinstance(sdk, NonCallableMock) and not is_async_facade(sdk)
-    ):
-        raise TypeError(
-            "async_export() requires an AsyncImednetFacade or AsyncImednetSDK; "
-            "use export() for synchronous SDK instances."
-        )
+    validate_async_sdk(
+        sdk,
+        func_name="async_export",
+        sync_counterpart="export",
+        allow_none=False,
+    )
 
     # 1. Try native async tabular path
     async_tabular_func = _registry.get_async_tabular(target)

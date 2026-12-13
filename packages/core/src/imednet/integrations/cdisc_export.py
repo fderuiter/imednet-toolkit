@@ -40,6 +40,8 @@ from imednet.datadict.models import DataDictionary
 from imednet.errors import ExportConfigurationError
 from imednet.integrations._export_contracts import (
     filter_records_by_form_whitelist,
+    require_async_sdk,
+    require_sync_sdk,
     resolve_config_manifest_path,
 )
 from imednet.integrations.enrichment import (
@@ -1730,6 +1732,7 @@ def _prepare_dataset_json_export(
     return resolved_cfg, sink
 
 
+@require_sync_sdk
 def export_to_odm(
     sdk: ImednetSDK,
     study_key: str,
@@ -1780,6 +1783,7 @@ def export_to_odm(
     )
 
 
+@require_async_sdk
 async def async_export_to_odm(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
@@ -1830,6 +1834,7 @@ async def async_export_to_odm(
     )
 
 
+@require_sync_sdk
 def export_to_dataset_json(
     sdk: ImednetSDK,
     study_key: str,
@@ -1886,6 +1891,7 @@ def export_to_dataset_json(
     )
 
 
+@require_async_sdk
 async def async_export_to_dataset_json(
     sdk: AsyncImednetSDK | AsyncImednetFacade,
     study_key: str,
