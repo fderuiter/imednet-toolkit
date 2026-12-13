@@ -22,7 +22,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "imednet>=1.0.0,<2.0.0"
+    "imednet>=2.0.0,<3.0.0"
 ]
 
 [project.entry-points."imednet.plugins"]
