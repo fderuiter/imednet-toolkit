@@ -62,7 +62,7 @@ def test_create_or_update_records_wait_for_completion(monkeypatch) -> None:
     sdk.create_record.assert_called_once_with(
         "STUDY", [{"recordId": 1, "data": {"a": 1}}], schema=wf._schema
     )
-    sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
+    sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0)
     assert result.state == "COMPLETED"
 
 
@@ -390,7 +390,7 @@ async def test_async_create_or_update_records_wait_for_completion(monkeypatch) -
     sdk.create_record.assert_called_once_with(
         "STUDY", [{"recordId": 1, "data": {"a": 1}}], schema=wf._schema
     )
-    sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0, resolve_results=True)
+    sdk.poll_job.assert_called_with("STUDY", "1", timeout=5, interval=0)
     assert result.state == "COMPLETED"
 
 

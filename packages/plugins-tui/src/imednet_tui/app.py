@@ -41,6 +41,7 @@ from textual.widgets import (
     TabPane,
 )
 
+from imednet.config import ResultResolutionPolicy, should_resolve_results
 from imednet.spi.cli import mask_cli_models, resolve_cli_sensitivity_registry
 from imednet.spi.constants import DEFAULT_BASE_URL, MAX_PAGE_SIZE
 from imednet.spi.errors import NotFoundError
@@ -2077,6 +2078,21 @@ class JobMonitor(Container):
         with contextlib.suppress(Exception):
             self.app.refresh_bindings()
 
+    def _resolve_sdk_result_policy(self) -> ResultResolutionPolicy:
+        """Return the active ``ResultResolutionPolicy`` from public facade attributes or default."""
+        policy = _get_configured_attr(self.sdk, "result_resolution_policy")
+        if isinstance(policy, ResultResolutionPolicy):
+            return policy
+        cfg = _get_configured_attr(self.sdk, "config")
+        cfg_policy = _get_configured_attr(cfg, "result_resolution_policy")
+        if isinstance(cfg_policy, ResultResolutionPolicy):
+            return cfg_policy
+        return ResultResolutionPolicy.IF_RESULT_URL
+
+    def _should_resolve_job_results(self, resolve_results: bool | None = None) -> bool:
+        """Return whether ``JobMonitor`` should resolve ``resultUrl`` for the active SDK policy."""
+        return should_resolve_results(self._resolve_sdk_result_policy(), resolve_results)
+
     def _resolve_on_demand_strategy(self) -> tuple[str, Callable[..., Any]] | None:
         """Return ``('poll_job', fn)`` or ``('fetch_result', fn)`` from public facade members."""
         poll_job_fn = _get_configured_callable(self.sdk, "poll_job")
@@ -2111,8 +2127,11 @@ class JobMonitor(Container):
         job_id: str,
         *,
         study_key: str | None = None,
+        resolve_results: bool | None = None,
     ) -> bool:
         """Resolve ``resultUrl`` once on demand for a terminal tracked job via the SPI facade."""
+        if not self._should_resolve_job_results(resolve_results):
+            return False
         target_study = study_key if study_key is not None else self.current_study_key
         if not target_study:
             return False
@@ -2141,14 +2160,13 @@ class JobMonitor(Container):
         try:
             async with self.semaphore:
                 if mode == "poll_job":
-                    call_kwargs = _build_supported_kwargs(
-                        fn,
-                        {
-                            "interval": 0.0,
-                            "timeout": 30.0,
-                            "resolve_results": True,
-                        },
-                    )
+                    poll_candidates: dict[str, Any] = {
+                        "interval": 0.0,
+                        "timeout": 30.0,
+                    }
+                    if resolve_results is not None:
+                        poll_candidates["resolve_results"] = resolve_results
+                    call_kwargs = _build_supported_kwargs(fn, poll_candidates)
                     if inspect.iscoroutinefunction(fn):
                         resolved = await fn(target_study, batch_id, **call_kwargs)
                     else:
@@ -2232,6 +2250,8 @@ class JobMonitor(Container):
 
     def _schedule_result_resolution_if_needed(self, job_id: str) -> None:
         """Schedule background on-demand ``resultUrl`` resolution when inspecting ``job_id``."""
+        if not self._should_resolve_job_results():
+            return
         study_key = self.current_study_key
         if not study_key:
             return

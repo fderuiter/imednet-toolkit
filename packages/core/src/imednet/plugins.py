@@ -844,7 +844,7 @@ class SyncRecordUpdateWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once, submit records in bounded chunks, and return a batch summary."""
         ...
@@ -862,7 +862,7 @@ class SyncRecordUpdateWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Submit records for creation or update and return the resulting Job."""
         ...
@@ -885,7 +885,7 @@ class SyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Register a new subject by submitting a single enrollment record."""
         ...
@@ -908,7 +908,7 @@ class SyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Update an existing scheduled record for a subject."""
         ...
@@ -929,7 +929,7 @@ class SyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Create a new unscheduled record for an existing subject."""
         ...
@@ -957,7 +957,7 @@ class SyncRecordUpdateWorkflowProtocol(Protocol):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Update an existing record by recordId, recordOid, visitId, or interval."""
         ...
@@ -980,7 +980,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once, submit records in bounded chunks, and return a batch summary."""
         ...
@@ -998,7 +998,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Submit records for creation or update and return the resulting Job."""
         ...
@@ -1021,7 +1021,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Register a new subject by submitting a single enrollment record."""
         ...
@@ -1044,7 +1044,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Update an existing scheduled record for a subject."""
         ...
@@ -1065,7 +1065,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Create a new unscheduled record for an existing subject."""
         ...
@@ -1093,7 +1093,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously update an existing record by recordId, recordOid, visitId, or interval."""
         ...
@@ -1116,7 +1116,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate once, submit chunks, and return a batch summary."""
         ...
@@ -1137,7 +1137,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously submit records for creation or update and return the Job."""
         ...
@@ -1161,7 +1161,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously register a new subject via the Records API."""
         ...
@@ -1187,7 +1187,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously update an existing scheduled record for a subject."""
         ...
@@ -1211,7 +1211,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously create a new unscheduled record for an existing subject."""
         ...
@@ -1240,7 +1240,7 @@ class AsyncRecordUpdateWorkflowProtocol(Protocol):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously update an existing record by recordId, recordOid, visitId, or interval."""
         ...
@@ -1266,7 +1266,7 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Validate sites and submit subject registrations in bounded chunks."""
         ...
@@ -1287,7 +1287,7 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Register one or more subjects in a study."""
         ...
@@ -1314,7 +1314,7 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`register_subjects_batch`."""
         ...
@@ -1340,7 +1340,7 @@ class SyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`register_subjects`."""
         ...
@@ -1369,7 +1369,7 @@ class AsyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate sites and submit subject registrations in bounded chunks."""
         ...
@@ -1390,7 +1390,7 @@ class AsyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously register one or more subjects in a study."""
         ...
@@ -1416,7 +1416,7 @@ class AsyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`register_subjects_batch`."""
         ...
@@ -1440,7 +1440,7 @@ class AsyncRegisterSubjectsWorkflowProtocol(Protocol):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`register_subjects`."""
         ...

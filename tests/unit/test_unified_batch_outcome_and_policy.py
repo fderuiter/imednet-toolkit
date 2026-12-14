@@ -614,3 +614,158 @@ def test_cli_jobs_wait_real_sdk_policy_modes_json_and_table(
     assert "Date Finished" in captured_no_res.out
     assert "Total Records" not in captured_no_res.out
     assert "Failed Records" not in captured_no_res.out
+
+
+def test_resolve_sdk_result_fetcher_honors_policy_and_overrides() -> None:
+    """resolve_sdk_result_fetcher and resolve_async_sdk_result_fetcher respect SDK policy and overrides."""
+    from unittest.mock import MagicMock
+
+    from imednet.utils.job_poller import (
+        resolve_async_sdk_result_fetcher,
+        resolve_sdk_result_fetcher,
+    )
+
+    sdk_never = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+        result_resolution_policy=ResultResolutionPolicy.NEVER,
+    )
+    sdk_default = ImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+    )
+    try:
+        assert resolve_sdk_result_fetcher(sdk_never) is None
+        assert (
+            resolve_sdk_result_fetcher(sdk_never, resolve_results=True)
+            == sdk_never.jobs.fetch_result
+        )
+        assert resolve_sdk_result_fetcher(sdk_default) == sdk_default.jobs.fetch_result
+        assert resolve_sdk_result_fetcher(sdk_default, resolve_results=False) is None
+    finally:
+        sdk_never.close()
+        sdk_default.close()
+
+    async_never = AsyncImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+        result_resolution_policy=ResultResolutionPolicy.NEVER,
+    )
+    async_default = AsyncImednetSDK(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        base_url="https://mock.imednet.test",
+    )
+    assert resolve_async_sdk_result_fetcher(async_never) is None
+    assert (
+        resolve_async_sdk_result_fetcher(async_never, resolve_results=True)
+        == async_never.jobs.fetch_result
+    )
+    assert resolve_async_sdk_result_fetcher(async_default) == async_default.jobs.fetch_result
+    assert resolve_async_sdk_result_fetcher(async_default, resolve_results=False) is None
+
+    # Mock with explicit NEVER policy returns None without spawning child mocks
+    mock_sdk = MagicMock()
+    mock_sdk.result_resolution_policy = ResultResolutionPolicy.NEVER
+    mock_sdk.jobs.fetch_result = lambda url: url
+    assert resolve_sdk_result_fetcher(mock_sdk) is None
+    assert resolve_sdk_result_fetcher(mock_sdk, resolve_results=True) is mock_sdk.jobs.fetch_result
+
+
+def test_import_records_csv_inherits_never_policy_and_honors_override(tmp_path: Path) -> None:
+    """import_records_csv skips /result under NEVER policy and fetches /result with resolve_results=True."""
+    import respx
+
+    from imednet.utils.pandas import import_records_csv
+
+    csv_file = tmp_path / "records.csv"
+    csv_file.write_text("formKey,subjectKey,V_AGE\nF_DM,SUBJ-01,42\n", encoding="utf-8")
+
+    base_url = "https://mock.imednet.test"
+    result_url = f"{base_url}/api/v1/edc/studies/STUDY1/jobs/BATCH-CSV/result"
+
+    with respx.mock(assert_all_called=False) as router:
+        router.post(f"{base_url}/api/v1/edc/studies/STUDY1/records").mock(
+            return_value=httpx.Response(
+                200,
+                json={"jobId": "JOB-CSV", "batchId": "BATCH-CSV", "state": "QUEUED"},
+            )
+        )
+        router.get(f"{base_url}/api/v1/edc/studies/STUDY1/jobs/BATCH-CSV").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "jobId": "JOB-CSV",
+                    "batchId": "BATCH-CSV",
+                    "state": "COMPLETED",
+                    "progress": 100,
+                    "resultUrl": result_url,
+                },
+            )
+        )
+        result_route = router.get(result_url).mock(
+            return_value=httpx.Response(
+                200,
+                json=[{"recordId": 10, "subjectKey": "SUBJ-01", "status": "COMPLETED"}],
+            )
+        )
+
+        # 1. ResultResolutionPolicy.NEVER -> zero /result requests
+        sdk_never = ImednetSDK(
+            api_key="k",  # pragma: allowlist secret
+            security_key="s",  # pragma: allowlist secret
+            base_url=base_url,
+            result_resolution_policy=ResultResolutionPolicy.NEVER,
+        )
+        try:
+            summary = import_records_csv(
+                sdk_never,
+                "STUDY1",
+                csv_file,
+                skip_validation=True,
+                wait_for_completion=True,
+                interval=0,
+            )
+            assert result_route.call_count == 0
+            assert summary.poll_summary is not None
+            assert summary.poll_summary.results["BATCH-CSV"].results is None
+
+            # 2. Explicit resolve_results=True under NEVER -> fetches /result
+            summary_override = import_records_csv(
+                sdk_never,
+                "STUDY1",
+                csv_file,
+                skip_validation=True,
+                wait_for_completion=True,
+                interval=0,
+                resolve_results=True,
+            )
+            assert result_route.call_count == 1
+            assert summary_override.poll_summary is not None
+            assert summary_override.poll_summary.results["BATCH-CSV"].results is not None
+        finally:
+            sdk_never.close()
+
+        # 3. Default IF_RESULT_URL -> fetches /result
+        sdk_default = ImednetSDK(
+            api_key="k",  # pragma: allowlist secret
+            security_key="s",  # pragma: allowlist secret
+            base_url=base_url,
+        )
+        try:
+            summary_default = import_records_csv(
+                sdk_default,
+                "STUDY1",
+                csv_file,
+                skip_validation=True,
+                wait_for_completion=True,
+                interval=0,
+            )
+            assert result_route.call_count == 2
+            assert summary_default.poll_summary is not None
+            assert summary_default.poll_summary.results["BATCH-CSV"].results is not None
+        finally:
+            sdk_default.close()

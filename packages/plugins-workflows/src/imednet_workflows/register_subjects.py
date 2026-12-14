@@ -108,7 +108,7 @@ class _RegisterSubjectsBase:
         schema: ValidationSchemaProtocol | None,
         options: tuple[bool, int, int, JobProgressHandler | None, bool, bool],
         single_job_method: tuple[str, str] | None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> WorkflowBatchSpec:
         """Validate sites, filter enrolled subjects, and assemble a batch submission spec."""
         wait_for_completion, timeout, poll_interval, on_progress, dry_run, collect_errors = options
@@ -154,7 +154,7 @@ class _RegisterSubjectsBase:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Canonical asynchronous subject registration pipeline."""
@@ -227,7 +227,7 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate sites, filter enrolled subjects, and submit in bounded chunks."""
@@ -267,7 +267,7 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously register a single-chunk batch of subjects and return its Job."""
         pair = ("register_subjects", "register_subjects_batch")
@@ -281,8 +281,8 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         summary = await self.register_subjects_batch(
             study_key,
             subjects,
@@ -316,7 +316,7 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`register_subjects_batch`."""
@@ -331,8 +331,8 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
             "collect_errors": collect_errors,
             "_single_job_method": _single_job_method,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         return await self.register_subjects_batch(
             study_key,
             subjects,
@@ -363,7 +363,7 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`register_subjects`."""
         pair = ("async_register_subjects", "async_register_subjects_batch")
@@ -377,8 +377,8 @@ class AsyncRegisterSubjectsWorkflow(_RegisterSubjectsBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         if "async_register_subjects_batch" in vars(self):
             summary = await self.async_register_subjects_batch(
                 study_key,
@@ -455,7 +455,7 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Validate sites once, optionally filter enrolled subjects, and submit in bounded chunks."""
@@ -499,7 +499,7 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Register a single-chunk batch of subjects synchronously and return its Job."""
         self._ensure_sync_mode("register_subjects", "register_subjects")
@@ -514,8 +514,8 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         summary = self.register_subjects_batch(
             study_key,
             subjects,
@@ -551,7 +551,7 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated asynchronous alias for subject batch registration."""
@@ -598,7 +598,7 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated asynchronous alias for single-chunk subject registration."""
         pair = ("async_register_subjects", "async_register_subjects_batch")
@@ -612,8 +612,8 @@ class RegisterSubjectsWorkflow(_RegisterSubjectsBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         if "async_register_subjects_batch" in vars(self):
             summary = await self.async_register_subjects_batch(
                 study_key,
