@@ -629,26 +629,20 @@ class _TabularBatchContext:
         cached = self._label_sens_cache.get(cache_key)
         if cached is not None:
             return cached
-        if global_sensitivity_registry.is_exempt(key):
-            self._label_sens_cache[cache_key] = False
-            return False
-        label = label_idx.resolve_label(key, form_id=fid, form_key=fk)
-        if not label:
-            self._label_sens_cache[cache_key] = False
-            return False
-        is_sens = global_sensitivity_registry.is_sensitive(label)
-        if not is_sens and active_pipeline is not None:
-            collapsed_phi = self._collapsed_phi_cache.get(pipe_id)
-            if collapsed_phi is None:
+        collapsed_phi: frozenset[str] = frozenset()
+        if active_pipeline is not None:
+            cached_collapsed = self._collapsed_phi_cache.get(pipe_id)
+            if cached_collapsed is None:
                 raw_phi_keys = getattr(active_pipeline, "phi_keys", None) or ()
-                collapsed_phi = frozenset(_collapse_alnum_key(pk) for pk in raw_phi_keys if pk)
-                self._collapsed_phi_cache[pipe_id] = collapsed_phi
-            if (
-                collapsed_phi
-                and not global_sensitivity_registry.is_exempt(label)
-                and _collapse_alnum_key(label) in collapsed_phi
-            ):
-                is_sens = True
+                cached_collapsed = frozenset(_collapse_alnum_key(pk) for pk in raw_phi_keys if pk)
+                self._collapsed_phi_cache[pipe_id] = cached_collapsed
+            collapsed_phi = cached_collapsed
+        is_sens = label_idx.is_key_sensitive(
+            key,
+            form_id=fid,
+            form_key=fk,
+            collapsed_phi_keys=collapsed_phi,
+        )
         self._label_sens_cache[cache_key] = is_sens
         return is_sens
 
@@ -1352,20 +1346,17 @@ class CentralizedMapper:
         if not label_idx or not data:
             return data
         rec_fid, rec_fk = extract_record_form_ref(record)
-        collapsed_phi = {_collapse_alnum_key(pk) for pk in phi_keys if pk}
+        collapsed_phi = frozenset(_collapse_alnum_key(pk) for pk in phi_keys if pk)
         masked_copy: dict[str, Any] | None = None
         for key, value in data.items():
-            if value == _MASKED_VALUE or global_sensitivity_registry.is_exempt(key):
+            if value == _MASKED_VALUE:
                 continue
-            label = label_idx.resolve_label(key, form_id=rec_fid, form_key=rec_fk)
-            if not label:
-                continue
-            is_sens = global_sensitivity_registry.is_sensitive(label) or (
-                bool(collapsed_phi)
-                and not global_sensitivity_registry.is_exempt(label)
-                and _collapse_alnum_key(label) in collapsed_phi
-            )
-            if is_sens:
+            if label_idx.is_key_sensitive(
+                key,
+                form_id=rec_fid,
+                form_key=rec_fk,
+                collapsed_phi_keys=collapsed_phi,
+            ):
                 if masked_copy is None:
                     masked_copy = dict(data)
                 masked_copy[key] = _MASKED_VALUE

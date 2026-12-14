@@ -2304,6 +2304,27 @@ class VariableLabelIndex:
             return self.global_labels_lower.get(key.lower())
         return None
 
+    def is_key_sensitive(
+        self,
+        key: str,
+        *,
+        form_id: int | None = None,
+        form_key: str | None = None,
+        phi_keys: Iterable[str] | None = None,
+        collapsed_phi_keys: frozenset[str] | set[str] | None = None,
+        registry: SensitivityRegistry | None = None,
+    ) -> bool:
+        """Return True when *key* or its resolved label indicates PHI."""
+        return is_variable_key_sensitive(
+            key,
+            variable_label_index=self,
+            form_id=form_id,
+            form_key=form_key,
+            phi_keys=phi_keys,
+            collapsed_phi_keys=collapsed_phi_keys,
+            registry=registry,
+        )
+
     def with_updates(
         self,
         *,
@@ -2341,6 +2362,60 @@ class VariableLabelIndex:
             variable_labels=merged_global,
             variable_labels_by_form=merged_by_form,
         )
+
+
+def is_variable_key_sensitive(
+    key: str,
+    *,
+    label: str | None = None,
+    variable_label_index: VariableLabelIndex | None = None,
+    form_id: int | None = None,
+    form_key: str | None = None,
+    phi_keys: Iterable[str] | None = None,
+    collapsed_phi_keys: frozenset[str] | set[str] | None = None,
+    registry: SensitivityRegistry | None = None,
+) -> bool:
+    """Return True when a variable *key* or its resolved label indicates PHI.
+
+    Evaluates ``registry`` (defaulting to ``global_sensitivity_registry``)
+    exemptions first, then raw variable key sensitivity (registry and custom
+    ``phi_keys`` / ``collapsed_phi_keys``), and finally form-scoped or
+    study-wide variable label sensitivity.
+    """
+    if not key:
+        return False
+    active_registry = global_sensitivity_registry if registry is None else registry
+    if active_registry.is_exempt(key):
+        return False
+
+    resolved_collapsed: frozenset[str] | set[str]
+    if collapsed_phi_keys is not None:
+        resolved_collapsed = collapsed_phi_keys
+    elif phi_keys:
+        resolved_collapsed = frozenset(_collapse_alnum_key(pk) for pk in phi_keys if pk)
+    else:
+        resolved_collapsed = frozenset()
+
+    if active_registry.is_sensitive(key):
+        return True
+    if resolved_collapsed and _collapse_alnum_key(key) in resolved_collapsed:
+        return True
+
+    resolved_label: str | None = label
+    if resolved_label is None and variable_label_index is not None:
+        resolved_label = variable_label_index.resolve_label(
+            key,
+            form_id=form_id,
+            form_key=form_key,
+        )
+    if not resolved_label:
+        return False
+    stripped_label = resolved_label.strip()
+    if not stripped_label or active_registry.is_exempt(stripped_label):
+        return False
+    if active_registry.is_sensitive(stripped_label):
+        return True
+    return bool(resolved_collapsed and _collapse_alnum_key(stripped_label) in resolved_collapsed)
 
 
 def _resolve_variable_label_index(
@@ -4073,6 +4148,7 @@ __all__ = [
     "format_nested_variable_name",
     "format_variable_name",
     "get_sdtm_domain_variables",
+    "is_variable_key_sensitive",
     "iter_subject_ordered_sdtm_records",
     "merge_form_ids_into_record_filter",
     "normalize_naming_convention",

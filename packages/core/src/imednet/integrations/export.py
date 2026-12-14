@@ -106,9 +106,11 @@ from imednet.integrations.sink_base import (
 )
 from imednet.models.sdtm import (
     VariableLabelIndex,
+    _collapse_alnum_key,
     _get_case_insensitive_sdtm_value,
     format_iso8601_dtc,
     format_nested_variable_name,
+    is_variable_key_sensitive,
     normalize_sdtm_dataframe_columns,
     prefix_colliding_variable_name,
 )
@@ -10126,6 +10128,16 @@ def _resolve_long_sql_column_names(
     )
 
 
+def _resolve_explicit_variable_label_index(config: Any) -> VariableLabelIndex | None:
+    """Return a pre-supplied :class:`VariableLabelIndex` from ``config.extra`` if present."""
+    extra = getattr(config, "extra", None)
+    if isinstance(extra, Mapping):
+        candidate = extra.get("variable_label_index")
+        if isinstance(candidate, VariableLabelIndex):
+            return candidate
+    return None
+
+
 def _unpack_long_sql_rows(
     records: Iterable[Any],
     *,
@@ -10136,6 +10148,7 @@ def _unpack_long_sql_rows(
     sdtm_domain: str | None = None,
     variable_whitelist: Sequence[str] | set[str] | None = None,
     form_whitelist: Sequence[int] | set[int] | None = None,
+    variable_label_index: VariableLabelIndex | None = None,
 ) -> list[dict[str, Any]]:
     """Unpack ``Record`` envelopes into normalized long-format variable rows with PHI masking."""
     canonical_conv = normalize_naming_convention(naming_convention)
@@ -10149,11 +10162,15 @@ def _unpack_long_sql_rows(
     ):
         return []
 
+    collapsed_phi = (
+        frozenset(_collapse_alnum_key(pk) for pk in phi_keys if pk) if phi_keys else frozenset()
+    )
     long_rows: list[dict[str, Any]] = []
     for rec in records:
         if allowed_forms is not None and not record_matches_form_whitelist(rec, allowed_forms):
             continue
         rec_id = extract_record_id(rec)
+        rec_form_id, rec_form_key = extract_record_form_ref(rec)
         if isinstance(rec, Mapping):
             form_id = rec.get("form_id") if "form_id" in rec else rec.get("formId")
             timestamp = (
@@ -10188,8 +10205,12 @@ def _unpack_long_sql_rows(
                 continue
             if not mask_phi:
                 masked_value = value
-            elif global_sensitivity_registry.is_sensitive(name) or _is_custom_phi_key(
-                name, phi_keys
+            elif is_variable_key_sensitive(
+                name,
+                variable_label_index=variable_label_index,
+                form_id=rec_form_id,
+                form_key=rec_form_key,
+                collapsed_phi_keys=collapsed_phi,
             ):
                 masked_value = MASKED_SENTINEL
             else:
@@ -10223,6 +10244,7 @@ class _LongSQLSink(ExportSink):
         pipeline: EnrichmentPipeline | None,
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
+        variable_label_index: VariableLabelIndex | None = None,
     ) -> None:
         super().__init__(config)
         self.table = table
@@ -10240,6 +10262,11 @@ class _LongSQLSink(ExportSink):
         )
         self._form_whitelist = (
             form_whitelist if form_whitelist is not None else config.form_whitelist
+        )
+        self._variable_label_index: VariableLabelIndex | None = (
+            variable_label_index
+            if variable_label_index is not None
+            else _resolve_explicit_variable_label_index(config)
         )
         self._is_incremental_sync = _is_incremental_config(config)
         self._is_first_write = True
@@ -10306,6 +10333,7 @@ class _LongSQLSink(ExportSink):
             sdtm_domain=self._cfg.sdtm_domain,
             variable_whitelist=self._variable_whitelist,
             form_whitelist=self._form_whitelist,
+            variable_label_index=self._variable_label_index,
         )
 
         def execute_export() -> int:
@@ -10415,6 +10443,16 @@ def export_to_long_sql(
             config=config,
             phi_keys=getattr(pipeline, "phi_keys", None),
         )
+        variable_label_index: VariableLabelIndex | None = None
+        if config.mask_phi and not config.as_sdtm:
+            variable_label_index = _resolve_explicit_variable_label_index(config)
+            if variable_label_index is None:
+                variable_label_index = _try_build_sdtm_variable_label_index(
+                    sdk,
+                    study_key,
+                    (),
+                    form_whitelist=config.form_whitelist,
+                )
 
     if _uses_mock_fetch_records(mapper) and not _config_has_streaming_options(config):
         try:
@@ -10432,6 +10470,7 @@ def export_to_long_sql(
                 sdtm_domain=config.sdtm_domain,
                 variable_whitelist=config.variable_whitelist,
                 form_whitelist=config.form_whitelist,
+                variable_label_index=variable_label_index,
             )
             first = True
             for start in range(0, len(long_rows), max(1, chunk_size)):
@@ -10478,6 +10517,15 @@ def export_to_long_sql(
         )
         return
 
+    if variable_label_index is not None and _resolve_explicit_variable_label_index(config) is None:
+        config = replace(
+            config,
+            extra={
+                **(config.extra if isinstance(config.extra, Mapping) else {}),
+                "variable_label_index": variable_label_index,
+            },
+        )
+
     records_source = _make_mapper_records_source(sdk, study_key, mapper, config)
 
     long_sink = _LongSQLSink(
@@ -10488,6 +10536,7 @@ def export_to_long_sql(
         pipeline=pipeline,
         variable_whitelist=config.variable_whitelist,
         form_whitelist=config.form_whitelist,
+        variable_label_index=variable_label_index,
     )
     run_streaming_export(
         sdk,
@@ -10551,6 +10600,25 @@ async def async_export_to_long_sql(
         )
         return
 
+    variable_label_index: VariableLabelIndex | None = None
+    if config.mask_phi:
+        variable_label_index = _resolve_explicit_variable_label_index(config)
+        if variable_label_index is None:
+            variable_label_index = await _async_try_build_sdtm_variable_label_index(
+                sdk,
+                study_key,
+                (),
+                form_whitelist=config.form_whitelist,
+            )
+            if variable_label_index is not None:
+                config = replace(
+                    config,
+                    extra={
+                        **(config.extra if isinstance(config.extra, Mapping) else {}),
+                        "variable_label_index": variable_label_index,
+                    },
+                )
+
     records_source = _make_async_records_source(sdk, study_key, config)
     long_sink = _LongSQLSink(
         table_name,
@@ -10560,6 +10628,7 @@ async def async_export_to_long_sql(
         pipeline=pipeline,
         variable_whitelist=config.variable_whitelist,
         form_whitelist=config.form_whitelist,
+        variable_label_index=variable_label_index,
     )
     await async_run_streaming_export(
         sdk,
