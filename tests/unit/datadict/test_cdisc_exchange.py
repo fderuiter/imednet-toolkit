@@ -1028,6 +1028,12 @@ def test_cdisc_builder_edge_cases_coercions_and_validators(tmp_path: Path) -> No
         include_deleted=True,
         mask_phi=False,
     )
+    assert edge_archive.file_type == "Transactional"
+    subj1 = next(s for s in edge_archive.clinical_data[0].subjects if s.subject_key == "SUBJ-1")
+    subj1_forms = [f for se in subj1.study_events for f in se.forms]
+    assert len(subj1_forms) == 1
+    assert subj1_forms[0].form_oid == "NEW_FORM"
+    assert subj1_forms[0].item_groups[0].transaction_type == "Remove"
     xml_bytes = to_odm_xml(edge_archive).encode("utf-8")
     assert validate_odm_xml(xml_bytes) == []
 
@@ -4204,3 +4210,74 @@ def test_odm_xml_reemit_and_merge_mask_multi_comment_sensitive_pools_without_seq
     assert validate_odm_xml(ref_xml) == []
     assert "John Doe" not in ref_xml
     assert "Routine protocol check passed" in ref_xml
+
+
+def test_build_odm_archive_file_type_resolution_and_snapshot_conflict() -> None:
+    """build_odm_archive resolves file_type from include_deleted and rejects Snapshot conflicts."""
+    active_record = {
+        "recordId": 1,
+        "subjectKey": "SUBJ-1",
+        "formKey": "DM",
+        "visitId": 10,
+        "deleted": False,
+        "recordData": {"AGE": 42},
+    }
+    deleted_record = {
+        "recordId": 2,
+        "subjectKey": "SUBJ-2",
+        "formKey": "DM",
+        "visitId": 10,
+        "deleted": True,
+        "recordData": {"AGE": 55},
+    }
+
+    # 1. Default Snapshot exclusion (include_deleted=False, file_type=None)
+    default_snapshot = build_odm_archive(
+        "FT_STUDY",
+        records=[active_record, deleted_record],
+        mask_phi=False,
+    )
+    assert default_snapshot.file_type == "Snapshot"
+    snapshot_subjects = {s.subject_key: s for s in default_snapshot.clinical_data[0].subjects}
+    assert set(snapshot_subjects.keys()) == {"SUBJ-1"}
+    assert validate_odm_xml(to_odm_xml(default_snapshot)) == []
+
+    # 2. Implicit Transactional promotion (include_deleted=True, file_type=None)
+    implicit_tx = build_odm_archive(
+        "FT_STUDY",
+        records=[active_record, deleted_record],
+        include_deleted=True,
+        mask_phi=False,
+    )
+    assert implicit_tx.file_type == "Transactional"
+    tx_subjects = {s.subject_key: s for s in implicit_tx.clinical_data[0].subjects}
+    assert set(tx_subjects.keys()) == {"SUBJ-1", "SUBJ-2"}
+    subj1_ig = tx_subjects["SUBJ-1"].study_events[0].forms[0].item_groups[0]
+    subj2_ig = tx_subjects["SUBJ-2"].study_events[0].forms[0].item_groups[0]
+    assert subj1_ig.transaction_type is None
+    assert subj2_ig.transaction_type == "Remove"
+    assert validate_odm_xml(to_odm_xml(implicit_tx)) == []
+
+    # 3. Explicit file_type="Transactional" with include_deleted=False excludes deleted records
+    explicit_tx_no_del = build_odm_archive(
+        "FT_STUDY",
+        records=[active_record, deleted_record],
+        file_type="Transactional",
+        include_deleted=False,
+        mask_phi=False,
+    )
+    assert explicit_tx_no_del.file_type == "Transactional"
+    tx_no_del_subjects = {s.subject_key: s for s in explicit_tx_no_del.clinical_data[0].subjects}
+    assert set(tx_no_del_subjects.keys()) == {"SUBJ-1"}
+    assert validate_odm_xml(to_odm_xml(explicit_tx_no_del)) == []
+
+    # 4. ValueError on file_type="Snapshot" with include_deleted=True across record inputs
+    for case_records in ([active_record, deleted_record], [active_record], []):
+        with pytest.raises(ValueError, match="Snapshot"):
+            build_odm_archive(
+                "FT_STUDY",
+                records=case_records,
+                file_type="Snapshot",
+                include_deleted=True,
+                mask_phi=False,
+            )
