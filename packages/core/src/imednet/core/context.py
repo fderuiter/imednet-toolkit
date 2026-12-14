@@ -362,8 +362,6 @@ def resolve_study_key(
 
     if isinstance(study_key, (list, tuple, set, frozenset)):
         if validate:
-            if not study_key:
-                validate_path_segment("", name="study_key")
             for item in study_key:
                 validate_path_segment(item, name="study_key")
         return None

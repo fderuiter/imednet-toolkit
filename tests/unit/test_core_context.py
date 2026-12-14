@@ -70,10 +70,10 @@ def test_resolve_study_key_exempts_non_study_scoped_endpoints() -> None:
         assert resolve_study_key(None, requires_study_key=False) is None
         assert resolve_study_key("EXPLICIT", requires_study_key=False) == "EXPLICIT"
         assert resolve_study_key(["S1", "S2"], requires_study_key=False) is None
-        with pytest.raises(PathTraversalValidationError):
-            resolve_study_key([], requires_study_key=False)
-        with pytest.raises(PathTraversalValidationError):
-            resolve_study_key(["S1", "../bad"], requires_study_key=False)
+        assert resolve_study_key([], requires_study_key=False) is None
+        for invalid in ("", "   ", [""], ["S1", "../bad"]):
+            with pytest.raises(PathTraversalValidationError):
+                resolve_study_key(invalid, requires_study_key=False)
 
 
 def test_require_bound_argument() -> None:
