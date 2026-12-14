@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       packages:
-        description: "Optional comma-separated workspace package directories to release on main (e.g., plugins-tui or core,plugins-sinks); leave empty for all five"
+        description: "Optional comma-separated workspace package directories to release on main (e.g., plugins-tui or core,plugins-sinks); leave empty for all configured packages"
         required: false
         type: string
         default: ""
@@ -42,12 +42,7 @@ jobs:
         (
           github.event_name == 'workflow_dispatch' && (
             github.ref == 'refs/heads/main' ||
-            startsWith(github.ref, 'refs/tags/imednet-v') ||
-            startsWith(github.ref, 'refs/tags/imednet-workflows-v') ||
-            startsWith(github.ref, 'refs/tags/apache-airflow-providers-imednet-v') ||
-            startsWith(github.ref, 'refs/tags/imednet-plugins-sinks-v') ||
-            startsWith(github.ref, 'refs/tags/imednet-tui-v') ||
-            startsWith(github.ref, 'refs/tags/v')
+            startsWith(github.ref, 'refs/tags/')
           )
         )
       )
@@ -78,73 +73,13 @@ jobs:
           DISPATCH_PACKAGES: ${{ inputs.packages }}
           PATHS_RELEASED: ${{ inputs.paths_released }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            echo "Processing tag release: $TAG"
-            case "$TAG" in
-              imednet-v*)
-                PACKAGES='["core"]'
-                ;;
-              imednet-workflows-v*)
-                PACKAGES='["plugins-workflows"]'
-                ;;
-              apache-airflow-providers-imednet-v*)
-                PACKAGES='["providers-airflow"]'
-                ;;
-              imednet-plugins-sinks-v*)
-                PACKAGES='["plugins-sinks"]'
-                ;;
-              imednet-tui-v*)
-                PACKAGES='["plugins-tui"]'
-                ;;
-              *)
-                PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
-                ;;
-            esac
-          elif [[ "${GITHUB_REF}" == "refs/heads/main" && (
+          if [[ "$GITHUB_REF" == "refs/heads/main" && (
             "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" || -n "${PATHS_RELEASED:-}"
           ) ]]; then
-            echo "Processing release-please workflow_call paths_released"
             PACKAGES=$(python3 scripts/release_plan.py --paths-released "${PATHS_RELEASED:-}")
-          elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
-            PACKAGES=$(python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          all_packages = [
-              "core",
-              "plugins-workflows",
-              "providers-airflow",
-              "plugins-sinks",
-              "plugins-tui",
-          ]
-          valid_packages = set(all_packages)
-          raw = os.environ.get("DISPATCH_PACKAGES", "").strip()
-          if not raw:
-              print(json.dumps(all_packages))
-              sys.exit(0)
-
-          selected: list[str] = []
-          seen: set[str] = set()
-          for part in raw.split(","):
-              pkg = part.strip()
-              if not pkg or pkg not in valid_packages:
-                  print(
-                      f"Invalid package in workflow_dispatch packages input: {part!r}. "
-                      f"Expected comma-separated values from: {', '.join(all_packages)}",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              if pkg not in seen:
-                  seen.add(pkg)
-                  selected.append(pkg)
-
-          print(json.dumps(selected))
-          PY
-            )
           else
-            PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
+            PACKAGES=$(python3 scripts/release_plan.py --dispatch-ref "$GITHUB_REF" \
+              --dispatch-packages="${DISPATCH_PACKAGES:-}")
           fi
 
           TEST_PACKAGES=$(python3 scripts/ci_plan.py --release-test-packages "$PACKAGES")
@@ -289,14 +224,11 @@ jobs:
             exit 1
           fi
           for pkg in "${RELEASE_PACKAGES[@]}"; do
-            case "$pkg" in
-              core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
-              *)
-                echo "Unexpected release package: $pkg" >&2
-                exit 1
-                ;;
-            esac
-            release_tag=$(python3 - "$pkg" <<'PY'
+            if [[ ! "$pkg" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ || ! -f "packages/$pkg/pyproject.toml" ]]; then
+              echo "Unexpected release package: $pkg" >&2
+              exit 1
+            fi
+                        release_tag=$(python3 - "$pkg" <<'PY'
           import sys, tomllib
           from pathlib import Path
           pkg = sys.argv[1]
@@ -349,14 +281,11 @@ jobs:
         env:
           PACKAGE: ${{ matrix.package }}
         run: |
-          case "$PACKAGE" in
-            core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
-            *)
-              echo "Unexpected release package: $PACKAGE" >&2
-              exit 1
-              ;;
-          esac
-          cd "packages/$PACKAGE"
+          if [[ ! "$PACKAGE" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ || ! -f "packages/$PACKAGE/pyproject.toml" ]]; then
+            echo "Unexpected release package: $PACKAGE" >&2
+            exit 1
+          fi
+                    cd "packages/$PACKAGE"
           uv build --no-create-gitignore --build-constraints ../../build-constraints.txt --out-dir dist
           rm -f dist/.gitignore
           shopt -s nullglob
@@ -847,6 +776,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
+          import re
           import sys
           import tomllib
           import urllib.error
@@ -855,18 +785,11 @@ jobs:
           from pathlib import Path
 
           pkg = os.environ["PACKAGE"]
-          valid_packages = {
-              "core",
-              "plugins-workflows",
-              "providers-airflow",
-              "plugins-sinks",
-              "plugins-tui",
-          }
-          if pkg not in valid_packages:
+          pyproject = Path("packages", pkg, "pyproject.toml")
+          if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", pkg) or not pyproject.is_file():
               print(f"Unexpected release package: {pkg}", file=sys.stderr)
               sys.exit(1)
 
-          pyproject = Path("packages", pkg, "pyproject.toml")
           data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
           name = data["project"]["name"]
           version = data["project"]["version"]
@@ -975,14 +898,11 @@ jobs:
             exit 1
           fi
           for pkg in "${RELEASE_PACKAGES[@]}"; do
-            case "$pkg" in
-              core|plugins-workflows|providers-airflow|plugins-sinks|plugins-tui) ;;
-              *)
-                echo "Unexpected release package: $pkg" >&2
-                exit 1
-                ;;
-            esac
-            sum_file="checksums/checksums-$pkg/SHA256SUMS"
+            if [[ ! "$pkg" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ || ! -f "packages/$pkg/pyproject.toml" ]]; then
+              echo "Unexpected release package: $pkg" >&2
+              exit 1
+            fi
+                        sum_file="checksums/checksums-$pkg/SHA256SUMS"
             if [[ ! -s "$sum_file" ]]; then
               echo "Skipping $pkg: no checksum artifact was uploaded (already published or publish failed)."
               continue
