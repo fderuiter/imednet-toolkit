@@ -1,6 +1,7 @@
 """Supported core capabilities for external export sink implementations."""
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from imednet.integrations.enrichment import (
@@ -111,6 +112,7 @@ __all__ = [
     "filter_forms_by_sdtm_domain",
     "format_nested_variable_name",
     "format_variable_name",
+    "get_or_build_sink_mapper",
     "get_or_create_sdtm_lineage_session",
     "get_sdtm_domain_variables",
     "get_state_provider",
@@ -199,6 +201,96 @@ def build_sink_mapper(
     custom_pipeline = extra_dict.get("enrichment_pipeline")
     if custom_pipeline is not None and hasattr(custom_pipeline, "process"):
         mapper.register_pipeline(config.study_key, custom_pipeline)
+    return mapper
+
+
+def get_or_build_sink_mapper(
+    sink: Any,
+    config: SinkConfig,
+    *,
+    mode: str = "document",
+    post_processor: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    seq_overrides: dict[str, int] | None = None,
+    domain_seq_counters: dict[str, dict[str, int]] | None = None,
+    mask_phi: bool | None = None,
+    mapper_builder: Callable[..., CentralizedMapper] = build_sink_mapper,
+) -> CentralizedMapper:
+    """Return a reusable sink-scoped mapper synchronized for the active sink batch."""
+    form_domain_map_ref = getattr(sink, "_form_domain_map_ref", None)
+    if isinstance(form_domain_map_ref, dict):
+        form_domain_map_ref.clear()
+        active_map = getattr(sink, "_active_form_domain_map", None)
+        if isinstance(active_map, Mapping):
+            form_domain_map_ref.update(active_map)
+    if seq_overrides is not None and getattr(sink, "_seq_overrides_ref", None) is not seq_overrides:
+        sink._seq_overrides_ref = seq_overrides
+    lineage_out_ref = getattr(sink, "_lineage_out_ref", None)
+    if isinstance(lineage_out_ref, dict):
+        lineage_out_ref.clear()
+
+    effective_as_sdtm = resolve_effective_as_sdtm(config)
+    sdtm_domain = getattr(config, "sdtm_domain", None)
+    live_domain_counters = (
+        domain_seq_counters
+        if domain_seq_counters is not None
+        else getattr(sink, "_domain_seq_counters", None)
+    )
+    sink_seq_counters = getattr(sink, "_seq_counters", None)
+    live_seq_counters = (
+        sink_seq_counters if (not effective_as_sdtm or sdtm_domain is not None) else None
+    )
+
+    effective_mask_phi = bool(getattr(config, "mask_phi", True) if mask_phi is None else mask_phi)
+    extra = getattr(config, "extra", None)
+    extra_dict = extra if isinstance(extra, dict) else {}
+    explicit_label_index = extra_dict.get("variable_label_index")
+    active_label_index = getattr(sink, "_active_variable_label_index", None)
+    resolved_label_index = (
+        explicit_label_index if explicit_label_index is not None else active_label_index
+    )
+
+    key = (
+        mode,
+        effective_mask_phi,
+        effective_as_sdtm,
+        sdtm_domain,
+        getattr(config, "naming_convention", None),
+        should_preserve_sdtm_record_id(config),
+        id(extra_dict.get("study_config")),
+        id(extra_dict.get("enrichment_pipeline")),
+        id(resolved_label_index),
+    )
+    cached_mapper: CentralizedMapper | None = getattr(sink, "_mapper", None)
+    cached_key = getattr(sink, "_mapper_key", None)
+    if cached_mapper is None or cached_key != key:
+        mapper_cfg = (
+            replace(config, mask_phi=effective_mask_phi)
+            if isinstance(config, SinkConfig) and config.mask_phi != effective_mask_phi
+            else config
+        )
+        mapper = mapper_builder(
+            mapper_cfg,
+            mode=mode,
+            post_processor=post_processor,
+            seq_counters=live_seq_counters,
+            domain_seq_counters=live_domain_counters if effective_as_sdtm else None,
+            form_domain_map=form_domain_map_ref,
+            seq_overrides=seq_overrides if effective_as_sdtm else None,
+            lineage_out=lineage_out_ref if effective_as_sdtm else None,
+            record_seqs=getattr(sink, "_record_seqs", None),
+            variable_label_index=resolved_label_index,
+        )
+        sink._mapper = mapper
+        sink._mapper_key = key
+    else:
+        mapper = cached_mapper
+        mapper.post_processor = post_processor
+        if effective_as_sdtm:
+            mapper.bind_sdtm_lineage(
+                domain_seq_counters=live_domain_counters,
+                seq_overrides=seq_overrides,
+                seq_counters=live_seq_counters,
+            )
     return mapper
 
 

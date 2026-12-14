@@ -111,6 +111,7 @@ from imednet.spi.sinks import (
     extract_record_form_ref,
     extract_record_id,
     extract_sdtm_composite_key,
+    get_or_build_sink_mapper,
     get_or_create_sdtm_lineage_session,
     rehydrate_sdtm_lineage,
     require_optional_dep,
@@ -417,54 +418,15 @@ class _MongoDbSinkCoreMixin:
         domain_seq_counters: dict[str, dict[str, int]] | None = None,
     ) -> CentralizedMapper:
         """Return a reusable sink-scoped mapper synchronized for the active MongoDB batch."""
-        doc_cfg = self.config
-        self._form_domain_map_ref.clear()
-        active_map = getattr(self, "_active_form_domain_map", None)
-        if isinstance(active_map, Mapping):
-            self._form_domain_map_ref.update(active_map)
-        if seq_overrides is not None and self._seq_overrides_ref is not seq_overrides:
-            self._seq_overrides_ref = seq_overrides
-        self._lineage_out_ref.clear()
-
-        live_domain_counters = (
-            domain_seq_counters if domain_seq_counters is not None else self._domain_seq_counters
+        return get_or_build_sink_mapper(
+            self,
+            self.config,
+            mode="document",
+            post_processor=post_proc,
+            seq_overrides=seq_overrides,
+            domain_seq_counters=domain_seq_counters,
+            mapper_builder=build_sink_mapper,
         )
-        live_seq_counters = (
-            self._seq_counters if (not doc_cfg.as_sdtm or doc_cfg.sdtm_domain is not None) else None
-        )
-
-        extra = doc_cfg.extra if isinstance(doc_cfg.extra, dict) else {}
-        key = (
-            bool(doc_cfg.mask_phi),
-            bool(doc_cfg.as_sdtm),
-            doc_cfg.sdtm_domain,
-            doc_cfg.naming_convention,
-            should_preserve_sdtm_record_id(doc_cfg),
-            id(extra.get("study_config")),
-            id(extra.get("enrichment_pipeline")),
-        )
-        if self._mapper is None or self._mapper_key != key:
-            self._mapper = build_sink_mapper(
-                doc_cfg,
-                mode="document",
-                post_processor=post_proc,
-                seq_counters=live_seq_counters,
-                domain_seq_counters=live_domain_counters if doc_cfg.as_sdtm else None,
-                form_domain_map=self._form_domain_map_ref,
-                seq_overrides=seq_overrides if doc_cfg.as_sdtm else None,
-                lineage_out=self._lineage_out_ref if doc_cfg.as_sdtm else None,
-                record_seqs=self._record_seqs,
-            )
-            self._mapper_key = key
-        else:
-            self._mapper.post_processor = post_proc
-            if doc_cfg.as_sdtm:
-                self._mapper.bind_sdtm_lineage(
-                    domain_seq_counters=live_domain_counters,
-                    seq_overrides=seq_overrides,
-                    seq_counters=live_seq_counters,
-                )
-        return self._mapper
 
     def _prepare_batch_mapper(self) -> tuple[CentralizedMapper, dict[str, dict[str, Any]], bool]:
         """Rehydrate SDTM lineage and return ``(mapper, lineage_out, is_incremental)``."""

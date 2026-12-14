@@ -117,6 +117,7 @@ from imednet.errors import ExportConfigurationError, StandardsValidationError
 from imednet.integrations._export_contracts import validate_async_sdk, validate_sync_sdk
 from imednet.integrations.enrichment import resolve_sink_phi_keys
 from imednet.models.sdtm import (
+    VariableLabelIndex,
     _dtc_sort_key,
     _record_id_sort_key,
     coalesce_sdtm_dm_row,
@@ -3745,6 +3746,9 @@ def _extract_safe_config_options(config: Any) -> dict[str, Any]:
     incremental = getattr(config, "incremental", False) is True
     include_deleted = getattr(config, "include_deleted", False) is True
     idempotent = getattr(config, "idempotent", True) is not False
+    mask_phi = (
+        bool(config.mask_phi) if is_real_cfg else (getattr(config, "mask_phi", True) is not False)
+    )
 
     raw_batch_size = getattr(config, "batch_size", _DEFAULT_BATCH_SIZE)
     batch_size = (
@@ -3868,6 +3872,7 @@ def _extract_safe_config_options(config: Any) -> dict[str, Any]:
         "incremental": incremental,
         "include_deleted": include_deleted,
         "idempotent": idempotent,
+        "mask_phi": mask_phi,
         "batch_size": batch_size,
         "max_buffered_records": max_buffered_records,
         "modified_since": modified_since,
@@ -5786,7 +5791,11 @@ async def _async_safe_fetch_sdk_items(
                 return []
             if has_ep and not has_facade:
                 ep = getattr(sdk, endpoint_attr)
-                if "list" not in getattr(ep, "_mock_children", {}) and "list" not in vars(ep):
+                if (
+                    isinstance(ep, NonCallableMock)
+                    and "list" not in getattr(ep, "_mock_children", {})
+                    and "list" not in vars(ep)
+                ):
                     return []
                 raw_res = ep.list(study_key=study_key, **call_kwargs)
             else:
@@ -5828,6 +5837,84 @@ async def _async_safe_fetch_sdk_items(
             exc,
         )
         return []
+
+
+def _filter_concrete_variables(raw_variables: Iterable[Any]) -> list[Any]:
+    """Return concrete variable objects or mappings, ignoring unconfigured mocks."""
+    concrete: list[Any] = []
+    for var in raw_variables:
+        if isinstance(var, NonCallableMock):
+            continue
+        if (
+            isinstance(var, Mapping)
+            and (var.get("variableName") or var.get("variable_name") or var.get("name"))
+        ) or isinstance(getattr(var, "variable_name", None), str):
+            concrete.append(var)
+    return concrete
+
+
+async def _async_try_fetch_study_variables(sdk: Any, study_key: str) -> list[Any]:
+    """Safely fetch concrete study variables across real SDKs, sync adapters, and mocks."""
+    if sdk is None:
+        return []
+    if isinstance(sdk, SyncToAsyncFacadeAdapter):
+        sync_sdk = sdk.sync_sdk
+        raw_vars: Any = None
+        try:
+            if isinstance(sync_sdk, NonCallableMock):
+                children = getattr(sync_sdk, "_mock_children", {})
+                obj_vars = vars(sync_sdk)
+                has_vars_ep = "variables" in children or "variables" in obj_vars
+                has_get_vars = "get_variables" in children or "get_variables" in obj_vars
+                if has_vars_ep and not has_get_vars:
+                    vars_ep = getattr(sync_sdk, "variables", None)
+                    if (
+                        isinstance(vars_ep, NonCallableMock)
+                        and "list" not in getattr(vars_ep, "_mock_children", {})
+                        and "list" not in vars(vars_ep)
+                    ):
+                        return []
+                    list_fn = getattr(vars_ep, "list", None) if vars_ep is not None else None
+                    if not callable(list_fn):
+                        return []
+                    raw_vars = list_fn(study_key=study_key)
+                elif has_get_vars:
+                    raw_vars = sync_sdk.get_variables(study_key=study_key)
+                else:
+                    return []
+            else:
+                vars_ep = getattr(sync_sdk, "variables", None)
+                list_fn = getattr(vars_ep, "list", None) if vars_ep is not None else None
+                if callable(list_fn):
+                    raw_vars = (
+                        await maybe_to_thread(list_fn, study_key=study_key)
+                        if getattr(sdk, "_offload_threads", False)
+                        else list_fn(study_key=study_key)
+                    )
+                elif callable(getattr(sync_sdk, "get_variables", None)):
+                    raw_vars = (
+                        await maybe_to_thread(sync_sdk.get_variables, study_key=study_key)
+                        if getattr(sdk, "_offload_threads", False)
+                        else sync_sdk.get_variables(study_key=study_key)
+                    )
+                else:
+                    return []
+        except Exception as exc:
+            logger.debug(
+                "Skipping optional sync-adapted variables hydration for study '%s': %s",
+                study_key,
+                exc,
+            )
+            return []
+        if raw_vars is None or isinstance(raw_vars, NonCallableMock):
+            return []
+        try:
+            return _filter_concrete_variables(raw_vars)
+        except Exception:
+            return []
+
+    raw_items = await _async_safe_fetch_sdk_items(sdk, study_key, "variables", "get_variables")
+    return _filter_concrete_variables(raw_items)
 
 
 class _SyncExportSinkAdapter(AsyncExportSink):
@@ -5937,6 +6024,7 @@ def _clear_sink_active_context(sink_target: Any, *, failed: bool = False) -> Non
             "_active_stream_name",
             "_active_study_key",
             "_active_form_domain_map",
+            "_active_variable_label_index",
         ):
             with contextlib.suppress(Exception):
                 setattr(target, attr_name, None)
@@ -6062,9 +6150,25 @@ async def async_run_streaming_export(
             need_form_map = bool(
                 opts["as_sdtm"] or opts["sdtm_domain"] is not None or check_standards
             )
+            has_explicit_label_index = (
+                isinstance(raw_extra, Mapping) and raw_extra.get("variable_label_index") is not None
+            )
+            need_label_index = bool(opts["mask_phi"] and not has_explicit_label_index)
             study_forms = (
                 await _async_try_fetch_study_forms(sdk, study_key) if need_form_map else []
             )
+            active_label_index: VariableLabelIndex | None = None
+            if need_label_index:
+                study_variables = await _async_try_fetch_study_variables(sdk, study_key)
+                if study_variables:
+                    if not need_form_map:
+                        study_forms = await _async_try_fetch_study_forms(sdk, study_key)
+                    built_label_index = VariableLabelIndex.from_metadata(
+                        study_variables,
+                        study_forms,
+                    )
+                    if built_label_index:
+                        active_label_index = built_label_index
             active_form_map: dict[Any, str] = (
                 build_form_sdtm_domain_map(
                     study_forms,
@@ -6088,6 +6192,7 @@ async def async_run_streaming_export(
                     inst._active_stream_name = resolved_stream  # type: ignore[attr-defined]
                     inst._active_study_key = study_key  # type: ignore[attr-defined]
                     inst._active_tx = tx
+                    inst._active_variable_label_index = active_label_index  # type: ignore[attr-defined]
                 if tx is not None:
                     tx_meta = tx.setdefault("metadata", {})
                     bind_fn = getattr(inst, "bind_stream_metadata", None)
