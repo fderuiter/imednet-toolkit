@@ -47,6 +47,7 @@ from imednet.spi.models import (
     _SdtmNormalizer,
     format_iso8601_dtc,
     format_variable_name,
+    is_variable_key_sensitive,
     normalize_naming_convention,
     resolve_sdtm_domain,
 )
@@ -1946,16 +1947,17 @@ class RecordMapper(_RecordMapperBase):
             else "parent_record_id"
         )
 
-        collapsed_phi_keys = {_collapse_alnum_key(pk) for pk in pipeline_phi_keys}
+        collapsed_phi_keys = frozenset(_collapse_alnum_key(pk) for pk in pipeline_phi_keys if pk)
         standard_parse = self._uses_standard_parse_record()
-        tree: dict[str, dict[str, Any]] = {}
-
-        def _is_sensitive_key(header: str) -> bool:
-            return global_sensitivity_registry.is_sensitive(header) or (
-                bool(collapsed_phi_keys)
-                and not global_sensitivity_registry.is_exempt(header)
-                and _collapse_alnum_key(header) in collapsed_phi_keys
+        hierarchy_label_index: VariableLabelIndex | None = (
+            VariableLabelIndex.from_metadata(
+                (v for form in candidate_forms for v in (form.variables or ())),
+                candidate_forms,
             )
+            if should_mask
+            else None
+        )
+        tree: dict[str, dict[str, Any]] = {}
 
         for rec in record_iter:
             if rec.form_id not in form_models:
@@ -1963,6 +1965,7 @@ class RecordMapper(_RecordMapperBase):
 
             model = form_models[rec.form_id]
             label_map = form_label_maps[rec.form_id]
+            rec_form_key = getattr(rec, "form_key", None)
 
             try:
                 parsed_data = self._parse_record(
@@ -1987,11 +1990,19 @@ class RecordMapper(_RecordMapperBase):
                     parsed_data = mask_clinical_phi(parsed_data)
                     if pipeline_phi_keys:
                         parsed_data = mask_custom_phi_recursive(parsed_data, pipeline_phi_keys)
-                else:
-                    for k in list(parsed_data):
-                        raw_var_k = k[4:] if (k.startswith("var_") and k[4:] in meta_keys) else k
-                        if _is_sensitive_key(raw_var_k):
-                            parsed_data[k] = "***MASKED***"
+                for k in list(parsed_data):
+                    if k in meta_keys:
+                        continue
+                    raw_var_k = k[4:] if (k.startswith("var_") and k[4:] in meta_keys) else k
+                    if is_variable_key_sensitive(
+                        raw_var_k,
+                        label=label_map.get(raw_var_k),
+                        variable_label_index=hierarchy_label_index,
+                        form_id=rec.form_id,
+                        form_key=rec_form_key,
+                        collapsed_phi_keys=collapsed_phi_keys,
+                    ):
+                        parsed_data[k] = "***MASKED***"
 
             # Automatically perform lookups for parent record identifiers using available metadata
             resolved_parent_id = getattr(rec, "parent_record_id", None)
@@ -2037,7 +2048,12 @@ class RecordMapper(_RecordMapperBase):
                             used_lower=used_rec_lower,
                         )
                         if should_mask and (
-                            _is_sensitive_key(base_vk) or _is_sensitive_key(unique_vk)
+                            is_variable_key_sensitive(
+                                base_vk, collapsed_phi_keys=collapsed_phi_keys
+                            )
+                            or is_variable_key_sensitive(
+                                unique_vk, collapsed_phi_keys=collapsed_phi_keys
+                            )
                         ):
                             remapped[unique_vk] = "***MASKED***"
                         else:
