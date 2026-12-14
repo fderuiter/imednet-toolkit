@@ -532,6 +532,187 @@ def test_build_and_stage_wheels_builds_only_browser_wheel_specs(
     ]
 
 
+def test_build_and_stage_wheels_raises_on_missing_package_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_and_stage_wheels fails fast with FileNotFoundError if a package directory is missing."""
+    import scripts.build_docs as build_docs_mod
+
+    (tmp_path / "packages" / "core").mkdir(parents=True)
+    (tmp_path / "packages" / "plugins-workflows").mkdir(parents=True)
+    # Deliberately omit packages/plugins-sinks
+
+    wheels_dir = tmp_path / "docs" / "_static" / "wheels"
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_subprocess_run(cmd, check=True, cwd=None):
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(build_docs_mod.shutil, "which", lambda _tool: "/usr/bin/uv")
+    monkeypatch.setattr(build_docs_mod.subprocess, "run", _fake_subprocess_run)
+
+    with pytest.raises(FileNotFoundError, match="plugins-sinks"):
+        build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
+
+    assert len(recorded_cmds) == 2
+
+
+def test_build_and_stage_wheels_retries_online_after_offline_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_and_stage_wheels retries online once when --offline fails with CalledProcessError."""
+    import scripts.build_docs as build_docs_mod
+
+    for _dist_prefix, pkg_dir in build_docs_mod.BROWSER_WHEEL_SPECS:
+        (tmp_path / "packages" / pkg_dir).mkdir(parents=True)
+
+    wheels_dir = tmp_path / "docs" / "_static" / "wheels"
+    recorded_cmds: list[list[str]] = []
+    dist_map = {
+        "core": "imednet-1.2.0-py3-none-any.whl",
+        "plugins-workflows": "imednet_workflows-1.2.0-py3-none-any.whl",
+        "plugins-sinks": "imednet_plugins_sinks-1.1.0-py3-none-any.whl",
+    }
+
+    def _fake_subprocess_run(cmd, check=True, cwd=None):
+        recorded_cmds.append(list(cmd))
+        if cmd[-1] == "--offline":
+            raise subprocess.CalledProcessError(1, cmd)
+        pkg_arg = Path(cmd[-1]).name
+        (wheels_dir / dist_map[pkg_arg]).write_bytes(b"wheel")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(build_docs_mod.shutil, "which", lambda _tool: "/usr/bin/uv")
+    monkeypatch.setattr(build_docs_mod.subprocess, "run", _fake_subprocess_run)
+
+    staged = build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
+
+    assert len(recorded_cmds) == 6
+    assert [cmd[-1] == "--offline" for cmd in recorded_cmds] == [
+        True,
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert [w.name for w in staged] == [
+        "imednet-1.2.0-py3-none-any.whl",
+        "imednet_plugins_sinks-1.1.0-py3-none-any.whl",
+        "imednet_workflows-1.2.0-py3-none-any.whl",
+    ]
+
+
+def test_build_and_stage_wheels_raises_on_dual_build_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_and_stage_wheels raises CalledProcessError when both offline and online builds fail."""
+    import scripts.build_docs as build_docs_mod
+
+    for _dist_prefix, pkg_dir in build_docs_mod.BROWSER_WHEEL_SPECS:
+        (tmp_path / "packages" / pkg_dir).mkdir(parents=True)
+
+    wheels_dir = tmp_path / "docs" / "_static" / "wheels"
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_subprocess_run(cmd, check=True, cwd=None):
+        recorded_cmds.append(list(cmd))
+        raise subprocess.CalledProcessError(2, cmd)
+
+    monkeypatch.setattr(build_docs_mod.shutil, "which", lambda _tool: "/usr/bin/uv")
+    monkeypatch.setattr(build_docs_mod.subprocess, "run", _fake_subprocess_run)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
+
+    assert len(recorded_cmds) == 2
+    assert recorded_cmds[0][-1] == "--offline"
+    assert recorded_cmds[1][-1] != "--offline"
+
+
+def test_build_and_stage_wheels_fails_immediately_on_missing_uv_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing uv binary raises FileNotFoundError immediately without retrying online."""
+    import scripts.build_docs as build_docs_mod
+
+    for _dist_prefix, pkg_dir in build_docs_mod.BROWSER_WHEEL_SPECS:
+        (tmp_path / "packages" / pkg_dir).mkdir(parents=True)
+
+    wheels_dir = tmp_path / "docs" / "_static" / "wheels"
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_subprocess_run(cmd, check=True, cwd=None):
+        recorded_cmds.append(list(cmd))
+        raise FileNotFoundError("uv")
+
+    monkeypatch.setattr(build_docs_mod.shutil, "which", lambda _tool: None)
+    monkeypatch.setattr(build_docs_mod.subprocess, "run", _fake_subprocess_run)
+
+    with pytest.raises(FileNotFoundError, match="uv"):
+        build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
+
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][-1] == "--offline"
+
+
+def test_build_and_stage_wheels_raises_on_zero_wheel_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_and_stage_wheels raises FileNotFoundError if builds produce no required wheels."""
+    import scripts.build_docs as build_docs_mod
+
+    for _dist_prefix, pkg_dir in build_docs_mod.BROWSER_WHEEL_SPECS:
+        (tmp_path / "packages" / pkg_dir).mkdir(parents=True)
+
+    wheels_dir = tmp_path / "docs" / "_static" / "wheels"
+
+    def _fake_subprocess_run(cmd, check=True, cwd=None):
+        # Succeeds without creating any non-excluded .whl artifacts
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(build_docs_mod.shutil, "which", lambda _tool: "/usr/bin/uv")
+    monkeypatch.setattr(build_docs_mod.subprocess, "run", _fake_subprocess_run)
+
+    with pytest.raises(FileNotFoundError, match="imednet"):
+        build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
+
+
+def test_write_wheel_manifest_rejects_missing_or_excluded_only_wheels(tmp_path: Path) -> None:
+    """write_wheel_manifest raises FileNotFoundError without writing manifest.json when wheels are missing."""
+    wheels_dir = tmp_path / "docs" / "_build" / "html" / "_static" / "wheels"
+    wheels_dir.mkdir(parents=True)
+
+    # Empty directory fails without creating manifest.json
+    with pytest.raises(FileNotFoundError, match="imednet"):
+        write_wheel_manifest(wheels_dir, repo_root=tmp_path)
+    assert not (wheels_dir / "manifest.json").exists()
+
+    # Excluded-only wheels (including prefixes starting with "imednet-") fail without writing manifest.json
+    for excluded_whl in (
+        "imednet-workspace-1.0.0-py3-none-any.whl",
+        "imednet_workspace-1.0.0-py3-none-any.whl",
+        "imednet-tui-1.0.0-py3-none-any.whl",
+        "imednet_tui-1.0.0-py3-none-any.whl",
+        "apache_airflow_providers_imednet-1.0.0-py3-none-any.whl",
+    ):
+        (wheels_dir / excluded_whl).write_bytes(b"PK")
+
+    with pytest.raises(FileNotFoundError, match="imednet"):
+        write_wheel_manifest(wheels_dir, repo_root=tmp_path)
+    assert not (wheels_dir / "manifest.json").exists()
+
+    # Partial required wheels also fail without overwriting an existing manifest.json
+    (wheels_dir / "imednet-1.2.0-py3-none-any.whl").write_bytes(b"PK")
+    existing_manifest = wheels_dir / "manifest.json"
+    existing_manifest.write_text('{"wheels": ["sentinel"]}\n', encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="imednet_workflows"):
+        write_wheel_manifest(wheels_dir, repo_root=tmp_path)
+    assert existing_manifest.read_text(encoding="utf-8") == '{"wheels": ["sentinel"]}\n'
+
+
 def test_build_docs_main_honors_skip_linkcheck_and_mypy_cache_dir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
