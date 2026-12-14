@@ -485,9 +485,7 @@ def _assert_guardrail_contract(
     assert "needs.plan.outputs.run_packaging == 'true'" in consumption_if
 
     docs_if = " ".join(str(jobs["docs"].get("if", "")).split())
-    assert (
-        docs_if == "needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'"
-    )
+    assert docs_if == "needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'"
 
     quality_runs = [s.get("run", "") for s in jobs["quality"]["steps"] if "run" in s]
     quality_joined = "\n".join(quality_runs)
@@ -528,11 +526,11 @@ def _assert_guardrail_contract(
         "run_quality",
         "run_supported_python",
         "run_docs",
-        "run_docs_pr",
         "run_packaging",
         "run_integration",
         "run_fuzzing",
     } <= set(plan_outputs)
+    assert "run_docs_pr" not in plan_outputs
     filter_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "filter")
     parsed_filters = yaml.safe_load(filter_step["with"]["filters"])
     export_patterns = parsed_filters["export_logic"]
@@ -542,7 +540,7 @@ def _assert_guardrail_contract(
     assert "tests/core/corpora/**" in fuzz_patterns
     assert "tests/utils/verification_reporter.py" in fuzz_patterns
     assert "packages/*/pyproject.toml" in parsed_filters["packaging"]
-    assert "docs/**" in parsed_filters["docs_pr"]
+    assert "docs_pr" not in parsed_filters
 
     changed_files_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "changed-files")
     assert (
@@ -746,8 +744,15 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     ci_docs_job = ci_wf["jobs"]["docs"]
     assert (
         ci_docs_job.get("if")
-        == "needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'"
+        == "needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'"
     )
+    assert "run_docs_pr" not in ci_wf["jobs"]["plan"]["outputs"]
+    ci_filter_step = next(s for s in ci_wf["jobs"]["plan"]["steps"] if s.get("id") == "filter")
+    ci_parsed_filters = yaml.safe_load(ci_filter_step["with"]["filters"])
+    assert "docs_pr" not in ci_parsed_filters
+    ci_gate_env = ci_wf["jobs"]["ci-gate"]["steps"][0].get("env", {})
+    assert ci_gate_env.get("RUN_DOCS") == "${{ needs.plan.outputs.run_docs }}"
+    assert "RUN_DOCS_PR" not in ci_gate_env
     docs_job = assurance_wf["jobs"]["docs"]
     docs_if = " ".join(str(docs_job.get("if", "")).split())
     assert docs_if == (
@@ -2348,8 +2353,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
         expected_supported_python,
     ) in (
         ("pull_request", "docs/index.rst,AGENTS.md", None, "false", "true", "[]", "[]", "false"),
-        ("pull_request", "AGENTS.md", "", "false", "false", "[]", "[]", "false"),
-        ("pull_request", "examples/demo.py", "", "true", "false", "[]", "[]", "false"),
+        ("pull_request", "AGENTS.md", "", "false", "true", "[]", "[]", "false"),
+        ("pull_request", "examples/demo.py", "", "true", "true", "[]", "[]", "false"),
         (
             "pull_request",
             "tests/unit/test_export_sinks_and_schema_caches.py",
@@ -2488,7 +2493,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "false",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "true",
+                "RUN_DOCS": "true",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
@@ -2500,6 +2505,32 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
+        ),
+        # Docs-impacting PR: docs unexpectedly skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_CONTRACTS": "false",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
+            '"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"skipped"}}',
+            1,
         ),
         # Test-only PR: runs 3.12 tests + workspace-contracts + quality -> passes
         (
@@ -2514,7 +2545,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "false",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2540,7 +2571,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "false",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2566,7 +2597,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2592,7 +2623,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2612,7 +2643,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2632,7 +2663,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2652,7 +2683,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2672,7 +2703,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "true",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2697,7 +2728,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2720,7 +2751,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2748,7 +2779,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "true",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
@@ -2773,7 +2804,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_SUPPORTED_PYTHON": "false",
                 "RUN_PACKAGING": "false",
                 "RUN_INTEGRATION": "false",
-                "RUN_DOCS_PR": "false",
+                "RUN_DOCS": "false",
             },
             '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
             '"quality":{"result":"cancelled"},"docs":{"result":"success"}}',
@@ -3030,6 +3061,7 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
     workspace_packages = load_workspace_packages(ROOT)
     core_readme_plan = plan_ci_impact(["packages/core/README.md"], workspace_packages)
     assert core_readme_plan["quality"] is True
+    assert core_readme_plan["docs"] is True
     assert "core" in core_readme_plan["build"]
     assert "core" in core_readme_plan["test"]
 
@@ -3038,7 +3070,7 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
         "build": [],
         "test": [],
         "quality": False,
-        "docs": False,
+        "docs": True,
         "contracts": False,
     }
 

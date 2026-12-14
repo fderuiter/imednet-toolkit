@@ -16,12 +16,39 @@ from typing import Any
 
 _QUALITY_IGNORED_PREFIXES = ("docs/", ".agents/")
 _IGNORED_PREFIXES = (*_QUALITY_IGNORED_PREFIXES, "examples/")
+_DOCS_IMPACTING_PREFIXES = (
+    "docs/",
+    "examples/",
+    ".github/ISSUE_TEMPLATE/",
+    "tests/unit/docs_accessibility/",
+)
+_DOCS_IMPACTING_PACKAGE_FILES = frozenset(
+    {
+        "README.md",
+        "CHANGELOG.md",
+        "pyproject.toml",
+    }
+)
 _DOCS_IMPACTING_FILES = frozenset(
     {
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        "AGENTS.md",
+        ".release-please-manifest.json",
+        "release-please-config.json",
+        "imednet.postman_collection.json",
+        "build-constraints.txt",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         "scripts/build_docs.py",
+        "scripts/generate_rest_reference.py",
         "scripts/typecheck_docs.py",
+        "scripts/validate_diagrams.py",
         "scripts/validate_docs.py",
+        "scripts/validate_showcases.py",
         "scripts/verify_pyodide_tutorials.py",
+        "tests/unit/test_docs_accessibility.py",
         "pyproject.toml",
         "uv.lock",
         ".github/workflows/ci.yml",
@@ -115,10 +142,12 @@ def is_ignored_path(file_path: str) -> bool:
 def is_docs_impacting_path(file_path: str) -> bool:
     """Return True when a changed path requires running the documentation validation job."""
     normalized = _normalize_path(file_path)
-    if normalized.startswith("docs/") or normalized in _DOCS_IMPACTING_FILES:
+    if normalized.startswith(_DOCS_IMPACTING_PREFIXES) or normalized in _DOCS_IMPACTING_FILES:
         return True
     if normalized.startswith("packages/"):
         parts = normalized.split("/")
+        if len(parts) == 3 and bool(parts[1]) and parts[2] in _DOCS_IMPACTING_PACKAGE_FILES:
+            return True
         return len(parts) >= 4 and bool(parts[1]) and parts[2] == "src"
     return False
 
@@ -753,7 +782,7 @@ def plan_ci_impact(
                 test_only_impacted.update(owners)
                 continue
 
-        return fallback(run_docs=run_docs)
+        return fallback(run_docs=True)
 
     expanded_build_tests = _expand_test_packages(build_impacted, packages, repo_root=root)
     test_impacted = expanded_build_tests.union(test_only_impacted)

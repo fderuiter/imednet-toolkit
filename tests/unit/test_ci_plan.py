@@ -110,7 +110,7 @@ def test_plan_ci_impact_runs_quality_without_building_packages_for_examples():
         "test": [],
         "build": [],
         "quality": True,
-        "docs": False,
+        "docs": True,
         "contracts": False,
     }
     assert plan_ci_impact(["docs/index.rst", "examples/airflow/dag.py"], packages) == {
@@ -130,7 +130,7 @@ def test_plan_ci_impact_falls_back_on_scripts_and_propagates_core_deps():
     fallback = plan_ci_impact(["scripts/setup_agent_harnesses.py"], packages)
     assert set(fallback["test"]) == {"core", "plugins-workflows"}
     assert fallback["quality"] is True
-    assert fallback["docs"] is False
+    assert fallback["docs"] is True
 
     core_change = plan_ci_impact(["packages/core/src/imednet/client.py"], packages)
     assert core_change["build"] == ["core"]
@@ -272,8 +272,8 @@ def test_plan_ci_impact_preserves_full_workspace_fallback_for_lockfile_and_relea
     }
     for root_or_script_path, expected_docs in (
         ("uv.lock", True),
-        (".release-please-manifest.json", False),
-        ("scripts/release_plan.py", False),
+        (".release-please-manifest.json", True),
+        ("scripts/release_plan.py", True),
     ):
         plan = plan_ci_impact([root_or_script_path], packages)
         assert plan == {
@@ -513,7 +513,7 @@ def test_packaged_markdown_files_are_not_ignored_and_trigger_package_gates():
         "build": ["core"],
         "test": ["core", "plugins-workflows", "plugins-tui"],
         "quality": True,
-        "docs": False,
+        "docs": True,
         "contracts": True,
     }
     assert plan_ci_impact(["packages/core/src/imednet/guide.md"], packages) == {
@@ -527,14 +527,14 @@ def test_packaged_markdown_files_are_not_ignored_and_trigger_package_gates():
         "build": ["plugins-tui"],
         "test": ["plugins-tui"],
         "quality": True,
-        "docs": False,
+        "docs": True,
         "contracts": True,
     }
     assert plan_ci_impact(["packages/core/CHANGELOG.md"], packages) == {
         "build": [],
         "test": [],
         "quality": False,
-        "docs": False,
+        "docs": True,
         "contracts": False,
     }
 
@@ -551,10 +551,32 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
         "docs/how-to/verification.rst",
         r"docs\conf.py",
         "./docs/reference/api/imednet.rst",
+        "README.md",
+        "packages/core/README.md",
+        "packages/plugins-tui/README.md",
+        "CHANGELOG.md",
+        "packages/core/CHANGELOG.md",
+        "examples/demo.py",
+        "examples/airflow/dag.py",
+        "packages/core/pyproject.toml",
+        ".release-please-manifest.json",
+        "release-please-config.json",
+        "imednet.postman_collection.json",
+        "build-constraints.txt",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        "AGENTS.md",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         "scripts/build_docs.py",
+        "scripts/generate_rest_reference.py",
         "scripts/typecheck_docs.py",
+        "scripts/validate_diagrams.py",
         "scripts/validate_docs.py",
+        "scripts/validate_showcases.py",
         "scripts/verify_pyodide_tutorials.py",
+        "tests/unit/test_docs_accessibility.py",
+        "tests/unit/docs_accessibility/test_diagrams.py",
         "pyproject.toml",
         "uv.lock",
         ".github/workflows/ci.yml",
@@ -566,18 +588,21 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
         assert plan_ci_impact([doc_path], packages)["docs"] is True, doc_path
 
     for non_doc_path in (
+        "tests/unit/test_client.py",
         "tests/unit/test_study_structure.py",
         "packages/plugins-tui/tests/test_app.py",
-        "packages/core/pyproject.toml",
-        "AGENTS.md",
-        "README.md",
-        "docker-compose.yml",
-        "typos.toml",
-        "scripts/ci_plan.py",
         ".agents/skills/triage/SKILL.md",
     ):
         assert is_docs_impacting_path(non_doc_path) is False, non_doc_path
         assert plan_ci_impact([non_doc_path], packages)["docs"] is False, non_doc_path
+
+    for fallback_path in (
+        "docker-compose.yml",
+        "typos.toml",
+        "scripts/ci_plan.py",
+    ):
+        assert is_docs_impacting_path(fallback_path) is False, fallback_path
+        assert plan_ci_impact([fallback_path], packages)["docs"] is True, fallback_path
 
     assert plan_ci_impact(["tests/unit/test_study_structure.py"], packages) == {
         "build": [],
