@@ -3841,3 +3841,366 @@ def test_build_odm_archive_unfiltered_declares_queried_only_variable_in_metadata
     assert len(queried_items) == 1
     assert queried_items[0].is_null is True
     assert queried_items[0].annotation_id == "ANN_7001_1"
+
+
+def test_map_queries_to_annotations_variable_label_and_record_sensitivity() -> None:
+    """map_queries_to_annotations propagates form-scoped labels, fallback labels, and inherited sensitivity."""
+    from imednet.datadict.cdisc_builders import map_queries_to_annotations
+
+    queries = [
+        Query(
+            annotation_id=501,
+            record_id=10,
+            subject_key="SUBJ-01",
+            variable="Q01",
+            description="Check spelling",
+            status=QueryStatus.OPEN,
+            query_comments=[
+                QueryComment(sequence=1, comment="Initial text mentions John Doe"),
+                QueryComment(sequence=2, comment="Confirmed John Doe on source"),
+            ],
+        ),
+        Query(
+            annotation_id=502,
+            record_id=11,
+            subject_key="SUBJ-01",
+            variable="Q01",
+            description="Confirm John Doe middle initial",
+            status=QueryStatus.OPEN,
+        ),
+        Query(
+            annotation_id=503,
+            record_id=20,
+            subject_key="SUBJ-02",
+            variable="Q01",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Favorite color is Blue")],
+        ),
+        Query(
+            annotation_id=504,
+            record_id=21,
+            subject_key="SUBJ-03",
+            variable="Q01",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Unlabeled form note Green")],
+        ),
+        Query(
+            annotation_id=505,
+            record_id=30,
+            subject_key="SUBJ-04",
+            variable="DERIVED_CODE",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Inherited sensitive Jane Roe")],
+        ),
+    ]
+
+    by_rec_var, _, _, _ = map_queries_to_annotations(
+        queries,
+        mask_phi=True,
+        variable_labels={"Q01": "Patient Name", "DERIVED_CODE": "Derived Code"},
+        record_variable_labels={(20, "Q01"): "Favorite Color", (21, "Q01"): None},
+        sensitive_record_variables={(30, "DERIVED_CODE")},
+    )
+
+    assert [a.comment for a in by_rec_var[(10, "Q01")]] == ["***MASKED***", "***MASKED***"]
+    assert [a.comment for a in by_rec_var[(11, "Q01")]] == ["***MASKED***"]
+    assert [a.comment for a in by_rec_var[(20, "Q01")]] == ["Favorite color is Blue"]
+    assert [a.comment for a in by_rec_var[(21, "Q01")]] == ["Unlabeled form note Green"]
+    assert [a.comment for a in by_rec_var[(30, "DERIVED_CODE")]] == ["***MASKED***"]
+
+    unmasked_by_rec_var, _, _, _ = map_queries_to_annotations(
+        queries,
+        mask_phi=False,
+        variable_labels={"Q01": "Patient Name"},
+        record_variable_labels={(20, "Q01"): "Favorite Color"},
+        sensitive_record_variables={(30, "DERIVED_CODE")},
+    )
+    assert "John Doe" in (unmasked_by_rec_var[(10, "Q01")][0].comment or "")
+    assert "John Doe" in (unmasked_by_rec_var[(10, "Q01")][1].comment or "")
+    assert "Jane Roe" in (unmasked_by_rec_var[(30, "DERIVED_CODE")][0].comment or "")
+
+
+def test_build_odm_archive_masks_coded_phi_variable_query_annotations_and_colliding_forms() -> None:
+    """build_odm_archive masks multi-comment queries on coded PHI variables while avoiding false positives on colliding forms."""
+    forms = [
+        Form(form_id=1, form_key="AAA_SURVEY", form_name="Participant Survey"),
+        Form(form_id=2, form_key="DM", form_name="Demographics"),
+    ]
+    variables = [
+        Variable(
+            variable_id=1,
+            variable_name="Q01",
+            label="Favorite Color",
+            form_id=1,
+            form_key="AAA_SURVEY",
+        ),
+        Variable(
+            variable_id=2, variable_name="Q01", label="Patient Name", form_id=2, form_key="DM"
+        ),
+        Variable(variable_id=3, variable_name="AGE", label="Age", form_id=2, form_key="DM"),
+    ]
+    subjects = [Subject(subject_key="SUBJ-01", site_id=1, site_name="Site 1")]
+    records = [
+        Record(
+            study_key="S_CODED_PHI",
+            record_id=10,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=2,
+            form_key="DM",
+            record_data={"Q01": "John Doe", "AGE": 42},
+        ),
+        Record(
+            study_key="S_CODED_PHI",
+            record_id=20,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=1,
+            form_key="AAA_SURVEY",
+            record_data={"Q01": "Navy Blue"},
+        ),
+    ]
+    queries = [
+        Query(
+            annotation_id=500,
+            record_id=10,
+            subject_key="SUBJ-01",
+            variable="Q01",
+            description="Verify name",
+            status=QueryStatus.OPEN,
+            query_comments=[
+                QueryComment(sequence=1, comment="First comment mentions John Doe"),
+                QueryComment(sequence=2, comment="Second comment confirms John Doe"),
+            ],
+        ),
+        Query(
+            annotation_id=501,
+            record_id=20,
+            subject_key="SUBJ-01",
+            variable="Q01",
+            status=QueryStatus.OPEN,
+            query_comments=[
+                QueryComment(sequence=1, comment="Clarify color Blue"),
+                QueryComment(sequence=2, comment="Confirmed Navy Blue"),
+            ],
+        ),
+        Query(
+            annotation_id=502,
+            record_id=10,
+            subject_key="SUBJ-01",
+            variable="AGE",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Verify age 42")],
+        ),
+        Query(
+            annotation_id=503,
+            record_id=999,
+            subject_key="SUBJ-01",
+            variable="Q01",
+            status=QueryStatus.OPEN,
+            query_comments=[QueryComment(sequence=1, comment="Orphan query mentions Alice Smith")],
+        ),
+    ]
+
+    masked_archive = build_odm_archive(
+        "S_CODED_PHI",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=records,
+        queries=queries,
+        mask_phi=True,
+    )
+
+    pool_by_id = {ann.id: ann.comment for ann in masked_archive.clinical_data[0].annotations}
+    assert pool_by_id["ANN_500_1"] == "***MASKED***"
+    assert pool_by_id["ANN_500_2"] == "***MASKED***"
+    assert pool_by_id["ANN_503_1"] == "***MASKED***"
+    assert pool_by_id["ANN_501_1"] == "Clarify color Blue"
+    assert pool_by_id["ANN_501_2"] == "Confirmed Navy Blue"
+    assert pool_by_id["ANN_502_1"] == "Verify age 42"
+
+    xml_str = to_odm_xml(masked_archive, mask_phi=True)
+    assert validate_odm_xml(xml_str) == []
+    assert "John Doe" not in xml_str
+    assert "Alice Smith" not in xml_str
+    assert "Confirmed Navy Blue" in xml_str
+    assert "Verify age 42" in xml_str
+
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(masked_archive, stream_buf, mask_phi=True)
+    stream_xml = stream_buf.getvalue()
+    assert validate_odm_xml(stream_xml) == []
+    assert "John Doe" not in stream_xml
+    assert "Alice Smith" not in stream_xml
+    assert "Confirmed Navy Blue" in stream_xml
+
+    unmasked_archive = build_odm_archive(
+        "S_CODED_PHI",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=records,
+        queries=queries,
+        mask_phi=False,
+    )
+    unmasked_xml = to_odm_xml(unmasked_archive, mask_phi=False)
+    assert validate_odm_xml(unmasked_xml) == []
+    assert "John Doe" in unmasked_xml
+    assert "Alice Smith" in unmasked_xml
+
+
+def test_odm_xml_reemit_and_merge_mask_multi_comment_sensitive_pools_without_seqnum_overmask() -> (
+    None
+):
+    """Re-emitting unmasked and merged archives with mask_phi=True masks all sensitive pooled comments without over-masking colliding seq_num values."""
+    from imednet.datadict.cdisc_builders import merge_odm_archives
+
+    forms = [Form(form_id=1, form_key="DM", form_name="Demographics")]
+    variables = [
+        Variable(
+            variable_id=1, variable_name="Q01", label="Patient Name", form_id=1, form_key="DM"
+        ),
+        Variable(
+            variable_id=2, variable_name="NOTE", label="Clinical Note", form_id=1, form_key="DM"
+        ),
+    ]
+    subjects = [Subject(subject_key="SUBJ-01", site_id=1, site_name="Site 1")]
+
+    prior_unmasked = build_odm_archive(
+        "S_MERGE_PHI",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=[
+            Record(
+                study_key="S_MERGE_PHI",
+                record_id=10,
+                subject_key="SUBJ-01",
+                site_id=1,
+                form_id=1,
+                form_key="DM",
+                record_data={"Q01": "John Doe"},
+            )
+        ],
+        queries=[
+            Query(
+                annotation_id=500,
+                record_id=10,
+                subject_key="SUBJ-01",
+                variable="Q01",
+                status=QueryStatus.OPEN,
+                query_comments=[
+                    QueryComment(sequence=1, comment="First comment John Doe"),
+                    QueryComment(sequence=2, comment="Second comment John Doe"),
+                ],
+            )
+        ],
+        mask_phi=False,
+    )
+
+    # Confirm the unmasked archive contains the raw PHI comments and only links the final annotation ID.
+    prior_pool = {a.id: a for a in prior_unmasked.clinical_data[0].annotations}
+    assert prior_pool["ANN_500_1"].seq_num == 1
+    assert "John Doe" in (prior_pool["ANN_500_1"].comment or "")
+    assert "John Doe" in (prior_pool["ANN_500_2"].comment or "")
+
+    # Re-emitting the unmasked archive with mask_phi=True must mask both pooled comments.
+    reemitted_xml = to_odm_xml(prior_unmasked, mask_phi=True)
+    assert validate_odm_xml(reemitted_xml) == []
+    assert "John Doe" not in reemitted_xml
+
+    reemitted_buf = io.StringIO()
+    write_odm_xml_stream(prior_unmasked, reemitted_buf, mask_phi=True)
+    assert validate_odm_xml(reemitted_buf.getvalue()) == []
+    assert "John Doe" not in reemitted_buf.getvalue()
+
+    # Build a delta archive with an unrelated non-sensitive comment that also has seq_num=1.
+    delta_unmasked = build_odm_archive(
+        "S_MERGE_PHI",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=[
+            Record(
+                study_key="S_MERGE_PHI",
+                record_id=11,
+                subject_key="SUBJ-01",
+                site_id=1,
+                form_id=1,
+                form_key="DM",
+                record_data={"NOTE": "Routine visit"},
+            )
+        ],
+        queries=[
+            Query(
+                annotation_id=600,
+                record_id=11,
+                subject_key="SUBJ-01",
+                variable="NOTE",
+                status=QueryStatus.OPEN,
+                query_comments=[
+                    QueryComment(sequence=1, comment="Routine protocol check passed"),
+                ],
+            )
+        ],
+        mask_phi=False,
+    )
+    assert delta_unmasked.clinical_data[0].annotations[0].seq_num == 1
+
+    merged = merge_odm_archives(prior_unmasked, delta_unmasked)
+    merged_xml = to_odm_xml(merged, mask_phi=True)
+    assert validate_odm_xml(merged_xml) == []
+    assert "John Doe" not in merged_xml
+    assert "Routine protocol check passed" in merged_xml
+
+    merged_buf = io.StringIO()
+    write_odm_xml_stream(merged, merged_buf, mask_phi=True)
+    merged_stream_xml = merged_buf.getvalue()
+    assert validate_odm_xml(merged_stream_xml) == []
+    assert "John Doe" not in merged_stream_xml
+    assert "Routine protocol check passed" in merged_stream_xml
+
+    # Also verify ReferenceData pooled annotations mask all sensitive inline comments without over-masking.
+    ref_ann_1 = prior_pool["ANN_500_1"]
+    ref_ann_2 = prior_pool["ANN_500_2"]
+    ref_ann_safe = delta_unmasked.clinical_data[0].annotations[0]
+    ref_archive = prior_unmasked.model_copy(
+        update={
+            "clinical_data": (),
+            "reference_data": (
+                OdmReferenceData(
+                    studyOID="S_MERGE_PHI",
+                    metaDataVersionOID="MDV.001",
+                    itemGroups=(
+                        OdmItemGroupData(
+                            itemGroupOID="IG_DM",
+                            itemGroupRepeatKey="10",
+                            items=(
+                                OdmItemData(
+                                    itemOID="Q01",
+                                    value="John Doe",
+                                    annotationID="ANN_500_2",
+                                    annotations=(
+                                        ref_ann_1.model_copy(update={"id": "ANN_500_1"}),
+                                        ref_ann_2.model_copy(update={"id": None}),
+                                    ),
+                                ),
+                                OdmItemData(
+                                    itemOID="NOTE",
+                                    value="Routine visit",
+                                    annotationID="ANN_600_1",
+                                    annotations=(ref_ann_safe.model_copy(update={"id": None}),),
+                                ),
+                            ),
+                        ),
+                    ),
+                    annotations=(ref_ann_1, ref_ann_2, ref_ann_safe),
+                ),
+            ),
+        }
+    )
+    ref_xml = to_odm_xml(ref_archive, mask_phi=True)
+    assert validate_odm_xml(ref_xml) == []
+    assert "John Doe" not in ref_xml
+    assert "Routine protocol check passed" in ref_xml
