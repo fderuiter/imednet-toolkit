@@ -14,13 +14,15 @@ import inspect
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from unittest.mock import NonCallableMock
 
 from imednet.utils.typing import FilterValue, RecordsInput
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     from imednet.auth.strategy import AuthStrategy
     from imednet.models.codings import Coding
     from imednet.models.forms import Form
@@ -386,7 +388,91 @@ class _SyncEndpointAsyncAdapter:
         return await self._call(self._endpoint.poll_many, *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
+        if name == "fetch_result":
+            if isinstance(self._endpoint, NonCallableMock) and not _mock_has_configured_attr(
+                self._endpoint, "fetch_result"
+            ):
+                raise AttributeError(name)
+            fetch_fn = self._endpoint.fetch_result
+            if not callable(fetch_fn):
+                return fetch_fn
+
+            async def _fetch_result(*args: Any, **kwargs: Any) -> Any:
+                return await self._call(fetch_fn, *args, **kwargs)
+
+            return _fetch_result
         return getattr(self._endpoint, name)
+
+
+class _AdapterStudyContextManager(
+    AbstractContextManager["SyncToAsyncFacadeAdapter"],
+    AbstractAsyncContextManager["SyncToAsyncFacadeAdapter"],
+):
+    """Dual-protocol sync/async context manager for :class:`SyncToAsyncFacadeAdapter`."""
+
+    def __init__(self, adapter: SyncToAsyncFacadeAdapter, study_key: str) -> None:
+        self._adapter = adapter
+        self._study_key = study_key
+        self._stacks: list[ExitStack] = []
+
+    def __enter__(self) -> SyncToAsyncFacadeAdapter:
+        from imednet.core.context import sdk_governance_context
+        from imednet.core.context import study_context as core_study_context
+
+        sync_sdk = self._adapter.sync_sdk
+        stack = ExitStack()
+        try:
+            if isinstance(sync_sdk, NonCallableMock):
+                if _mock_has_configured_attr(sync_sdk, "study_context"):
+                    sc_fn = getattr(sync_sdk, "study_context", None)
+                    if callable(sc_fn) and not isinstance(sc_fn, NonCallableMock):
+                        cm = cast(AbstractContextManager[Any], sc_fn(self._study_key))
+                        stack.enter_context(cm)
+                    else:
+                        cm_candidate = sync_sdk.study_context(self._study_key)
+                        if hasattr(cm_candidate, "__enter__") and hasattr(cm_candidate, "__exit__"):
+                            stack.enter_context(cm_candidate)
+                            stack.enter_context(core_study_context(self._study_key))
+                        else:
+                            stack.enter_context(sdk_governance_context(sync_sdk))
+                            stack.enter_context(core_study_context(self._study_key))
+                else:
+                    stack.enter_context(sdk_governance_context(sync_sdk))
+                    stack.enter_context(core_study_context(self._study_key))
+            else:
+                sc_fn = getattr(sync_sdk, "study_context", None)
+                if callable(sc_fn):
+                    cm = cast(AbstractContextManager[Any], sc_fn(self._study_key))
+                    stack.enter_context(cm)
+                else:
+                    stack.enter_context(sdk_governance_context(sync_sdk))
+                    stack.enter_context(core_study_context(self._study_key))
+        except BaseException:
+            stack.close()
+            raise
+        self._stacks.append(stack)
+        return self._adapter
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        if not self._stacks:
+            return None
+        return self._stacks.pop().__exit__(exc_type, exc_val, exc_tb)
+
+    async def __aenter__(self) -> SyncToAsyncFacadeAdapter:
+        return self.__enter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        return self.__exit__(exc_type, exc_val, exc_tb)
 
 
 class SyncToAsyncFacadeAdapter:
@@ -416,28 +502,9 @@ class SyncToAsyncFacadeAdapter:
         """Return the configuration object from the wrapped SDK if available."""
         return getattr(self._sync_sdk, "config", None)
 
-    @contextmanager
-    def study_context(self, study_key: str) -> Iterator[SyncToAsyncFacadeAdapter]:
+    def study_context(self, study_key: str) -> _AdapterStudyContextManager:
         """Enter the wrapped SDK's ``study_context`` if available, else core ``study_context``."""
-        from imednet.core.context import sdk_governance_context
-        from imednet.core.context import study_context as core_study_context
-
-        sc_fn = getattr(self._sync_sdk, "study_context", None)
-        if callable(sc_fn) and not isinstance(sc_fn, NonCallableMock):
-            cm = cast(AbstractContextManager[Any], sc_fn(study_key))
-            with cm:
-                yield self
-            return
-        if isinstance(self._sync_sdk, NonCallableMock) and _mock_has_configured_attr(
-            self._sync_sdk, "study_context"
-        ):
-            cm_candidate = self._sync_sdk.study_context(study_key)
-            if hasattr(cm_candidate, "__enter__") and hasattr(cm_candidate, "__exit__"):
-                with cm_candidate, core_study_context(study_key):
-                    yield self
-                return
-        with sdk_governance_context(self._sync_sdk), core_study_context(study_key):
-            yield self
+        return _AdapterStudyContextManager(self, study_key)
 
     async def _invoke(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         fn = getattr(self._sync_sdk, method_name)

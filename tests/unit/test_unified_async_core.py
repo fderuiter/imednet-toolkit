@@ -594,6 +594,251 @@ async def _fail_coro() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sync_to_async_adapter_fetch_result_and_policy() -> None:
+    """Verify SyncToAsyncFacadeAdapter wraps fetch_result asynchronously and preserves AttributeError."""
+    import threading
+    from unittest.mock import MagicMock
+
+    from imednet.config import ResultResolutionPolicy
+    from imednet.models.jobs import JobStatus
+    from imednet.utils.job_poller import (
+        fetch_terminal_job_result_async,
+        resolve_async_sdk_result_fetcher,
+    )
+
+    main_tid = threading.get_ident()
+    observed_tids: list[int] = []
+
+    class _SyncJobsStub:
+        def fetch_result(self, result_url: str) -> dict[str, Any]:
+            observed_tids.append(threading.get_ident())
+            return {"url": result_url, "ok": True}
+
+    class _SyncSdkStub:
+        def __init__(self, policy: ResultResolutionPolicy = ResultResolutionPolicy.IF_RESULT_URL):
+            self.jobs = _SyncJobsStub()
+            self.forms = object()
+            self.config = type("_Cfg", (), {"result_resolution_policy": policy})()
+
+    # offload_threads=False runs inline and returns an awaitable result fetcher
+    inline_adapter = SyncToAsyncFacadeAdapter(_SyncSdkStub(), offload_threads=False)  # type: ignore[arg-type]
+    inline_fetcher = resolve_async_sdk_result_fetcher(inline_adapter)
+    assert inline_fetcher is not None
+    status_inline = JobStatus(
+        batchId="B-1",
+        state="COMPLETED",
+        resultUrl="https://example.invalid/results/B-1",
+    )
+    resolved_inline = await fetch_terminal_job_result_async(status_inline, inline_fetcher)
+    assert resolved_inline.results == {"url": "https://example.invalid/results/B-1", "ok": True}
+    assert observed_tids[-1] == main_tid
+
+    # offload_threads=True offloads fetch_result to a worker thread
+    offload_adapter = SyncToAsyncFacadeAdapter(_SyncSdkStub(), offload_threads=True)  # type: ignore[arg-type]
+    offload_fetcher = resolve_async_sdk_result_fetcher(offload_adapter)
+    assert offload_fetcher is not None
+    status_offload = JobStatus(
+        batchId="B-2",
+        state="COMPLETED",
+        resultUrl="https://example.invalid/results/B-2",
+    )
+    resolved_offload = await fetch_terminal_job_result_async(status_offload, offload_fetcher)
+    assert resolved_offload.results == {"url": "https://example.invalid/results/B-2", "ok": True}
+    assert observed_tids[-1] != main_tid
+
+    # ResultResolutionPolicy cooperation and explicit resolve_results overrides
+    assert resolve_async_sdk_result_fetcher(inline_adapter, resolve_results=False) is None
+    never_adapter = SyncToAsyncFacadeAdapter(
+        _SyncSdkStub(policy=ResultResolutionPolicy.NEVER),  # type: ignore[arg-type]
+    )
+    assert resolve_async_sdk_result_fetcher(never_adapter) is None
+    assert resolve_async_sdk_result_fetcher(never_adapter, resolve_results=True) is not None
+
+    # Non-job endpoint without fetch_result raises AttributeError
+    with pytest.raises(AttributeError):
+        _ = inline_adapter.forms.fetch_result
+
+    # Minimal sync SDK whose jobs endpoint omits fetch_result -> AttributeError -> None
+    class _NoFetchJobsSdk:
+        jobs = object()
+
+    no_fetch_adapter = SyncToAsyncFacadeAdapter(_NoFetchJobsSdk())  # type: ignore[arg-type]
+    with pytest.raises(AttributeError):
+        _ = no_fetch_adapter.jobs.fetch_result
+    assert resolve_async_sdk_result_fetcher(no_fetch_adapter) is None
+
+    # Non-callable fetch_result returns None from resolve_async_sdk_result_fetcher
+    class _NonCallableFetchSdk:
+        jobs = type("_Jobs", (), {"fetch_result": None})()
+
+    non_callable_adapter = SyncToAsyncFacadeAdapter(_NonCallableFetchSdk())  # type: ignore[arg-type]
+    assert non_callable_adapter.jobs.fetch_result is None
+    assert resolve_async_sdk_result_fetcher(non_callable_adapter) is None
+
+    # NonCallableMock jobs endpoint without configured fetch_result raises AttributeError
+    mock_sdk_unconfigured = MagicMock()
+    mock_sdk_unconfigured.jobs = MagicMock()
+    unconfigured_adapter = SyncToAsyncFacadeAdapter(mock_sdk_unconfigured)
+    with pytest.raises(AttributeError):
+        _ = unconfigured_adapter.jobs.fetch_result
+    assert resolve_async_sdk_result_fetcher(unconfigured_adapter) is None
+
+    # NonCallableMock jobs endpoint with configured fetch_result wraps and resolves
+    mock_sdk_configured = MagicMock()
+    mock_jobs = MagicMock()
+    mock_jobs.fetch_result = MagicMock(return_value={"mocked": True})
+    mock_sdk_configured.jobs = mock_jobs
+    configured_adapter = SyncToAsyncFacadeAdapter(mock_sdk_configured)
+    mock_fetcher = resolve_async_sdk_result_fetcher(configured_adapter)
+    assert mock_fetcher is not None
+    status_mock = JobStatus(
+        batchId="B-3",
+        state="COMPLETED",
+        resultUrl="https://example.invalid/results/B-3",
+    )
+    resolved_mock = await fetch_terminal_job_result_async(status_mock, mock_fetcher)
+    assert resolved_mock.results == {"mocked": True}
+    mock_jobs.fetch_result.assert_called_once_with("https://example.invalid/results/B-3")
+
+
+@pytest.mark.asyncio
+async def test_sync_to_async_adapter_study_context_sync_async_nested_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SyncToAsyncFacadeAdapter.study_context supports with, async with, nesting, and cleanup."""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    import imednet.core.context as core_ctx
+    from imednet.core.context import get_base_url_context, get_study_context
+
+    # 1. Real ImednetSDK delegation in both sync `with` and `async with`, including nesting
+    state = SimulationState()
+    with ImednetSDK(simulation_mode=True, transport=SimulationTransport(state)) as sync_sdk:
+        adapter = SyncToAsyncFacadeAdapter(sync_sdk)
+        assert get_study_context() is None
+        async with adapter.study_context("OUTER") as outer_bound:
+            assert outer_bound is adapter
+            assert get_study_context() == "OUTER"
+            with adapter.study_context("INNER") as inner_bound:
+                assert inner_bound is adapter
+                assert get_study_context() == "INNER"
+            assert get_study_context() == "OUTER"
+
+            # Reusing the same context manager instance across nested with/async with blocks
+            reusable_cm = adapter.study_context("REUSED")
+            with reusable_cm:
+                assert get_study_context() == "REUSED"
+                async with reusable_cm:
+                    assert get_study_context() == "REUSED"
+                assert get_study_context() == "REUSED"
+            assert get_study_context() == "OUTER"
+
+            # Exception inside async with unwinds inner context while preserving outer context
+            with pytest.raises(RuntimeError, match="inner-boom"):
+                async with adapter.study_context("FAIL_INNER"):
+                    assert get_study_context() == "FAIL_INNER"
+                    raise RuntimeError("inner-boom")
+            assert get_study_context() == "OUTER"
+        assert get_study_context() is None
+
+        # Calling __exit__ on an unentered manager is a safe no-op
+        unentered = adapter.study_context("UNUSED")
+        assert unentered.__exit__(None, None, None) is None
+
+    # 2. Configured NonCallableMock delegation (with context manager return and non-CM fallback)
+    entered_mock_cm: list[str] = []
+
+    @contextmanager
+    def _mock_cm(study_key: str) -> Any:
+        entered_mock_cm.append(f"enter:{study_key}")
+        try:
+            yield
+        finally:
+            entered_mock_cm.append(f"exit:{study_key}")
+
+    mock_sdk = MagicMock()
+    mock_sdk.study_context = MagicMock(side_effect=_mock_cm)
+    mock_adapter = SyncToAsyncFacadeAdapter(mock_sdk)
+    async with mock_adapter.study_context("MOCK_S1") as bound_mock:
+        assert bound_mock is mock_adapter
+        assert get_study_context() == "MOCK_S1"
+    assert entered_mock_cm == ["enter:MOCK_S1", "exit:MOCK_S1"]
+    assert get_study_context() is None
+
+    # Non-context-manager return from configured mock falls back to governance + core study_context
+    mock_sdk_non_cm = MagicMock()
+    mock_sdk_non_cm.study_context = MagicMock(return_value=object())
+    non_cm_adapter = SyncToAsyncFacadeAdapter(mock_sdk_non_cm)
+    async with non_cm_adapter.study_context("MOCK_FALLBACK"):
+        assert get_study_context() == "MOCK_FALLBACK"
+    assert get_study_context() is None
+
+    # Unconfigured NonCallableMock falls back to governance + core study_context without spawning attr
+    unconfigured_mock_sdk = MagicMock()
+    unconfigured_mock_adapter = SyncToAsyncFacadeAdapter(unconfigured_mock_sdk)
+    async with unconfigured_mock_adapter.study_context("UNCONFIGURED_MOCK"):
+        assert get_study_context() == "UNCONFIGURED_MOCK"
+    assert get_study_context() is None
+
+    # 3. Minimal stub without study_context uses sdk_governance_context + core_study_context
+    class _MinimalSyncStub:
+        def __init__(self, base_url: str) -> None:
+            self.config = type("_Cfg", (), {"base_url": base_url})()
+
+    outer_stub_adapter = SyncToAsyncFacadeAdapter(
+        _MinimalSyncStub("https://outer.example.invalid/api/v1/edc")  # type: ignore[arg-type]
+    )
+    inner_stub_adapter = SyncToAsyncFacadeAdapter(
+        _MinimalSyncStub("https://inner.example.invalid/api/v1/edc")  # type: ignore[arg-type]
+    )
+    with outer_stub_adapter.study_context("STUB_OUTER"):
+        assert get_study_context() == "STUB_OUTER"
+        assert get_base_url_context() == "https://outer.example.invalid"
+        async with inner_stub_adapter.study_context("STUB_INNER"):
+            assert get_study_context() == "STUB_INNER"
+            assert get_base_url_context() == "https://inner.example.invalid"
+        assert get_study_context() == "STUB_OUTER"
+        assert get_base_url_context() == "https://outer.example.invalid"
+    assert get_study_context() is None
+    assert get_base_url_context() is None
+
+    # 4. Entry failure closes partially entered ExitStack so outer study & governance stay intact
+    entry_events: list[str] = []
+
+    @contextmanager
+    def _tracking_cm(study_key: str) -> Any:
+        entry_events.append(f"enter:{study_key}")
+        try:
+            yield
+        finally:
+            entry_events.append(f"exit:{study_key}")
+
+    failing_mock_sdk = MagicMock()
+    failing_mock_sdk.study_context = MagicMock(side_effect=_tracking_cm)
+    failing_adapter = SyncToAsyncFacadeAdapter(failing_mock_sdk)
+
+    real_core_study_context = core_ctx.study_context
+
+    def _failing_core_study_context(study_key: str) -> Any:
+        if study_key == "BOOM_ENTRY":
+            raise ValueError("entry-failed")
+        return real_core_study_context(study_key)
+
+    with outer_stub_adapter.study_context("SAFE_OUTER"):
+        monkeypatch.setattr(core_ctx, "study_context", _failing_core_study_context)
+        with pytest.raises(ValueError, match="entry-failed"):
+            async with failing_adapter.study_context("BOOM_ENTRY"):
+                pass  # pragma: no cover
+        monkeypatch.undo()
+        assert entry_events == ["enter:BOOM_ENTRY", "exit:BOOM_ENTRY"]
+        assert get_study_context() == "SAFE_OUTER"
+        assert get_base_url_context() == "https://outer.example.invalid"
+    assert get_study_context() is None
+    assert get_base_url_context() is None
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_backpressure_filters_failures_and_datadict_fallbacks(
     tmp_path: Path,
 ) -> None:
