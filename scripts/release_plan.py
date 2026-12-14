@@ -253,6 +253,40 @@ def resolve_release_packages_from_paths(
     return plan_release_packages_from_paths(parsed, active_packages)
 
 
+def resolve_dispatch_packages(ref: str, requested: str, repo_root: Path) -> list[str]:
+    """Resolve a manual release from configured workspace paths and package names."""
+    active = discover_active_packages(repo_root)
+    config = json.loads((repo_root / "release-please-config.json").read_text(encoding="utf-8"))
+    names = {
+        package: config["packages"][f"packages/{package}"]["package-name"]
+        for package in active
+        if f"packages/{package}" in config["packages"]
+    }
+    if not names:
+        raise ValueError("No configured workspace packages to release.")
+
+    if ref.startswith("refs/tags/"):
+        tag = ref.removeprefix("refs/tags/")
+        if re.fullmatch(r"v[0-9][A-Za-z0-9.+-]*", tag):
+            return list(names)
+        name, separator, version = tag.rpartition("-v")
+        matches = [package for package, configured in names.items() if name == configured]
+        if separator and re.fullmatch(r"[0-9][A-Za-z0-9.+-]*", version) and len(matches) == 1:
+            return matches
+        raise ValueError(f"Unknown or ambiguous release tag: {tag!r}")
+
+    if ref != "refs/heads/main":
+        raise ValueError(f"Manual releases require main or a release tag, got {ref!r}.")
+    if not requested.strip():
+        return list(names)
+
+    selected = list(dict.fromkeys(part.strip() for part in requested.split(",")))
+    for package in selected:
+        if package not in names:
+            raise ValueError(f"Invalid package {package!r}. Expected one of: {', '.join(names)}")
+    return selected
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint printing a JSON array of release-impacted workspace packages."""
     parser = argparse.ArgumentParser(
@@ -261,6 +295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "or .release-please-manifest.json diffs."
         )
     )
+    parser.add_argument("--dispatch-ref", help="Git ref for a manual release.")
+    parser.add_argument("--dispatch-packages", default="", help="Optional manual package list.")
     parser.add_argument(
         "--paths-released",
         default=None,
@@ -290,7 +326,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
-    if args.paths_released is not None:
+    if args.dispatch_ref is not None:
+        packages = resolve_dispatch_packages(args.dispatch_ref, args.dispatch_packages, repo_root)
+    elif args.paths_released is not None:
         packages = resolve_release_packages_from_paths(
             paths_released_json=args.paths_released,
             repo_root=repo_root,

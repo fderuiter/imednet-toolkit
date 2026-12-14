@@ -211,7 +211,7 @@ and after that push. The release job verifies that each matching GitHub tag poin
 to the exact release commit before publishing. A push with no version bumps and no
 new GitHub Releases leaves publishing idle. Manual recovery is supported via `workflow_dispatch` on
 `main` (with an optional comma-separated `packages` input such as `plugins-tui` or
-`core,plugins-sinks`, defaulting to all five active packages when omitted) or a release tag ref.
+`core,plugins-sinks`, defaulting to all configured workspace packages when omitted) or a release tag ref.
 Before signing SLSA build provenance attestations or uploading distributions, each `publish` job
 queries `https://pypi.org/pypi/<name>/<version>/json` and skips attestation, PyPI upload, and
 checksum artifact upload when that version is already published on PyPI. The post-publish

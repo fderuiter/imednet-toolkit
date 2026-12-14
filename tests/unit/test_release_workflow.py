@@ -132,18 +132,8 @@ def _eval_release_plan_if(
     assert "inputs.paths_released != ''" in expr
     assert "chore: release main" not in expr
     assert "head_commit.message" not in expr
-    tag_prefixes = (
-        "refs/tags/imednet-v",
-        "refs/tags/imednet-workflows-v",
-        "refs/tags/apache-airflow-providers-imednet-v",
-        "refs/tags/imednet-plugins-sinks-v",
-        "refs/tags/imednet-tui-v",
-        "refs/tags/v",
-    )
-    for prefix in tag_prefixes:
-        assert f"startsWith(github.ref, '{prefix}')" in expr
-
-    is_release_tag = any(ref.startswith(prefix) for prefix in tag_prefixes)
+    assert "startsWith(github.ref, 'refs/tags/')" in expr
+    is_release_tag = ref.startswith("refs/tags/")
     is_allowed_workflow_call = (
         event_name != "workflow_dispatch" and ref == "refs/heads/main" and paths_released != ""
     )
@@ -207,8 +197,11 @@ def test_release_plan_guard_restricts_workflow_call_and_workflow_dispatch(
     assert not _eval_release_plan_if(
         plan_if, ref="refs/heads/feature-branch", event_name="workflow_dispatch", paths_released=""
     )
-    assert not _eval_release_plan_if(
-        plan_if, ref="refs/tags/not-a-release", event_name="workflow_dispatch", paths_released=""
+    assert _eval_release_plan_if(
+        plan_if,
+        ref="refs/tags/future-distribution-v1.0.0",
+        event_name="workflow_dispatch",
+        paths_released="",
     )
     assert not _eval_release_plan_if(
         plan_if,
@@ -280,15 +273,7 @@ def _run_determine_packages(
         ("refs/tags/imednet-plugins-sinks-v1.0.1", ["plugins-sinks"]),
         (
             "refs/tags/v1.0.0",
-            ["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"],
-        ),
-        (
-            "refs/tags/custom-tag",
-            ["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"],
-        ),
-        (
-            "refs/heads/other-branch",
-            ["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"],
+            ["core", "plugins-sinks", "plugins-tui", "plugins-workflows", "providers-airflow"],
         ),
     ],
 )
@@ -298,6 +283,28 @@ def test_tag_and_fallback_package_resolution(
     """Verify that tag resolution and fallback resolution output expected packages."""
     packages = _run_determine_packages(determine_packages_script, github_ref, tmp_path, cwd=ROOT)
     assert packages == expected_packages
+
+
+def test_manual_release_discovers_new_package_from_metadata(tmp_path: Path) -> None:
+    from scripts.release_plan import resolve_dispatch_packages
+
+    directory = tmp_path / "packages" / "future"
+    directory.mkdir(parents=True)
+    (directory / "pyproject.toml").write_text(
+        '[project]\nname = "future-distribution"\nversion = "1.0.0"\n', encoding="utf-8"
+    )
+    (tmp_path / "release-please-config.json").write_text(
+        json.dumps({"packages": {"packages/future": {"package-name": "future-distribution"}}}),
+        encoding="utf-8",
+    )
+
+    assert resolve_dispatch_packages("refs/heads/main", "", tmp_path) == ["future"]
+    assert resolve_dispatch_packages("refs/heads/main", "future", tmp_path) == ["future"]
+    assert resolve_dispatch_packages("refs/tags/future-distribution-v1.0.0", "", tmp_path) == [
+        "future"
+    ]
+    with pytest.raises(ValueError, match="Unknown or ambiguous release tag"):
+        resolve_dispatch_packages("refs/tags/custom-tag", "", tmp_path)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
@@ -1069,10 +1076,10 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
     outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
     assert json.loads(outputs["packages"]) == [
         "core",
-        "plugins-workflows",
-        "providers-airflow",
         "plugins-sinks",
         "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
     ]
     assert json.loads(outputs["test_packages"]) == [
         "core",
@@ -1636,10 +1643,10 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
     )
     assert json.loads(outputs["packages"]) == [
         "core",
-        "plugins-workflows",
-        "providers-airflow",
         "plugins-sinks",
         "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
     ]
 
     # Invalid or empty segments fail fast in plan
