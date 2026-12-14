@@ -1172,15 +1172,29 @@ def build_odm_archive(
     metadata_version_oid: str = "MDV.001",
     metadata_version_name: str | None = None,
     file_oid: str | None = None,
-    file_type: Literal["Snapshot", "Transactional"] = "Snapshot",
+    file_type: Literal["Snapshot", "Transactional"] | None = None,
     creation_datetime: str | None = None,
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
     enrichment_pipeline: Any = None,
     include_deleted: bool = False,
 ) -> OdmArchive:
-    """Build a complete, deterministic CDISC ODM 1.3.2 :class:`OdmArchive` snapshot."""
-    allow_remove = file_type == "Transactional"
+    """Build a complete, deterministic CDISC ODM 1.3.2 :class:`OdmArchive`.
+
+    When ``file_type`` is ``None``, resolves to ``"Transactional"`` if
+    ``include_deleted`` is ``True`` and ``"Snapshot"`` otherwise. Raises
+    :class:`ValueError` when ``file_type="Snapshot"`` is combined with
+    ``include_deleted=True``.
+    """
+    if file_type == "Snapshot" and include_deleted:
+        raise ValueError(
+            "file_type='Snapshot' cannot be combined with include_deleted=True because "
+            "CDISC ODM 1.3.2 forbids TransactionType='Remove' in Snapshot files"
+        )
+    resolved_file_type: Literal["Snapshot", "Transactional"] = (
+        file_type if file_type is not None else ("Transactional" if include_deleted else "Snapshot")
+    )
+    allow_remove = resolved_file_type == "Transactional"
     records_list = [
         rec
         for rec in records
@@ -1917,7 +1931,7 @@ def build_odm_archive(
 
     return OdmArchive(
         fileOID=file_oid or f"ODM.{make_oid_slug(study_key)}",
-        fileType=file_type,
+        fileType=resolved_file_type,
         odmVersion="1.3.2",
         creationDateTime=resolved_creation_dt,
         originator="imednet-toolkit",
