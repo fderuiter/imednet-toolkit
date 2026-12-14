@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.0.0...imednet-plugins-sinks-v2.0.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+* **sinks:** centralize SPI mapper lifecycle and label-aware columnar masking ([#2380](https://github.com/fderuiter/imednet-toolkit/issues/2380)) ([1be3d50](https://github.com/fderuiter/imednet-toolkit/commit/1be3d50a8274564b8f711c84b781123ebde971e1))
+
 ## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v1.1.0...imednet-plugins-sinks-v2.0.0) (2026-12-13)
 
 
