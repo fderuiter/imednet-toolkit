@@ -4281,3 +4281,296 @@ def test_build_odm_archive_file_type_resolution_and_snapshot_conflict() -> None:
                 include_deleted=True,
                 mask_phi=False,
             )
+
+
+def test_build_odm_archive_multi_variable_queries_and_null_item_whitelist(
+    tmp_path: Path,
+) -> None:
+    """build_odm_archive handles multi-variable queries on one record and whitelisted queried-only null items."""
+    forms = [Form(form_id=1, form_key="DM", form_name="Demographics")]
+    variables = [
+        Variable(variable_id=1, variable_name="AGE", label="Age", form_id=1, form_key="DM"),
+        Variable(
+            variable_id=2,
+            variable_name="BMI",
+            label="Body Mass Index",
+            form_id=1,
+            form_key="DM",
+        ),
+        Variable(variable_id=3, variable_name="SEX", label="Sex", form_id=1, form_key="DM"),
+        Variable(
+            variable_id=4,
+            variable_name="WEIGHT",
+            label="Weight",
+            form_id=1,
+            form_key="DM",
+        ),
+    ]
+    records = [
+        Record(
+            study_key="S_MULTI_Q",
+            record_id=101,
+            subject_key="SUBJ-01",
+            site_id=1,
+            form_id=1,
+            form_key="DM",
+            record_data={"SEX": "F", "AGE": 34},
+        )
+    ]
+    queries = [
+        Query(
+            annotation_id=8001,
+            record_id=101,
+            subject_key="SUBJ-01",
+            variable="WEIGHT",
+            description="Missing weight value",
+            status=QueryStatus.OPEN,
+        ),
+        Query(
+            annotation_id=8002,
+            record_id=101,
+            subject_key="SUBJ-01",
+            variable="AGE",
+            description="Confirm age",
+            status=QueryStatus.OPEN,
+        ),
+        Query(
+            annotation_id=8003,
+            record_id=101,
+            subject_key="SUBJ-01",
+            variable="BMI",
+            description="Missing BMI value",
+            status=QueryStatus.OPEN,
+        ),
+    ]
+
+    # 1. Unfiltered archive: preserves sorted variable ordering and emits IsNull="Yes" for absent queried vars
+    archive = build_odm_archive(
+        "S_MULTI_Q",
+        forms=forms,
+        variables=variables,
+        records=records,
+        queries=queries,
+        mask_phi=False,
+    )
+    out_path = tmp_path / "multi_q.odm.xml"
+    to_odm_file(archive, out_path, mask_phi=False)
+    assert validate_odm_xml(out_path) == []
+    loaded = load_odm_archive(out_path, strict=True)
+
+    items = loaded.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups[0].items
+    assert [it.item_oid for it in items] == ["AGE", "BMI", "SEX", "WEIGHT"]
+    by_oid = {it.item_oid: it for it in items}
+    assert by_oid["AGE"].value == "34"
+    assert by_oid["AGE"].is_null is False
+    assert by_oid["AGE"].annotation_id == "ANN_8002_1"
+    assert by_oid["BMI"].value is None
+    assert by_oid["BMI"].is_null is True
+    assert by_oid["BMI"].annotation_id == "ANN_8003_1"
+    assert by_oid["SEX"].value == "F"
+    assert by_oid["SEX"].is_null is False
+    assert by_oid["SEX"].annotation_id is None
+    assert by_oid["WEIGHT"].value is None
+    assert by_oid["WEIGHT"].is_null is True
+    assert by_oid["WEIGHT"].annotation_id == "ANN_8001_1"
+    global_ann_ids = {ann.id for ann in loaded.clinical_data[0].annotations}
+    assert {"ANN_8001_1", "ANN_8002_1", "ANN_8003_1"}.issubset(global_ann_ids)
+
+    # 2. Whitelisted export: retains whitelisted queried-only null item and filters unlisted queried var
+    wl_archive = build_odm_archive(
+        "S_MULTI_Q",
+        forms=forms,
+        variables=variables,
+        records=records,
+        queries=queries,
+        variable_whitelist=["AGE", "BMI"],
+        mask_phi=False,
+    )
+    wl_path = tmp_path / "multi_q_wl.odm.xml"
+    to_odm_file(wl_archive, wl_path, mask_phi=False)
+    assert validate_odm_xml(wl_path) == []
+    loaded_wl = load_odm_archive(wl_path, strict=True)
+    wl_items = loaded_wl.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups[0].items
+    assert [it.item_oid for it in wl_items] == ["AGE", "BMI"]
+    wl_by_oid = {it.item_oid: it for it in wl_items}
+    assert wl_by_oid["BMI"].is_null is True
+    assert wl_by_oid["BMI"].annotation_id == "ANN_8003_1"
+    assert wl_by_oid["AGE"].annotation_id == "ANN_8002_1"
+
+
+def test_build_odm_archive_non_integer_and_boolean_record_ids_skip_query_index(
+    tmp_path: Path,
+) -> None:
+    """Records with None, string, or boolean record_id skip queried_vars_by_rec lookup cleanly."""
+    records: list[dict[str, Any]] = [
+        {
+            "recordId": 0,
+            "subjectKey": "SUBJ-INT-0",
+            "formKey": "DM",
+            "recordData": {"AGE": 20},
+        },
+        {
+            "recordId": 1,
+            "subjectKey": "SUBJ-INT-1",
+            "formKey": "DM",
+            "recordData": {"AGE": 21},
+        },
+        {
+            "recordId": False,
+            "subjectKey": "SUBJ-BOOL-FALSE",
+            "formKey": "DM",
+            "recordData": {"AGE": 22},
+        },
+        {
+            "recordId": True,
+            "subjectKey": "SUBJ-BOOL-TRUE",
+            "formKey": "DM",
+            "recordData": {"AGE": 23},
+        },
+        {
+            "recordId": "1",
+            "subjectKey": "SUBJ-STR-1",
+            "formKey": "DM",
+            "recordData": {"AGE": 24},
+        },
+        {
+            "recordId": None,
+            "subjectKey": "SUBJ-NONE",
+            "formKey": "DM",
+            "recordData": {"AGE": 25},
+        },
+    ]
+    queries = [
+        Query(
+            annotation_id=9000,
+            record_id=0,
+            subject_key="SUBJ-INT-0",
+            variable="Q_FOR_ZERO",
+            description="Query for integer record 0",
+            status=QueryStatus.OPEN,
+        ),
+        Query(
+            annotation_id=9001,
+            record_id=1,
+            subject_key="SUBJ-INT-1",
+            variable="Q_FOR_ONE",
+            description="Query for integer record 1",
+            status=QueryStatus.OPEN,
+        ),
+    ]
+
+    archive = build_odm_archive(
+        "S_EDGE_RIDS",
+        records=records,
+        queries=queries,
+        mask_phi=False,
+    )
+    out_path = tmp_path / "edge_rids.odm.xml"
+    to_odm_file(archive, out_path, mask_phi=False)
+    assert validate_odm_xml(out_path) == []
+
+    by_subj = {s.subject_key: s for s in archive.clinical_data[0].subjects}
+
+    def _item_map(subj_key: str) -> dict[str, Any]:
+        ig = by_subj[subj_key].study_events[0].forms[0].item_groups[0]
+        return {it.item_oid: it for it in ig.items}
+
+    int0_items = _item_map("SUBJ-INT-0")
+    assert set(int0_items) == {"AGE", "Q_FOR_ZERO"}
+    assert int0_items["Q_FOR_ZERO"].is_null is True
+    assert int0_items["Q_FOR_ZERO"].annotation_id == "ANN_9000_1"
+
+    int1_items = _item_map("SUBJ-INT-1")
+    assert set(int1_items) == {"AGE", "Q_FOR_ONE"}
+    assert int1_items["Q_FOR_ONE"].is_null is True
+    assert int1_items["Q_FOR_ONE"].annotation_id == "ANN_9001_1"
+
+    for non_int_subj in ("SUBJ-BOOL-FALSE", "SUBJ-BOOL-TRUE", "SUBJ-STR-1", "SUBJ-NONE"):
+        non_int_items = _item_map(non_int_subj)
+        assert set(non_int_items) == {"AGE"}
+        assert non_int_items["AGE"].annotation_id is None
+
+
+def test_build_odm_archive_preindexed_queried_vars_many_records() -> None:
+    """build_odm_archive accurately attaches queried variables across many queried records."""
+    record_count = 600
+    forms = [Form(form_id=1, form_key="VS", form_name="Vital Signs")]
+    variables = [
+        Variable(variable_id=1, variable_name="HR", label="Heart Rate", form_id=1, form_key="VS"),
+        Variable(
+            variable_id=2,
+            variable_name="SBP",
+            label="Systolic BP",
+            form_id=1,
+            form_key="VS",
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="TEMP",
+            label="Temperature",
+            form_id=1,
+            form_key="VS",
+        ),
+    ]
+    records = [
+        Record(
+            study_key="S_SCALE",
+            record_id=idx,
+            subject_key=f"SUBJ-{idx:04d}",
+            site_id=1,
+            form_id=1,
+            form_key="VS",
+            record_data={"HR": 60 + (idx % 40)},
+        )
+        for idx in range(1, record_count + 1)
+    ]
+    queries: list[Query] = []
+    for idx in range(1, record_count + 1):
+        # Every record has a query on absent SBP; every 5th also has a query on absent TEMP
+        queries.append(
+            Query(
+                annotation_id=10_000 + idx * 2,
+                record_id=idx,
+                subject_key=f"SUBJ-{idx:04d}",
+                variable="SBP",
+                description=f"Provide SBP for {idx}",
+                status=QueryStatus.OPEN,
+            )
+        )
+        if idx % 5 == 0:
+            queries.append(
+                Query(
+                    annotation_id=10_000 + idx * 2 + 1,
+                    record_id=idx,
+                    subject_key=f"SUBJ-{idx:04d}",
+                    variable="TEMP",
+                    description=f"Provide TEMP for {idx}",
+                    status=QueryStatus.OPEN,
+                )
+            )
+
+    archive = build_odm_archive(
+        "S_SCALE",
+        forms=forms,
+        variables=variables,
+        records=records,
+        queries=queries,
+        mask_phi=False,
+    )
+
+    subjects = archive.clinical_data[0].subjects
+    assert len(subjects) == record_count
+    assert len(archive.clinical_data[0].annotations) == len(queries)
+
+    for idx, subj in enumerate(subjects, 1):
+        assert subj.subject_key == f"SUBJ-{idx:04d}"
+        items = subj.study_events[0].forms[0].item_groups[0].items
+        expected_oids = ["HR", "SBP", "TEMP"] if idx % 5 == 0 else ["HR", "SBP"]
+        assert [it.item_oid for it in items] == expected_oids
+        by_oid = {it.item_oid: it for it in items}
+        assert by_oid["HR"].is_null is False
+        assert by_oid["SBP"].is_null is True
+        assert by_oid["SBP"].annotation_id == f"ANN_{10_000 + idx * 2}_1"
+        if idx % 5 == 0:
+            assert by_oid["TEMP"].is_null is True
+            assert by_oid["TEMP"].annotation_id == f"ANN_{10_000 + idx * 2 + 1}_1"

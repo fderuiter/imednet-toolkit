@@ -1590,6 +1590,9 @@ def build_odm_archive(
         record_variable_labels=record_variable_labels or None,
         sensitive_record_variables=sensitive_record_variables or None,
     )
+    queried_vars_by_rec: dict[int, set[str]] = {}
+    for q_rid, vn in ann_by_rec_var:
+        queried_vars_by_rec.setdefault(q_rid, set()).add(vn)
 
     # Group records deterministically:
     # - Subject-assigned records: Subject -> (StudyEventOID, RepeatKey) -> FormOID -> [ItemGroupData]
@@ -1702,10 +1705,8 @@ def build_odm_archive(
         inherited_sens_vars = inherited_sensitive_by_rec_id.get(id(rec), set())
 
         # Also include any queried variable on this record as IsNull="Yes" if absent from rec_data_map
-        queried_vars_for_rec = (
-            {vn for (q_rid, vn) in ann_by_rec_var if q_rid == rid_int}
-            if rid_int is not None
-            else set()
+        queried_vars_for_rec: set[str] | frozenset[str] = (
+            queried_vars_by_rec.get(rid_int, frozenset()) if rid_int is not None else frozenset()
         )
         all_var_names = sorted(set(rec_data_map.keys()) | queried_vars_for_rec)
 
