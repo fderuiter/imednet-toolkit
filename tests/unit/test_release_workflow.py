@@ -22,6 +22,7 @@ import tighten_dependencies as td
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 RELEASE_PLEASE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release-please.yml"
+PYPI_PARITY_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "pypi-parity.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 MAIN_ASSURANCE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "main-assurance.yml"
 MANIFEST_PATH = ROOT / ".release-please-manifest.json"
@@ -45,6 +46,12 @@ def release_please_workflow() -> dict:
 
 
 @pytest.fixture
+def pypi_parity_workflow() -> dict:
+    source = PYPI_PARITY_WORKFLOW_PATH.read_text(encoding="utf-8")
+    return yaml.load(source, Loader=yaml.BaseLoader)
+
+
+@pytest.fixture
 def determine_packages_script(release_workflow: dict) -> str:
     steps = release_workflow["jobs"]["plan"]["steps"]
     step = next(s for s in steps if s.get("id") == "determine-packages")
@@ -59,6 +66,10 @@ def test_release_workflow_triggers_and_concurrency(release_workflow: dict) -> No
     paths_input = on_cfg["workflow_call"]["inputs"]["paths_released"]
     assert paths_input["required"] == "true"
     assert paths_input["type"] == "string"
+    release_ref_input = on_cfg["workflow_call"]["inputs"]["release_ref"]
+    assert release_ref_input["required"] == "false"
+    assert release_ref_input["type"] == "string"
+    assert release_ref_input["default"] == ""
     assert "workflow_dispatch" in on_cfg
 
     concurrency = release_workflow.get("concurrency")
@@ -93,6 +104,9 @@ def test_release_workflow_permissions(release_workflow: dict) -> None:
     assert jobs["release-assets"]["permissions"] == {"contents": "write"}
     assert "environment" not in jobs["release-assets"]
     assert jobs["release-assets"]["needs"] == ["plan", "publish"]
+    assert jobs["verify-pypi-parity"]["permissions"] == {"contents": "read"}
+    assert "environment" not in jobs["verify-pypi-parity"]
+    assert jobs["verify-pypi-parity"]["needs"] == ["plan", "publish"]
 
 
 def _eval_release_plan_if(
@@ -598,6 +612,7 @@ def test_release_please_permissions_and_app_token_scoping(
     assert job["outputs"] == {
         "releases_created": "${{ steps.release.outputs.releases_created }}",
         "paths_released": "${{ steps.release.outputs.paths_released }}",
+        "release_ref": "${{ steps.resolve-release-ref.outputs.release_ref }}",
     }
 
     release_job = release_please_workflow["jobs"]["release"]
@@ -605,7 +620,8 @@ def test_release_please_permissions_and_app_token_scoping(
     assert release_job["if"] == "${{ needs.release-please.outputs.releases_created == 'true' }}"
     assert release_job["uses"] == "./.github/workflows/release.yml"
     assert release_job["with"] == {
-        "paths_released": "${{ needs.release-please.outputs.paths_released }}"
+        "paths_released": "${{ needs.release-please.outputs.paths_released }}",
+        "release_ref": "${{ needs.release-please.outputs.release_ref }}",
     }
     assert release_job["permissions"] == {
         "contents": "write",
@@ -1832,3 +1848,450 @@ sys.exit(1)
     ]
     assert [call[2] for call in logged_calls] == [sinks_tag]
     assert all("--clobber" not in call for call in logged_calls)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_release_please_resolves_released_commit_sha_and_passes_release_ref(
+    release_please_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify release-please.yml resolves exact release commit SHA from outputs or tag fallback and fails closed."""
+    steps = release_please_workflow["jobs"]["release-please"]["steps"]
+    step_ids = [s.get("id") for s in steps]
+    assert step_ids.index("release") < step_ids.index("resolve-release-ref")
+
+    resolve_step = next(s for s in steps if s.get("id") == "resolve-release-ref")
+    assert resolve_step["if"] == "${{ steps.release.outputs.releases_created == 'true' }}"
+    assert resolve_step["env"] == {
+        "GH_TOKEN": "${{ steps.app-token.outputs.token || github.token }}",
+        "PATHS_RELEASED": "${{ steps.release.outputs.paths_released }}",
+        "RELEASE_OUTPUTS": "${{ toJSON(steps.release.outputs) }}",
+    }
+    assert "${{" not in resolve_step["run"]
+
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    bin_dir = tmp_path / "stub_gh_bin"
+    bin_dir.mkdir()
+    stub_gh = bin_dir / "gh"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "api" and args[1].endswith("/commits/imednet-v2.0.0"):
+    print({sha_a!r})
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "api" and args[1].endswith("/commits/imednet-tui-v1.1.0"):
+    print({sha_a!r})
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    def _run_resolve(paths_released: str, release_outputs: dict[str, str]) -> tuple[int, str, str]:
+        out_file = tmp_path / "resolve_out"
+        out_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", resolve_step["run"]],
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "ephemeral-token",
+                "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+                "PATHS_RELEASED": paths_released,
+                "RELEASE_OUTPUTS": json.dumps(release_outputs),
+                "GITHUB_OUTPUT": str(out_file),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, out_file.read_text(encoding="utf-8"), proc.stderr
+
+    # Direct --sha outputs agreeing across multiple released packages
+    rc, out, stderr = _run_resolve(
+        '["packages/core", "packages/plugins-tui"]',
+        {
+            "packages/core--sha": sha_a,
+            "packages/plugins-tui--sha": sha_a,
+        },
+    )
+    assert rc == 0, stderr
+    assert out.splitlines() == [f"release_ref={sha_a}"]
+
+    # Fallback to gh api commits/<tag> when --sha is absent
+    rc, out, stderr = _run_resolve(
+        '["packages/core", "packages/plugins-tui"]',
+        {
+            "packages/core--tag_name": "imednet-v2.0.0",
+            "packages/plugins-tui--tag_name": "imednet-tui-v1.1.0",
+        },
+    )
+    assert rc == 0, stderr
+    assert out.splitlines() == [f"release_ref={sha_a}"]
+
+    # Conflicting SHAs across released paths must fail closed
+    rc, out, stderr = _run_resolve(
+        '["packages/core", "packages/plugins-tui"]',
+        {
+            "packages/core--sha": sha_a,
+            "packages/plugins-tui--sha": sha_b,
+        },
+    )
+    assert rc != 0
+    assert "Conflicting release commit SHAs" in stderr
+    assert out == ""
+
+    # Missing both --sha and --tag_name must fail closed
+    rc, out, stderr = _run_resolve('["packages/core"]', {})
+    assert rc != 0
+    assert "Missing both" in stderr
+    assert out == ""
+
+
+def test_release_workflow_pins_every_checkout_to_release_ref(release_workflow: dict) -> None:
+    """Verify every actions/checkout step in release.yml pins inputs.release_ref || github.sha."""
+    expected_ref = "${{ inputs.release_ref || github.sha }}"
+    checkout_jobs: list[str] = []
+
+    for job_id, job in release_workflow["jobs"].items():
+        for step in job.get("steps", []):
+            uses = str(step.get("uses", ""))
+            if uses.startswith("actions/checkout@"):
+                checkout_jobs.append(job_id)
+                step_with = step.get("with", {})
+                assert step_with.get("ref") == expected_ref, (
+                    f"release.yml:{job_id} actions/checkout must pin ref: {expected_ref!r}, "
+                    f"got {step_with.get('ref')!r}"
+                )
+                assert step_with.get("persist-credentials") == "false"
+
+    assert set(checkout_jobs) == {
+        "plan",
+        "build",
+        "verify-quality",
+        "verify-test-core",
+        "verify-core-coverage",
+        "verify-test-plugins",
+        "verify-contracts",
+        "verify-consumption",
+        "publish",
+        "release-assets",
+        "verify-pypi-parity",
+    }
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_plan_verify_release_versions_matches_checked_out_pyproject_and_tags(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify plan validates checked-out pyproject.toml versions against manifest and released tag SHA."""
+    plan_steps = release_workflow["jobs"]["plan"]["steps"]
+    step_ids = [s.get("id") for s in plan_steps]
+    assert (
+        step_ids.index("determine-packages")
+        < step_ids.index("verify-release-versions")
+        < step_ids.index("verify-releases")
+    )
+
+    verify_versions_step = next(s for s in plan_steps if s.get("id") == "verify-release-versions")
+    assert verify_versions_step["if"] == "steps.determine-packages.outputs.packages != '[]'"
+    assert verify_versions_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PACKAGES_JSON": "${{ steps.determine-packages.outputs.packages }}",
+        "RELEASE_REF": "${{ inputs.release_ref }}",
+    }
+    assert "${{" not in verify_versions_step["run"]
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    shutil.copy2(MANIFEST_PATH, repo_dir / ".release-please-manifest.json")
+    shutil.copy2(RELEASE_PLEASE_CONFIG_PATH, repo_dir / "release-please-config.json")
+    for pkg_dir in ("core", "plugins-tui"):
+        target = repo_dir / "packages" / pkg_dir / "pyproject.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", target)
+
+    git_bin = shutil.which("git") or "/usr/bin/git"
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "config", "user.email", "ci@example.com"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [git_bin, "config", "user.name", "ci"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "commit", "-m", "release"], cwd=repo_dir, check=True, capture_output=True
+    )
+    head_sha = subprocess.run(
+        [git_bin, "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    core_ver = tomllib.loads(
+        (repo_dir / "packages" / "core" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    tui_ver = tomllib.loads(
+        (repo_dir / "packages" / "plugins-tui" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    core_tag = f"imednet-v{core_ver}"
+    tui_tag = f"imednet-tui-v{tui_ver}"
+
+    bin_dir = tmp_path / "gh_bin"
+    bin_dir.mkdir()
+    stub_gh = bin_dir / "gh"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "api":
+    path = args[1]
+    if path.endswith("/commits/{core_tag}"):
+        print(os.environ.get("CORE_TAG_SHA", {head_sha!r}))
+        sys.exit(0)
+    if path.endswith("/commits/{tui_tag}"):
+        print(os.environ.get("TUI_TAG_SHA", {head_sha!r}))
+        sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GH_TOKEN": "ephemeral-token",
+        "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+        "GITHUB_REF": "refs/heads/main",
+        "PACKAGES_JSON": '["core", "plugins-tui"]',
+        "RELEASE_REF": head_sha,
+    }
+
+    # Matching checkout, manifest, pyproject.toml, and tag SHAs succeed
+    ok = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_versions_step["run"]],
+        cwd=repo_dir,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"matches release tag {core_tag}" in ok.stdout
+    assert f"matches release tag {tui_tag}" in ok.stdout
+
+    # Stale checkout (HEAD != RELEASE_REF) fails immediately
+    stale = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_versions_step["run"]],
+        cwd=repo_dir,
+        env={**base_env, "RELEASE_REF": "0" * 40},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stale.returncode != 0
+    assert "does not match release_ref" in stale.stderr
+
+    # Tag pointing to a different commit SHA than RELEASE_REF fails immediately
+    wrong_tag_sha = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_versions_step["run"]],
+        cwd=repo_dir,
+        env={**base_env, "TUI_TAG_SHA": "f" * 40},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert wrong_tag_sha.returncode != 0
+    assert f"Tag {tui_tag} points to" in wrong_tag_sha.stderr
+
+    # workflow_dispatch (empty RELEASE_REF) succeeds on main, fails on mismatched tag ref
+    dispatch_ok = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_versions_step["run"]],
+        cwd=repo_dir,
+        env={**base_env, "RELEASE_REF": ""},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"matches release tag {core_tag}" in dispatch_ok.stdout
+
+    dispatch_bad_tag = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_versions_step["run"]],
+        cwd=repo_dir,
+        env={**base_env, "RELEASE_REF": "", "GITHUB_REF": "refs/tags/imednet-v0.0.1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dispatch_bad_tag.returncode != 0
+    assert "does not match GITHUB_REF" in dispatch_bad_tag.stderr
+
+    # pyproject.toml version disagreeing with .release-please-manifest.json fails
+    core_toml = repo_dir / "packages" / "core" / "pyproject.toml"
+    original_toml = core_toml.read_text(encoding="utf-8")
+    core_toml.write_text(
+        original_toml.replace(f'version = "{core_ver}"', 'version = "9.9.9"', 1),
+        encoding="utf-8",
+    )
+    mismatch = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", verify_versions_step["run"]],
+        cwd=repo_dir,
+        env={**base_env, "RELEASE_REF": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mismatch.returncode != 0
+    assert "Version mismatch for packages/core" in mismatch.stderr
+
+
+def test_pypi_parity_workflows_and_script_contract(
+    release_workflow: dict,
+    pypi_parity_workflow: dict,
+) -> None:
+    """Verify post-release and scheduled PyPI parity workflows and verify_pypi_parity.py logic."""
+    import verify_pypi_parity as vpp
+
+    # Scheduled + manual PyPI parity workflow contract
+    on_cfg = pypi_parity_workflow["on"]
+    assert "schedule" in on_cfg
+    assert "workflow_dispatch" in on_cfg
+    assert pypi_parity_workflow["permissions"] == {}
+    assert pypi_parity_workflow["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "false",
+    }
+
+    for label, job in (
+        ("release.yml:verify-pypi-parity", release_workflow["jobs"]["verify-pypi-parity"]),
+        ("pypi-parity.yml:verify-pypi-parity", pypi_parity_workflow["jobs"]["verify-pypi-parity"]),
+    ):
+        assert job["permissions"] == {"contents": "read"}, label
+        steps = job["steps"]
+        for step in steps:
+            if "uses" in step:
+                assert SHA_PINNED_ACTION_RE.match(step["uses"]), f"{label}: {step['uses']}"
+                if step["uses"].startswith("astral-sh/setup-uv@"):
+                    assert step["with"]["enable-cache"] == "false"
+        runs = "\n".join(s.get("run", "") for s in steps if "run" in s)
+        assert "python3 scripts/verify_pypi_parity.py" in runs, label
+
+    assert release_workflow["jobs"]["verify-pypi-parity"]["needs"] == ["plan", "publish"]
+    assert (
+        release_workflow["jobs"]["verify-pypi-parity"]["if"]
+        == "needs.plan.outputs.packages != '[]'"
+    )
+
+    # README quick start extraction
+    snippet = vpp.extract_readme_quick_start(ROOT / "README.md")
+    assert "ImednetSDK(simulation_mode=True)" in snippet.code
+    assert snippet.expected_output == "DEMO-STUDY: 1 subjects, 3 records"
+
+    # Manifest distribution loading
+    distributions = vpp.load_expected_distributions(MANIFEST_PATH, RELEASE_PLEASE_CONFIG_PATH)
+    assert len(distributions) == 5
+    by_name = {d.package_name: d.version for d in distributions}
+    assert set(by_name) == {
+        "imednet",
+        "imednet-workflows",
+        "imednet-plugins-sinks",
+        "apache-airflow-providers-imednet",
+        "imednet-tui",
+    }
+
+    # Mock PyPI JSON API tests (200 match, 404 missing, version mismatch, retry recovery)
+    mode_box: dict[str, object] = {"mode": "ok", "calls": 0}
+
+    class _MockPyPIHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            mode_box["calls"] = int(mode_box["calls"]) + 1  # type: ignore[arg-type]
+            parts = [p for p in self.path.split("/") if p]
+            # /pypi/<name>/<version>/json
+            pkg_name = parts[1] if len(parts) >= 4 else ""
+            ver = parts[2] if len(parts) >= 4 else ""
+            mode = mode_box["mode"]
+
+            if mode == "missing_tui" and pkg_name == "imednet-tui":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if mode == "flaky_once" and pkg_name == "imednet" and mode_box["calls"] == 1:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            returned_ver = "0.5.0" if (mode == "stale_core" and pkg_name == "imednet") else ver
+            payload = json.dumps({"info": {"name": pkg_name, "version": returned_ver}}).encode(
+                "utf-8"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockPyPIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        # All 5 match -> 0 failures
+        mode_box["mode"] = "ok"
+        assert (
+            vpp.main(
+                [
+                    "--pypi-base-url",
+                    base_url,
+                    "--retries",
+                    "1",
+                    "--retry-delay",
+                    "0",
+                    "--skip-smoke-test",
+                ]
+            )
+            == 0
+        )
+
+        # Missing distribution -> non-zero
+        mode_box["mode"] = "missing_tui"
+        failures = vpp.verify_pypi_parity(
+            distributions, pypi_base_url=base_url, retries=1, retry_delay=0
+        )
+        assert len(failures) == 1
+        assert "imednet-tui" in failures[0] and "404" in failures[0]
+
+        # Stale version in JSON payload -> non-zero
+        mode_box["mode"] = "stale_core"
+        failures = vpp.verify_pypi_parity(
+            distributions, pypi_base_url=base_url, retries=1, retry_delay=0
+        )
+        assert len(failures) == 1
+        assert "imednet" in failures[0] and "0.5.0" in failures[0]
+
+        # Transient 404 recovers on retry
+        mode_box["mode"] = "flaky_once"
+        mode_box["calls"] = 0
+        failures = vpp.verify_pypi_parity(
+            distributions, pypi_base_url=base_url, retries=2, retry_delay=0
+        )
+        assert failures == []
+    finally:
+        server.shutdown()
+        server.server_close()

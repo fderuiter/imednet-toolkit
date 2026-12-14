@@ -7,6 +7,11 @@ on:
         description: "JSON array of workspace paths released by release-please (e.g., [\"packages/core\"])"
         required: true
         type: string
+      release_ref:
+        description: "Optional Git commit SHA or ref created by release-please to check out across release jobs"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       packages:
@@ -59,6 +64,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Set up Python
@@ -152,6 +158,122 @@ jobs:
           echo "core_in_test_packages=$CORE_IN_TEST_PACKAGES" >> "$GITHUB_OUTPUT"
           echo "plugin_test_packages=$PLUGIN_TEST_PACKAGES" >> "$GITHUB_OUTPUT"
 
+      - name: Verify Checked-Out Versions Match Released Tags
+        id: verify-release-versions
+        if: steps.determine-packages.outputs.packages != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES_JSON: ${{ steps.determine-packages.outputs.packages }}
+          RELEASE_REF: ${{ inputs.release_ref }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          packages = json.loads(os.environ["PACKAGES_JSON"])
+          if not isinstance(packages, list) or not packages:
+              print("No release packages resolved from plan output.", file=sys.stderr)
+              sys.exit(1)
+
+          manifest = json.loads(Path(".release-please-manifest.json").read_text(encoding="utf-8"))
+          config = json.loads(Path("release-please-config.json").read_text(encoding="utf-8"))
+          packages_cfg = config.get("packages", {})
+
+          release_ref = os.environ.get("RELEASE_REF", "").strip().lower()
+          github_ref = os.environ.get("GITHUB_REF", "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          if release_ref:
+              if not sha_re.fullmatch(release_ref):
+                  print(f"Expected 40-char commit SHA in RELEASE_REF, got: {release_ref!r}", file=sys.stderr)
+                  sys.exit(1)
+              head_proc = subprocess.run(
+                  ["git", "rev-parse", "HEAD"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if head_proc.returncode != 0:
+                  print(f"Failed to resolve checked-out HEAD: {head_proc.stderr.strip()}", file=sys.stderr)
+                  sys.exit(1)
+              head_sha = head_proc.stdout.strip().lower()
+              if head_sha != release_ref:
+                  print(
+                      f"Checked-out HEAD ({head_sha}) does not match release_ref ({release_ref}).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          for pkg in packages:
+              workspace_path = f"packages/{pkg}"
+              pyproject_path = Path(workspace_path, "pyproject.toml")
+              if not pyproject_path.is_file():
+                  print(f"Missing pyproject.toml for release package: {pkg}", file=sys.stderr)
+                  sys.exit(1)
+
+              data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+              pkg_name = data["project"]["name"]
+              pyproject_version = data["project"]["version"]
+
+              manifest_version = manifest.get(workspace_path)
+              if manifest_version != pyproject_version:
+                  print(
+                      f"Version mismatch for {workspace_path}: pyproject.toml has {pyproject_version!r} "
+                      f"but .release-please-manifest.json has {manifest_version!r}.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              configured_name = packages_cfg.get(workspace_path, {}).get("package-name")
+              if configured_name != pkg_name:
+                  print(
+                      f"Package name mismatch for {workspace_path}: pyproject.toml has {pkg_name!r} "
+                      f"but release-please-config.json has {configured_name!r}.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              expected_tag = f"{pkg_name}-v{pyproject_version}"
+              if github_ref.startswith(f"refs/tags/{pkg_name}-v") and github_ref != f"refs/tags/{expected_tag}":
+                  print(
+                      f"Checked-out version {pyproject_version} ({expected_tag}) does not match "
+                      f"GITHUB_REF {github_ref}.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              if release_ref:
+                  tag_proc = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/commits/{expected_tag}", "--jq", ".sha"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if tag_proc.returncode != 0:
+                      print(
+                          f"Failed to resolve GitHub tag {expected_tag!r} for {workspace_path}: "
+                          f"{tag_proc.stderr.strip()}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  tag_sha = tag_proc.stdout.strip().lower()
+                  if tag_sha != release_ref:
+                      print(
+                          f"Tag {expected_tag} points to {tag_sha}, expected release_ref {release_ref} "
+                          f"for {workspace_path} (pyproject.toml version {pyproject_version}).",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+              print(f"Verified checked-out {workspace_path} matches release tag {expected_tag}")
+          PY
+
       - name: Verify GitHub Releases Exist
         id: verify-releases
         if: steps.determine-packages.outputs.packages != '[]'
@@ -206,6 +328,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -287,6 +410,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Workspace
@@ -318,6 +442,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Workspace
@@ -399,6 +524,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Workspace
@@ -440,6 +566,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Workspace
@@ -503,6 +630,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Setup Workspace
@@ -565,6 +693,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -692,6 +821,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Download Artifact
@@ -822,6 +952,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_ref || github.sha }}
           persist-credentials: false
 
       - name: Download Checksum Artifacts
@@ -905,3 +1036,34 @@ jobs:
         run: |
           echo "One or more publish matrix jobs failed; available SHA256SUMS assets were attached above." >&2
           exit 1
+
+  # ------------------------------------------------------------------
+  # JOB 6: POST-RELEASE PYPI PARITY & QUICK START VERIFICATION
+  # ------------------------------------------------------------------
+  verify-pypi-parity:
+    name: Verify PyPI Parity & Quick Start
+    needs: [plan, publish]
+    if: needs.plan.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: "false"
+
+      - name: Verify PyPI Parity and Quick Start
+        run: python3 scripts/verify_pypi_parity.py
