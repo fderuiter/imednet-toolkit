@@ -547,12 +547,15 @@ class _TabularBatchContext:
     """Batch-scoped state for fused tabular record mapping."""
 
     __slots__ = (
+        "_collapsed_phi_cache",
         "_extractors",
         "_fields",
+        "_label_sens_cache",
         "_mapper",
         "_study_state_cache",
         "active_conv",
         "always_resolve",
+        "has_label_index",
         "is_sensitive",
         "known_keys",
         "mask_phi",
@@ -562,6 +565,7 @@ class _TabularBatchContext:
         "to_snake_case",
         "triples",
         "uniform_state",
+        "variable_label_index",
     )
 
     def __init__(
@@ -590,8 +594,89 @@ class _TabularBatchContext:
         self.is_sensitive = global_sensitivity_registry.is_sensitive
         self.to_snake_case = _to_snake_case
         self.masked_value = _MASKED_VALUE
+        self.variable_label_index = mapper.variable_label_index
+        self.has_label_index = bool(mapper.variable_label_index)
+        self._collapsed_phi_cache: dict[int, frozenset[str]] = {}
+        self._label_sens_cache: dict[tuple[int | None, str | None, str, int], bool] = {}
         self._study_state_cache: dict[str, tuple[Any, bool, frozenset[str] | tuple[()]]] = {}
         self._extractors: dict[type[Any], Callable[[Any], tuple[Any, ...]]] = {}
+
+    def is_label_sensitive(
+        self,
+        key: str,
+        *,
+        form_id: Any = None,
+        form_key: Any = None,
+        active_pipeline: Any = None,
+    ) -> bool:
+        """Return True when *key*'s resolved variable label indicates PHI (batch-cached)."""
+        label_idx = self.variable_label_index
+        if not label_idx:
+            return False
+        fid: int | None
+        if isinstance(form_id, int) and not isinstance(form_id, bool):
+            fid = form_id if form_id > 0 else None
+        elif isinstance(form_id, str):
+            stripped_fid = form_id.strip()
+            fid = int(stripped_fid) if stripped_fid.isdigit() and int(stripped_fid) > 0 else None
+        else:
+            fid = None
+        fk: str | None = (
+            form_key if isinstance(form_key, str) else (str(form_key) if form_key else None)
+        )
+        pipe_id = id(active_pipeline) if active_pipeline is not None else 0
+        cache_key = (fid, fk, key, pipe_id)
+        cached = self._label_sens_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if global_sensitivity_registry.is_exempt(key):
+            self._label_sens_cache[cache_key] = False
+            return False
+        label = label_idx.resolve_label(key, form_id=fid, form_key=fk)
+        if not label:
+            self._label_sens_cache[cache_key] = False
+            return False
+        is_sens = global_sensitivity_registry.is_sensitive(label)
+        if not is_sens and active_pipeline is not None:
+            collapsed_phi = self._collapsed_phi_cache.get(pipe_id)
+            if collapsed_phi is None:
+                raw_phi_keys = getattr(active_pipeline, "phi_keys", None) or ()
+                collapsed_phi = frozenset(_collapse_alnum_key(pk) for pk in raw_phi_keys if pk)
+                self._collapsed_phi_cache[pipe_id] = collapsed_phi
+            if (
+                collapsed_phi
+                and not global_sensitivity_registry.is_exempt(label)
+                and _collapse_alnum_key(label) in collapsed_phi
+            ):
+                is_sens = True
+        self._label_sens_cache[cache_key] = is_sens
+        return is_sens
+
+    def mask_label_sensitive_data(
+        self,
+        data: dict[str, Any],
+        *,
+        form_id: Any = None,
+        form_key: Any = None,
+        active_pipeline: Any = None,
+    ) -> dict[str, Any]:
+        """Mask coded variable values in *data* whose resolved label indicates PHI."""
+        if not self.has_label_index or not data:
+            return data
+        masked_copy: dict[str, Any] | None = None
+        for key, value in data.items():
+            if value == _MASKED_VALUE:
+                continue
+            if self.is_label_sensitive(
+                key,
+                form_id=form_id,
+                form_key=form_key,
+                active_pipeline=active_pipeline,
+            ):
+                if masked_copy is None:
+                    masked_copy = dict(data)
+                masked_copy[key] = _MASKED_VALUE
+        return masked_copy if masked_copy is not None else data
 
     def resolve_study_state(self, sk: str) -> tuple[Any, bool, frozenset[str] | tuple[()]]:
         """Resolve and cache ``(pipeline, has_active_rules, masked_meta_fields)`` for *sk*."""

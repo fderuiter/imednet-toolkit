@@ -102,6 +102,7 @@ from imednet.spi.sinks import (
     extract_record_form_ref,
     extract_record_id,
     extract_sdtm_composite_key,
+    get_or_build_sink_mapper,
     get_or_create_sdtm_lineage_session,
     normalize_sink_value,
     rehydrate_sdtm_lineage,
@@ -522,56 +523,15 @@ class _Neo4jSinkCoreMixin:
         domain_seq_counters: dict[str, dict[str, int]] | None = None,
     ) -> CentralizedMapper:
         """Return a reusable sink-scoped mapper synchronized for the active Neo4j batch."""
-        graph_cfg = self.config
-        self._form_domain_map_ref.clear()
-        active_map = getattr(self, "_active_form_domain_map", None)
-        if isinstance(active_map, Mapping):
-            self._form_domain_map_ref.update(active_map)
-        if seq_overrides is not None and self._seq_overrides_ref is not seq_overrides:
-            self._seq_overrides_ref = seq_overrides
-        self._lineage_out_ref.clear()
-
-        live_domain_counters = (
-            domain_seq_counters if domain_seq_counters is not None else self._domain_seq_counters
+        return get_or_build_sink_mapper(
+            self,
+            self.config,
+            mode="document",
+            post_processor=post_proc,
+            seq_overrides=seq_overrides,
+            domain_seq_counters=domain_seq_counters,
+            mapper_builder=build_sink_mapper,
         )
-        live_seq_counters = (
-            self._seq_counters
-            if (not graph_cfg.as_sdtm or graph_cfg.sdtm_domain is not None)
-            else None
-        )
-
-        extra = graph_cfg.extra if isinstance(graph_cfg.extra, dict) else {}
-        key = (
-            bool(graph_cfg.mask_phi),
-            bool(graph_cfg.as_sdtm),
-            graph_cfg.sdtm_domain,
-            graph_cfg.naming_convention,
-            should_preserve_sdtm_record_id(graph_cfg),
-            id(extra.get("study_config")),
-            id(extra.get("enrichment_pipeline")),
-        )
-        if self._mapper is None or self._mapper_key != key:
-            self._mapper = build_sink_mapper(
-                graph_cfg,
-                mode="document",
-                post_processor=post_proc,
-                seq_counters=live_seq_counters,
-                domain_seq_counters=live_domain_counters if graph_cfg.as_sdtm else None,
-                form_domain_map=self._form_domain_map_ref,
-                seq_overrides=seq_overrides if graph_cfg.as_sdtm else None,
-                lineage_out=self._lineage_out_ref if graph_cfg.as_sdtm else None,
-                record_seqs=self._record_seqs,
-            )
-            self._mapper_key = key
-        else:
-            self._mapper.post_processor = post_proc
-            if graph_cfg.as_sdtm:
-                self._mapper.bind_sdtm_lineage(
-                    domain_seq_counters=live_domain_counters,
-                    seq_overrides=seq_overrides,
-                    seq_counters=live_seq_counters,
-                )
-        return self._mapper
 
     def _resolve_batch_non_dm_domains(self, records: Sequence[Any]) -> list[str]:
         """Return unique non-DM SDTM domain codes referenced by *records*."""

@@ -62,6 +62,7 @@ from imednet.integrations.sink_base import (
     _build_readiness_form_domain_map,
     _evict_uncommitted_dm_from_target,
     _extract_safe_config_options,
+    _filter_concrete_variables,
     _get_or_create_sdtm_lineage_session,
     _has_prior_ledger_checkpoint,
     _is_bound_real_async_records_endpoint,
@@ -7801,20 +7802,6 @@ class _FormExportContext:
     _domain_sdtm_session: SdtmLineageSession | None = None
     domain_group_contexts: list[_FormExportContext] = field(default_factory=list)
     variable_label_index: VariableLabelIndex | None = None
-
-
-def _filter_concrete_variables(raw_variables: Iterable[Any]) -> list[Any]:
-    """Return concrete variable objects or mappings, ignoring unconfigured mocks."""
-    concrete: list[Any] = []
-    for var in raw_variables:
-        if isinstance(var, NonCallableMock):
-            continue
-        if (
-            isinstance(var, Mapping)
-            and (var.get("variableName") or var.get("variable_name") or var.get("name"))
-        ) or isinstance(getattr(var, "variable_name", None), str):
-            concrete.append(var)
-    return concrete
 
 
 def _try_build_sdtm_variable_label_index(

@@ -114,6 +114,7 @@ from imednet.spi.sinks import (
     extract_sdtm_composite_key,
     format_nested_variable_name,
     format_variable_name,
+    get_or_build_sink_mapper,
     get_or_create_sdtm_lineage_session,
     normalize_sink_value,
     prefix_colliding_variable_name,
@@ -1239,6 +1240,7 @@ def _process_complex_record_data(
     raw_rd: Any,
     *,
     row_idx: int,
+    form_id: Any = None,
     form_key: Any,
     mask_phi: bool,
     has_active_rules: bool,
@@ -1258,6 +1260,13 @@ def _process_complex_record_data(
     val: dict[str, Any] = dict(raw_rd or {})
     if mask_phi and val:
         val = mask_clinical_phi(val)
+        if batch_ctx.has_label_index:
+            val = batch_ctx.mask_label_sensitive_data(
+                val,
+                form_id=form_id,
+                form_key=form_key,
+                active_pipeline=active_pipeline,
+            )
     if has_active_rules:
         val = batch_ctx.apply_active_rules(active_pipeline, val, form_key=form_key)
     if val:
@@ -1418,6 +1427,7 @@ def _records_to_arrow_table_columnar(
     del_idx = idx_by_snake["deleted"]
     dm_idx = idx_by_snake["date_modified"]
     sk_idx = idx_by_snake["study_key"]
+    fid_idx = idx_by_snake["form_id"]
     fk_idx = idx_by_snake["form_key"]
     rd_col_name = meta_col_names[rd_idx]
     meta_non_rd_indices = tuple(i for i in range(len(meta_snake_keys)) if i != rd_idx)
@@ -1445,6 +1455,8 @@ def _records_to_arrow_table_columnar(
     compile_extractor = batch_ctx.compile_metadata_extractor
     phi_cache_get = batch_ctx.phi_cache_get
     is_sensitive = batch_ctx.is_sensitive
+    has_label_index = batch_ctx.has_label_index
+    is_label_sensitive = batch_ctx.is_label_sensitive
     to_snake = batch_ctx.to_snake_case
     masked_value = batch_ctx.masked_value
     scalar_classes = _SCALAR_CLASSES
@@ -1555,11 +1567,20 @@ def _records_to_arrow_table_columnar(
                 rd_json_dict: dict[str, Any] = {}
                 seen_var_lower: set[str] = set()
                 seen_col_lower: set[str] = set()
+                rec_fid = vals[fid_idx]
+                rec_fk = vals[fk_idx]
                 for k, raw_v in raw_rd.items():
                     if mask_phi:
                         is_sens = phi_cache_get(k)
                         if is_sens is None:
                             is_sens = is_sensitive(k)
+                        if not is_sens and has_label_index:
+                            is_sens = is_label_sensitive(
+                                k,
+                                form_id=rec_fid,
+                                form_key=rec_fk,
+                                active_pipeline=active_pipeline,
+                            )
                         v = masked_value if is_sens else raw_v
                     else:
                         v = raw_v
@@ -1651,6 +1672,7 @@ def _records_to_arrow_table_columnar(
                 rd_json = _process_complex_record_data(
                     raw_rd,
                     row_idx=row_idx,
+                    form_id=vals[fid_idx],
                     form_key=vals[fk_idx],
                     mask_phi=mask_phi,
                     has_active_rules=False,
@@ -1670,6 +1692,7 @@ def _records_to_arrow_table_columnar(
             rd_json = _process_complex_record_data(
                 raw_rd,
                 row_idx=row_idx,
+                form_id=vals[fid_idx],
                 form_key=vals[fk_idx],
                 mask_phi=mask_phi,
                 has_active_rules=has_active_rules,
@@ -2225,59 +2248,16 @@ class _SnowflakeSinkCoreMixin:
         domain_seq_counters: dict[str, dict[str, int]] | None = None,
     ) -> CentralizedMapper:
         """Return a reusable sink-scoped mapper synchronized for the active warehouse batch."""
-        cfg = self._cfg
-        self._form_domain_map_ref.clear()
-        active_map = getattr(self, "_active_form_domain_map", None)
-        if isinstance(active_map, Mapping):
-            self._form_domain_map_ref.update(active_map)
-        if seq_overrides is not None and self._seq_overrides_ref is not seq_overrides:
-            self._seq_overrides_ref = seq_overrides
-        self._lineage_out_ref.clear()
-
-        live_domain_counters = (
-            domain_seq_counters if domain_seq_counters is not None else self._domain_seq_counters
+        return get_or_build_sink_mapper(
+            self,
+            self._cfg,
+            mode="tabular",
+            post_processor=post_proc,
+            seq_overrides=seq_overrides,
+            domain_seq_counters=domain_seq_counters,
+            mask_phi=bool(self.config.mask_phi),
+            mapper_builder=build_sink_mapper,
         )
-        live_seq_counters = (
-            self._seq_counters if (not cfg.as_sdtm or cfg.sdtm_domain is not None) else None
-        )
-
-        extra = cfg.extra if isinstance(cfg.extra, dict) else {}
-        key = (
-            bool(self.config.mask_phi),
-            bool(cfg.as_sdtm),
-            cfg.sdtm_domain,
-            cfg.naming_convention,
-            should_preserve_sdtm_record_id(cfg),
-            id(extra.get("study_config")),
-            id(extra.get("enrichment_pipeline")),
-        )
-        if self._mapper is None or self._mapper_key != key:
-            mapper_cfg = (
-                replace(cfg, mask_phi=self.config.mask_phi)
-                if cfg.mask_phi != self.config.mask_phi
-                else cfg
-            )
-            self._mapper = build_sink_mapper(
-                mapper_cfg,
-                mode="tabular",
-                post_processor=post_proc,
-                seq_counters=live_seq_counters,
-                domain_seq_counters=live_domain_counters if cfg.as_sdtm else None,
-                form_domain_map=self._form_domain_map_ref,
-                seq_overrides=seq_overrides if cfg.as_sdtm else None,
-                lineage_out=self._lineage_out_ref if cfg.as_sdtm else None,
-                record_seqs=self._record_seqs,
-            )
-            self._mapper_key = key
-        else:
-            self._mapper.post_processor = post_proc
-            if cfg.as_sdtm:
-                self._mapper.bind_sdtm_lineage(
-                    domain_seq_counters=live_domain_counters,
-                    seq_overrides=seq_overrides,
-                    seq_counters=live_seq_counters,
-                )
-        return self._mapper
 
     def _resolve_batch_non_dm_domains(self, records: Sequence[Any]) -> list[str]:
         """Return unique non-DM SDTM domain codes referenced by *records*."""
