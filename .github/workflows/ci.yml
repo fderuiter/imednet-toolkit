@@ -167,6 +167,7 @@ jobs:
         run: |
           python scripts/lint_readme.py
           python scripts/check_root_files.py
+          python scripts/validate_release_notes.py
           python -c "
           import sys
           import scripts.validate_docs as vd

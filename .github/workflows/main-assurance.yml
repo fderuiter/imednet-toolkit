@@ -141,6 +141,7 @@ jobs:
         run: |
           python scripts/lint_readme.py
           python scripts/check_root_files.py
+          python scripts/validate_release_notes.py
 
       - name: Restore Fuzzing Corpus Cache
         id: restore-fuzz-corpus

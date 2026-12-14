@@ -2477,3 +2477,331 @@ def test_pre_commit_autoupdate_workflow_is_hardened() -> None:
     assert any(u.startswith("peter-evans/create-pull-request@") for u in action_uses)
     runs = "\n".join(s.get("run", "") for s in steps if "run" in s)
     assert "pre-commit autoupdate --freeze" in runs
+
+
+def test_release_please_config_orders_core_last_and_curates_changelog_sections() -> None:
+    """Verify release-please-config.json lists packages/core last and curates changelog-sections."""
+    config = json.loads(RELEASE_PLEASE_CONFIG_PATH.read_text(encoding="utf-8"))
+    package_order = list(config["packages"].keys())
+    assert package_order[-1] == "packages/core"
+    assert len(package_order) == 5
+
+    sections = config.get("changelog-sections")
+    assert isinstance(sections, list) and sections
+    by_type = {entry["type"]: entry for entry in sections}
+
+    for visible_type in ("feat", "fix", "perf", "revert"):
+        assert visible_type in by_type, f"Missing visible changelog section for {visible_type!r}"
+        assert by_type[visible_type].get("hidden") is not True
+
+    for hidden_type in ("chore", "ci", "test", "refactor", "style", "build", "docs"):
+        assert hidden_type in by_type, f"Missing hidden changelog section for {hidden_type!r}"
+        assert by_type[hidden_type].get("hidden") is True
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_release_please_enforces_core_latest_badge_and_migration_notes(
+    release_please_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify post-release step pins core Latest on full/plugin-only releases and prepends migration notes."""
+    steps = release_please_workflow["jobs"]["release-please"]["steps"]
+    step_ids = [s.get("id") for s in steps]
+    assert (
+        step_ids.index("release")
+        < step_ids.index("resolve-release-ref")
+        < step_ids.index("checkout-released-ref")
+        < step_ids.index("enforce-latest-release")
+    )
+
+    checkout_step = next(s for s in steps if s.get("id") == "checkout-released-ref")
+    assert checkout_step["if"] == "${{ steps.release.outputs.releases_created == 'true' }}"
+    assert SHA_PINNED_ACTION_RE.match(checkout_step["uses"])
+    assert checkout_step["with"]["ref"] == "${{ steps.resolve-release-ref.outputs.release_ref }}"
+    assert checkout_step["with"]["persist-credentials"] == "false"
+
+    enforce_step = next(s for s in steps if s.get("id") == "enforce-latest-release")
+    assert enforce_step["if"] == "${{ steps.release.outputs.releases_created == 'true' }}"
+    assert enforce_step["env"] == {
+        "GH_TOKEN": "${{ steps.app-token.outputs.token || github.token }}",
+        "PATHS_RELEASED": "${{ steps.release.outputs.paths_released }}",
+        "RELEASE_OUTPUTS": "${{ toJSON(steps.release.outputs) }}",
+    }
+    assert "${{" not in enforce_step["run"]
+    assert "scripts/manage_github_releases.py" in enforce_step["run"]
+
+    state_file = tmp_path / "gh_releases_state.json"
+    calls_log = tmp_path / "gh_calls.jsonl"
+    bin_dir = tmp_path / "stub_gh_bin"
+    bin_dir.mkdir()
+    stub_gh = bin_dir / "gh"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+state_path = Path({str(state_file)!r})
+log_path = Path({str(calls_log)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+state = json.loads(state_path.read_text(encoding="utf-8"))
+if args[:2] == ["release", "list"]:
+    print(json.dumps(state["releases"]))
+    sys.exit(0)
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    body = state["bodies"].get(tag, "")
+    print(json.dumps({{"body": body}}))
+    sys.exit(0)
+if args[:2] == ["release", "edit"]:
+    tag = args[2]
+    if "--latest" in args:
+        for rel in state["releases"]:
+            rel["isLatest"] = rel["tagName"] == tag
+    if "--latest=false" in args:
+        for rel in state["releases"]:
+            if rel["tagName"] == tag:
+                rel["isLatest"] = False
+    if "--notes-file" in args:
+        notes_idx = args.index("--notes-file") + 1
+        state["bodies"][tag] = Path(args[notes_idx]).read_text(encoding="utf-8")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    def _run_enforce(
+        paths_released: str, release_outputs: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", enforce_step["run"]],
+            cwd=ROOT,
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "ephemeral-token",
+                "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+                "PATHS_RELEASED": paths_released,
+                "RELEASE_OUTPUTS": json.dumps(release_outputs),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    # Scenario 1: Full release (core + plugins-tui) where plugins-tui initially took Latest
+    state_file.write_text(
+        json.dumps(
+            {
+                "releases": [
+                    {
+                        "tagName": "imednet-tui-v1.1.0",
+                        "isLatest": True,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                    {
+                        "tagName": "imednet-v2.0.0",
+                        "isLatest": False,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                ],
+                "bodies": {
+                    "imednet-v2.0.0": "### Features\n\n* add dual-protocol study_context\n",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _run_enforce(
+        '["packages/plugins-tui", "packages/core"]',
+        {
+            "packages/plugins-tui--tag_name": "imednet-tui-v1.1.0",
+            "packages/core--tag_name": "imednet-v2.0.0",
+        },
+    )
+    updated_state = json.loads(state_file.read_text(encoding="utf-8"))
+    by_tag = {r["tagName"]: r for r in updated_state["releases"]}
+    assert by_tag["imednet-v2.0.0"]["isLatest"] is True
+    assert by_tag["imednet-tui-v1.1.0"]["isLatest"] is False
+    updated_body = updated_state["bodies"]["imednet-v2.0.0"]
+    assert updated_body.startswith("## Migration Notes (v1.x to v2.0.0)")
+    assert ">=3.12,<3.15" in updated_body
+    assert "study_context" in updated_body
+
+    # Running a second time is idempotent (does not duplicate migration notes)
+    _run_enforce(
+        '["packages/core"]',
+        {"packages/core--tag_name": "imednet-v2.0.0"},
+    )
+    idempotent_body = json.loads(state_file.read_text(encoding="utf-8"))["bodies"]["imednet-v2.0.0"]
+    assert idempotent_body.count("## Migration Notes (v1.x to v2.0.0)") == 1
+
+    # Scenario 2: Plugin-only release (imednet-tui-v1.1.1) must NOT displace imednet-v2.0.0 as Latest
+    state_file.write_text(
+        json.dumps(
+            {
+                "releases": [
+                    {
+                        "tagName": "imednet-tui-v1.1.1",
+                        "isLatest": True,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                    {
+                        "tagName": "imednet-v2.0.0",
+                        "isLatest": False,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                    {
+                        "tagName": "imednet-v1.1.0",
+                        "isLatest": False,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                ],
+                "bodies": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _run_enforce(
+        '["packages/plugins-tui"]',
+        {"packages/plugins-tui--tag_name": "imednet-tui-v1.1.1"},
+    )
+    plugin_only_state = json.loads(state_file.read_text(encoding="utf-8"))
+    plugin_by_tag = {r["tagName"]: r for r in plugin_only_state["releases"]}
+    assert plugin_by_tag["imednet-v2.0.0"]["isLatest"] is True
+    assert plugin_by_tag["imednet-tui-v1.1.1"]["isLatest"] is False
+    assert plugin_by_tag["imednet-v1.1.0"]["isLatest"] is False
+
+    # Scenario 3: Manual remediation (--sync-release imednet-v2.0.0) syncs remediated changelog and pins Latest
+    state_file.write_text(
+        json.dumps(
+            {
+                "releases": [
+                    {
+                        "tagName": "imednet-tui-v1.1.0",
+                        "isLatest": True,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                    {
+                        "tagName": "imednet-v2.0.0",
+                        "isLatest": False,
+                        "isDraft": False,
+                        "isPrerelease": False,
+                    },
+                ],
+                "bodies": {"imednet-v2.0.0": "### \ufffd BREAKING CHANGES"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/manage_github_releases.py",
+            "--repo",
+            "fderuiter/imednet-toolkit",
+            "--sync-release",
+            "imednet-v2.0.0",
+        ],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "GH_TOKEN": "ephemeral-token",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    synced_state = json.loads(state_file.read_text(encoding="utf-8"))
+    synced_by_tag = {r["tagName"]: r for r in synced_state["releases"]}
+    assert synced_by_tag["imednet-v2.0.0"]["isLatest"] is True
+    assert synced_by_tag["imednet-tui-v1.1.0"]["isLatest"] is False
+    synced_body = synced_state["bodies"]["imednet-v2.0.0"]
+    assert "\ufffd" not in synced_body
+    assert "compare/imednet-v1.1.0...imednet-v2.0.0" in synced_body
+    assert ">=3.12,<3.15" in synced_body
+    assert "study_context" in synced_body
+
+
+def test_release_notes_validation_rejects_fffd_and_broken_compare_links() -> None:
+    """Verify CI runs release-notes validation, core changelog is remediated, and invalid notes fail."""
+    import validate_release_notes as vrn
+
+    # CI and main-assurance fast-checks run validate_release_notes.py
+    for wf_path in (CI_WORKFLOW_PATH, MAIN_ASSURANCE_WORKFLOW_PATH):
+        wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        fast_runs = "\n".join(
+            s.get("run", "") for s in wf["jobs"]["fast-checks"]["steps"] if "run" in s
+        )
+        assert "python scripts/validate_release_notes.py" in fast_runs, wf_path.name
+
+    # Repository changelogs and checked-in release notes pass cleanly
+    assert vrn.validate_repository_release_notes(ROOT) == []
+
+    # Core CHANGELOG.md 2.0.0 section has fixed compare link, zero U+FFFD, and migration notes
+    core_changelog = (ROOT / "packages" / "core" / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "\ufffd" not in core_changelog
+    latest_core = vrn.extract_latest_changelog_section(core_changelog)
+    assert "compare/imednet-v1.1.0...imednet-v2.0.0" in latest_core
+    assert "compare/imednet-v1.2.0...imednet-v2.0.0" not in latest_core
+    assert ">=3.12,<3.15" in latest_core
+    assert "study_context" in latest_core
+    assert "`ctx`" in latest_core
+
+    # Rejects U+FFFD replacement character
+    fffd_errors = vrn.check_replacement_chars("### \ufffd BREAKING CHANGES\n", "release.md")
+    assert len(fffd_errors) == 1
+    assert "U+FFFD" in fffd_errors[0]
+
+    # Rejects non-existent compare base and head tags
+    existing_tags = {"imednet-v1.1.0", "imednet-v2.0.0"}
+    broken_base = (
+        "## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/"
+        "imednet-v1.2.0...imednet-v2.0.0) (2026-12-13)\n"
+    )
+    base_errors = vrn.validate_compare_links(broken_base, "CHANGELOG.md", existing_tags)
+    assert len(base_errors) == 1
+    assert "imednet-v1.2.0" in base_errors[0]
+
+    # Accepts valid compare link where both tags exist
+    valid_link = (
+        "## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/"
+        "imednet-v1.1.0...imednet-v2.0.0) (2026-12-13)\n"
+    )
+    assert vrn.validate_compare_links(valid_link, "CHANGELOG.md", existing_tags) == []
+
+    # Accepts pending Release PR head tag when it matches expected manifest version > base
+    pending_pr = (
+        "## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/"
+        "imednet-v2.0.0...imednet-v2.1.0) (2026-12-20)\n"
+    )
+    assert (
+        vrn.validate_compare_links(
+            pending_pr,
+            "CHANGELOG.md",
+            existing_tags,
+            expected_unreleased_head="imednet-v2.1.0",
+        )
+        == []
+    )
+    # Rejects unapproved head tag not matching manifest or existing tags
+    bad_head_errors = vrn.validate_compare_links(
+        pending_pr,
+        "CHANGELOG.md",
+        existing_tags,
+        expected_unreleased_head="imednet-v2.0.0",
+    )
+    assert len(bad_head_errors) == 1
+    assert "imednet-v2.1.0" in bad_head_errors[0]
