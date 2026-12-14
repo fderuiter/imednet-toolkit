@@ -1,5 +1,31 @@
 # Changelog
 
+## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.0.0...imednet-v2.1.0) (2026-12-14)
+
+
+### Features
+
+* **export:** add allow_schema_errors parity, readiness score validation, and drop warnings ([#2358](https://github.com/fderuiter/imednet-toolkit/issues/2358)) ([8a2c4f1](https://github.com/fderuiter/imednet-toolkit/commit/8a2c4f18c565fc7f7231d3a4ffe02d974f896c4f))
+* **sdtm:** unify label-aware PHI normalization SPI contract ([#2362](https://github.com/fderuiter/imednet-toolkit/issues/2362)) ([e180c35](https://github.com/fderuiter/imednet-toolkit/commit/e180c357bcc3fa67df4b60817dc55026b3bb3fe2))
+
+
+### Bug Fixes
+
+* **cli:** use effective resolution policy for jobs wait output and JSON errors ([#2355](https://github.com/fderuiter/imednet-toolkit/issues/2355)) ([bbd288a](https://github.com/fderuiter/imednet-toolkit/commit/bbd288abe859f6118a2a424c700e9eca94eb1635))
+* default wrapper resolve_results to None and wire policy in pollers ([#2386](https://github.com/fderuiter/imednet-toolkit/issues/2386)) ([e259b02](https://github.com/fderuiter/imednet-toolkit/commit/e259b02de82792a6dafba32cf319f40eba98300c))
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+* **integrations:** add shared SDK validation decorators at public export entry points ([#2356](https://github.com/fderuiter/imednet-toolkit/issues/2356)) ([7cefbf5](https://github.com/fderuiter/imednet-toolkit/commit/7cefbf55a8229b73af16b3b91c1784cb2c99779f))
+* **lint:** re-enable masked Ruff bug and security rules ([#2378](https://github.com/fderuiter/imednet-toolkit/issues/2378)) ([d4fe60a](https://github.com/fderuiter/imednet-toolkit/commit/d4fe60a38de5c46f2314ff994b77cd64e28b31e3))
+* **odm:** propagate variable label sensitivity to query annotations and XML pools ([#2382](https://github.com/fderuiter/imednet-toolkit/issues/2382)) ([99e9b4b](https://github.com/fderuiter/imednet-toolkit/commit/99e9b4b117aea12c23dfe812d3f7360792867ab0))
+* **phi:** unify label-aware PHI masking through shared SPI helper ([#2381](https://github.com/fderuiter/imednet-toolkit/issues/2381)) ([f8af231](https://github.com/fderuiter/imednet-toolkit/commit/f8af231a61b8317eda6a88ec916efabf1a928344))
+* **sinks:** centralize SPI mapper lifecycle and label-aware columnar masking ([#2380](https://github.com/fderuiter/imednet-toolkit/issues/2380)) ([1be3d50](https://github.com/fderuiter/imednet-toolkit/commit/1be3d50a8274564b8f711c84b781123ebde971e1))
+* wrap fetch_result and support async study_context in SyncToAsyncFacadeAdapter ([#2387](https://github.com/fderuiter/imednet-toolkit/issues/2387)) ([4b7ca20](https://github.com/fderuiter/imednet-toolkit/commit/4b7ca20a60a88179e3e4de7c99cea78f31abd82d))
+
+
+### Performance Improvements
+
+* **core:** maintain incremental secondary DM indexes in SdtmLineageSession ([#2364](https://github.com/fderuiter/imednet-toolkit/issues/2364)) ([ea26857](https://github.com/fderuiter/imednet-toolkit/commit/ea268570eaa0844b9530650fac002bb9c507dc60))
+
 ## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v1.1.0...imednet-v2.0.0) (2026-12-13)
 
 

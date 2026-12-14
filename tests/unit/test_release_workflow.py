@@ -614,14 +614,19 @@ def test_release_please_permissions_and_app_token_scoping(
     assert checkout_step["with"]["ref"] == "release-please--branches--main"
 
     assert job["outputs"] == {
-        "releases_created": "${{ steps.release.outputs.releases_created }}",
-        "paths_released": "${{ steps.release.outputs.paths_released }}",
-        "release_ref": "${{ steps.resolve-release-ref.outputs.release_ref }}",
+        "paths_released": (
+            "${{ steps.recover-release.outputs.paths_released || steps.release.outputs.paths_released }}"
+        ),
+        "release_ref": (
+            "${{ steps.resolve-release-ref.outputs.release_ref || steps.recover-release.outputs.release_ref }}"
+        ),
     }
 
     release_job = release_please_workflow["jobs"]["release"]
     assert release_job["needs"] == "release-please"
-    assert release_job["if"] == "${{ needs.release-please.outputs.releases_created == 'true' }}"
+    assert release_job["if"] == (
+        "${{ needs.release-please.outputs.release_ref != '' && needs.release-please.outputs.paths_released != '' }}"
+    )
     assert release_job["uses"] == "./.github/workflows/release.yml"
     assert release_job["with"] == {
         "paths_released": "${{ needs.release-please.outputs.paths_released }}",
@@ -1024,6 +1029,21 @@ def test_all_six_workspace_manifests_pin_hatchling_bounds() -> None:
         assert has_pinned_hatchling_bounds(build_system), (
             f"{manifest_path} must pin hatchling version bounds in [build-system], got {build_system!r}"
         )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_manual_release_please_handoff_keeps_package_scope(
+    determine_packages_script: str, tmp_path: Path
+) -> None:
+    """A reusable workflow call has priority over the caller's manual trigger."""
+    assert _run_determine_packages(
+        determine_packages_script,
+        "refs/heads/main",
+        tmp_path,
+        cwd=ROOT,
+        paths_released='["packages/core"]',
+        event_name="workflow_dispatch",
+    ) == ["core"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
@@ -1855,6 +1875,71 @@ sys.exit(1)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+@pytest.mark.skipif(shutil.which("jq") is None, reason="jq is required for release recovery")
+@pytest.mark.parametrize("version_bumped", [False, True])
+def test_release_please_recovers_pypi_handoff_from_push(
+    release_please_workflow: dict,
+    tmp_path: Path,
+    version_bumped: bool,
+) -> None:
+    """An already-created GitHub release must still be sent to the publisher."""
+    steps = release_please_workflow["jobs"]["release-please"]["steps"]
+    step = next(s for s in steps if s.get("id") == "recover-release")
+    assert step["if"] == (
+        "${{ github.event_name == 'push' && steps.release.outputs.releases_created != 'true' }}"
+    )
+    checkout = next(s for s in steps if s.get("name") == "Checkout Push for Release Recovery")
+    assert checkout["if"] == step["if"]
+    assert checkout["with"] == {
+        "ref": "${{ github.sha }}",
+        "fetch-depth": "0",
+        "persist-credentials": "false",
+    }
+
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Release Test")
+    git("config", "user.email", "release-test@example.com")
+    (tmp_path / "packages" / "core").mkdir(parents=True)
+    (tmp_path / "packages" / "core" / "pyproject.toml").touch()
+    (tmp_path / "scripts").mkdir()
+    shutil.copyfile(ROOT / "scripts" / "release_plan.py", tmp_path / "scripts" / "release_plan.py")
+    manifest = tmp_path / ".release-please-manifest.json"
+    manifest.write_text('{"packages/core": "1.1.0"}', encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "before release")
+    before = git("rev-parse", "HEAD")
+
+    if version_bumped:
+        manifest.write_text('{"packages/core": "2.0.0"}', encoding="utf-8")
+        git("add", manifest.name)
+    git("commit", "--allow-empty", "-qm", "pushed change")
+    head = git("rev-parse", "HEAD")
+
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "BEFORE_SHA": before, "GITHUB_SHA": head, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    if version_bumped:
+        assert output.read_text(encoding="utf-8").splitlines() == [
+            'paths_released=["packages/core"]',
+            f"release_ref={head}",
+        ]
+    else:
+        assert not output.exists()
+
+
 def test_release_please_resolves_released_commit_sha_and_passes_release_ref(
     release_please_workflow: dict,
     tmp_path: Path,
@@ -2160,6 +2245,36 @@ sys.exit(1)
     )
     assert mismatch.returncode != 0
     assert "Version mismatch for packages/core" in mismatch.stderr
+
+
+@pytest.mark.parametrize(
+    "workspace_path, package_name",
+    [
+        ("packages/core", "imednet"),
+        ("packages/plugins-tui", "imednet-tui"),
+    ],
+)
+def test_scoped_pypi_parity_checks_only_released_packages(
+    monkeypatch: pytest.MonkeyPatch, workspace_path: str, package_name: str
+) -> None:
+    import verify_pypi_parity as vpp
+
+    checked = []
+    smoked = []
+
+    def verify(distributions, **kwargs):
+        checked.extend(distribution.package_name for distribution in distributions)
+        return []
+
+    def smoke(version, **kwargs):
+        smoked.append(version)
+
+    monkeypatch.setattr(vpp, "verify_pypi_parity", verify)
+    monkeypatch.setattr(vpp, "run_quick_start_smoke_test", smoke)
+    assert vpp.main(["--workspace-path", workspace_path]) == 0
+    assert checked == [package_name]
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert smoked == ([manifest[workspace_path]] if package_name == "imednet" else [])
 
 
 def test_pypi_parity_workflows_and_script_contract(
@@ -2776,12 +2891,12 @@ def test_release_notes_validation_rejects_fffd_and_broken_compare_links() -> Non
     # Core CHANGELOG.md 2.0.0 section has fixed compare link, zero U+FFFD, and migration notes
     core_changelog = (ROOT / "packages" / "core" / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "\ufffd" not in core_changelog
-    latest_core = vrn.extract_latest_changelog_section(core_changelog)
-    assert "compare/imednet-v1.1.0...imednet-v2.0.0" in latest_core
-    assert "compare/imednet-v1.2.0...imednet-v2.0.0" not in latest_core
-    assert ">=3.12,<3.15" in latest_core
-    assert "study_context" in latest_core
-    assert "`ctx`" in latest_core
+    core_2_0 = vrn.extract_version_changelog_section(core_changelog, "2.0.0")
+    assert "compare/imednet-v1.1.0...imednet-v2.0.0" in core_2_0
+    assert "compare/imednet-v1.2.0...imednet-v2.0.0" not in core_2_0
+    assert ">=3.12,<3.15" in core_2_0
+    assert "study_context" in core_2_0
+    assert "`ctx`" in core_2_0
 
     # Rejects U+FFFD replacement character
     fffd_errors = vrn.check_replacement_chars("### \ufffd BREAKING CHANGES\n", "release.md")

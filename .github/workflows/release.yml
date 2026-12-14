@@ -101,7 +101,9 @@ jobs:
                 PACKAGES='["core", "plugins-workflows", "providers-airflow", "plugins-sinks", "plugins-tui"]'
                 ;;
             esac
-          elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]]; then
+          elif [[ "${GITHUB_REF}" == "refs/heads/main" && (
+            "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" || -n "${PATHS_RELEASED:-}"
+          ) ]]; then
             echo "Processing release-please workflow_call paths_released"
             PACKAGES=$(python3 scripts/release_plan.py --paths-released "${PATHS_RELEASED:-}")
           elif [[ "${GITHUB_REF}" == "refs/heads/main" && "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
@@ -1066,4 +1068,13 @@ jobs:
           enable-cache: "false"
 
       - name: Verify PyPI Parity and Quick Start
-        run: python3 scripts/verify_pypi_parity.py
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
+        run: |
+          packages=$(jq -er '.[]' <<< "$PACKAGES_JSON")
+          mapfile -t package_dirs <<< "$packages"
+          args=()
+          for package_dir in "${package_dirs[@]}"; do
+            args+=(--workspace-path "packages/$package_dir")
+          done
+          python3 scripts/verify_pypi_parity.py "${args[@]}"

@@ -36,9 +36,8 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      releases_created: ${{ steps.release.outputs.releases_created }}
-      paths_released: ${{ steps.release.outputs.paths_released }}
-      release_ref: ${{ steps.resolve-release-ref.outputs.release_ref }}
+      paths_released: ${{ steps.recover-release.outputs.paths_released || steps.release.outputs.paths_released }}
+      release_ref: ${{ steps.resolve-release-ref.outputs.release_ref || steps.recover-release.outputs.release_ref }}
     steps:
       - name: Check GitHub App Credentials
         id: check-app-creds
@@ -157,6 +156,33 @@ jobs:
               fh.write(f"release_ref={release_ref}\n")
           PY
 
+      # A rerun can find the GitHub Releases already created by an earlier
+      # attempt. Compare the pushed manifests to recover the exact handoff.
+      - name: Checkout Push for Release Recovery
+        if: ${{ github.event_name == 'push' && steps.release.outputs.releases_created != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Recover Existing Releases from Push
+        id: recover-release
+        if: ${{ github.event_name == 'push' && steps.release.outputs.releases_created != 'true' }}
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          packages=$(python3 scripts/release_plan.py --base-ref "$BEFORE_SHA" --head-ref "$GITHUB_SHA")
+          if [[ "$packages" == '[]' ]]; then
+            echo "No workspace version changes to publish."
+            exit 0
+          fi
+          paths=$(jq -c 'map("packages/" + .)' <<< "$packages")
+          {
+            echo "paths_released=$paths"
+            echo "release_ref=$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout Released Commit
         id: checkout-released-ref
         if: ${{ steps.release.outputs.releases_created == 'true' }}
@@ -217,7 +243,7 @@ jobs:
   release:
     name: Publish Released Packages
     needs: release-please
-    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    if: ${{ needs.release-please.outputs.release_ref != '' && needs.release-please.outputs.paths_released != '' }}
     permissions:
       contents: write
       id-token: write

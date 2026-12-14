@@ -341,6 +341,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to release-please-config.json.",
     )
     parser.add_argument(
+        "--workspace-path",
+        action="append",
+        default=[],
+        help="Check only this workspace package path. Repeat to check multiple packages.",
+    )
+    parser.add_argument(
         "--readme-path",
         type=Path,
         default=DEFAULT_README_PATH,
@@ -389,12 +395,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for PyPI parity and README quick start verification."""
-    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
     distributions = load_expected_distributions(
         manifest_path=args.manifest_path,
         config_path=args.config_path,
     )
+    if args.workspace_path:
+        selected = set(args.workspace_path)
+        unknown = selected - {dist.workspace_path for dist in distributions}
+        if unknown:
+            parser.error(f"Unknown workspace paths: {', '.join(sorted(unknown))}")
+        distributions = [dist for dist in distributions if dist.workspace_path in selected]
+
     failures = verify_pypi_parity(
         distributions,
         pypi_base_url=args.pypi_base_url,
@@ -409,6 +423,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.skip_smoke_test:
         core_dist = next((d for d in distributions if d.package_name == "imednet"), None)
+        if core_dist is None and args.workspace_path:
+            return 0
         if core_dist is None:
             print("Expected 'imednet' distribution in release-please manifest.", file=sys.stderr)
             return 1
