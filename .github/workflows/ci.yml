@@ -807,12 +807,22 @@ jobs:
         run: uv run --no-project --with "playwright==1.65.2" python scripts/verify_pyodide_tutorials.py --html-dir docs/_build/html
 
       - name: Verify Documentation Accessibility and Diagrams in Chromium
+        id: docs-a11y
         env:
           IMEDNET_REQUIRE_PLAYWRIGHT: "1"
           IMEDNET_BUILT_HTML_DIR: docs/_build/html
         run: |
-          uv run --with "playwright==1.65.2" pytest -o addopts="" tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
+          uv run --with "playwright==1.65.2" pytest -o addopts="" --tb=short -ra --junitxml="${RUNNER_TEMP}/docs-accessibility-junit.xml" tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
           rm -rf reports coverage.xml .coverage* .pytest_cache test-results playwright-report
+
+      - name: Upload Documentation Accessibility JUnit Report
+        if: failure() && steps.docs-a11y.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-accessibility-junit
+          path: ${{ runner.temp }}/docs-accessibility-junit.xml
+          if-no-files-found: ignore
+          retention-days: 5
 
       - name: Assert Clean Working Tree
         run: |
