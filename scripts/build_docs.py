@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -71,6 +70,15 @@ EXCLUDED_BROWSER_WHEEL_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _find_staged_browser_wheels(wheels_dir: Path, dist_prefix: str) -> list[Path]:
+    """Return sorted non-excluded staged wheel files matching a distribution prefix."""
+    return sorted(
+        whl
+        for whl in wheels_dir.glob(f"{dist_prefix}-*.whl")
+        if not whl.name.startswith(EXCLUDED_BROWSER_WHEEL_PREFIXES)
+    )
+
+
 def build_and_stage_wheels(
     repo_root: Path | None = None, wheels_dir: Path | None = None
 ) -> list[Path]:
@@ -95,8 +103,7 @@ def build_and_stage_wheels(
     for _dist_prefix, pkg_dir_name in BROWSER_WHEEL_SPECS:
         pkg_path = repo_root / "packages" / pkg_dir_name
         if not pkg_path.is_dir():
-            print(f"Warning: Browser wheel package directory not found: {pkg_path}")
-            continue
+            raise FileNotFoundError(f"Browser wheel package directory not found: {pkg_path}")
         build_cmd = [
             uv_bin,
             "build",
@@ -110,11 +117,18 @@ def build_and_stage_wheels(
         try:
             # Attempt offline build first to respect offline constraint
             subprocess.run([*build_cmd, "--offline"], check=True, cwd=str(repo_root))
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            try:
-                subprocess.run(build_cmd, check=True, cwd=str(repo_root))
-            except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-                print(f"Warning: Failed to build wheel for {pkg_dir_name} with uv: {exc}")
+        except subprocess.CalledProcessError:
+            subprocess.run(build_cmd, check=True, cwd=str(repo_root))
+
+    missing_prefixes = [
+        dist_prefix
+        for dist_prefix, _pkg_dir_name in BROWSER_WHEEL_SPECS
+        if not _find_staged_browser_wheels(wheels_dir, dist_prefix)
+    ]
+    if missing_prefixes:
+        raise FileNotFoundError(
+            f"Missing built browser wheel(s) in {wheels_dir} for: {', '.join(missing_prefixes)}"
+        )
 
     staged = sorted(wheels_dir.glob("*.whl"))
     print(f"Staged {len(staged)} wheel artifact(s) in {wheels_dir}: {[w.name for w in staged]}")
@@ -130,26 +144,22 @@ def write_wheel_manifest(
     if html_wheels_dir is None:
         html_wheels_dir = repo_root / "docs" / "_build" / "html" / "_static" / "wheels"
 
-    html_wheels_dir.mkdir(parents=True, exist_ok=True)
-
     wheels: list[str] = []
-    for dist_prefix, pkg_dir_name in BROWSER_WHEEL_SPECS:
-        staged_matches = sorted(
-            whl
-            for whl in html_wheels_dir.glob(f"{dist_prefix}-*.whl")
-            if not whl.name.startswith(EXCLUDED_BROWSER_WHEEL_PREFIXES)
-        )
-        if staged_matches:
-            wheels.append(f"_static/wheels/{staged_matches[-1].name}")
+    missing_prefixes: list[str] = []
+    for dist_prefix, _pkg_dir_name in BROWSER_WHEEL_SPECS:
+        staged_matches = _find_staged_browser_wheels(html_wheels_dir, dist_prefix)
+        if not staged_matches:
+            missing_prefixes.append(dist_prefix)
             continue
+        wheels.append(f"_static/wheels/{staged_matches[-1].name}")
 
-        pyproject_file = repo_root / "packages" / pkg_dir_name / "pyproject.toml"
-        pkg_version = "1.0.0"
-        if pyproject_file.is_file():
-            with pyproject_file.open("rb") as fh:
-                pkg_version = str(tomllib.load(fh).get("project", {}).get("version", pkg_version))
-        wheels.append(f"_static/wheels/{dist_prefix}-{pkg_version}-py3-none-any.whl")
+    if missing_prefixes:
+        raise FileNotFoundError(
+            f"Missing staged browser wheel(s) in {html_wheels_dir} for: "
+            f"{', '.join(missing_prefixes)}"
+        )
 
+    html_wheels_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = html_wheels_dir / "manifest.json"
     manifest_path.write_text(json.dumps({"wheels": wheels}, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote Pyodide wheel manifest at {manifest_path}: {wheels}")
