@@ -18,8 +18,9 @@ from imednet.endpoints.record_revisions import (
     RecordRevisionsEndpoint,
 )
 from imednet.endpoints.records import AsyncRecordsEndpoint, RecordsEndpoint
+from imednet.endpoints.studies import AsyncStudiesEndpoint, StudiesEndpoint
 from imednet.endpoints.subjects import AsyncSubjectsEndpoint, SubjectsEndpoint
-from imednet.errors.validation import ConfigurationError
+from imednet.errors.validation import ConfigurationError, PathTraversalValidationError
 from imednet.sdk import AsyncImednetSDK, ImednetSDK
 from imednet.utils.filters import (
     build_filter_string,
@@ -428,6 +429,67 @@ async def test_record_revisions_endpoint_empty_list_async() -> None:
             await getattr(ait, "aclose")()
 
             assert await async_sdk.get_record_revisions("STUDY1", form_key=[]) == []
+            assert len(router.calls) == 0
+        finally:
+            await client.aclose()
+            await async_sdk.aclose()
+
+
+def test_studies_endpoint_empty_study_key_list_sync() -> None:
+    """StudiesEndpoint.list and sdk.get_studies short-circuit empty study_key lists with zero calls."""
+    with respx.mock(assert_all_called=False) as router:
+        router.get(url__regex=rf"^{BASE_URL}/.*").mock(
+            return_value=httpx.Response(500, json={"error": "should not be called"})
+        )
+        client = _make_sync_client()
+        sdk = _make_sync_sdk()
+        try:
+            ep = StudiesEndpoint(client)
+
+            it = ep.list(study_key=[])
+            assert getattr(it, "cursor") is None
+            assert getattr(it, "has_more") is False
+            assert list(it) == []
+            getattr(it, "close")()
+
+            assert list(ep.list(studyKey=[])) == []
+            assert sdk.get_studies(study_key=[]) == []
+            assert sdk.get_studies(studyKey=[]) == []
+
+            with pytest.raises(ConfigurationError, match="unknown_attr"):
+                list(ep.list(study_key=[], unknown_attr=1))
+
+            with pytest.raises(PathTraversalValidationError):
+                list(ep.list(study_key=[""]))
+
+            assert len(router.calls) == 0
+        finally:
+            client.close()
+            sdk.close()
+
+
+@pytest.mark.asyncio
+async def test_studies_endpoint_empty_study_key_list_async() -> None:
+    """AsyncStudiesEndpoint.list and async_sdk.get_studies short-circuit empty study_key lists."""
+    with respx.mock(assert_all_called=False) as router:
+        router.get(url__regex=rf"^{BASE_URL}/.*").mock(
+            return_value=httpx.Response(500, json={"error": "should not be called"})
+        )
+        client = _make_async_client()
+        async_sdk = _make_async_sdk()
+        try:
+            ep = AsyncStudiesEndpoint(client)
+
+            ait = ep.list(study_key=[])
+            assert getattr(ait, "cursor") is None
+            assert getattr(ait, "has_more") is False
+            assert [item async for item in ait] == []
+            await getattr(ait, "aclose")()
+
+            assert [item async for item in ep.list(studyKey=[])] == []
+            assert await async_sdk.get_studies(study_key=[]) == []
+            assert await async_sdk.get_studies(studyKey=[]) == []
+
             assert len(router.calls) == 0
         finally:
             await client.aclose()
