@@ -59,7 +59,6 @@ jobs:
       run_contracts: ${{ steps.set-matrix.outputs.run_contracts }}
       run_supported_python: ${{ steps.set-matrix.outputs.run_supported_python }}
       run_docs: ${{ steps.set-matrix.outputs.run_docs }}
-      run_docs_pr: ${{ steps.filter.outputs.docs_pr }}
       run_packaging: ${{ steps.filter.outputs.packaging }}
       run_integration: ${{ steps.filter.outputs.export_logic }}
       run_fuzzing: ${{ steps.filter.outputs.fuzzing }}
@@ -96,16 +95,6 @@ jobs:
               - 'scripts/validate_package_consumption.py'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
-            docs_pr:
-              - 'docs/**'
-              - 'examples/**'
-              - 'README.md'
-              - 'packages/*/README.md'
-              - 'scripts/build_docs.py'
-              - 'scripts/typecheck_docs.py'
-              - 'scripts/validate_docs.py'
-              - 'scripts/verify_pyodide_tutorials.py'
-              - '.github/workflows/ci.yml'
 
       - name: Get changed files
         id: changed-files
@@ -753,7 +742,7 @@ jobs:
   docs:
     name: Build Documentation
     needs: [plan]
-    if: needs.plan.outputs.run_docs_pr == 'true' || github.event_name != 'pull_request'
+    if: needs.plan.outputs.run_docs == 'true' || github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -892,7 +881,7 @@ jobs:
           RUN_SUPPORTED_PYTHON: ${{ needs.plan.outputs.run_supported_python }}
           RUN_PACKAGING: ${{ needs.plan.outputs.run_packaging }}
           RUN_INTEGRATION: ${{ needs.plan.outputs.run_integration }}
-          RUN_DOCS_PR: ${{ needs.plan.outputs.run_docs_pr }}
+          RUN_DOCS: ${{ needs.plan.outputs.run_docs }}
         run: |
           echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           if echo "$NEEDS_JSON" | jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' > /dev/null; then
@@ -949,6 +938,6 @@ jobs:
              [ "${TEST_MATRIX:-[]}" != "[]" ]; then
             require_success integration-sandbox
           fi
-          if [ "${RUN_DOCS_PR:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; then
+          if [ "${RUN_DOCS:-false}" = "true" ] || [ "${EVENT_NAME:-}" != "pull_request" ]; then
             require_success docs
           fi
