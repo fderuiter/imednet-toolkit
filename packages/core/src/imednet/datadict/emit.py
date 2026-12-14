@@ -31,6 +31,7 @@ from .exchange import (
     OdmArchive,
     OdmAuditRecord,
     OdmClinicalData,
+    OdmFlag,
     OdmFormData,
     OdmItemData,
     OdmItemGroupData,
@@ -1248,6 +1249,20 @@ def _allocate_unique_xml_id(raw_id: str, used_xml_ids: set[str]) -> str:
     return candidate
 
 
+_AnnotationFingerprint = tuple[int, str | None, str | None, str | None, tuple[OdmFlag, ...]]
+
+
+def _annotation_fingerprint(ann: OdmAnnotation) -> _AnnotationFingerprint:
+    """Return a content fingerprint for matching inline and pooled annotations."""
+    return (
+        ann.seq_num,
+        ann.transaction_type,
+        ann.comment,
+        ann.sponsor_or_site,
+        ann.flags,
+    )
+
+
 @dataclass(slots=True)
 class _ContainerIdScope:
     """Per-container XML ``xs:ID`` / ``xs:IDREF`` resolution scope."""
@@ -1259,6 +1274,7 @@ class _ContainerIdScope:
     pool_sig_ids: set[str] = field(default_factory=set)
     pool_ann_ids: set[str] = field(default_factory=set)
     sensitive_ann_ids: set[str] = field(default_factory=set)
+    sensitive_ann_fingerprints: set[_AnnotationFingerprint] = field(default_factory=set)
 
 
 def _build_audit_record_elem(
@@ -1509,6 +1525,16 @@ def _build_item_data_elem(
 
     if resolved_sig_ref:
         attribs["SignatureID"] = resolved_sig_ref
+
+    if is_sensitive_item and id_scope is not None:
+        for ann, pre_ann_id in zip(item.annotations, inline_ann_ids, strict=True):
+            id_scope.sensitive_ann_fingerprints.add(_annotation_fingerprint(ann))
+            if pre_ann_id:
+                id_scope.sensitive_ann_ids.add(pre_ann_id)
+            if ann.id:
+                remapped_id = id_scope.ann_id_remap.get(ann.id, ann.id)
+                if remapped_id in used_xml_ids:
+                    id_scope.sensitive_ann_ids.add(remapped_id)
 
     if item.annotation_id:
         if item.annotation_id in local_ann_map:
@@ -2023,7 +2049,8 @@ def _build_reference_data_elem(
                 allow_remove=allow_remove,
                 mask_phi=mask_phi,
                 mask_comment=bool(
-                    ann_lookup_id and ann_lookup_id in active_scope.sensitive_ann_ids
+                    (ann_lookup_id and ann_lookup_id in active_scope.sensitive_ann_ids)
+                    or _annotation_fingerprint(ann) in active_scope.sensitive_ann_fingerprints
                 ),
                 registry=registry,
             )
@@ -3573,7 +3600,9 @@ def write_odm_xml_stream(
                             allow_remove=allow_remove,
                             mask_phi=mask_phi,
                             mask_comment=bool(
-                                ann_lookup_id and ann_lookup_id in clin_scope.sensitive_ann_ids
+                                (ann_lookup_id and ann_lookup_id in clin_scope.sensitive_ann_ids)
+                                or _annotation_fingerprint(ann)
+                                in clin_scope.sensitive_ann_fingerprints
                             ),
                             registry=registry,
                         )

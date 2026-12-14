@@ -783,6 +783,9 @@ def map_queries_to_annotations(
     mask_phi: bool = True,
     custom_phi_keys: Collection[str] | None = None,
     used_xml_ids: set[str] | None = None,
+    variable_labels: Mapping[str, str | None] | None = None,
+    record_variable_labels: Mapping[tuple[int, str], str | None] | None = None,
+    sensitive_record_variables: Collection[tuple[int, str]] | None = None,
 ) -> tuple[
     dict[tuple[int, str], list[OdmAnnotation]],
     dict[int, list[OdmAnnotation]],
@@ -791,10 +794,18 @@ def map_queries_to_annotations(
 ]:
     """Map iMednet ``Query`` and ``QueryComment`` histories into ODM ``<Annotation>`` objects.
 
+    Optional ``variable_labels`` (variable name -> label), ``record_variable_labels``
+    (``(record_id, variable_name)`` -> form-scoped label), and ``sensitive_record_variables``
+    (``(record_id, variable_name)`` pairs known to be PHI-sensitive) propagate variable
+    label and inherited sensitivity into query comment masking.
+
     Returns ``(by_record_and_var, by_record_only, by_subject_only, unattached_annotations)``.
     """
     reg = build_study_sensitivity_registry(custom_phi_keys)
     active_xml_ids = used_xml_ids if used_xml_ids is not None else set()
+    sensitive_rec_vars_set = (
+        set(sensitive_record_variables) if sensitive_record_variables else set()
+    )
     by_rec_var: dict[tuple[int, str], list[OdmAnnotation]] = {}
     by_rec: dict[int, list[OdmAnnotation]] = {}
     by_subj: dict[str, list[OdmAnnotation]] = {}
@@ -812,8 +823,23 @@ def map_queries_to_annotations(
         )
         var_raw = _attr_or_key(query, "variable")
         var_name = str(var_raw).strip() if var_raw is not None and str(var_raw).strip() else None
+        var_label: str | None = None
+        if var_name is not None:
+            if (
+                record_variable_labels is not None
+                and rec_id is not None
+                and (rec_id, var_name) in record_variable_labels
+            ):
+                var_label = record_variable_labels[(rec_id, var_name)]
+            elif variable_labels is not None:
+                var_label = variable_labels.get(var_name)
         var_is_sensitive = bool(
-            mask_phi and var_name and _is_cdisc_identifier_sensitive(reg, var_name)
+            mask_phi
+            and var_name
+            and (
+                (rec_id is not None and (rec_id, var_name) in sensitive_rec_vars_set)
+                or _is_cdisc_identifier_sensitive(reg, var_name, label=var_label)
+            )
         )
         subj_raw = _attr_or_key(query, "subject_key", "subjectKey")
         subj_key = str(subj_raw).strip() if subj_raw is not None and str(subj_raw).strip() else None
@@ -1508,11 +1534,47 @@ def build_odm_archive(
         custom_phi_keys=effective_phi_keys,
         used_xml_ids=archive_xml_ids,
     )
+    sensitive_record_variables: set[tuple[int, str]] = set()
+    record_variable_labels: dict[tuple[int, str], str | None] = {}
+    variable_labels: dict[str, str | None] = {}
+    if mask_phi:
+        for rec in records_list:
+            rid_sens = _extract_optional_int(_attr_or_key(rec, "record_id", "recordId"))
+            if rid_sens is not None:
+                for sens_var in inherited_sensitive_by_rec_id.get(id(rec), ()):
+                    sensitive_record_variables.add((rid_sens, sens_var))
+        for q in queries_list:
+            q_rid = _extract_optional_int(_attr_or_key(q, "record_id", "recordId"))
+            q_var = _extract_clean_str(_attr_or_key(q, "variable"))
+            if q_rid is not None and q_var is not None:
+                q_fk = form_key_by_record_id.get(q_rid)
+                if q_fk is not None and (q_fk, q_var) in item_oid_lookup:
+                    q_item_oid, q_var_label = item_oid_lookup[(q_fk, q_var)]
+                    record_variable_labels[(q_rid, q_var)] = q_var_label
+                    if _is_cdisc_identifier_sensitive(reg, q_var, q_item_oid, label=q_var_label):
+                        sensitive_record_variables.add((q_rid, q_var))
+        for f_model in sorted_forms:
+            for v_model in f_model.variables:
+                v_name = v_model.variableName
+                v_label = v_model.label
+                if v_name not in variable_labels:
+                    variable_labels[v_name] = v_label
+                else:
+                    existing_label = variable_labels[v_name]
+                    if (
+                        not _is_cdisc_identifier_sensitive(reg, v_name, label=existing_label)
+                        and _is_cdisc_identifier_sensitive(reg, v_name, label=v_label)
+                    ) or (existing_label is None and v_label is not None):
+                        variable_labels[v_name] = v_label
+
     ann_by_rec_var, ann_by_rec, ann_by_subj, unattached_anns = map_queries_to_annotations(
         queries_list,
         mask_phi=mask_phi,
         custom_phi_keys=effective_phi_keys,
         used_xml_ids=archive_xml_ids,
+        variable_labels=variable_labels or None,
+        record_variable_labels=record_variable_labels or None,
+        sensitive_record_variables=sensitive_record_variables or None,
     )
 
     # Group records deterministically:
