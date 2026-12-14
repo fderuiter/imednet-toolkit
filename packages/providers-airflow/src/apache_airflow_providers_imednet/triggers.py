@@ -11,6 +11,7 @@ from typing import Any, cast
 from imednet.spi.utils import (
     AsyncJobPoller,
     JobTimeoutError,
+    resolve_async_sdk_result_fetcher,
     validate_path_segment,
 )
 
@@ -115,8 +116,7 @@ class ImednetJobTrigger(BaseTrigger):
         try:
             sdk = await hook.get_async_conn()
             async with sdk:
-                jobs_ep = getattr(sdk, "jobs", None)
-                raw_fetch_result = getattr(jobs_ep, "fetch_result", None)
+                raw_fetch_result = resolve_async_sdk_result_fetcher(sdk)
                 fetch_result = (
                     raw_fetch_result if inspect.iscoroutinefunction(raw_fetch_result) else None
                 )

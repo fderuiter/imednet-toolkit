@@ -82,7 +82,7 @@ class WorkflowBatchSpec:
     on_progress: JobProgressHandler | None = None
     dry_run: bool = False
     collect_errors: bool = False
-    resolve_results: bool = True
+    resolve_results: bool | None = None
 
 
 _WORKFLOW_NAMESPACE_ATTRS: dict[str, str] = {
@@ -157,7 +157,7 @@ def bind_facade_pollers(
     timeout: int,
     poll_interval: int,
     *,
-    resolve_results: bool = True,
+    resolve_results: bool | None = None,
 ) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """Bind synchronous or asynchronous SPI facade pollers for a study."""
     single_fn: Callable[..., Any] = (
@@ -268,7 +268,7 @@ def build_single_record_call_kwargs(
     poll_interval: int,
     email_notify: bool | str | None,
     schema: ValidationSchemaProtocol | None,
-    resolve_results: bool = True,
+    resolve_results: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble keyword arguments for delegating one record to ``create_or_update_records``."""
     call_kwargs: dict[str, Any] = {
@@ -282,8 +282,8 @@ def build_single_record_call_kwargs(
         call_kwargs["schema"] = schema
     if email_notify is not None:
         call_kwargs["email_notify"] = email_notify
-    if not resolve_results:
-        call_kwargs["resolve_results"] = False
+    if resolve_results is not None:
+        call_kwargs["resolve_results"] = resolve_results
     return call_kwargs
 
 

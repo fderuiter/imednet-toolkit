@@ -233,7 +233,7 @@ class _RecordUpdateBase:
         options: tuple[bool, int, int, JobProgressHandler | None, bool, bool],
         single_job_method: tuple[str, str] | None,
         *,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> WorkflowBatchSpec:
         """Normalize tabular or sequence record inputs and assemble a batch submission spec."""
         wait_for_completion, timeout, poll_interval, on_progress, dry_run, collect_errors = options
@@ -271,7 +271,7 @@ class _RecordUpdateBase:
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Canonical asynchronous batch validation, chunked submission, and optional job polling."""
@@ -356,7 +356,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Asynchronously validate once, submit chunks, and return a batch summary."""
@@ -390,7 +390,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously submit a single-chunk record payload and return its Job."""
         pair = ("create_or_update_records", "create_or_update_records_batch")
@@ -402,8 +402,8 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         summary = await self.create_or_update_records_batch(
             study_key,
             records_data,
@@ -432,7 +432,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously register a new subject by submitting a single record."""
         rec = build_record_payload(
@@ -469,7 +469,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously update an existing scheduled record for a subject."""
         rec = build_record_payload(
@@ -504,7 +504,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously create a new (unscheduled) record for an existing subject."""
         rec = build_record_payload(
@@ -544,7 +544,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Asynchronously update an existing record by recordId, recordOid, visitId, or interval."""
         _require_update_record_target(
@@ -593,7 +593,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated alias for :meth:`create_or_update_records_batch`."""
@@ -606,8 +606,8 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
             "collect_errors": collect_errors,
             "_single_job_method": _single_job_method,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         return await self.create_or_update_records_batch(
             study_key,
             records_data,
@@ -635,7 +635,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`create_or_update_records`."""
         pair = ("async_create_or_update_records", "async_create_or_update_records_batch")
@@ -647,8 +647,8 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         if "async_create_or_update_records_batch" in vars(self):
             summary = await self.async_create_or_update_records_batch(
                 study_key,
@@ -691,7 +691,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`register_subject`."""
         rec = build_record_payload(
@@ -734,7 +734,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`update_scheduled_record`."""
         rec = build_record_payload(
@@ -774,7 +774,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`create_new_record`."""
         rec = build_record_payload(
@@ -819,7 +819,7 @@ class AsyncRecordUpdateWorkflow(_RecordUpdateBase):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated alias for :meth:`update_record`."""
         _require_update_record_target(
@@ -919,7 +919,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Validate once, submit records in bounded chunks, and return a batch summary."""
@@ -957,7 +957,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Submit a single-chunk record payload and return its Job."""
         self._ensure_sync_mode("create_or_update_records", "create_or_update_records")
@@ -970,8 +970,8 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
             "collect_errors": collect_errors,
             "_single_job_method": pair,
         }
-        if not resolve_results:
-            batch_kwargs["resolve_results"] = False
+        if resolve_results is not None:
+            batch_kwargs["resolve_results"] = resolve_results
         summary = self.create_or_update_records_batch(
             study_key,
             records_data,
@@ -1003,7 +1003,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
         _single_job_method: tuple[str, str] | None = None,
     ) -> BatchSubmissionSummary:
         """Deprecated asynchronous alias for batch record submission."""
@@ -1037,7 +1037,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Execute a single-chunk async record submission without triggering deprecated shims."""
         pair = ("async_create_or_update_records", "async_create_or_update_records_batch")
@@ -1050,8 +1050,8 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
                 "collect_errors": collect_errors,
                 "_single_job_method": pair,
             }
-            if not resolve_results:
-                batch_kwargs["resolve_results"] = False
+            if resolve_results is not None:
+                batch_kwargs["resolve_results"] = resolve_results
             summary = await self.async_create_or_update_records_batch(
                 study_key,
                 records_data,
@@ -1082,7 +1082,9 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         self,
         study_key: str,
         rec: dict[str, Any],
-        opts: tuple[bool, int, int, bool | str | None, ValidationSchemaProtocol | None, bool],
+        opts: tuple[
+            bool, int, int, bool | str | None, ValidationSchemaProtocol | None, bool | None
+        ],
     ) -> Job:
         """Delegate legacy single-record shims while preserving ``vars(self)`` overrides."""
         call_kwargs = build_single_record_call_kwargs(study_key, rec, *opts)
@@ -1110,7 +1112,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         on_progress: JobProgressHandler | None = None,
         dry_run: bool = False,
         collect_errors: bool = False,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated asynchronous variant of :meth:`create_or_update_records`."""
         return await self._create_or_update_records_internal_async(
@@ -1145,7 +1147,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Register a new subject by submitting a single enrollment record."""
         self._ensure_sync_mode("register_subject", "register_subject")
@@ -1190,7 +1192,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated asynchronous alias for :meth:`register_subject`."""
         rec = build_record_payload(
@@ -1225,7 +1227,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Update an existing scheduled visit record for a subject."""
         self._ensure_sync_mode("update_scheduled_record", "update_scheduled_record")
@@ -1270,7 +1272,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated asynchronous alias for :meth:`update_scheduled_record`."""
         rec = build_record_payload(
@@ -1303,7 +1305,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Create a new unscheduled record for an existing subject."""
         self._ensure_sync_mode("create_new_record", "create_new_record")
@@ -1344,7 +1346,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         reason_for_change: str | None = None,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated asynchronous alias for :meth:`create_new_record`."""
         rec = build_record_payload(
@@ -1382,7 +1384,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Update an existing record by recordId, recordOid, visitId, or interval."""
         self._ensure_sync_mode("update_record", "update_record")
@@ -1443,7 +1445,7 @@ class RecordUpdateWorkflow(_RecordUpdateBase):
         poll_interval: int = 5,
         email_notify: bool | str | None = None,
         schema: ValidationSchemaProtocol | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> Job:
         """Deprecated asynchronous alias for :meth:`update_record`."""
         _require_update_record_target(

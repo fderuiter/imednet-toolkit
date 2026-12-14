@@ -391,7 +391,7 @@ def import_records_csv(
     on_progress: JobProgressHandler | None = None,
     dry_run: bool = False,
     collect_errors: bool = False,
-    resolve_results: bool = True,
+    resolve_results: bool | None = None,
 ) -> BatchSubmissionSummary:
     """Import records from a CSV file into ``study_key`` using stdlib CSV parsing.
 

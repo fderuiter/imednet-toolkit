@@ -61,7 +61,7 @@ from .models import (
     normalize_uat_state,
     validate_uat_transition,
 )
-from .submission import SubmissionResult, _callable_accepts_kwarg, is_unconfigured_mock_method
+from .submission import SubmissionResult, is_unconfigured_mock_method
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -1272,8 +1272,6 @@ class UATWorkflow(_UATWorkflowBase):
                 "timeout": self._poll_timeout,
                 "on_progress": self._on_progress,
             }
-            if _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
-                poll_kwargs["resolve_results"] = True
             candidate = poll_jobs_fn(
                 study_key,
                 submission_result.all_batch_ids,
@@ -1438,8 +1436,6 @@ class AsyncUATWorkflow(_UATWorkflowBase):
                 "timeout": self._poll_timeout,
                 "on_progress": self._on_progress,
             }
-            if _callable_accepts_kwarg(active_poll_fn, "resolve_results"):
-                poll_kwargs["resolve_results"] = True
             candidate = await call_async_facade_method(
                 self._sdk,
                 "poll_jobs",

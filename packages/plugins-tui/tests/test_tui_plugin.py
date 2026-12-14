@@ -5235,11 +5235,11 @@ async def test_tui_selective_result_url_resolution_and_unresolved_notice() -> No
         *,
         interval: int = 5,
         timeout: int = 300,
-        resolve_results: bool = False,
+        resolve_results: bool | None = None,
     ) -> JobStatus:
         assert study_key == "STUDY-SEL"
         assert batch_id == "BATCH-SEL-1"
-        assert resolve_results is True
+        assert resolve_results is None
         await gate.wait()
         return resolved_job
 
@@ -5556,7 +5556,7 @@ async def test_tui_on_demand_resolution_sync_poll_fetch_result_fallbacks_and_err
             *,
             interval: float = 5.0,
             timeout: float = 300.0,
-            resolve_results: bool = False,
+            resolve_results: bool | None = None,
         ) -> JobStatus:
             self.calls.append((study_key, batch_id, resolve_results))
             if batch_id == "B-CLEAN":
@@ -5599,7 +5599,7 @@ async def test_tui_on_demand_resolution_sync_poll_fetch_result_fallbacks_and_err
     assert sync_mon.toggle_job_detail("B-CLEAN") is True
     if sync_mon._detail_tasks:
         await asyncio.gather(*list(sync_mon._detail_tasks))
-    assert ("STUDY-SYNC", "B-CLEAN", True) in sync_facade.calls
+    assert ("STUDY-SYNC", "B-CLEAN", None) in sync_facade.calls
     assert "No errors reported." in sync_mon._detail_text
 
     # Sync poll_job raising JobFailedError with batch_id fallback from entry.job_id

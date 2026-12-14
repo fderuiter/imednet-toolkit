@@ -635,11 +635,59 @@ def _attach_fetched_result(
     return status
 
 
-def resolve_sdk_result_fetcher(sdk: Any) -> Callable[[str], Any] | None:
+def _safe_policy_attr(obj: Any, attr: str) -> Any:
+    """Read an optional attribute without spawning child mocks on ``NonCallableMock``."""
+    from unittest.mock import NonCallableMock
+
+    if obj is None:
+        return None
+    if (
+        isinstance(obj, NonCallableMock)
+        and attr not in vars(obj)
+        and attr not in getattr(obj, "_mock_children", {})
+    ):
+        return None
+    try:
+        return getattr(obj, attr, None)
+    except Exception:
+        return None
+
+
+def _resolve_sdk_result_resolution_policy(sdk: Any) -> Any:
+    """Extract the active :class:`ResultResolutionPolicy` from an SDK or facade double."""
+    from imednet.config import ResultResolutionPolicy
+
+    seen: set[int] = set()
+    stack: list[Any] = [sdk]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        policy = _safe_policy_attr(current, "result_resolution_policy")
+        if isinstance(policy, ResultResolutionPolicy):
+            return policy
+        for attr in ("config", "_client", "_async_client", "sync_sdk", "_sync_sdk", "_sdk"):
+            child = _safe_policy_attr(current, attr)
+            if child is not None and id(child) not in seen:
+                stack.append(child)
+    return ResultResolutionPolicy.IF_RESULT_URL
+
+
+def resolve_sdk_result_fetcher(
+    sdk: Any,
+    *,
+    resolve_results: bool | None = None,
+) -> Callable[[str], Any] | None:
     """Resolve a synchronous ``resultUrl`` fetcher callable from an SDK or endpoint double."""
     from unittest.mock import NonCallableMock
 
+    from imednet.config import should_resolve_results
     from imednet.endpoints.jobs import JobsEndpoint
+
+    policy = _resolve_sdk_result_resolution_policy(sdk)
+    if not should_resolve_results(policy, resolve_results):
+        return None
 
     jobs = (
         getattr(sdk, "jobs", None)
@@ -713,11 +761,20 @@ def fetch_terminal_job_result(
         _raise_fetch_result_error(resolved_batch_id, status, exc, registry=registry)
 
 
-def resolve_async_sdk_result_fetcher(sdk: Any) -> Callable[[str], Awaitable[Any]] | None:
+def resolve_async_sdk_result_fetcher(
+    sdk: Any,
+    *,
+    resolve_results: bool | None = None,
+) -> Callable[[str], Awaitable[Any]] | None:
     """Resolve an asynchronous ``resultUrl`` fetcher callable from an async SDK or endpoint double."""
     from unittest.mock import NonCallableMock
 
+    from imednet.config import should_resolve_results
     from imednet.endpoints.jobs import AsyncJobsEndpoint
+
+    policy = _resolve_sdk_result_resolution_policy(sdk)
+    if not should_resolve_results(policy, resolve_results):
+        return None
 
     if isinstance(sdk, NonCallableMock):
         jobs = (

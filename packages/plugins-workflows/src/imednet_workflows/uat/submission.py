@@ -26,6 +26,8 @@ from imednet.spi.utils import (
     NormalizedBatchResult,
     call_async_facade_method,
     chunk_records,
+    resolve_async_sdk_result_fetcher,
+    resolve_sdk_result_fetcher,
     run_sync_over_async,
 )
 from imednet.spi.validation import ValidationSchemaProtocol
@@ -384,7 +386,7 @@ class _BulkRecordSubmissionBase:
         registration_timeout: float = 600.0,
         skip_existing_subjects: bool = True,
         registration_poll_interval: float | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> None:
         """Initialize shared bulk submission configuration and per-call execution state."""
         self.batch_size = batch_size
@@ -392,7 +394,7 @@ class _BulkRecordSubmissionBase:
         self.registration_timeout = registration_timeout
         self.skip_existing_subjects = skip_existing_subjects
         self.registration_poll_interval = registration_poll_interval
-        self.resolve_results = resolve_results
+        self.resolve_results: bool | None = resolve_results
         self._latest_context = _BulkSubmissionExecutionContext()
         self._active_context: ContextVar[_BulkSubmissionExecutionContext | None] = ContextVar(
             f"bulk_submission_context_{id(self)}",
@@ -1268,7 +1270,7 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         registration_timeout: float = 600.0,
         skip_existing_subjects: bool = True,
         registration_poll_interval: float | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> None:
         """Initialize the workflow."""
         super().__init__(
@@ -1350,7 +1352,9 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         poll_jobs_fn = getattr(self.sdk, "poll_jobs", None)
         if callable(poll_jobs_fn):
             facade_kwargs = dict(poll_kwargs)
-            if _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
+            if effective_resolve is not None and _callable_accepts_kwarg(
+                poll_jobs_fn, "resolve_results"
+            ):
                 facade_kwargs["resolve_results"] = effective_resolve
             candidate = poll_jobs_fn(
                 study_key,
@@ -1360,13 +1364,8 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
             if isinstance(candidate, JobPollSummary):
                 return candidate
 
-        jobs_ep = getattr(self.sdk, "jobs", None)
-        fetch_result_fn = getattr(jobs_ep, "fetch_result", None) if jobs_ep is not None else None
-        if (
-            effective_resolve
-            and callable(fetch_result_fn)
-            and not _is_unconfigured_mock_method(fetch_result_fn)
-        ):
+        fetch_result_fn = resolve_sdk_result_fetcher(self.sdk, resolve_results=effective_resolve)
+        if callable(fetch_result_fn) and not _is_unconfigured_mock_method(fetch_result_fn):
             poller = JobPoller(get_job=self.sdk.get_job, fetch_result=fetch_result_fn)
             return poller.poll_many(
                 study_key,
@@ -1509,7 +1508,7 @@ class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         registration_timeout: float = 600.0,
         skip_existing_subjects: bool = True,
         registration_poll_interval: float | None = None,
-        resolve_results: bool = True,
+        resolve_results: bool | None = None,
     ) -> None:
         """Initialize the async bulk record submission workflow."""
         super().__init__(
@@ -1607,20 +1606,19 @@ class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
             target_poll = getattr(self.sdk, "poll_jobs", None) or getattr(
                 self.sdk, "async_poll_jobs", None
             )
-            if _callable_accepts_kwarg(target_poll, "resolve_results"):
+            if effective_resolve is not None and _callable_accepts_kwarg(
+                target_poll, "resolve_results"
+            ):
                 facade_kwargs["resolve_results"] = effective_resolve
             candidate = await call_async_facade_method(
                 self.sdk, "poll_jobs", study_key, batch_ids, **facade_kwargs
             )
             if isinstance(candidate, JobPollSummary):
                 return candidate
-        jobs_ep = getattr(self.sdk, "jobs", None)
-        fetch_result_fn = getattr(jobs_ep, "fetch_result", None) if jobs_ep is not None else None
-        if (
-            effective_resolve
-            and callable(fetch_result_fn)
-            and not _is_unconfigured_mock_method(fetch_result_fn)
-        ):
+        fetch_result_fn = resolve_async_sdk_result_fetcher(
+            self.sdk, resolve_results=effective_resolve
+        )
+        if callable(fetch_result_fn) and not _is_unconfigured_mock_method(fetch_result_fn):
             poller = AsyncJobPoller(
                 get_job=functools.partial(call_async_facade_method, self.sdk, "get_job"),
                 fetch_result=fetch_result_fn,

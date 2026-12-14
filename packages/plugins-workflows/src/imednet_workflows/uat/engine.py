@@ -664,7 +664,7 @@ class UATExecutionEngine:
         timeout: float,
     ) -> JobPollSummary:
         """Poll UAT verification batches via ImednetFacade.poll_jobs with Mock fallback."""
-        from .submission import _callable_accepts_kwarg, is_unconfigured_mock_method
+        from .submission import is_unconfigured_mock_method
 
         poll_jobs_fn = getattr(self._sdk, "poll_jobs", None)
         if callable(poll_jobs_fn) and not is_unconfigured_mock_method(poll_jobs_fn):
@@ -673,8 +673,6 @@ class UATExecutionEngine:
                 "timeout": timeout,
                 "fail_fast": False,
             }
-            if _callable_accepts_kwarg(poll_jobs_fn, "resolve_results"):
-                poll_kwargs["resolve_results"] = True
             summary = poll_jobs_fn(
                 study_key,
                 batch_ids,

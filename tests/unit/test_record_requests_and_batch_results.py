@@ -822,9 +822,7 @@ async def test_workflow_helpers_support_expanded_identifiers_audit_fields_update
             "data": {},
         }
     ]
-    reg_sdk.poll_job.assert_called_once_with(
-        "STUDY", "B-REG", timeout=300, interval=0, resolve_results=True
-    )
+    reg_sdk.poll_job.assert_called_once_with("STUDY", "B-REG", timeout=300, interval=0)
 
     reg_sdk.poll_job.reset_mock()
     reg_wf.register_subjects(
@@ -852,6 +850,8 @@ async def test_workflow_helpers_support_expanded_identifiers_audit_fields_update
     )
     bulk_wf = BulkRecordSubmissionWorkflow(uat_sdk, registration_poll_interval=0)
     bulk_wf._poll_registration_batches("STUDY", ["B-UAT"])
+    assert "resolve_results" not in uat_sdk.poll_jobs.call_args.kwargs
+    bulk_wf._poll_registration_batches("STUDY", ["B-UAT"], resolve_results=True)
     assert uat_sdk.poll_jobs.call_args.kwargs["resolve_results"] is True
     bulk_wf._poll_registration_batches("STUDY", ["B-UAT"], resolve_results=False)
     assert uat_sdk.poll_jobs.call_args.kwargs["resolve_results"] is False
@@ -868,6 +868,8 @@ async def test_workflow_helpers_support_expanded_identifiers_audit_fields_update
     abulk_wf = AsyncBulkRecordSubmissionWorkflow(auat_sdk, registration_poll_interval=0)
     await abulk_wf._poll_registration_batches("STUDY", ["AB-UAT"])
     assert auat_sdk.poll_jobs.await_args is not None
+    assert "resolve_results" not in auat_sdk.poll_jobs.await_args.kwargs
+    await abulk_wf._poll_registration_batches("STUDY", ["AB-UAT"], resolve_results=True)
     assert auat_sdk.poll_jobs.await_args.kwargs["resolve_results"] is True
 
 
