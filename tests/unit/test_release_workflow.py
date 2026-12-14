@@ -25,12 +25,16 @@ RELEASE_PLEASE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release-please.
 PYPI_PARITY_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "pypi-parity.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 MAIN_ASSURANCE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "main-assurance.yml"
+PRE_COMMIT_AUTOUPDATE_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "pre-commit-autoupdate.yml"
+DEPENDABOT_CONFIG_PATH = ROOT / ".github" / "dependabot.yml"
+PRE_COMMIT_CONFIG_PATH = ROOT / ".pre-commit-config.yaml"
 MANIFEST_PATH = ROOT / ".release-please-manifest.json"
 RELEASE_PLEASE_CONFIG_PATH = ROOT / "release-please-config.json"
 RELEASE_APP_WIZARD_PATH = ROOT / "scripts" / "wizards" / "setup-release-please-app.sh"
 PYPI_WIZARD_PATH = ROOT / "scripts" / "wizards" / "setup-pypi-oidc.sh"
 CONTRIBUTING_PATH = ROOT / "CONTRIBUTING.md"
 SHA_PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 @pytest.fixture
@@ -2295,3 +2299,181 @@ def test_pypi_parity_workflows_and_script_contract(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _validate_dependabot_config(config: dict) -> None:
+    """Validate Dependabot uses the uv ecosystem at root with weekly grouping and no root pip."""
+    assert str(config.get("version")) == "2"
+    updates = config.get("updates")
+    assert isinstance(updates, list) and updates, "Dependabot updates list must be non-empty"
+
+    root_pip_entries = [
+        entry
+        for entry in updates
+        if entry.get("package-ecosystem") == "pip"
+        and (entry.get("directory") == "/" or "/" in (entry.get("directories") or []))
+    ]
+    assert not root_pip_entries, "Dependabot must not use package-ecosystem: 'pip' at root '/'"
+
+    uv_entries = [entry for entry in updates if entry.get("package-ecosystem") == "uv"]
+    assert len(uv_entries) == 1, "Dependabot must define a single 'uv' ecosystem entry"
+    uv_entry = uv_entries[0]
+    assert uv_entry.get("directory") == "/"
+    assert uv_entry.get("schedule", {}).get("interval") == "weekly"
+    assert uv_entry.get("groups", {}).get("dependencies", {}).get("patterns") == ["*"]
+
+    gha_entries = [entry for entry in updates if entry.get("package-ecosystem") == "github-actions"]
+    assert len(gha_entries) == 1, "Dependabot must define a 'github-actions' ecosystem entry"
+    gha_entry = gha_entries[0]
+    assert gha_entry.get("directory") == "/"
+    assert gha_entry.get("schedule", {}).get("interval") == "weekly"
+    assert gha_entry.get("groups", {}).get("actions", {}).get("patterns") == ["*"]
+
+
+def _validate_pre_commit_sha_pinning(raw_yaml: str) -> None:
+    """Validate all external pre-commit repos use 40-char lowercase hex SHAs with tag comments."""
+    config = yaml.load(raw_yaml, Loader=yaml.BaseLoader)
+    repos = config.get("repos")
+    assert isinstance(repos, list) and repos, ".pre-commit-config.yaml must define repos"
+
+    external_repos = [repo for repo in repos if repo.get("repo") != "local"]
+    assert external_repos, ".pre-commit-config.yaml must define external hook repos"
+
+    for repo in external_repos:
+        rev = str(repo.get("rev", ""))
+        assert COMMIT_SHA_RE.fullmatch(rev), (
+            f"External pre-commit repo '{repo.get('repo')}' must pin a 40-char lowercase hex SHA, "
+            f"got: {rev!r}"
+        )
+        rev_line_re = re.compile(
+            rf"^\s*rev:\s*{re.escape(rev)}\s+#\s*(?:frozen:\s*)?v\d+\.\d+\.\d+\b",
+            re.MULTILINE,
+        )
+        assert rev_line_re.search(raw_yaml), (
+            f"External pre-commit repo '{repo.get('repo')}' rev {rev} must include an inline "
+            "version tag comment (e.g. '# frozen: vX.Y.Z')"
+        )
+
+
+def test_dependabot_uses_uv_ecosystem_and_rejects_root_pip() -> None:
+    """Verify .github/dependabot.yml uses uv for the workspace and rejects root pip configs."""
+    config = yaml.load(DEPENDABOT_CONFIG_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    _validate_dependabot_config(config)
+
+    # Confirm workspace manifest and uv.lock cover root and all five published packages
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["uv"]["workspace"]["members"] == ["packages/*"]
+    uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert set(uv_lock["manifest"]["members"]) == {
+        "imednet-workspace",
+        "imednet",
+        "imednet-workflows",
+        "imednet-plugins-sinks",
+        "apache-airflow-providers-imednet",
+        "imednet-tui",
+    }
+
+    # Negative check: reject root pip configuration
+    bad_pip_config = {
+        "version": "2",
+        "updates": [
+            {
+                "package-ecosystem": "pip",
+                "directory": "/",
+                "schedule": {"interval": "weekly"},
+                "groups": {"dependencies": {"patterns": ["*"]}},
+            },
+            {
+                "package-ecosystem": "github-actions",
+                "directory": "/",
+                "schedule": {"interval": "weekly"},
+                "groups": {"actions": {"patterns": ["*"]}},
+            },
+        ],
+    }
+    with pytest.raises(AssertionError, match="pip"):
+        _validate_dependabot_config(bad_pip_config)
+
+    # Negative check: reject missing uv entry
+    missing_uv_config = {
+        "version": "2",
+        "updates": [
+            {
+                "package-ecosystem": "github-actions",
+                "directory": "/",
+                "schedule": {"interval": "weekly"},
+                "groups": {"actions": {"patterns": ["*"]}},
+            },
+        ],
+    }
+    with pytest.raises(AssertionError, match="uv"):
+        _validate_dependabot_config(missing_uv_config)
+
+
+def test_pre_commit_external_hooks_are_sha_pinned_and_rejects_mutable_tags() -> None:
+    """Verify external pre-commit hooks use 40-char commit SHAs and reject mutable git tags."""
+    raw_yaml = PRE_COMMIT_CONFIG_PATH.read_text(encoding="utf-8")
+    _validate_pre_commit_sha_pinning(raw_yaml)
+
+    config = yaml.load(raw_yaml, Loader=yaml.BaseLoader)
+    external_urls = {repo["repo"] for repo in config["repos"] if repo.get("repo") != "local"}
+    assert external_urls == {
+        "https://github.com/pre-commit/pre-commit-hooks",
+        "https://github.com/astral-sh/ruff-pre-commit",
+        "https://github.com/crate-ci/typos",
+        "https://github.com/Yelp/detect-secrets",
+    }
+
+    # Negative checks: reject mutable tags, uppercase SHAs, and missing inline tag comments
+    mutable_tag_yaml = """
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+"""
+    with pytest.raises(AssertionError, match="40-char lowercase hex SHA"):
+        _validate_pre_commit_sha_pinning(mutable_tag_yaml)
+
+    missing_comment_yaml = """
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b
+    hooks:
+      - id: trailing-whitespace
+"""
+    with pytest.raises(AssertionError, match="inline version tag comment"):
+        _validate_pre_commit_sha_pinning(missing_comment_yaml)
+
+
+def test_pre_commit_autoupdate_workflow_is_hardened() -> None:
+    """Verify scheduled pre-commit autoupdate workflow is SHA-pinned and least-privilege."""
+    wf = yaml.load(
+        PRE_COMMIT_AUTOUPDATE_WORKFLOW_PATH.read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    on_cfg = wf["on"]
+    assert "schedule" in on_cfg and len(on_cfg["schedule"]) >= 1
+    assert "workflow_dispatch" in on_cfg
+    assert wf.get("permissions") == {}
+
+    job = wf["jobs"]["autoupdate"]
+    assert job["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+    }
+
+    steps = job["steps"]
+    action_uses = []
+    for step in steps:
+        if "uses" in step:
+            assert SHA_PINNED_ACTION_RE.match(step["uses"]), (
+                f"Action '{step['uses']}' must be pinned to a 40-char commit SHA"
+            )
+            action_uses.append(step["uses"])
+            if step["uses"].startswith("actions/checkout@"):
+                assert step.get("with", {}).get("persist-credentials") == "false"
+
+    assert any(u.startswith("peter-evans/create-pull-request@") for u in action_uses)
+    runs = "\n".join(s.get("run", "") for s in steps if "run" in s)
+    assert "pre-commit autoupdate --freeze" in runs

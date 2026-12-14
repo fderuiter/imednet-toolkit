@@ -5,7 +5,7 @@ minimum_pre_commit_version: "3.2.0"
 repos:
   # Fast, standard git and file-level hygiene checks
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # frozen: v5.0.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
@@ -19,7 +19,7 @@ repos:
 
   # Fast Python linting and formatting via Ruff
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.22
+    rev: 2700fd5671c633760d912769c041bfcde2b9a01b  # frozen: v0.15.22
     hooks:
       # Run linter with safe auto-fix enabled
       - id: ruff-check
@@ -31,14 +31,14 @@ repos:
 
   # Fast typo detection honoring typos.toml
   - repo: https://github.com/crate-ci/typos
-    rev: v1.30.0
+    rev: 8951ef9cb569c860bc8f3f18070fbfaf65cdb349  # frozen: v1.30.0
     hooks:
       - id: typos
         args: [--force-exclude]
 
   # Credential leak prevention honoring .secrets.baseline
   - repo: https://github.com/Yelp/detect-secrets
-    rev: v1.5.0
+    rev: 01886c8a910c64595c47f186ca1ffc0b77fa5458  # frozen: v1.5.0
     hooks:
       - id: detect-secrets
         args: ['--baseline', '.secrets.baseline']

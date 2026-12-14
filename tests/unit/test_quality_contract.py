@@ -138,6 +138,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "pypi-parity.yml": {
         "verify-pypi-parity": 10,
     },
+    "pre-commit-autoupdate.yml": {
+        "autoupdate": 10,
+    },
 }
 
 
@@ -209,11 +212,11 @@ def _assert_guardrail_contract(
 
     ruff_pin = next((d for d in dev_deps if d.startswith("ruff==")), None)
     assert ruff_pin is not None
-    ruff_version = ruff_pin.split("==", 1)[1]
+    assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", ruff_pin.split("==", 1)[1])
 
     typos_pin = next((d for d in dev_deps if d.startswith("typos==")), None)
     assert typos_pin is not None
-    typos_version = typos_pin.split("==", 1)[1]
+    assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", typos_pin.split("==", 1)[1])
     assert "typos" not in dev_deps
 
     dup_deps = project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
@@ -224,15 +227,21 @@ def _assert_guardrail_contract(
     assert extend_words.get("VAS") == "VAS"
     assert extend_words.get("SOID") == "SOID"
 
+    sha_re = re.compile(r"^[0-9a-f]{40}$")
+    for repo in hooks["repos"]:
+        if repo.get("repo") != "local":
+            assert sha_re.fullmatch(str(repo.get("rev", ""))), (
+                f"External pre-commit repo {repo.get('repo')} must be SHA-pinned, "
+                f"got {repo.get('rev')!r}"
+            )
+
     ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    assert ruff_repo["rev"] == f"v{ruff_version}"
     assert [h["id"] for h in ruff_repo["hooks"]] == ["ruff-check", "ruff-format"]
     ruff_check_hook = ruff_repo["hooks"][0]
     assert ruff_check_hook.get("args") == ["--fix", "--exit-non-zero-on-fix"]
     assert not any("UP038" in str(arg) for arg in ruff_check_hook.get("args", []))
 
     typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
-    assert typos_repo["rev"] == f"v{typos_version}"
     assert [h["id"] for h in typos_repo["hooks"]] == ["typos"]
     typos_hook_args = typos_repo["hooks"][0].get("args")
     assert typos_hook_args == ["--force-exclude"]
@@ -240,7 +249,6 @@ def _assert_guardrail_contract(
     assert "--diff" not in typos_hook_args
 
     secrets_repo = next(repo for repo in hooks["repos"] if "Yelp/detect-secrets" in repo["repo"])
-    assert secrets_repo["rev"] == "v1.5.0"
     assert [h["id"] for h in secrets_repo["hooks"]] == ["detect-secrets"]
     assert secrets_repo["hooks"][0].get("args") == ["--baseline", ".secrets.baseline"]
 
@@ -1085,16 +1093,27 @@ def test_ruff_versions_and_metadata_are_consistent():
     project, hooks, typos_cfg, pipeline = _load_guardrail_manifests()
     _assert_guardrail_contract(project, hooks, typos_cfg, pipeline)
 
+    pre_commit_raw = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     pinned_ruff = next(d for d in project["dependency-groups"]["dev"] if d.startswith("ruff=="))
     ruff_version = pinned_ruff.split("==")[1]
     ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    assert ruff_repo["rev"] == "v" + ruff_version
+    assert re.fullmatch(r"[0-9a-f]{40}", str(ruff_repo["rev"]))
+    assert re.search(
+        rf"^\s*rev:\s*{re.escape(str(ruff_repo['rev']))}\s+#\s*(?:frozen:\s*)?v{re.escape(ruff_version)}\b",
+        pre_commit_raw,
+        re.MULTILINE,
+    )
     assert "dependencies" not in project["tool"]["hatch"]["envs"]["lint"]
 
     pinned_typos = next(d for d in project["dependency-groups"]["dev"] if d.startswith("typos=="))
     typos_version = pinned_typos.split("==")[1]
     typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
-    assert typos_repo["rev"] == "v" + typos_version
+    assert re.fullmatch(r"[0-9a-f]{40}", str(typos_repo["rev"]))
+    assert re.search(
+        rf"^\s*rev:\s*{re.escape(str(typos_repo['rev']))}\s+#\s*(?:frozen:\s*)?v{re.escape(typos_version)}\b",
+        pre_commit_raw,
+        re.MULTILINE,
+    )
 
     manifests = sorted((ROOT / "packages").glob("*/pyproject.toml"))
     assert len(manifests) == 5
@@ -2167,7 +2186,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
 
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 7
+    assert len(workflow_paths) == 8
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -2189,7 +2208,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 47
+    assert total_jobs == 48
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(

@@ -1,0 +1,53 @@
+name: Pre-commit Autoupdate
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  autoupdate:
+    name: Autoupdate Pre-commit Hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: "false"
+
+      - name: Autoupdate frozen pre-commit hooks
+        run: uvx --from "pre-commit==4.7.0" pre-commit autoupdate --freeze
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ github.token }}
+          commit-message: "ci(pre-commit): autoupdate frozen hook revisions"
+          title: "ci(pre-commit): autoupdate frozen hook revisions"
+          body: |
+            Automated weekly update of SHA-pinned pre-commit hook revisions via `pre-commit autoupdate --freeze`.
+          branch: ci/pre-commit-autoupdate
+          delete-branch: true
+          labels: |
+            dependencies
+            ci
