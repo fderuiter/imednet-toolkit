@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.0.0...imednet-workflows-v2.1.0) (2026-12-14)
+
+
+### Features
+
+* **sdtm:** unify label-aware PHI normalization SPI contract ([#2362](https://github.com/fderuiter/imednet-toolkit/issues/2362)) ([e180c35](https://github.com/fderuiter/imednet-toolkit/commit/e180c357bcc3fa67df4b60817dc55026b3bb3fe2))
+
+
+### Bug Fixes
+
+* default wrapper resolve_results to None and wire policy in pollers ([#2386](https://github.com/fderuiter/imednet-toolkit/issues/2386)) ([e259b02](https://github.com/fderuiter/imednet-toolkit/commit/e259b02de82792a6dafba32cf319f40eba98300c))
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+* **lint:** re-enable masked Ruff bug and security rules ([#2378](https://github.com/fderuiter/imednet-toolkit/issues/2378)) ([d4fe60a](https://github.com/fderuiter/imednet-toolkit/commit/d4fe60a38de5c46f2314ff994b77cd64e28b31e3))
+* **phi:** unify label-aware PHI masking through shared SPI helper ([#2381](https://github.com/fderuiter/imednet-toolkit/issues/2381)) ([f8af231](https://github.com/fderuiter/imednet-toolkit/commit/f8af231a61b8317eda6a88ec916efabf1a928344))
+
+
+### Performance Improvements
+
+* **workflows:** optimize CachedRecordsLoader initial sync, preflight, and chunked upserts ([#2363](https://github.com/fderuiter/imednet-toolkit/issues/2363)) ([d80a4ba](https://github.com/fderuiter/imednet-toolkit/commit/d80a4bacf877bbffc284b61ed4a20933d67959af))
+
 ## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v1.2.0...imednet-workflows-v2.0.0) (2026-12-13)
 
 

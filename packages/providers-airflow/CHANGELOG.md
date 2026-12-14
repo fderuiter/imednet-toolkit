@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v2.0.0...apache-airflow-providers-imednet-v2.1.0) (2026-12-14)
+
+
+### Features
+
+* **export:** add allow_schema_errors parity, readiness score validation, and drop warnings ([#2358](https://github.com/fderuiter/imednet-toolkit/issues/2358)) ([8a2c4f1](https://github.com/fderuiter/imednet-toolkit/commit/8a2c4f18c565fc7f7231d3a4ffe02d974f896c4f))
+
+
+### Bug Fixes
+
+* default wrapper resolve_results to None and wire policy in pollers ([#2386](https://github.com/fderuiter/imednet-toolkit/issues/2386)) ([e259b02](https://github.com/fderuiter/imednet-toolkit/commit/e259b02de82792a6dafba32cf319f40eba98300c))
+* **export:** use canonical facade methods in async tabular exporters ([#2353](https://github.com/fderuiter/imednet-toolkit/issues/2353)) ([83e545c](https://github.com/fderuiter/imednet-toolkit/commit/83e545c1af94ff142dafb009619858db44eeadd1))
+
 ## [2.0.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v1.2.0...apache-airflow-providers-imednet-v2.0.0) (2026-12-13)
 
 
