@@ -204,9 +204,12 @@ has an independent version and changelog:
 
 **PyPI publishing:** the `Release` workflow in `.github/workflows/release.yml` contains publish jobs
 (`publish`).
-Automated publishing runs once from the merged release commit pushed to `main`
-(`chore: release main`), where `scripts/release_plan.py` resolves all version-bumped workspace
-packages for a single serialized run. Manual recovery is supported via `workflow_dispatch` on
+Automated publishing runs from the merged release commit pushed to `main`.
+If Release Please finds the GitHub Releases already created after an earlier attempt,
+`scripts/release_plan.py` finds the version bumps by comparing the manifests before
+and after that push. The release job verifies that each matching GitHub tag points
+to the exact release commit before publishing. A push with no version bumps and no
+new GitHub Releases leaves publishing idle. Manual recovery is supported via `workflow_dispatch` on
 `main` (with an optional comma-separated `packages` input such as `plugins-tui` or
 `core,plugins-sinks`, defaulting to all five active packages when omitted) or a release tag ref.
 Before signing SLSA build provenance attestations or uploading distributions, each `publish` job
@@ -214,7 +217,10 @@ queries `https://pypi.org/pypi/<name>/<version>/json` and skips attestation, PyP
 checksum artifact upload when that version is already published on PyPI. The post-publish
 `release-assets` job attaches `SHA256SUMS` to GitHub Releases without `--clobber` (skipping any
 release that already has a `SHA256SUMS` asset so published checksums remain immutable) and still
-attaches checksums for packages that succeeded if another package in the `publish` matrix fails.
+attaches checksums for packages that succeeded if another package in the `publish` matrix fails. The
+post-publish parity check covers the selected release packages and runs the public
+quick start when the release includes the core SDK. The scheduled parity check covers
+the entire release manifest.
 
 ```
 chore: release main commit (or manual workflow_dispatch)
