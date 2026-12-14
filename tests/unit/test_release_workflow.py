@@ -2739,16 +2739,39 @@ def test_release_notes_validation_rejects_fffd_and_broken_compare_links() -> Non
     """Verify CI runs release-notes validation, core changelog is remediated, and invalid notes fail."""
     import validate_release_notes as vrn
 
-    # CI and main-assurance fast-checks run validate_release_notes.py
+    # CI and main-assurance fast-checks fetch full history (including tags) and run validate_release_notes.py
     for wf_path in (CI_WORKFLOW_PATH, MAIN_ASSURANCE_WORKFLOW_PATH):
         wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        fast_runs = "\n".join(
-            s.get("run", "") for s in wf["jobs"]["fast-checks"]["steps"] if "run" in s
+        fast_steps = wf["jobs"]["fast-checks"]["steps"]
+        checkout_step = next(
+            s for s in fast_steps if str(s.get("uses", "")).startswith("actions/checkout@")
         )
+        assert checkout_step.get("with", {}).get("fetch-depth") == "0", wf_path.name
+        fast_runs = "\n".join(s.get("run", "") for s in fast_steps if "run" in s)
         assert "python scripts/validate_release_notes.py" in fast_runs, wf_path.name
 
-    # Repository changelogs and checked-in release notes pass cleanly
-    assert vrn.validate_repository_release_notes(ROOT) == []
+    # Repository changelogs and checked-in release notes pass cleanly.
+    # Shallow CI test checkouts (fetch-depth: 1) do not fetch git tags; run full tag-backed
+    # validation when tags are present and always verify UTF-8 cleanliness across all files.
+    live_tags = (
+        vrn.get_git_tags(ROOT) if shutil.which("git") and (ROOT / ".git").exists() else set()
+    )
+    if live_tags:
+        assert vrn.validate_repository_release_notes(ROOT) == []
+    else:
+        files_to_scan = [
+            *(p for p in [ROOT / "CHANGELOG.md"] if p.is_file()),
+            *sorted(ROOT.glob("packages/*/CHANGELOG.md")),
+            *sorted((ROOT / ".github" / "release-notes").glob("*.md")),
+        ]
+        for changelog_file in files_to_scan:
+            assert (
+                vrn.check_replacement_chars(
+                    changelog_file.read_text(encoding="utf-8"),
+                    changelog_file.relative_to(ROOT).as_posix(),
+                )
+                == []
+            )
 
     # Core CHANGELOG.md 2.0.0 section has fixed compare link, zero U+FFFD, and migration notes
     core_changelog = (ROOT / "packages" / "core" / "CHANGELOG.md").read_text(encoding="utf-8")
