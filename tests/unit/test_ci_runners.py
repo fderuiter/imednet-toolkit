@@ -564,3 +564,100 @@ def test_install_and_verify_wheels_checks_install_and_site_packages_origin(
             python_executable="/fake/python",
             repo_root=repo_root,
         )
+
+
+def test_pyproject_coverage_paths_cover_all_workspace_packages() -> None:
+    """[tool.coverage.paths] must map site-packages paths for every workspace package."""
+    import tomllib
+
+    from scripts.ci_plan import PACKAGE_COVERAGE_TARGETS
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    coverage_paths = pyproject.get("tool", {}).get("coverage", {}).get("paths", {})
+    assert isinstance(coverage_paths, dict)
+
+    for pkg_dir, module_name in PACKAGE_COVERAGE_TARGETS.items():
+        assert module_name in coverage_paths, (
+            f"Missing [tool.coverage.paths] entry for workspace package {pkg_dir!r} ({module_name!r})"
+        )
+        entries = coverage_paths[module_name]
+        assert isinstance(entries, list) and len(entries) >= 2
+        expected_source = f"packages/{pkg_dir}/src/{module_name}"
+        assert entries[0] == expected_source, (
+            f"[tool.coverage.paths].{module_name} must list canonical source {expected_source!r} first"
+        )
+        assert (ROOT / expected_source).is_dir()
+        expected_wildcard = f"**/site-packages/{module_name}"
+        assert expected_wildcard in entries, (
+            f"[tool.coverage.paths].{module_name} must include portable wildcard {expected_wildcard!r}"
+        )
+
+
+def test_coverage_combine_and_report_remaps_wheel_site_packages_paths(tmp_path: Path) -> None:
+    """coverage combine/report using pyproject.toml must remap wheel site-packages shard paths."""
+    import os
+    import subprocess
+    import sys
+
+    from coverage import CoverageData
+
+    shard_dir = tmp_path / "coverage"
+    shard_dir.mkdir()
+    shard_py312 = shard_dir / "core-shard-1.cov"
+    shard_py314 = shard_dir / "core-shard-2.cov"
+    combined_cov = shard_dir / "combined.cov"
+
+    wheel_init_py312 = (
+        "/home/runner/work/imednet-toolkit/imednet-toolkit/"
+        ".venv/lib/python3.12/site-packages/imednet/__init__.py"
+    )
+    wheel_init_py314 = (
+        "/home/runner/work/imednet-toolkit/imednet-toolkit/"
+        ".venv/lib/python3.14/site-packages/imednet/__init__.py"
+    )
+
+    data_1 = CoverageData(basename=str(shard_py312))
+    data_1.add_lines({wheel_init_py312: [1]})
+    data_1.write()
+
+    data_2 = CoverageData(basename=str(shard_py314))
+    data_2.add_lines({wheel_init_py314: [1]})
+    data_2.write()
+
+    env = dict(os.environ)
+    env["COVERAGE_FILE"] = str(combined_cov)
+
+    combine_result = subprocess.run(
+        [sys.executable, "-m", "coverage", "combine", str(shard_py312), str(shard_py314)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert combine_result.returncode == 0, (
+        f"coverage combine failed:\nstdout={combine_result.stdout}\nstderr={combine_result.stderr}"
+    )
+
+    combined_data = CoverageData(basename=str(combined_cov))
+    combined_data.read()
+    expected_canonical = str(
+        (ROOT / "packages" / "core" / "src" / "imednet" / "__init__.py").resolve()
+    )
+    measured = {str(Path(path).resolve()) for path in combined_data.measured_files()}
+    assert measured == {expected_canonical}
+
+    report_result = subprocess.run(
+        [sys.executable, "-m", "coverage", "report"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert report_result.returncode == 0, (
+        f"coverage report failed:\nstdout={report_result.stdout}\nstderr={report_result.stderr}"
+    )
+    assert "No source for code" not in report_result.stdout
+    assert "No source for code" not in report_result.stderr
+    assert "packages/core/src/imednet/__init__.py" in report_result.stdout.replace("\\", "/")
