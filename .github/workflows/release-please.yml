@@ -38,6 +38,7 @@ jobs:
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       paths_released: ${{ steps.release.outputs.paths_released }}
+      release_ref: ${{ steps.resolve-release-ref.outputs.release_ref }}
     steps:
       - name: Check GitHub App Credentials
         id: check-app-creds
@@ -69,6 +70,92 @@ jobs:
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Resolve Released Commit SHA
+        id: resolve-release-ref
+        if: ${{ steps.release.outputs.releases_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+          RELEASE_OUTPUTS: ${{ toJSON(steps.release.outputs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          paths_raw = os.environ.get("PATHS_RELEASED", "").strip()
+          outputs_raw = os.environ.get("RELEASE_OUTPUTS", "").strip()
+
+          try:
+              paths = json.loads(paths_raw) if paths_raw else []
+              outputs = json.loads(outputs_raw) if outputs_raw else {}
+          except json.JSONDecodeError as exc:
+              print(f"Failed to parse release-please outputs JSON: {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          if not isinstance(paths, list) or not paths:
+              print(f"Expected non-empty paths_released JSON array, got: {paths_raw!r}", file=sys.stderr)
+              sys.exit(1)
+          if not isinstance(outputs, dict):
+              print("Expected release-please outputs to be a JSON object.", file=sys.stderr)
+              sys.exit(1)
+
+          resolved_shas: dict[str, str] = {}
+          for path in paths:
+              if not isinstance(path, str) or not path.strip():
+                  print(f"Invalid path entry in paths_released: {path!r}", file=sys.stderr)
+                  sys.exit(1)
+              sha_key = "sha" if path == "." else f"{path}--sha"
+              tag_key = "tag_name" if path == "." else f"{path}--tag_name"
+              candidate = str(outputs.get(sha_key, "") or "").strip().lower()
+              if not sha_re.fullmatch(candidate):
+                  tag_name = str(outputs.get(tag_key, "") or "").strip()
+                  if not tag_name:
+                      print(
+                          f"Missing both {sha_key} and {tag_key} in release-please outputs for {path!r}.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  proc = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/commits/{tag_name}", "--jq", ".sha"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      print(
+                          f"Failed to resolve commit SHA for tag {tag_name!r}: {proc.stderr.strip()}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  candidate = proc.stdout.strip().lower()
+                  if not sha_re.fullmatch(candidate):
+                      print(
+                          f"Resolved invalid commit SHA {candidate!r} for tag {tag_name!r}.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+              resolved_shas[path] = candidate
+
+          unique_shas = set(resolved_shas.values())
+          if len(unique_shas) != 1:
+              print(
+                  f"Conflicting release commit SHAs across released paths: {resolved_shas}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          release_ref = next(iter(unique_shas))
+          print(f"Resolved release_ref={release_ref} for paths={paths}")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"release_ref={release_ref}\n")
+          PY
 
       - name: Checkout Release PR
         if: ${{ steps.release.outputs.prs_created == 'true' }}
@@ -115,3 +202,4 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       paths_released: ${{ needs.release-please.outputs.paths_released }}
+      release_ref: ${{ needs.release-please.outputs.release_ref }}
