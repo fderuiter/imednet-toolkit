@@ -1167,3 +1167,236 @@ async def test_partial_strict_facade_omitting_optional_metadata_methods(tmp_path
     await async_export_to_csv(facade, "STUDY1", str(out))
     df = pd.read_csv(out)
     assert len(df) == 2
+
+
+class _MidStreamRefreshVariablesEndpoint:
+    """Async variables endpoint that exposes a newly added variable on refresh calls."""
+
+    def __init__(
+        self,
+        initial_vars: list[Variable],
+        refreshed_vars: list[Variable],
+        *,
+        fail_on_refresh: bool = False,
+    ) -> None:
+        self._initial_vars = list(initial_vars)
+        self._refreshed_vars = list(refreshed_vars)
+        self._fail_on_refresh = fail_on_refresh
+        self.calls: list[dict[str, Any]] = []
+
+    async def list(self, study_key: str | None = None, **kwargs: Any) -> list[Variable]:
+        self.calls.append({"study_key": study_key, **kwargs})
+        if len(self.calls) == 1:
+            items = self._initial_vars
+        else:
+            if self._fail_on_refresh:
+                raise RuntimeError("transient metadata outage")
+            items = self._refreshed_vars
+        form_ids = kwargs.get("formId")
+        if form_ids is not None:
+            allowed = {form_ids} if isinstance(form_ids, int) else set(form_ids)
+            return [v for v in items if v.form_id in allowed]
+        return list(items)
+
+
+class _MidStreamRefreshAsyncSDK:
+    """Minimal async SDK exposing newly added mid-stream clinical variables."""
+
+    def __init__(self, *, fail_on_refresh: bool = False) -> None:
+        ts1 = datetime(2025, 2, 1, 10, 0, 0, tzinfo=UTC)
+        ts2 = datetime(2025, 2, 2, 10, 0, 0, tzinfo=UTC)
+        base_vars = [
+            Variable(
+                variable_id=1,
+                variable_name="AGE",
+                label="Subject Age",
+                form_id=10,
+                form_key="DM",
+                variable_type="integer",
+            ),
+        ]
+        refreshed_vars = [
+            *base_vars,
+            Variable(
+                variable_id=2,
+                variable_name="NEW_BIOMARKER",
+                label="New Biomarker",
+                form_id=10,
+                form_key="DM",
+                variable_type="text",
+            ),
+            Variable(
+                variable_id=3,
+                variable_name="IGNORED_VAR",
+                label="Ignored Variable",
+                form_id=10,
+                form_key="DM",
+                variable_type="text",
+            ),
+        ]
+        self.forms = _AsyncListEndpoint([Form(form_id=10, form_key="DM", form_name="Demographics")])
+        self.variables = _MidStreamRefreshVariablesEndpoint(
+            base_vars,
+            refreshed_vars,
+            fail_on_refresh=fail_on_refresh,
+        )
+        self.sites = _AsyncListEndpoint([Site(site_id=1, site_name="Boston General")])
+        self.intervals = _AsyncListEndpoint([Interval(interval_id=1, interval_name="Screening")])
+        self.visits = _AsyncListEndpoint(
+            [Visit(visit_id=1, interval_id=1, interval_name="Screening", subject_id=101)]
+        )
+        self.subjects = _AsyncListEndpoint(
+            [Subject(subject_id=101, subject_key="SUBJ-001", site_id=1)]
+        )
+        self.records = _AsyncListEndpoint(
+            [
+                Record(
+                    study_key="STUDY1",
+                    record_id=1,
+                    form_id=10,
+                    form_key="DM",
+                    subject_id=101,
+                    subject_key="SUBJ-001",
+                    site_id=1,
+                    interval_id=1,
+                    visit_id=1,
+                    deleted=False,
+                    date_created=ts1,
+                    date_modified=ts1,
+                    record_data={"AGE": 42},
+                ),
+                Record(
+                    study_key="STUDY1",
+                    record_id=2,
+                    form_id=10,
+                    form_key="DM",
+                    subject_id=101,
+                    subject_key="SUBJ-001",
+                    site_id=1,
+                    interval_id=1,
+                    visit_id=1,
+                    deleted=False,
+                    date_created=ts2,
+                    date_modified=ts2,
+                    record_data={
+                        "AGE": 43,
+                        "NEW_BIOMARKER": "POSITIVE",
+                        "IGNORED_VAR": "SKIP_ME",
+                    },
+                ),
+            ]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["duckdb_by_form", "sql_by_form"])
+async def test_async_by_form_mid_stream_variable_refresh(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    """Async by-form exporters refresh per-form variable metadata when unseen variables appear."""
+    sdk = _MidStreamRefreshAsyncSDK()
+    if target == "duckdb_by_form":
+        out_path = tmp_path / "refresh.duckdb"
+        await async_export_to_duckdb_by_form(sdk, "STUDY1", str(out_path))  # type: ignore[arg-type]
+        with duckdb.connect(str(out_path)) as conn:
+            df = conn.execute('SELECT * FROM "DM" ORDER BY recordId').fetchdf()
+    else:
+        out_path = tmp_path / "refresh.db"
+        await async_export_to_sql_by_form(sdk, "STUDY1", f"sqlite:///{out_path}")  # type: ignore[arg-type]
+        with sqlite3.connect(out_path) as conn:
+            df = pd.read_sql('SELECT * FROM "DM" ORDER BY recordId', conn)
+
+    assert len(sdk.variables.calls) == 2
+    assert sdk.variables.calls[1].get("formId") == 10
+    assert "NEW_BIOMARKER" in df.columns
+    assert df["NEW_BIOMARKER"].iloc[1] == "POSITIVE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["duckdb_by_form", "sql_by_form"])
+async def test_async_by_form_mid_stream_refresh_respects_variable_whitelist(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    """Mid-stream refresh honors variable_whitelist: allowed variables refresh, others do not."""
+    # Case 1: NEW_BIOMARKER is whitelisted, IGNORED_VAR is not
+    sdk_allowed = _MidStreamRefreshAsyncSDK()
+    if target == "duckdb_by_form":
+        out_allowed = tmp_path / "wl_allowed.duckdb"
+        await async_export_to_duckdb_by_form(
+            sdk_allowed,  # type: ignore[arg-type]
+            "STUDY1",
+            str(out_allowed),
+            variable_whitelist=["AGE", "NEW_BIOMARKER"],
+        )
+        with duckdb.connect(str(out_allowed)) as conn:
+            df_allowed = conn.execute('SELECT * FROM "DM" ORDER BY recordId').fetchdf()
+    else:
+        out_allowed = tmp_path / "wl_allowed.db"
+        await async_export_to_sql_by_form(
+            sdk_allowed,  # type: ignore[arg-type]
+            "STUDY1",
+            f"sqlite:///{out_allowed}",
+            variable_whitelist=["AGE", "NEW_BIOMARKER"],
+        )
+        with sqlite3.connect(out_allowed) as conn:
+            df_allowed = pd.read_sql('SELECT * FROM "DM" ORDER BY recordId', conn)
+
+    assert len(sdk_allowed.variables.calls) == 2
+    assert sdk_allowed.variables.calls[1].get("formId") == 10
+    assert "NEW_BIOMARKER" in df_allowed.columns
+    assert df_allowed["NEW_BIOMARKER"].iloc[1] == "POSITIVE"
+    assert "IGNORED_VAR" not in df_allowed.columns
+
+    # Case 2: Only AGE is whitelisted -> unseen keys are filtered out without refreshing
+    sdk_filtered = _MidStreamRefreshAsyncSDK()
+    if target == "duckdb_by_form":
+        out_filtered = tmp_path / "wl_filtered.duckdb"
+        await async_export_to_duckdb_by_form(
+            sdk_filtered,  # type: ignore[arg-type]
+            "STUDY1",
+            str(out_filtered),
+            variable_whitelist=["AGE"],
+        )
+        with duckdb.connect(str(out_filtered)) as conn:
+            df_filtered = conn.execute('SELECT * FROM "DM" ORDER BY recordId').fetchdf()
+    else:
+        out_filtered = tmp_path / "wl_filtered.db"
+        await async_export_to_sql_by_form(
+            sdk_filtered,  # type: ignore[arg-type]
+            "STUDY1",
+            f"sqlite:///{out_filtered}",
+            variable_whitelist=["AGE"],
+        )
+        with sqlite3.connect(out_filtered) as conn:
+            df_filtered = pd.read_sql('SELECT * FROM "DM" ORDER BY recordId', conn)
+
+    assert len(sdk_filtered.variables.calls) == 1
+    assert "NEW_BIOMARKER" not in df_filtered.columns
+    assert "IGNORED_VAR" not in df_filtered.columns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["duckdb_by_form", "sql_by_form"])
+async def test_async_by_form_mid_stream_refresh_error_fallback(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    """When mid-stream variable refresh fails, export falls back cleanly and writes known columns."""
+    sdk = _MidStreamRefreshAsyncSDK(fail_on_refresh=True)
+    if target == "duckdb_by_form":
+        out_path = tmp_path / "refresh_err.duckdb"
+        await async_export_to_duckdb_by_form(sdk, "STUDY1", str(out_path))  # type: ignore[arg-type]
+        with duckdb.connect(str(out_path)) as conn:
+            df = conn.execute('SELECT * FROM "DM" ORDER BY recordId').fetchdf()
+    else:
+        out_path = tmp_path / "refresh_err.db"
+        await async_export_to_sql_by_form(sdk, "STUDY1", f"sqlite:///{out_path}")  # type: ignore[arg-type]
+        with sqlite3.connect(out_path) as conn:
+            df = pd.read_sql('SELECT * FROM "DM" ORDER BY recordId', conn)
+
+    assert len(sdk.variables.calls) == 2
+    assert len(df) == 2
+    assert df["AGE"].tolist() == [42, 43]
+    assert "NEW_BIOMARKER" not in df.columns

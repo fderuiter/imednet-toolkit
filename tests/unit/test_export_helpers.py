@@ -196,3 +196,95 @@ def test_sql_by_form_validates_engine_before_fetching_forms(
         export_mod.export_to_sql_by_form(sdk, "STUDY", "not-a-valid-sqlalchemy-url")
 
     sdk.forms.list.assert_not_called()
+
+
+def test_enter_form_transform_sink_accepts_explicit_refresh_callback() -> None:
+    """Explicit refresh_variables_fn is wired even when allow_sync_refresh=False."""
+    inner_sink = MagicMock()
+    mapper = MagicMock()
+    ctx = export_mod._FormExportContext(
+        form=SimpleNamespace(form_id=1, form_key="F_AE"),
+        form_id=1,
+        form_key="F_AE",
+        variables=[],
+        variable_keys=["A"],
+        label_map={"A": "A"},
+        record_model=object(),
+        contract_types={},
+        stream_name="sql_F_AE",
+    )
+    state = export_mod._FormExportState(
+        mapper=mapper,
+        pipeline=None,
+        phi_keys=None,
+        has_native_enrichment=True,
+        use_mock_fetch=False,
+    )
+    form_cfg = TabularSinkConfig(study_key="STUDY")
+    custom_refresh = MagicMock(return_value=None)
+
+    with contextlib.ExitStack() as stack:
+        export_mod._enter_form_transform_sink(
+            stack,
+            ctx,
+            inner_sink,
+            form_cfg,
+            state,
+            study_key="STUDY",
+            allow_sync_refresh=False,
+            refresh_variables_fn=custom_refresh,
+        )
+        assert ctx.sink._refresh_variables_fn is custom_refresh
+
+
+def test_apply_form_variable_refresh_updates_context_and_returns_none_on_empty() -> None:
+    """_apply_form_variable_refresh updates context and inner sink contract types."""
+    inner_sink = MagicMock(spec=export_mod.TabularSQLSink)
+    mapper = MagicMock()
+    new_model = object()
+    mapper._build_record_model.return_value = new_model
+    ctx = export_mod._FormExportContext(
+        form=SimpleNamespace(form_id=10, form_key="DM"),
+        form_id=10,
+        form_key="DM",
+        variables=[],
+        variable_keys=["AGE"],
+        label_map={"AGE": "Age"},
+        record_model=object(),
+        contract_types={},
+        stream_name="sql_DM",
+    )
+    state = export_mod._FormExportState(
+        mapper=mapper,
+        pipeline=None,
+        phi_keys=None,
+        has_native_enrichment=True,
+        use_mock_fetch=False,
+    )
+    form_cfg = TabularSinkConfig(study_key="STUDY")
+
+    assert (
+        export_mod._apply_form_variable_refresh(ctx, inner_sink, form_cfg, state, [], {}, [])
+        is None
+    )
+    inner_sink.set_contract_types.assert_not_called()
+
+    result = export_mod._apply_form_variable_refresh(
+        ctx,
+        inner_sink,
+        form_cfg,
+        state,
+        ["AGE", "NEW_BIOMARKER"],
+        {"AGE": "Age", "NEW_BIOMARKER": "New Biomarker"},
+        [],
+    )
+    assert result == (
+        ["AGE", "NEW_BIOMARKER"],
+        {"AGE": "Age", "NEW_BIOMARKER": "New Biomarker"},
+        new_model,
+    )
+    assert ctx.variable_keys == ["AGE", "NEW_BIOMARKER"]
+    assert ctx.label_map == {"AGE": "Age", "NEW_BIOMARKER": "New Biomarker"}
+    assert ctx.record_model is new_model
+    assert "NEW_BIOMARKER" in ctx.contract_types
+    inner_sink.set_contract_types.assert_called_once_with(ctx.contract_types)
