@@ -184,6 +184,28 @@ filterwarnings = [
     "ignore::pytest.PytestDeprecationWarning",
 ]
 
+[tool.coverage.paths]
+imednet = [
+    "packages/core/src/imednet",
+    "**/site-packages/imednet",
+]
+imednet_workflows = [
+    "packages/plugins-workflows/src/imednet_workflows",
+    "**/site-packages/imednet_workflows",
+]
+apache_airflow_providers_imednet = [
+    "packages/providers-airflow/src/apache_airflow_providers_imednet",
+    "**/site-packages/apache_airflow_providers_imednet",
+]
+imednet_sinks = [
+    "packages/plugins-sinks/src/imednet_sinks",
+    "**/site-packages/imednet_sinks",
+]
+imednet_tui = [
+    "packages/plugins-tui/src/imednet_tui",
+    "**/site-packages/imednet_tui",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = []
 include = ["CHANGELOG.md"]
