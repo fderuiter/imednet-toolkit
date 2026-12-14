@@ -877,6 +877,70 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert restore_idx < install_bin_idx < save_idx < verify_tutorials_idx
     assert restore_idx < install_deps_idx < verify_tutorials_idx
 
+    capture_steps = assurance_wf["jobs"]["capture-assets"]["steps"]
+    capture_run_blocks = [s.get("run", "") for s in capture_steps if "run" in s]
+    capture_setup_step = next(s for s in capture_steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert capture_setup_step.get("with", {}).get("extra-groups") == "docs"
+    assert not any("playwright install --with-deps" in r for r in capture_run_blocks)
+    assert not any("pip install" in r for r in capture_run_blocks)
+    assert not any("--with playwright " in r for r in capture_run_blocks)
+
+    capture_playwright_versions = set(
+        re.findall(r'"playwright==([^"]+)"', "\n".join(capture_run_blocks))
+    )
+    assert capture_playwright_versions == {playwright_version}, (
+        f"capture-assets playwright version {capture_playwright_versions} must match docs "
+        f"version {playwright_version!r}"
+    )
+
+    capture_restore_steps = [
+        (idx, s)
+        for idx, s in enumerate(capture_steps)
+        if s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+    ]
+    assert len(capture_restore_steps) == 1
+    capture_restore_idx, capture_restore_step = capture_restore_steps[0]
+    capture_restore_id = capture_restore_step.get("id")
+    assert capture_restore_id
+    assert capture_restore_step.get("with", {}).get("key") == expected_playwright_key
+    assert "restore-keys" not in capture_restore_step.get("with", {})
+
+    capture_cache_miss_expr = f"steps.{capture_restore_id}.outputs.cache-hit != 'true'"
+    capture_install_bin_steps = [
+        (idx, s)
+        for idx, s in enumerate(capture_steps)
+        if "playwright install chromium" in s.get("run", "")
+    ]
+    assert len(capture_install_bin_steps) == 1
+    capture_install_bin_idx, capture_install_bin_step = capture_install_bin_steps[0]
+    assert capture_install_bin_step.get("if") == capture_cache_miss_expr
+
+    capture_install_deps_steps = [
+        (idx, s)
+        for idx, s in enumerate(capture_steps)
+        if "playwright install-deps chromium" in s.get("run", "")
+    ]
+    assert len(capture_install_deps_steps) == 1
+    capture_install_deps_idx, capture_install_deps_step = capture_install_deps_steps[0]
+    assert "if" not in capture_install_deps_step
+
+    capture_script_steps = [
+        (idx, s)
+        for idx, s in enumerate(capture_steps)
+        if "scripts/capture_readme_assets.py" in s.get("run", "")
+    ]
+    assert len(capture_script_steps) == 1
+    capture_script_idx, capture_script_step = capture_script_steps[0]
+    capture_script_run = capture_script_step["run"]
+    assert "--group docs" in capture_script_run
+    assert f'"playwright=={playwright_version}"' in capture_script_run
+    assert "--no-project" not in capture_script_run
+    assert "--skip-web" not in capture_script_run
+    assert "--skip-tui" not in capture_script_run
+    assert capture_restore_idx < capture_install_bin_idx < capture_script_idx
+    assert capture_restore_idx < capture_install_deps_idx < capture_script_idx
+
     assert any(
         "git diff --exit-code docs/" in r and "git status --porcelain" in r for r in run_blocks
     )
@@ -2285,6 +2349,41 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert "restore-keys" not in pw_restore.get("with", {})
     assert pw_save.get("with", {}).get("key") == expected_pw_key
     assert f"steps.{pw_restore['id']}.outputs.cache-hit != 'true'" in str(pw_save.get("if", ""))
+
+    capture_steps = assurance_wf["jobs"]["capture-assets"]["steps"]
+    capture_runs = "\n".join(s.get("run", "") for s in capture_steps if "run" in s)
+    assert capture_runs.count('"playwright==') >= 3
+    assert "--with playwright " not in capture_runs
+    capture_playwright_versions = set(re.findall(r'"playwright==([^"]+)"', capture_runs))
+    assert capture_playwright_versions == {docs_playwright_version}
+    capture_pw_restore = next(
+        (
+            s
+            for s in capture_steps
+            if s.get("uses", "").startswith("actions/cache/restore@")
+            and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+        ),
+        None,
+    )
+    assert capture_pw_restore is not None
+    assert capture_pw_restore.get("with", {}).get("key") == expected_pw_key
+    assert "restore-keys" not in capture_pw_restore.get("with", {})
+    capture_install_bin = next(
+        s for s in capture_steps if "playwright install chromium" in s.get("run", "")
+    )
+    assert (
+        capture_install_bin.get("if")
+        == f"steps.{capture_pw_restore['id']}.outputs.cache-hit != 'true'"
+    )
+    capture_install_deps = next(
+        s for s in capture_steps if "playwright install-deps chromium" in s.get("run", "")
+    )
+    assert "if" not in capture_install_deps
+    capture_script_step = next(
+        s for s in capture_steps if "scripts/capture_readme_assets.py" in s.get("run", "")
+    )
+    assert "--group docs" in capture_script_step["run"]
+    assert "--no-project" not in capture_script_step["run"]
 
     quality_runs = "\n".join(
         s.get("run", "") for s in ci_wf["jobs"]["quality"]["steps"] if "run" in s

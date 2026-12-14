@@ -1033,13 +1033,22 @@ jobs:
           python-version: "3.12"
           extra-groups: "docs"
 
-      - name: Install Playwright Chromium
+      - name: Restore Playwright Chromium Cache
+        id: cache-playwright
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-1.65.2
+
+      - name: Install Playwright Chromium Binaries
+        if: steps.cache-playwright.outputs.cache-hit != 'true'
         run: uv run --no-project --with "playwright==1.65.2" playwright install chromium
 
+      - name: Install Playwright Chromium System Dependencies
+        run: uv run --no-project --with "playwright==1.65.2" playwright install-deps chromium
+
       - name: Capture README visual assets
-        run: |
-          uv run --group docs python scripts/capture_readme_assets.py --skip-web
-          uv run --no-project --with "playwright==1.65.2" python scripts/capture_readme_assets.py --skip-tui
+        run: uv run --group docs --with "playwright==1.65.2" python scripts/capture_readme_assets.py
 
       - name: Upload refreshed assets artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
