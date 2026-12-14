@@ -75,7 +75,7 @@ EXPECTED_RUFF_SELECT = {
     "RET",
     "RUF",
 }
-EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C", "F821"]
+EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C"]
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "ci.yml": {
         "semantic-pr-title": 5,
@@ -270,11 +270,22 @@ def _assert_guardrail_contract(
 
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
+    global_ignores = set(ruff_lint.get("ignore", []))
+    assert global_ignores.isdisjoint({"S106", "PLE0704", "F811"}), (
+        f"Masked bug/security Ruff rules must not be globally ignored: "
+        f"{sorted(global_ignores & {'S106', 'PLE0704', 'F811'})}"
+    )
     per_file_ignores = ruff_lint["per-file-ignores"]
     testpaths = project["tool"]["pytest"]["ini_options"]["testpaths"]
     assert set(testpaths) >= {"tests", "packages/plugins-sinks/tests", "packages/plugins-tui/tests"}
     for testpath in testpaths:
         assert per_file_ignores.get(f"{testpath}/**/*.py") == EXPECTED_TEST_IGNORES
+    assert per_file_ignores.get("packages/providers-airflow/tests/**/*.py") == EXPECTED_TEST_IGNORES
+    for path_glob, ignored_rules in per_file_ignores.items():
+        if path_glob.startswith("tests/") or "/tests/" in path_glob:
+            assert "F821" not in ignored_rules, f"F821 must not be ignored for {path_glob}"
+        if path_glob.startswith("packages/") and "/src/" in path_glob:
+            assert "S307" not in ignored_rules, f"S307 must not be ignored for {path_glob}"
 
     locked_uv_prefix = "uv run --locked --all-packages --all-extras "
     expected_quality_runner = (

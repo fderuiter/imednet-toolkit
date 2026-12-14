@@ -161,6 +161,7 @@ class UniversalExecutor:
         attempts: int,
         last_exc: Exception | None,
         monitor: OperationMonitor,
+        error: CircuitBreakerError,
     ) -> NoReturn:
         """Re-raise pre-flight CircuitBreakerError or escalate the prior failed attempt."""
         if attempts > 0 and last_exc is not None:
@@ -168,7 +169,7 @@ class UniversalExecutor:
                 monitor.on_retry_error(last_exc, attempts - 1)
             monitor.on_failure(last_exc)
             raise last_exc
-        raise
+        raise error
 
     def execute(self, func: Callable[[], T]) -> T:
         """Synchronous execution."""
@@ -200,8 +201,8 @@ class UniversalExecutor:
                 return result  # type: ignore[no-any-return]
             except RetryError as err:
                 self._handle_retry_exhausted(err, monitor)
-            except CircuitBreakerError:
-                self._handle_breaker_aborted(attempts, last_exc, monitor)
+            except CircuitBreakerError as err:
+                self._handle_breaker_aborted(attempts, last_exc, monitor, err)
             except Exception as err:
                 monitor.on_failure(err)
                 raise
@@ -236,8 +237,8 @@ class UniversalExecutor:
                 return result  # type: ignore[no-any-return]
             except RetryError as err:
                 self._handle_retry_exhausted(err, monitor)
-            except CircuitBreakerError:
-                self._handle_breaker_aborted(attempts, last_exc, monitor)
+            except CircuitBreakerError as err:
+                self._handle_breaker_aborted(attempts, last_exc, monitor, err)
             except Exception as err:
                 monitor.on_failure(err)
                 raise
