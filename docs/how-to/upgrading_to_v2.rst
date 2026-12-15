@@ -63,7 +63,7 @@ are automatically restored when exiting the context manager.
 
 **Before (1.x, removed in 2.0.0):**
 
-.. code-block:: python
+.. code-block:: text
 
    from imednet.core.context import Context
    from imednet.endpoints.subjects import SubjectsEndpoint
@@ -86,11 +86,19 @@ are automatically restored when exiting the context manager.
 
 .. code-block:: python
 
+   import asyncio
+
    from imednet import AsyncImednetSDK
 
-   async with AsyncImednetSDK(api_key="...", security_key="...") as sdk:
-       async with sdk.study_context("STUDY_001"):
-           subjects = await sdk.subjects.list()
+
+   async def main() -> None:
+       async with AsyncImednetSDK(api_key="...", security_key="...") as sdk:
+           async with sdk.study_context("STUDY_001"):
+               subjects = [subject async for subject in sdk.subjects.list()]
+               print(len(subjects))
+
+
+   asyncio.run(main())
 
 3. Upgrade Core and Extension Packages Together
 -----------------------------------------------

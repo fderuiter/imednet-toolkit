@@ -129,7 +129,7 @@ def test_extensions_use_spi():
         packages_dir / "providers-airflow" / "src",
     ]
 
-    from import_rules import PUBLIC_CORE, PUBLIC_SYMBOLS
+    from tests.unit.architecture.import_rules import PUBLIC_CORE, PUBLIC_SYMBOLS
 
     allowed_prefixes = (
         *PUBLIC_CORE,
@@ -170,7 +170,7 @@ def test_extensions_use_spi():
     ],
 )
 def test_package_boundaries(distribution, package):
-    from import_rules import scan_package
+    from tests.unit.architecture.import_rules import scan_package
 
     root = Path(__file__).resolve().parents[3]
     errors = scan_package(root / "packages" / distribution / "src", package)

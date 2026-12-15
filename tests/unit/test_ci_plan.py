@@ -726,7 +726,8 @@ def test_ci_plan_cli_select_tests_and_release_test_packages(capsys: pytest.Captu
     assert payload["cov"] == "--cov=apache_airflow_providers_imednet"
     assert payload["cov_target"] == "apache_airflow_providers_imednet"
     assert payload["tests"] == sorted(payload["tests"])
-    assert len(payload["tests"]) == 21
+    assert len(payload["tests"]) == 22
+    assert "tests/unit/test_profiles.py" in payload["tests"]
     assert (
         "packages/providers-airflow/tests/test_export_operator_airflow3_dag.py"
         in (payload["tests"])
