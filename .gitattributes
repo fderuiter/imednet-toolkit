@@ -1,12 +1,14 @@
 # Normalize line endings across platforms to prevent spurious EOL merge conflicts.
 * text=auto eol=lf
 
-# Generated lockfiles, security baselines, release changelogs, model stubs, and ADR index.
+# Generated lockfiles, security baselines, release changelogs, model stubs, and docs indexes.
 uv.lock linguist-generated=true
 .secrets.baseline linguist-generated=true
 packages/*/CHANGELOG.md linguist-generated=true
 packages/core/src/imednet/models/*.pyi linguist-generated=true
 docs/adr/index.rst linguist-generated=true
+docs/reference/api/*.rst linguist-generated=true
+docs/reference/rest_api_reference.rst linguist-generated=true
 
 # Binary fixtures and fuzzing seed corpora.
 tests/fixtures/*.xz binary

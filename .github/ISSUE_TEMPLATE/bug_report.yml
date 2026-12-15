@@ -92,7 +92,7 @@ body:
       label: Steps to reproduce
       placeholder: |
         1. Install `imednet==x.y.z`
-        2. Configure auth with `APIKeyAuth(api_key="REDACTED", security_key="REDACTED")`
+        2. Configure auth with `ApiKeyAuth(api_key="REDACTED", security_key="REDACTED")`
         3. Call `sdk.records.list(study_key="STUDY")`
         4. Observe exception …
     validations:
@@ -104,9 +104,9 @@ body:
       render: python
       placeholder: |
         from imednet import ImednetSDK
-        from imednet.auth import APIKeyAuth
+        from imednet.auth import ApiKeyAuth
 
-        auth = APIKeyAuth(api_key="REDACTED", security_key="REDACTED")
+        auth = ApiKeyAuth(api_key="REDACTED", security_key="REDACTED")
         sdk = ImednetSDK(auth=auth)
         sdk.records.list(study_key="STUDY")  # raises …
     validations:
@@ -122,7 +122,7 @@ body:
     id: package_version
     attributes:
       label: Package version(s)
-      placeholder: "e.g. imednet==0.5.2, imednet-workflows==0.2.0"
+      placeholder: "e.g. imednet==2.0.0, imednet-workflows==2.0.0"
     validations:
       required: true
   - type: dropdown

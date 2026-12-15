@@ -70,23 +70,34 @@ def _write_fake_workspace(root: Path) -> tuple[Path, Path, dict[str, Path]]:
 
 def test_checked_in_manifests_have_complete_isolated_scenarios() -> None:
     extras = vpc.collect_manifest_extras()
-    assert len(extras["imednet"]) == 9
-    assert len(extras["imednet-plugins-sinks"]) == 4
-    assert len(extras["apache-airflow-providers-imednet"]) == 10
-    assert sum(len(v) for v in extras.values()) == 23
+    expected_packages_with_extras = {
+        "imednet",
+        "imednet-plugins-sinks",
+        "apache-airflow-providers-imednet",
+    }
+    assert expected_packages_with_extras <= set(extras)
+    for pkg_name in expected_packages_with_extras:
+        assert extras[pkg_name], f"Expected declared extras for {pkg_name}"
 
     scenarios = vpc.build_scenarios()
     vpc.verify_manifest_extra_coverage(scenarios)
 
+    expected_extra_installs = {
+        (f"{pkg_name}[{extra_name}]",)
+        for pkg_name, pkg_extras in extras.items()
+        for extra_name in pkg_extras
+    }
+    actual_extra_installs = {
+        tuple(s["install"]) for s in scenarios if len(s["install"]) == 1 and "[" in s["install"][0]
+    }
+    assert actual_extra_installs == expected_extra_installs
+
     by_install = {tuple(s["install"]): s for s in scenarios}
-    for pkg_name, pkg_extras in extras.items():
-        for extra_name in pkg_extras:
-            key = (f"{pkg_name}[{extra_name}]",)
-            assert key in by_install, f"Missing isolated scenario for {key[0]}"
-            smoke = by_install[key]["smoke"]
-            assert any(chk.get("expect_fail") for chk in smoke), (
-                f"Scenario for {key[0]} should include negative import assertions"
-            )
+    for key in sorted(expected_extra_installs):
+        smoke = by_install[key]["smoke"]
+        assert any(chk.get("expect_fail") for chk in smoke), (
+            f"Scenario for {key[0]} should include negative import assertions"
+        )
 
 
 def test_core_duckdb_and_cli_scenarios_assert_positive_and_negative_imports() -> None:

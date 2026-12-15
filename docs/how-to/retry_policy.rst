@@ -412,4 +412,4 @@ transport:
 
    export IMEDNET_API_KEY=dummy
    export IMEDNET_SECURITY_KEY=dummy
-   hatch run python examples/custom_retry.py
+   uv run --locked --all-packages --all-extras python examples/custom_retry.py
