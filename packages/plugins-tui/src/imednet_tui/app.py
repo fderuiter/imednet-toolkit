@@ -17,6 +17,7 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Any, ClassVar, Self, cast
 from unittest.mock import NonCallableMock
+from urllib.parse import urlparse
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -42,7 +43,24 @@ from textual.widgets import (
 )
 
 from imednet.config import ResultResolutionPolicy, should_resolve_results
-from imednet.spi.cli import mask_cli_models, resolve_cli_sensitivity_registry
+from imednet.spi.cli import (
+    AUTH_MODE_API_KEY,
+    AUTH_MODE_OIDC,
+    AUTH_MODE_SIM,
+    DEFAULT_PROFILE_NAME,
+    SESSION_FILE_ENV,
+    AuthMode,
+    CredentialSource,
+    EnvironmentTier,
+    ProfileSpec,
+    SessionStateStore,
+    build_profile_sdk,
+    infer_auth_mode,
+    infer_environment_tier,
+    load_profile_registry,
+    mask_cli_models,
+    resolve_cli_sensitivity_registry,
+)
 from imednet.spi.constants import DEFAULT_BASE_URL, MAX_PAGE_SIZE
 from imednet.spi.errors import NotFoundError
 from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -77,6 +95,7 @@ from .palette import (
     SearchScope,
     ServerSearchCoordinator,
 )
+from .profiles_modal import ProfileSwitchAction, ProfileSwitcherModal
 from .terminal import is_interactive_terminal
 
 __all__ = [
@@ -92,6 +111,8 @@ __all__ = [
     "JobMonitor",
     "JobTable",
     "LogViewer",
+    "ProfileSwitchAction",
+    "ProfileSwitcherModal",
     "SiteList",
     "StudyList",
     "SubjectTable",
@@ -131,6 +152,14 @@ class _StudyPhiRegistryCache:
     def clear(self) -> None:
         """Invalidate cached per-study ``phi_fields`` and isolated registries."""
         with self._lock:
+            self._phi_fields_by_study.clear()
+            self._registry_by_study.clear()
+            self._registry_cache.clear()
+
+    def rebind_sdk(self, sdk: object | None) -> None:
+        """Bind a new SDK instance and clear all cached study registries."""
+        with self._lock:
+            self.sdk = sdk
             self._phi_fields_by_study.clear()
             self._registry_by_study.clear()
             self._registry_cache.clear()
@@ -266,27 +295,137 @@ def _build_supported_kwargs(
     return {k: v for k, v in candidate_kwargs.items() if k in params}
 
 
-def _resolve_env_subtitle(sdk: object) -> str:
-    """Resolve the active environment subtitle from simulation mode, base_url, or default."""
+def _resolve_sdk_endpoint(sdk: object) -> tuple[bool, str]:
+    """Resolve ``(is_simulation, base_url)`` using only public SDK/config/client attributes."""
     config = _get_configured_attr(sdk, "config")
     clients = [_get_configured_attr(sdk, attr) for attr in ("client", "async_client")]
-    if (
+    is_sim = (
         _get_configured_attr(config, "simulation_mode") is True
         or _get_configured_attr(sdk, "simulation_mode") is True
         or any(_get_configured_attr(client, "simulation_mode") is True for client in clients)
-    ):
-        return "Env: Simulation"
+    )
+    if is_sim:
+        return True, DEFAULT_BASE_URL
 
     config_url = _get_configured_attr(config, "base_url")
     if isinstance(config_url, str) and config_url.strip():
-        return f"Env: {_sanitize_text(config_url.strip())}"
+        return False, _sanitize_text(config_url.strip())
 
     for client in clients:
         client_url = _get_configured_attr(client, "base_url")
         if isinstance(client_url, str) and client_url.strip():
-            return f"Env: {_sanitize_text(client_url.strip())}"
+            return False, _sanitize_text(client_url.strip())
 
-    return f"Env: {DEFAULT_BASE_URL}"
+    return False, DEFAULT_BASE_URL
+
+
+def _resolve_sdk_auth_mode(
+    sdk: object,
+    *,
+    profile: ProfileSpec | None = None,
+    simulation: bool = False,
+) -> AuthMode:
+    """Resolve display auth mode (``OIDC``, ``API Key``, or ``Sim``) from SDK/profile."""
+    if simulation:
+        return AUTH_MODE_SIM
+    config = _get_configured_attr(sdk, "config")
+    oidc_token = _get_configured_attr(config, "oidc_token")
+    api_key = _get_configured_attr(config, "api_key")
+    security_key = _get_configured_attr(config, "security_key")
+    if isinstance(oidc_token, str) and oidc_token.strip():
+        return AUTH_MODE_OIDC
+    if (isinstance(api_key, str) and api_key.strip()) or (
+        isinstance(security_key, str) and security_key.strip()
+    ):
+        return AUTH_MODE_API_KEY
+    if profile is not None:
+        return profile.resolved_auth_mode
+    return infer_auth_mode(simulation=simulation)
+
+
+def _extract_display_host(base_url: str | None) -> str | None:
+    """Extract a concise sanitized hostname from *base_url* for wide headers."""
+    if not base_url or not base_url.strip():
+        return None
+    cleaned = _sanitize_text(base_url.strip())
+    parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+    host = parsed.netloc or parsed.path
+    return host.strip("/") or None
+
+
+def _format_header_subtitle(
+    *,
+    tier: EnvironmentTier,
+    profile_name: str,
+    auth_mode: AuthMode,
+    study_key: str | None = None,
+    base_url: str | None = None,
+    mask_phi: bool = True,
+    width: int = 120,
+) -> str:
+    """Format the dynamic header subtitle, prioritizing tier badge and ``study_key`` on 80 cols."""
+    tier_badge = f"[{tier}]"
+    safe_profile = _sanitize_text(profile_name.strip() or DEFAULT_PROFILE_NAME)
+    safe_study = _sanitize_text(study_key.strip()) if study_key and study_key.strip() else None
+    host = None if tier == "SIM" else _extract_display_host(base_url)
+
+    # Approximate horizontal budget for sub_title inside Textual Header
+    # (Header title "iMednet Mission Control" + separator + icon/padding ~= 30 cols)
+    effective_width = width if width > 0 else 120
+    budget = max(36, effective_width - 30)
+
+    lead = f"{tier_badge} Study: {safe_study}" if safe_study else tier_badge
+    phi_suffix = " | PHI UNMASKED" if not mask_phi else ""
+
+    segments = [lead, safe_profile, auth_mode]
+    candidate = " | ".join(segments) + phi_suffix
+    if host is not None:
+        with_host = " | ".join([*segments, host]) + phi_suffix
+        if len(with_host) <= budget:
+            return with_host
+    if len(candidate) <= budget:
+        return candidate
+
+    # Narrow terminal fallback: prioritize tier badge, active study_key, and PHI warning
+    compact_segments = [lead, auth_mode]
+    compact = " | ".join(compact_segments) + phi_suffix
+    if len(compact) <= budget:
+        return compact
+    return lead + phi_suffix
+
+
+def _resolve_env_subtitle(
+    sdk: object,
+    *,
+    profile: ProfileSpec | None = None,
+    profile_name: str | None = None,
+    study_key: str | None = None,
+    mask_phi: bool = True,
+    width: int = 120,
+) -> str:
+    """Resolve the dynamic header subtitle from SDK, profile metadata, study, and width."""
+    is_sim, base_url = _resolve_sdk_endpoint(sdk)
+    explicit_env = profile.environment if profile is not None else None
+    tier = infer_environment_tier(base_url, simulation=is_sim, explicit=explicit_env)
+    auth_mode = _resolve_sdk_auth_mode(sdk, profile=profile, simulation=is_sim)
+    eff_profile = (
+        profile_name.strip()
+        if profile_name and profile_name.strip()
+        else (
+            profile.name
+            if profile is not None
+            else ("simulation" if is_sim else DEFAULT_PROFILE_NAME)
+        )
+    )
+    return _format_header_subtitle(
+        tier=tier,
+        profile_name=eff_profile,
+        auth_mode=auth_mode,
+        study_key=study_key,
+        base_url=base_url,
+        mask_phi=mask_phi,
+        width=width,
+    )
 
 
 def _normalize_batch_ids(raw_values: Sequence[str] | str | None) -> list[str]:
@@ -667,6 +806,31 @@ class StudyList(ListView):
         """Return masked in-memory ``(study_key, study_name)`` pairs for search."""
         return list(self._study_items.values())
 
+    def rebind_sdk(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        preferred_study_key: str | None = None,
+        reset_data: bool = True,
+    ) -> None:
+        """Swap the SDK reference and invalidate any in-flight study fetch."""
+        self._request_id += 1
+        self.sdk = sdk
+        if reset_data:
+            self.preferred_study_key = preferred_study_key
+            self.loaded = False
+            self.load_all_active = False
+            self.truncated = False
+            self.status_notice = ""
+            self.pane_state = "unselected"
+            self.error_message = ""
+            self.item_count = 0
+            self._study_items.clear()
+            if self.is_attached:
+                with contextlib.suppress(Exception):
+                    self.clear()
+            _sync_pane_state(self)
+
     def sync_selected_study(self, study_key: str | None) -> None:
         """Synchronize highlighted study index with ``study_key`` when loaded."""
         if not self.loaded or not self.is_attached or not study_key:
@@ -894,6 +1058,33 @@ class SiteList(ListView):
             (site_id, site_name, self._site_display_ids.get(item_id, site_id))
             for item_id, (site_id, site_name) in self._site_items.items()
         ]
+
+    def rebind_sdk(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        reset_data: bool = True,
+    ) -> None:
+        """Swap the SDK reference and optionally clear site state for a new profile."""
+        self._request_id += 1
+        self.sdk = sdk
+        if reset_data:
+            self.current_study_key = None
+            self.active_site_id = None
+            self.loaded = False
+            self.load_all_active = False
+            self.truncated = False
+            self.status_notice = ""
+            self.pane_state = "unselected"
+            self.error_message = ""
+            self.item_count = 0
+            self.study_not_found = False
+            self._site_items.clear()
+            self._site_display_ids.clear()
+            if self.is_attached:
+                with contextlib.suppress(Exception):
+                    self.clear()
+            _sync_pane_state(self)
 
     def _format_site_label(
         self,
@@ -1145,6 +1336,32 @@ class SubjectTable(DataTable[Text]):
     def searchable_subjects(self) -> list[tuple[int, str, str, str, str]]:
         """Return masked in-memory ``(row_index, subject_key, site, status, created)`` tuples."""
         return [(idx, *row) for idx, row in enumerate(self._masked_rows)]
+
+    def rebind_sdk(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        reset_data: bool = True,
+    ) -> None:
+        """Swap the SDK reference and optionally clear subject state for a new profile."""
+        self._request_id += 1
+        self.sdk = sdk
+        if reset_data:
+            self.current_study_key = None
+            self.current_site_id = None
+            self.loaded = False
+            self.load_all_active = False
+            self.truncated = False
+            self.status_notice = ""
+            self.pane_state = "unselected"
+            self.error_message = ""
+            self.item_count = 0
+            self.study_not_found = False
+            self._masked_rows.clear()
+            if self.is_mounted:
+                with contextlib.suppress(Exception):
+                    self.clear()
+            _sync_pane_state(self)
 
     def select_or_add_subject(
         self,
@@ -1746,6 +1963,7 @@ class JobMonitor(Container):
         max_concurrency: int = MAX_CONCURRENT_POLLS,
         phi_cache: _StudyPhiRegistryCache | None = None,
         mask_phi: bool = True,
+        profile_id: str = DEFAULT_PROFILE_NAME,
         **kwargs: Any,
     ) -> None:
         """Initialize the JobMonitor widget.
@@ -1755,6 +1973,7 @@ class JobMonitor(Container):
             max_concurrency: Maximum number of concurrent status polling requests.
             phi_cache: Optional shared per-study ``SensitivityRegistry`` cache.
             mask_phi: When True, mask default and Study-configured PHI values.
+            profile_id: Initial profile partition key for tracked jobs.
             **kwargs: Additional widget arguments.
         """
         super().__init__(**kwargs)
@@ -1762,19 +1981,92 @@ class JobMonitor(Container):
         self.max_concurrency = max_concurrency
         self._phi_cache = phi_cache if phi_cache is not None else _StudyPhiRegistryCache(sdk)
         self.mask_phi = bool(mask_phi)
+        self.current_profile_id: str = (
+            profile_id or DEFAULT_PROFILE_NAME
+        ).strip() or DEFAULT_PROFILE_NAME
         self._semaphore: asyncio.Semaphore | None = None
         self.timer: Timer | None = None
         self._polling_active = False
         self.current_study_key: str | None = None
-        self._study_jobs: dict[str, dict[str, _TrackedJobEntry]] = {}
-        self._missing_studies: dict[str, str] = {}
-        self._unassigned_job_ids: list[str] = []
+        self._jobs_by_profile: dict[str, dict[str, dict[str, _TrackedJobEntry]]] = {
+            self.current_profile_id: {}
+        }
+        self._missing_studies_by_profile: dict[str, dict[str, str]] = {self.current_profile_id: {}}
+        self._unassigned_jobs_by_profile: dict[str, list[str]] = {self.current_profile_id: []}
+        self._study_jobs: dict[str, dict[str, _TrackedJobEntry]] = self._jobs_by_profile[
+            self.current_profile_id
+        ]
+        self._missing_studies: dict[str, str] = self._missing_studies_by_profile[
+            self.current_profile_id
+        ]
+        self._unassigned_job_ids: list[str] = self._unassigned_jobs_by_profile[
+            self.current_profile_id
+        ]
         self._rendered_study_key: str | None = None
         self._inspected_job_id: str | None = None
         self._detail_text: str = ""
         self._detail_tasks: set[asyncio.Task[Any]] = set()
         self._summary_renderable = Text("Job Monitor: Select a study to view background jobs.")
         self._summary_text = self._summary_renderable.markup
+
+    def tracked_job_ids_for_partition(self, profile_id: str, study_key: str) -> list[str]:
+        """Return tracked job IDs stored under ``(profile_id, study_key)``."""
+        prof_jobs = self._jobs_by_profile.get(profile_id, {})
+        return list(prof_jobs.get(study_key, ()))
+
+    def _notify_batches_changed(self, study_key: str | None) -> None:
+        """Notify the parent app when tracked batch IDs change for session persistence."""
+        if not study_key:
+            return
+        with contextlib.suppress(Exception):
+            handler = getattr(self.app, "_on_study_batches_changed", None)
+            if callable(handler):
+                handler(
+                    self.current_profile_id, study_key, list(self._study_jobs.get(study_key, ()))
+                )
+
+    def rebind_sdk(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        profile_id: str | None = None,
+        preserve_state: bool = False,
+    ) -> None:
+        """Cancel active polling/detail tasks, swap ``sdk``, and partition jobs by profile."""
+        self._pause_timer()
+        for task in list(self._detail_tasks):
+            if not task.done():
+                task.cancel()
+        self._detail_tasks.clear()
+        with contextlib.suppress(Exception):
+            self.workers.cancel_group(self, self.REFRESH_WORKER_GROUP)
+        with contextlib.suppress(Exception):
+            self.screen.workers.cancel_group(self, self.REFRESH_WORKER_GROUP)
+
+        self.sdk = sdk
+        target_profile = (
+            (profile_id.strip() or DEFAULT_PROFILE_NAME)
+            if profile_id is not None
+            else self.current_profile_id
+        )
+        self.current_profile_id = target_profile
+        self._study_jobs = self._jobs_by_profile.setdefault(target_profile, {})
+        self._missing_studies = self._missing_studies_by_profile.setdefault(target_profile, {})
+        self._unassigned_job_ids = self._unassigned_jobs_by_profile.setdefault(target_profile, [])
+
+        if preserve_state:
+            if self.current_study_key:
+                self._sync_timer_for_study(self.current_study_key)
+                self.schedule_refresh(retry_placeholders=True)
+            return
+
+        self.current_study_key = None
+        self._rendered_study_key = None
+        self._inspected_job_id = None
+        self._detail_text = ""
+        with contextlib.suppress(Exception):
+            self.query_one("#job_detail_panel", JobDetailPanel).remove_class("visible")
+        self._render_unassigned_jobs()
 
     def searchable_jobs(self) -> list[tuple[str, str, str]]:
         """Return sanitized ``(job_id, batch_id, status)`` tuples for tracked jobs."""
@@ -2553,6 +2845,7 @@ class JobMonitor(Container):
         if refresh and target_study and target_study == self.current_study_key:
             self._sync_timer_for_study(target_study)
             self.schedule_refresh()
+        self._notify_batches_changed(target_study)
         return parsed_ids
 
     def track_job(self, job_id: str, study_key: str | None = None) -> None:
@@ -2598,6 +2891,7 @@ class JobMonitor(Container):
                     self._render_study_entries(target_study, entries)
                 else:
                     self._render_empty_study_jobs(target_study)
+            self._notify_batches_changed(target_study)
             return True
 
         if cleaned in self._unassigned_job_ids:
@@ -2989,6 +3283,7 @@ class JobMonitor(Container):
                 ``NOT_FOUND``) during manual user-initiated refreshes.
         """
         study_key = self.current_study_key
+        profile_id = self.current_profile_id
         if not study_key:
             self._render_unassigned_jobs()
             return
@@ -2996,7 +3291,7 @@ class JobMonitor(Container):
         try:
             entries = self._entries_for_study(study_key)
             if not entries:
-                if self.current_study_key != study_key:
+                if self.current_profile_id != profile_id or self.current_study_key != study_key:
                     return
                 self._render_empty_study_jobs(study_key)
                 return
@@ -3018,7 +3313,7 @@ class JobMonitor(Container):
                     *(self._poll_tracked_entry(study_key, entry) for entry in active_entries)
                 )
 
-            if self.current_study_key != study_key:
+            if self.current_profile_id != profile_id or self.current_study_key != study_key:
                 return
 
             current_entries = self._entries_for_study(study_key)
@@ -3513,6 +3808,7 @@ class DashboardScreen(Screen[None]):
         initial_study_key: str | None = None,
         initial_batch_ids: Sequence[str] | None = None,
         mask_phi: bool = True,
+        profile_id: str = DEFAULT_PROFILE_NAME,
         **kwargs: Any,
     ) -> None:
         """Initialize the DashboardScreen.
@@ -3522,11 +3818,15 @@ class DashboardScreen(Screen[None]):
             initial_study_key: Optional initial study key to select upon mount.
             initial_batch_ids: Optional initial batch IDs to register upon mount.
             mask_phi: When True, mask default and Study-configured PHI values across panes.
+            profile_id: Active profile identifier for JobMonitor partitioning.
             **kwargs: Additional screen arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
         self.mask_phi = bool(mask_phi)
+        self.current_profile_id: str = (
+            profile_id or DEFAULT_PROFILE_NAME
+        ).strip() or DEFAULT_PROFILE_NAME
         self._phi_cache = _StudyPhiRegistryCache(sdk)
         self.log_viewer = LogViewer(registry_resolver=self.active_phi_registry)
         self.initial_study_key = (
@@ -3571,6 +3871,115 @@ class DashboardScreen(Screen[None]):
     def invalidate_phi_cache(self) -> None:
         """Clear cached per-study ``phi_fields`` registries on explicit refresh."""
         self._phi_cache.clear()
+
+    def cancel_active_workers(self) -> None:
+        """Cancel all in-flight dashboard data, search, and job refresh workers."""
+        self.search_coordinator.cancel_pending()
+        for group in ("load-all", "load-studies", "load-sites", "load-subjects", "refresh-jobs"):
+            with contextlib.suppress(Exception):
+                self.workers.cancel_group(self, group)
+            with contextlib.suppress(Exception):
+                self.app.workers.cancel_group(self, group)
+
+    def rebind_sdk(
+        self,
+        sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        profile_id: str | None = None,
+        study_key: str | None = None,
+        batch_ids: Sequence[str] | None = None,
+        preserve_state: bool = False,
+    ) -> None:
+        """Cancel in-flight workers, clear PHI cache, and swap ``sdk`` across all panes."""
+        self.cancel_active_workers()
+        self.sdk = sdk
+        self._phi_cache.rebind_sdk(sdk)
+
+        target_profile = (
+            (profile_id.strip() or DEFAULT_PROFILE_NAME)
+            if profile_id is not None
+            else self.current_profile_id
+        )
+        self.current_profile_id = target_profile
+
+        study_list = self.query_one(StudyList)
+        site_list = self.query_one(SiteList)
+        subject_table = self.query_one(SubjectTable)
+        job_monitor = self.query_one(JobMonitor)
+
+        if preserve_state:
+            study_list.rebind_sdk(sdk, reset_data=False)
+            site_list.rebind_sdk(sdk, reset_data=False)
+            subject_table.rebind_sdk(sdk, reset_data=False)
+            job_monitor.rebind_sdk(sdk, profile_id=target_profile, preserve_state=True)
+            self.run_worker(
+                study_list.load_studies(load_all=True)
+                if study_list.load_all_active
+                else study_list.load_studies(),
+                exclusive=True,
+                group="load-studies",
+            )
+            active_study = (
+                self.selected_study_key
+                or site_list.current_study_key
+                or job_monitor.current_study_key
+            )
+            if active_study:
+                self.run_worker(
+                    site_list.load_sites(active_study, load_all=True)
+                    if site_list.load_all_active
+                    else site_list.load_sites(active_study),
+                    exclusive=True,
+                    group="load-sites",
+                )
+                self.run_worker(
+                    subject_table.load_subjects(active_study, self.selected_site_id, load_all=True)
+                    if subject_table.load_all_active
+                    else subject_table.load_subjects(active_study, self.selected_site_id),
+                    exclusive=True,
+                    group="load-subjects",
+                )
+            return
+
+        cleaned_study = study_key.strip() if study_key and study_key.strip() else None
+        normalized_batches = _normalize_batch_ids(batch_ids)
+
+        self.selected_study_key = None
+        self.selected_site_id = None
+        self.selected_site_display_id = None
+        self.selected_site_name = None
+        self.initial_study_key = cleaned_study
+        self.initial_batch_ids = normalized_batches
+        self._pending_batch_ids = [] if cleaned_study else list(normalized_batches)
+
+        study_list.rebind_sdk(sdk, preferred_study_key=cleaned_study, reset_data=True)
+        site_list.rebind_sdk(sdk, reset_data=True)
+        subject_table.rebind_sdk(sdk, reset_data=True)
+        job_monitor.rebind_sdk(sdk, profile_id=target_profile, preserve_state=False)
+
+        self.sync_container_chrome()
+        self.refresh_truncation_notice()
+
+        self.run_worker(
+            study_list.load_studies(),
+            exclusive=True,
+            group="load-studies",
+        )
+        if cleaned_study:
+            if normalized_batches:
+                job_monitor.track_jobs(
+                    normalized_batches,
+                    study_key=cleaned_study,
+                    refresh=False,
+                )
+            self._activate_study(cleaned_study, cleaned_study)
+        elif self._pending_batch_ids:
+            job_monitor.track_jobs(
+                self._pending_batch_ids,
+                study_key=None,
+                refresh=False,
+            )
+            self._pending_batch_ids.clear()
 
     def compose(self) -> ComposeResult:
         """Compose children widgets for the dashboard screen.
@@ -3636,6 +4045,7 @@ class DashboardScreen(Screen[None]):
                         self.sdk,
                         phi_cache=self._phi_cache,
                         mask_phi=self.mask_phi,
+                        profile_id=self.current_profile_id,
                         id="job_monitor",
                     )
                 with TabPane("Logs", id="logs-tab"):
@@ -3856,6 +4266,10 @@ class DashboardScreen(Screen[None]):
             )
             self._pending_batch_ids.clear()
         job_monitor.set_study(study_key)
+        with contextlib.suppress(Exception):
+            handler = getattr(self.app, "_on_active_study_changed", None)
+            if callable(handler):
+                handler(study_key)
 
     def _sync_compact_layout(self, width: int) -> None:
         """Toggle compact 2-column grid layout when terminal width drops below 120."""
@@ -3868,6 +4282,10 @@ class DashboardScreen(Screen[None]):
             event: Textual resize event carrying updated viewport dimensions.
         """
         self._sync_compact_layout(event.size.width)
+        with contextlib.suppress(Exception):
+            sync_header = getattr(self.app, "_sync_header", None)
+            if callable(sync_header):
+                sync_header(width=event.size.width)
 
     @property
     def has_log_handler(self) -> bool:
@@ -4367,12 +4785,50 @@ class ImednetTuiApp(App[None]):
         text-style: bold;
     }
 
+    .env-uat Header,
+    .env-uat HeaderTitle,
+    .env-uat HeaderIcon {
+        background: $primary-darken-1;
+        color: $text;
+    }
+
+    .env-staging Header,
+    .env-staging HeaderTitle,
+    .env-staging HeaderIcon {
+        background: $accent-darken-1;
+        color: $text;
+    }
+
+    .env-prod Header,
+    .env-prod HeaderTitle,
+    .env-prod HeaderIcon {
+        background: $error;
+        color: #FFFFFF;
+        text-style: bold;
+    }
+
     .phi-unmasked Header,
     .phi-unmasked HeaderTitle,
     .phi-unmasked HeaderIcon {
         background: $warning;
         color: #000000;
         text-style: bold;
+    }
+
+    .env-prod.phi-unmasked Header,
+    .env-prod.phi-unmasked HeaderTitle,
+    .env-prod.phi-unmasked HeaderIcon {
+        background: $error;
+        color: #FFFFFF;
+        text-style: bold underline;
+    }
+
+    .high-contrast.env-prod Header,
+    .high-contrast.env-prod HeaderTitle,
+    .high-contrast.env-prod HeaderIcon {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold underline;
     }
 
     .high-contrast.phi-unmasked Header,
@@ -4467,6 +4923,7 @@ class ImednetTuiApp(App[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         ("q", "quit", "Quit"),
         ("/", "open_scoped_search", "Search"),
+        ("p", "open_profile_switcher", "Profile"),
         ("?", "toggle_help", "Help"),
         ("d", "toggle_dark", "Dark"),
         ("h", "toggle_high_contrast", "Contrast"),
@@ -4484,6 +4941,7 @@ class ImednetTuiApp(App[None]):
         {
             "quit",
             "open_scoped_search",
+            "open_profile_switcher",
             "toggle_help",
             "toggle_dark",
             "toggle_high_contrast",
@@ -4491,6 +4949,13 @@ class ImednetTuiApp(App[None]):
             "load_all",
             "jump_pane",
         }
+    )
+
+    _ENV_RISK_CLASSES: ClassVar[tuple[str, ...]] = (
+        "env-prod",
+        "env-uat",
+        "env-staging",
+        "env-sim",
     )
 
     def __init__(
@@ -4501,6 +4966,13 @@ class ImednetTuiApp(App[None]):
         study_key: str | None = None,
         batch_ids: Sequence[str] | None = None,
         mask_phi: bool = True,
+        profile: ProfileSpec | None = None,
+        profile_name: str | None = None,
+        available_profiles: Sequence[ProfileSpec] | None = None,
+        credential_source: CredentialSource | None = None,
+        session_store: SessionStateStore | None = None,
+        owns_sdk: bool = False,
+        sdk_builder: Callable[..., ImednetFacade | AsyncImednetFacade] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the iMednet TUI application.
@@ -4512,10 +4984,55 @@ class ImednetTuiApp(App[None]):
             study_key: Optional initial study key to select on launch.
             batch_ids: Optional initial batch IDs to register in the Jobs tab.
             mask_phi: When True, mask default and Study-configured PHI across dashboard panes.
+            profile: Optional active ``ProfileSpec`` metadata for the bound SDK.
+            profile_name: Optional active profile name override.
+            available_profiles: Optional sequence of configured profiles for the switcher modal.
+            credential_source: Optional ``CredentialSource`` used for in-place credential reload.
+            session_store: Optional ``SessionStateStore`` for persisting active profile/study.
+            owns_sdk: When True, ``ImednetTuiApp`` closes the current SDK on rebind and exit.
+            sdk_builder: Optional factory ``(profile, *, credential_source, simulation_override) -> sdk``.
             **kwargs: Additional application arguments.
         """
         super().__init__(**kwargs)
         self.sdk = sdk
+        self._owns_sdk = bool(owns_sdk)
+        self._closing_sdk_tasks: set[asyncio.Task[Any]] = set()
+        self._credential_source = credential_source
+        self._sdk_builder = sdk_builder if sdk_builder is not None else build_profile_sdk
+        self._session_store: SessionStateStore | None = (
+            session_store
+            if session_store is not None
+            else (SessionStateStore() if os.environ.get(SESSION_FILE_ENV, "").strip() else None)
+        )
+        is_sim, base_url = _resolve_sdk_endpoint(sdk)
+        resolved_profile_name = (
+            profile_name.strip()
+            if profile_name and profile_name.strip()
+            else (
+                profile.name
+                if profile is not None
+                else ("simulation" if is_sim else DEFAULT_PROFILE_NAME)
+            )
+        )
+        self.active_profile: ProfileSpec = (
+            profile
+            if profile is not None
+            else ProfileSpec(
+                name=resolved_profile_name,
+                base_url=None if is_sim else base_url,
+                simulation=is_sim,
+            )
+        )
+        self.active_profile_name: str = self.active_profile.name
+        self._last_live_profile: ProfileSpec | None = (
+            None if self.active_profile.simulation else self.active_profile
+        )
+        self._available_profiles: dict[str, ProfileSpec] = {}
+        if available_profiles is not None:
+            for spec in available_profiles:
+                self._available_profiles[spec.name] = spec
+        self._available_profiles.setdefault(self.active_profile.name, self.active_profile)
+
         self.initial_study_key = study_key.strip() if study_key and study_key.strip() else None
         self.initial_batch_ids = _normalize_batch_ids(batch_ids)
         self.mask_phi = bool(mask_phi)
@@ -4537,7 +5054,9 @@ class ImednetTuiApp(App[None]):
         ):
             return False
         current_screen: object = self.screen
-        if isinstance(current_screen, HelpModalScreen) and action in self._SINGLE_KEY_ACTIONS:
+        if isinstance(current_screen, (HelpModalScreen, ProfileSwitcherModal)) and (
+            action in self._SINGLE_KEY_ACTIONS
+        ):
             return False
         if action == "toggle_dark" and self.high_contrast_enabled:
             return False
@@ -4576,32 +5095,350 @@ class ImednetTuiApp(App[None]):
         """Synchronize the ``high-contrast`` class across the app and all active screens."""
         self.set_class(self.high_contrast_enabled, "high-contrast")
         for screen in self.screen_stack:
-            if isinstance(screen, (DashboardScreen, HelpModalScreen, CommandPalette)):
+            if isinstance(
+                screen,
+                (DashboardScreen, HelpModalScreen, ProfileSwitcherModal, CommandPalette),
+            ):
                 screen.set_class(self.high_contrast_enabled, "high-contrast")
         self._rerender_job_monitors()
         with contextlib.suppress(Exception):
             self.refresh_bindings()
 
+    def _active_environment_tier(self) -> EnvironmentTier:
+        """Return the effective environment risk tier for the bound SDK and profile."""
+        is_sim, base_url = _resolve_sdk_endpoint(self.sdk)
+        explicit_env = self.active_profile.environment if self.active_profile else None
+        return infer_environment_tier(base_url, simulation=is_sim, explicit=explicit_env)
+
+    def _sync_env_classes(self, dashboard: DashboardScreen | None = None) -> None:
+        """Apply environment risk tier CSS classes to the app and active dashboard."""
+        tier = self._active_environment_tier()
+        target_class = f"env-{tier.lower()}"
+        targets: list[Any] = [self]
+        dash = dashboard if dashboard is not None else self._get_dashboard()
+        if dash is not None:
+            targets.append(dash)
+        for target in targets:
+            for cls_name in self._ENV_RISK_CLASSES:
+                target.set_class(cls_name == target_class, cls_name)
+
+    def _sync_header(
+        self,
+        *,
+        study_key: str | None = None,
+        width: int | None = None,
+        dashboard: DashboardScreen | None = None,
+    ) -> None:
+        """Update header subtitle and risk styling for the active profile, study, and width."""
+        dash = dashboard if dashboard is not None else self._get_dashboard()
+        effective_study = (
+            study_key
+            if study_key is not None
+            else (dash.selected_study_key if dash is not None else self.initial_study_key)
+        )
+        effective_width = (
+            width
+            if width is not None and width > 0
+            else (self.size.width if self.size.width > 0 else 120)
+        )
+        self.sub_title = _resolve_env_subtitle(
+            self.sdk,
+            profile=self.active_profile,
+            profile_name=self.active_profile_name,
+            study_key=effective_study,
+            mask_phi=self.mask_phi,
+            width=effective_width,
+        )
+        self._sync_env_classes(dashboard=dash)
+
+    def _on_active_study_changed(self, study_key: str) -> None:
+        """Update header immediately and persist active study for the active profile."""
+        self._sync_header(study_key=study_key)
+        if self._session_store is not None:
+            with contextlib.suppress(Exception):
+                self._session_store.record_active_study(self.active_profile_name, study_key)
+
+    def _on_study_batches_changed(
+        self,
+        profile_id: str,
+        study_key: str,
+        batch_ids: list[str],
+    ) -> None:
+        """Persist non-PHI batch IDs for ``(profile_id, study_key)`` when store is enabled."""
+        if self._session_store is not None:
+            with contextlib.suppress(Exception):
+                self._session_store.record_batches(profile_id, study_key, batch_ids)
+
+    def _close_sdk_safely(self, sdk: object | None) -> None:
+        """Close an app-owned SDK instance without raising on cleanup."""
+        if sdk is None:
+            return
+        close_fn = _get_configured_callable(sdk, "close")
+        if close_fn is not None:
+            with contextlib.suppress(Exception):
+                close_fn()
+            return
+        aclose_fn = _get_configured_callable(sdk, "aclose")
+        if aclose_fn is not None:
+            with contextlib.suppress(Exception):
+                coro = aclose_fn()
+                if inspect.iscoroutine(coro):
+                    loop = asyncio.get_running_loop()
+                    task: asyncio.Task[Any] = loop.create_task(coro)
+                    self._closing_sdk_tasks.add(task)
+                    task.add_done_callback(self._closing_sdk_tasks.discard)
+
     def on_mount(self) -> None:
-        """Configure application title, contrast mode, and dashboard screen on mount."""
+        """Configure application title, contrast mode, risk styling, and dashboard screen."""
         self.title = "iMednet Mission Control"
-        self.sub_title = _resolve_env_subtitle(self.sdk)
 
         dashboard = DashboardScreen(
             self.sdk,
             initial_study_key=self.initial_study_key,
             initial_batch_ids=self.initial_batch_ids,
             mask_phi=self.mask_phi,
+            profile_id=self.active_profile_name,
         )
         if not self.mask_phi:
-            self.sub_title = f"{self.sub_title} | PHI UNMASKED"
             self.add_class("phi-unmasked")
             dashboard.add_class("phi-unmasked")
         if self.high_contrast_enabled:
             self.add_class("high-contrast")
             dashboard.add_class("high-contrast")
 
+        self._sync_header(study_key=self.initial_study_key, dashboard=dashboard)
         self.push_screen(dashboard)
+
+    def on_unmount(self) -> None:
+        """Close any app-owned SDK instance cleanly when exiting the TUI."""
+        if self._owns_sdk:
+            old_sdk = self.sdk
+            self._owns_sdk = False
+            self._close_sdk_safely(old_sdk)
+
+    def rebind_sdk(
+        self,
+        new_sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        profile: ProfileSpec | None = None,
+        profile_name: str | None = None,
+        study_key: str | None = None,
+        batch_ids: Sequence[str] | None = None,
+        preserve_state: bool = False,
+        owns_sdk: bool = True,
+    ) -> None:
+        """Cancel active workers, close previous app-owned SDK, and rebind all panes in place."""
+        dashboard = self._get_dashboard()
+        if dashboard is not None:
+            dashboard.cancel_active_workers()
+
+        old_sdk = self.sdk
+        old_owned = self._owns_sdk
+
+        is_sim, base_url = _resolve_sdk_endpoint(new_sdk)
+        if profile is not None:
+            next_profile = profile
+        elif profile_name is not None and profile_name.strip() in self._available_profiles:
+            next_profile = self._available_profiles[profile_name.strip()]
+        elif preserve_state:
+            next_profile = self.active_profile
+        else:
+            next_name = (
+                profile_name.strip()
+                if profile_name and profile_name.strip()
+                else ("simulation" if is_sim else DEFAULT_PROFILE_NAME)
+            )
+            next_profile = ProfileSpec(
+                name=next_name,
+                base_url=None if is_sim else base_url,
+                simulation=is_sim,
+            )
+
+        self.sdk = new_sdk
+        self._owns_sdk = bool(owns_sdk)
+        self.active_profile = next_profile
+        self.active_profile_name = next_profile.name
+        if not next_profile.simulation:
+            self._last_live_profile = next_profile
+        self._available_profiles.setdefault(next_profile.name, next_profile)
+
+        resolved_study = study_key
+        resolved_batches: list[str] = _normalize_batch_ids(batch_ids)
+        if not preserve_state:
+            if resolved_study is None and self._session_store is not None:
+                resolved_study = self._session_store.resolve_study_key(next_profile.name)
+            if resolved_study is None:
+                resolved_study = next_profile.default_study
+            if not resolved_batches and resolved_study and self._session_store is not None:
+                resolved_batches = self._session_store.load().batches_for(
+                    next_profile.name,
+                    resolved_study,
+                )
+
+        if dashboard is not None:
+            dashboard.rebind_sdk(
+                new_sdk,
+                profile_id=next_profile.name,
+                study_key=resolved_study,
+                batch_ids=resolved_batches,
+                preserve_state=preserve_state,
+            )
+            action_desc = "Reloaded credentials" if preserve_state else "Switched profile"
+            dashboard.log_viewer.write_line(
+                f"{action_desc}: [{self._active_environment_tier()}] {next_profile.name}"
+            )
+
+        if old_owned and old_sdk is not new_sdk:
+            self._close_sdk_safely(old_sdk)
+
+        self._sync_header(
+            study_key=dashboard.selected_study_key if dashboard is not None else resolved_study,
+            dashboard=dashboard,
+        )
+        if self._session_store is not None and not preserve_state:
+            with contextlib.suppress(Exception):
+                self._session_store.record_active_profile(next_profile.name)
+
+    def _collect_switcher_profiles(self) -> list[ProfileSpec]:
+        """Collect configured profiles from memory and opt-in profiles.toml."""
+        merged: dict[str, ProfileSpec] = dict(self._available_profiles)
+        with contextlib.suppress(Exception):
+            registry = load_profile_registry()
+            for name, spec in registry.profiles.items():
+                merged.setdefault(name, spec)
+        merged.setdefault(self.active_profile.name, self.active_profile)
+        return list(merged.values())
+
+    def _apply_profile_switch(
+        self,
+        target_profile: ProfileSpec,
+        *,
+        preserve_state: bool = False,
+        simulation_override: bool | None = None,
+    ) -> None:
+        """Build a fresh SDK for *target_profile* and rebind in place, reporting errors cleanly."""
+        try:
+            new_sdk = self._sdk_builder(
+                target_profile,
+                credential_source=self._credential_source,
+                simulation_override=simulation_override,
+            )
+        except Exception as exc:
+            dashboard = self._get_dashboard()
+            reg = dashboard.active_phi_registry() if dashboard is not None else None
+            sanitized = _sanitize_text(exc, registry=reg)
+            logging.getLogger("imednet_tui").error(
+                "Failed to switch/reload SDK for profile '%s': %s",
+                target_profile.name,
+                sanitized,
+            )
+            self.notify(f"SDK switch failed: {sanitized}", severity="error", markup=False)
+            return
+
+        effective_profile = target_profile
+        if simulation_override is not None and target_profile.simulation != simulation_override:
+            effective_profile = ProfileSpec(
+                name="simulation" if simulation_override else target_profile.name,
+                base_url=None if simulation_override else target_profile.base_url,
+                environment="SIM" if simulation_override else target_profile.environment,
+                auth_mode=AUTH_MODE_SIM if simulation_override else target_profile.auth_mode,
+                default_study=target_profile.default_study,
+                simulation=simulation_override,
+                env_file=target_profile.env_file,
+                api_key_env=target_profile.api_key_env,
+                security_key_env=target_profile.security_key_env,
+                oidc_token_env=target_profile.oidc_token_env,
+            )
+
+        self.rebind_sdk(
+            new_sdk,
+            profile=effective_profile,
+            preserve_state=preserve_state,
+            owns_sdk=True,
+        )
+
+    def _handle_profile_switch_action(self, action: ProfileSwitchAction | None) -> None:
+        """Dispatch the confirmed action returned by ``ProfileSwitcherModal``."""
+        if action is None:
+            return
+        if action.kind == "reload_credentials":
+            self.action_reload_credentials()
+            return
+        if action.kind == "toggle_simulation":
+            self.action_toggle_simulation()
+            return
+        if action.kind == "switch_profile" and action.profile_name:
+            profiles = {spec.name: spec for spec in self._collect_switcher_profiles()}
+            target = profiles.get(action.profile_name)
+            if target is None:
+                self.notify(
+                    f"Profile '{action.profile_name}' not found.",
+                    severity="error",
+                    markup=False,
+                )
+                return
+            self._apply_profile_switch(target, preserve_state=False)
+
+    def action_open_profile_switcher(self) -> None:
+        """Open the profile/environment switcher and credential reload modal (``p``)."""
+        current_screen: object = self.screen
+        if isinstance(current_screen, ProfileSwitcherModal):
+            current_screen.dismiss(None)
+            return
+        profiles = self._collect_switcher_profiles()
+        is_sim, _ = _resolve_sdk_endpoint(self.sdk)
+        modal = ProfileSwitcherModal(
+            profiles,
+            active_profile_name=self.active_profile_name,
+            active_tier=self._active_environment_tier(),
+            simulation_active=is_sim,
+        )
+        if self.high_contrast_enabled:
+            modal.add_class("high-contrast")
+        self.push_screen(modal, self._handle_profile_switch_action)
+
+    def action_reload_credentials(self) -> None:
+        """Re-read credentials for the active profile and rebind SDK without losing jobs/logs."""
+        is_sim, _ = _resolve_sdk_endpoint(self.sdk)
+        self._apply_profile_switch(
+            self.active_profile,
+            preserve_state=True,
+            simulation_override=is_sim,
+        )
+
+    def action_toggle_simulation(self) -> None:
+        """Toggle between offline Simulation mode and the active live profile in place."""
+        is_sim, _ = _resolve_sdk_endpoint(self.sdk)
+        if not is_sim:
+            self._last_live_profile = self.active_profile
+            sim_profile = ProfileSpec(
+                name="simulation",
+                environment="SIM",
+                auth_mode=AUTH_MODE_SIM,
+                simulation=True,
+            )
+            self._apply_profile_switch(sim_profile, preserve_state=False, simulation_override=True)
+            return
+
+        target_live = self._last_live_profile or ProfileSpec(
+            name=DEFAULT_PROFILE_NAME,
+            simulation=False,
+        )
+        if target_live.resolved_tier == "PROD":
+            # Require explicit confirmation when toggling back into a PROD target
+            modal = ProfileSwitcherModal(
+                self._collect_switcher_profiles(),
+                active_profile_name=self.active_profile_name,
+                active_tier=self._active_environment_tier(),
+                simulation_active=True,
+            )
+            if self.high_contrast_enabled:
+                modal.add_class("high-contrast")
+            self.push_screen(modal, self._handle_profile_switch_action)
+            modal.call_after_refresh(modal.prompt_prod_confirmation, target_live)
+            return
+
+        self._apply_profile_switch(target_live, preserve_state=False, simulation_override=False)
 
     def _get_dashboard(self) -> DashboardScreen | None:
         """Return the active DashboardScreen instance from the screen stack."""
@@ -4750,6 +5587,12 @@ def run_tui(
     study_key: str | None = None,
     batch_ids: Sequence[str] | None = None,
     mask_phi: bool = True,
+    profile: ProfileSpec | None = None,
+    profile_name: str | None = None,
+    available_profiles: Sequence[ProfileSpec] | None = None,
+    credential_source: CredentialSource | None = None,
+    session_store: SessionStateStore | None = None,
+    owns_sdk: bool = False,
 ) -> None:
     """Run the TUI application.
 
@@ -4760,17 +5603,30 @@ def run_tui(
         study_key: Optional initial study key to select on launch.
         batch_ids: Optional initial batch IDs to track in the Jobs tab.
         mask_phi: When True, mask default and Study-configured PHI across dashboard panes.
+        profile: Optional active ``ProfileSpec`` metadata for the bound SDK.
+        profile_name: Optional active profile name override.
+        available_profiles: Optional configured profiles for in-session switching.
+        credential_source: Optional ``CredentialSource`` for credential reload.
+        session_store: Optional ``SessionStateStore``; defaults to user-local session store.
+        owns_sdk: When True, ``ImednetTuiApp`` closes the SDK on rebind and exit.
 
     Raises:
         RuntimeError: If stdin or stdout is not connected to an interactive TTY and force is False.
     """
     if not force and not is_interactive_terminal():
         raise RuntimeError("Interactive terminal required to run the TUI interface.")
+    effective_store = session_store if session_store is not None else SessionStateStore()
     app = ImednetTuiApp(
         sdk,
         high_contrast=high_contrast,
         study_key=study_key,
         batch_ids=batch_ids,
         mask_phi=mask_phi,
+        profile=profile,
+        profile_name=profile_name,
+        available_profiles=available_profiles,
+        credential_source=credential_source,
+        session_store=effective_store,
+        owns_sdk=owns_sdk,
     )
     app.run()

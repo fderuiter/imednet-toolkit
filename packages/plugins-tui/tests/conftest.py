@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 
 @pytest.fixture(autouse=True)
-def reset_high_contrast_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent IMEDNET_HIGH_CONTRAST state leaks across tests."""
+def reset_high_contrast_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Prevent IMEDNET_HIGH_CONTRAST and session/profile state leaks across tests."""
     monkeypatch.delenv("IMEDNET_HIGH_CONTRAST", raising=False)
+    monkeypatch.setenv("IMEDNET_SESSION_FILE", str(tmp_path / "imednet-session.json"))
+    monkeypatch.setenv("IMEDNET_PROFILES_FILE", str(tmp_path / "imednet-profiles.toml"))
 
 
 async def _settle(pilot: Any) -> None:

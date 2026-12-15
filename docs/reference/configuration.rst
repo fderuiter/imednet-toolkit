@@ -87,6 +87,12 @@ Environment Variables
    * - IMEDNET_AUDIT_LAKEHOUSE_DB_PATH
      - Explicit DuckDB file path (or ``:memory:``) used by ``imednet workflows ingest-revisions`` when ``--db-path`` is omitted, bypassing dynamic origin directory scoping.
      - ``~/.imednet/<origin>/audit_lakehouse.duckdb`` (or ``~/.imednet/simulation/audit_lakehouse.duckdb`` in simulation mode)
+   * - IMEDNET_PROFILES_FILE
+     - Optional filesystem path to the opt-in TOML named profile metadata file used by ``imednet tui`` and profile-aware CLI helpers (plaintext secrets are rejected).
+     - ``~/.config/imednet/profiles.toml`` (or ``$XDG_CONFIG_HOME/imednet/profiles.toml``)
+   * - IMEDNET_SESSION_FILE
+     - Optional filesystem path to the owner-only (``0600``) JSON session state file shared between the CLI and ``imednet-tui`` for active profile, per-profile ``Study`` key, and non-PHI batch IDs.
+     - ``~/.local/state/imednet/session.json`` (or ``$XDG_STATE_HOME/imednet/session.json``)
    * - IMEDNET_CLI_OUTPUT_FORMAT
      - Default output format (``table``, ``json``, or ``csv``) for ``imednet`` CLI commands when ``--format`` is omitted.
      - ``table``

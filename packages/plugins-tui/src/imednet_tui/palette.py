@@ -396,8 +396,40 @@ class ImednetSearchProvider(Provider):
     def _noop(self) -> None:
         """No-op command callback for informational notices."""
 
+    def _profile_commands(self) -> tuple[tuple[str, str, Callable[[], Any]], ...]:
+        """Return profile/environment management commands exposed by the parent app."""
+        commands: list[tuple[str, str, Callable[[], Any]]] = []
+        open_switcher = getattr(self.app, "action_open_profile_switcher", None)
+        if callable(open_switcher):
+            commands.append(
+                (
+                    "Switch Profile / Environment (p)",
+                    "Open profile switcher modal to change environments or confirm PROD switch",
+                    open_switcher,
+                )
+            )
+        toggle_sim = getattr(self.app, "action_toggle_simulation", None)
+        if callable(toggle_sim):
+            commands.append(
+                (
+                    "Toggle Simulation Mode",
+                    "Switch between Simulation mode and the active live profile in place",
+                    toggle_sim,
+                )
+            )
+        reload_creds = getattr(self.app, "action_reload_credentials", None)
+        if callable(reload_creds):
+            commands.append(
+                (
+                    "Reload Credentials",
+                    "Re-read credentials from CredentialSource, environment, or .env and rebind SDK",
+                    reload_creds,
+                )
+            )
+        return tuple(commands)
+
     async def discover(self) -> Hits:
-        """Yield quick-jump hints and scope prefixes when the palette opens empty."""
+        """Yield quick-jump hints, profile commands, and scope prefixes when the palette opens empty."""
         dashboard = self._dashboard()
         if dashboard is None:
             return
@@ -413,6 +445,12 @@ class ImednetSearchProvider(Provider):
                 help=f"Scoped to {label}. Prefix with another scope to search elsewhere.",
             )
         else:
+            for title, help_text, callback in self._profile_commands():
+                yield DiscoveryHit(
+                    Text(title),
+                    callback,
+                    help=help_text,
+                )
             pane_shortcuts: tuple[tuple[int, str, str], ...] = (
                 (1, "Jump to Studies (1)", "Focus Studies pane or type 'study:<query>'"),
                 (2, "Jump to Sites (2)", "Focus Sites pane or type 'site:<query>'"),
@@ -651,6 +689,19 @@ class ImednetSearchProvider(Provider):
                 return
 
         needle = parsed.field_value if parsed.field_value is not None else parsed.term
+        if default_scope is None and parsed.scope is None and needle:
+            cmd_matcher = self.matcher(needle)
+            for title, help_text, callback in self._profile_commands():
+                score = self._score_match(needle, title)
+                if score <= 0:
+                    continue
+                yield Hit(
+                    score,
+                    self._format_hit_display("Command", title, cmd_matcher),
+                    callback,
+                    text=title,
+                    help=help_text,
+                )
         in_memory_hits, seen = self._yield_in_memory_hits(dashboard, target_scopes, needle)
         for hit in in_memory_hits:
             yield hit
@@ -843,6 +894,7 @@ DASHBOARD ACTIONS
   Delete/BS  Untrack selected Job (when Job table is focused)
 
 DISPLAY & APPLICATION
+  p          Open profile / environment switcher and credential reload modal
   ?          Show or close this keyboard shortcuts help modal
   h          Toggle high-contrast accessibility mode
   d          Toggle dark / light theme (disabled in high-contrast mode)

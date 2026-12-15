@@ -435,3 +435,112 @@ def test_tui_cli_mask_phi_and_no_mask_phi_flags(monkeypatch):
         mock_run_tui.reset_mock()
         cli_mod.app(["tui", "--no-mask-phi"])
         mock_run_tui.assert_called_once_with(mock_sdk, force=False, mask_phi=False)
+
+
+def test_tui_profile_flag_resolves_profile_and_study_precedence(
+    tmp_path,
+    monkeypatch,
+):
+    """Verify --profile resolves profiles.toml, builds profile SDK, and respects study precedence."""
+    from imednet.spi.cli import PROFILES_FILE_ENV, SESSION_FILE_ENV, SessionStateStore
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    profiles_path = tmp_path / "profiles.toml"
+    profiles_path.write_text(
+        """
+[profiles.uat]
+base_url = "https://uat.imednetapi.com"
+environment = "UAT"
+auth_mode = "oidc"
+default_study = "STUDY-PROFILE-DEFAULT"
+simulation = true
+""",
+        encoding="utf-8",
+    )
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(profiles_path))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+    parser = get_parser()
+
+    # 1. Uses profile.default_study when no session state or --study provided
+    args = parser.parse_args(["tui", "--profile", "uat"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch("imednet_tui.app.run_tui") as mock_run_tui,
+        patch("imednet_tui.cli.build_profile_sdk") as mock_build_sdk,
+    ):
+        mock_sdk = MagicMock()
+        mock_build_sdk.return_value = mock_sdk
+        args.func(args)
+        mock_build_sdk.assert_called_once()
+        assert mock_run_tui.call_args.kwargs["profile_name"] == "uat"
+        assert mock_run_tui.call_args.kwargs["study_key"] == "STUDY-PROFILE-DEFAULT"
+
+    # 2. Persisted session study overrides profile.default_study
+    SessionStateStore(session_path).record_active_study("uat", "STUDY-PERSISTED")
+    args2 = parser.parse_args(["tui", "--profile", "uat"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch("imednet_tui.app.run_tui") as mock_run_tui,
+        patch("imednet_tui.cli.build_profile_sdk") as mock_build_sdk,
+    ):
+        mock_build_sdk.return_value = MagicMock()
+        args2.func(args2)
+        assert mock_run_tui.call_args.kwargs["study_key"] == "STUDY-PERSISTED"
+
+    # 3. Explicit --study overrides persisted session study
+    args3 = parser.parse_args(["tui", "--profile", "uat", "--study", "STUDY-EXPLICIT"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch("imednet_tui.app.run_tui") as mock_run_tui,
+        patch("imednet_tui.cli.build_profile_sdk") as mock_build_sdk,
+    ):
+        mock_build_sdk.return_value = MagicMock()
+        args3.func(args3)
+        assert mock_run_tui.call_args.kwargs["study_key"] == "STUDY-EXPLICIT"
+
+
+def test_tui_unknown_profile_exits_with_code_one(tmp_path, monkeypatch, capsys):
+    """Unknown --profile exits with code 1 and prints a clear error."""
+    from imednet.spi.cli import PROFILES_FILE_ENV
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing.toml"))
+
+    parser = get_parser()
+    args = parser.parse_args(["tui", "--profile", "nonexistent"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        args.func(args)
+    assert exc_info.value.code == 1
+    _, err = capsys.readouterr()
+    assert "Profile 'nonexistent' not found" in err

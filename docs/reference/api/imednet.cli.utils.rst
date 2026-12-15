@@ -65,6 +65,14 @@ imednet.cli.utils.output module
    :members:
    :show-inheritance:
 
+imednet.cli.utils.profiles module
+---------------------------------
+
+.. automodule:: imednet.cli.utils.profiles
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.cli.utils.terminal module
 ---------------------------------
 
