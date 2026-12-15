@@ -7509,6 +7509,42 @@ async def async_export_to_json(
     await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
 
 
+def _dispose_sql_engine(engine: Any) -> None:
+    """Dispose a SQLAlchemy engine unless it is ``None``, a mock, or in-memory."""
+    if engine is None or isinstance(engine, NonCallableMock):
+        return
+    db_name = getattr(getattr(engine, "url", None), "database", None)
+    if db_name in (None, ":memory:"):
+        return
+    dispose = getattr(engine, "dispose", None)
+    if callable(dispose):
+        dispose()
+
+
+@contextlib.contextmanager
+def _managed_sql_engine(conn_str: str) -> Iterator[Any]:
+    """Create a local SQLAlchemy engine and dispose of it on exit."""
+    from sqlalchemy import create_engine
+
+    engine = create_engine(conn_str)
+    try:
+        yield engine
+    finally:
+        _dispose_sql_engine(engine)
+
+
+@contextlib.asynccontextmanager
+async def _async_managed_sql_engine(conn_str: str) -> AsyncIterator[Any]:
+    """Asynchronously create a local SQLAlchemy engine and dispose of it on exit."""
+    from sqlalchemy import create_engine
+
+    engine = await maybe_to_thread(create_engine, conn_str)
+    try:
+        yield engine
+    finally:
+        await maybe_to_thread(_dispose_sql_engine, engine)
+
+
 @require_sync_sdk
 def export_to_sql(
     sdk: ImednetSDK,
@@ -7544,8 +7580,6 @@ def export_to_sql(
         When ``True`` (default), sensitive Subject PHI values are replaced with
         ``***MASKED***``.
     """
-    from sqlalchemy import create_engine
-
     manifest_path = kwargs.pop("manifest_path", manifest_path)
     if if_exists is not None:
         kwargs["if_exists"] = if_exists
@@ -7561,9 +7595,9 @@ def export_to_sql(
         mask_phi=mask_phi,
     )
 
-    engine = create_engine(conn_str)
-    sink = TabularSQLSink(table, engine, config)
-    _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}")
+    with _managed_sql_engine(conn_str) as engine:
+        sink = TabularSQLSink(table, engine, config)
+        _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}")
 
 
 @require_async_sdk
@@ -7583,8 +7617,6 @@ async def async_export_to_sql(
     **kwargs: Any,
 ) -> None:
     """Asynchronously export study records to a SQL table via native streaming."""
-    from sqlalchemy import create_engine
-
     manifest_path = kwargs.pop("manifest_path", manifest_path)
     if if_exists is not None:
         kwargs["if_exists"] = if_exists
@@ -7599,11 +7631,11 @@ async def async_export_to_sql(
         default_quality_gate=quality_gate_enabled,
         mask_phi=mask_phi,
     )
-    engine = await maybe_to_thread(create_engine, conn_str)
-    sink = TabularSQLSink(table, engine, config)
-    await _async_tabular_export(
-        sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}"
-    )
+    async with _async_managed_sql_engine(conn_str) as engine:
+        sink = TabularSQLSink(table, engine, config)
+        await _async_tabular_export(
+            sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}"
+        )
 
 
 @require_sync_sdk
@@ -9731,8 +9763,6 @@ def export_to_sql_by_form(
     **kwargs: Any,
 ) -> None:
     """Export Study Records to separate SQL tables for each Form."""
-    from sqlalchemy import create_engine
-
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
     config = _build_tabular_sink_config(
@@ -9750,81 +9780,222 @@ def export_to_sql_by_form(
     )
 
     state = _prepare_form_export_state(sdk, study_key, config)
-    engine = create_engine(conn_str)
+    with _managed_sql_engine(conn_str) as engine:
+        contexts, all_variables = _build_form_export_contexts(
+            sdk,
+            study_key,
+            state.mapper,
+            use_labels_as_columns=config.use_labels_as_columns,
+            variable_whitelist=config.variable_whitelist,
+            form_whitelist=config.form_whitelist,
+            mask_phi=config.mask_phi,
+            pipeline=state.pipeline,
+            stream_prefix="sql",
+            custom_stream_prefix=config.stream_name,
+            as_sdtm=config.as_sdtm,
+            sdtm_domain=config.sdtm_domain,
+            naming_convention=config.naming_convention,
+            preserve_record_id=should_preserve_sdtm_record_id(config),
+        )
 
-    contexts, all_variables = _build_form_export_contexts(
-        sdk,
+        if state.use_mock_fetch:
+            for ctx in contexts:
+                df = _build_mock_form_df(
+                    study_key,
+                    ctx,
+                    state,
+                    config,
+                    use_labels_as_columns=config.use_labels_as_columns,
+                    coerce_columns_to_str=False,
+                )
+                form_table = ctx.form_key
+
+                def _write_form_sql(
+                    target_df: pd.DataFrame = df,
+                    target_table: str = form_table,
+                ) -> int:
+                    _to_sql_with_chunking(
+                        target_df,
+                        target_table,
+                        engine,
+                        if_exists=resolved_if_exists,
+                        **config.pandas_kwargs,
+                    )
+                    return len(target_df) if hasattr(target_df, "__len__") else 1
+
+                with _TabularCallableSink(
+                    config, "export_sql_by_form", _write_form_sql
+                ) as legacy_sink:
+                    legacy_sink.write_batch([1], batch_id=f"{study_key}/{form_table}/0")
+            return
+
+        is_incremental = _is_incremental_config(config)
+
+        with contextlib.ExitStack() as sink_stack:
+            for ctx in contexts:
+                form_pandas_kwargs = dict(config.pandas_kwargs)
+                if if_exists is not None and not is_incremental:
+                    form_pandas_kwargs["if_exists"] = if_exists
+                form_config = _make_form_sink_config(
+                    study_key,
+                    config,
+                    ctx,
+                    use_labels_as_columns=config.use_labels_as_columns,
+                    pandas_kwargs=form_pandas_kwargs,
+                )
+                inner_sql_sink = TabularSQLSink(ctx.form_key, engine, form_config)
+                inner_sql_sink.set_contract_types(ctx.contract_types)
+                _enter_form_transform_sink(
+                    sink_stack,
+                    ctx,
+                    inner_sql_sink,
+                    form_config,
+                    state,
+                    study_key=study_key,
+                    study_variable_whitelist=config.variable_whitelist,
+                )
+
+            on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
+
+            def _finalize_and_flush_sql_sinks() -> None:
+                for ctx in contexts:
+                    if ctx.sink is not None:
+                        ctx.sink.flush_pending_sdtm()
+                if (
+                    not is_incremental
+                    and config.idempotent
+                    and resolved_if_exists != "fail"
+                    and not isinstance(engine, NonCallableMock)
+                ):
+                    for ctx in contexts:
+                        if not ctx.wrote_any and not (
+                            config.as_sdtm and getattr(ctx.sink, "_dm_flush_batch_counter", 0) > 0
+                        ):
+                            empty_df = _build_empty_contract_df(ctx.contract_types)
+                            sql_sink = cast(TabularSQLSink, ctx.sink._inner)
+
+                            def _write_empty(
+                                target_df: pd.DataFrame = empty_df,
+                                target_table: str = ctx.form_key,
+                                target_kwargs: Mapping[str, Any] = sql_sink._cfg.pandas_kwargs,
+                            ) -> int:
+                                _to_sql_with_chunking(
+                                    target_df,
+                                    target_table,
+                                    engine,
+                                    if_exists=resolved_if_exists,
+                                    **target_kwargs,
+                                )
+                                return 0
+
+                            sql_sink._execute_with_retry(
+                                "export_sql_empty",
+                                f"{study_key}/{ctx.form_key}/empty",
+                                _write_empty,
+                            )
+                sink_stack.close()
+
+            _stream_records_across_forms(
+                sdk,
+                study_key,
+                config,
+                contexts,
+                all_variables,
+                on_active_batch=on_active_batch,
+                on_voided_batch=on_voided_batch,
+                on_before_checkpoints=_finalize_and_flush_sql_sinks,
+            )
+
+
+@require_async_sdk
+async def async_export_to_sql_by_form(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    conn_str: str,
+    if_exists: Literal["fail", "replace", "append", "delete_rows"] | None = None,
+    *,
+    use_labels_as_columns: bool = False,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+    quality_gate_enabled: bool = False,
+    mask_phi: bool = True,
+    **kwargs: Any,
+) -> None:
+    """Asynchronously export study records to separate SQL tables for each form."""
+    manifest_path = kwargs.pop("manifest_path", None)
+    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
+    config = _build_tabular_sink_config(
         study_key,
-        state.mapper,
-        use_labels_as_columns=config.use_labels_as_columns,
-        variable_whitelist=config.variable_whitelist,
-        form_whitelist=config.form_whitelist,
-        mask_phi=config.mask_phi,
-        pipeline=state.pipeline,
-        stream_prefix="sql",
-        custom_stream_prefix=config.stream_name,
-        as_sdtm=config.as_sdtm,
-        sdtm_domain=config.sdtm_domain,
-        naming_convention=config.naming_convention,
-        preserve_record_id=should_preserve_sdtm_record_id(config),
+        kwargs,
+        use_labels_as_columns=use_labels_as_columns,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+        manifest_path=manifest_path,
+        default_quality_gate=quality_gate_enabled,
+        mask_phi=mask_phi,
+    )
+    resolved_if_exists: Literal["fail", "replace", "append", "delete_rows"] = (
+        if_exists if if_exists is not None else ("replace" if config.idempotent else "append")
     )
 
-    if state.use_mock_fetch:
-        for ctx in contexts:
-            df = _build_mock_form_df(
-                study_key,
-                ctx,
-                state,
-                config,
-                use_labels_as_columns=config.use_labels_as_columns,
-                coerce_columns_to_str=False,
-            )
-            form_table = ctx.form_key
+    state = _prepare_form_export_state(sdk, study_key, config)
+    async with _async_managed_sql_engine(conn_str) as engine:
+        contexts, all_variables = await _async_build_form_export_contexts(
+            sdk,
+            study_key,
+            state.mapper,
+            use_labels_as_columns=config.use_labels_as_columns,
+            variable_whitelist=config.variable_whitelist,
+            form_whitelist=config.form_whitelist,
+            mask_phi=config.mask_phi,
+            pipeline=state.pipeline,
+            stream_prefix="sql",
+            custom_stream_prefix=config.stream_name,
+            as_sdtm=config.as_sdtm,
+            sdtm_domain=config.sdtm_domain,
+            naming_convention=config.naming_convention,
+            preserve_record_id=should_preserve_sdtm_record_id(config),
+        )
 
-            def _write_form_sql(
-                target_df: pd.DataFrame = df,
-                target_table: str = form_table,
-            ) -> int:
-                _to_sql_with_chunking(
-                    target_df,
-                    target_table,
-                    engine,
-                    if_exists=resolved_if_exists,
-                    **config.pandas_kwargs,
+        is_incremental = _is_incremental_config(config)
+        sink_stack = contextlib.ExitStack()
+        running_loop = asyncio.get_running_loop()
+
+        def _setup_sql_sinks() -> None:
+            for ctx in contexts:
+                form_pandas_kwargs = dict(config.pandas_kwargs)
+                if if_exists is not None and not is_incremental:
+                    form_pandas_kwargs["if_exists"] = if_exists
+                form_config = _make_form_sink_config(
+                    study_key,
+                    config,
+                    ctx,
+                    use_labels_as_columns=config.use_labels_as_columns,
+                    pandas_kwargs=form_pandas_kwargs,
                 )
-                return len(target_df) if hasattr(target_df, "__len__") else 1
-
-            with _TabularCallableSink(config, "export_sql_by_form", _write_form_sql) as legacy_sink:
-                legacy_sink.write_batch([1], batch_id=f"{study_key}/{form_table}/0")
-        return
-
-    is_incremental = _is_incremental_config(config)
-
-    with contextlib.ExitStack() as sink_stack:
-        for ctx in contexts:
-            form_pandas_kwargs = dict(config.pandas_kwargs)
-            if if_exists is not None and not is_incremental:
-                form_pandas_kwargs["if_exists"] = if_exists
-            form_config = _make_form_sink_config(
-                study_key,
-                config,
-                ctx,
-                use_labels_as_columns=config.use_labels_as_columns,
-                pandas_kwargs=form_pandas_kwargs,
-            )
-            inner_sql_sink = TabularSQLSink(ctx.form_key, engine, form_config)
-            inner_sql_sink.set_contract_types(ctx.contract_types)
-            _enter_form_transform_sink(
-                sink_stack,
-                ctx,
-                inner_sql_sink,
-                form_config,
-                state,
-                study_key=study_key,
-                study_variable_whitelist=config.variable_whitelist,
-            )
-
-        on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
+                inner_sql_sink = TabularSQLSink(ctx.form_key, engine, form_config)
+                inner_sql_sink.set_contract_types(ctx.contract_types)
+                refresh_fn = _make_async_form_refresh_callback(
+                    sdk,
+                    study_key,
+                    ctx,
+                    inner_sql_sink,
+                    form_config,
+                    state,
+                    study_variable_whitelist=config.variable_whitelist,
+                    running_loop=running_loop,
+                )
+                _enter_form_transform_sink(
+                    sink_stack,
+                    ctx,
+                    inner_sql_sink,
+                    form_config,
+                    state,
+                    study_key=study_key,
+                    study_variable_whitelist=config.variable_whitelist,
+                    allow_sync_refresh=False,
+                    refresh_variables_fn=refresh_fn,
+                )
 
         def _finalize_and_flush_sql_sinks() -> None:
             for ctx in contexts:
@@ -9864,165 +10035,23 @@ def export_to_sql_by_form(
                         )
             sink_stack.close()
 
-        _stream_records_across_forms(
-            sdk,
-            study_key,
-            config,
-            contexts,
-            all_variables,
-            on_active_batch=on_active_batch,
-            on_voided_batch=on_voided_batch,
-            on_before_checkpoints=_finalize_and_flush_sql_sinks,
-        )
-
-
-@require_async_sdk
-async def async_export_to_sql_by_form(
-    sdk: AsyncImednetSDK | AsyncImednetFacade,
-    study_key: str,
-    conn_str: str,
-    if_exists: Literal["fail", "replace", "append", "delete_rows"] | None = None,
-    *,
-    use_labels_as_columns: bool = False,
-    variable_whitelist: list[str] | None = None,
-    form_whitelist: list[int] | None = None,
-    quality_gate_enabled: bool = False,
-    mask_phi: bool = True,
-    **kwargs: Any,
-) -> None:
-    """Asynchronously export study records to separate SQL tables for each form."""
-    from sqlalchemy import create_engine
-
-    manifest_path = kwargs.pop("manifest_path", None)
-    kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
-    config = _build_tabular_sink_config(
-        study_key,
-        kwargs,
-        use_labels_as_columns=use_labels_as_columns,
-        variable_whitelist=variable_whitelist,
-        form_whitelist=form_whitelist,
-        manifest_path=manifest_path,
-        default_quality_gate=quality_gate_enabled,
-        mask_phi=mask_phi,
-    )
-    resolved_if_exists: Literal["fail", "replace", "append", "delete_rows"] = (
-        if_exists if if_exists is not None else ("replace" if config.idempotent else "append")
-    )
-
-    state = _prepare_form_export_state(sdk, study_key, config)
-    engine = await maybe_to_thread(create_engine, conn_str)
-    contexts, all_variables = await _async_build_form_export_contexts(
-        sdk,
-        study_key,
-        state.mapper,
-        use_labels_as_columns=config.use_labels_as_columns,
-        variable_whitelist=config.variable_whitelist,
-        form_whitelist=config.form_whitelist,
-        mask_phi=config.mask_phi,
-        pipeline=state.pipeline,
-        stream_prefix="sql",
-        custom_stream_prefix=config.stream_name,
-        as_sdtm=config.as_sdtm,
-        sdtm_domain=config.sdtm_domain,
-        naming_convention=config.naming_convention,
-        preserve_record_id=should_preserve_sdtm_record_id(config),
-    )
-
-    is_incremental = _is_incremental_config(config)
-    sink_stack = contextlib.ExitStack()
-    running_loop = asyncio.get_running_loop()
-
-    def _setup_sql_sinks() -> None:
-        for ctx in contexts:
-            form_pandas_kwargs = dict(config.pandas_kwargs)
-            if if_exists is not None and not is_incremental:
-                form_pandas_kwargs["if_exists"] = if_exists
-            form_config = _make_form_sink_config(
-                study_key,
-                config,
-                ctx,
-                use_labels_as_columns=config.use_labels_as_columns,
-                pandas_kwargs=form_pandas_kwargs,
-            )
-            inner_sql_sink = TabularSQLSink(ctx.form_key, engine, form_config)
-            inner_sql_sink.set_contract_types(ctx.contract_types)
-            refresh_fn = _make_async_form_refresh_callback(
+        try:
+            if contexts and not config.as_sdtm:
+                await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
+            await maybe_to_thread(_setup_sql_sinks)
+            on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
+            await _async_stream_records_across_forms(
                 sdk,
                 study_key,
-                ctx,
-                inner_sql_sink,
-                form_config,
-                state,
-                study_variable_whitelist=config.variable_whitelist,
-                running_loop=running_loop,
+                config,
+                contexts,
+                all_variables,
+                on_active_batch=on_active_batch,
+                on_voided_batch=on_voided_batch,
+                on_before_checkpoints=_finalize_and_flush_sql_sinks,
             )
-            _enter_form_transform_sink(
-                sink_stack,
-                ctx,
-                inner_sql_sink,
-                form_config,
-                state,
-                study_key=study_key,
-                study_variable_whitelist=config.variable_whitelist,
-                allow_sync_refresh=False,
-                refresh_variables_fn=refresh_fn,
-            )
-
-    def _finalize_and_flush_sql_sinks() -> None:
-        for ctx in contexts:
-            if ctx.sink is not None:
-                ctx.sink.flush_pending_sdtm()
-        if (
-            not is_incremental
-            and config.idempotent
-            and resolved_if_exists != "fail"
-            and not isinstance(engine, NonCallableMock)
-        ):
-            for ctx in contexts:
-                if not ctx.wrote_any and not (
-                    config.as_sdtm and getattr(ctx.sink, "_dm_flush_batch_counter", 0) > 0
-                ):
-                    empty_df = _build_empty_contract_df(ctx.contract_types)
-                    sql_sink = cast(TabularSQLSink, ctx.sink._inner)
-
-                    def _write_empty(
-                        target_df: pd.DataFrame = empty_df,
-                        target_table: str = ctx.form_key,
-                        target_kwargs: Mapping[str, Any] = sql_sink._cfg.pandas_kwargs,
-                    ) -> int:
-                        _to_sql_with_chunking(
-                            target_df,
-                            target_table,
-                            engine,
-                            if_exists=resolved_if_exists,
-                            **target_kwargs,
-                        )
-                        return 0
-
-                    sql_sink._execute_with_retry(
-                        "export_sql_empty",
-                        f"{study_key}/{ctx.form_key}/empty",
-                        _write_empty,
-                    )
-        sink_stack.close()
-
-    try:
-        if contexts and not config.as_sdtm:
-            await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
-        await maybe_to_thread(_setup_sql_sinks)
-        on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
-        await _async_stream_records_across_forms(
-            sdk,
-            study_key,
-            config,
-            contexts,
-            all_variables,
-            on_active_batch=on_active_batch,
-            on_voided_batch=on_voided_batch,
-            on_before_checkpoints=_finalize_and_flush_sql_sinks,
-        )
-    finally:
-        await maybe_to_thread(sink_stack.close)
+        finally:
+            await maybe_to_thread(sink_stack.close)
 
 
 def _resolve_long_sql_column_names(
@@ -10159,10 +10188,12 @@ class _LongSQLSink(ExportSink):
         variable_whitelist: list[str] | None = None,
         form_whitelist: list[int] | None = None,
         variable_label_index: VariableLabelIndex | None = None,
+        dispose_engine_on_close: bool = True,
     ) -> None:
         super().__init__(config)
         self.table = table
         self.engine = engine
+        self._dispose_engine_on_close = dispose_engine_on_close
         self._cfg = config
         self._chunk_size = max(1, chunk_size)
         self._pipeline = pipeline
@@ -10296,13 +10327,8 @@ class _LongSQLSink(ExportSink):
 
     def close(self) -> None:
         """Close the sink and dispose any non-in-memory SQLAlchemy engine."""
-        db_name = getattr(getattr(self.engine, "url", None), "database", None)
-        if (
-            not isinstance(self.engine, NonCallableMock)
-            and db_name not in (None, ":memory:")
-            and callable(getattr(self.engine, "dispose", None))
-        ):
-            self.engine.dispose()
+        if self._dispose_engine_on_close:
+            _dispose_sql_engine(self.engine)
 
 
 @require_sync_sdk
@@ -10334,7 +10360,6 @@ def export_to_long_sql(
             "pandas is required for export_to_long_sql. Install with "
             "\"pip install 'imednet[export]'\"."
         )
-    from sqlalchemy import create_engine
 
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -10347,29 +10372,28 @@ def export_to_long_sql(
         default_quality_gate=quality_gate_enabled,
         mask_phi=mask_phi,
     )
-    engine = create_engine(conn_str)
-    with sdk_governance_context(sdk):
-        mapper = _create_record_mapper(sdk, mask_phi=config.mask_phi)
-        pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
-        _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
-        phi_keys = resolve_sink_phi_keys(
-            study_key,
-            config=config,
-            phi_keys=getattr(pipeline, "phi_keys", None),
-        )
-        variable_label_index: VariableLabelIndex | None = None
-        if config.mask_phi and not config.as_sdtm:
-            variable_label_index = _resolve_explicit_variable_label_index(config)
-            if variable_label_index is None:
-                variable_label_index = _try_build_sdtm_variable_label_index(
-                    sdk,
-                    study_key,
-                    (),
-                    form_whitelist=config.form_whitelist,
-                )
+    with _managed_sql_engine(conn_str) as engine:
+        with sdk_governance_context(sdk):
+            mapper = _create_record_mapper(sdk, mask_phi=config.mask_phi)
+            pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
+            _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
+            phi_keys = resolve_sink_phi_keys(
+                study_key,
+                config=config,
+                phi_keys=getattr(pipeline, "phi_keys", None),
+            )
+            variable_label_index: VariableLabelIndex | None = None
+            if config.mask_phi and not config.as_sdtm:
+                variable_label_index = _resolve_explicit_variable_label_index(config)
+                if variable_label_index is None:
+                    variable_label_index = _try_build_sdtm_variable_label_index(
+                        sdk,
+                        study_key,
+                        (),
+                        form_whitelist=config.form_whitelist,
+                    )
 
-    if _uses_mock_fetch_records(mapper) and not _config_has_streaming_options(config):
-        try:
+        if _uses_mock_fetch_records(mapper) and not _config_has_streaming_options(config):
             legacy_records = (
                 rec
                 for rec in mapper._fetch_records(study_key)
@@ -10409,60 +10433,56 @@ def export_to_long_sql(
                     )
                 )
                 empty_df.to_sql(table_name, engine, if_exists="replace", index=False)
-        finally:
-            db_name = getattr(getattr(engine, "url", None), "database", None)
-            if (
-                not isinstance(engine, NonCallableMock)
-                and db_name not in (None, ":memory:")
-                and callable(getattr(engine, "dispose", None))
-            ):
-                engine.dispose()
-        return
+            return
 
-    if config.as_sdtm:
-        sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
-        _tabular_export(
+        if config.as_sdtm:
+            sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
+            _tabular_export(
+                sdk,
+                study_key,
+                sdtm_sql_sink,
+                config,
+                sanitize=False,
+                stream_name=f"long_sql_{table_name}",
+            )
+            return
+
+        if (
+            variable_label_index is not None
+            and _resolve_explicit_variable_label_index(config) is None
+        ):
+            config = replace(
+                config,
+                extra={
+                    **(config.extra if isinstance(config.extra, Mapping) else {}),
+                    "variable_label_index": variable_label_index,
+                },
+            )
+
+        records_source = _make_mapper_records_source(sdk, study_key, mapper, config)
+
+        long_sink = _LongSQLSink(
+            table_name,
+            engine,
+            config,
+            chunk_size=chunk_size,
+            pipeline=pipeline,
+            variable_whitelist=config.variable_whitelist,
+            form_whitelist=config.form_whitelist,
+            variable_label_index=variable_label_index,
+            dispose_engine_on_close=False,
+        )
+        run_streaming_export(
             sdk,
             study_key,
-            sdtm_sql_sink,
+            long_sink,
             config,
-            sanitize=False,
             stream_name=f"long_sql_{table_name}",
+            batch_id_prefix=f"{study_key}/long_sql/{table_name}",
+            records_source=records_source,
+            quality_gate_fn=apply_quality_gate,
+            iter_batches_fn=iter_batches,
         )
-        return
-
-    if variable_label_index is not None and _resolve_explicit_variable_label_index(config) is None:
-        config = replace(
-            config,
-            extra={
-                **(config.extra if isinstance(config.extra, Mapping) else {}),
-                "variable_label_index": variable_label_index,
-            },
-        )
-
-    records_source = _make_mapper_records_source(sdk, study_key, mapper, config)
-
-    long_sink = _LongSQLSink(
-        table_name,
-        engine,
-        config,
-        chunk_size=chunk_size,
-        pipeline=pipeline,
-        variable_whitelist=config.variable_whitelist,
-        form_whitelist=config.form_whitelist,
-        variable_label_index=variable_label_index,
-    )
-    run_streaming_export(
-        sdk,
-        study_key,
-        long_sink,
-        config,
-        stream_name=f"long_sql_{table_name}",
-        batch_id_prefix=f"{study_key}/long_sql/{table_name}",
-        records_source=records_source,
-        quality_gate_fn=apply_quality_gate,
-        iter_batches_fn=iter_batches,
-    )
 
 
 @require_async_sdk
@@ -10485,7 +10505,6 @@ async def async_export_to_long_sql(
             "pandas is required for export_to_long_sql. Install with "
             "\"pip install 'imednet[export]'\"."
         )
-    from sqlalchemy import create_engine
 
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -10498,63 +10517,64 @@ async def async_export_to_long_sql(
         default_quality_gate=quality_gate_enabled,
         mask_phi=mask_phi,
     )
-    engine = await maybe_to_thread(create_engine, conn_str)
-    with sdk_governance_context(sdk):
-        pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
+    async with _async_managed_sql_engine(conn_str) as engine:
+        with sdk_governance_context(sdk):
+            pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
 
-    if config.as_sdtm:
-        sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
-        await _async_tabular_export(
-            sdk,
-            study_key,
-            sdtm_sql_sink,
-            config,
-            sanitize=False,
-            stream_name=f"long_sql_{table_name}",
-        )
-        return
-
-    variable_label_index: VariableLabelIndex | None = None
-    if config.mask_phi:
-        variable_label_index = _resolve_explicit_variable_label_index(config)
-        if variable_label_index is None:
-            variable_label_index = await _async_try_build_sdtm_variable_label_index(
+        if config.as_sdtm:
+            sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
+            await _async_tabular_export(
                 sdk,
                 study_key,
-                (),
-                form_whitelist=config.form_whitelist,
+                sdtm_sql_sink,
+                config,
+                sanitize=False,
+                stream_name=f"long_sql_{table_name}",
             )
-            if variable_label_index is not None:
-                config = replace(
-                    config,
-                    extra={
-                        **(config.extra if isinstance(config.extra, Mapping) else {}),
-                        "variable_label_index": variable_label_index,
-                    },
-                )
+            return
 
-    records_source = _make_async_records_source(sdk, study_key, config)
-    long_sink = _LongSQLSink(
-        table_name,
-        engine,
-        config,
-        chunk_size=chunk_size,
-        pipeline=pipeline,
-        variable_whitelist=config.variable_whitelist,
-        form_whitelist=config.form_whitelist,
-        variable_label_index=variable_label_index,
-    )
-    await async_run_streaming_export(
-        sdk,
-        study_key,
-        _SyncExportSinkAdapter(long_sink, offload_to_thread=True),
-        config,
-        stream_name=f"long_sql_{table_name}",
-        batch_id_prefix=f"{study_key}/long_sql/{table_name}",
-        records_source=records_source,
-        quality_gate_fn=async_apply_quality_gate,
-        iter_batches_fn=async_iter_batches,
-    )
+        variable_label_index: VariableLabelIndex | None = None
+        if config.mask_phi:
+            variable_label_index = _resolve_explicit_variable_label_index(config)
+            if variable_label_index is None:
+                variable_label_index = await _async_try_build_sdtm_variable_label_index(
+                    sdk,
+                    study_key,
+                    (),
+                    form_whitelist=config.form_whitelist,
+                )
+                if variable_label_index is not None:
+                    config = replace(
+                        config,
+                        extra={
+                            **(config.extra if isinstance(config.extra, Mapping) else {}),
+                            "variable_label_index": variable_label_index,
+                        },
+                    )
+
+        records_source = _make_async_records_source(sdk, study_key, config)
+        long_sink = _LongSQLSink(
+            table_name,
+            engine,
+            config,
+            chunk_size=chunk_size,
+            pipeline=pipeline,
+            variable_whitelist=config.variable_whitelist,
+            form_whitelist=config.form_whitelist,
+            variable_label_index=variable_label_index,
+            dispose_engine_on_close=False,
+        )
+        await async_run_streaming_export(
+            sdk,
+            study_key,
+            _SyncExportSinkAdapter(long_sink, offload_to_thread=True),
+            config,
+            stream_name=f"long_sql_{table_name}",
+            batch_id_prefix=f"{study_key}/long_sql/{table_name}",
+            records_source=records_source,
+            quality_gate_fn=async_apply_quality_gate,
+            iter_batches_fn=async_iter_batches,
+        )
 
 
 def export_to_hive_parquet(*args: Any, **kwargs: Any) -> None:

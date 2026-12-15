@@ -893,6 +893,17 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     sql_parser.add_argument("--forms", help="Comma-separated list of form IDs to include.")
     _add_streaming_export_args(sql_parser)
 
+    def _is_sqlite_connection(connection_string: str) -> bool:
+        from sqlalchemy import create_engine
+
+        engine = create_engine(connection_string)
+        try:
+            return bool(getattr(getattr(engine, "dialect", None), "name", None) == "sqlite")
+        finally:
+            dispose = getattr(engine, "dispose", None)
+            if callable(dispose):
+                dispose()
+
     @with_sdk
     def export_sql(
         sdk: ImednetSDK,
@@ -909,11 +920,9 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         if importlib.util.find_spec("sqlalchemy") is None:
             print_error("Error: SQLAlchemy is required for SQL export.")
             sys.exit(1)
-        from sqlalchemy import create_engine
 
         from .. import export_to_long_sql, export_to_sql, export_to_sql_by_form
 
-        engine = create_engine(connection_string)
         var_list = [v.strip() for v in vars_.split(",")] if vars_ else None
         form_list = [int(f.strip()) for f in forms.split(",")] if forms else None
         with fetching_status("records for SQL export", study_key):
@@ -925,7 +934,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                     long_kwargs["form_whitelist"] = form_list
                 export_to_long_sql(sdk, study_key, table, connection_string, **long_kwargs)
                 return
-            if not single_table and engine.dialect.name == "sqlite":
+            if not single_table and _is_sqlite_connection(connection_string):
                 export_to_sql_by_form(
                     sdk,
                     study_key,
