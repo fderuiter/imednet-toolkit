@@ -103,6 +103,7 @@ from imednet.spi.sinks import (
     apply_quality_gate,
     async_apply_quality_gate,
     async_commit_sdtm_lineage,
+    async_flush_sdtm_lineage,
     async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_sink_mapper,
@@ -111,6 +112,7 @@ from imednet.spi.sinks import (
     extract_record_form_ref,
     extract_record_id,
     extract_sdtm_composite_key,
+    flush_sdtm_lineage,
     get_or_build_sink_mapper,
     get_or_create_sdtm_lineage_session,
     rehydrate_sdtm_lineage,
@@ -1097,13 +1099,16 @@ class MongoDbExportSink(_MongoDbSinkCoreMixin, ExportSink):
         return reconciled
 
     def close(self) -> None:
-        """Close the underlying PyMongo client."""
-        if self._client is not None:
-            try:
-                self._client.close()
-            finally:
-                self._client = None
-                self._collection = None
+        """Flush buffered SDTM lineage and close the underlying PyMongo client."""
+        try:
+            flush_sdtm_lineage(self)
+        finally:
+            if self._client is not None:
+                try:
+                    self._client.close()
+                finally:
+                    self._client = None
+                    self._collection = None
 
 
 class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
@@ -1277,14 +1282,17 @@ class AsyncMongoDbExportSink(_MongoDbSinkCoreMixin, AsyncExportSink):
         return reconciled
 
     async def close(self) -> None:
-        """Asynchronously close the underlying ``pymongo.AsyncMongoClient``."""
-        if self._client is not None:
-            try:
-                await self._client.close()
-            finally:
-                self._client = None
-                self._collection = None
-                self._connected = False
+        """Asynchronously flush buffered SDTM lineage and close ``pymongo.AsyncMongoClient``."""
+        try:
+            await async_flush_sdtm_lineage(self)
+        finally:
+            if self._client is not None:
+                try:
+                    await self._client.close()
+                finally:
+                    self._client = None
+                    self._collection = None
+                    self._connected = False
 
 
 def _resolve_mongodb_config(

@@ -215,7 +215,12 @@ def test_standalone_sinks_hydrate_once_persist_deltas_and_zero_copy_seq_override
                 assert sink._seq_overrides_ref is first_ref
 
             assert spy_get_lineage.call_count == 1
-            assert spy_record_lineage.call_count == 4
+            assert spy_record_lineage.call_count == 0
+
+        assert spy_record_lineage.call_count == 1
+        # Idempotent second close does not re-persist
+        sink_ctx.close()
+        assert spy_record_lineage.call_count == 1
 
         persisted = provider.get_sdtm_lineage(study_key, stream_name)
         assert persisted["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 8
@@ -411,10 +416,16 @@ def test_async_standalone_sinks_hydrate_once_and_persist_deltas(
             assert await ssink.write_batch([_ae_rec(601, minute=1)], batch_id="b1") == 1
             assert await ssink.write_batch([_ae_rec(602, minute=2)], batch_id="b2") == 1
 
-    with patch.object(provider, "get_sdtm_lineage", wraps=provider.get_sdtm_lineage) as spy_gl:
+    with (
+        patch.object(provider, "get_sdtm_lineage", wraps=provider.get_sdtm_lineage) as spy_gl,
+        patch.object(
+            provider, "record_sdtm_lineage", wraps=provider.record_sdtm_lineage
+        ) as spy_rec,
+    ):
         asyncio.run(_exercise_async_sinks())
 
     assert spy_gl.call_count == 3  # 1 hydration per async sink stream
+    assert spy_rec.call_count == 3  # 1 deferred flush on close per async sink stream
     assert provider.get_sdtm_lineage("S_AMONGO", "amongo")["sdtm_lineage"]["402"]["seq_val"] == 2
     assert provider.get_sdtm_lineage("S_ANEO", "aneo")["sdtm_lineage"]["502"]["seq_val"] == 2
     assert provider.get_sdtm_lineage("S_ASF", "asf")["sdtm_lineage"]["602"]["seq_val"] == 2

@@ -1248,3 +1248,277 @@ def test_dm_stage_and_flush_scales_linearly_at_4000_subjects() -> None:
         elapsed < 2.0
     )  # Well under 1s on typical hardware (~0.2s); generous ceiling avoids CI flakes
     _assert_dm_secondary_indexes_consistent(session)
+
+
+def test_non_transactional_sdtm_exports_defer_lineage_write_to_completion(
+    tmp_path: Path,
+) -> None:
+    """Non-transactional SDTM SQL-by-form and Hive Parquet exports with ledger_path call record_sdtm_lineage once."""
+    from imednet.integrations.export import async_export_to_sql_by_form
+    from imednet.integrations.parquet import async_export_to_hive_parquet
+
+    forms, variables = _make_ae_forms_and_vars()
+    ae_only_forms = [f for f in forms if f.form_key == "F_AE"]
+    ae_only_vars = [v for v in variables if v.form_key == "F_AE"]
+    records = [_ae_record(1000 + i, ae_term=f"AE {i}", minute=i % 60, day=1) for i in range(1, 21)]
+
+    orig_record_sdtm_lineage = FileStateProvider.record_sdtm_lineage
+
+    def _counting_record(counter: list[int]) -> Any:
+        def _wrapped(self: FileStateProvider, *args: Any, **kwargs: Any) -> None:
+            counter.append(1)
+            orig_record_sdtm_lineage(self, *args, **kwargs)
+
+        return _wrapped
+
+    # 1. Sync multi-form SQL export (incremental=False, ledger_path set, batch_size=2 -> 10 batches)
+    sql_ledger = tmp_path / "sync_sql_ledger.json"
+    sync_sql_calls: list[int] = []
+    with patch.object(FileStateProvider, "record_sdtm_lineage", _counting_record(sync_sql_calls)):
+        export_to_sql_by_form(
+            _build_sdk(records, forms=ae_only_forms, variables=ae_only_vars),
+            "S_DEFER_SQL",
+            f"sqlite:///{tmp_path / 'sync_sql.db'}",
+            as_sdtm=True,
+            incremental=False,
+            batch_size=2,
+            mask_phi=False,
+            quality_gate_enabled=False,
+            ledger_path=str(sql_ledger),
+        )
+    assert len(sync_sql_calls) == 1
+    persisted_sql = FileStateProvider(sql_ledger).get_sdtm_lineage("S_DEFER_SQL", "domain:AE")
+    assert len(persisted_sql["sdtm_lineage"]) == 20
+    assert persisted_sql["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 20
+
+    # 2. Async multi-form SQL export (incremental=False, ledger_path set, batch_size=2 -> 10 batches)
+    async_sql_ledger = tmp_path / "async_sql_ledger.json"
+    async_sql_calls: list[int] = []
+    with patch.object(FileStateProvider, "record_sdtm_lineage", _counting_record(async_sql_calls)):
+        asyncio.run(
+            async_export_to_sql_by_form(
+                _build_sdk(records, forms=ae_only_forms, variables=ae_only_vars),
+                "S_DEFER_ASQL",
+                f"sqlite:///{tmp_path / 'async_sql.db'}",
+                as_sdtm=True,
+                incremental=False,
+                batch_size=2,
+                mask_phi=False,
+                quality_gate_enabled=False,
+                ledger_path=str(async_sql_ledger),
+            )
+        )
+    assert len(async_sql_calls) == 1
+    persisted_asql = FileStateProvider(async_sql_ledger).get_sdtm_lineage(
+        "S_DEFER_ASQL", "domain:AE"
+    )
+    assert len(persisted_asql["sdtm_lineage"]) == 20
+    assert persisted_asql["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 20
+
+    # 3. Sync & Async Hive Parquet exports (incremental=False, ledger_path set, batch_size=2)
+    pq_ledger = tmp_path / "sync_pq_ledger.json"
+    sync_pq_calls: list[int] = []
+    with patch.object(FileStateProvider, "record_sdtm_lineage", _counting_record(sync_pq_calls)):
+        export_to_hive_parquet(
+            _build_sdk(records, forms=ae_only_forms, variables=ae_only_vars),
+            "S_DEFER_PQ",
+            str(tmp_path / "sync_pq"),
+            as_sdtm=True,
+            incremental=False,
+            batch_size=2,
+            mask_phi=False,
+            quality_gate_enabled=False,
+            ledger_path=str(pq_ledger),
+        )
+    assert len(sync_pq_calls) == 1
+    persisted_pq = FileStateProvider(pq_ledger).get_sdtm_lineage("S_DEFER_PQ", "hive_parquet_F_AE")
+    assert len(persisted_pq["sdtm_lineage"]) == 20
+    assert persisted_pq["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 20
+
+    async_pq_ledger = tmp_path / "async_pq_ledger.json"
+    async_pq_calls: list[int] = []
+    with patch.object(FileStateProvider, "record_sdtm_lineage", _counting_record(async_pq_calls)):
+        asyncio.run(
+            async_export_to_hive_parquet(
+                _build_sdk(records, forms=ae_only_forms, variables=ae_only_vars),
+                "S_DEFER_APQ",
+                str(tmp_path / "async_pq"),
+                as_sdtm=True,
+                incremental=False,
+                batch_size=2,
+                mask_phi=False,
+                quality_gate_enabled=False,
+                ledger_path=str(async_pq_ledger),
+            )
+        )
+    assert len(async_pq_calls) == 1
+    persisted_apq = FileStateProvider(async_pq_ledger).get_sdtm_lineage(
+        "S_DEFER_APQ", "hive_parquet_F_AE"
+    )
+    assert len(persisted_apq["sdtm_lineage"]) == 20
+    assert persisted_apq["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 20
+
+
+def test_standalone_tabular_sink_flushes_lineage_and_tombstones_once_on_close(
+    tmp_path: Path,
+) -> None:
+    """Standalone _TabularTransformSink buffers lineage across batches and flushes once on close()."""
+    from imednet.integrations.export import TabularCSVSink
+
+    provider = FileStateProvider(tmp_path / "standalone_tabular.json")
+    provider.record_sdtm_lineage(
+        "S_TAB",
+        "tab_stream",
+        lineage_updates={
+            "50": {
+                "study_id": "S_TAB",
+                "domain": "AE",
+                "usubjid": "SUBJ-01",
+                "seq_col": "AESEQ",
+                "seq_val": 2,
+            }
+        },
+        seq_watermarks={"AE:SUBJ-01": 2},
+    )
+
+    cfg = TabularSinkConfig(
+        study_key="S_TAB",
+        as_sdtm=True,
+        sdtm_domain="AE",
+        mask_phi=False,
+        state_provider=provider,
+        stream_name="tab_stream",
+    )
+    inner = TabularCSVSink(tmp_path / "standalone_out.csv", cfg)
+    sink = _TabularTransformSink(
+        inner,
+        mapper=None,
+        record_model=None,
+        variable_keys=["AETERM"],
+        label_map={"AETERM": "AE Term"},
+        config=cfg,
+        sanitize=False,
+    )
+
+    with patch.object(
+        provider, "record_sdtm_lineage", wraps=provider.record_sdtm_lineage
+    ) as spy_rec:
+        sink.write_batch([_ae_record(51, minute=1)], batch_id="b1")
+        sink.write_batch([_ae_record(52, minute=2)], batch_id="b2")
+        commit_sdtm_lineage(sink, {"50": None, "51": None})
+        # Deferred: nothing written to provider before close()
+        assert spy_rec.call_count == 0
+        sink.close()
+        assert spy_rec.call_count == 1
+        # Idempotent second close does not rewrite
+        sink.close()
+        assert spy_rec.call_count == 1
+
+    persisted = provider.get_sdtm_lineage("S_TAB", "tab_stream")
+    assert "50" not in persisted["sdtm_lineage"]
+    assert "51" not in persisted["sdtm_lineage"]
+    assert persisted["sdtm_lineage"]["52"]["seq_val"] == 4
+    assert persisted["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 4
+
+
+def test_transactional_commit_with_deletions_updates_in_place_without_recopying(
+    tmp_path: Path,
+) -> None:
+    """Transactional commit_sdtm_lineage updates tx_meta['sdtm_lineage'] in place after deletions."""
+    ledger_path = tmp_path / "tx_incremental_tombstones.json"
+    provider = FileStateProvider(ledger_path)
+    provider.record_sdtm_lineage(
+        "S_TX_DEL",
+        "tx_stream",
+        lineage_updates={
+            "1": {
+                "study_id": "S_TX_DEL",
+                "domain": "AE",
+                "usubjid": "SUBJ-01",
+                "seq_col": "AESEQ",
+                "seq_val": 1,
+            },
+            "2": {
+                "study_id": "S_TX_DEL",
+                "domain": "AE",
+                "usubjid": "SUBJ-01",
+                "seq_col": "AESEQ",
+                "seq_val": 2,
+            },
+        },
+        seq_watermarks={"AE:SUBJ-01": 2},
+    )
+
+    cfg = SinkConfig(
+        study_key="S_TX_DEL",
+        as_sdtm=True,
+        incremental=True,
+        mask_phi=False,
+        state_provider=provider,
+        stream_name="tx_stream",
+    )
+    sink = _RecordingSdtmSink(cfg)
+
+    with provider.transaction("S_TX_DEL", "tx_stream") as tx:
+        sink._active_tx = tx
+        sink._active_state_provider = provider
+        sink._active_study_key = "S_TX_DEL"
+        sink._active_stream_name = "tx_stream"
+
+        # Batch 1 (addition only): aliases session.full_lineage
+        commit_sdtm_lineage(
+            sink,
+            {
+                "3": {
+                    "study_id": "S_TX_DEL",
+                    "domain": "AE",
+                    "usubjid": "SUBJ-01",
+                    "seq_col": "AESEQ",
+                    "seq_val": 3,
+                }
+            },
+        )
+        session, *_ = _get_or_create_sdtm_lineage_session(sink)
+        assert tx["metadata"]["sdtm_lineage"] is session.full_lineage
+
+        # Batch 2 (first deletion): allocates dedicated dict once with tombstone
+        commit_sdtm_lineage(sink, {"1": None})
+        tx_lin_after_del = tx["metadata"]["sdtm_lineage"]
+        assert tx_lin_after_del is not session.full_lineage
+        assert tx_lin_after_del["1"] is None
+
+        # Batches 3..12 (subsequent additions and another deletion): mutate same dict in place
+        for idx in range(4, 14):
+            updates: dict[str, dict[str, Any] | None] = {
+                str(idx): {
+                    "study_id": "S_TX_DEL",
+                    "domain": "AE",
+                    "usubjid": "SUBJ-01",
+                    "seq_col": "AESEQ",
+                    "seq_val": idx,
+                }
+            }
+            if idx == 8:
+                updates["2"] = None
+            commit_sdtm_lineage(sink, updates)
+            assert tx["metadata"]["sdtm_lineage"] is tx_lin_after_del
+
+        assert tx_lin_after_del["1"] is None
+        assert tx_lin_after_del["2"] is None
+        assert tx_lin_after_del["13"]["seq_val"] == 13
+        tx["records_processed"] = 12
+
+    persisted = provider.get_sdtm_lineage("S_TX_DEL", "tx_stream")
+    assert "1" not in persisted["sdtm_lineage"]
+    assert "2" not in persisted["sdtm_lineage"]
+    assert persisted["sdtm_lineage"]["3"]["seq_val"] == 3
+    assert persisted["sdtm_lineage"]["13"]["seq_val"] == 13
+    assert persisted["sdtm_seq_watermarks"]["AE:SUBJ-01"] == 13
+
+    raw_disk = json.loads(ledger_path.read_text(encoding="utf-8"))
+    stream_meta = raw_disk["studies"]["S_TX_DEL"]["streams"]["tx_stream"]["metadata"]
+    assert "_sdtm_lineage_incremental_dict" not in stream_meta
+    assert (
+        "_sdtm_lineage_incremental_dict"
+        not in raw_disk["studies"]["S_TX_DEL"]["streams"]["tx_stream"]
+    )

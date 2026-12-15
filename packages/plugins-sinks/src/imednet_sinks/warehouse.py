@@ -104,6 +104,7 @@ from imednet.spi.sinks import (
     apply_quality_gate,
     async_apply_quality_gate,
     async_commit_sdtm_lineage,
+    async_flush_sdtm_lineage,
     async_run_streaming_export,
     bind_sdtm_stream_metadata,
     build_sink_mapper,
@@ -112,6 +113,7 @@ from imednet.spi.sinks import (
     extract_record_form_ref,
     extract_record_id,
     extract_sdtm_composite_key,
+    flush_sdtm_lineage,
     format_nested_variable_name,
     format_variable_name,
     get_or_build_sink_mapper,
@@ -3270,8 +3272,11 @@ class SnowflakeExportSink(_SnowflakeSinkCoreMixin, ExportSink):
         )
 
     def close(self) -> None:
-        """Close the Snowflake connection and clean up temporary staging files."""
-        self._close_sync()
+        """Flush buffered SDTM lineage, close Snowflake connection, and clean up staging files."""
+        try:
+            flush_sdtm_lineage(self)
+        finally:
+            self._close_sync()
 
 
 class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
@@ -3503,9 +3508,12 @@ class AsyncSnowflakeExportSink(_SnowflakeSinkCoreMixin, AsyncExportSink):
         )
 
     async def close(self) -> None:
-        """Asynchronously close the Snowflake connection and clean up temporary staging files."""
-        await maybe_to_thread(self._close_sync)
-        self._connected = False
+        """Asynchronously flush buffered SDTM lineage, close Snowflake, and clean up staging."""
+        try:
+            await async_flush_sdtm_lineage(self)
+        finally:
+            await maybe_to_thread(self._close_sync)
+            self._connected = False
 
 
 def export_to_snowflake(

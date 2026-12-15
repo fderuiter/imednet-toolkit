@@ -62,6 +62,7 @@ from imednet.integrations.sink_base import (
     commit_sdtm_lineage,
     deduplicate_sdtm_rows,
     extract_record_id,
+    flush_sdtm_lineage,
     is_incremental_sink_config,
     iter_batches,
     rehydrate_sdtm_lineage,
@@ -1401,12 +1402,15 @@ class _DatasetJsonSink(ExportSink):
             )
 
     def close(self) -> None:
-        """Clear staged buffers."""
-        self._staged_by_id.clear()
-        self._unkeyed_records.clear()
-        self._voided_ids.clear()
-        self._voided_records.clear()
-        self._voided_sdtm_keys.clear()
+        """Flush buffered SDTM lineage and clear staged buffers."""
+        try:
+            flush_sdtm_lineage(self)
+        finally:
+            self._staged_by_id.clear()
+            self._unkeyed_records.clear()
+            self._voided_ids.clear()
+            self._voided_records.clear()
+            self._voided_sdtm_keys.clear()
 
 
 def _reject_unsupported_odm_options(
