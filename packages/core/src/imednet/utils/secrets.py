@@ -138,7 +138,7 @@ _SENSITIVE_KEY_MODIFIERS = frozenset(
 _EXPLICIT_CREDENTIAL_KEY_EXPR = (
     r"x-imn-security-key|x-api-key|"
     r"(?:[a-z0-9]+[_-]+)*(?:api[_-]?key|security[_-]?key|auth[_-]?key|access[_-]?key|"
-    r"private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|"
+    r"private[_-]?key|secret[_-]?key|encryption[_-]?keys?|signing[_-]?key|"
     r"oidc[_-]?public[_-]?key|vault[_-]?key|vault[_-]?passphrase|"
     r"csrf[_-]?key|client[_-]?secret|"
     r"oidc[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?token|"

@@ -2282,3 +2282,36 @@ def test_cli_workflows_config_rotate_key_json_and_text(
     with pytest.raises(SystemExit) as exit_info:
         args_text.func(args_text)
     assert exit_info.value.code == 1
+
+
+def test_workflows_config_rotate_key_cli_redacts_secrets_in_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify ``workflows config rotate-key`` redacts encryption secrets if an error leaks them."""
+    import argparse
+
+    from imednet_workflows import _config_cli
+    from imednet_workflows.cli import setup_parser
+
+    legacy_secret = "retired-cli-rotate-secret-999"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_LEGACY_ENCRYPTION_KEYS", f"{legacy_secret},other-retired-key")
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError(f"failed while loading {legacy_secret}")
+
+    monkeypatch.setattr(_config_cli, "ConfigVersionStore", _boom)
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    setup_parser(sub)
+    args = parser.parse_args(
+        ["workflows", "config", "rotate-key", "--db-path", str(tmp_path / "cfg.sqlite3")]
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        args.func(args)
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert legacy_secret not in captured.err
+    assert "********" in captured.err

@@ -12,6 +12,7 @@ from imednet.spi.cli import (
     add_output_format,
     emit_json,
     print_error,
+    redact_cli_secrets,
     resolve_output_format,
 )
 
@@ -65,7 +66,7 @@ def setup_config_parsers(
             key_count = store.rotate_encryption_key()
             keyring_path = store.keyring_path
         except Exception as exc:
-            print_error(f"Error: {exc}")
+            print_error(f"Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
 
         override_env = _active_env_override_name()

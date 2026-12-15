@@ -303,3 +303,73 @@ def test_with_sdk_registers_store_resolved_credentials_in_cli_secret_context(
     assert stored_api not in stderr_text
     assert stored_sec not in stderr_text
     assert "********" in stderr_text
+
+
+def test_legacy_encryption_keys_redacted_in_payload_and_cli_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IMEDNET_LEGACY_ENCRYPTION_KEYS values are masked both inline and per delimited token."""
+    from imednet.cli.decorators import redact_cli_secrets
+    from imednet.cli.utils.args import _sanitize_cli_arg_error
+    from imednet.utils.secrets import redact_sensitive_payload
+
+    legacy_a = "retired-fernet-passphrase-alpha"  # pragma: allowlist secret
+    legacy_b = "retired-fernet-passphrase-beta"  # pragma: allowlist secret
+    legacy_c = "retired-fernet-passphrase-gamma"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_LEGACY_ENCRYPTION_KEYS", f"{legacy_a}, {legacy_b}\n{legacy_c}")
+
+    payload_redacted = redact_sensitive_payload(f"IMEDNET_LEGACY_ENCRYPTION_KEYS={legacy_a}")
+    assert legacy_a not in payload_redacted
+    assert "***" in payload_redacted
+
+    cli_redacted = redact_cli_secrets(f"decrypt failed with {legacy_a}, {legacy_b}, and {legacy_c}")
+    arg_redacted = _sanitize_cli_arg_error(f"bad option leaking {legacy_b} and {legacy_c}")
+    for leaked in (legacy_a, legacy_b, legacy_c):
+        assert leaked not in cli_redacted
+    assert legacy_b not in arg_redacted
+    assert legacy_c not in arg_redacted
+    assert "********" in cli_redacted
+    assert "********" in arg_redacted
+
+
+def test_with_sdk_redacts_credentials_from_sdk_client_config_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """with_sdk scrubs credentials from sdk.client.config when sdk.config is absent."""
+    import io
+    from contextlib import redirect_stderr
+    from types import SimpleNamespace
+
+    from imednet.cli.decorators import with_sdk
+    from imednet.errors import ApiError
+
+    client_api = "client-fallback-api-secret-9001"  # pragma: allowlist secret
+    client_sec = "client-fallback-sec-secret-9002"  # pragma: allowlist secret
+    fake_sdk = SimpleNamespace(
+        client=SimpleNamespace(
+            config=SimpleNamespace(
+                api_key=client_api,
+                security_key=client_sec,
+                oidc_token=None,
+                simulation_mode=False,
+            )
+        )
+    )
+
+    from importlib import import_module
+
+    context_module = import_module("imednet.cli.utils.context")
+    monkeypatch.setattr(context_module, "get_sdk", lambda: fake_sdk)
+
+    @with_sdk
+    def _failing_cmd(sdk: object) -> None:
+        raise ApiError(f"leaked {client_api} and {client_sec}", status_code=500)
+
+    err_buf = io.StringIO()
+    with pytest.raises(SystemExit) as exc_info, redirect_stderr(err_buf):
+        _failing_cmd()
+    assert exc_info.value.code == 1
+    stderr_text = err_buf.getvalue()
+    assert client_api not in stderr_text
+    assert client_sec not in stderr_text
+    assert "********" in stderr_text

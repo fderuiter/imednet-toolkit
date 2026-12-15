@@ -17,11 +17,13 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_OIDC_PUBLIC_KEY",
     "IMEDNET_CONFIG_ENCRYPTION_KEY",
     "IMEDNET_ENCRYPTION_KEY",
+    "IMEDNET_LEGACY_ENCRYPTION_KEYS",
     "IMEDNET_VAULT_KEY",
     "IMEDNET_VAULT_PASSPHRASE",
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
 )
+_CLI_DELIMITED_SECRET_ENV_VARS: frozenset[str] = frozenset({"IMEDNET_LEGACY_ENCRYPTION_KEYS"})
 _SIMULATION_PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
     {"simulated_api_key", "simulated_security_key"}
 )
@@ -121,6 +123,11 @@ def _collect_cli_secret_values(*, sdk: Any = None) -> list[str]:
         val = os.environ.get(env_var)
         if val:
             secret_values.append(val)
+            if env_var in _CLI_DELIMITED_SECRET_ENV_VARS:
+                for part in val.replace("\r", "\n").replace(",", "\n").splitlines():
+                    cleaned_part = part.strip()
+                    if cleaned_part:
+                        secret_values.append(cleaned_part)
     secret_values.extend(_CLI_RUNTIME_SECRETS.get())
     secret_values.extend(_CLI_ACTIVE_PROFILE_SECRETS.get())
     secret_values.extend(_extract_sdk_config_secrets(sdk))
