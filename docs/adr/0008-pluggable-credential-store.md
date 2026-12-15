@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted — supersedes the deferral paragraph in
-[ADR-0005](0005-authentication-and-credential-capabilities.md) (lines 26–28) regarding OS keyring
+Accepted: supersedes the deferral paragraph in
+[ADR-0005](0005-authentication-and-credential-capabilities.md) regarding OS keyring
 integration and encrypted on-disk persistence.
 
 ## Decision

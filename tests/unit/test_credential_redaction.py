@@ -199,6 +199,7 @@ def test_redact_sensitive_payload_masks_encryption_signing_vault_and_oidc_keys()
         "IMEDNET_ENCRYPTION_KEY=enc-secret "
         "IMEDNET_OIDC_PUBLIC_KEY=hmac-oidc-secret "
         "IMEDNET_VAULT_KEY=vault-unlock-secret "
+        "IMEDNET_VAULT_PASSPHRASE=vault-passphrase-secret "
         "signing_key: sig-secret"
     )
     redacted = redact_sensitive_payload(raw)
@@ -207,6 +208,7 @@ def test_redact_sensitive_payload_masks_encryption_signing_vault_and_oidc_keys()
         "enc-secret",
         "hmac-oidc-secret",
         "vault-unlock-secret",
+        "vault-passphrase-secret",
         "sig-secret",
     ):
         assert secret not in redacted
@@ -218,6 +220,7 @@ def test_redact_sensitive_payload_masks_encryption_signing_vault_and_oidc_keys()
             "IMEDNET_ENCRYPTION_KEY": "enc-secret",
             "IMEDNET_OIDC_PUBLIC_KEY": "hmac-oidc-secret",
             "IMEDNET_VAULT_KEY": "vault-unlock-secret",
+            "IMEDNET_VAULT_PASSPHRASE": "vault-passphrase-secret",
             "signing_key": "sig-secret",
         }
     )
@@ -235,11 +238,13 @@ def test_sanitize_cli_arg_error_masks_encryption_oidc_and_runtime_store_secrets(
     monkeypatch.setenv("IMEDNET_ENCRYPTION_KEY", "enc-val-888")
     monkeypatch.setenv("IMEDNET_OIDC_PUBLIC_KEY", "oidc-hmac-777")
     monkeypatch.setenv("IMEDNET_VAULT_KEY", "vault-unlock-666")
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", "vault-pass-333")
 
     with cli_secret_context("store-resolved-api-555", "store-resolved-sec-444"):
         msg = (
             "Invalid filter containing cfg-enc-val-999 enc-val-888 "
-            "oidc-hmac-777 vault-unlock-666 store-resolved-api-555 store-resolved-sec-444"
+            "oidc-hmac-777 vault-unlock-666 vault-pass-333 "
+            "store-resolved-api-555 store-resolved-sec-444"
         )
         sanitized = _sanitize_cli_arg_error(msg)
 
@@ -248,6 +253,7 @@ def test_sanitize_cli_arg_error_masks_encryption_oidc_and_runtime_store_secrets(
         "enc-val-888",
         "oidc-hmac-777",
         "vault-unlock-666",
+        "vault-pass-333",
         "store-resolved-api-555",
         "store-resolved-sec-444",
     ):

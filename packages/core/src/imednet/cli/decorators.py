@@ -225,7 +225,9 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         sdk = mod_get_sdk()
                     else:
                         sdk = _context_mod.get_sdk()
-                sdk_config = getattr(sdk, "config", None)
+                sdk_config = getattr(sdk, "config", None) or getattr(
+                    getattr(sdk, "client", None), "config", None
+                )
                 if sdk_config is not None:
                     secret_stack.enter_context(
                         cli_secret_context(
