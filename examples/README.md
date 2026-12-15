@@ -16,13 +16,17 @@ Or copy `.env.example` to `.env` and uncomment `IMEDNET_SIMULATION_MODE=true`.
 
 ### Option 2: Live API Credentials
 
-When connecting to a live iMednet environment, set your API credentials by copying the environment template or exporting them directly:
+When connecting to a live iMednet environment, store credentials in your OS keyring or encrypted local vault (recommended), or configure a restricted `.env` file or shell environment variables:
 
 ```bash
-# Option A: Use a .env file (recommended)
-cp .env.example .env
+# Option A: Store credentials in your OS keyring or encrypted local vault (recommended)
+imednet auth login
 
-# Option B: Export directly to your shell
+# Option B: Use a local .env file with user-only permissions
+cp .env.example .env
+chmod 600 .env
+
+# Option C: Export directly to your shell
 export IMEDNET_API_KEY="your_api_key_here"
 export IMEDNET_SECURITY_KEY="your_security_key_here"
 # Optional: Set base URL if using a custom instance
