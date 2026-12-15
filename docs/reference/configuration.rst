@@ -72,6 +72,9 @@ Environment Variables
    * - IMEDNET_TRIAGE_DB_PATH
      - Base SQLite database path for ``TriageStore`` operational ``Query`` triage state in ``imednet-workflows`` prior to dynamic origin directory scoping.
      - ``~/.imednet/triage.sqlite3``
+   * - IMEDNET_AUDIT_LAKEHOUSE_DB_PATH
+     - Explicit DuckDB file path (or ``:memory:``) used by ``imednet workflows ingest-revisions`` when ``--db-path`` is omitted, bypassing dynamic origin directory scoping.
+     - ``~/.imednet/<origin>/audit_lakehouse.duckdb`` (or ``~/.imednet/simulation/audit_lakehouse.duckdb`` in simulation mode)
    * - IMEDNET_CLI_OUTPUT_FORMAT
      - Default output format (``table``, ``json``, or ``csv``) for ``imednet`` CLI commands when ``--format`` is omitted.
      - ``table``
