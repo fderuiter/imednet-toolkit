@@ -1754,7 +1754,7 @@ def export_to_odm(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export a study snapshot to CDISC ODM 1.3.2 XML with incremental checkpointing and PHI redaction."""
     resolved_cfg, sink = _prepare_odm_export(
         sdk,
@@ -1774,7 +1774,7 @@ def export_to_odm(
         mask_phi=mask_phi,
         kwargs=kwargs,
     )
-    run_streaming_export(
+    return run_streaming_export(
         sdk,
         study_key,
         sink,
@@ -1805,7 +1805,7 @@ async def async_export_to_odm(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export a study snapshot to CDISC ODM 1.3.2 XML with concurrent metadata prefetch."""
     resolved_cfg, sink = _prepare_odm_export(
         sdk,
@@ -1825,7 +1825,7 @@ async def async_export_to_odm(
         mask_phi=mask_phi,
         kwargs=kwargs,
     )
-    await async_run_streaming_export(
+    return await async_run_streaming_export(
         sdk,
         study_key,
         _AsyncOdmArchiveSink(sink),
@@ -1859,7 +1859,7 @@ def export_to_dataset_json(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export study clinical datasets to CDISC Dataset-JSON v1.1 for CDASH Forms or SDTM domains."""
     resolved_cfg, sink = _prepare_dataset_json_export(
         sdk,
@@ -1882,7 +1882,7 @@ def export_to_dataset_json(
         mask_phi=mask_phi,
         kwargs=kwargs,
     )
-    run_streaming_export(
+    return run_streaming_export(
         sdk,
         study_key,
         sink,
@@ -1916,7 +1916,7 @@ async def async_export_to_dataset_json(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study clinical datasets to CDISC Dataset-JSON v1.1."""
     resolved_cfg, sink = _prepare_dataset_json_export(
         sdk,
@@ -1939,7 +1939,7 @@ async def async_export_to_dataset_json(
         mask_phi=mask_phi,
         kwargs=kwargs,
     )
-    await async_run_streaming_export(
+    return await async_run_streaming_export(
         sdk,
         study_key,
         _AsyncDatasetJsonSink(sink),

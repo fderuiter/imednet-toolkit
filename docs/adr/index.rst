@@ -17,3 +17,4 @@ This section documents the architectural decisions made for the imednet toolkit.
    0005-authentication-and-credential-capabilities
    0006-endpoint-composition-and-job-polling
    0007-cli-framework-and-output-contracts
+   0008-pluggable-credential-store

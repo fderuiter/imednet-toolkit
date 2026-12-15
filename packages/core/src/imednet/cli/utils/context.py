@@ -145,14 +145,15 @@ def get_sdk() -> ImednetSDK:
         print_error(_format_config_error(exc))
         sys.exit(1)
 
-    try:
-        sdk_cls = globals()["ImednetSDK"] if "ImednetSDK" in globals() else _load_sdk_cls()
-        return sdk_cls(config=config)
-    except Exception as exc:  # pragma: no cover - defensive
-        from ..decorators import redact_cli_secrets
+    from ..decorators import cli_secret_context, redact_cli_secrets
 
-        print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc))}")
-        sys.exit(1)
+    with cli_secret_context(config.api_key, config.security_key, config.oidc_token):
+        try:
+            sdk_cls = globals()["ImednetSDK"] if "ImednetSDK" in globals() else _load_sdk_cls()
+            return sdk_cls(config=config)
+        except Exception as exc:  # pragma: no cover - defensive
+            print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
 
 
 @contextmanager

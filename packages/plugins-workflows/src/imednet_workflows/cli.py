@@ -2149,6 +2149,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             mask_phi=mask_phi,
             standards_profile=standards_profile,
             sdtm_domain=target_domain,
+            allow_custom_sdtm_domain=True,
             unconfigured_domain_policy=unconfigured_domain_policy,  # type: ignore[arg-type]
             allow_standards_errors=allow_standards_errors,
             extra={"study_config": study_cfg} if study_cfg is not None else {},
