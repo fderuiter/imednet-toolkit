@@ -1,4 +1,4 @@
-"""Credential snapshots, read-only sources, and pluggable credential store protocols."""
+"""Credential models and pluggable credential store protocols."""
 
 from __future__ import annotations
 
@@ -30,18 +30,18 @@ class CredentialSource(Protocol):
 
 @runtime_checkable
 class CredentialStore(CredentialSource, Protocol):
-    """Pluggable credential store supporting read, write, clear, and redacted repr."""
+    """Pluggable credential store extending :class:`CredentialSource` with persistence."""
 
     def set_credentials(self, credentials: Credentials) -> None:
-        """Persist or replace the stored credential snapshot."""
+        """Persist or replace the stored credentials snapshot."""
         ...
 
     def clear(self) -> None:
-        """Delete any stored credentials from this store."""
+        """Delete stored credentials from this store."""
         ...
 
     def __repr__(self) -> str:
-        """Return a redacted description that never includes secret values."""
+        """Return a redacted representation that never exposes secret values."""
         ...
 
 

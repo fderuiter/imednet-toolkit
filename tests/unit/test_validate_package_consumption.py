@@ -106,6 +106,20 @@ def test_core_duckdb_and_cli_scenarios_assert_positive_and_negative_imports() ->
     assert ("import imednet_sinks", True) in cli_cmds
     assert ("import imednet_tui", True) in cli_cmds
 
+    crypto_cmds = {(c["cmd"], c.get("expect_fail", False)) for c in by_name["core-crypto"]["smoke"]}
+    assert ("import cryptography.fernet", False) in crypto_cmds
+    assert ("import imednet_workflows", True) in crypto_cmds
+    assert ("import imednet_sinks", True) in crypto_cmds
+    assert ("import imednet_tui", True) in crypto_cmds
+
+    keyring_cmds = {
+        (c["cmd"], c.get("expect_fail", False)) for c in by_name["core-keyring"]["smoke"]
+    }
+    assert ("import keyring", False) in keyring_cmds
+    assert ("import imednet_workflows", True) in keyring_cmds
+    assert ("import imednet_sinks", True) in keyring_cmds
+    assert ("import imednet_tui", True) in keyring_cmds
+
 
 def test_verify_manifest_extra_coverage_rejects_missing_or_weak_scenarios(tmp_path: Path) -> None:
     packages_dir, _, _ = _write_fake_workspace(tmp_path)

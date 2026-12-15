@@ -102,6 +102,26 @@ def get_provider_info() -> dict[str, Any]:
                             "type": ["boolean", "null"],
                         },
                     },
+                    "study_key": {
+                        "label": "Default Study Key",
+                        "description": (
+                            "Optional default iMednet study key associated with this connection."
+                        ),
+                        "schema": {
+                            "type": ["string", "null"],
+                        },
+                    },
+                    "result_resolution_policy": {
+                        "label": "Result Resolution Policy",
+                        "description": (
+                            "Policy for resolving terminal job resultUrl payloads "
+                            "(always, if_result_url, or never)."
+                        ),
+                        "schema": {
+                            "type": ["string", "null"],
+                            "enum": ["always", "if_result_url", "never", None],
+                        },
+                    },
                 },
                 "ui-field-behaviour": {
                     "hidden-fields": ["host", "schema", "port", "extra"],

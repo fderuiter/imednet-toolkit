@@ -132,7 +132,7 @@ pip install apache-airflow-providers-imednet
 
 </details>
 
-### Source Checkouts (Pre-Release TUI & Contributor Setup)
+### Source Checkouts (Pre-Release Extras & Contributor Setup)
 
 <details>
 <summary>Install <code>imednet-tui</code> / <code>imednet[tui]</code> from a source checkout</summary>
@@ -153,6 +153,18 @@ uv run imednet tui --simulation
 </details>
 
 <details>
+<summary>Install <code>imednet[keyring]</code> or <code>imednet[crypto]</code> from a source checkout</summary>
+
+```bash
+git clone https://github.com/fderuiter/imednet-toolkit.git
+cd imednet-toolkit
+pip install -e "./packages/core[keyring]"   # OS keyring credential storage
+pip install -e "./packages/core[crypto]"    # Encrypted local vault credential storage
+```
+
+</details>
+
+<details>
 <summary>Bootstrap the full 5-package contributor workspace</summary>
 
 Run the interactive environment wizard to verify Python 3.12-3.14 (`>=3.12,<3.15`), configure UTF-8 encoding, sync all five workspace packages, and self-test the CLI:
@@ -165,13 +177,6 @@ Or synchronize the locked workspace manually with `uv`:
 
 ```bash
 uv sync --locked --all-packages --all-extras
-```
-
-Optional credential store extras (`keyring` for native OS keyring support and `crypto` for encrypted `0600` local vault fallback via `imednet auth login`) can also be installed from a source checkout:
-
-```bash
-pip install -e "./packages/core[keyring]"
-pip install -e "./packages/core[crypto]"
 ```
 
 </details>

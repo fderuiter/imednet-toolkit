@@ -120,10 +120,10 @@ def _contains_study_key_filter(parsed: dict[str, Any]) -> bool:
 
 def _sanitize_cli_arg_error(msg: str) -> str:
     """Mask inline clinical PHI and redact standalone credential tokens in CLI arg errors."""
-    from ..decorators import _active_cli_secret_values
+    from ..decorators import _collect_cli_secret_values
 
     redacted = msg
-    for val in _active_cli_secret_values():
+    for val in _collect_cli_secret_values():
         for candidate in (val, val.strip()):
             if candidate:
                 redacted = re.sub(
@@ -433,6 +433,14 @@ def resolve_study_key(
         resolved = pos_val
     else:
         resolved = _get_env_study_key()
+        if resolved is None:
+            from .profiles import PROFILE_ENV, SessionStateStore
+
+            raw_profile = getattr(args, "profile", None) or os.environ.get(PROFILE_ENV)
+            profile_name = (
+                str(raw_profile).strip() if raw_profile and str(raw_profile).strip() else None
+            )
+            resolved = SessionStateStore().resolve_study_key(profile_name)
 
     if resolved is None and required:
         parser.error(missing_error)

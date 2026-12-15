@@ -1023,8 +1023,12 @@ def _build_simulation_subprocess_env(repo_root: Path | None = None) -> dict[str,
     env["PYTHONPATH"] = os.pathsep.join(py_path_entries)
     env["IMEDNET_SIMULATION_MODE"] = "true"
     env["IMEDNET_NON_INTERACTIVE"] = "1"
-    env["AIRFLOW_CONN_IMEDNET_DEFAULT"] = "http://mock:mock@localhost"  # pragma: allowlist secret
-    env["AIRFLOW_CONN_MY_IMEDNET_CONN"] = "http://mock:mock@localhost"  # pragma: allowlist secret
+    env["AIRFLOW_CONN_IMEDNET_DEFAULT"] = (
+        "http://mock:mock@localhost?simulation_mode=true"  # pragma: allowlist secret
+    )
+    env["AIRFLOW_CONN_MY_IMEDNET_CONN"] = (
+        "http://mock:mock@localhost?simulation_mode=true"  # pragma: allowlist secret
+    )
     return env
 
 

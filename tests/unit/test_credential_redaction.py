@@ -266,17 +266,17 @@ def test_with_sdk_registers_store_resolved_credentials_in_cli_secret_context(
     from imednet.cli.decorators import with_sdk
     from imednet.errors import ApiError
 
-    vault_file = Path(str(tmp_path)) / "credentials.vault"
-    vault_key = "runtime-redaction-vault-key"  # pragma: allowlist secret
+    vault_file = Path(str(tmp_path)) / "credentials.enc"
+    vault_passphrase = "runtime-redaction-vault-passphrase"  # pragma: allowlist secret
     stored_api = "stored-runtime-api-12345"  # pragma: allowlist secret
     stored_sec = "stored-runtime-sec-67890"  # pragma: allowlist secret
-    EncryptedFileCredentialStore(path=vault_file, vault_key=vault_key).set_credentials(
+    EncryptedFileCredentialStore(path=vault_file, passphrase=vault_passphrase).set_credentials(
         Credentials(api_key=stored_api, security_key=stored_sec)
     )
 
     monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
-    monkeypatch.setenv("IMEDNET_CREDENTIAL_VAULT_PATH", str(vault_file))
-    monkeypatch.setenv("IMEDNET_VAULT_KEY", vault_key)
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_file))
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", vault_passphrase)
     monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)

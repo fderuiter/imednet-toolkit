@@ -219,45 +219,55 @@ def test_setup_wizard_bash_syntax() -> None:
     assert result.returncode == 0, f"Bash syntax check failed: {result.stderr}"
 
 
-def test_setup_wizard_hardening_chmod_600_remove_oidc_and_safe_load(tmp_path: Path) -> None:
-    """Verify write_env enforces 0600, remove_env drops stale OIDC tokens, and load_env_safe never executes shell syntax."""
+def test_setup_wizard_hardening_permissions_oidc_cleanup_and_safe_env_load(
+    tmp_path: Path,
+) -> None:
+    """Verify setup-imednet-env.sh enforces 0600, removes stale OIDC token, and avoids shell execution."""
     import os
     import stat
 
     wizard_path = _get_setup_wizard_path()
-    script_text = wizard_path.read_text(encoding="utf-8")
-    non_comment_lines = [
-        line for line in script_text.splitlines() if not line.lstrip().startswith("#")
-    ]
-    assert all('source "$ENV_FILE"' not in line for line in non_comment_lines)
-    assert "remove_env IMEDNET_OIDC_TOKEN" in script_text
+    content = wizard_path.read_text(encoding="utf-8")
 
-    # Extract only the wizard library functions (everything before TOTAL_STAGES=6)
-    library_code = script_text.split("TOTAL_STAGES=6", maxsplit=1)[0]
+    # Static checks on wizard script
+    assert "chmod 600" in content
+    assert "delete_env IMEDNET_OIDC_TOKEN" in content
+    assert 'source "$ENV_FILE"' not in content
+    assert 'load_env_file "$ENV_FILE"' in content
+
+    # Extract library functions (everything before TOTAL_STAGES=6) and run them in bash
+    lib_code = content.split("TOTAL_STAGES=6", maxsplit=1)[0]
     env_file = tmp_path / ".env"
-    pwn_marker = tmp_path / "should_not_exist"
+    pwn_marker = tmp_path / "pwned"
 
-    bash_snippet = (
-        f"{library_code}\n"
-        f'ENV_FILE="{env_file}"\n'
-        'write_env IMEDNET_OIDC_TOKEN "stale-oidc-token"\n'
-        'write_env IMEDNET_API_KEY "api key with spaces"\n'
-        f"write_env IMEDNET_SECURITY_KEY '$(touch {pwn_marker})'\n"
-        "remove_env IMEDNET_OIDC_TOKEN\n"
-        'load_env_safe "$ENV_FILE"\n'
-        'printf "API=%s\\nSEC=%s\\nOIDC=%s\\n" "$IMEDNET_API_KEY" "$IMEDNET_SECURITY_KEY" "${IMEDNET_OIDC_TOKEN:-<unset>}"\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", bash_snippet],
+    bash_harness = f"""
+{lib_code}
+ENV_FILE={str(env_file)!r}
+write_env IMEDNET_OIDC_TOKEN "stale-oidc-token"
+write_env IMEDNET_API_KEY "my api key with spaces"
+write_env IMEDNET_METACHAR '$(touch {pwn_marker});echo_literal'
+delete_env IMEDNET_OIDC_TOKEN
+load_env_file "$ENV_FILE"
+printf 'API=%s\\n' "$IMEDNET_API_KEY"
+printf 'META=%s\\n' "$IMEDNET_METACHAR"
+printf 'OIDC=%s\\n' "${{IMEDNET_OIDC_TOKEN:-UNSET}}"
+"""
+    res = subprocess.run(
+        ["bash", "-c", bash_harness],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    assert not pwn_marker.exists(), "Shell metacharacters in .env were executed!"
-    assert "API=api key with spaces" in result.stdout
-    assert f"SEC=$(touch {pwn_marker})" in result.stdout
-    assert "OIDC=<unset>" in result.stdout
-    assert "IMEDNET_OIDC_TOKEN=" not in env_file.read_text(encoding="utf-8")
-
+    assert res.returncode == 0, res.stderr
+    assert not pwn_marker.exists(), "Shell metacharacter in .env was executed!"
+    assert "API=my api key with spaces" in res.stdout
+    assert f"META=$(touch {pwn_marker});echo_literal" in res.stdout
+    assert "OIDC=UNSET" in res.stdout
+    assert "IMEDNET_OIDC_TOKEN" not in env_file.read_text(encoding="utf-8")
     if os.name == "posix":
         assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # Verify .env.example includes permission & auth login guidance
+    env_example = (_get_repo_root() / ".env.example").read_text(encoding="utf-8")
+    assert "chmod 600" in env_example
+    assert "imednet auth login" in env_example

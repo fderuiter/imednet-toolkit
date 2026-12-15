@@ -2037,7 +2037,7 @@ def _extra_requires_check(dist_name: str, extra_name: str, expected_pkgs: Sequen
 
 
 def build_scenarios() -> list[dict[str, Any]]:
-    """Build isolated validation scenarios covering base packages and all 23 extras."""
+    """Build isolated validation scenarios covering base packages and all 21 extras."""
     return [
         # ------------------------------------------------------------------
         # Base workspace package scenarios
@@ -2137,7 +2137,7 @@ def build_scenarios() -> list[dict[str, Any]]:
             ],
         },
         # ------------------------------------------------------------------
-        # imednet optional dependency groups (7 of 7)
+        # imednet optional dependency groups (9 of 9)
         # ------------------------------------------------------------------
         {
             "name": "core-cli",
@@ -2171,8 +2171,15 @@ def build_scenarios() -> list[dict[str, Any]]:
                 {"cmd": "import cryptography.fernet"},
                 {
                     "cmd": (
-                        "from imednet.auth import EncryptedFileCredentialStore; "
-                        "assert EncryptedFileCredentialStore.is_available()"
+                        "import tempfile; from pathlib import Path; "
+                        "from cryptography.fernet import Fernet; "
+                        "from imednet.auth.credentials import Credentials; "
+                        "from imednet.auth.stores import EncryptedFileCredentialStore; "
+                        "d = tempfile.TemporaryDirectory(); "
+                        "s = EncryptedFileCredentialStore(path=Path(d.name) / 'vault.enc', key=Fernet.generate_key().decode()); "
+                        "s.set_credentials(Credentials(api_key='k', security_key='s')); "
+                        "c = s.get_credentials(); assert c is not None and c.api_key == 'k'; "
+                        "s.clear(); assert s.get_credentials() is None; d.cleanup()"
                     ),
                 },
                 {"cmd": "import imednet_workflows", "expect_fail": True},
@@ -2221,8 +2228,18 @@ def build_scenarios() -> list[dict[str, Any]]:
                 {"cmd": "import keyring"},
                 {
                     "cmd": (
-                        "from imednet.auth import KeyringCredentialStore; "
-                        "assert KeyringCredentialStore is not None"
+                        "from imednet.auth.credentials import Credentials\n"
+                        "from imednet.auth.stores import KeyringCredentialStore\n"
+                        "class _MemKR:\n"
+                        "    priority = 1\n"
+                        "    def __init__(self): self._d = {}\n"
+                        "    def get_password(self, s, u): return self._d.get((s, u))\n"
+                        "    def set_password(self, s, u, p): self._d[(s, u)] = p\n"
+                        "    def delete_password(self, s, u): self._d.pop((s, u), None)\n"
+                        "s = KeyringCredentialStore(backend=_MemKR())\n"
+                        "s.set_credentials(Credentials(api_key='k', security_key='s'))\n"
+                        "c = s.get_credentials(); assert c is not None and c.api_key == 'k'\n"
+                        "s.clear(); assert s.get_credentials() is None"
                     ),
                 },
                 {"cmd": "import imednet_workflows", "expect_fail": True},

@@ -40,14 +40,17 @@ Environment Variables
      - Optional expected JWT ``iss`` claim enforced by ``OIDCAuth``.
      - None
    * - IMEDNET_CREDENTIAL_BACKEND
-     - Persistent credential store backend selector (``auto``, ``keyring``, ``vault``, or ``none``) consulted after explicit arguments, caller ``CredentialSource``, and ``IMEDNET_*`` environment variables.
+     - Credential store backend for ``imednet auth`` commands and automatic credential fallback (``auto``, ``keyring``, ``vault``, or ``none``).
      - ``auto``
+   * - IMEDNET_VAULT_PATH
+     - Filesystem path for ``EncryptedFileCredentialStore`` encrypted local credential vault.
+     - ``~/.config/imednet/credentials.enc``
    * - IMEDNET_VAULT_KEY
-     - Passphrase or 32-byte urlsafe base64 Fernet key used to unlock ``EncryptedFileCredentialStore`` without interactive prompting.
+     - Fernet encryption key used by ``EncryptedFileCredentialStore`` to encrypt and decrypt stored credentials at rest.
      - None
-   * - IMEDNET_CREDENTIAL_VAULT_PATH
-     - Optional filesystem path override for the ``0600`` encrypted local credential vault.
-     - ``~/.config/imednet/credentials.vault``
+   * - IMEDNET_VAULT_PASSPHRASE
+     - Passphrase used by ``EncryptedFileCredentialStore`` to derive a Fernet key via PBKDF2-HMAC-SHA256 when ``IMEDNET_VAULT_KEY`` is unset.
+     - None
    * - IMEDNET_SIMULATION_MODE
      - Set to ``true`` / ``1`` (or pass ``--simulation``) to run offline against ``SimulationTransport``.
      - ``false``
@@ -84,6 +87,12 @@ Environment Variables
    * - IMEDNET_AUDIT_LAKEHOUSE_DB_PATH
      - Explicit DuckDB file path (or ``:memory:``) used by ``imednet workflows ingest-revisions`` when ``--db-path`` is omitted, bypassing dynamic origin directory scoping.
      - ``~/.imednet/<origin>/audit_lakehouse.duckdb`` (or ``~/.imednet/simulation/audit_lakehouse.duckdb`` in simulation mode)
+   * - IMEDNET_PROFILES_FILE
+     - Optional filesystem path to the opt-in TOML named profile metadata file used by ``imednet tui`` and profile-aware CLI helpers (plaintext secrets are rejected).
+     - ``~/.config/imednet/profiles.toml`` (or ``$XDG_CONFIG_HOME/imednet/profiles.toml``)
+   * - IMEDNET_SESSION_FILE
+     - Optional filesystem path to the owner-only (``0600``) JSON session state file shared between the CLI and ``imednet-tui`` for active profile, per-profile ``Study`` key, and non-PHI batch IDs.
+     - ``~/.local/state/imednet/session.json`` (or ``$XDG_STATE_HOME/imednet/session.json``)
    * - IMEDNET_CLI_OUTPUT_FORMAT
      - Default output format (``table``, ``json``, or ``csv``) for ``imednet`` CLI commands when ``--format`` is omitted.
      - ``table``

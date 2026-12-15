@@ -1,37 +1,38 @@
-"""Persistent credential store backends (OS keyring and encrypted local vault)."""
+"""Pluggable persistent credential store backends (OS keyring and encrypted vault)."""
 
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
-import tempfile
+import secrets
+import stat
+import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from imednet.auth.credentials import Credentials, CredentialStore
 from imednet.errors.validation import ConfigurationError
 
 CREDENTIAL_BACKEND_ENV = "IMEDNET_CREDENTIAL_BACKEND"
+VAULT_PATH_ENV = "IMEDNET_VAULT_PATH"
 VAULT_KEY_ENV = "IMEDNET_VAULT_KEY"
-VAULT_PATH_ENV = "IMEDNET_CREDENTIAL_VAULT_PATH"
+VAULT_PASSPHRASE_ENV = "IMEDNET_VAULT_PASSPHRASE"  # noqa: S105
 
-DEFAULT_KEYRING_SERVICE = "imednet"
+DEFAULT_KEYRING_SERVICE = "imednet-toolkit"
 DEFAULT_KEYRING_ACCOUNT = "default"
-_VAULT_ENVELOPE_VERSION = 1
 _PBKDF2_ITERATIONS = 600_000
-_VAULT_FILE_MODE = 0o600
-_VAULT_DIR_MODE = 0o700
-
-CredentialBackendName = Literal["auto", "keyring", "vault", "none"]
+_MIN_PBKDF2_ITERATIONS = 100_000
+_VALID_BACKENDS = ("auto", "keyring", "vault", "none")
 
 __all__ = [
     "CREDENTIAL_BACKEND_ENV",
     "DEFAULT_KEYRING_ACCOUNT",
     "DEFAULT_KEYRING_SERVICE",
     "VAULT_KEY_ENV",
+    "VAULT_PASSPHRASE_ENV",
     "VAULT_PATH_ENV",
-    "CredentialBackendName",
     "EncryptedFileCredentialStore",
     "KeyringCredentialStore",
     "default_vault_path",
@@ -41,43 +42,45 @@ __all__ = [
 
 def default_vault_path() -> Path:
     """Return the default path for the encrypted local credential vault."""
-    override = os.environ.get(VAULT_PATH_ENV, "").strip()
-    if override:
-        return Path(override).expanduser()
-    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base_dir = Path(xdg_config).expanduser() if xdg_config else (Path.home() / ".config")
-    return base_dir / "imednet" / "credentials.vault"
+    env_path = os.getenv(VAULT_PATH_ENV, "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    if sys.platform == "win32":
+        appdata = os.getenv("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "imednet" / "credentials.enc"
+    xdg_config = os.getenv("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        return Path(xdg_config).expanduser() / "imednet" / "credentials.enc"
+    return Path.home() / ".config" / "imednet" / "credentials.enc"
 
 
 def _serialize_credentials(credentials: Credentials) -> str:
-    """Serialize a :class:`Credentials` snapshot to compact JSON."""
+    """Serialize a :class:`Credentials` snapshot to a compact JSON string."""
     payload: dict[str, str] = {}
-    if credentials.api_key is not None and credentials.api_key.strip():
-        payload["api_key"] = credentials.api_key.strip()
-    if credentials.security_key is not None and credentials.security_key.strip():
-        payload["security_key"] = credentials.security_key.strip()
-    if credentials.oidc_token is not None and credentials.oidc_token.strip():
-        payload["oidc_token"] = credentials.oidc_token.strip()
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    if credentials.api_key is not None:
+        payload["api_key"] = credentials.api_key
+    if credentials.security_key is not None:
+        payload["security_key"] = credentials.security_key
+    if credentials.oidc_token is not None:
+        payload["oidc_token"] = credentials.oidc_token
+    return json.dumps(payload, separators=(",", ":"))
 
 
-def _deserialize_credentials(raw: str) -> Credentials | None:
-    """Deserialize JSON payload into a :class:`Credentials` snapshot."""
+def _deserialize_credentials(raw: str) -> Credentials:
+    """Deserialize a JSON string into an immutable :class:`Credentials` snapshot."""
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("Stored credential payload must be a JSON object")
     api_key = data.get("api_key")
     security_key = data.get("security_key")
     oidc_token = data.get("oidc_token")
-    for field_name, val in (
-        ("api_key", api_key),
-        ("security_key", security_key),
-        ("oidc_token", oidc_token),
-    ):
-        if val is not None and not isinstance(val, str):
-            raise ValueError(f"Stored credential field '{field_name}' must be a string")
-    if api_key is None and security_key is None and oidc_token is None:
-        return None
+    if api_key is not None and not isinstance(api_key, str):
+        raise ValueError("Stored api_key must be a string")
+    if security_key is not None and not isinstance(security_key, str):
+        raise ValueError("Stored security_key must be a string")
+    if oidc_token is not None and not isinstance(oidc_token, str):
+        raise ValueError("Stored oidc_token must be a string")
     return Credentials(
         api_key=api_key,
         security_key=security_key,
@@ -85,40 +88,25 @@ def _deserialize_credentials(raw: str) -> Credentials | None:
     )
 
 
-def _import_keyring() -> Any:
-    """Lazily import the optional ``keyring`` package."""
-    try:
-        import keyring
-    except ImportError as exc:
-        raise ConfigurationError(
-            "OS keyring backend requires the optional 'keyring' extra: "
-            "install with `pip install 'imednet[keyring]'`."
-        ) from exc
-    return keyring
-
-
-def _is_usable_keyring_backend(backend: Any) -> bool:
-    """Return True if *backend* is a usable persistent OS keyring backend."""
-    if backend is None:
+def _is_usable_keyring_backend(kr: Any) -> bool:
+    """Return True when *kr* is an operational OS keyring backend."""
+    if kr is None:
         return False
-    cls = type(backend)
-    module_name = getattr(cls, "__module__", "") or ""
-    cls_name = getattr(cls, "__name__", "") or ""
-    if "keyring.backends.fail" in module_name or "keyring.backends.null" in module_name:
+    cls = type(kr)
+    mod_name = getattr(cls, "__module__", "")
+    cls_name = getattr(cls, "__name__", "")
+    if mod_name in {"keyring.backends.fail", "keyring.backends.null"}:
         return False
-    if cls_name.lower() in {"failkeyring", "nullkeyring", "chainerbackend"}:
-        # ChainerBackend delegates to child backends; check if it has any usable child.
-        if cls_name.lower() == "chainerbackend":
-            backends = getattr(backend, "backends", None)
-            if isinstance(backends, (list, tuple)):
-                return any(_is_usable_keyring_backend(child) for child in backends)
-        return False
-    priority = getattr(backend, "priority", None)
+    if cls_name == "ChainerBackend":
+        chained = getattr(kr, "backends", None)
+        if chained is not None:
+            return any(_is_usable_keyring_backend(b) for b in chained)
+    priority = getattr(kr, "priority", 1)
     return not (isinstance(priority, (int, float)) and priority <= 0)
 
 
 class KeyringCredentialStore:
-    """Persistent :class:`CredentialStore` backed by the native OS keyring."""
+    """Persistent credential store backed by the native OS keyring."""
 
     backend_name: str = "keyring"
 
@@ -127,128 +115,118 @@ class KeyringCredentialStore:
         *,
         service_name: str = DEFAULT_KEYRING_SERVICE,
         account: str = DEFAULT_KEYRING_ACCOUNT,
-        keyring_module: Any = None,
+        backend: Any | None = None,
     ) -> None:
-        """Initialize an OS keyring credential store.
+        """Initialize a keyring credential store.
 
         Args:
-            service_name: Keyring service namespace (defaults to ``"imednet"``).
-            account: Keyring account/username key (defaults to ``"default"``).
-            keyring_module: Optional injected keyring-compatible module for testing.
+            service_name: Keyring service identifier.
+            account: Keyring account or profile identifier.
+            backend: Optional keyring-compatible backend object (for testing or custom injection).
         """
         self._service_name = service_name
         self._account = account
-        self._keyring_module = keyring_module
+        self._backend = backend
 
-    def _get_keyring_module(self) -> Any:
-        if self._keyring_module is not None:
-            return self._keyring_module
-        return _import_keyring()
+    @property
+    def service_name(self) -> str:
+        """Return the configured keyring service name."""
+        return self._service_name
+
+    @property
+    def account(self) -> str:
+        """Return the configured keyring account name."""
+        return self._account
 
     @classmethod
-    def is_available(cls, *, keyring_module: Any = None) -> bool:
-        """Return True when ``keyring`` is installed and has an active OS backend."""
+    def is_available(cls, *, backend: Any | None = None) -> bool:
+        """Return True when the optional ``keyring`` extra and an OS backend are available."""
+        if backend is not None:
+            return True
+        if importlib.util.find_spec("keyring") is None:
+            return False
         try:
-            kr = keyring_module if keyring_module is not None else _import_keyring()
-            get_keyring = getattr(kr, "get_keyring", None)
-            if callable(get_keyring):
-                return _is_usable_keyring_backend(get_keyring())
-            return callable(getattr(kr, "get_password", None)) and callable(
-                getattr(kr, "set_password", None)
-            )
+            import keyring
+
+            kr = keyring.get_keyring()
+            return _is_usable_keyring_backend(kr)
         except Exception:
             return False
 
+    def _resolve_backend(self) -> Any:
+        """Return the active keyring backend or raise :class:`ConfigurationError`."""
+        if self._backend is not None:
+            return self._backend
+        try:
+            import keyring
+        except ImportError:
+            raise ConfigurationError(
+                "OS keyring backend requires the optional keyring extra. "
+                "Install it with: pip install 'imednet[keyring]'"
+            ) from None
+        try:
+            kr = keyring.get_keyring()
+        except Exception:
+            kr = None
+        if not _is_usable_keyring_backend(kr):
+            raise ConfigurationError(
+                "No operational OS keyring backend is available in this environment."
+            )
+        return keyring
+
     def get_credentials(self) -> Credentials | None:
-        """Read credentials from the OS keyring, returning None when absent."""
-        kr = self._get_keyring_module()
-        raw = kr.get_password(self._service_name, self._account)
-        if raw is None:
+        """Read and deserialize stored credentials from the OS keyring."""
+        backend = self._resolve_backend()
+        raw = backend.get_password(self._service_name, self._account)
+        if not raw:
             return None
-        if not isinstance(raw, str):
-            raise ValueError("Keyring returned a non-string credential payload")
         return _deserialize_credentials(raw)
 
     def set_credentials(self, credentials: Credentials) -> None:
-        """Persist credentials in the OS keyring."""
-        kr = self._get_keyring_module()
+        """Persist *credentials* to the OS keyring."""
+        backend = self._resolve_backend()
         payload = _serialize_credentials(credentials)
-        kr.set_password(self._service_name, self._account, payload)
+        backend.set_password(self._service_name, self._account, payload)
 
     def clear(self) -> None:
-        """Remove stored credentials from the OS keyring if present."""
-        kr = self._get_keyring_module()
+        """Delete stored credentials from the OS keyring if present."""
+        backend = self._resolve_backend()
         try:
-            kr.delete_password(self._service_name, self._account)
+            backend.delete_password(self._service_name, self._account)
         except Exception as exc:
-            errors_mod = getattr(kr, "errors", None)
-            delete_err = getattr(errors_mod, "PasswordDeleteError", None)
-            if delete_err is not None and isinstance(exc, delete_err):
-                return
             if type(exc).__name__ == "PasswordDeleteError":
                 return
             raise
 
     def __repr__(self) -> str:
-        """Return a redacted description without exposing stored secrets."""
-        return "KeyringCredentialStore(<redacted>)"
-
-
-def _import_fernet() -> tuple[Any, Any]:
-    """Lazily import Fernet and InvalidToken from ``cryptography``."""
-    try:
-        from cryptography.fernet import Fernet, InvalidToken
-    except ImportError as exc:
-        raise ConfigurationError(
-            "Encrypted vault backend requires the optional 'crypto' extra: "
-            "install with `pip install 'imednet[crypto]'`."
-        ) from exc
-    return Fernet, InvalidToken
-
-
-def _is_raw_fernet_key(secret: str | bytes) -> bytes | None:
-    """Return raw Fernet key bytes if *secret* is already a valid 32-byte urlsafe b64 key."""
-    raw_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
-    raw_bytes = raw_bytes.strip()
-    if len(raw_bytes) != 44:
-        return None
-    try:
-        decoded = base64.urlsafe_b64decode(raw_bytes)
-    except Exception:
-        return None
-    if len(decoded) == 32 and base64.urlsafe_b64encode(decoded) == raw_bytes:
-        return raw_bytes
-    return None
+        """Return a redacted description without exposing secret values."""
+        return (
+            f"KeyringCredentialStore(service_name={self._service_name!r}, "
+            f"account={self._account!r}, credentials=<redacted>)"
+        )
 
 
 def _derive_fernet_key_from_passphrase(
-    passphrase: str | bytes,
+    passphrase: str,
     *,
     salt: bytes,
     iterations: int = _PBKDF2_ITERATIONS,
 ) -> bytes:
-    """Derive a 32-byte urlsafe base64 Fernet key from *passphrase* via PBKDF2-HMAC-SHA256."""
+    """Derive a URL-safe base64 32-byte Fernet key from *passphrase* and *salt*."""
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-    passphrase_bytes = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
         iterations=iterations,
     )
-    return base64.urlsafe_b64encode(kdf.derive(passphrase_bytes))
-
-
-def _ensure_private_permissions(path: Path, mode: int) -> None:
-    """Set POSIX permissions on *path* when supported by the host OS."""
-    if os.name == "posix":
-        os.chmod(path, mode)
+    return base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
 
 
 class EncryptedFileCredentialStore:
-    """Persistent :class:`CredentialStore` using a ``0600`` Fernet-encrypted local vault."""
+    """Persistent credential store backed by a ``0600`` Fernet-encrypted local file."""
 
     backend_name: str = "vault"
 
@@ -256,131 +234,161 @@ class EncryptedFileCredentialStore:
         self,
         path: Path | str | None = None,
         *,
-        vault_key: str | bytes | None = None,
+        key: str | bytes | None = None,
+        passphrase: str | None = None,
     ) -> None:
-        """Initialize an encrypted local vault store.
+        """Initialize an encrypted file credential store.
 
         Args:
-            path: Vault file path (defaults to :func:`default_vault_path`).
-            vault_key: Optional Fernet key or passphrase. When omitted, reads
-                ``IMEDNET_VAULT_KEY`` from the environment on access.
+            path: Path to the encrypted vault file. Defaults to :func:`default_vault_path`.
+            key: Optional Fernet key (or ``IMEDNET_VAULT_KEY`` env var).
+            passphrase: Optional passphrase for PBKDF2 key derivation (or ``IMEDNET_VAULT_PASSPHRASE``).
         """
         self._path = Path(path).expanduser() if path is not None else default_vault_path()
-        self._vault_key = vault_key
+        self._key = key
+        self._passphrase = passphrase
 
     @property
     def path(self) -> Path:
-        """Return the filesystem path of the encrypted vault file."""
+        """Return the vault file path."""
         return self._path
-
-    def exists(self) -> bool:
-        """Return True when the encrypted vault file currently exists on disk."""
-        return self._path.is_file()
 
     @classmethod
     def is_available(cls) -> bool:
-        """Return True when ``cryptography.fernet`` is installed."""
-        try:
-            _import_fernet()
-            return True
-        except ConfigurationError:
-            return False
+        """Return True when the optional ``cryptography`` extra is installed."""
+        return importlib.util.find_spec("cryptography.fernet") is not None
 
-    def _resolve_secret(self) -> str | bytes:
-        if self._vault_key is not None:
-            if isinstance(self._vault_key, str) and not self._vault_key.strip():
-                raise ValueError("Vault unlock key cannot be empty")
-            if isinstance(self._vault_key, bytes) and not self._vault_key.strip():
-                raise ValueError("Vault unlock key cannot be empty")
-            return self._vault_key
-        env_key = os.environ.get(VAULT_KEY_ENV, "")
-        if env_key.strip():
-            return env_key
-        raise ValueError(
-            f"Encrypted credential vault requires an unlock key ({VAULT_KEY_ENV} is not set)"
-        )
-
-    def get_credentials(self) -> Credentials | None:
-        """Decrypt and return stored credentials, or None if the vault file does not exist."""
-        if not self._path.is_file():
+    def _effective_key(self) -> bytes | None:
+        raw = self._key if self._key is not None else os.getenv(VAULT_KEY_ENV)
+        if raw is None:
             return None
-        fernet_cls, invalid_token_cls = _import_fernet()
-        secret = self._resolve_secret()
-        envelope = json.loads(self._path.read_text(encoding="utf-8"))
-        if not isinstance(envelope, dict) or envelope.get("version") != _VAULT_ENVELOPE_VERSION:
-            raise ValueError("Unsupported or corrupted credential vault format")
-        kdf_name = envelope.get("kdf")
-        ciphertext = envelope.get("ciphertext")
-        if not isinstance(ciphertext, str) or not ciphertext:
-            raise ValueError("Credential vault is missing ciphertext")
+        if isinstance(raw, bytes):
+            stripped = raw.strip()
+            return stripped or None
+        stripped_str = raw.strip()
+        return stripped_str.encode("utf-8") if stripped_str else None
 
-        if kdf_name == "raw-fernet":
-            fernet_key = _is_raw_fernet_key(secret)
-            if fernet_key is None:
-                raise ValueError("Vault requires a valid Fernet key")
-        elif kdf_name == "pbkdf2-sha256":
-            salt_b64 = envelope.get("salt")
-            iterations = envelope.get("iterations")
-            if not isinstance(salt_b64, str) or not isinstance(iterations, int) or iterations <= 0:
-                raise ValueError("Credential vault KDF metadata is invalid")
-            salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
-            fernet_key = _derive_fernet_key_from_passphrase(
-                secret, salt=salt, iterations=iterations
-            )
-        else:
-            raise ValueError("Unsupported credential vault KDF")
+    def _effective_passphrase(self) -> str | None:
+        raw = self._passphrase if self._passphrase is not None else os.getenv(VAULT_PASSPHRASE_ENV)
+        if raw is None:
+            return None
+        return raw if raw else None
 
-        try:
-            plaintext = fernet_cls(fernet_key).decrypt(ciphertext.encode("utf-8")).decode("utf-8")
-        except invalid_token_cls as exc:
-            raise ValueError("Failed to decrypt credential vault") from exc
-        return _deserialize_credentials(plaintext)
+    def has_unlock_material(self) -> bool:
+        """Return True when a Fernet key or passphrase is configured."""
+        return self._effective_key() is not None or self._effective_passphrase() is not None
 
-    def set_credentials(self, credentials: Credentials) -> None:
-        """Encrypt and atomically write *credentials* to the ``0600`` vault file."""
-        fernet_cls, _ = _import_fernet()
-        secret = self._resolve_secret()
-        payload = _serialize_credentials(credentials).encode("utf-8")
-
-        raw_key = _is_raw_fernet_key(secret)
-        if raw_key is not None:
-            token = fernet_cls(raw_key).encrypt(payload).decode("ascii")
-            envelope: dict[str, Any] = {
-                "version": _VAULT_ENVELOPE_VERSION,
-                "kdf": "raw-fernet",
-                "ciphertext": token,
-            }
-        else:
-            salt = os.urandom(16)
+    def _resolve_write_material(self) -> tuple[bytes, dict[str, Any]]:
+        key_bytes = self._effective_key()
+        if key_bytes is not None:
+            return key_bytes, {"version": 1, "kdf": "fernet"}
+        passphrase = self._effective_passphrase()
+        if passphrase is not None:
+            salt = secrets.token_bytes(16)
             derived = _derive_fernet_key_from_passphrase(
-                secret,
+                passphrase,
                 salt=salt,
                 iterations=_PBKDF2_ITERATIONS,
             )
-            token = fernet_cls(derived).encrypt(payload).decode("ascii")
-            envelope = {
-                "version": _VAULT_ENVELOPE_VERSION,
+            return derived, {
+                "version": 1,
                 "kdf": "pbkdf2-sha256",
                 "iterations": _PBKDF2_ITERATIONS,
                 "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
-                "ciphertext": token,
             }
+        raise ConfigurationError(
+            "Encrypted credential vault requires a key or passphrase "
+            f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV})."
+        )
+
+    def _resolve_read_key(self, envelope: dict[str, Any]) -> bytes:
+        kdf_name = envelope.get("kdf")
+        if kdf_name == "fernet":
+            key_bytes = self._effective_key()
+            if key_bytes is None:
+                raise ConfigurationError(
+                    f"Encrypted credential vault requires {VAULT_KEY_ENV} to unlock."
+                )
+            return key_bytes
+        if kdf_name == "pbkdf2-sha256":
+            passphrase = self._effective_passphrase()
+            if passphrase is None:
+                raise ConfigurationError(
+                    f"Encrypted credential vault requires {VAULT_PASSPHRASE_ENV} to unlock."
+                )
+            salt_b64 = envelope.get("salt")
+            iterations = envelope.get("iterations", _PBKDF2_ITERATIONS)
+            if (
+                not isinstance(salt_b64, str)
+                or not isinstance(iterations, int)
+                or iterations < _MIN_PBKDF2_ITERATIONS
+            ):
+                raise ValueError("Invalid vault key derivation metadata")
+            salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+            return _derive_fernet_key_from_passphrase(
+                passphrase,
+                salt=salt,
+                iterations=iterations,
+            )
+        raise ValueError(f"Unsupported vault KDF: {kdf_name!r}")
+
+    def get_credentials(self) -> Credentials | None:
+        """Decrypt and return stored credentials, or ``None`` if the vault does not exist."""
+        if not self._path.exists():
+            return None
+        raw_envelope = self._path.read_text(encoding="utf-8")
+        envelope = json.loads(raw_envelope)
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("ciphertext"), str):
+            raise ValueError("Invalid encrypted credential vault format")
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError:
+            raise ConfigurationError(
+                "Encrypted vault backend requires the optional crypto extra. "
+                "Install it with: pip install 'imednet[crypto]'"
+            ) from None
+        key_bytes = self._resolve_read_key(envelope)
+        plaintext = (
+            Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
+        )
+        return _deserialize_credentials(plaintext)
+
+    def set_credentials(self, credentials: Credentials) -> None:
+        """Encrypt *credentials* and atomically write the ``0600`` vault file."""
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError:
+            raise ConfigurationError(
+                "Encrypted vault backend requires the optional crypto extra. "
+                "Install it with: pip install 'imednet[crypto]'"
+            ) from None
+        key_bytes, header = self._resolve_write_material()
+        plaintext = _serialize_credentials(credentials).encode("utf-8")
+        ciphertext = Fernet(key_bytes).encrypt(plaintext).decode("ascii")
+        envelope = {**header, "ciphertext": ciphertext}
+        serialized = json.dumps(envelope, separators=(",", ":")) + "\n"
 
         parent = self._path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        _ensure_private_permissions(parent, _VAULT_DIR_MODE)
+        if os.name == "posix":
+            os.chmod(parent, 0o700)
 
-        encoded = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".credentials.", suffix=".tmp", dir=str(parent))
-        tmp_path = Path(tmp_name)
+        tmp_name = f".{self._path.name}.{secrets.token_hex(8)}.tmp"
+        tmp_path = parent / tmp_name
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd_owned = False
         try:
-            _ensure_private_permissions(tmp_path, _VAULT_FILE_MODE)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(encoded)
-            _ensure_private_permissions(tmp_path, _VAULT_FILE_MODE)
+                fd_owned = True
+                handle.write(serialized)
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, self._path)
-            _ensure_private_permissions(self._path, _VAULT_FILE_MODE)
+            if os.name == "posix":
+                os.chmod(self._path, 0o600)
         except Exception:
+            if not fd_owned:
+                os.close(fd)
             tmp_path.unlink(missing_ok=True)
             raise
 
@@ -388,92 +396,104 @@ class EncryptedFileCredentialStore:
         """Delete the encrypted vault file if it exists."""
         self._path.unlink(missing_ok=True)
 
+    def file_mode_octal(self) -> str | None:
+        """Return POSIX permission bits (e.g. ``'0600'``) if the vault file exists."""
+        if not self._path.exists():
+            return None
+        mode = stat.S_IMODE(self._path.stat().st_mode)
+        return f"{mode:04o}"
+
     def __repr__(self) -> str:
-        """Return a redacted description without exposing keys or secrets."""
-        return "EncryptedFileCredentialStore(<redacted>)"
+        """Return a redacted description without exposing keys or secret values."""
+        return f"EncryptedFileCredentialStore(path={str(self._path)!r}, credentials=<redacted>)"
 
 
 def resolve_credential_store(
-    *,
     backend: str | None = None,
+    *,
     vault_path: Path | str | None = None,
     vault_key: str | bytes | None = None,
+    vault_passphrase: str | None = None,
     service_name: str = DEFAULT_KEYRING_SERVICE,
     account: str = DEFAULT_KEYRING_ACCOUNT,
-    create_if_missing: bool = False,
-    keyring_module: Any = None,
+    for_write: bool = False,
 ) -> CredentialStore | None:
     """Resolve the active persistent :class:`CredentialStore` backend.
 
-    Selects the OS keyring when available and falls back to the encrypted local
-    vault when configured or requested.
+    Selects the native OS keyring when available and falls back to the encrypted
+    local vault when configured, present on disk, or requested for writing.
 
     Args:
-        backend: Explicit backend selector (``"auto"``, ``"keyring"``, ``"vault"``,
-            or ``"none"``). Defaults to ``IMEDNET_CREDENTIAL_BACKEND`` or ``"auto"``.
-        vault_path: Optional path override for :class:`EncryptedFileCredentialStore`.
-        vault_key: Optional unlock key or passphrase for the encrypted vault.
-        service_name: Keyring service namespace.
-        account: Keyring account identifier.
-        create_if_missing: When True (e.g., during ``imednet auth login``), allow
-            selecting the encrypted vault even before a vault file exists on disk.
-        keyring_module: Optional injected keyring module for testing.
+        backend: Explicit backend override (``auto``, ``keyring``, ``vault``, ``none``).
+            Defaults to ``IMEDNET_CREDENTIAL_BACKEND`` or ``auto``.
+        vault_path: Optional override for the encrypted vault file path.
+        vault_key: Optional Fernet key for the encrypted vault.
+        vault_passphrase: Optional passphrase for the encrypted vault.
+        service_name: Keyring service name.
+        account: Keyring account name.
+        for_write: When True in ``auto`` mode, allow selecting the encrypted vault
+            even if the vault file does not yet exist.
 
     Returns:
-        A configured :class:`CredentialStore`, or ``None`` when disabled or no
-        persistent store is available/configured.
+        A configured :class:`CredentialStore`, or ``None`` when disabled or unavailable.
 
     Raises:
-        ConfigurationError: If an unknown backend is requested or an explicitly
+        ConfigurationError: If an unknown backend name is supplied or an explicitly
             requested backend is unavailable.
     """
-    raw_backend = backend if backend is not None else os.environ.get(CREDENTIAL_BACKEND_ENV, "auto")
-    selected = raw_backend.strip().lower() or "auto"
+    raw_backend = backend if backend is not None else os.getenv(CREDENTIAL_BACKEND_ENV, "auto")
+    normalized = (raw_backend or "auto").strip().lower().replace("-", "_")
+    if normalized in {"encrypted_file", "file"}:
+        normalized = "vault"
+    if normalized == "disabled":
+        normalized = "none"
 
-    if selected in {"none", "disabled", "off"}:
+    if normalized not in _VALID_BACKENDS:
+        allowed = ", ".join(_VALID_BACKENDS)
+        raise ConfigurationError(
+            f"Invalid credential backend {raw_backend!r}; expected one of: {allowed}"
+        )
+
+    if normalized == "none":
         return None
 
-    if selected == "keyring":
-        if not KeyringCredentialStore.is_available(keyring_module=keyring_module):
+    if normalized == "keyring":
+        store = KeyringCredentialStore(service_name=service_name, account=account)
+        if not store.is_available():
             raise ConfigurationError(
-                "OS keyring credential store is unavailable. "
-                "Install `imednet[keyring]` on a desktop session or use `--backend vault`."
+                "OS keyring backend was explicitly requested but is not available. "
+                "Install 'imednet[keyring]' and ensure an OS keyring service is running, "
+                "or use '--backend vault'."
             )
-        return KeyringCredentialStore(
-            service_name=service_name,
-            account=account,
-            keyring_module=keyring_module,
-        )
+        return store
 
-    if selected == "vault":
-        if not EncryptedFileCredentialStore.is_available():
+    if normalized == "vault":
+        vault_store = EncryptedFileCredentialStore(
+            path=vault_path,
+            key=vault_key,
+            passphrase=vault_passphrase,
+        )
+        if not vault_store.is_available():
             raise ConfigurationError(
-                "Encrypted vault credential store is unavailable. "
-                "Install `imednet[crypto]` to enable encrypted local storage."
+                "Encrypted vault backend was explicitly requested but requires the optional "
+                "crypto extra. Install it with: pip install 'imednet[crypto]'"
             )
-        return EncryptedFileCredentialStore(path=vault_path, vault_key=vault_key)
-
-    if selected != "auto":
-        raise ConfigurationError(
-            f"Invalid credential backend {raw_backend!r}; expected one of: auto, keyring, vault, none"
-        )
-
-    if KeyringCredentialStore.is_available(keyring_module=keyring_module):
-        return KeyringCredentialStore(
-            service_name=service_name,
-            account=account,
-            keyring_module=keyring_module,
-        )
-
-    vault_store = EncryptedFileCredentialStore(path=vault_path, vault_key=vault_key)
-    has_vault_signal = (
-        create_if_missing
-        or vault_store.exists()
-        or vault_key is not None
-        or bool(os.environ.get(VAULT_KEY_ENV, "").strip())
-        or bool(os.environ.get(VAULT_PATH_ENV, "").strip())
-    )
-    if has_vault_signal and EncryptedFileCredentialStore.is_available():
         return vault_store
 
+    # Auto mode: prefer OS keyring when available, then encrypted vault if present/configured.
+    if KeyringCredentialStore.is_available():
+        return KeyringCredentialStore(service_name=service_name, account=account)
+
+    vault_store = EncryptedFileCredentialStore(
+        path=vault_path,
+        key=vault_key,
+        passphrase=vault_passphrase,
+    )
+    if vault_store.is_available() and (
+        for_write
+        or vault_store.path.exists()
+        or vault_store.has_unlock_material()
+        or vault_path is not None
+    ):
+        return vault_store
     return None

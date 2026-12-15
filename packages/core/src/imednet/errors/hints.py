@@ -8,24 +8,24 @@ MissingCredentialKind = Literal["both", "api_key", "security_key"]
 
 _CONFIG_HINT_BOTH = (
     "IMEDNET_API_KEY and IMEDNET_SECURITY_KEY environment variables must be set. "
-    "Alternatively, run `imednet auth login`, set IMEDNET_OIDC_TOKEN, or enable "
+    "Alternatively, run 'imednet auth login', set IMEDNET_OIDC_TOKEN, or enable "
     "simulation_mode=True (IMEDNET_SIMULATION_MODE=true)."
 )
 _CONFIG_HINT_API_KEY = (
     "IMEDNET_API_KEY environment variable must be set alongside IMEDNET_SECURITY_KEY. "
-    "Alternatively, run `imednet auth login`, set IMEDNET_OIDC_TOKEN, or enable "
+    "Alternatively, run 'imednet auth login', set IMEDNET_OIDC_TOKEN, or enable "
     "simulation_mode=True (IMEDNET_SIMULATION_MODE=true)."
 )
 _CONFIG_HINT_SECURITY_KEY = (
     "IMEDNET_SECURITY_KEY environment variable must be set alongside IMEDNET_API_KEY. "
-    "Alternatively, run `imednet auth login`, set IMEDNET_OIDC_TOKEN, or enable "
+    "Alternatively, run 'imednet auth login', set IMEDNET_OIDC_TOKEN, or enable "
     "simulation_mode=True (IMEDNET_SIMULATION_MODE=true)."
 )
 
 AUTHENTICATION_RECOVERY_HINT = (
-    "Verify your stored credentials (`imednet auth status` / `imednet auth login`) "
-    "or IMEDNET_API_KEY and IMEDNET_SECURITY_KEY (or IMEDNET_OIDC_TOKEN) "
-    "and confirm they have not expired."
+    "Verify your IMEDNET_API_KEY and IMEDNET_SECURITY_KEY (or IMEDNET_OIDC_TOKEN) "
+    "credentials, confirm they have not expired, or run 'imednet auth login' to update "
+    "stored credentials."
 )
 AUTHORIZATION_RECOVERY_HINT = (
     "Verify that your account or API key has permission to access this study or resource."

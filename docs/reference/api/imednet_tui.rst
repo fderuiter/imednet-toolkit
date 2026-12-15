@@ -33,6 +33,14 @@ imednet\_tui.palette module
    :members:
    :show-inheritance:
 
+imednet\_tui.profiles\_modal module
+-----------------------------------
+
+.. automodule:: imednet_tui.profiles_modal
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet\_tui.terminal module
 ----------------------------
 

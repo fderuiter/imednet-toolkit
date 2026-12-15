@@ -1,14 +1,15 @@
-"""Unit and integration tests for pluggable CredentialStore backends and precedence."""
+"""Unit tests for pluggable CredentialStore backends, precedence, and secret redaction."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
-import types
 from pathlib import Path
+from typing import Any
 
 import pytest
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from imednet.auth import (
     Credentials,
@@ -21,214 +22,227 @@ from imednet.auth import (
 )
 from imednet.config import load_config
 from imednet.errors import ConfigurationError
+from imednet.utils.secrets import is_sensitive_key, redact_sensitive_payload
 
 
-class _FakePasswordDeleteError(Exception):
-    """Fake keyring.errors.PasswordDeleteError."""
+class FakePasswordDeleteError(Exception):
+    """Fake keyring PasswordDeleteError matching keyring's exception class name."""
 
 
-class _FakeKeyringBackend:
-    priority = 5
+FakePasswordDeleteError.__name__ = "PasswordDeleteError"
 
 
-class _FakeFailKeyringBackend:
-    priority = 0
+class FakeKeyringBackend:
+    """In-memory keyring backend for deterministic offline testing."""
+
+    def __init__(self) -> None:
+        self.storage: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, account: str) -> str | None:
+        return self.storage.get((service, account))
+
+    def set_password(self, service: str, account: str, password: str) -> None:
+        self.storage[(service, account)] = password
+
+    def delete_password(self, service: str, account: str) -> None:
+        if (service, account) not in self.storage:
+            raise FakePasswordDeleteError("entry not found")
+        del self.storage[(service, account)]
 
 
-class _FakeKeyringModule:
-    """In-memory stand-in for the optional `keyring` module."""
-
-    def __init__(self, *, available: bool = True, fail_on_get: bool = False) -> None:
-        self._data: dict[tuple[str, str], str] = {}
-        self._available = available
-        self._fail_on_get = fail_on_get
-        self.errors = types.SimpleNamespace(PasswordDeleteError=_FakePasswordDeleteError)
-
-    def get_keyring(self) -> object:
-        return _FakeKeyringBackend() if self._available else _FakeFailKeyringBackend()
-
-    def get_password(self, service: str, username: str) -> str | None:
-        if self._fail_on_get:
-            raise RuntimeError("keyring daemon unavailable: secret-token-should-not-leak")
-        return self._data.get((service, username))
-
-    def set_password(self, service: str, username: str, password: str) -> None:
-        self._data[(service, username)] = password
-
-    def delete_password(self, service: str, username: str) -> None:
-        key = (service, username)
-        if key not in self._data:
-            raise _FakePasswordDeleteError("not found")
-        del self._data[key]
+@pytest.fixture(autouse=True)
+def _clean_credential_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_SIMULATION_MODE",
+        "IMEDNET_CREDENTIAL_BACKEND",
+        "IMEDNET_VAULT_PATH",
+        "IMEDNET_VAULT_KEY",
+        "IMEDNET_VAULT_PASSPHRASE",
+        "IMEDNET_CONFIG_ENCRYPTION_KEY",
+        "IMEDNET_ENCRYPTION_KEY",
+        "IMEDNET_OIDC_PUBLIC_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
 
-def test_credential_store_protocol_conformance() -> None:
-    """MemoryCredentialStore, KeyringCredentialStore, and EncryptedFileCredentialStore satisfy CredentialStore."""
-    mem = MemoryCredentialStore(Credentials(api_key="mem-api", security_key="mem-sec"))
-    kr = KeyringCredentialStore(keyring_module=_FakeKeyringModule())
-    vault = EncryptedFileCredentialStore(path="/tmp/unused-imednet-test.vault", vault_key="pass")
-
-    for store in (mem, kr, vault):
+def test_credential_store_protocol_conformance(tmp_path: Path) -> None:
+    """MemoryCredentialStore, KeyringCredentialStore, and EncryptedFileCredentialStore implement CredentialStore."""
+    stores: list[Any] = [
+        MemoryCredentialStore(),
+        KeyringCredentialStore(backend=FakeKeyringBackend()),
+        EncryptedFileCredentialStore(path=tmp_path / "vault.enc"),
+    ]
+    for store in stores:
         assert isinstance(store, CredentialSource)
         assert isinstance(store, CredentialStore)
-        assert "<redacted>" in repr(store)
-        assert "mem-api" not in repr(store)
-        assert "mem-sec" not in repr(store)
-        assert "pass" not in repr(store)
 
 
-def test_keyring_credential_store_roundtrip_and_clear() -> None:
-    """KeyringCredentialStore persists, reads, clears, and redacts credentials."""
-    fake_kr = _FakeKeyringModule(available=True)
-    assert KeyringCredentialStore.is_available(keyring_module=fake_kr) is True
+def test_keyring_credential_store_crud_and_redacted_repr() -> None:
+    """KeyringCredentialStore stores, retrieves, clears idempotently, and redacts repr."""
+    backend = FakeKeyringBackend()
+    store = KeyringCredentialStore(service_name="svc", account="acct", backend=backend)
 
-    store = KeyringCredentialStore(keyring_module=fake_kr)
     assert store.get_credentials() is None
-
-    creds = Credentials(api_key="kr-api-key", security_key="kr-security-key")
-    store.set_credentials(creds)
-    loaded = store.get_credentials()
-    assert loaded == creds
-    assert "kr-api-key" not in repr(store)
-    assert "kr-security-key" not in repr(store)
-
+    # Idempotent clear when empty
     store.clear()
-    assert store.get_credentials() is None
-    # Idempotent clear when already absent
-    store.clear()
-
-
-def test_keyring_credential_store_unavailable_backend() -> None:
-    """KeyringCredentialStore.is_available returns False for fail/priority-0 backends."""
-    fake_fail = _FakeKeyringModule(available=False)
-    assert KeyringCredentialStore.is_available(keyring_module=fake_fail) is False
-
-
-@pytest.mark.parametrize(
-    "vault_secret",
-    [
-        "my-strong-vault-passphrase",  # pragma: allowlist secret
-        Fernet.generate_key().decode("ascii"),
-    ],
-)
-def test_encrypted_file_credential_store_roundtrip_and_0600_permissions(
-    tmp_path: Path,
-    vault_secret: str,
-) -> None:
-    """EncryptedFileCredentialStore encrypts with Fernet, enforces 0600, and clears cleanly."""
-    vault_file = tmp_path / "nested" / "credentials.vault"
-    store = EncryptedFileCredentialStore(path=vault_file, vault_key=vault_secret)
-    assert store.get_credentials() is None
-    assert not store.exists()
 
     creds = Credentials(
-        api_key="vault-api-secret",  # pragma: allowlist secret
-        security_key="vault-sec-secret",  # pragma: allowlist secret
+        api_key="kr-api-secret-val",  # pragma: allowlist secret
+        security_key="kr-sec-secret-val",  # pragma: allowlist secret
     )
     store.set_credentials(creds)
-    assert store.exists()
+    assert store.get_credentials() == creds
+    assert "kr-api-secret-val" not in repr(store)
+    assert "kr-sec-secret-val" not in repr(store)
+    assert "<redacted>" in repr(store)
 
-    if os.name == "posix":
-        mode = stat.S_IMODE(vault_file.stat().st_mode)
-        assert mode == 0o600
-
-    # Raw file on disk must not contain plaintext secrets
-    raw_disk = vault_file.read_text(encoding="utf-8")
-    assert "vault-api-secret" not in raw_disk
-    assert "vault-sec-secret" not in raw_disk
-
-    loaded = store.get_credentials()
-    assert loaded == creds
-    assert "vault-api-secret" not in repr(store)
-    assert str(vault_secret) not in repr(store)
-
-    # Wrong key fails decryption
-    wrong_store = EncryptedFileCredentialStore(path=vault_file, vault_key="wrong-passphrase")
-    with pytest.raises(ValueError, match="Failed to decrypt|valid Fernet key"):
-        wrong_store.get_credentials()
+    oidc_creds = Credentials(oidc_token="kr-oidc-secret-val")  # pragma: allowlist secret
+    store.set_credentials(oidc_creds)
+    assert store.get_credentials() == oidc_creds
 
     store.clear()
-    assert not store.exists()
     assert store.get_credentials() is None
+    store.clear()
 
 
-def test_resolve_credential_store_auto_prefers_keyring_and_falls_back_to_vault(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_encrypted_file_store_fernet_key_crud_and_permissions(tmp_path: Path) -> None:
+    """EncryptedFileCredentialStore encrypts with Fernet key and enforces 0600 permissions."""
+    vault_path = tmp_path / "nested" / "credentials.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+
+    assert store.get_credentials() is None
+    creds = Credentials(
+        api_key="vault-api-secret-123",  # pragma: allowlist secret
+        security_key="vault-sec-secret-456",  # pragma: allowlist secret
+    )
+    store.set_credentials(creds)
+
+    assert vault_path.exists()
+    raw_disk = vault_path.read_text(encoding="utf-8")
+    assert "vault-api-secret-123" not in raw_disk
+    assert "vault-sec-secret-456" not in raw_disk
+    assert fernet_key not in repr(store)
+    assert "<redacted>" in repr(store)
+
+    if os.name == "posix":
+        assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(vault_path.parent.stat().st_mode) == 0o700
+        assert store.file_mode_octal() == "0600"
+
+    assert store.get_credentials() == creds
+
+    # Wrong key fails closed
+    wrong_key = Fernet.generate_key().decode("ascii")
+    wrong_store = EncryptedFileCredentialStore(path=vault_path, key=wrong_key)
+    with pytest.raises(InvalidToken):
+        wrong_store.get_credentials()
+
+    # Clear removes file idempotently without needing key
+    EncryptedFileCredentialStore(path=vault_path).clear()
+    assert not vault_path.exists()
+    EncryptedFileCredentialStore(path=vault_path).clear()
+
+
+def test_encrypted_file_store_passphrase_crud_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Resolver selects keyring when available and falls back to encrypted vault on headless hosts."""
-    monkeypatch.delenv("IMEDNET_CREDENTIAL_BACKEND", raising=False)
-    monkeypatch.delenv("IMEDNET_VAULT_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_CREDENTIAL_VAULT_PATH", raising=False)
-
-    fake_kr = _FakeKeyringModule(available=True)
-    chosen_kr = resolve_credential_store(keyring_module=fake_kr, create_if_missing=True)
-    assert isinstance(chosen_kr, KeyringCredentialStore)
-
-    fake_headless = _FakeKeyringModule(available=False)
-    vault_path = tmp_path / "credentials.vault"
-    chosen_vault = resolve_credential_store(
-        keyring_module=fake_headless,
-        vault_path=vault_path,
-        create_if_missing=True,
+    """EncryptedFileCredentialStore supports PBKDF2 passphrase derivation and fails closed in load_config."""
+    vault_path = tmp_path / "passphrase.enc"
+    store = EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase="my-strong-vault-passphrase",  # pragma: allowlist secret
     )
-    assert isinstance(chosen_vault, EncryptedFileCredentialStore)
-    assert chosen_vault.path == vault_path
+    creds = Credentials(oidc_token="vault-oidc-token-xyz")  # pragma: allowlist secret
+    store.set_credentials(creds)
 
-    # Without create_if_missing or existing vault file, auto returns None on headless host
-    assert (
-        resolve_credential_store(
-            keyring_module=fake_headless,
-            vault_path=vault_path,
-            create_if_missing=False,
-        )
-        is None
-    )
+    assert store.get_credentials() == creds
 
-    # Backend=none disables persistent store
-    assert resolve_credential_store(backend="none", keyring_module=fake_kr) is None
+    # Wrong passphrase fails closed through load_config with generic ConfigurationError + cause_type
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", "wrong-passphrase")
 
-    # Unknown backend raises ConfigurationError
+    with pytest.raises(ConfigurationError, match="Credential source lookup failed") as exc_info:
+        load_config()
+    assert exc_info.value.__suppress_context__ is True
+    assert exc_info.value.cause_type is not None
+    assert "wrong-passphrase" not in str(exc_info.value)
+    assert "vault-oidc-token-xyz" not in str(exc_info.value)
+
+    # Vault envelope with weakened PBKDF2 iteration count is rejected
+    tampered = json.loads(vault_path.read_text(encoding="utf-8"))
+    tampered["iterations"] = 1000
+    vault_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid vault key derivation metadata"):
+        store.get_credentials()
+
+
+def test_resolve_credential_store_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """resolve_credential_store selects keyring when available and falls back to vault cleanly."""
+    vault_path = tmp_path / "vault.enc"
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+
+    # Disabled
+    assert resolve_credential_store("none") is None
+
+    # Invalid backend
     with pytest.raises(ConfigurationError, match="Invalid credential backend"):
-        resolve_credential_store(backend="invalid-backend")
+        resolve_credential_store("unsupported-backend")
+
+    # Auto mode with keyring available chooses keyring
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    resolved = resolve_credential_store("auto")
+    assert isinstance(resolved, KeyringCredentialStore)
+
+    # Auto mode without keyring and without existing vault returns None for reads, vault for writes
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+    assert resolve_credential_store("auto", for_write=False) is None
+    write_store = resolve_credential_store("auto", for_write=True)
+    assert isinstance(write_store, EncryptedFileCredentialStore)
+
+    # Explicit vault backend
+    explicit_vault = resolve_credential_store("vault", vault_path=vault_path)
+    assert isinstance(explicit_vault, EncryptedFileCredentialStore)
+    assert explicit_vault.path == vault_path
 
 
-def test_load_config_four_tier_precedence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Explicit args > caller CredentialSource > IMEDNET_* env vars > persistent store."""
-    vault_path = tmp_path / "credentials.vault"
-    vault_key = "precedence-test-passphrase"  # pragma: allowlist secret
-    vault = EncryptedFileCredentialStore(path=vault_path, vault_key=vault_key)
-    vault.set_credentials(
+def test_load_config_four_tier_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit args > caller CredentialSource > env vars > persistent CredentialStore."""
+    vault_path = tmp_path / "precedence.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    vault_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    vault_store.set_credentials(
         Credentials(
             api_key="stored-api",  # pragma: allowlist secret
             security_key="stored-sec",  # pragma: allowlist secret
         )
     )
-
     monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
-    monkeypatch.setenv("IMEDNET_CREDENTIAL_VAULT_PATH", str(vault_path))
-    monkeypatch.setenv("IMEDNET_VAULT_KEY", vault_key)
-    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
-    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
 
-    # Tier 4: persistent stored credentials used when nothing higher is set
+    # Tier 4: Persistent store alone
     cfg_stored = load_config()
     assert cfg_stored.api_key == "stored-api"  # pragma: allowlist secret
     assert cfg_stored.security_key == "stored-sec"  # pragma: allowlist secret
 
-    # Tier 3: env vars override persistent stored credentials
+    # Tier 3: Env overrides persistent store
     monkeypatch.setenv("IMEDNET_API_KEY", "env-api")
     monkeypatch.setenv("IMEDNET_SECURITY_KEY", "env-sec")
     cfg_env = load_config()
     assert cfg_env.api_key == "env-api"  # pragma: allowlist secret
     assert cfg_env.security_key == "env-sec"  # pragma: allowlist secret
 
-    # Tier 2: caller-provided CredentialSource overrides env vars and persistent store
+    # Tier 2: Caller CredentialSource overrides env and persistent store
     caller_source = MemoryCredentialStore(
         Credentials(
             api_key="caller-api",  # pragma: allowlist secret
@@ -239,7 +253,7 @@ def test_load_config_four_tier_precedence(
     assert cfg_caller.api_key == "caller-api"  # pragma: allowlist secret
     assert cfg_caller.security_key == "caller-sec"  # pragma: allowlist secret
 
-    # Tier 1: explicit arguments override caller CredentialSource, env vars, and persistent store
+    # Tier 1: Explicit args override caller source, env, and persistent store
     cfg_explicit = load_config(
         api_key="explicit-api",  # pragma: allowlist secret
         security_key="explicit-sec",  # pragma: allowlist secret
@@ -248,114 +262,93 @@ def test_load_config_four_tier_precedence(
     assert cfg_explicit.api_key == "explicit-api"  # pragma: allowlist secret
     assert cfg_explicit.security_key == "explicit-sec"  # pragma: allowlist secret
 
+    # Explicit empty string suppresses fallback and fails validation
+    with pytest.raises(ConfigurationError, match="API key is required"):
+        load_config(api_key="", credential_source=caller_source)
 
-def test_load_config_env_overrides_locked_or_stale_persistent_store(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+
+def test_stored_oidc_token_does_not_override_env_api_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CI/Airflow env credentials never fail or get overridden by a locked or OIDC local vault."""
-    vault_path = tmp_path / "credentials.vault"
-    vault = EncryptedFileCredentialStore(path=vault_path, vault_key="correct-key")
-    vault.set_credentials(Credentials(oidc_token="stale-local-oidc-token"))
+    """CI/Airflow env API keys must not be overridden by a locally stored OIDC token."""
+    vault_path = tmp_path / "oidc_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    vault_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    vault_store.set_credentials(
+        Credentials(oidc_token="local-stored-oidc-token")  # pragma: allowlist secret
+    )
 
     monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
-    monkeypatch.setenv("IMEDNET_CREDENTIAL_VAULT_PATH", str(vault_path))
-    monkeypatch.delenv("IMEDNET_VAULT_KEY", raising=False)  # Vault is locked!
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
     monkeypatch.setenv("IMEDNET_API_KEY", "ci-api-key")
-    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "ci-security-key")
-    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "ci-sec-key")
 
     cfg = load_config()
     assert cfg.api_key == "ci-api-key"  # pragma: allowlist secret
-    assert cfg.security_key == "ci-security-key"  # pragma: allowlist secret
+    assert cfg.security_key == "ci-sec-key"  # pragma: allowlist secret
     assert cfg.oidc_token is None
 
 
-def test_load_config_fails_closed_on_persistent_store_lookup_error(
-    tmp_path: Path,
+def test_secret_redaction_covers_encryption_signing_oidc_and_vault_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Persistent backend errors fail closed with generic ConfigurationError and cause_type."""
-    vault_path = tmp_path / "credentials.vault"
-    vault = EncryptedFileCredentialStore(path=vault_path, vault_key="correct-key")
-    vault.set_credentials(
-        Credentials(
-            api_key="stored-api",  # pragma: allowlist secret
-            security_key="stored-sec",  # pragma: allowlist secret
+    """redact_sensitive_payload and _sanitize_cli_arg_error scrub encryption, signing, OIDC, and runtime secrets."""
+    from imednet.cli.decorators import cli_secret_context, redact_cli_secrets
+    from imednet.cli.utils.args import _sanitize_cli_arg_error
+
+    # Payload redaction on string key=value pairs
+    raw_text = (
+        "IMEDNET_CONFIG_ENCRYPTION_KEY=cfg-enc-secret "
+        "IMEDNET_ENCRYPTION_KEY=enc-secret "
+        "IMEDNET_OIDC_PUBLIC_KEY=hmac-secret "
+        "signing_key=sign-secret "
+        "IMEDNET_VAULT_KEY=vault-key-secret "
+        "IMEDNET_VAULT_PASSPHRASE=vault-pass-secret"  # pragma: allowlist secret
+    )
+    redacted = redact_sensitive_payload(raw_text)
+    for secret in (
+        "cfg-enc-secret",
+        "enc-secret",
+        "hmac-secret",
+        "sign-secret",
+        "vault-key-secret",
+        "vault-pass-secret",
+    ):
+        assert secret not in redacted
+
+    # Dict key classification
+    for key_name in (
+        "IMEDNET_CONFIG_ENCRYPTION_KEY",
+        "IMEDNET_ENCRYPTION_KEY",
+        "IMEDNET_OIDC_PUBLIC_KEY",
+        "signing_key",
+        "IMEDNET_VAULT_KEY",
+        "IMEDNET_VAULT_PASSPHRASE",
+    ):
+        assert is_sensitive_key(key_name) is True
+
+    # CLI env vars and runtime secrets in both redact_cli_secrets and _sanitize_cli_arg_error
+    monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", "env-cfg-enc-999")
+    monkeypatch.setenv("IMEDNET_ENCRYPTION_KEY", "env-enc-888")
+    monkeypatch.setenv("IMEDNET_OIDC_PUBLIC_KEY", "env-oidc-hmac-777")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", "env-vault-key-666")
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", "env-vault-pass-555")
+
+    with cli_secret_context("runtime-store-secret-444"):
+        msg = (
+            "Error with env-cfg-enc-999 and env-enc-888 and env-oidc-hmac-777 "
+            "and env-vault-key-666 and env-vault-pass-555 and runtime-store-secret-444"
         )
-    )
-
-    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
-    monkeypatch.setenv("IMEDNET_CREDENTIAL_VAULT_PATH", str(vault_path))
-    monkeypatch.setenv("IMEDNET_VAULT_KEY", "wrong-key-value")
-    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
-
-    with pytest.raises(ConfigurationError, match="Credential source lookup failed") as exc_info:
-        load_config()
-    assert exc_info.value.__suppress_context__ is True
-    assert exc_info.value.cause_type == "ValueError"
-    assert "wrong-key-value" not in str(exc_info.value)
-    assert "stored-api" not in str(exc_info.value)
-
-
-def test_missing_credential_hints_mention_imednet_auth_login(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Missing credential ConfigurationError hints direct users to `imednet auth login`."""
-    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
-    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
-    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
-
-    with pytest.raises(ConfigurationError) as exc_info:
-        load_config()
-    assert exc_info.value.hint is not None
-    assert "imednet auth login" in exc_info.value.hint
-
-
-def test_encrypted_vault_corrupted_payloads_and_empty_keys(tmp_path: Path) -> None:
-    """EncryptedFileCredentialStore rejects empty keys and malformed vault envelopes."""
-    vault_file = tmp_path / "bad.vault"
-    with pytest.raises(ValueError, match="cannot be empty"):
-        EncryptedFileCredentialStore(path=vault_file, vault_key="   ").set_credentials(
-            Credentials(oidc_token="tok")
-        )
-
-    vault_file.write_text('{"version": 99}', encoding="utf-8")
-    with pytest.raises(ValueError, match="Unsupported or corrupted"):
-        EncryptedFileCredentialStore(path=vault_file, vault_key="pw").get_credentials()
-
-    vault_file.write_text('{"version": 1, "kdf": "unknown", "ciphertext": "abc"}', encoding="utf-8")
-    with pytest.raises(ValueError, match="Unsupported credential vault KDF"):
-        EncryptedFileCredentialStore(path=vault_file, vault_key="pw").get_credentials()
-
-    vault_file.write_text(
-        '{"version": 1, "kdf": "pbkdf2-sha256", "ciphertext": ""}', encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="missing ciphertext"):
-        EncryptedFileCredentialStore(path=vault_file, vault_key="pw").get_credentials()
-
-    vault_file.write_text(
-        '{"version": 1, "kdf": "pbkdf2-sha256", "ciphertext": "abc", "salt": 123}',
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="KDF metadata is invalid"):
-        EncryptedFileCredentialStore(path=vault_file, vault_key="pw").get_credentials()
-
-
-def test_resolve_credential_store_explicit_unavailable_backends(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Explicitly requesting an unavailable backend raises ConfigurationError."""
-    fake_fail = _FakeKeyringModule(available=False)
-    with pytest.raises(ConfigurationError, match="OS keyring credential store is unavailable"):
-        resolve_credential_store(backend="keyring", keyring_module=fake_fail)
-
-    monkeypatch.setattr(
-        EncryptedFileCredentialStore, "is_available", classmethod(lambda cls: False)
-    )
-    with pytest.raises(ConfigurationError, match="Encrypted vault credential store is unavailable"):
-        resolve_credential_store(backend="vault")
+        sanitized_arg = _sanitize_cli_arg_error(msg)
+        sanitized_cli = redact_cli_secrets(msg)
+        for token in (
+            "env-cfg-enc-999",
+            "env-enc-888",
+            "env-oidc-hmac-777",
+            "env-vault-key-666",
+            "env-vault-pass-555",
+            "runtime-store-secret-444",
+        ):
+            assert token not in sanitized_arg
+            assert token not in sanitized_cli

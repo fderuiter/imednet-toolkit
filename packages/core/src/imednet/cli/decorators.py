@@ -46,6 +46,7 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_CONFIG_ENCRYPTION_KEY",
     "IMEDNET_ENCRYPTION_KEY",
     "IMEDNET_VAULT_KEY",
+    "IMEDNET_VAULT_PASSPHRASE",
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
 )
@@ -67,17 +68,17 @@ def cli_secret_context(*secrets: str | None) -> Iterator[None]:
         _CLI_RUNTIME_SECRETS.reset(token)
 
 
-def _active_cli_secret_values() -> tuple[str, ...]:
-    """Return active environment and runtime CLI secret values."""
+def _collect_cli_secret_values() -> list[str]:
+    """Return active CLI secret values from environment variables and runtime context."""
     secret_values = [val for env_var in _CLI_SECRET_ENV_VARS if (val := os.environ.get(env_var))]
     secret_values.extend(_CLI_RUNTIME_SECRETS.get())
-    return tuple(secret_values)
+    return secret_values
 
 
 def _redact_env_and_runtime_secrets(msg: str) -> str:
     """Replace active environment and runtime CLI secret literals with ``********``."""
     redacted = msg
-    for val in _active_cli_secret_values():
+    for val in _collect_cli_secret_values():
         if val in redacted:
             redacted = redacted.replace(val, "********")
         stripped = val.strip()
@@ -224,15 +225,13 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         sdk = mod_get_sdk()
                     else:
                         sdk = _context_mod.get_sdk()
-                sdk_cfg = getattr(sdk, "config", None) or getattr(
-                    getattr(sdk, "client", None), "config", None
-                )
-                if sdk_cfg is not None:
+                sdk_config = getattr(sdk, "config", None)
+                if sdk_config is not None:
                     secret_stack.enter_context(
                         cli_secret_context(
-                            getattr(sdk_cfg, "api_key", None),
-                            getattr(sdk_cfg, "security_key", None),
-                            getattr(sdk_cfg, "oidc_token", None),
+                            getattr(sdk_config, "api_key", None),
+                            getattr(sdk_config, "security_key", None),
+                            getattr(sdk_config, "oidc_token", None),
                         )
                     )
                 return func(sdk, *args, **kwargs)

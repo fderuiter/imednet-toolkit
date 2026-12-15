@@ -1631,7 +1631,7 @@ tui = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42.0.0,<51.0.0" },
+    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=44.0.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.1.0,<2.0.0" },
     { name = "duckdb", marker = "extra == 'export'", specifier = ">=1.1.0,<2.0.0" },
@@ -1641,7 +1641,7 @@ requires-dist = [
     { name = "imednet-plugins-sinks", marker = "extra == 'snowflake'", editable = "packages/plugins-sinks" },
     { name = "imednet-tui", marker = "extra == 'tui'", editable = "packages/plugins-tui" },
     { name = "imednet-workflows", marker = "extra == 'export'", editable = "packages/plugins-workflows" },
-    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0.0,<26.0.0" },
+    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0.0" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=6.2.0,<7.0.0" },
     { name = "openpyxl", marker = "extra == 'export'", specifier = ">=3.1,<4.0" },
     { name = "pandas", marker = "extra == 'export'", specifier = ">=2.2.3,<3.0.0" },

@@ -956,7 +956,7 @@ def test_reference_dag_safe_study_path_fragment(monkeypatch):
 
 
 def test_imednet_hook_oidc_config_redaction_and_single_load_config(monkeypatch):
-    """ImednetHook resolves full Config once (extras + env fallback) and masks oidc_token."""
+    """ImednetHook isolates named connections by default and supports explicit allow_env_fallback."""
     import os
     from unittest.mock import patch
 
@@ -1007,16 +1007,29 @@ def test_imednet_hook_oidc_config_redaction_and_single_load_config(monkeypatch):
     ):
         sdk = hook.get_conn()
         try:
-            assert call_count == 1
+            assert call_count == 0
             assert isinstance(sdk.auth, OIDCAuth)
             assert sdk.config.oidc_token == "airflow-oidc-jwt"
             assert sdk.config.base_url == "https://airflow.imednet.example"
-            assert sdk.config.timeout == 47.5
+            assert sdk.config.timeout == 30.0
             assert sdk.config.strict_mode is True
-            assert sdk._client.timeout == httpx.Timeout(47.5)
+            assert sdk._client.timeout == httpx.Timeout(30.0)
             assert "IMEDNET_STRICT_MODE" not in os.environ
         finally:
             sdk.close()
+
+        hook_with_env = ImednetHook("imednet_oidc", allow_env_fallback=True)
+        sdk_env = hook_with_env.get_conn()
+        try:
+            assert call_count == 1
+            assert isinstance(sdk_env.auth, OIDCAuth)
+            assert sdk_env.config.oidc_token == "airflow-oidc-jwt"
+            assert sdk_env.config.base_url == "https://airflow.imednet.example"
+            assert sdk_env.config.timeout == 47.5
+            assert sdk_env.config.strict_mode is True
+            assert sdk_env._client.timeout == httpx.Timeout(47.5)
+        finally:
+            sdk_env.close()
 
     # Check explicit numeric/string timeout & simulation_mode in extras without API keys or OIDC
     conn.extra_dejson = {"simulation_mode": "true", "timeout": "19.0", "strict_mode": 1}
@@ -1186,6 +1199,8 @@ def test_export_operator_full_template_fields_contract(monkeypatch):
         "record_filter",
         "record_data_filter",
         "stream_name",
+        "imednet_conn_id",
+        "destination_conn_id",
     )
 
 
@@ -1301,3 +1316,228 @@ def test_hook_conn_schema_subpath_regex_filters_and_mapped_study_shard_streams(m
     assert shard_kw_1._default_airflow_stream_name(
         "duckdb", context=ctx, conn_settings={}
     ) != shard_kw_2._default_airflow_stream_name("duckdb", context=ctx, conn_settings={})
+
+
+def test_imednet_hook_isolates_resolved_connections_from_ambient_env(monkeypatch):
+    """Ambient IMEDNET_* env vars do not bleed into get_conn(), get_async_conn(), or get_base_url()."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from imednet.auth.oidc import OIDCAuth
+    from imednet.config import ResultResolutionPolicy
+
+    _setup_airflow(monkeypatch)
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "ambient-oidc-token")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_API_KEY", "ambient-api-key")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "ambient-sec-key")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_BASE_URL", "https://ambient.invalid")
+    monkeypatch.setenv("IMEDNET_TIMEOUT", "99.0")
+    monkeypatch.setenv("IMEDNET_STRICT_MODE", "true")
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+    monkeypatch.setenv("IMEDNET_RESULT_RESOLUTION_POLICY", "never")
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    # 1. Named connection with API keys only: no ambient OIDC, base_url, timeout, flags, or policy
+    api_key_conn = SimpleNamespace(
+        login="conn-api-key",  # pragma: allowlist secret
+        password="conn-sec-key",  # pragma: allowlist secret
+        extra_dejson={},
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: api_key_conn),
+    )
+
+    hook = ImednetHook("imednet_study_a")
+    sdk = hook.get_conn()
+    try:
+        assert sdk.config.api_key == "conn-api-key"  # pragma: allowlist secret
+        assert sdk.config.security_key == "conn-sec-key"
+        assert sdk.config.oidc_token is None
+        assert sdk.config.base_url is None
+        assert sdk.config.timeout == 30.0
+        assert sdk.config.strict_mode is False
+        assert sdk.config.simulation_mode is False
+        assert sdk.config.result_resolution_policy is ResultResolutionPolicy.IF_RESULT_URL
+        assert sdk.auth.get_headers() == {
+            "x-api-key": "conn-api-key",
+            "x-imn-security-key": "conn-sec-key",
+        }
+    finally:
+        sdk.close()
+
+    async def _check_async_api_key() -> None:
+        async with await hook.get_async_conn() as async_sdk:
+            assert async_sdk.config.api_key == "conn-api-key"  # pragma: allowlist secret
+            assert async_sdk.config.security_key == "conn-sec-key"
+            assert async_sdk.config.oidc_token is None
+            assert async_sdk.config.base_url is None
+            assert async_sdk.config.timeout == 30.0
+            assert async_sdk.config.simulation_mode is False
+            assert async_sdk.config.result_resolution_policy is ResultResolutionPolicy.IF_RESULT_URL
+
+    asyncio.run(_check_async_api_key())
+    assert hook.get_base_url() == "https://edc.prod.imednetapi.com"
+    assert ImednetHook("imednet_study_a", allow_env_fallback=True).get_base_url() == (
+        "https://ambient.invalid"
+    )
+
+    # 2. Named connection with OIDC token only: no ambient API/security keys
+    oidc_conn = SimpleNamespace(
+        login=None,
+        password=None,
+        extra_dejson={"oidc_token": "conn-oidc-jwt"},  # pragma: allowlist secret
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: oidc_conn),
+    )
+    oidc_hook = ImednetHook("imednet_study_oidc")
+    oidc_sdk = oidc_hook.get_conn()
+    try:
+        assert isinstance(oidc_sdk.auth, OIDCAuth)
+        assert oidc_sdk.config.oidc_token == "conn-oidc-jwt"
+        assert oidc_sdk.config.api_key is None
+        assert oidc_sdk.config.security_key is None
+        assert oidc_sdk.config.simulation_mode is False
+    finally:
+        oidc_sdk.close()
+
+    # 3. Named connection with simulation_mode=true only: succeeds without credentials or env bleed
+    sim_conn = SimpleNamespace(
+        login=None,
+        password=None,
+        extra_dejson={"simulation_mode": True},
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: sim_conn),
+    )
+    sim_hook = ImednetHook("imednet_sim")
+    sim_sdk = sim_hook.get_conn()
+    try:
+        assert sim_sdk.config.simulation_mode is True
+        assert sim_sdk.config.api_key == "simulated_api_key"  # pragma: allowlist secret
+        assert sim_sdk.config.security_key == "simulated_security_key"
+        assert sim_sdk.config.oidc_token is None
+        assert sim_sdk.config.base_url is None
+    finally:
+        sim_sdk.close()
+
+    # 4. get_base_url() uses IMEDNET_BASE_URL when imednet_default lookup fails, not named lookup
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: (_ for _ in ()).throw(RuntimeError("not found"))),
+    )
+    assert ImednetHook().get_base_url() == "https://ambient.invalid"
+    assert ImednetHook("missing_named_conn").get_base_url() == "https://edc.prod.imednetapi.com"
+    assert ImednetHook("missing_named_conn", allow_env_fallback=True).get_base_url() == (
+        "https://ambient.invalid"
+    )
+
+
+def test_imednet_hook_study_key_and_result_resolution_policy_extras(monkeypatch):
+    """ImednetHook exposes get_default_study_key() and passes result_resolution_policy to Config."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from imednet.config import ResultResolutionPolicy
+
+    _setup_airflow(monkeypatch)
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    # Unprefixed extras
+    conn_direct = SimpleNamespace(
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra_dejson={
+            "study_key": "  STUDY-DIRECT  ",
+            "result_resolution_policy": "always",
+        },
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn_direct),
+    )
+    hook = ImednetHook("imednet_direct")
+    assert hook.get_default_study_key() == "STUDY-DIRECT"
+    sdk = hook.get_conn()
+    try:
+        assert sdk.config.result_resolution_policy is ResultResolutionPolicy.ALWAYS
+    finally:
+        sdk.close()
+
+    # Airflow UI-prefixed extras
+    conn_prefixed = SimpleNamespace(
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra_dejson={
+            "extra__imednet__study_key": "STUDY-PREFIXED",
+            "extra__imednet__result_resolution_policy": "never",
+        },
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn_prefixed),
+    )
+    hook_prefixed = ImednetHook("imednet_prefixed")
+    assert hook_prefixed.get_default_study_key() == "STUDY-PREFIXED"
+
+    async def _check_async_policy() -> None:
+        async with await hook_prefixed.get_async_conn() as async_sdk:
+            assert async_sdk.config.result_resolution_policy is ResultResolutionPolicy.NEVER
+
+    asyncio.run(_check_async_policy())
+
+    # Blank / missing study_key normalizes to None
+    conn_blank = SimpleNamespace(
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra_dejson={"study_key": "   "},
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn_blank),
+    )
+    assert ImednetHook("imednet_blank").get_default_study_key() is None
+
+
+def test_export_operator_jinja_renders_connection_ids(monkeypatch):
+    """ImednetExportOperator renders Jinja templates for imednet_conn_id and destination_conn_id."""
+    import jinja2
+
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    op = ImednetExportOperator(
+        task_id="render_conn_ids",
+        study_key="{{ params.study_key }}",
+        destination="snowflake",
+        imednet_conn_id="{{ params.imednet_conn_id }}",
+        destination_conn_id="{{ params.destination_conn_id }}",
+    )
+    jinja_env = jinja2.Environment(autoescape=False)
+    op.render_template_fields(
+        {
+            "params": {
+                "study_key": "STUDY-42",
+                "imednet_conn_id": "imednet_tenant_b",
+                "destination_conn_id": "snowflake_tenant_b",
+            }
+        },
+        jinja_env=jinja_env,
+    )
+    assert op.study_key == "STUDY-42"
+    assert op.imednet_conn_id == "imednet_tenant_b"
+    assert op.destination_conn_id == "snowflake_tenant_b"
