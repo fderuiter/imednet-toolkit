@@ -3156,6 +3156,48 @@ def test_main_assurance_gate_evaluates_upstream_results() -> None:
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
         ),
+        # Push with empty build_matrix and core_impacted=true: build skipped, test-core & core-coverage succeed -> passes
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"skipped"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            0,
+        ),
+        # Push with empty build_matrix and core_impacted=true: build skipped, core-coverage skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "push",
+                "TEST_MATRIX": '["core"]',
+                "CORE_IMPACTED": "true",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "true",
+                "RUN_CONTRACTS": "true",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"plan":{"result":"success"},"fast-checks":{"result":"success"},'
+            '"quality":{"result":"success"},"build":{"result":"skipped"},'
+            '"test-core":{"result":"success"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
         # Any cancelled job -> blocks
         (
             {
@@ -3182,6 +3224,47 @@ def test_main_assurance_gate_evaluates_upstream_results() -> None:
             text=True,
         )
         assert res.returncode == expected_rc, f"stderr={res.stderr!r} stdout={res.stdout!r}"
+
+
+def test_main_assurance_core_coverage_and_build_descendants_guard_skipped_build() -> None:
+    assurance = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
+    )
+    jobs = assurance["jobs"]
+
+    core_cov_if = " ".join(str(jobs["core-coverage"].get("if", "")).split())
+    assert core_cov_if.startswith("always() && !cancelled()")
+    assert "needs.plan.result == 'success'" in core_cov_if
+    assert "needs.test-core.result == 'success'" in core_cov_if
+    assert "needs.plan.outputs.core_impacted == 'true'" in core_cov_if
+
+    def _transitive_needs(job_id: str) -> set[str]:
+        visited: set[str] = set()
+        raw_needs = jobs[job_id].get("needs", [])
+        stack = [raw_needs] if isinstance(raw_needs, str) else list(raw_needs)
+        while stack:
+            dep = stack.pop()
+            if dep in visited:
+                continue
+            visited.add(dep)
+            dep_needs = jobs[dep].get("needs", [])
+            stack.extend([dep_needs] if isinstance(dep_needs, str) else list(dep_needs))
+        return visited
+
+    for job_id, job_cfg in jobs.items():
+        if "build" not in _transitive_needs(job_id):
+            continue
+        job_if = " ".join(str(job_cfg.get("if", "")).split())
+        if "build_matrix != '[]'" in job_if:
+            continue
+        assert "always()" in job_if, (
+            f"Job {job_id!r} transitively depends on 'build' without gating on "
+            "build_matrix != '[]' and must declare always()"
+        )
+        assert "!cancelled()" in job_if, (
+            f"Job {job_id!r} transitively depends on 'build' without gating on "
+            "build_matrix != '[]' and must declare !cancelled()"
+        )
 
 
 def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> None:

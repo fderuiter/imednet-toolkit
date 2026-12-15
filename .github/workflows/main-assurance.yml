@@ -456,7 +456,12 @@ jobs:
   core-coverage:
     name: Core Coverage Gate
     needs: [plan, test-core]
-    if: needs.plan.outputs.core_impacted == 'true'
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.test-core.result == 'success' &&
+      needs.plan.outputs.core_impacted == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
