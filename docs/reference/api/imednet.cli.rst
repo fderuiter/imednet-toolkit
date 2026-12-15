@@ -19,6 +19,7 @@ Subpackages
    imednet.cli.forms
    imednet.cli.intervals
    imednet.cli.jobs
+   imednet.cli.profile
    imednet.cli.queries
    imednet.cli.record_revisions
    imednet.cli.records

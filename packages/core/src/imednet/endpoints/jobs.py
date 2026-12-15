@@ -96,7 +96,11 @@ class JobsOperationDef:
         """Get a single Job by ID."""
         bound_item_id = require_bound_argument(item_id, name="item_id", method="get")
         self._require_item_id(bound_item_id)  # type: ignore
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = resolve_study_key(
+            study_key,
+            requires_study_key=True,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
         self._validate_study_key(resolved_study_key)  # type: ignore
         validate_path_segment(bound_item_id, name="batch_id")
         path = self._get_endpoint_path(resolved_study_key, bound_item_id)  # type: ignore
@@ -214,7 +218,11 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         from imednet.utils.job_poller import JobPoller
 
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = resolve_study_key(
+            study_key,
+            requires_study_key=True,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
         self._validate_study_key(resolved_study_key)
         validate_path_segment(bound_batch_id, name="batch_id")
         should_resolve = self._resolve_results_flag(resolve_results)
@@ -266,7 +274,11 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
         from imednet.utils.job_poller import JobPoller
 
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_many")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = resolve_study_key(
+            study_key,
+            requires_study_key=True,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
         self._validate_study_key(resolved_study_key)
         for batch_id in bound_batch_ids:
             validate_path_segment(batch_id, name="batch_id")
@@ -370,7 +382,11 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         from imednet.utils.job_poller import AsyncJobPoller
 
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = resolve_study_key(
+            study_key,
+            requires_study_key=True,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
         self._validate_study_key(resolved_study_key)
         validate_path_segment(bound_batch_id, name="batch_id")
         should_resolve = self._resolve_results_flag(resolve_results)
@@ -425,7 +441,11 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
         from imednet.utils.job_poller import AsyncJobPoller
 
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_many")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = resolve_study_key(
+            study_key,
+            requires_study_key=True,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
         self._validate_study_key(resolved_study_key)
         for batch_id in bound_batch_ids:
             validate_path_segment(batch_id, name="batch_id")

@@ -119,15 +119,22 @@ def preserve_working_directory_between_tests():
 @pytest.fixture(autouse=True)
 def reset_study_context_between_tests():
     """Reset global study and governance contexts before and after each test to ensure isolation."""
-    from imednet.core.context import _active_base_url, _active_security_key, clear_study_context
+    from imednet.core.context import (
+        _active_base_url,
+        _active_profile,
+        _active_security_key,
+        clear_study_context,
+    )
 
     clear_study_context()
     _active_base_url.set(None)
     _active_security_key.set(None)
+    _active_profile.set(None)
     yield
     clear_study_context()
     _active_base_url.set(None)
     _active_security_key.set(None)
+    _active_profile.set(None)
 
 
 @pytest.fixture(autouse=True)
@@ -142,9 +149,11 @@ def reset_circuit_breaker_between_tests():
 
 @pytest.fixture(autouse=True)
 def isolate_profile_and_session_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Isolate user-local profile and session files to a per-test temp directory."""
+    """Isolate user-local profile, config, vault, and session files to a per-test temp directory."""
     monkeypatch.setenv("IMEDNET_SESSION_FILE", str(tmp_path / "imednet-session.json"))
     monkeypatch.setenv("IMEDNET_PROFILES_FILE", str(tmp_path / "imednet-profiles.toml"))
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(tmp_path / "imednet-config.toml"))
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(tmp_path / "imednet-credentials.enc"))
 
 
 @pytest.fixture(autouse=True)

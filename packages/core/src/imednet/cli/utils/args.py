@@ -380,6 +380,35 @@ def _get_env_study_key() -> str | None:
     return stripped or None
 
 
+def _resolve_fallback_study_key(args: argparse.Namespace) -> str | None:
+    """Resolve fallback study key: _active_study -> IMEDNET_STUDY_KEY -> config.toml -> SessionStateStore."""
+    from imednet.core.context import get_study_context
+    from imednet.profiles import PROFILE_ENV as CORE_PROFILE_ENV
+    from imednet.profiles import load_config_registry
+
+    ctx_study = get_study_context()
+    if ctx_study:
+        return ctx_study
+
+    env_study = _get_env_study_key()
+    if env_study is not None:
+        return env_study
+
+    raw_profile = getattr(args, "profile", None) or os.environ.get(CORE_PROFILE_ENV)
+    profile_name = str(raw_profile).strip() if raw_profile and str(raw_profile).strip() else None
+
+    try:
+        toml_study = load_config_registry().resolve_study_key(profile_name)
+    except Exception:
+        toml_study = None
+    if toml_study is not None:
+        return toml_study
+
+    from .profiles import SessionStateStore
+
+    return SessionStateStore().resolve_study_key(profile_name)
+
+
 def add_study_key_args(
     parser: argparse.ArgumentParser,
     *,
@@ -432,15 +461,7 @@ def resolve_study_key(
     elif pos_present:
         resolved = pos_val
     else:
-        resolved = _get_env_study_key()
-        if resolved is None:
-            from .profiles import PROFILE_ENV, SessionStateStore
-
-            raw_profile = getattr(args, "profile", None) or os.environ.get(PROFILE_ENV)
-            profile_name = (
-                str(raw_profile).strip() if raw_profile and str(raw_profile).strip() else None
-            )
-            resolved = SessionStateStore().resolve_study_key(profile_name)
+        resolved = _resolve_fallback_study_key(args)
 
     if resolved is None and required:
         parser.error(missing_error)
@@ -497,24 +518,24 @@ def resolve_hybrid_study_and_key(
         elif pos_study is not None:
             study_key = pos_study
         else:
-            study_key = _get_env_study_key()
+            study_key = _resolve_fallback_study_key(args)
     elif pos_study is not None and pos_secondary is None:
-        env_study = _get_env_study_key()
-        if env_study is not None:
-            study_key = env_study
+        fallback_study = _resolve_fallback_study_key(args)
+        if fallback_study is not None:
+            study_key = fallback_study
             secondary_key = pos_study
         else:
             study_key = pos_study
             secondary_key = None
     elif pos_study is None and pos_secondary is None:
-        study_key = _get_env_study_key()
+        study_key = _resolve_fallback_study_key(args)
         secondary_key = None
     else:
         study_key = pos_study
         secondary_key = pos_secondary
 
     if _is_blank_arg(study_key):
-        study_key = _get_env_study_key()
+        study_key = _resolve_fallback_study_key(args)
 
     missing_study = _is_blank_arg(study_key)
     missing_secondary = _is_blank_arg(secondary_key)
@@ -541,6 +562,22 @@ def add_high_contrast(parser: argparse.ArgumentParser, *, suppress_default: bool
     if suppress_default:
         kwargs["default"] = argparse.SUPPRESS
     parser.add_argument("--high-contrast", **kwargs)
+
+
+def add_profile_arg(parser: argparse.ArgumentParser, *, suppress_default: bool = True) -> None:
+    """Add ``--profile`` option unless the parser already defines ``--profile``."""
+    if "--profile" in parser._option_string_actions:
+        return
+    kwargs: dict[str, Any] = {
+        "dest": "profile",
+        "metavar": "PROFILE",
+        "help": "Named configuration profile from ~/.imednet/config.toml.",
+    }
+    if suppress_default:
+        kwargs["default"] = argparse.SUPPRESS
+    else:
+        kwargs["default"] = None
+    parser.add_argument("--profile", **kwargs)
 
 
 def add_simulation_arg(parser: argparse.ArgumentParser, *, suppress_default: bool = True) -> None:

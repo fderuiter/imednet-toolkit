@@ -393,13 +393,29 @@ class _ListOperation(Generic[T, R_co]):
         )
 
 
+def _resolve_sdk_study_key(target: Any, study_key: str | None) -> str:
+    """Resolve ``study_key`` using explicit arg, context, target default_study_key, or env."""
+    from imednet.core.context import _safe_context_attr
+
+    default_sk = _safe_context_attr(target, "_default_study_key")
+    if not isinstance(default_sk, str):
+        cfg = _safe_context_attr(target, "config")
+        cfg_sk = _safe_context_attr(cfg, "default_study_key")
+        default_sk = cfg_sk if isinstance(cfg_sk, str) else None
+    return resolve_study_key(
+        study_key,
+        requires_study_key=True,
+        default_study_key=default_sk,
+    )
+
+
 def _validate_convenience_study_key(records_endpoint: Any, study_key: str | None) -> str:
     """Resolve and validate ``study_key`` using the shared resolver and endpoint validator."""
     from unittest.mock import NonCallableMock
 
     from imednet.core.context import _safe_context_attr
 
-    resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+    resolved_study_key = _resolve_sdk_study_key(records_endpoint, study_key)
     validate_fn = _safe_context_attr(records_endpoint, "_validate_study_key")
     if callable(validate_fn) and not isinstance(validate_fn, NonCallableMock):
         validate_fn(resolved_study_key)
@@ -604,7 +620,7 @@ class SyncSDKConvenienceMixin:
     ) -> JobStatus:
         """Get job status."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="get_job")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         return self.jobs.get(resolved_study_key, bound_batch_id)
 
     @overload
@@ -648,7 +664,7 @@ class SyncSDKConvenienceMixin:
         bound_records_data = require_bound_argument(
             records_data, name="records_data", method="create_record"
         )
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         sim_kw = extract_sequence_keywords(bound_records_data)
         normalized = normalize_records_input(
             bound_records_data,
@@ -802,7 +818,7 @@ class SyncSDKConvenienceMixin:
     ) -> JobStatus:
         """Poll a job until it reaches a terminal state, resolving ``resultUrl`` per policy or override."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll_job")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
@@ -862,7 +878,7 @@ class SyncSDKConvenienceMixin:
     ) -> JobPollSummary:
         """Poll multiple jobs concurrently until terminal states, resolving ``resultUrl`` per policy or override."""
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_jobs")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
@@ -945,7 +961,7 @@ class AsyncSDKConvenienceMixin:
     ) -> JobStatus:
         """Asynchronously get job status."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="get_job")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         return await self.jobs.get(resolved_study_key, bound_batch_id)
 
     @overload
@@ -989,7 +1005,7 @@ class AsyncSDKConvenienceMixin:
         bound_records_data = require_bound_argument(
             records_data, name="records_data", method="create_record"
         )
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         sim_kw = extract_sequence_keywords(bound_records_data)
         normalized = normalize_records_input(
             bound_records_data,
@@ -1125,7 +1141,7 @@ class AsyncSDKConvenienceMixin:
     ) -> JobStatus:
         """Asynchronously poll a job until terminal state, resolving ``resultUrl`` per policy or override."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="poll_job")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
@@ -1185,7 +1201,7 @@ class AsyncSDKConvenienceMixin:
     ) -> JobPollSummary:
         """Asynchronously poll multiple jobs concurrently, resolving ``resultUrl`` per policy or override."""
         bound_batch_ids = require_bound_argument(batch_ids, name="batch_ids", method="poll_jobs")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
@@ -1281,7 +1297,7 @@ class AsyncSDKConvenienceMixin:
     ) -> JobStatus:
         """Deprecated alias for :meth:`get_job`."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="async_get_job")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         return await self.jobs.get(resolved_study_key, bound_batch_id)
 
     @overload
@@ -1326,7 +1342,7 @@ class AsyncSDKConvenienceMixin:
         bound_records_data = require_bound_argument(
             records_data, name="records_data", method="async_create_record"
         )
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         sim_kw = extract_sequence_keywords(bound_records_data)
         normalized = normalize_records_input(
             bound_records_data,
@@ -1464,7 +1480,7 @@ class AsyncSDKConvenienceMixin:
     ) -> JobStatus:
         """Deprecated alias for :meth:`poll_job`."""
         bound_batch_id = require_bound_argument(batch_id, name="batch_id", method="async_poll_job")
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
@@ -1527,7 +1543,7 @@ class AsyncSDKConvenienceMixin:
         bound_batch_ids = require_bound_argument(
             batch_ids, name="batch_ids", method="async_poll_jobs"
         )
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = _resolve_sdk_study_key(self, study_key)
         if resolve_results is not None:
             from imednet.utils.batch_coordinator import _accepts_kwarg
 
