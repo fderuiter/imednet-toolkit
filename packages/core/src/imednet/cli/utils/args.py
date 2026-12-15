@@ -439,6 +439,14 @@ def resolve_study_key(
         resolved = pos_val
     else:
         resolved = _get_env_study_key()
+        if resolved is None:
+            from .profiles import PROFILE_ENV, SessionStateStore
+
+            raw_profile = getattr(args, "profile", None) or os.environ.get(PROFILE_ENV)
+            profile_name = (
+                str(raw_profile).strip() if raw_profile and str(raw_profile).strip() else None
+            )
+            resolved = SessionStateStore().resolve_study_key(profile_name)
 
     if resolved is None and required:
         parser.error(missing_error)

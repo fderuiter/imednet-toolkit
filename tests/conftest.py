@@ -141,6 +141,13 @@ def reset_circuit_breaker_between_tests():
 
 
 @pytest.fixture(autouse=True)
+def isolate_profile_and_session_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Isolate user-local profile and session files to a per-test temp directory."""
+    monkeypatch.setenv("IMEDNET_SESSION_FILE", str(tmp_path / "imednet-session.json"))
+    monkeypatch.setenv("IMEDNET_PROFILES_FILE", str(tmp_path / "imednet-profiles.toml"))
+
+
+@pytest.fixture(autouse=True)
 def reset_simulation_state_between_tests():
     """Reset the global default simulation state between tests when initialized."""
     from imednet.simulation import state as sim_state_mod
