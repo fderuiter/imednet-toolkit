@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         AsyncStudyWorkerCallable,
         MultiStudyOrchestrator,
         OrchestratorResult,
+        StudyTarget,
         StudyWorkerCallable,
     )
     from .plugins import (
@@ -82,6 +83,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "SimulationState": ("imednet.simulation", "SimulationState"),
     "SimulationTransport": ("imednet.simulation", "SimulationTransport"),
     "SinksNamespaceProtocol": ("imednet.plugins", "SinksNamespaceProtocol"),
+    "StudyTarget": ("imednet.orchestration", "StudyTarget"),
     "StudyWorkerCallable": ("imednet.orchestration", "StudyWorkerCallable"),
     "SyncWorkflowsNamespaceProtocol": ("imednet.plugins", "SyncWorkflowsNamespaceProtocol"),
     "WorkflowsNamespaceProtocol": ("imednet.plugins", "WorkflowsNamespaceProtocol"),
@@ -141,6 +143,7 @@ __all__ = [
     "SimulationState",
     "SimulationTransport",
     "SinksNamespaceProtocol",
+    "StudyTarget",
     "StudyWorkerCallable",
     "SyncWorkflowsNamespaceProtocol",
     "WorkflowsNamespaceProtocol",

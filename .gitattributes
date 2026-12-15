@@ -8,6 +8,7 @@ packages/*/CHANGELOG.md linguist-generated=true
 packages/core/src/imednet/models/*.pyi linguist-generated=true
 docs/adr/index.rst linguist-generated=true
 docs/reference/api/*.rst linguist-generated=true
+docs/reference/rest_api_reference.rst linguist-generated=true
 docs/reference/rest_tables/*.rst linguist-generated=true
 
 # Binary fixtures and fuzzing seed corpora.

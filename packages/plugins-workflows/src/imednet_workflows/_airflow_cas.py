@@ -63,7 +63,7 @@ def key_matches_study(
         return parsed_legacy[0] == study_key
 
     # Support legacy unencoded study keys containing special characters such as '%'
-    raw_study_key = f"{provider.variable_prefix}:{study_key}"
+    raw_study_key = f"{provider._root_prefix()}{study_key}"
     if ":" not in study_key:
         if key == raw_study_key:
             return True

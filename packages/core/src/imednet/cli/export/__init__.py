@@ -324,6 +324,14 @@ def _parse_export_filters(filters: list[str] | None) -> dict[str, Any] | str | N
     return parsed
 
 
+def _validate_bounded_score(score: float, flag_name: str) -> float:
+    """Validate that a CLI score threshold is finite and within [0, 100]."""
+    if not math.isfinite(score) or score < 0.0 or score > 100.0:
+        print_error(f"Error: {flag_name} must be a finite number between 0 and 100.")
+        sys.exit(1)
+    return score
+
+
 def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     """Extract non-default streaming/checkpoint options from parsed CLI args."""
     if getattr(args, "study_key", None) is not None:
@@ -365,10 +373,9 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         opts["quality_gate_enabled"] = quality_gate
     min_readiness = getattr(args, "min_schema_readiness_score", None)
     if min_readiness is not None:
-        if not math.isfinite(min_readiness) or min_readiness < 0.0 or min_readiness > 100.0:
-            print_error("Error: --min-readiness-score must be a finite number between 0 and 100.")
-            sys.exit(1)
-        opts["min_schema_readiness_score"] = min_readiness
+        opts["min_schema_readiness_score"] = _validate_bounded_score(
+            min_readiness, "--min-readiness-score"
+        )
     schema_source = getattr(args, "schema_source", None)
     has_schema_source = schema_source is not None and bool(str(schema_source).strip())
     if has_schema_source:
@@ -417,15 +424,19 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         opts["standards_profile"] = standards_profile
     min_standards_score = getattr(args, "min_standards_score", None)
     if min_standards_score is not None:
-        if min_standards_score < 0.0 or min_standards_score > 100.0:
-            print_error("Error: --min-standards-score must be between 0 and 100.")
-            sys.exit(1)
-        opts["min_standards_score"] = min_standards_score
+        opts["min_standards_score"] = _validate_bounded_score(
+            min_standards_score, "--min-standards-score"
+        )
     unconfigured_domain_policy = getattr(args, "unconfigured_domain_policy", None)
     if unconfigured_domain_policy is not None:
         opts["unconfigured_domain_policy"] = unconfigured_domain_policy
-    if getattr(args, "allow_standards_errors", False):
+    allow_standards_errors = bool(getattr(args, "allow_standards_errors", False))
+    if allow_standards_errors:
         opts["allow_standards_errors"] = True
+        if min_standards_score is None:
+            print_error(
+                "Warning: --allow-standards-errors has no effect unless --min-standards-score is set."
+            )
     naming_convention = getattr(args, "naming_convention", None)
     if naming_convention is not None:
         opts["naming_convention"] = naming_convention

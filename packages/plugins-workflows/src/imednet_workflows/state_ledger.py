@@ -31,6 +31,12 @@ from imednet.spi.utils import (
 )
 
 from . import _airflow_cas
+from ._store_paths import (
+    ensure_secure_directory,
+    expand_store_path,
+    resolve_dynamic_home,
+    resolve_effective_profile,
+)
 
 _STRUCTURED_SDTM_WATERMARK_KEYS: frozenset[str] = frozenset(
     {"sdtm_seq_watermarks", "sdtm_seq_counters", "sdtm_record_seqs"}
@@ -626,31 +632,63 @@ class FileStateProvider(BaseStateProvider):
         self,
         ledger_path: str | Path = DEFAULT_LEDGER_PATH,
         *,
+        profile: str | None = None,
         lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS,
     ) -> None:
         """Initialize the extraction state ledger.
 
         Args:
             ledger_path: Path to the JSON file where state is persisted.
+            profile: Optional profile name for directory isolation under
+                ``~/.imednet/profiles/<profile>/pipeline_ledger.json``.
             lease_ttl_seconds: Lease duration in seconds for active RUNNING transactions.
         """
-        if ledger_path == DEFAULT_LEDGER_PATH and "IMEDNET_WORKFLOW_LEDGER_PATH" in os.environ:
-            ledger_path = os.environ["IMEDNET_WORKFLOW_LEDGER_PATH"]
-        self.ledger_path = Path(ledger_path)
+        effective_profile = resolve_effective_profile(profile)
+        self.profile: str | None = effective_profile
+        if effective_profile is None:
+            if ledger_path == DEFAULT_LEDGER_PATH and "IMEDNET_WORKFLOW_LEDGER_PATH" in os.environ:
+                ledger_path = os.environ["IMEDNET_WORKFLOW_LEDGER_PATH"]
+            self.ledger_path = Path(ledger_path)
+        else:
+            if ledger_path == DEFAULT_LEDGER_PATH:
+                if "IMEDNET_WORKFLOW_LEDGER_PATH" in os.environ:
+                    base_path = expand_store_path(os.environ["IMEDNET_WORKFLOW_LEDGER_PATH"])
+                else:
+                    base_path = resolve_dynamic_home() / ".imednet" / "pipeline_ledger.json"
+            else:
+                base_path = expand_store_path(ledger_path)
+            root_dir = base_path.parent
+            profile_dir = root_dir / "profiles" / effective_profile
+            resolved_root = root_dir.resolve()
+            resolved_profile = profile_dir.resolve()
+            if resolved_profile == resolved_root or not resolved_profile.is_relative_to(
+                resolved_root
+            ):
+                raise PathTraversalValidationError(
+                    f"Resolved profile directory {resolved_profile} escapes base directory {resolved_root}"
+                )
+            self.ledger_path = profile_dir / base_path.name
         self._lock_path = self.ledger_path.with_suffix(".lock")
         self.lease_ttl_seconds = lease_ttl_seconds
+
+    def _ensure_parent_dir(self, target_dir: Path) -> None:
+        """Create *target_dir*, enforcing ``0700`` POSIX permissions when profile-isolated."""
+        if self.profile is not None:
+            ensure_secure_directory(target_dir, harden_existing_leaf=True)
+        else:
+            target_dir.mkdir(parents=True, exist_ok=True)
 
     def _ensure_ledger_exists(self) -> None:
         """Ensure the ledger file and its parent directory exist."""
         if not self.ledger_path.exists():
-            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_parent_dir(self.ledger_path.parent)
             with open(self.ledger_path, "w", encoding="utf-8") as f:
                 json.dump({"studies": {}}, f, indent=2)
 
     @contextlib.contextmanager
     def _lock(self) -> Generator[None, None, None]:
         """Cross-process file lock using flock on UNIX."""
-        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_parent_dir(self._lock_path.parent)
         if sys.platform == "win32" or fcntl is None or not hasattr(fcntl, "flock"):
             # Fallback for systems without fcntl (e.g. Windows)
             yield
@@ -676,7 +714,7 @@ class FileStateProvider(BaseStateProvider):
 
     def write_state(self, state: LedgerState) -> None:
         """Writes the ledger state atomically using a temporary file."""
-        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_parent_dir(self.ledger_path.parent)
         # Serialize first to ensure the data is perfectly valid
         serialized = state.model_dump_json(indent=2)
 
@@ -1150,16 +1188,20 @@ class AirflowStateProvider(BaseStateProvider):
         self,
         variable_prefix: str = DEFAULT_VARIABLE_PREFIX,
         *,
+        profile: str | None = None,
         lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS,
     ) -> None:
         """Initialize the Airflow Variable state provider.
 
         Args:
             variable_prefix: Prefix namespace for Airflow ``Variable`` checkpoint keys.
+            profile: Optional profile name partitioning keys as
+                ``<variable_prefix>:<encoded_profile>:<encoded_study_key>``.
             lease_ttl_seconds: Duration in seconds before an active ``RUNNING`` lease expires.
         """
         cleaned_prefix = variable_prefix.strip().rstrip(":")
         self.variable_prefix = cleaned_prefix or self.DEFAULT_VARIABLE_PREFIX
+        self.profile: str | None = resolve_effective_profile(profile)
         self.lease_ttl_seconds = lease_ttl_seconds
 
     @staticmethod
@@ -1180,9 +1222,15 @@ class AirflowStateProvider(BaseStateProvider):
             encoded,
         )
 
+    def _root_prefix(self) -> str:
+        """Return the active key namespace prefix including optional encoded profile."""
+        if self.profile is not None:
+            return f"{self.variable_prefix}:{self._encode_key_part(self.profile)}:"
+        return f"{self.variable_prefix}:"
+
     def _get_study_variable_key(self, study_key: str) -> str:
         """Return the deterministic consolidated Airflow Variable key bound to a Study."""
-        return f"{self.variable_prefix}:{self._encode_key_part(study_key)}"
+        return f"{self._root_prefix()}{self._encode_key_part(study_key)}"
 
     def _study_prefix(self, study_key: str) -> str:
         """Return the legacy per-stream Airflow Variable key prefix for a specific Study."""
@@ -1195,8 +1243,8 @@ class AirflowStateProvider(BaseStateProvider):
         return f"{self._study_prefix(study_key)}{self._encode_key_part(stream_name)}"
 
     def _parse_study_variable_key(self, key: str) -> str | None:
-        """Decode ``study_key`` from a consolidated ``<prefix>:<encoded_study>`` Variable key."""
-        root_prefix = f"{self.variable_prefix}:"
+        """Decode ``study_key`` from a consolidated ``<root_prefix><encoded_study>`` Variable key."""
+        root_prefix = self._root_prefix()
         if not key.startswith(root_prefix):
             return None
         remainder = key[len(root_prefix) :]
@@ -1206,7 +1254,7 @@ class AirflowStateProvider(BaseStateProvider):
 
     def _parse_variable_key(self, key: str) -> tuple[str, str] | None:
         """Decode ``(study_key, stream_name)`` from a legacy per-stream Airflow Variable key."""
-        root_prefix = f"{self.variable_prefix}:"
+        root_prefix = self._root_prefix()
         if not key.startswith(root_prefix):
             return None
         remainder = key[len(root_prefix) :]
@@ -1958,7 +2006,7 @@ class AirflowStateProvider(BaseStateProvider):
 
         study_var_key = self._get_study_variable_key(study_key)
         legacy_prefix = self._study_prefix(study_key)
-        raw_study_key = f"{self.variable_prefix}:{study_key}"
+        raw_study_key = f"{self._root_prefix()}{study_key}"
         raw_legacy_prefix = f"{raw_study_key}:"
         allow_raw_fallback = raw_study_key != study_var_key and ":" not in study_key
 
@@ -2157,7 +2205,7 @@ class AirflowStateProvider(BaseStateProvider):
 
     def _partition_variable_keys(self, keys: Sequence[str]) -> tuple[list[str], list[str]]:
         """Partition Variable keys into consolidated study keys and non-superseded legacy keys."""
-        root_prefix = f"{self.variable_prefix}:"
+        root_prefix = self._root_prefix()
         study_keys: list[str] = []
         consolidated_encoded_studies: set[str] = set()
         legacy_candidates: list[tuple[str, str]] = []
@@ -2185,7 +2233,7 @@ class AirflowStateProvider(BaseStateProvider):
         if not self._airflow_available():
             return state
 
-        root_prefix = f"{self.variable_prefix}:"
+        root_prefix = self._root_prefix()
         consolidated_rows: list[tuple[str, dict[str, Any]]] = []
         legacy_rows: list[tuple[str, dict[str, Any]]] = []
 
@@ -2237,6 +2285,8 @@ class AirflowStateProvider(BaseStateProvider):
                     study.streams[s_name] = stream_state
 
         for key, payload in legacy_rows:
+            if isinstance(payload.get("streams"), dict):
+                continue
             parsed_key = self._parse_variable_key(key)
             raw_s_key = payload.get("study_key") or (parsed_key[0] if parsed_key else None)
             raw_s_name = payload.get("stream_name") or (parsed_key[1] if parsed_key else None)
@@ -2252,13 +2302,15 @@ class AirflowStateProvider(BaseStateProvider):
 
 def get_state_provider(
     ledger_path: str | Path = DEFAULT_LEDGER_PATH,
+    *,
+    profile: str | None = None,
 ) -> BaseStateProvider:
     """Factory to get the appropriate state provider based on environment."""
     if ledger_path is not None and ledger_path != DEFAULT_LEDGER_PATH:
-        return FileStateProvider(ledger_path)
+        return FileStateProvider(ledger_path, profile=profile)
     if "AIRFLOW_CTX_TASK_ID" in os.environ or os.environ.get("USE_AIRFLOW_STATE_PROVIDER") == "1":
-        return AirflowStateProvider()
+        return AirflowStateProvider(profile=profile)
     resolved_path: str | Path = DEFAULT_LEDGER_PATH if ledger_path is None else ledger_path
     if resolved_path == DEFAULT_LEDGER_PATH and "IMEDNET_WORKFLOW_LEDGER_PATH" in os.environ:
         resolved_path = os.environ["IMEDNET_WORKFLOW_LEDGER_PATH"]
-    return FileStateProvider(resolved_path)
+    return FileStateProvider(resolved_path, profile=profile)

@@ -1541,3 +1541,300 @@ def test_export_operator_jinja_renders_connection_ids(monkeypatch):
     assert op.study_key == "STUDY-42"
     assert op.imednet_conn_id == "imednet_tenant_b"
     assert op.destination_conn_id == "snowflake_tenant_b"
+
+
+def test_imednet_hook_aget_default_study_key(monkeypatch):
+    """ImednetHook.aget_default_study_key resolves direct, prefixed, and blank defaults asynchronously."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    _setup_airflow(monkeypatch)
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    async def _check() -> None:
+        hook_direct = ImednetHook("imednet_direct")
+        monkeypatch.setattr(
+            hook_direct,
+            "_aget_airflow_connection",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    login="KEY",
+                    password="SEC",  # pragma: allowlist secret
+                    extra_dejson={"study_key": "  STUDY-ASYNC  "},
+                )
+            ),
+        )
+        assert await hook_direct.aget_default_study_key() == "STUDY-ASYNC"
+
+        hook_prefixed = ImednetHook("imednet_prefixed")
+        monkeypatch.setattr(
+            hook_prefixed,
+            "_aget_airflow_connection",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    login="KEY",
+                    password="SEC",  # pragma: allowlist secret
+                    extra_dejson={"extra__imednet__study_key": "STUDY-ASYNC-PREF"},
+                )
+            ),
+        )
+        assert await hook_prefixed.aget_default_study_key() == "STUDY-ASYNC-PREF"
+
+        hook_blank = ImednetHook("imednet_blank")
+        monkeypatch.setattr(
+            hook_blank,
+            "_aget_airflow_connection",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    login="KEY",
+                    password="SEC",  # pragma: allowlist secret
+                    extra_dejson={"study_key": "   "},
+                )
+            ),
+        )
+        assert await hook_blank.aget_default_study_key() is None
+
+    asyncio.run(_check())
+
+
+def test_export_operator_default_study_key_runtime_openlineage_and_watermark(monkeypatch, tmp_path):
+    """ImednetExportOperator resolves connection default study_key at runtime across tabular, sink, watermark, and OpenLineage."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from imednet.spi.utils import PathTraversalValidationError
+
+    _setup_airflow(monkeypatch)
+    from apache_airflow_providers_imednet._airflow_compat import AirflowException
+    from apache_airflow_providers_imednet.operators import export as export_ops
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+
+    # __init__ must not instantiate ImednetHook when study_key is omitted
+    hook_ctor_spy = MagicMock(side_effect=AssertionError("ImednetHook must not run in __init__"))
+    monkeypatch.setattr(export_ops, "ImednetHook", hook_ctor_spy)
+    op_default = ImednetExportOperator(
+        task_id="export_default",
+        destination="csv",
+        output_path=str(tmp_path / "out.csv"),
+        imednet_conn_id="imednet_default_study",
+    )
+    assert op_default.study_key is None
+    hook_ctor_spy.assert_not_called()
+
+    # Tabular export resolves default study_key, reuses single hook, and does not mutate self.study_key
+    sdk = MagicMock()
+    hook_inst = MagicMock(
+        get_default_study_key=MagicMock(return_value="STUDY-CONN-DEFAULT"),
+        get_sdk_client=MagicMock(return_value=sdk),
+        get_base_url=MagicMock(return_value="https://edc.example.org"),
+    )
+    hook_cls = MagicMock(return_value=hook_inst)
+    monkeypatch.setattr(export_ops, "ImednetHook", hook_cls)
+
+    csv_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        export_ops.export,
+        "export_to_csv",
+        lambda sdk_arg, sk, path, **kw: csv_calls.append((sdk_arg, sk, path, kw)),
+    )
+    op_default.execute({})
+    assert op_default.study_key is None
+    assert len(csv_calls) == 1
+    assert csv_calls[0][1] == "STUDY-CONN-DEFAULT"
+    hook_cls.assert_called_once_with("imednet_default_study")
+    hook_inst.get_default_study_key.assert_called_once_with()
+    hook_inst.get_sdk_client.assert_called_once_with()
+
+    # OpenLineage falls back to hook.get_default_study_key() when study_key is omitted, else "unknown"
+    class _Dataset:
+        def __init__(self, namespace: str, name: str) -> None:
+            self.namespace = namespace
+            self.name = name
+
+    inputs, _ = op_default._build_openlineage_datasets(_Dataset)
+    assert inputs[0].name == "study.STUDY-CONN-DEFAULT.records"
+
+    hook_inst.get_default_study_key.return_value = None
+    inputs_unknown, _ = op_default._build_openlineage_datasets(_Dataset)
+    assert inputs_unknown[0].name == "study.unknown.records"
+
+    # Explicit override takes precedence without calling get_default_study_key()
+    hook_inst.get_default_study_key.reset_mock()
+    hook_inst.get_default_study_key.return_value = "STUDY-CONN-DEFAULT"
+    op_explicit = ImednetExportOperator(
+        task_id="export_explicit",
+        study_key="STUDY-EXPLICIT",
+        destination="csv",
+        output_path=str(tmp_path / "explicit.csv"),
+        imednet_conn_id="imednet_default_study",
+    )
+    op_explicit.execute({})
+    assert csv_calls[-1][1] == "STUDY-EXPLICIT"
+    hook_inst.get_default_study_key.assert_not_called()
+
+    # Pre-upgrade watermark seeding receives resolved study_key when self.study_key is None
+    ts = datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC)
+    provider = MagicMock()
+    provider._load_study_state.return_value = (
+        None,
+        {"csv_export_inc": {"last_timestamp": ts}},
+    )
+    op_inc = ImednetExportOperator(
+        task_id="export_inc",
+        destination="csv",
+        output_path=str(tmp_path / "inc.csv"),
+        incremental=True,
+        state_provider=provider,
+        imednet_conn_id="imednet_default_study",
+    )
+    op_inc.execute({})
+    assert op_inc.study_key is None
+    assert csv_calls[-1][1] == "STUDY-CONN-DEFAULT"
+    assert csv_calls[-1][3]["modified_since"] == ts
+    provider._load_study_state.assert_called_once_with("STUDY-CONN-DEFAULT")
+    provider.set_last_timestamp.assert_called_once()
+    assert provider.set_last_timestamp.call_args.args[0] == "STUDY-CONN-DEFAULT"
+
+    # Sink export receives resolved study_key in SinkConfig and run_streaming_export
+    sink_calls: list[tuple[object, ...]] = []
+    fake_sink = SimpleNamespace(name="fake_sink")
+    monkeypatch.setattr(
+        export_ops.sink_base,
+        "run_streaming_export",
+        lambda sdk_arg, sk, sink_arg, cfg, **kw: sink_calls.append((sk, cfg.study_key, kw)),
+    )
+    op_sink = ImednetExportOperator(
+        task_id="export_sink_default",
+        destination="snowflake",
+        imednet_conn_id="imednet_default_study",
+    )
+    monkeypatch.setattr(op_sink, "_resolve_sink", lambda cfg, sdk=None: fake_sink)
+    op_sink.execute({})
+    assert op_sink.study_key is None
+    assert len(sink_calls) == 1
+    assert sink_calls[0][0] == "STUDY-CONN-DEFAULT"
+    assert sink_calls[0][1] == "STUDY-CONN-DEFAULT"
+    assert sink_calls[0][2]["batch_id_prefix"].startswith("STUDY-CONN-DEFAULT/batch/")
+
+    # Missing default raises AirflowException
+    hook_inst.get_default_study_key.return_value = None
+    with pytest.raises(AirflowException, match="study_key"):
+        op_default.execute({})
+
+    # Explicit blank study_key raises AirflowException even when connection default exists
+    hook_inst.get_default_study_key.return_value = "STUDY-CONN-DEFAULT"
+    op_blank = ImednetExportOperator(
+        task_id="export_blank",
+        study_key="   ",
+        destination="csv",
+        output_path=str(tmp_path / "blank.csv"),
+    )
+    with pytest.raises(AirflowException, match="non-empty"):
+        op_blank.execute({})
+
+    # Credential-bearing connection default raises AirflowException
+    hook_inst.get_default_study_key.return_value = "api_key=leak-secret"  # pragma: allowlist secret
+    with pytest.raises(AirflowException, match="Sensitive credentials"):
+        op_default.execute({})
+
+    # Traversal connection default raises PathTraversalValidationError
+    hook_inst.get_default_study_key.return_value = "../etc/passwd"
+    with pytest.raises(PathTraversalValidationError, match="delimiters are not allowed"):
+        op_default.execute({})
+
+
+def test_job_trigger_default_study_key_async_resolution_and_validation(monkeypatch):
+    """ImednetJobTrigger resolves omitted study_key asynchronously in run() and validates it."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    _setup_airflow(monkeypatch)
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+    from apache_airflow_providers_imednet.triggers import ImednetJobTrigger
+
+    def _mock_async_sdk(get_side_effect: object) -> MagicMock:
+        sdk = MagicMock()
+        sdk.jobs.get = AsyncMock(side_effect=get_side_effect)
+        sdk.__aenter__ = AsyncMock(return_value=sdk)
+        sdk.__aexit__ = AsyncMock(return_value=None)
+        return sdk
+
+    trigger = ImednetJobTrigger(
+        batch_id="BATCH_01", imednet_conn_id="imednet_default_study", poke_interval=0.01
+    )
+    assert trigger.study_key is None
+    _, serialized = trigger.serialize()
+    assert serialized["study_key"] is None
+    assert serialized["batch_id"] == "BATCH_01"
+
+    async def _run() -> None:
+        # Resolves default study_key asynchronously and uses it in poller, summary, and TriggerEvent
+        ok_status = SimpleNamespace(
+            state="COMPLETED",
+            is_terminal=True,
+            is_failed=False,
+            is_successful=True,
+            batch_id="BATCH_01",
+            job_id="JOB_01",
+        )
+        sdk_ok = _mock_async_sdk([ok_status])
+        with (
+            patch.object(
+                ImednetHook,
+                "aget_default_study_key",
+                new=AsyncMock(return_value="STUDY-TRIG-DEF"),
+            ) as aget_mock,
+            patch.object(ImednetHook, "get_async_conn", new=AsyncMock(return_value=sdk_ok)),
+        ):
+            events = [ev async for ev in trigger.run()]
+        assert trigger.study_key is None
+        aget_mock.assert_awaited_once()
+        sdk_ok.jobs.get.assert_awaited_once_with("STUDY-TRIG-DEF", "BATCH_01")
+        assert len(events) == 1
+        assert events[0].payload["status"] == "success"
+        assert events[0].payload["study_key"] == "STUDY-TRIG-DEF"
+        assert events[0].payload["job"]["studyKey"] == "STUDY-TRIG-DEF"
+
+        # Explicit study_key overrides connection default without calling aget_default_study_key
+        explicit_trigger = ImednetJobTrigger(
+            study_key="STUDY-TRIG-EXP",
+            batch_id="BATCH_02",
+            imednet_conn_id="imednet_default_study",
+            poke_interval=0.01,
+        )
+        sdk_exp = _mock_async_sdk([ok_status])
+        with (
+            patch.object(
+                ImednetHook,
+                "aget_default_study_key",
+                new=AsyncMock(return_value="STUDY-TRIG-DEF"),
+            ) as aget_exp_mock,
+            patch.object(ImednetHook, "get_async_conn", new=AsyncMock(return_value=sdk_exp)),
+        ):
+            exp_events = [ev async for ev in explicit_trigger.run()]
+        aget_exp_mock.assert_not_awaited()
+        sdk_exp.jobs.get.assert_awaited_once_with("STUDY-TRIG-EXP", "BATCH_02")
+        assert exp_events[0].payload["study_key"] == "STUDY-TRIG-EXP"
+
+        # Missing default emits error TriggerEvent
+        with patch.object(ImednetHook, "aget_default_study_key", new=AsyncMock(return_value=None)):
+            missing_events = [ev async for ev in trigger.run()]
+        assert missing_events[0].payload["status"] == "error"
+        assert missing_events[0].payload["study_key"] is None
+        assert "study_key" in missing_events[0].payload["message"]
+
+        # Credential-bearing default is rejected and never leaked into TriggerEvent
+        with patch.object(
+            ImednetHook,
+            "aget_default_study_key",
+            new=AsyncMock(return_value="api_key=super-secret-value"),  # pragma: allowlist secret
+        ):
+            secret_events = [ev async for ev in trigger.run()]
+        assert secret_events[0].payload["status"] == "error"
+        assert secret_events[0].payload["study_key"] is None
+        assert "super-secret-value" not in secret_events[0].payload["message"]
+
+    asyncio.run(_run())

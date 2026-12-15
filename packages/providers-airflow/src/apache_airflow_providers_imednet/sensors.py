@@ -26,6 +26,7 @@ from ._guards import (
     sanitize_job_summary,
     scrub_job_error_message,
     validate_non_secret_identifier,
+    validate_resolved_study_key,
 )
 from .hooks import ImednetHook
 from .triggers import ImednetJobTrigger
@@ -49,7 +50,7 @@ class ImednetJobSensor(BaseSensorOperator):
     def __init__(
         self,
         *,
-        study_key: str,
+        study_key: str | None = None,
         batch_id: str,
         imednet_conn_id: str = "imednet_default",
         poke_interval: float = 60,
@@ -58,7 +59,8 @@ class ImednetJobSensor(BaseSensorOperator):
     ) -> None:
         """Initialize the job sensor.
 
-        :param study_key: The study key identifier.
+        :param study_key: Optional study key identifier; falls back to the Airflow connection's
+            default ``study_key`` at runtime when omitted.
         :param batch_id: The batch or job identifier to monitor.
         :param imednet_conn_id: Airflow connection ID to use for credentials.
         :param poke_interval: Seconds between polling attempts.
@@ -70,7 +72,7 @@ class ImednetJobSensor(BaseSensorOperator):
             self.poke_interval = poke_interval
         if "timeout" in kwargs and not hasattr(self, "timeout"):
             self.timeout = kwargs["timeout"]
-        self.study_key = study_key
+        self.study_key: str | None = study_key
         self.batch_id = batch_id
         self.imednet_conn_id = imednet_conn_id
         self.deferrable: bool = _default_deferrable() if deferrable is None else bool(deferrable)
@@ -79,13 +81,14 @@ class ImednetJobSensor(BaseSensorOperator):
         self._terminal_summary: dict[str, Any] | None = None
 
     def _validate_rendered_identifiers(self) -> None:
-        """Validate rendered ``study_key``, ``batch_id``, and ``imednet_conn_id`` before polling."""
-        validate_non_secret_identifier(
-            self.study_key,
-            field_name="study_key",
-            path_segment=True,
-            parameter_kind="sensor parameter",
-        )
+        """Validate rendered ``study_key`` (when provided), ``batch_id``, and ``imednet_conn_id``."""
+        if self.study_key is not None:
+            validate_non_secret_identifier(
+                self.study_key,
+                field_name="study_key",
+                path_segment=True,
+                parameter_kind="sensor parameter",
+            )
         validate_non_secret_identifier(
             self.batch_id,
             field_name="batch_id",
@@ -95,6 +98,18 @@ class ImednetJobSensor(BaseSensorOperator):
         validate_non_secret_identifier(
             self.imednet_conn_id,
             field_name="imednet_conn_id",
+            parameter_kind="sensor parameter",
+        )
+
+    def _resolve_study_key(self, *, hook: ImednetHook | None = None) -> str:
+        """Resolve and validate ``study_key`` from the sensor or Airflow connection default."""
+        raw_study_key = self.study_key
+        if raw_study_key is None:
+            resolved_hook = hook if hook is not None else ImednetHook(self.imednet_conn_id)
+            raw_study_key = resolved_hook.get_default_study_key()
+        return validate_resolved_study_key(
+            raw_study_key,
+            conn_id=self.imednet_conn_id,
             parameter_kind="sensor parameter",
         )
 
@@ -117,8 +132,20 @@ class ImednetJobSensor(BaseSensorOperator):
 
         self._validate_rendered_identifiers()
 
-        with closing(self._get_sdk()) as sdk:
-            job: JobStatus = sdk.jobs.get(self.study_key, self.batch_id)
+        hook: ImednetHook | None = None
+        if self.study_key is None:
+            hook = ImednetHook(self.imednet_conn_id)
+        resolved_study_key = self._resolve_study_key(hook=hook)
+        sdk_client = (
+            hook.get_sdk_client()
+            if hook is not None
+            and "_get_sdk" not in self.__dict__
+            and getattr(type(self), "_get_sdk", None) is getattr(ImednetJobSensor, "_get_sdk", None)
+            else self._get_sdk()
+        )
+
+        with closing(sdk_client) as sdk:
+            job: JobStatus = sdk.jobs.get(resolved_study_key, self.batch_id)
 
             # In JobStatus instances, track state monotonically and guard against stale responses
             if isinstance(job, JobStatus):
@@ -138,7 +165,7 @@ class ImednetJobSensor(BaseSensorOperator):
                         self._terminal_reached = True
                         self._terminal_summary = build_job_summary(
                             job,
-                            study_key=self.study_key,
+                            study_key=resolved_study_key,
                             batch_id=self.batch_id,
                         )
                         return PokeReturnValue(is_done=True, xcom_value=self._terminal_summary)
@@ -157,7 +184,7 @@ class ImednetJobSensor(BaseSensorOperator):
                 if evaluate_job_state(job):
                     summary = build_job_summary(
                         job,
-                        study_key=self.study_key,
+                        study_key=resolved_study_key,
                         batch_id=self.batch_id,
                     )
                     return PokeReturnValue(is_done=True, xcom_value=summary)
@@ -177,6 +204,7 @@ class ImednetJobSensor(BaseSensorOperator):
                 return poke_result.xcom_value
             return poke_result
 
+        resolved_study_key = self._resolve_study_key()
         raw_timeout = getattr(self, "timeout", None)
         trigger_timeout: float | None = None
         defer_timeout: timedelta | None = None
@@ -188,7 +216,7 @@ class ImednetJobSensor(BaseSensorOperator):
             defer_timeout = timedelta(seconds=float(raw_timeout))
 
         trigger = ImednetJobTrigger(
-            study_key=self.study_key,
+            study_key=resolved_study_key,
             batch_id=self.batch_id,
             imednet_conn_id=self.imednet_conn_id,
             poke_interval=float(self.poke_interval),

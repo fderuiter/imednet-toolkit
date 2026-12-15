@@ -25,16 +25,19 @@ from imednet.spi.utils import (
     build_study_sensitivity_registry,
     extract_sdk_security_key,
     get_base_url_context,
+    get_profile_context,
     get_security_key_context,
     normalize_cache_origin,
     redact_sensitive_payload,
     redact_sensitive_text,
     reset_base_url_context,
+    reset_profile_context,
     reset_security_key_context,
     resolve_sdk_base_url,
     resolve_study_configuration,
     sanitize_diagnostic_text,
     set_base_url_context,
+    set_profile_context,
     set_security_key_context,
     sqlite_connection,
 )
@@ -45,6 +48,7 @@ from ._store_paths import (
     expand_store_path,
     harden_posix_files,
     resolve_dynamic_home,
+    resolve_effective_profile,
     resolve_store_origin,
 )
 from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT
@@ -85,6 +89,7 @@ class TriageStore:
         *,
         base_url: str | None = None,
         sdk: Any = None,
+        profile: str | None = None,
         timeout: float = 30.0,
         retry_attempts: int = 3,
     ) -> None:
@@ -92,19 +97,27 @@ class TriageStore:
 
         Args:
             db_path: Path to the SQLite database file. Defaults to
-                ``IMEDNET_TRIAGE_DB_PATH`` or ``~/.imednet/<origin>/triage.sqlite3``.
+                ``IMEDNET_TRIAGE_DB_PATH`` or ``~/.imednet/<origin>/triage.sqlite3``
+                (or ``~/.imednet/profiles/<profile>/<origin>/triage.sqlite3`` when profiled).
             base_url: Optional EDC origin URL to scope the store directory under.
             sdk: Optional SDK or facade instance supplying origin and governance context.
+            profile: Optional profile name for directory isolation.
             timeout: Maximum time to wait for a database connection.
             retry_attempts: Number of write retry attempts.
         """
+        effective_profile = resolve_effective_profile(profile)
         raw_base_path = _resolve_raw_triage_db_path(db_path)
         origin_url = resolve_store_origin(
             explicit_db_path=db_path is not None,
             base_url=base_url,
             sdk=sdk,
+            profile=effective_profile,
         )
-        resolved_db_path, is_origin_scoped = compute_scoped_db_path(raw_base_path, origin_url)
+        resolved_db_path, is_origin_scoped = compute_scoped_db_path(
+            raw_base_path,
+            origin_url,
+            profile=effective_profile,
+        )
         ambient_origin = None if origin_url == SIMULATION_ORIGIN_SEGMENT else origin_url
         if ambient_origin is None:
             if sdk is not None:
@@ -113,6 +126,7 @@ class TriageStore:
                 ctx_url = get_base_url_context()
                 if ctx_url is not None:
                     ambient_origin = ctx_url if ctx_url.strip() else "http://localhost"
+        self.profile: str | None = effective_profile
         self._pinned_base_url: str | None = (
             normalize_cache_origin(ambient_origin)
             if ambient_origin is not None and ambient_origin.strip()
@@ -172,9 +186,16 @@ class TriageStore:
             if self._sdk_security_key is not None and get_security_key_context() is None
             else None
         )
+        token_profile = (
+            set_profile_context(self.profile)
+            if self.profile is not None and get_profile_context() is None
+            else None
+        )
         try:
             study_cfg = resolve_study_configuration(study_key)
         finally:
+            if token_profile is not None:
+                reset_profile_context(token_profile)
             if token_sec is not None:
                 reset_security_key_context(token_sec)
             if token_base is not None:
