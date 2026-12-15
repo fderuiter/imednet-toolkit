@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import inspect
-import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
@@ -29,72 +27,39 @@ from imednet.errors import (
     ValidationError,
     resolve_recovery_hint,
 )
-from imednet.utils.security import sanitize_diagnostic_text
+
+from ._redaction import (
+    _CLI_SECRET_ENV_VARS,
+    _collect_cli_secret_values,
+    _extract_config_secrets,
+    _extract_sdk_config_secrets,
+    _redact_env_and_runtime_secrets,
+    cli_secret_context,
+    redact_cli_secrets,
+    register_cli_secret_env_vars,
+    set_active_profile_secrets,
+)
+
+__all__ = [
+    "_CLI_SECRET_ENV_VARS",
+    "_collect_cli_secret_values",
+    "_extract_config_secrets",
+    "_extract_sdk_config_secrets",
+    "_redact_env_and_runtime_secrets",
+    "cli_execution_guard",
+    "cli_secret_context",
+    "redact_cli_secrets",
+    "register_cli_secret_env_vars",
+    "set_active_profile_secrets",
+    "validate_cli_path_segment",
+    "with_sdk",
+]
 
 if TYPE_CHECKING:
     from ..sdk import ImednetSDK
 
 P = ParamSpec("P")
 R = TypeVar("R")
-
-
-_CLI_SECRET_ENV_VARS: tuple[str, ...] = (
-    "IMEDNET_API_KEY",
-    "IMEDNET_SECURITY_KEY",
-    "IMEDNET_OIDC_TOKEN",
-    "IMEDNET_OIDC_PUBLIC_KEY",
-    "IMEDNET_CONFIG_ENCRYPTION_KEY",
-    "IMEDNET_ENCRYPTION_KEY",
-    "IMEDNET_VAULT_KEY",
-    "IMEDNET_VAULT_PASSPHRASE",
-    "IMEDNET_NEO4J_PASSWORD",
-    "IMEDNET_SNOWFLAKE_PASSWORD",
-)
-_CLI_RUNTIME_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_CLI_RUNTIME_SECRETS", default=())
-
-
-@contextmanager
-def cli_secret_context(*secrets: str | None) -> Iterator[None]:
-    """Register transient CLI secret values so error/log redaction scrubs them."""
-    additions = tuple(s for s in secrets if isinstance(s, str) and s)
-    if not additions:
-        yield
-        return
-    current = _CLI_RUNTIME_SECRETS.get()
-    token = _CLI_RUNTIME_SECRETS.set(current + additions)
-    try:
-        yield
-    finally:
-        _CLI_RUNTIME_SECRETS.reset(token)
-
-
-def _collect_cli_secret_values() -> list[str]:
-    """Return active CLI secret values from environment variables and runtime context."""
-    secret_values = [val for env_var in _CLI_SECRET_ENV_VARS if (val := os.environ.get(env_var))]
-    secret_values.extend(_CLI_RUNTIME_SECRETS.get())
-    return secret_values
-
-
-def _redact_env_and_runtime_secrets(msg: str) -> str:
-    """Replace active environment and runtime CLI secret literals with ``********``."""
-    redacted = msg
-    for val in _collect_cli_secret_values():
-        if val in redacted:
-            redacted = redacted.replace(val, "********")
-        stripped = val.strip()
-        if stripped and stripped in redacted:
-            redacted = redacted.replace(stripped, "********")
-    return redacted
-
-
-def redact_cli_secrets(msg: str, *, sdk: Any = None) -> str:
-    """Redact environment secrets, credentials, and inline clinical PHI from CLI messages."""
-    from imednet.core.context import resolve_active_study_sensitivity_registry
-
-    redacted = _redact_env_and_runtime_secrets(msg)
-    registry = resolve_active_study_sensitivity_registry(sdk=sdk)
-    return sanitize_diagnostic_text(redacted, registry=registry)
-
 
 _redact_secrets = redact_cli_secrets
 
@@ -225,17 +190,9 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         sdk = mod_get_sdk()
                     else:
                         sdk = _context_mod.get_sdk()
-                sdk_config = getattr(sdk, "config", None) or getattr(
-                    getattr(sdk, "client", None), "config", None
-                )
-                if sdk_config is not None:
-                    secret_stack.enter_context(
-                        cli_secret_context(
-                            getattr(sdk_config, "api_key", None),
-                            getattr(sdk_config, "security_key", None),
-                            getattr(sdk_config, "oidc_token", None),
-                        )
-                    )
+                sdk_secrets = _extract_sdk_config_secrets(sdk)
+                if sdk_secrets:
+                    secret_stack.enter_context(cli_secret_context(*sdk_secrets))
                 return func(sdk, *args, **kwargs)
             except SystemExit:
                 raise
