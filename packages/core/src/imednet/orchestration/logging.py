@@ -43,45 +43,87 @@ else:
 
 
 class StudyContextLogAdapter(_Base):
-    """A logger adapter that enriches records with a bound study key."""
+    """A logger adapter that enriches records with study, profile, and origin metadata."""
 
-    def __init__(self, logger: logging.Logger, study_key: str) -> None:
+    def __init__(
+        self,
+        logger: logging.Logger,
+        study_key: str,
+        *,
+        profile: str | None = None,
+        base_url: str | None = None,
+    ) -> None:
         """Initialize the study context log adapter.
 
         Args:
             logger: The underlying logger to wrap.
             study_key: The study identifier to inject into every log record.
+            profile: Optional profile name to inject when present.
+            base_url: Optional EDC base URL to inject when present.
         """
-        super().__init__(logger, extra={"study_key": study_key})
+        extra: dict[str, Any] = {"study_key": study_key}
+        if profile is not None:
+            extra["profile"] = profile
+        if base_url is not None:
+            extra["base_url"] = base_url
+        super().__init__(logger, extra=extra)
         self._study_key = study_key
+        self._profile = profile
+        self._base_url = base_url
 
     @property
     def study_key(self) -> str:
         """The study identifier bound to this adapter."""
         return self._study_key
 
+    @property
+    def profile(self) -> str | None:
+        """The optional profile identifier bound to this adapter."""
+        return self._profile
+
+    @property
+    def base_url(self) -> str | None:
+        """The optional base URL bound to this adapter."""
+        return self._base_url
+
     def process(
         self, msg: Any, kwargs: MutableMapping[str, Any]
     ) -> tuple[Any, MutableMapping[str, Any]]:
-        """Inject ``study_key`` and ``studyKey`` into the log record ``extra`` mapping."""
+        """Inject ``study_key``, ``studyKey``, and optional ``profile`` / ``base_url`` into ``extra``."""
         kwargs = dict(kwargs)
         extra = dict(kwargs.get("extra", {}))
         extra["study_key"] = self._study_key
         extra["studyKey"] = self._study_key
+        if self._profile is not None:
+            extra["profile"] = self._profile
+        if self._base_url is not None:
+            extra["base_url"] = self._base_url
         kwargs["extra"] = extra
         return msg, kwargs
 
 
-def make_study_logger(study_key: str) -> StudyContextLogAdapter:
-    """Create a :class:`StudyContextLogAdapter` for a study key.
+def make_study_logger(
+    study_key: str,
+    *,
+    profile: str | None = None,
+    base_url: str | None = None,
+) -> StudyContextLogAdapter:
+    """Create a :class:`StudyContextLogAdapter` for a study key and optional profile/origin.
 
     Args:
         study_key: The study identifier to bind to log records.
+        profile: Optional profile name to bind to log records.
+        base_url: Optional EDC origin URL to bind to log records.
 
     Returns:
-        A logger adapter that enriches records with the study key.
+        A logger adapter that enriches records with study and optional profile/origin metadata.
     """
-    return StudyContextLogAdapter(logging.getLogger("imednet.orchestration"), study_key)
+    return StudyContextLogAdapter(
+        logging.getLogger("imednet.orchestration"),
+        study_key,
+        profile=profile,
+        base_url=base_url,
+    )
 
 
 __all__ = ["StudyContextLogAdapter", "make_study_logger"]

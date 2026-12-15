@@ -12,10 +12,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,6 +24,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, cast
 from urllib.parse import urlparse
+
+from filelock import FileLock
 
 from imednet.spi.constants import DEFAULT_BASE_URL
 from imednet.spi.models import StudyConfiguration
@@ -32,12 +35,18 @@ from imednet.spi.utils import (
     extract_sdk_security_key,
     flatten,
     get_base_url_context,
+    get_profile_context,
     get_security_key_context,
     get_study_context,
     sdk_governance_context,
-    set_security_key_context,
     sqlite_connection,
     validate_partition_key,
+)
+
+from ._store_paths import (
+    ensure_secure_directory,
+    resolve_effective_profile,
+    validate_profile_name,
 )
 
 _MAX_RAW_DB_PATH_CACHE = 64
@@ -65,7 +74,7 @@ class _OriginLayout:
 
 
 _RAW_DB_PATH_CACHE: dict[tuple[str, str, str], Path] = {}
-_ORIGIN_LAYOUT_CACHE: dict[tuple[str, str], _OriginLayout] = {}
+_ORIGIN_LAYOUT_CACHE: dict[tuple[str, str, str | None], _OriginLayout] = {}
 _BASE_DIR_ENTRIES_CACHE: dict[tuple[Path, int, int, int, int, int, int], frozenset[str]] = {}
 _HOST_SUBDIR_CACHE: dict[
     tuple[Path, int, int, int, int, int, int], tuple[frozenset[str], frozenset[str]]
@@ -137,22 +146,14 @@ def _sanitize_base_url_for_path(url: str) -> str:
 _SAFE_HOST_ENTRY_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
 _MAX_MULTI_ORIGIN_HOST_SCAN = 64
 
+_KEYRING_FILENAME = ".config_keyring"
+_KEYRING_LOCK_FILENAME = ".config_keyring.lock"
+_KEYRING_SCHEMA_VERSION = 1
+_KEYRING_LOCK_TIMEOUT_SECONDS = 30.0
 
-def _get_fernet_key(fallback_key: str | None = None) -> bytes:
-    """Retrieve and derive a valid 32-byte base64-encoded Fernet key."""
-    raw_key = (
-        os.environ.get("IMEDNET_CONFIG_ENCRYPTION_KEY")
-        or os.environ.get("IMEDNET_ENCRYPTION_KEY")
-        or os.environ.get("IMEDNET_SECURITY_KEY")
-        or fallback_key
-        or get_security_key_context()
-    )
-    if not raw_key:
-        raise ValueError(
-            "Encryption/decryption key is missing. Please set "
-            "IMEDNET_CONFIG_ENCRYPTION_KEY, IMEDNET_ENCRYPTION_KEY or IMEDNET_SECURITY_KEY."
-        )
 
+def _derive_fernet_key(raw_key: str) -> bytes:
+    """Derive a valid 32-byte URL-safe base64-encoded Fernet key from *raw_key*."""
     try:
         decoded = base64.urlsafe_b64decode(raw_key)
         if len(decoded) == 32:
@@ -164,29 +165,258 @@ def _get_fernet_key(fallback_key: str | None = None) -> bytes:
     return base64.urlsafe_b64encode(digest)
 
 
-def _encrypt_payload(payload: str, *, fallback_key: str | None = None) -> str:
-    """Encrypt payload string using AES-256 Fernet encryption."""
+def _deduplicate_keys(keys: Sequence[bytes]) -> tuple[bytes, ...]:
+    """Return unique Fernet key bytes preserving first-seen order."""
+    seen: set[bytes] = set()
+    ordered: list[bytes] = []
+    for key in keys:
+        if key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    return tuple(ordered)
+
+
+def _parse_legacy_encryption_keys(raw_value: str | None) -> list[str]:
+    """Parse optional comma- or newline-delimited legacy encryption keys."""
+    if not raw_value:
+        return []
+    return [part.strip() for part in re.split(r"[,\r\n]+", raw_value) if part.strip()]
+
+
+def _keyring_path_for_base_dir(base_dir: Path) -> Path:
+    """Return the dedicated local key-ring file path stored alongside *base_dir*."""
+    return base_dir / _KEYRING_FILENAME
+
+
+def _keyring_lock_path_for_base_dir(base_dir: Path) -> Path:
+    """Return the FileLock path synchronizing writes to the local key-ring file."""
+    return base_dir / _KEYRING_LOCK_FILENAME
+
+
+def _validate_keyring_permissions(keyring_path: Path) -> None:
+    """Fail closed on POSIX if the local key-ring file is not a regular 0600 file."""
+    try:
+        st = os.lstat(keyring_path)
+    except OSError as exc:
+        raise ValueError("Unable to inspect local key-ring file permissions.") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Local key-ring path must be a regular file.")
+
+    if os.name == "posix":
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & 0o077) != 0:
+            raise ValueError(
+                "Local key-ring file permissions are overly broad; expected owner-only (0600)."
+            )
+
+
+def _read_keyring_file(keyring_path: Path) -> tuple[bytes, ...]:
+    """Load and validate Fernet keys from *keyring_path*, or return ``()`` if absent."""
+    if not keyring_path.exists() and not keyring_path.is_symlink():
+        return ()
+
+    _validate_keyring_permissions(keyring_path)
+
+    try:
+        raw_text = keyring_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        raise ValueError("Local key-ring file is unreadable or corrupted.") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Local key-ring file format is invalid.")
+
+    raw_keys = parsed.get("keys")
+    if not isinstance(raw_keys, list) or not raw_keys:
+        raise ValueError("Local key-ring file contains no valid encryption keys.")
+
+    derived: list[bytes] = []
+    for entry in raw_keys:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("Local key-ring file contains an invalid key entry.")
+        derived.append(_derive_fernet_key(entry.strip()))
+    return _deduplicate_keys(derived)
+
+
+def _write_keyring_file_atomic(keyring_path: Path, keys: Sequence[bytes]) -> None:
+    """Atomically write *keys* to *keyring_path* with owner-only ``0600`` permissions."""
+    keyring_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "version": _KEYRING_SCHEMA_VERSION,
+            "keys": [key.decode("ascii") for key in keys],
+        },
+        indent=2,
+    ).encode("utf-8")
+    tmp_name = f".config_keyring.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    tmp_path = keyring_path.parent / tmp_name
+    fd: int | None = None
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_path, flags, 0o600)
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.write(fd, payload)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, keyring_path)
+        if os.name == "posix":
+            os.chmod(keyring_path, 0o600)
+    except Exception:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _ensure_keyring_provisioned(base_dir: Path) -> tuple[bytes, ...]:
+    """Load the local key-ring file, auto-provisioning it atomically under FileLock if absent."""
     from cryptography.fernet import Fernet
 
-    key = _get_fernet_key(fallback_key=fallback_key)
-    f = Fernet(key)
+    keyring_path = _keyring_path_for_base_dir(base_dir)
+    existing = _read_keyring_file(keyring_path)
+    if existing:
+        return existing
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = _keyring_lock_path_for_base_dir(base_dir)
+    with FileLock(str(lock_path), timeout=_KEYRING_LOCK_TIMEOUT_SECONDS):
+        existing = _read_keyring_file(keyring_path)
+        if existing:
+            return existing
+        new_key = Fernet.generate_key()
+        _write_keyring_file_atomic(keyring_path, (new_key,))
+        _bump_write_generation()
+        return (new_key,)
+
+
+def _rotate_keyring_file(base_dir: Path) -> tuple[Path, int]:
+    """Generate a new Fernet key and prepend it to the local key-ring file."""
+    from cryptography.fernet import Fernet
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    keyring_path = _keyring_path_for_base_dir(base_dir)
+    lock_path = _keyring_lock_path_for_base_dir(base_dir)
+    with FileLock(str(lock_path), timeout=_KEYRING_LOCK_TIMEOUT_SECONDS):
+        existing = _read_keyring_file(keyring_path)
+        new_key = Fernet.generate_key()
+        updated_keys = _deduplicate_keys((new_key, *existing))
+        _write_keyring_file_atomic(keyring_path, updated_keys)
+        _bump_write_generation()
+        return (keyring_path, len(updated_keys))
+
+
+def _get_explicit_encryption_env_key() -> bytes | None:
+    """Return explicit encryption override key from environment if configured."""
+    raw_config_key = os.environ.get("IMEDNET_CONFIG_ENCRYPTION_KEY")
+    if raw_config_key and raw_config_key.strip():
+        return _derive_fernet_key(raw_config_key)
+    raw_enc_key = os.environ.get("IMEDNET_ENCRYPTION_KEY")
+    if raw_enc_key and raw_enc_key.strip():
+        return _derive_fernet_key(raw_enc_key)
+    return None
+
+
+def _resolve_active_keys(base_dir: Path, *, auto_provision: bool) -> tuple[bytes, ...]:
+    """Resolve active encryption keys from explicit env vars or the dedicated local key-ring file."""
+    explicit_key = _get_explicit_encryption_env_key()
+    if explicit_key is not None:
+        return (explicit_key,)
+    if auto_provision:
+        return _ensure_keyring_provisioned(base_dir)
+    return _read_keyring_file(_keyring_path_for_base_dir(base_dir))
+
+
+def _resolve_legacy_fallback_keys(*, fallback_key: str | None = None) -> tuple[bytes, ...]:
+    """Resolve read-only legacy decryption fallback keys without affecting write encryption."""
+    raw_candidates: list[str] = []
+    env_sec_key = os.environ.get("IMEDNET_SECURITY_KEY")
+    if env_sec_key and env_sec_key.strip():
+        raw_candidates.append(env_sec_key)
+    if fallback_key and fallback_key.strip():
+        raw_candidates.append(fallback_key)
+    ctx_sec_key = get_security_key_context()
+    if ctx_sec_key and ctx_sec_key.strip():
+        raw_candidates.append(ctx_sec_key)
+    raw_candidates.extend(
+        _parse_legacy_encryption_keys(os.environ.get("IMEDNET_LEGACY_ENCRYPTION_KEYS"))
+    )
+    return _deduplicate_keys([_derive_fernet_key(candidate) for candidate in raw_candidates])
+
+
+def _resolve_decryption_keys(
+    base_dir: Path,
+    *,
+    fallback_key: str | None = None,
+) -> tuple[bytes, ...]:
+    """Resolve ordered decryption keys: active key ring followed by read-only legacy fallbacks."""
+    active_keys = _resolve_active_keys(base_dir, auto_provision=False)
+    legacy_keys = _resolve_legacy_fallback_keys(fallback_key=fallback_key)
+    all_keys = _deduplicate_keys((*active_keys, *legacy_keys))
+    if not all_keys:
+        raise ValueError(
+            "Encryption/decryption key is missing. Set IMEDNET_CONFIG_ENCRYPTION_KEY or "
+            "IMEDNET_ENCRYPTION_KEY, or ensure the local key-ring file is present."
+        )
+    return all_keys
+
+
+def _keyring_digest(keys: Sequence[bytes]) -> bytes:
+    """Compute a SHA-256 digest representing the ordered set of active/fallback decryption keys."""
+    hasher = hashlib.sha256()
+    for key in keys:
+        hasher.update(len(key).to_bytes(4, "big"))
+        hasher.update(key)
+    return hasher.digest()
+
+
+def _encrypt_payload(
+    payload: str,
+    *,
+    fallback_key: str | None = None,
+    base_dir: Path | None = None,
+) -> str:
+    """Encrypt payload string using AES-256 Fernet with the active key ring.
+
+    Write encryption is decoupled from volatile authentication credentials:
+    *fallback_key*, ``IMEDNET_SECURITY_KEY``, OIDC tokens, and ``api_key`` are
+    never used for encrypting new commits.
+    """
+    from cryptography.fernet import Fernet
+
+    del fallback_key  # Retained in signature for compatibility; never used for write encryption.
+    target_base_dir = base_dir if base_dir is not None else _get_raw_db_path().parent
+    active_keys = _resolve_active_keys(target_base_dir, auto_provision=True)
+    f = Fernet(active_keys[0])
     return f.encrypt(payload.encode("utf-8")).decode("utf-8")
 
 
-def _decrypt_payload(encrypted_payload: str, *, fallback_key: str | None = None) -> str:
-    """Decrypt Fernet encrypted payload or raise clear ValueError if key is incorrect or missing."""
-    from cryptography.fernet import Fernet, InvalidToken
+def _decrypt_payload(
+    encrypted_payload: str,
+    *,
+    fallback_key: str | None = None,
+    base_dir: Path | None = None,
+) -> str:
+    """Decrypt Fernet payload via MultiFernet across active keys and read-only legacy fallbacks."""
+    from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
+    target_base_dir = base_dir if base_dir is not None else _get_raw_db_path().parent
     try:
-        key = _get_fernet_key(fallback_key=fallback_key)
+        keys = _resolve_decryption_keys(target_base_dir, fallback_key=fallback_key)
     except Exception as exc:
         raise ValueError(
             "Configuration data integrity check failed: "
             f"Decryption key is incorrect or missing: {exc}"
         ) from exc
     try:
-        f = Fernet(key)
-        return f.decrypt(encrypted_payload.encode("utf-8")).decode("utf-8")
+        mf = MultiFernet([Fernet(key) for key in keys])
+        return mf.decrypt(encrypted_payload.encode("utf-8")).decode("utf-8")
     except (InvalidToken, Exception) as exc:
         raise ValueError(
             "Configuration data integrity check failed: "
@@ -293,25 +523,40 @@ def _resolve_effective_base_url(pinned_base_url: str | None = None) -> tuple[str
 
 
 def _get_origin_layout(
-    base_db_path: Path, *, base_url_override: str | None = None
+    base_db_path: Path,
+    *,
+    base_url_override: str | None = None,
+    profile: str | None = None,
 ) -> _OriginLayout:
-    """Validate active study context and return memoized canonical/legacy layout for ``base_db_path``."""
+    """Validate active study/profile context and return memoized canonical/legacy layout."""
     ctx_study_key = get_study_context()
     if ctx_study_key:
         validate_partition_key(ctx_study_key)
 
+    validated_profile = validate_profile_name(profile)
     base_url = (
         base_url_override if base_url_override is not None else _resolve_effective_base_url()[0]
     )
-    cache_key = (os.fspath(base_db_path), base_url)
+    cache_key = (os.fspath(base_db_path), base_url, validated_profile)
     cached = _bounded_cache_get(_ORIGIN_LAYOUT_CACHE, cache_key)
     if cached is not None:
         return cast(_OriginLayout, cached)
 
     sanitized_url = _sanitize_base_url_for_path(base_url)
-    base_dir = base_db_path.parent
+    root_dir = base_db_path.parent
+    resolved_root = root_dir.resolve()
+    if validated_profile is not None:
+        base_dir = root_dir / "profiles" / validated_profile
+        resolved_base = base_dir.resolve()
+        if resolved_base == resolved_root or not resolved_base.is_relative_to(resolved_root):
+            raise PathTraversalValidationError(
+                f"Resolved profile directory {resolved_base} escapes base directory {resolved_root}"
+            )
+    else:
+        base_dir = root_dir
+        resolved_base = resolved_root
+
     host_dir = base_dir / sanitized_url
-    resolved_base = base_dir.resolve()
     resolved_host = host_dir.resolve()
     if not resolved_host.is_relative_to(resolved_base):
         raise PathTraversalValidationError(
@@ -322,7 +567,8 @@ def _get_origin_layout(
     canonical_db_path = host_dir / db_name
     flat_db_path = (
         base_db_path
-        if base_db_path != canonical_db_path
+        if validated_profile is None
+        and base_db_path != canonical_db_path
         and base_db_path.resolve().is_relative_to(resolved_base)
         else None
     )
@@ -434,6 +680,7 @@ class ConfigVersionStore:
         *,
         base_url: str | None = None,
         sdk: Any = None,
+        profile: str | None = None,
     ) -> None:
         """Initialize the configuration version store.
 
@@ -441,7 +688,10 @@ class ConfigVersionStore:
             db_path: Path to the SQLite database file.
             base_url: Optional explicit API origin URL to pin this store to.
             sdk: Optional SDK instance to extract pinned origin and session credentials from.
+            profile: Optional profile name for directory isolation under
+                ``~/.imednet/profiles/<profile>/<host>/config_versions.sqlite3``.
         """
+        self._profile: str | None = resolve_effective_profile(profile)
         self._original_db_path = _get_raw_db_path(db_path)
         self._lock = RLock()
         self._sdk_security_key: str | None = (
@@ -463,6 +713,11 @@ class ConfigVersionStore:
         self._ensure_schema_initialized(self.db_path)
 
     @property
+    def profile(self) -> str | None:
+        """Return the optional profile name partitioning this configuration store."""
+        return self._profile
+
+    @property
     def db_path(self) -> Path:
         """Return the dynamically selected database file path based on pinned or active base URL."""
         return self._get_get_dynamic_db_path()
@@ -472,13 +727,38 @@ class ConfigVersionStore:
         """Set the original base path for database files."""
         self._original_db_path = _expand_path_with_home(value)
 
+    @property
+    def keyring_path(self) -> Path:
+        """Return the dedicated local key-ring file path stored alongside the store base directory."""
+        return _keyring_path_for_base_dir(self._original_db_path.parent)
+
+    def rotate_encryption_key(self) -> int:
+        """Generate a new Fernet key and prepend it to the local key-ring file.
+
+        Existing keys are retained for read-only ``MultiFernet`` decryption so all
+        immutable historical commits remain readable without modifying SQLite rows.
+
+        Returns:
+            Total number of keys present in the local key-ring file after rotation.
+        """
+        with self._lock:
+            _path, key_count = _rotate_keyring_file(self._original_db_path.parent)
+        return key_count
+
     @staticmethod
     def _get_dynamic_db_path_no_create(
-        base_db_path: Path, *, pinned_base_url: str | None = None
+        base_db_path: Path,
+        *,
+        pinned_base_url: str | None = None,
+        profile: str | None = None,
     ) -> Path:
-        """Compute host-scoped dynamic DB path without splitting by study_context or creating dirs."""
+        """Compute host- and profile-scoped dynamic DB path without creating dirs."""
         effective_url, _ = _resolve_effective_base_url(pinned_base_url)
-        return _get_origin_layout(base_db_path, base_url_override=effective_url).canonical_db_path
+        return _get_origin_layout(
+            base_db_path,
+            base_url_override=effective_url,
+            profile=profile,
+        ).canonical_db_path
 
     @staticmethod
     def _get_legacy_db_paths_no_create(base_db_path: Path, study_key: str) -> list[Path]:
@@ -616,15 +896,18 @@ class ConfigVersionStore:
         if not head_id:
             return None
 
+        resolved_raw_db_path = raw_db_path if raw_db_path is not None else _get_raw_db_path()
+        base_dir = resolved_raw_db_path.parent
         try:
-            fernet_key = _get_fernet_key()
+            decryption_keys = _resolve_decryption_keys(base_dir)
+            keyring_digest = _keyring_digest(decryption_keys)
         except Exception as exc:
             raise ValueError(
                 "Configuration data integrity check failed: "
                 f"Decryption key is incorrect or missing: {exc}"
             ) from exc
 
-        cfg_cache_key = (snap_key, study_key, head_id, fernet_key)
+        cfg_cache_key = (snap_key, study_key, head_id, keyring_digest)
         cached_cfg = _bounded_cache_get(_COMMITTED_CONFIG_CACHE, cfg_cache_key)
         if cached_cfg is not None:
             return cast(StudyConfiguration, cached_cfg).model_copy(deep=True)
@@ -656,7 +939,10 @@ class ConfigVersionStore:
                 ).fetchone()
         if row is None:
             return None
-        decrypted_data = _decrypt_payload(row["config_data"])
+        if raw_db_path is None or resolved_raw_db_path == _get_raw_db_path():
+            decrypted_data = _decrypt_payload(row["config_data"])
+        else:
+            decrypted_data = _decrypt_payload(row["config_data"], base_dir=base_dir)
         cls._verify_commit_signature_static(
             str(row["commit_id"]),
             decrypted_data,
@@ -694,11 +980,25 @@ class ConfigVersionStore:
         raw_db_path: Path,
         layout: _OriginLayout,
         base_entries: frozenset[str],
+        *,
+        profile: str | None = None,
+        allow_multi_origin_fallback: bool = False,
     ) -> list[tuple[_OriginLayout, frozenset[str], frozenset[str]]]:
-        """Return ``(cand_layout, cand_entries, cand_subdirs)`` for discovered multi-origin host directories."""
-        if _has_explicit_origin_context():
+        """Return ``(cand_layout, cand_entries, cand_subdirs)`` for discovered multi-origin host directories.
+
+        Disabled by default to prevent cross-origin commit leakage; callers must explicitly
+        opt in via ``allow_multi_origin_fallback=True``.
+        """
+        if not allow_multi_origin_fallback or _has_explicit_origin_context():
             return []
-        skipped_entries = {layout.host_dir.name, "localhost", layout.db_name, ".", ".."}
+        skipped_entries = {
+            layout.host_dir.name,
+            "localhost",
+            "profiles",
+            layout.db_name,
+            ".",
+            "..",
+        }
         scanned = 0
         discovered: list[tuple[_OriginLayout, frozenset[str], frozenset[str]]] = []
         for entry_name in sorted(base_entries):
@@ -715,6 +1015,7 @@ class ConfigVersionStore:
                 cand_layout = _get_origin_layout(
                     raw_db_path,
                     base_url_override=f"https://{entry_name}",
+                    profile=profile,
                 )
             except PathTraversalValidationError:
                 continue
@@ -726,11 +1027,19 @@ class ConfigVersionStore:
         return discovered
 
     @classmethod
-    def resolve_committed_config(cls, study_key: str) -> StudyConfiguration | None:
+    def resolve_committed_config(
+        cls,
+        study_key: str,
+        *,
+        profile: str | None = None,
+        base_url: str | None = None,
+        allow_multi_origin_fallback: bool = False,
+    ) -> StudyConfiguration | None:
         """Read the latest committed :class:`StudyConfiguration` without creating empty DB files."""
         validate_partition_key(study_key)
+        effective_profile = resolve_effective_profile(profile)
         if hasattr(cls.get_history, "_mock_name") or hasattr(cls.rollback_config, "_mock_name"):
-            store = cls()
+            store = cls(base_url=base_url, profile=effective_profile)
             history = store.get_history(study_key)
             if not history or not isinstance(history, list):
                 return None
@@ -741,8 +1050,14 @@ class ConfigVersionStore:
             return cfg if isinstance(cfg, StudyConfiguration) else None
 
         raw_db_path = _get_raw_db_path()
-        effective_url, allow_localhost_fallback = _resolve_effective_base_url()
-        layout = _get_origin_layout(raw_db_path, base_url_override=effective_url)
+        effective_url, allow_localhost_fallback = _resolve_effective_base_url(base_url)
+        if effective_profile is not None:
+            allow_localhost_fallback = False
+        layout = _get_origin_layout(
+            raw_db_path,
+            base_url_override=effective_url,
+            profile=effective_profile,
+        )
         base_entries = _get_base_dir_entries(layout.base_dir, layout.db_name)
         if base_entries is None:
             return None
@@ -759,7 +1074,9 @@ class ConfigVersionStore:
                 )
                 if resolved is not None:
                     return resolved
-            has_legacy_study_dir = bool(study_key and study_key in host_subdirs)
+            has_legacy_study_dir = bool(
+                effective_profile is None and study_key and study_key in host_subdirs
+            )
 
         has_localhost_legacy = False
         if allow_localhost_fallback and "localhost" in base_entries:
@@ -775,7 +1092,17 @@ class ConfigVersionStore:
                     return resolved
             has_localhost_legacy = bool(study_key and study_key in lh_subdirs)
 
-        multi_origins = cls._scan_multi_origin_entries(raw_db_path, layout, base_entries)
+        multi_origins = (
+            cls._scan_multi_origin_entries(
+                raw_db_path,
+                layout,
+                base_entries,
+                profile=effective_profile,
+                allow_multi_origin_fallback=allow_multi_origin_fallback,
+            )
+            if allow_multi_origin_fallback and base_url is None
+            else []
+        )
         if multi_origins:
             matched_candidates: list[tuple[Path, StudyConfiguration]] = []
             legacy_host_candidates: list[Path] = []
@@ -829,7 +1156,11 @@ class ConfigVersionStore:
                     if resolved is not None:
                         return resolved
 
-        has_flat_db = layout.flat_db_path is not None and layout.db_name in base_entries
+        has_flat_db = (
+            effective_profile is None
+            and layout.flat_db_path is not None
+            and layout.db_name in base_entries
+        )
         if (
             hasattr(cls.resolve_legacy_committed_config, "_mock_name")
             or has_legacy_study_dir
@@ -855,6 +1186,7 @@ class ConfigVersionStore:
             os.environ.get("IMEDNET_BASE_URL") or "",
             get_base_url_context(),
             get_study_context(),
+            get_profile_context(),
             is_home_patched,
             home_tok,
             time.monotonic_ns() // 50_000_000,
@@ -863,6 +1195,9 @@ class ConfigVersionStore:
     @classmethod
     def resolve_committed_study_keys(
         cls,
+        *,
+        profile: str | None = None,
+        allow_multi_origin_fallback: bool = False,
     ) -> tuple[tuple[Any, ...], frozenset[str]] | None:
         """Return ``(state_token, known_study_keys)`` across active SQLite/legacy paths, or ``None`` if mocked."""
         if (
@@ -878,10 +1213,17 @@ class ConfigVersionStore:
 
         token = cls.current_store_state_token()
         try:
+            effective_profile = resolve_effective_profile(profile)
             raw_db_path = _get_raw_db_path()
             effective_url, allow_localhost_fallback = _resolve_effective_base_url()
-            layout = _get_origin_layout(raw_db_path, base_url_override=effective_url)
-        except PathTraversalValidationError:
+            if effective_profile is not None:
+                allow_localhost_fallback = False
+            layout = _get_origin_layout(
+                raw_db_path,
+                base_url_override=effective_url,
+                profile=effective_profile,
+            )
+        except (PathTraversalValidationError, ValueError):
             return (token, frozenset())
 
         base_entries = _get_base_dir_entries(layout.base_dir, layout.db_name)
@@ -894,7 +1236,8 @@ class ConfigVersionStore:
             host_entries, host_subdirs = _get_host_dir_listing(layout.host_dir, layout.db_name)
             if layout.db_name in host_entries:
                 db_candidates.append(layout.canonical_db_path)
-            known_keys.update(host_subdirs)
+            if effective_profile is None:
+                known_keys.update(host_subdirs)
 
         if allow_localhost_fallback and "localhost" in base_entries:
             lh_layout = _get_origin_layout(raw_db_path, base_url_override="http://localhost")
@@ -904,13 +1247,22 @@ class ConfigVersionStore:
             known_keys.update(lh_subdirs)
 
         for cand_layout, cand_entries, cand_subdirs in cls._scan_multi_origin_entries(
-            raw_db_path, layout, base_entries
+            raw_db_path,
+            layout,
+            base_entries,
+            profile=effective_profile,
+            allow_multi_origin_fallback=allow_multi_origin_fallback,
         ):
             if cand_layout.db_name in cand_entries:
                 db_candidates.append(cand_layout.canonical_db_path)
-            known_keys.update(cand_subdirs)
+            if effective_profile is None:
+                known_keys.update(cand_subdirs)
 
-        if layout.flat_db_path is not None and layout.db_name in base_entries:
+        if (
+            effective_profile is None
+            and layout.flat_db_path is not None
+            and layout.db_name in base_entries
+        ):
             db_candidates.append(layout.flat_db_path)
 
         for db_cand in db_candidates:
@@ -921,20 +1273,27 @@ class ConfigVersionStore:
         return (token, frozenset(known_keys))
 
     def _get_get_dynamic_db_path(self) -> Path:
-        """Resolve database path dynamically based on pinned or active base URL without splitting by study_context."""
+        """Resolve database path dynamically based on pinned or active base URL and profile."""
         pinned = getattr(self, "_pinned_base_url", None)
+        profile = getattr(self, "_profile", None)
         result = self._get_dynamic_db_path_no_create(
             self._original_db_path,
             pinned_base_url=pinned,
+            profile=profile,
         )
         parent_existed = result.parent.exists()
-        result.parent.mkdir(parents=True, exist_ok=True)
+        if profile is not None:
+            ensure_secure_directory(result.parent, harden_existing_leaf=True)
+        else:
+            result.parent.mkdir(parents=True, exist_ok=True)
         if not parent_existed:
             _bump_write_generation()
         return result
 
     def _get_fallback_localhost_db_path(self) -> Path | None:
         """Return existing legacy ``localhost`` SQLite path when resolved origin is production."""
+        if getattr(self, "_profile", None) is not None:
+            return None
         pinned = getattr(self, "_pinned_base_url", None)
         _effective_url, allow_localhost_fallback = _resolve_effective_base_url(pinned)
         if not allow_localhost_fallback:
@@ -1142,25 +1501,16 @@ class ConfigVersionStore:
         sdk_sec_key = extract_sdk_security_key(sdk)
         if sdk_sec_key is not None:
             self._sdk_security_key = sdk_sec_key
-            if (
-                not (
-                    os.environ.get("IMEDNET_CONFIG_ENCRYPTION_KEY")
-                    or os.environ.get("IMEDNET_ENCRYPTION_KEY")
-                    or os.environ.get("IMEDNET_SECURITY_KEY")
-                )
-                and get_security_key_context() is None
-            ):
-                set_security_key_context(sdk_sec_key)
 
         config_json = json.dumps(config.model_dump(mode="json", by_alias=True), sort_keys=True)
         content_hash = _sha256_of(config_json)
         timestamp = datetime.now(UTC).isoformat()
 
         with sdk_governance_context(sdk):
-            # Secure the payload using Fernet encryption before writing to SQLite
+            # Secure the payload using the active key ring before writing to SQLite
             encrypted_config_json = _encrypt_payload(
                 config_json,
-                fallback_key=self._sdk_security_key,
+                base_dir=self._original_db_path.parent,
             )
 
             with self._lock, self._connection() as conn:
@@ -1310,7 +1660,7 @@ class ConfigVersionStore:
         for row in rows:
             commit = dict(row)
             # Decrypt payload before verification
-            decrypted_data = _decrypt_payload(
+            decrypted_data = self._decrypt_store_payload(
                 commit["config_data"],
                 fallback_key=fallback_key,
             )
@@ -1401,7 +1751,7 @@ class ConfigVersionStore:
             raise KeyError(f"Commit {commit_id!r} not found for study {study_key!r}.")
         fallback_key = getattr(self, "_sdk_security_key", None)
         # Decrypt payload before validation
-        decrypted_data = _decrypt_payload(
+        decrypted_data = self._decrypt_store_payload(
             row["config_data"],
             fallback_key=fallback_key,
         )
@@ -1417,6 +1767,18 @@ class ConfigVersionStore:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _decrypt_store_payload(
+        self,
+        encrypted_payload: str,
+        *,
+        fallback_key: str | None = None,
+    ) -> str:
+        """Decrypt a stored payload using this store's base directory for local key-ring lookup."""
+        base_dir = self._original_db_path.parent
+        if base_dir == _get_raw_db_path().parent:
+            return _decrypt_payload(encrypted_payload, fallback_key=fallback_key)
+        return _decrypt_payload(encrypted_payload, fallback_key=fallback_key, base_dir=base_dir)
 
     def _fetch_config_data(self, commit_id: str) -> dict[str, Any]:
         """Retrieve the raw configuration JSON for a specific commit."""
@@ -1438,7 +1800,7 @@ class ConfigVersionStore:
             raise KeyError(f"Commit {commit_id!r} not found.")
         fallback_key = getattr(self, "_sdk_security_key", None)
         # Decrypt payload first
-        decrypted_data = _decrypt_payload(
+        decrypted_data = self._decrypt_store_payload(
             row["config_data"],
             fallback_key=fallback_key,
         )

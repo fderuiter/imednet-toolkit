@@ -544,3 +544,64 @@ def test_tui_unknown_profile_exits_with_code_one(tmp_path, monkeypatch, capsys):
     assert exc_info.value.code == 1
     _, err = capsys.readouterr()
     assert "Profile 'nonexistent' not found" in err
+
+
+def test_tui_profile_init_error_redacts_custom_env_and_env_file_secrets(
+    tmp_path, monkeypatch, capsys
+):
+    """TUI profile launch errors scrub custom *_env and env_file secrets before writing stderr."""
+    from imednet.spi.cli import PROFILES_FILE_ENV
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    uat_env = tmp_path / "uat.env"
+    uat_env.write_text(
+        "UAT_TUI_API_KEY=tui-envfile-api-secret\n"  # pragma: allowlist secret
+        "UAT_TUI_SEC_KEY=tui-envfile-sec-secret\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    profiles_path = tmp_path / "profiles.toml"
+    profiles_path.write_text(
+        f"""
+[profiles.uat]
+base_url = "https://uat.imednetapi.com"
+environment = "UAT"
+auth_mode = "api_key"
+env_file = "{uat_env.as_posix()}"
+api_key_env = "UAT_TUI_API_KEY"  # pragma: allowlist secret
+security_key_env = "UAT_TUI_SEC_KEY"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(profiles_path))
+    monkeypatch.delenv("UAT_TUI_API_KEY", raising=False)
+    monkeypatch.delenv("UAT_TUI_SEC_KEY", raising=False)
+
+    parser = get_parser()
+    args = parser.parse_args(["tui", "--profile", "uat"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch(
+            "imednet.sdk.ImednetSDK",
+            side_effect=RuntimeError("init failed: tui-envfile-api-secret tui-envfile-sec-secret"),
+        ),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        args.func(args)
+    assert exc_info.value.code == 1
+    _, stderr = capsys.readouterr()
+    assert "tui-envfile-api-secret" not in stderr
+    assert "tui-envfile-sec-secret" not in stderr
+    assert "********" in stderr

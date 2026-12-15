@@ -345,9 +345,23 @@ def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
         raise ConfigurationError("Profiles config '[profiles]' section must be a table")
 
     profiles: dict[str, ProfileSpec] = {}
+    custom_secret_env_vars: list[str | None] = []
     for prof_name, prof_entry in raw_profiles.items():
         spec = _parse_profile_entry(str(prof_name), prof_entry)
         profiles[spec.name] = spec
+        custom_secret_env_vars.extend(
+            (
+                spec.api_key_env,
+                spec.security_key_env,
+                spec.oidc_token_env,
+                spec.oidc_public_key_env,
+            )
+        )
+
+    if custom_secret_env_vars:
+        from imednet.cli._redaction import register_cli_secret_env_vars
+
+        register_cli_secret_env_vars(*custom_secret_env_vars)
 
     raw_default = parsed.get("default_profile")
     default_profile: str | None = None
@@ -372,10 +386,18 @@ def _read_dotenv_file(env_file: Path | None) -> dict[str, str]:
     try:
         from dotenv import dotenv_values
     except Exception:
+        if env_file is not None:
+            raise ConfigurationError(
+                f"Cannot read profile env_file '{env_file}': python-dotenv is not available"
+            ) from None
         return {}
     try:
         raw = dotenv_values(env_file) if env_file is not None else dotenv_values()
-    except Exception:
+    except Exception as exc:
+        if env_file is not None:
+            raise ConfigurationError(
+                f"Failed to read profile env_file '{env_file}': {type(exc).__name__}"
+            ) from None
         return {}
     return {
         str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v
@@ -387,20 +409,14 @@ def _lookup_env_value(
     *,
     env_file_values: Mapping[str, str],
     fallback_dotenv: Mapping[str, str],
-    prefer_env_file: bool = False,
 ) -> str | None:
-    """Resolve an environment variable from ``os.environ``, profile ``env_file``, or ``.env``."""
-    if prefer_env_file:
-        from_profile = env_file_values.get(var_name)
-        if from_profile is not None and from_profile.strip():
-            return from_profile.strip()
+    """Resolve an environment variable from profile ``env_file``, ``os.environ``, or ``.env``."""
+    from_profile = env_file_values.get(var_name)
+    if from_profile is not None and from_profile.strip():
+        return from_profile.strip()
     direct = os.environ.get(var_name)
     if direct is not None and direct.strip():
         return direct.strip()
-    if not prefer_env_file:
-        from_profile = env_file_values.get(var_name)
-        if from_profile is not None and from_profile.strip():
-            return from_profile.strip()
     from_default = fallback_dotenv.get(var_name)
     if from_default is not None and from_default.strip():
         return from_default.strip()
@@ -435,19 +451,35 @@ def resolve_profile_config(
     simulation_override: bool | None = None,
 ) -> Config:
     """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
+    from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
+
+    register_cli_secret_env_vars(
+        profile.api_key_env,
+        profile.security_key_env,
+        profile.oidc_token_env,
+        profile.oidc_public_key_env,
+    )
+
     effective_sim = (
         bool(simulation_override) if simulation_override is not None else profile.simulation
     )
 
     if effective_sim:
-        return merge_config_overrides(
+        sim_config = merge_config_overrides(
             Config(),
             base_url=profile.base_url,
             simulation_mode=True,
             credential_source=credential_source,
         )
+        set_active_profile_secrets(
+            sim_config.api_key,
+            sim_config.security_key,
+            sim_config.oidc_token,
+        )
+        return sim_config
 
     env_file_values: dict[str, str] = {}
+    fallback_dotenv: dict[str, str] = {}
     if profile.env_file:
         env_path = Path(profile.env_file).expanduser()
         if not env_path.exists():
@@ -455,8 +487,8 @@ def resolve_profile_config(
                 f"Profile {profile.name!r} env_file does not exist: '{env_path}'"
             )
         env_file_values = _read_dotenv_file(env_path)
-
-    fallback_dotenv = _read_dotenv_file(None)
+    else:
+        fallback_dotenv = _read_dotenv_file(None)
 
     snapshot = Credentials()
     if credential_source is not None:
@@ -472,25 +504,21 @@ def resolve_profile_config(
         api_key_var,
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
-        prefer_env_file=profile.api_key_env is None,
     )
     security_key = snapshot.security_key or _lookup_env_value(
         security_key_var,
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
-        prefer_env_file=profile.security_key_env is None,
     )
     oidc_token = snapshot.oidc_token or _lookup_env_value(
         oidc_var,
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
-        prefer_env_file=profile.oidc_token_env is None,
     )
     base_url = profile.base_url or _lookup_env_value(
         "IMEDNET_BASE_URL",
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
-        prefer_env_file=True,
     )
 
     oidc_issuer = (
@@ -547,6 +575,15 @@ def resolve_profile_config(
         oidc_token = None
         oidc_verification = None
 
+    set_active_profile_secrets(
+        api_key,
+        security_key,
+        oidc_token,
+        oidc_verification.public_key
+        if oidc_verification is not None and isinstance(oidc_verification.public_key, str)
+        else None,
+    )
+
     return merge_config_overrides(
         Config(),
         api_key=api_key,
@@ -565,6 +602,7 @@ def build_profile_sdk(
     simulation_override: bool | None = None,
 ) -> ImednetSDK:
     """Construct a fresh :class:`ImednetSDK` bound to *profile* and fresh credentials."""
+    from imednet.cli._redaction import _extract_config_secrets, cli_secret_context
     from imednet.sdk import ImednetSDK
 
     config = resolve_profile_config(
@@ -572,7 +610,8 @@ def build_profile_sdk(
         credential_source=credential_source,
         simulation_override=simulation_override,
     )
-    return ImednetSDK(config=config)
+    with cli_secret_context(*_extract_config_secrets(config)):
+        return ImednetSDK(config=config)
 
 
 @dataclass
