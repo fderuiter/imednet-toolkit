@@ -202,8 +202,7 @@ async def test_app_subtitle_uses_sdk_config_base_url() -> None:
     app = ImednetTuiApp(sdk)
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
-        assert "[PROD]" in app.sub_title
-        assert "strict-async.imednetapi.com" in app.sub_title
+        assert app.sub_title == "[PROD] | default | API Key | strict-async.imednetapi.com"
 
 
 def test_high_contrast_mode_detection(mock_sdk: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4222,8 +4221,7 @@ async def test_app_env_subtitle_resolution_simulation_client_and_default_fallbac
     client_app = ImednetTuiApp(client_sdk)
     async with client_app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
-        assert "[STAGING]" in client_app.sub_title
-        assert "staging.imednetapi.com" in client_app.sub_title
+        assert client_app.sub_title == "[STAGING] | default | API Key | staging.imednetapi.com"
 
     # 4. Bare facade without config or client -> DEFAULT_BASE_URL (never None or Unknown)
     class _BareFacade:
