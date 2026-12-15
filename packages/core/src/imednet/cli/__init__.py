@@ -81,6 +81,7 @@ __all__ = [
 ]
 
 _CORE_COMMAND_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("auth", ".auth", "Manage stored authentication credentials."),
     ("codings", ".codings", "Manage medical codings within a study."),
     ("datadict", ".datadict", "Manage, transform, and validate study data dictionaries."),
     ("export", ".export", "Export study data to various formats."),

@@ -150,6 +150,7 @@ from imednet.models.standards import (
     resolve_sdtm_domain,
     resolve_standards_profile,
     validate_cdash_variable,
+    validate_sdtm_domain,
 )
 from imednet.utils.async_bridge import (
     SyncToAsyncFacadeAdapter,
@@ -393,6 +394,9 @@ class SinkConfig:
         When ``True``, transforms exported records into CDISC SDTM domain rows.
     sdtm_domain:
         Optional target 2-character CDISC SDTM domain code (e.g. ``"AE"``, ``"VS"``).
+    allow_custom_sdtm_domain:
+        When ``True``, allows explicit ``sdtm_domain`` values outside the 10
+        standard ``SDTM_DOMAIN_SPECS`` domains. Defaults to ``False``.
     standards_profile:
         Optional standards validation profile name (e.g. ``"drug"``, ``"device"``,
         or ``"general"``) or :class:`~imednet.models.standards.StandardsProfile`.
@@ -438,6 +442,7 @@ class SinkConfig:
     max_buffered_records: int | None = None
     as_sdtm: bool = field(default=cast(bool, None))
     sdtm_domain: str | None = None
+    allow_custom_sdtm_domain: bool = False
     standards_profile: str | Any | None = None
     min_standards_score: float | None = None
     naming_convention: str | None = None
@@ -495,10 +500,15 @@ class SinkConfig:
             if not isinstance(self.as_sdtm, bool):
                 raise ValueError("as_sdtm must be a boolean")
             object.__setattr__(self, "_as_sdtm_explicit", True)
+        if not isinstance(self.allow_custom_sdtm_domain, bool):
+            raise ValueError("allow_custom_sdtm_domain must be a boolean")
         if self.sdtm_domain is not None:
             if not isinstance(self.sdtm_domain, str) or not self.sdtm_domain.strip():
                 raise ValueError("sdtm_domain must be a non-empty string when provided")
-            self.sdtm_domain = resolve_sdtm_domain(self.sdtm_domain)
+            self.sdtm_domain = validate_sdtm_domain(
+                self.sdtm_domain,
+                allow_custom=self.allow_custom_sdtm_domain,
+            )
             if not getattr(self, "_as_sdtm_explicit", False):
                 self.as_sdtm = True
         if self.unconfigured_domain_policy is None:

@@ -39,6 +39,18 @@ Environment Variables
    * - IMEDNET_OIDC_ISSUER
      - Optional expected JWT ``iss`` claim enforced by ``OIDCAuth``.
      - None
+   * - IMEDNET_CREDENTIAL_BACKEND
+     - Credential store backend for ``imednet auth`` commands and automatic credential fallback (``auto``, ``keyring``, ``vault``, or ``none``).
+     - ``auto``
+   * - IMEDNET_VAULT_PATH
+     - Filesystem path for ``EncryptedFileCredentialStore`` encrypted local credential vault.
+     - ``~/.config/imednet/credentials.enc``
+   * - IMEDNET_VAULT_KEY
+     - Fernet encryption key used by ``EncryptedFileCredentialStore`` to encrypt and decrypt stored credentials at rest.
+     - None
+   * - IMEDNET_VAULT_PASSPHRASE
+     - Passphrase used by ``EncryptedFileCredentialStore`` to derive a Fernet key via PBKDF2-HMAC-SHA256 when ``IMEDNET_VAULT_KEY`` is unset.
+     - None
    * - IMEDNET_SIMULATION_MODE
      - Set to ``true`` / ``1`` (or pass ``--simulation``) to run offline against ``SimulationTransport``.
      - ``false``

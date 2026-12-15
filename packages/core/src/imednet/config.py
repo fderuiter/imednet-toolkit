@@ -262,6 +262,13 @@ def merge_config_overrides(
     return config if updated == config else updated
 
 
+def _resolve_persistent_store() -> CredentialSource | None:
+    """Resolve the default persistent credential store if configured or available."""
+    from imednet.auth.stores import resolve_credential_store
+
+    return resolve_credential_store()
+
+
 def load_config(
     api_key: str | None = None,
     security_key: str | None = None,
@@ -279,14 +286,15 @@ def load_config(
     require_credentials: bool = True,
     has_transport: bool = False,
 ) -> Config:
-    """Return configuration using five-tier deterministic precedence.
+    """Return configuration using deterministic precedence across args, env, profiles, and stores.
 
     Precedence order (highest to lowest):
     1. Explicit arguments passed to :func:`load_config`.
     2. Caller-owned ``credential_source`` (for credentials).
     3. ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
     4. Selected profile and active study from ``~/.imednet/config.toml``.
-    5. Built-in defaults.
+    5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted vault).
+    6. Built-in defaults.
 
     Args:
         api_key: The API key for authentication. Defaults to IMEDNET_API_KEY environment variable.
@@ -397,6 +405,24 @@ def load_config(
             simulation_mode = selected_profile.simulation_mode
         else:
             simulation_mode = False
+
+    if (
+        require_credentials
+        and not simulation_mode
+        and not has_transport
+        and oidc_token is None
+        and (api_key is None or security_key is None)
+    ):
+        persistent_store = _resolve_persistent_store()
+        if persistent_store is not None:
+            stored = _read_credential_source(persistent_store)
+            has_higher_api_pair_input = api_key is not None or security_key is not None
+            if api_key is None:
+                api_key = stored.api_key
+            if security_key is None:
+                security_key = stored.security_key
+            if not has_higher_api_pair_input and oidc_token is None:
+                oidc_token = stored.oidc_token
 
     raw_policy: ResultResolutionPolicy | str | None = result_resolution_policy
     if raw_policy is None:

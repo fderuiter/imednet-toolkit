@@ -70,10 +70,10 @@ def _write_fake_workspace(root: Path) -> tuple[Path, Path, dict[str, Path]]:
 
 def test_checked_in_manifests_have_complete_isolated_scenarios() -> None:
     extras = vpc.collect_manifest_extras()
-    assert len(extras["imednet"]) == 7
+    assert len(extras["imednet"]) == 9
     assert len(extras["imednet-plugins-sinks"]) == 4
     assert len(extras["apache-airflow-providers-imednet"]) == 10
-    assert sum(len(v) for v in extras.values()) == 21
+    assert sum(len(v) for v in extras.values()) == 23
 
     scenarios = vpc.build_scenarios()
     vpc.verify_manifest_extra_coverage(scenarios)
@@ -105,6 +105,20 @@ def test_core_duckdb_and_cli_scenarios_assert_positive_and_negative_imports() ->
     assert ("import imednet_workflows", True) in cli_cmds
     assert ("import imednet_sinks", True) in cli_cmds
     assert ("import imednet_tui", True) in cli_cmds
+
+    crypto_cmds = {(c["cmd"], c.get("expect_fail", False)) for c in by_name["core-crypto"]["smoke"]}
+    assert ("import cryptography.fernet", False) in crypto_cmds
+    assert ("import imednet_workflows", True) in crypto_cmds
+    assert ("import imednet_sinks", True) in crypto_cmds
+    assert ("import imednet_tui", True) in crypto_cmds
+
+    keyring_cmds = {
+        (c["cmd"], c.get("expect_fail", False)) for c in by_name["core-keyring"]["smoke"]
+    }
+    assert ("import keyring", False) in keyring_cmds
+    assert ("import imednet_workflows", True) in keyring_cmds
+    assert ("import imednet_sinks", True) in keyring_cmds
+    assert ("import imednet_tui", True) in keyring_cmds
 
 
 def test_verify_manifest_extra_coverage_rejects_missing_or_weak_scenarios(tmp_path: Path) -> None:
