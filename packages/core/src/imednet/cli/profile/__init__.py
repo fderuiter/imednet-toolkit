@@ -1,0 +1,280 @@
+"""CLI commands for managing named TOML configuration profiles."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
+from imednet.errors.validation import ConfigurationError
+from imednet.profiles import (
+    ProfileConfig,
+    load_config_registry,
+    remove_profile,
+    set_active_profile,
+    upsert_profile,
+)
+
+from ..decorators import cli_secret_context, redact_cli_secrets, validate_cli_path_segment
+from ..utils.args import add_output_format, resolve_output_format
+from ..utils.output import display_list, print_error
+
+
+def _handle_list(args: argparse.Namespace) -> None:
+    """List all configured profiles in config.toml."""
+    try:
+        registry = load_config_registry()
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    rows = [
+        {
+            "name": name,
+            "active": "*" if name == registry.active_profile else "",
+            "base_url": registry.profiles[name].base_url or "",
+            "study_key": registry.profiles[name].study_key or "",
+            "simulation_mode": registry.profiles[name].simulation_mode,
+        }
+        for name in registry.names()
+    ]
+    resolved_format = resolve_output_format(getattr(args, "output_format", None), allow_csv=True)
+    display_list(
+        rows,
+        "profiles",
+        "No profiles configured.",
+        fields=["name", "active", "base_url", "study_key", "simulation_mode"],
+        output_format=resolved_format,
+        interactive=False,
+    )
+
+
+def _handle_show(args: argparse.Namespace) -> None:
+    """Display a single profile with all credential fields masked."""
+    try:
+        registry = load_config_registry()
+        target_name: str | None = getattr(args, "name", None)
+        if target_name is None:
+            if not registry.active_profile:
+                print_error(
+                    "Error: No profile name provided and no active profile is set. "
+                    "Pass a profile name or run 'imednet profile use <name>'."
+                )
+                sys.exit(1)
+            target_name = registry.active_profile
+        resolved_name, profile = registry.resolve_profile(target_name)
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    assert profile is not None
+    redacted = profile.to_redacted_dict(active=(resolved_name == registry.active_profile))
+    resolved_format = resolve_output_format(getattr(args, "output_format", None), allow_csv=False)
+    if resolved_format == "json":
+        print(json.dumps(redacted, indent=2, sort_keys=True))
+        return
+
+    rows = [
+        {"field": key, "value": "" if val is None else str(val)} for key, val in redacted.items()
+    ]
+    display_list(
+        rows,
+        f"profile '{profile.name}'",
+        fields=["field", "value"],
+        output_format="table",
+        interactive=False,
+    )
+
+
+def _handle_add(args: argparse.Namespace) -> None:
+    """Add or update a named profile in config.toml."""
+    name = str(args.name).strip()
+    if not name:
+        print_error("Error: Profile name must not be empty.")
+        sys.exit(1)
+
+    study_key: str | None = getattr(args, "study_key", None)
+    if study_key is not None:
+        study_key = study_key.strip() or None
+        if study_key is not None:
+            validate_cli_path_segment(study_key, name="study_key")
+
+    timeout: float | None = getattr(args, "timeout", None)
+    if timeout is not None and timeout <= 0:
+        print_error("Error: --timeout must be a positive number.")
+        sys.exit(1)
+
+    raw_policy: str | None = getattr(args, "result_resolution_policy", None)
+    policy_str: str | None = None
+    if raw_policy is not None:
+        try:
+            policy_str = parse_result_resolution_policy(raw_policy).value
+        except ConfigurationError as exc:
+            print_error(f"Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+
+    api_key: str | None = getattr(args, "api_key", None)
+    security_key: str | None = getattr(args, "security_key", None)
+    oidc_token: str | None = getattr(args, "oidc_token", None)
+
+    with cli_secret_context(api_key, security_key, oidc_token):
+        try:
+            registry = load_config_registry()
+            existing = registry.get(name)
+            profile = ProfileConfig(
+                name=name,
+                base_url=(
+                    args.base_url.strip() or None
+                    if args.base_url is not None
+                    else (existing.base_url if existing else None)
+                ),
+                api_key=(
+                    api_key.strip() or None
+                    if api_key is not None
+                    else (existing.api_key if existing else None)
+                ),
+                security_key=(
+                    security_key.strip() or None
+                    if security_key is not None
+                    else (existing.security_key if existing else None)
+                ),
+                oidc_token=(
+                    oidc_token.strip() or None
+                    if oidc_token is not None
+                    else (existing.oidc_token if existing else None)
+                ),
+                study_key=(
+                    study_key
+                    if args.study_key is not None
+                    else (existing.study_key if existing else None)
+                ),
+                timeout=(
+                    timeout if timeout is not None else (existing.timeout if existing else None)
+                ),
+                strict_mode=(
+                    args.strict_mode
+                    if args.strict_mode is not None
+                    else (existing.strict_mode if existing else None)
+                ),
+                simulation_mode=(
+                    args.simulation_mode
+                    if args.simulation_mode is not None
+                    else (existing.simulation_mode if existing else None)
+                ),
+                result_resolution_policy=(
+                    policy_str
+                    if policy_str is not None
+                    else (existing.result_resolution_policy if existing else None)
+                ),
+            )
+            updated = upsert_profile(profile, activate=bool(getattr(args, "use", False)))
+        except ConfigurationError as exc:
+            print_error(f"Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+
+    action = "Updated" if existing is not None else "Saved"
+    suffix = " (active)" if updated.active_profile == name else ""
+    print(f"{action} profile '{name}'{suffix} in {updated.source_path}")
+
+
+def _handle_use(args: argparse.Namespace) -> None:
+    """Switch the active profile in config.toml."""
+    try:
+        updated = set_active_profile(args.name)
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+    print(f"Active profile set to '{updated.active_profile}'.")
+
+
+def _handle_remove(args: argparse.Namespace) -> None:
+    """Remove a named profile from config.toml."""
+    try:
+        remove_profile(args.name)
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+    print(f"Removed profile '{args.name.strip()}'.")
+
+
+def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """Register the ``profile`` CLI command group."""
+    parser = subparsers.add_parser("profile", help="Manage named configuration profiles.")
+    profile_sub = parser.add_subparsers(dest="profile_command")
+
+    list_parser = profile_sub.add_parser("list", help="List configured profiles.")
+    add_output_format(list_parser, allow_csv=True)
+    list_parser.set_defaults(func=_handle_list)
+
+    show_parser = profile_sub.add_parser(
+        "show", help="Show details for a profile (secrets masked)."
+    )
+    show_parser.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="Profile name (defaults to the active profile).",
+    )
+    add_output_format(show_parser, allow_csv=False)
+    show_parser.set_defaults(func=_handle_show)
+
+    add_parser = profile_sub.add_parser("add", help="Add or update a named profile.")
+    add_parser.add_argument("name", help="Name of the profile to create or update.")
+    add_parser.add_argument(
+        "--base-url", dest="base_url", default=None, help="iMednet API base URL."
+    )
+    add_parser.add_argument("--api-key", dest="api_key", default=None, help="iMednet API key.")
+    add_parser.add_argument(
+        "--security-key", dest="security_key", default=None, help="iMednet security key."
+    )
+    add_parser.add_argument(
+        "--oidc-token", dest="oidc_token", default=None, help="OIDC bearer token."
+    )
+    add_parser.add_argument(
+        "--study-key", dest="study_key", default=None, help="Default study key for this profile."
+    )
+    add_parser.add_argument(
+        "--timeout",
+        dest="timeout",
+        type=float,
+        default=None,
+        help="HTTP request timeout (seconds).",
+    )
+    add_parser.add_argument(
+        "--strict-mode",
+        dest="strict_mode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable strict validation mode.",
+    )
+    add_parser.add_argument(
+        "--simulation-mode",
+        dest="simulation_mode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable offline simulation mode.",
+    )
+    add_parser.add_argument(
+        "--result-resolution-policy",
+        dest="result_resolution_policy",
+        choices=tuple(member.value for member in ResultResolutionPolicy),
+        default=None,
+        help="Policy for resolving terminal job resultUrl payloads.",
+    )
+    add_parser.add_argument(
+        "--use",
+        dest="use",
+        action="store_true",
+        default=False,
+        help="Also set this profile as the active profile.",
+    )
+    add_parser.set_defaults(func=_handle_add)
+
+    use_parser = profile_sub.add_parser("use", help="Set the active profile.")
+    use_parser.add_argument("name", help="Name of the profile to activate.")
+    use_parser.set_defaults(func=_handle_use)
+
+    remove_parser = profile_sub.add_parser("remove", help="Remove a named profile.")
+    remove_parser.add_argument("name", help="Name of the profile to remove.")
+    remove_parser.set_defaults(func=_handle_remove)

@@ -617,6 +617,12 @@ class ImednetHook(BaseHook):
         extras_dict = self._connection_extras(conn)
         return self._string_or_none(self._extra_field(extras_dict, "study_key"))
 
+    async def aget_default_study_key(self) -> str | None:
+        """Return optional default ``study_key`` configured on the Airflow connection asynchronously."""
+        conn = await self._aget_airflow_connection(self.imednet_conn_id)
+        extras_dict = self._connection_extras(conn)
+        return self._string_or_none(self._extra_field(extras_dict, "study_key"))
+
     def _config_from_connection(self, conn: object) -> Config:
         """Build SDK ``Config`` from a resolved Airflow connection with explicit env isolation."""
         extras_dict = self._connection_extras(conn)

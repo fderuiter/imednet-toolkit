@@ -124,21 +124,6 @@ def get_sdk() -> ImednetSDK:
             print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
 
-    if not (
-        os.getenv("IMEDNET_OIDC_TOKEN", "").strip()
-        or parse_bool(os.getenv(SIMULATION_MODE_ENV, "false"), strict=False)
-        or (
-            os.getenv("IMEDNET_API_KEY", "").strip()
-            and os.getenv("IMEDNET_SECURITY_KEY", "").strip()
-        )
-    ):
-        try:
-            from dotenv import load_dotenv
-
-            load_dotenv()
-        except Exception:  # noqa: S110
-            pass
-
     try:
         config = load_config()
     except ValueError as exc:

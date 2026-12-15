@@ -97,20 +97,22 @@ def test_release_workflow_permissions(release_workflow: dict) -> None:
     assert jobs["verify-contracts"]["permissions"] == {"contents": "read"}
     assert jobs["verify-consumption"]["permissions"] == {"contents": "read"}
     assert jobs["verify"]["permissions"] == {}
-    assert jobs["publish"]["permissions"] == {
-        "id-token": "write",
-        "attestations": "write",
-        "contents": "read",
-    }
-    assert jobs["publish"]["permissions"].get("contents") != "write"
-    assert jobs["publish"]["environment"] == "pypi"
-    assert jobs["publish"]["needs"] == ["plan", "build", "verify"]
+    for publish_job_id in ("publish-companions", "publish-core"):
+        assert jobs[publish_job_id]["permissions"] == {
+            "id-token": "write",
+            "attestations": "write",
+            "contents": "read",
+        }
+        assert jobs[publish_job_id]["permissions"].get("contents") != "write"
+        assert jobs[publish_job_id]["environment"] == "pypi"
+    assert jobs["publish-companions"]["needs"] == ["plan", "build", "verify"]
+    assert jobs["publish-core"]["needs"] == ["plan", "build", "verify", "publish-companions"]
     assert jobs["release-assets"]["permissions"] == {"contents": "write"}
     assert "environment" not in jobs["release-assets"]
-    assert jobs["release-assets"]["needs"] == ["plan", "publish"]
+    assert jobs["release-assets"]["needs"] == ["plan", "publish-companions", "publish-core"]
     assert jobs["verify-pypi-parity"]["permissions"] == {"contents": "read"}
     assert "environment" not in jobs["verify-pypi-parity"]
-    assert jobs["verify-pypi-parity"]["needs"] == ["plan", "publish"]
+    assert jobs["verify-pypi-parity"]["needs"] == ["plan", "publish-companions", "publish-core"]
 
 
 def _eval_release_plan_if(
@@ -416,7 +418,16 @@ def test_release_workflow_checkout_and_skip_conditions(release_workflow: dict) -
     }
 
     assert release_workflow["jobs"]["build"]["if"] == "needs.plan.outputs.packages != '[]'"
-    assert release_workflow["jobs"]["publish"]["if"] == "needs.plan.outputs.packages != '[]'"
+    assert (
+        release_workflow["jobs"]["publish-companions"]["if"]
+        == "needs.plan.outputs.companion_packages != '[]'"
+    )
+    publish_core_if = " ".join(str(release_workflow["jobs"]["publish-core"]["if"]).split())
+    assert "needs.plan.outputs.core_in_packages == 'true'" in publish_core_if
+    assert (
+        "(needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped')"
+        in publish_core_if
+    )
 
 
 @pytest.mark.skipif(
@@ -1342,14 +1353,22 @@ def test_release_checksum_persistence_retentions_and_github_release_upload(
 
     publish_upload = next(
         s
-        for s in jobs["publish"]["steps"]
+        for s in jobs["publish-companions"]["steps"]
         if str(s.get("uses", "")).startswith("actions/upload-artifact@")
     )
     assert publish_upload["with"]["name"] == "checksums-${{ matrix.package }}"
     assert publish_upload["with"]["retention-days"] == "90"
 
+    publish_core_upload = next(
+        s
+        for s in jobs["publish-core"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert publish_core_upload["with"]["name"] == "checksums-core"
+    assert publish_core_upload["with"]["retention-days"] == "90"
+
     publish_verify_step = next(
-        s for s in jobs["publish"]["steps"] if "sha256sum --check" in s.get("run", "")
+        s for s in jobs["publish-companions"]["steps"] if "sha256sum --check" in s.get("run", "")
     )
     work_dir = tmp_path / "publish_run"
     raw_dist = work_dir / "raw-dist"
@@ -1661,40 +1680,68 @@ def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upl
     release_workflow: dict,
     tmp_path: Path,
 ) -> None:
-    """Verify publish checks PyPI JSON API and gates attestation, publish, and checksum upload on already_published."""
-    publish_job = release_workflow["jobs"]["publish"]
-    steps = publish_job["steps"]
-    step_names = [s.get("name") for s in steps]
+    """Verify publish jobs check PyPI release/project state, gate upload, and diagnose first-time OIDC errors."""
+    for job_id, expected_pkg_env in (
+        ("publish-companions", "${{ matrix.package }}"),
+        ("publish-core", "core"),
+    ):
+        publish_job = release_workflow["jobs"][job_id]
+        steps = publish_job["steps"]
+        step_names = [s.get("name") for s in steps]
 
-    checkout_step = next(s for s in steps if s.get("name") == "Checkout repository")
-    assert SHA_PINNED_ACTION_RE.match(checkout_step["uses"])
-    assert checkout_step["with"]["persist-credentials"] == "false"
+        checkout_step = next(s for s in steps if s.get("name") == "Checkout repository")
+        assert SHA_PINNED_ACTION_RE.match(checkout_step["uses"])
+        assert checkout_step["with"]["persist-credentials"] == "false"
 
-    check_idx = step_names.index("Check PyPI Publication State")
-    attest_idx = step_names.index("Attest Build Provenance")
-    publish_idx = step_names.index("Publish to PyPI")
-    upload_idx = step_names.index("Upload Checksum Artifact")
-    assert check_idx < attest_idx < publish_idx < upload_idx
+        check_idx = step_names.index("Check PyPI Publication State")
+        attest_idx = step_names.index("Attest Build Provenance")
+        publish_idx = step_names.index("Publish to PyPI")
+        diag_idx = step_names.index("Diagnose First-Time OIDC Publish Failure")
+        upload_idx = step_names.index("Upload Checksum Artifact")
+        assert check_idx < attest_idx < publish_idx < diag_idx < upload_idx
 
-    expected_gate = "steps.pypi-check.outputs.already_published != 'true'"
-    assert steps[check_idx]["id"] == "pypi-check"
-    assert steps[check_idx]["env"] == {"PACKAGE": "${{ matrix.package }}"}
-    assert steps[attest_idx].get("if") == expected_gate
-    assert steps[publish_idx].get("if") == expected_gate
-    assert steps[upload_idx].get("if") == expected_gate
+        expected_gate = "steps.pypi-check.outputs.already_published != 'true'"
+        assert steps[check_idx]["id"] == "pypi-check"
+        assert steps[check_idx]["env"] == {"PACKAGE": expected_pkg_env}
+        assert steps[attest_idx].get("if") == expected_gate
+        assert steps[publish_idx].get("id") == "pypi-publish"
+        assert steps[publish_idx].get("if") == expected_gate
+        assert steps[upload_idx].get("if") == expected_gate
+
+        diag_if = " ".join(str(steps[diag_idx].get("if", "")).split())
+        assert diag_if == (
+            "failure() && steps.pypi-publish.outcome == 'failure' && "
+            "steps.pypi-check.outputs.project_exists == 'false'"
+        )
+        assert steps[diag_idx].get("env") == {
+            "PYPI_PROJECT_NAME": "${{ steps.pypi-check.outputs.package_name }}"
+        }
+
+        if job_id == "publish-core":
+            companion_idx = step_names.index("Verify Core Companion Dependencies on PyPI")
+            assert check_idx < companion_idx < attest_idx
+            assert steps[companion_idx].get("if") == expected_gate
+
+    steps = release_workflow["jobs"]["publish-companions"]["steps"]
+    check_step = next(s for s in steps if s.get("name") == "Check PyPI Publication State")
+    diag_step = next(
+        s for s in steps if s.get("name") == "Diagnose First-Time OIDC Publish Failure"
+    )
 
     tui_data = tomllib.loads(
         (ROOT / "packages" / "plugins-tui" / "pyproject.toml").read_text(encoding="utf-8")
     )
-    expected_path = f"/pypi/{tui_data['project']['name']}/{tui_data['project']['version']}/json"
+    release_path = f"/pypi/{tui_data['project']['name']}/{tui_data['project']['version']}/json"
+    project_path = f"/pypi/{tui_data['project']['name']}/json"
 
-    status_box = {"code": 200}
+    status_map = {"release": 200, "project": 200}
     seen_paths: list[str] = []
 
     class _PyPIHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             seen_paths.append(self.path)
-            self.send_response(status_box["code"])
+            code = status_map["release"] if self.path == release_path else status_map["project"]
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b"{}")
@@ -1707,17 +1754,18 @@ def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upl
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        pypi_script = steps[check_idx]["run"]
+        pypi_script = check_step["run"]
         base_env = {
             **os.environ,
             "PACKAGE": "plugins-tui",
             "PYPI_BASE_URL": f"http://127.0.0.1:{port}",
         }
 
-        # HTTP 200 -> already_published=true
+        # Release HTTP 200 -> already_published=true, project_exists=true
         out_200 = tmp_path / "out_200"
         out_200.write_text("", encoding="utf-8")
-        status_box["code"] = 200
+        status_map["release"] = 200
+        status_map["project"] = 200
         res_200 = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", pypi_script],
             cwd=ROOT,
@@ -1727,27 +1775,51 @@ def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upl
             check=True,
         )
         assert res_200.returncode == 0
-        assert "already_published=true" in out_200.read_text(encoding="utf-8").splitlines()
+        lines_200 = out_200.read_text(encoding="utf-8").splitlines()
+        assert "already_published=true" in lines_200
+        assert "project_exists=true" in lines_200
+        assert f"package_name={tui_data['project']['name']}" in lines_200
 
-        # HTTP 404 -> already_published=false
-        out_404 = tmp_path / "out_404"
-        out_404.write_text("", encoding="utf-8")
-        status_box["code"] = 404
-        res_404 = subprocess.run(
+        # Release HTTP 404 + project HTTP 200 -> already_published=false, project_exists=true
+        out_existing = tmp_path / "out_existing"
+        out_existing.write_text("", encoding="utf-8")
+        status_map["release"] = 404
+        status_map["project"] = 200
+        res_existing = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", pypi_script],
             cwd=ROOT,
-            env={**base_env, "GITHUB_OUTPUT": str(out_404)},
+            env={**base_env, "GITHUB_OUTPUT": str(out_existing)},
             capture_output=True,
             text=True,
             check=True,
         )
-        assert res_404.returncode == 0
-        assert "already_published=false" in out_404.read_text(encoding="utf-8").splitlines()
+        assert res_existing.returncode == 0
+        lines_existing = out_existing.read_text(encoding="utf-8").splitlines()
+        assert "already_published=false" in lines_existing
+        assert "project_exists=true" in lines_existing
 
-        # HTTP 500 -> fails non-zero
+        # Release HTTP 404 + project HTTP 404 -> already_published=false, project_exists=false
+        out_new = tmp_path / "out_new"
+        out_new.write_text("", encoding="utf-8")
+        status_map["release"] = 404
+        status_map["project"] = 404
+        res_new = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", pypi_script],
+            cwd=ROOT,
+            env={**base_env, "GITHUB_OUTPUT": str(out_new)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_new.returncode == 0
+        lines_new = out_new.read_text(encoding="utf-8").splitlines()
+        assert "already_published=false" in lines_new
+        assert "project_exists=false" in lines_new
+
+        # Release HTTP 500 -> fails non-zero
         out_500 = tmp_path / "out_500"
         out_500.write_text("", encoding="utf-8")
-        status_box["code"] = 500
+        status_map["release"] = 500
         res_500 = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", pypi_script],
             cwd=ROOT,
@@ -1760,7 +1832,81 @@ def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upl
         assert "500" in res_500.stderr
         assert out_500.read_text(encoding="utf-8") == ""
 
-        assert seen_paths == [expected_path, expected_path, expected_path]
+        assert seen_paths == [
+            release_path,
+            release_path,
+            project_path,
+            release_path,
+            project_path,
+            release_path,
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Diagnostic step emits exact PyPI Pending Trusted Publisher guidance
+    diag_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", diag_step["run"]],
+        cwd=ROOT,
+        env={**os.environ, "PYPI_PROJECT_NAME": "imednet-workflows"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for expected_text in (
+        "https://pypi.org/manage/account/publishing/",
+        "PyPI Project Name: imednet-workflows",
+        "Owner: fderuiter",
+        "Repository name: imednet-toolkit",
+        "Workflow name: release.yml",
+        "Environment name: pypi",
+        "scripts/wizards/setup-pypi-oidc.sh",
+    ):
+        assert expected_text in diag_res.stderr
+
+
+def test_core_companion_preflight_blocks_when_companion_missing(tmp_path: Path) -> None:
+    """Verify core companion preflight discovers core optional companions and blocks missing PyPI projects."""
+    import pypi_release_preflight as preflight
+
+    companions = preflight.discover_core_companion_distributions(ROOT)
+    assert companions == ["imednet-plugins-sinks", "imednet-tui", "imednet-workflows"]
+
+    missing_box = {"missing": set()}
+
+    class _CompanionHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parts = [p for p in self.path.split("/") if p]
+            pkg_name = parts[1] if len(parts) >= 3 else ""
+            code = 404 if pkg_name in missing_box["missing"] else 200
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CompanionHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        assert (
+            preflight.verify_core_companions_on_pypi(
+                repo_root=ROOT, pypi_base_url=base_url, retries=1, retry_delay=0
+            )
+            == []
+        )
+
+        missing_box["missing"] = {"imednet-workflows", "imednet-plugins-sinks"}
+        failures = preflight.verify_core_companions_on_pypi(
+            repo_root=ROOT, pypi_base_url=base_url, retries=1, retry_delay=0
+        )
+        assert len(failures) == 2
+        assert any("imednet-workflows" in f and "404" in f for f in failures)
+        assert any("imednet-plugins-sinks" in f and "404" in f for f in failures)
     finally:
         server.shutdown()
         server.server_close()
@@ -1782,13 +1928,19 @@ def test_release_assets_skips_existing_checksums_and_recovers_partial_publish_fa
     assert " ".join(str(release_assets_job["if"]).split()) == (
         "always() && !cancelled() && needs.plan.result == 'success' && "
         "needs.plan.outputs.packages != '[]' && "
-        "(needs.publish.result == 'success' || needs.publish.result == 'failure')"
+        "( needs.publish-companions.result == 'success' || "
+        "needs.publish-companions.result == 'failure' || "
+        "needs.publish-core.result == 'success' || "
+        "needs.publish-core.result == 'failure' )"
     )
 
     steps = release_assets_job["steps"]
     attach_step = next(s for s in steps if "gh release upload" in s.get("run", ""))
     fail_step = next(s for s in steps if s.get("name") == "Report Partial Publish Failure")
-    assert fail_step.get("if") == "needs.publish.result == 'failure'"
+    assert (
+        fail_step.get("if")
+        == "needs.publish-companions.result == 'failure' || needs.publish-core.result == 'failure'"
+    )
     fail_res = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", fail_step["run"]],
         capture_output=True,
@@ -2073,7 +2225,8 @@ def test_release_workflow_pins_every_checkout_to_release_ref(release_workflow: d
         "verify-test-plugins",
         "verify-contracts",
         "verify-consumption",
-        "publish",
+        "publish-companions",
+        "publish-core",
         "release-assets",
         "verify-pypi-parity",
     }
@@ -2268,20 +2421,28 @@ def test_scoped_pypi_parity_checks_only_released_packages(
 
     checked = []
     smoked = []
+    extras_checked = []
 
     def verify(distributions, **kwargs):
         checked.extend(distribution.package_name for distribution in distributions)
+        return []
+
+    def verify_extras(version, **kwargs):
+        extras_checked.append(version)
         return []
 
     def smoke(version, **kwargs):
         smoked.append(version)
 
     monkeypatch.setattr(vpp, "verify_pypi_parity", verify)
+    monkeypatch.setattr(vpp, "verify_documented_extras_dry_run", verify_extras)
     monkeypatch.setattr(vpp, "run_quick_start_smoke_test", smoke)
     assert vpp.main(["--workspace-path", workspace_path]) == 0
     assert checked == [package_name]
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert smoked == ([manifest[workspace_path]] if package_name == "imednet" else [])
+    expected_core = [manifest[workspace_path]] if package_name == "imednet" else []
+    assert extras_checked == expected_core
+    assert smoked == expected_core
 
 
 def test_pypi_parity_workflows_and_script_contract(
@@ -2315,16 +2476,32 @@ def test_pypi_parity_workflows_and_script_contract(
         runs = "\n".join(s.get("run", "") for s in steps if "run" in s)
         assert "python3 scripts/verify_pypi_parity.py" in runs, label
 
-    assert release_workflow["jobs"]["verify-pypi-parity"]["needs"] == ["plan", "publish"]
+    assert release_workflow["jobs"]["verify-pypi-parity"]["needs"] == [
+        "plan",
+        "publish-companions",
+        "publish-core",
+    ]
+    parity_if = " ".join(str(release_workflow["jobs"]["verify-pypi-parity"]["if"]).split())
+    assert "needs.plan.outputs.packages != '[]'" in parity_if
     assert (
-        release_workflow["jobs"]["verify-pypi-parity"]["if"]
-        == "needs.plan.outputs.packages != '[]'"
+        "(needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped')"
+        in parity_if
+    )
+    assert (
+        "(needs.publish-core.result == 'success' || needs.publish-core.result == 'skipped')"
+        in parity_if
+    )
+    assert (
+        "(needs.publish-companions.result == 'success' || needs.publish-core.result == 'success')"
+        in parity_if
     )
 
-    # README quick start extraction
+    # README quick start and documented extras extraction
     snippet = vpp.extract_readme_quick_start(ROOT / "README.md")
     assert "ImednetSDK(simulation_mode=True)" in snippet.code
     assert snippet.expected_output == "DEMO-STUDY: 1 subjects, 3 records"
+    documented_extras = vpp.extract_documented_core_extras(ROOT / "README.md")
+    assert documented_extras == ["cli", "duckdb", "export", "mongodb", "neo4j", "snowflake"]
 
     # Manifest distribution loading
     distributions = vpp.load_expected_distributions(MANIFEST_PATH, RELEASE_PLEASE_CONFIG_PATH)
@@ -2421,6 +2598,77 @@ def test_pypi_parity_workflows_and_script_contract(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_verify_documented_extras_dry_run_detects_backtracking_and_failures(
+    tmp_path: Path,
+) -> None:
+    """Verify verify_documented_extras_dry_run fails on silent backtracking to 0.5.0 or pip failure."""
+    import verify_pypi_parity as vpp
+
+    stub_pip = tmp_path / "stub_pip.py"
+    stub_pip.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+req = args[-1]
+report_idx = args.index("--report") + 1
+report_path = Path(args[report_idx])
+mode = os.environ.get("STUB_PIP_MODE", "ok")
+
+if mode == "fail_export" and req == "imednet[export]":
+    print("ERROR: Could not find a version that satisfies imednet-workflows", file=sys.stderr)
+    sys.exit(1)
+
+resolved_version = "0.5.0" if (mode == "backtrack_export" and req == "imednet[export]") else "2.1.0"
+report_path.write_text(
+    json.dumps({"install": [{"metadata": {"name": "imednet", "version": resolved_version}}]}),
+    encoding="utf-8",
+)
+""",
+        encoding="utf-8",
+    )
+
+    pip_cmd = [sys.executable, str(stub_pip)]
+
+    # Matching manifest version passes
+    os.environ["STUB_PIP_MODE"] = "ok"
+    try:
+        assert (
+            vpp.verify_documented_extras_dry_run(
+                "2.1.0",
+                extras=["cli", "export", "mongodb"],
+                pip_command=pip_cmd,
+            )
+            == []
+        )
+
+        # Silent backtracking to 0.5.0 fails
+        os.environ["STUB_PIP_MODE"] = "backtrack_export"
+        backtrack_failures = vpp.verify_documented_extras_dry_run(
+            "2.1.0",
+            extras=["cli", "export", "mongodb"],
+            pip_command=pip_cmd,
+        )
+        assert len(backtrack_failures) == 1
+        assert "imednet[export]" in backtrack_failures[0]
+        assert "0.5.0" in backtrack_failures[0]
+        assert "2.1.0" in backtrack_failures[0]
+
+        # Non-zero pip exit fails
+        os.environ["STUB_PIP_MODE"] = "fail_export"
+        pip_failures = vpp.verify_documented_extras_dry_run(
+            "2.1.0",
+            extras=["cli", "export"],
+            pip_command=pip_cmd,
+        )
+        assert len(pip_failures) == 1
+        assert "imednet[export]" in pip_failures[0]
+        assert "imednet-workflows" in pip_failures[0]
+    finally:
+        os.environ.pop("STUB_PIP_MODE", None)
 
 
 def _validate_dependabot_config(config: dict) -> None:

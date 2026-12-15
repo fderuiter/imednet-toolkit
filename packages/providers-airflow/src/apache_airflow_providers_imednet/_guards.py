@@ -83,6 +83,26 @@ def validate_non_secret_identifier(
     return value
 
 
+def validate_resolved_study_key(
+    value: str | None,
+    *,
+    conn_id: str,
+    parameter_kind: str,
+) -> str:
+    """Validate a resolved ``study_key``, raising ``AirflowException`` if missing or unsafe."""
+    if value is None:
+        raise AirflowException(
+            f"'study_key' is required: provide 'study_key' or configure a default "
+            f"'study_key' on Airflow connection '{conn_id}'."
+        )
+    return validate_non_secret_identifier(
+        value,
+        field_name="study_key",
+        path_segment=True,
+        parameter_kind=parameter_kind,
+    )
+
+
 _JOB_SUMMARY_KEY_ALIASES: dict[str, str] = {
     "batch_id": "batchId",
     "job_id": "jobId",
@@ -263,4 +283,5 @@ __all__ = [
     "sanitize_job_summary",
     "scrub_job_error_message",
     "validate_non_secret_identifier",
+    "validate_resolved_study_key",
 ]

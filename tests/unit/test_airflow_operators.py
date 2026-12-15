@@ -390,6 +390,106 @@ def test_airflow_compat_centralizes_sdk_exports_and_offline_fallbacks(monkeypatc
     )
 
 
+def test_job_sensor_default_study_key_sync_deferrable_and_validation(monkeypatch):
+    """ImednetJobSensor resolves connection default study_key in poke and deferrable execute."""
+    from imednet.spi.utils import PathTraversalValidationError
+
+    _setup_airflow(monkeypatch)
+    from apache_airflow_providers_imednet import _airflow_compat, sensors, triggers
+
+    importlib.reload(_airflow_compat)
+    importlib.reload(triggers)
+    importlib.reload(sensors)
+    _patch_basehook(monkeypatch)
+
+    sdk = MagicMock()
+    job = MagicMock(state="COMPLETED", is_failed=False, is_terminal=True, is_successful=True)
+    sdk.jobs.get.return_value = job
+    hook_inst = MagicMock(
+        get_default_study_key=MagicMock(return_value="STUDY-SENSOR-DEF"),
+        get_sdk_client=MagicMock(return_value=sdk),
+    )
+    hook_cls = MagicMock(return_value=hook_inst)
+    monkeypatch.setattr(sensors, "ImednetHook", hook_cls)
+
+    # Sync poke resolves default study_key, reuses single ImednetHook, and leaves self.study_key as None
+    sensor = sensors.ImednetJobSensor(
+        task_id="t_default",
+        batch_id="B-1",
+        imednet_conn_id="imednet_conn",
+        deferrable=False,
+    )
+    assert sensor.study_key is None
+    hook_cls.assert_not_called()
+
+    poke_res = sensor.poke({})
+    assert sensor.study_key is None
+    assert isinstance(poke_res, _airflow_compat.PokeReturnValue)
+    assert poke_res.xcom_value["studyKey"] == "STUDY-SENSOR-DEF"
+    sdk.jobs.get.assert_called_once_with("STUDY-SENSOR-DEF", "B-1")
+    hook_cls.assert_called_once_with("imednet_conn")
+    hook_inst.get_default_study_key.assert_called_once_with()
+    hook_inst.get_sdk_client.assert_called_once_with()
+
+    # Deferrable execute resolves default study_key and passes it to ImednetJobTrigger
+    hook_cls.reset_mock()
+    hook_inst.get_default_study_key.reset_mock()
+    def_sensor = sensors.ImednetJobSensor(
+        task_id="t_defer_default",
+        batch_id="B-2",
+        imednet_conn_id="imednet_conn",
+        deferrable=True,
+    )
+    with pytest.raises(_airflow_compat.TaskDeferred) as deferred_exc:
+        def_sensor.execute({})
+    assert def_sensor.study_key is None
+    assert deferred_exc.value.trigger.study_key == "STUDY-SENSOR-DEF"
+    assert deferred_exc.value.trigger.batch_id == "B-2"
+    hook_cls.assert_called_once_with("imednet_conn")
+
+    # Explicit study_key overrides default without calling get_default_study_key
+    hook_cls.reset_mock()
+    hook_inst.get_default_study_key.reset_mock()
+    exp_sensor = sensors.ImednetJobSensor(
+        task_id="t_explicit",
+        study_key="STUDY-EXPLICIT",
+        batch_id="B-3",
+        imednet_conn_id="imednet_conn",
+        deferrable=True,
+    )
+    with pytest.raises(_airflow_compat.TaskDeferred) as exp_deferred:
+        exp_sensor.execute({})
+    assert exp_deferred.value.trigger.study_key == "STUDY-EXPLICIT"
+    hook_inst.get_default_study_key.assert_not_called()
+
+    # Missing default raises AirflowException
+    hook_inst.get_default_study_key.return_value = None
+    with pytest.raises(_airflow_compat.AirflowException, match="study_key"):
+        sensor.poke({})
+    with pytest.raises(_airflow_compat.AirflowException, match="study_key"):
+        def_sensor.execute({})
+
+    # Blank explicit study_key raises AirflowException even if connection has a default
+    hook_inst.get_default_study_key.return_value = "STUDY-SENSOR-DEF"
+    blank_sensor = sensors.ImednetJobSensor(
+        task_id="t_blank",
+        study_key="   ",
+        batch_id="B-4",
+        deferrable=False,
+    )
+    with pytest.raises(_airflow_compat.AirflowException, match="non-empty"):
+        blank_sensor.poke({})
+
+    # Credential-bearing and traversal connection defaults are rejected
+    hook_inst.get_default_study_key.return_value = "api_key=leak-secret"  # pragma: allowlist secret
+    with pytest.raises(_airflow_compat.AirflowException, match="Sensitive credentials"):
+        sensor.poke({})
+
+    hook_inst.get_default_study_key.return_value = "../escape"
+    with pytest.raises(PathTraversalValidationError, match="delimiters are not allowed"):
+        sensor.poke({})
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _cleanup_mocked_airflow_provider_modules():
     """Evict provider modules reloaded against dummy Airflow stubs on module setup and teardown."""

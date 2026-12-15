@@ -357,6 +357,7 @@ def seed_pre_upgrade_watermark(
     state_provider: Any,
     ledger_path: Any,
     default_provider_name: str,
+    study_key: str | None = None,
 ) -> datetime | None:
     """Seed ``scoped_stream`` from one matching pre-upgrade checkpoint when state is absent."""
     try:
@@ -376,7 +377,10 @@ def seed_pre_upgrade_watermark(
     if re.search(r"_shard_[0-9a-f]{12}$", scoped_stream):
         return None
 
-    study_key = str(getattr(operator, "study_key", ""))
+    resolved_study_key = (
+        study_key if study_key is not None else str(getattr(operator, "study_key", "") or "")
+    )
+    study_key = resolved_study_key
     task_id = getattr(operator, "task_id", None)
     clean_task = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
     task_seg = sanitize_stream_segment(clean_task, max_len=48) if clean_task else ""

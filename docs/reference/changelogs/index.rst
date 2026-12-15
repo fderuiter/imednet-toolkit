@@ -3,8 +3,8 @@ Package Changelogs
 
 Each distribution in the ``imednet-toolkit`` workspace ships independently under
 Semantic Versioning managed by Release Please. Review the per-package changelogs
-below alongside :doc:`/reference/compatibility` before upgrading ``1.x``
-distributions.
+below alongside :doc:`/reference/compatibility` and :doc:`/how-to/upgrading_to_v2`
+before upgrading ``2.x`` distributions.
 
 .. list-table:: Workspace package changelogs
    :header-rows: 1

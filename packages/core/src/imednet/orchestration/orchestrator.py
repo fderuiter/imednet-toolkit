@@ -55,7 +55,6 @@ from imednet.core.context import profile_context as _profile_context
 from imednet.core.context import sdk_governance_context as _sdk_governance_context
 from imednet.core.context import study_context as _study_context
 from imednet.errors.orchestration import FilterConflictError
-from imednet.errors.validation import PathTraversalValidationError
 from imednet.orchestration.logging import StudyContextLogAdapter, make_study_logger
 from imednet.orchestration.types import (
     AsyncStudyWorkerCallable,
@@ -71,7 +70,7 @@ from imednet.utils.async_bridge import (
     maybe_to_thread,
     run_sync_over_async,
 )
-from imednet.utils.security import validate_partition_key
+from imednet.utils.security import validate_profile_name
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -217,14 +216,10 @@ async def _fetch_study_keys_async(sdk: AsyncImednetFacade) -> list[str]:
 
 def _validate_profile_key(profile: str) -> str:
     """Validate a profile map key against empty values and path traversal."""
-    if not isinstance(profile, str) or not profile.strip():
+    validated = validate_profile_name(profile)
+    if validated is None:
         raise ValueError("Profile name must be a non-empty string.")
-    if profile in {".", ".."}:
-        raise PathTraversalValidationError(
-            f"Partition key must not contain relative directory references: {profile!r}"
-        )
-    validate_partition_key(profile)
-    return profile
+    return validated
 
 
 def _validate_async_sdk(sdk: Any) -> AsyncImednetFacade:

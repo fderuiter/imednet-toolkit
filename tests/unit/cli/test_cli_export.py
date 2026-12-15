@@ -1459,3 +1459,69 @@ def test_cli_export_simulation_quality_gate_drop_warning_and_override(
     assert res_allowed.exit_code == 0, res_allowed.output
     assert out_allowed.exists()
     assert len(out_allowed.read_text(encoding="utf-8").strip().splitlines()) >= 2
+
+
+@pytest.mark.parametrize("bad_score", ["-5", "-0.1", "100.1", "150", "nan", "inf", "-inf"])
+def test_cli_export_min_standards_score_rejects_invalid_bounds(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_score: str,
+) -> None:
+    """Passing out-of-range or non-finite --min-standards-score exits with code 1."""
+    csv_func = MagicMock()
+    monkeypatch.setattr(export_mod, "export_to_csv", csv_func)
+    monkeypatch.setattr(cli, "export_to_csv", export_mod.export_to_csv)
+
+    res = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "csv",
+            "STUDY",
+            "out.csv",
+            f"--min-standards-score={bad_score}",
+        ],
+    )
+    assert res.exit_code == 1
+    assert "--min-standards-score must be a finite number between 0 and 100" in res.stderr
+    csv_func.assert_not_called()
+
+
+def test_cli_export_warns_when_allow_standards_errors_passed_without_min_standards_score(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Emit a stderr warning when --allow-standards-errors is used without --min-standards-score."""
+    csv_func = MagicMock()
+    monkeypatch.setattr(export_mod, "export_to_csv", csv_func)
+    monkeypatch.setattr(cli, "export_to_csv", export_mod.export_to_csv)
+
+    res_inactive = runner.invoke(
+        cli.app,
+        ["export", "csv", "STUDY", "out.csv", "--allow-standards-errors"],
+    )
+    assert res_inactive.exit_code == 0
+    assert (
+        "Warning: --allow-standards-errors has no effect unless --min-standards-score is set."
+        in res_inactive.stderr
+    )
+    csv_func.assert_called_once()
+
+    csv_func.reset_mock()
+    res_active = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "csv",
+            "STUDY",
+            "out.csv",
+            "--min-standards-score",
+            "0",
+            "--allow-standards-errors",
+        ],
+    )
+    assert res_active.exit_code == 0
+    assert "has no effect unless --min-standards-score is set" not in res_active.stderr
+    csv_func.assert_called_once()

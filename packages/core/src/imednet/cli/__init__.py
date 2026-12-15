@@ -11,11 +11,15 @@ import os
 import re
 import sys
 from importlib import import_module
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import __version__
-from .utils.args import add_high_contrast, add_no_interactive, add_simulation_arg
+from .utils.args import add_high_contrast, add_no_interactive, add_profile_arg, add_simulation_arg
 from .utils.terminal import NON_INTERACTIVE_ENV, OUTPUT_FORMAT_ENV, SIMULATION_MODE_ENV
+
+_PROFILE_ENV = "IMEDNET_PROFILE"
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..integrations import SinkConfig
@@ -84,6 +88,7 @@ _CORE_COMMAND_SPECS: tuple[tuple[str, str, str], ...] = (
     ("forms", ".forms", "Manage forms."),
     ("intervals", ".intervals", "Manage intervals."),
     ("jobs", ".jobs", "Manage background jobs."),
+    ("profile", ".profile", "Manage named configuration profiles."),
     ("queries", ".queries", "Manage queries."),
     ("record-revisions", ".record_revisions", "Manage record revisions."),
     ("records", ".records", "Manage records within a study."),
@@ -170,6 +175,7 @@ def _create_root_parser() -> argparse.ArgumentParser:
     )
     add_high_contrast(parser, suppress_default=False)
     add_no_interactive(parser, suppress_default=False)
+    add_profile_arg(parser, suppress_default=False)
     add_simulation_arg(parser, suppress_default=False)
     return parser
 
@@ -193,6 +199,7 @@ def _attach_global_flags_to_leaves(
     if not subparser_actions:
         add_high_contrast(parser, suppress_default=True)
         add_no_interactive(parser, suppress_default=True)
+        add_profile_arg(parser, suppress_default=True)
         add_simulation_arg(parser, suppress_default=True)
         return
 
@@ -424,6 +431,67 @@ def _find_active_subparser(
     return current_parser
 
 
+def _find_dotenv_stdlib(start_dir: Path | None = None) -> Path | None:
+    """Walk up from *start_dir* (or CWD) looking for a ``.env`` file."""
+    current = (start_dir if start_dir is not None else Path.cwd()).resolve()
+    for directory in (current, *current.parents):
+        candidate = directory / ".env"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_dotenv_stdlib(path: Path) -> dict[str, str]:
+    """Minimal stdlib ``.env`` parser fallback when ``python-dotenv`` is not installed."""
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, _, raw_val = line.partition("=")
+        key = key.strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            quote = val[0]
+            inner = val[1:-1]
+            if quote == '"':
+                inner = (
+                    inner.replace("\\n", "\n")
+                    .replace("\\r", "\r")
+                    .replace("\\t", "\t")
+                    .replace('\\"', '"')
+                    .replace("\\\\", "\\")
+                )
+            val = inner
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        values[key] = val
+    return values
+
+
+def _read_dotenv_values() -> dict[str, str]:
+    """Read ``.env`` key/value pairs using ``python-dotenv`` or the stdlib fallback."""
+    try:
+        from dotenv import dotenv_values, find_dotenv
+    except ImportError:
+        dotenv_file = _find_dotenv_stdlib()
+        if dotenv_file is None:
+            return {}
+        return _parse_dotenv_stdlib(dotenv_file)
+
+    dotenv_path = find_dotenv(usecwd=True)
+    if not dotenv_path:
+        return {}
+    raw_values = dotenv_values(dotenv_path)
+    return {key: value for key, value in raw_values.items() if value is not None}
+
+
 def _preload_cli_dotenv() -> list[str]:
     """Non-destructively load ``.env`` variables before CLI argument/env resolution.
 
@@ -432,16 +500,15 @@ def _preload_cli_dotenv() -> list[str]:
     """
     added_keys: list[str] = []
     try:
-        from dotenv import dotenv_values, find_dotenv
-
-        dotenv_path = find_dotenv(usecwd=True)
-        if dotenv_path:
-            for key, value in dotenv_values(dotenv_path).items():
-                if value is not None and key not in os.environ:
-                    os.environ[key] = value
-                    added_keys.append(key)
-    except Exception:  # noqa: S110
-        pass
+        for key, value in _read_dotenv_values().items():
+            if key not in os.environ:
+                os.environ[key] = value
+                added_keys.append(key)
+    except Exception as exc:
+        _logger.debug(
+            "Skipping .env preload due to %s while reading environment file",
+            type(exc).__name__,
+        )
     return added_keys
 
 
@@ -454,20 +521,21 @@ def app(args: list[str] | None = None) -> None:
     old_output_format = os.environ.get(OUTPUT_FORMAT_ENV)
     old_non_interactive = os.environ.get(NON_INTERACTIVE_ENV)
     old_simulation_mode = os.environ.get(SIMULATION_MODE_ENV)
+    old_profile = os.environ.get(_PROFILE_ENV)
     dotenv_added = _preload_cli_dotenv()
 
-    sink_logger = logging.getLogger("imednet.integrations.sink_base")
+    integrations_logger = logging.getLogger("imednet.integrations")
     pkg_logger = logging.getLogger("imednet")
     root_logger = logging.getLogger()
     cli_log_handler: logging.Handler | None = None
     if not any(
         not isinstance(handler, logging.NullHandler)
-        for handler in (*sink_logger.handlers, *pkg_logger.handlers, *root_logger.handlers)
+        for handler in (*integrations_logger.handlers, *pkg_logger.handlers, *root_logger.handlers)
     ):
         cli_log_handler = logging.StreamHandler(sys.stderr)
         cli_log_handler.setLevel(logging.WARNING)
         cli_log_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-        sink_logger.addHandler(cli_log_handler)
+        integrations_logger.addHandler(cli_log_handler)
 
     try:
         parser = _build_scoped_parser(args)
@@ -483,6 +551,10 @@ def app(args: list[str] | None = None) -> None:
 
         if getattr(parsed, "simulation", False):
             os.environ[SIMULATION_MODE_ENV] = "1"
+
+        selected_profile = getattr(parsed, "profile", None)
+        if isinstance(selected_profile, str) and selected_profile.strip():
+            os.environ[_PROFILE_ENV] = selected_profile.strip()
 
         explicit_format = getattr(parsed, "output_format", None)
         if explicit_format is None:
@@ -508,7 +580,7 @@ def app(args: list[str] | None = None) -> None:
                 active_parser.print_help()
     finally:
         if cli_log_handler is not None:
-            sink_logger.removeHandler(cli_log_handler)
+            integrations_logger.removeHandler(cli_log_handler)
         for key in dotenv_added:
             os.environ.pop(key, None)
         if old_high_contrast is not None:
@@ -527,6 +599,10 @@ def app(args: list[str] | None = None) -> None:
             os.environ[SIMULATION_MODE_ENV] = old_simulation_mode
         else:
             os.environ.pop(SIMULATION_MODE_ENV, None)
+        if old_profile is not None:
+            os.environ[_PROFILE_ENV] = old_profile
+        else:
+            os.environ.pop(_PROFILE_ENV, None)
 
 
 if __name__ == "__main__":

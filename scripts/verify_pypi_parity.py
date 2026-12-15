@@ -31,6 +31,7 @@ _QUICK_START_SECTION_RE = re.compile(
 )
 _PYTHON_FENCE_RE = re.compile(r"```python\s*\n(.*?)\n```", re.DOTALL)
 _EXPECTED_OUTPUT_RE = re.compile(r"Expected output:\s*\n+```(?:text)?\s*\n(.*?)\n```", re.DOTALL)
+_DOCUMENTED_EXTRA_RE = re.compile(r'pip\s+install\s+["\']?imednet\[([A-Za-z0-9_.-]+)\]["\']?')
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,150 @@ def verify_pypi_parity(
 
         if last_error is not None:
             failures.append(last_error)
+
+    return failures
+
+
+def extract_documented_core_extras(readme_path: Path = DEFAULT_README_PATH) -> list[str]:
+    """Extract documented ``pip install "imednet[<extra>]"`` extras from README.md."""
+    text = readme_path.read_text(encoding="utf-8")
+    extras = sorted(set(_DOCUMENTED_EXTRA_RE.findall(text)))
+    if not extras:
+        raise ValueError(f"Could not locate documented imednet[...] extras in {readme_path}")
+    return extras
+
+
+def _version_sort_key(version: str) -> tuple[int, ...]:
+    """Convert a version string into a comparable numeric tuple."""
+    parts = [int(part) for part in re.findall(r"\d+", version)]
+    if not parts:
+        raise ValueError(f"Invalid version string: {version!r}")
+    return tuple(parts)
+
+
+def _is_version_older(actual: str, expected: str) -> bool:
+    """Return True if *actual* is older than *expected*."""
+    try:
+        from packaging.version import Version
+
+        return Version(actual) < Version(expected)
+    except Exception:
+        return _version_sort_key(actual) < _version_sort_key(expected)
+
+
+def _resolve_pip_command(python_executable: str = sys.executable) -> list[str]:
+    """Resolve an executable pip invocation for dry-run resolution checks."""
+    probe = subprocess.run(
+        [python_executable, "-m", "pip", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode == 0:
+        return [python_executable, "-m", "pip"]
+    for candidate in ("pip3", "pip"):
+        resolved = shutil.which(candidate)
+        if resolved:
+            return [resolved]
+    raise RuntimeError("pip executable not found in Python environment or PATH.")
+
+
+def verify_documented_extras_dry_run(
+    core_version: str,
+    *,
+    readme_path: Path = DEFAULT_README_PATH,
+    extras: Sequence[str] | None = None,
+    python_executable: str = sys.executable,
+    pip_command: Sequence[str] | None = None,
+    index_url: str | None = None,
+    find_links: Path | None = None,
+    no_index: bool = False,
+) -> list[str]:
+    """Run ``pip install --dry-run`` for documented ``imednet[...]`` extras.
+
+    Fails if resolution fails or backtracks ``imednet`` to a version older than
+    ``core_version``.
+    """
+    target_extras = (
+        list(extras) if extras is not None else extract_documented_core_extras(readme_path)
+    )
+    pip_cmd = (
+        list(pip_command) if pip_command is not None else _resolve_pip_command(python_executable)
+    )
+    failures: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="imednet-extras-dry-run-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        for extra in target_extras:
+            requirement = f"imednet[{extra}]"
+            report_path = tmp_dir / f"report-{extra}.json"
+            cmd = [
+                *pip_cmd,
+                "install",
+                "--dry-run",
+                "--ignore-installed",
+                "--no-cache-dir",
+                "--quiet",
+                "--report",
+                str(report_path),
+            ]
+            if no_index:
+                cmd.append("--no-index")
+            if index_url:
+                cmd.extend(["--index-url", _validate_base_url(index_url)])
+            if find_links is not None:
+                cmd.extend(["--find-links", str(find_links.resolve())])
+            cmd.append(requirement)
+
+            proc = subprocess.run(
+                cmd,
+                cwd=tmp_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+                failures.append(f"{requirement}: pip dry-run failed ({detail})")
+                continue
+
+            if not report_path.is_file():
+                failures.append(f"{requirement}: pip dry-run did not produce a JSON report")
+                continue
+
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                failures.append(f"{requirement}: invalid JSON report ({exc})")
+                continue
+
+            install_entries = report.get("install", []) if isinstance(report, dict) else []
+            resolved_core_version: str | None = None
+            for entry in install_entries:
+                if not isinstance(entry, dict):
+                    continue
+                metadata = entry.get("metadata")
+                if not isinstance(metadata, dict):
+                    continue
+                dist_name = str(metadata.get("name", "")).strip().lower().replace("_", "-")
+                if dist_name == "imednet":
+                    raw_version = metadata.get("version")
+                    if isinstance(raw_version, str) and raw_version.strip():
+                        resolved_core_version = raw_version.strip()
+                    break
+
+            if resolved_core_version is None:
+                failures.append(f"{requirement}: pip dry-run report did not resolve 'imednet'")
+                continue
+
+            if _is_version_older(resolved_core_version, core_version):
+                failures.append(
+                    f"{requirement}: resolved imednet=={resolved_core_version}, "
+                    f"older than manifest version {core_version} (silent backtracking detected)"
+                )
+                continue
+
+            print(f"OK: pip dry-run for {requirement} resolved imednet=={resolved_core_version}")
 
     return failures
 
@@ -388,7 +533,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-smoke-test",
         action="store_true",
-        help="Skip isolated README quick start smoke test.",
+        help="Skip isolated README quick start smoke test and extras dry-run checks.",
+    )
+    parser.add_argument(
+        "--skip-extras-check",
+        action="store_true",
+        help="Skip pip install --dry-run checks for documented imednet[...] extras.",
     )
     return parser
 
@@ -428,6 +578,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if core_dist is None:
             print("Expected 'imednet' distribution in release-please manifest.", file=sys.stderr)
             return 1
+        if not args.skip_extras_check:
+            try:
+                extras_failures = verify_documented_extras_dry_run(
+                    core_dist.version,
+                    readme_path=args.readme_path,
+                    index_url=args.index_url,
+                    find_links=args.find_links,
+                    no_index=args.no_index,
+                )
+            except (RuntimeError, ValueError, FileNotFoundError) as exc:
+                print(f"Extras dry-run check failed: {exc}", file=sys.stderr)
+                return 1
+            if extras_failures:
+                print("Extras dry-run resolution check failed:", file=sys.stderr)
+                for failure in extras_failures:
+                    print(f"  - {failure}", file=sys.stderr)
+                return 1
         try:
             run_quick_start_smoke_test(
                 core_dist.version,
