@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import stat
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -469,9 +471,15 @@ def test_ingest_revisions_simulation_persists_default_lakehouse_and_skips_curses
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """`ingest-revisions STUDY --simulation` writes ./audit_lakehouse.duckdb and skips curses."""
+    """`ingest-revisions STUDY --simulation` writes ~/.imednet/simulation/audit_lakehouse.duckdb and keeps CWD clean."""
     duckdb = pytest.importorskip("duckdb")
-    monkeypatch.chdir(tmp_path)
+    cwd_dir = tmp_path / "cwd"
+    home_dir = tmp_path / "home"
+    cwd_dir.mkdir()
+    home_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
     monkeypatch.setattr("imednet.cli.utils.grid.is_interactive_terminal", lambda: True)
 
     def _forbid_curses(**_kwargs: object) -> bool:
@@ -484,10 +492,17 @@ def test_ingest_revisions_simulation_persists_default_lakehouse_and_skips_curses
     combined_out = res.stdout + captured.out
     assert res.exit_code == 0, res.stderr + captured.err
     assert "Found 1 ingested revisions:" in combined_out
-    assert "./audit_lakehouse.duckdb" in combined_out
 
-    default_db = tmp_path / "audit_lakehouse.duckdb"
+    default_db = home_dir / ".imednet" / "simulation" / "audit_lakehouse.duckdb"
     assert default_db.is_file()
+    assert list(cwd_dir.iterdir()) == []
+    # Rich table output may wrap long paths across lines; normalize whitespace when checking display
+    assert str(default_db) in "".join(combined_out.split())
+
+    if os.name == "posix":
+        assert stat.S_IMODE((home_dir / ".imednet").stat().st_mode) == 0o700
+        assert stat.S_IMODE(default_db.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(default_db.stat().st_mode) == 0o600
 
     conn = duckdb.connect(str(default_db), read_only=True)
     try:
@@ -505,26 +520,22 @@ def test_ingest_revisions_simulation_persists_default_lakehouse_and_skips_curses
         conn.close()
 
 
-def test_ingest_revisions_memory_db_requires_output_file(
+def test_ingest_revisions_memory_db_succeeds_without_and_with_output_file(
     runner: _CliRunner,
     sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """`ingest-revisions --db-path :memory:` exits 1 without -o and succeeds with -o."""
+    """`ingest-revisions --db-path :memory:` succeeds without -o (including --validate-chain) and with -o."""
     pytest.importorskip("duckdb")
+    cwd_dir = tmp_path / "cwd"
+    home_dir = tmp_path / "home"
+    cwd_dir.mkdir()
+    home_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
 
-    res_missing_out = runner.invoke(
-        cli.app,
-        ["workflows", "ingest-revisions", "STUDY", "--db-path", ":memory:"],
-    )
-    assert res_missing_out.exit_code == 1
-    assert res_missing_out.stdout == ""
-    assert "--db-path" in res_missing_out.stderr
-    assert "./audit_lakehouse.duckdb" in res_missing_out.stderr
-    assert "-o" in res_missing_out.stderr or "--output" in res_missing_out.stderr
-    sdk.get_record_revisions.assert_not_called()
-
-    out_json = tmp_path / "ephemeral_history.json"
     sdk.get_record_revisions.return_value = [
         _make_rev(
             revision_id=101,
@@ -534,6 +545,30 @@ def test_ingest_revisions_memory_db_requires_output_file(
             date_created="2026-01-10T10:00:00Z",
         )
     ]
+
+    res_ephemeral = runner.invoke(
+        cli.app,
+        [
+            "workflows",
+            "ingest-revisions",
+            "STUDY",
+            "--db-path",
+            ":memory:",
+            "--validate-chain",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_ephemeral.exit_code == 0, res_ephemeral.stderr
+    payload = json.loads(res_ephemeral.stdout)
+    assert payload["resource"] == "revisions_ingestion"
+    assert payload["items"][0]["db_path"] == ":memory:"
+    assert payload["items"][0]["validated_chain"] is True
+    assert payload["items"][0]["inserted"] == 1
+    assert list(cwd_dir.iterdir()) == []
+    assert list(home_dir.iterdir()) == []
+
+    out_json = tmp_path / "ephemeral_history.json"
     res_with_out = runner.invoke(
         cli.app,
         [
@@ -550,6 +585,151 @@ def test_ingest_revisions_memory_db_requires_output_file(
     exported = json.loads(out_json.read_text(encoding="utf-8"))
     assert len(exported) == 1
     assert exported[0]["change_type"] == "created"
+
+
+def test_ingest_revisions_isolates_distinct_live_origins_and_honors_env_override(
+    runner: _CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Distinct live origins write separate ~/.imednet/<origin>/audit_lakehouse.duckdb files; env override is unscoped."""
+    duckdb = pytest.importorskip("duckdb")
+    cwd_dir = tmp_path / "cwd"
+    home_dir = tmp_path / "home"
+    cwd_dir.mkdir()
+    home_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    sdk_alpha = MagicMock()
+    sdk_alpha.base_url = "https://alpha.edc.example.test/api/v1/edc"
+    sdk_alpha.get_record_revisions.return_value = [
+        _make_rev(revision_id=1001, record_id=1, record_revision=1, data_revision=1)
+    ]
+
+    sdk_beta = MagicMock()
+    sdk_beta.base_url = "https://beta.edc.example.test:8443/api/v1/edc"
+    sdk_beta.get_record_revisions.return_value = [
+        _make_rev(revision_id=2001, record_id=2, record_revision=1, data_revision=1)
+    ]
+
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_alpha)
+    res_alpha = runner.invoke(
+        cli.app,
+        ["workflows", "ingest-revisions", "STUDY", "--format", "json"],
+    )
+    assert res_alpha.exit_code == 0, res_alpha.stderr
+    alpha_db = home_dir / ".imednet" / "alpha.edc.example.test" / "audit_lakehouse.duckdb"
+    assert json.loads(res_alpha.stdout)["items"][0]["db_path"] == str(alpha_db)
+    assert alpha_db.is_file()
+
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_beta)
+    res_beta = runner.invoke(
+        cli.app,
+        ["workflows", "ingest-revisions", "STUDY", "--format", "json"],
+    )
+    assert res_beta.exit_code == 0, res_beta.stderr
+    beta_db = home_dir / ".imednet" / "beta.edc.example.test_8443" / "audit_lakehouse.duckdb"
+    assert json.loads(res_beta.stdout)["items"][0]["db_path"] == str(beta_db)
+    assert beta_db.is_file()
+    assert list(cwd_dir.iterdir()) == []
+
+    for db_file, expected_rev_id in ((alpha_db, 1001), (beta_db, 2001)):
+        if os.name == "posix":
+            assert stat.S_IMODE(db_file.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
+        conn = duckdb.connect(str(db_file), read_only=True)
+        try:
+            rev_ids = [
+                r[0]
+                for r in conn.execute("SELECT record_revision_id FROM bronze_revisions").fetchall()
+            ]
+            assert rev_ids == [expected_rev_id]
+        finally:
+            conn.close()
+
+    # IMEDNET_AUDIT_LAKEHOUSE_DB_PATH overrides default without origin rewriting
+    env_db = tmp_path / "env_dir" / "pipeline.duckdb"
+    monkeypatch.setenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", str(env_db))
+    res_env = runner.invoke(
+        cli.app,
+        ["workflows", "ingest-revisions", "STUDY", "--format", "json"],
+    )
+    assert res_env.exit_code == 0, res_env.stderr
+    assert json.loads(res_env.stdout)["items"][0]["db_path"] == str(env_db)
+    assert env_db.is_file()
+    assert not (tmp_path / "env_dir" / "beta.edc.example.test_8443").exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(env_db.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(env_db.stat().st_mode) == 0o600
+
+    # IMEDNET_AUDIT_LAKEHOUSE_DB_PATH=:memory: runs ephemerally
+    monkeypatch.setenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", ":memory:")
+    res_env_mem = runner.invoke(
+        cli.app,
+        ["workflows", "ingest-revisions", "STUDY", "--format", "json"],
+    )
+    assert res_env_mem.exit_code == 0, res_env_mem.stderr
+    assert json.loads(res_env_mem.stdout)["items"][0]["db_path"] == ":memory:"
+
+
+def test_duckdb_centralizer_posix_hardening_wal_and_traversal_rejection(
+    runner: _CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify explicit --db-path 0700/0600 hardening (including .wal), OSError suppression, and traversal rejection."""
+    pytest.importorskip("duckdb")
+    from imednet_workflows.duckdb_centralizer import DuckDBIngestionWorkflow
+
+    custom_db = tmp_path / "custom" / "nested" / "custom.duckdb"
+    sdk = MagicMock()
+    sdk.get_record_revisions.return_value = [
+        _make_rev(revision_id=3001, record_id=3, record_revision=1, data_revision=1)
+    ]
+
+    with DuckDBIngestionWorkflow(sdk, db_path=str(custom_db)) as wf:
+        wf.ingest_revisions("STUDY")
+        if os.name == "posix":
+            assert stat.S_IMODE((tmp_path / "custom").stat().st_mode) == 0o700
+            assert stat.S_IMODE(custom_db.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(custom_db.stat().st_mode) == 0o600
+            wal_file = Path(f"{custom_db}.wal")
+            if wal_file.exists():
+                assert stat.S_IMODE(wal_file.stat().st_mode) == 0o600
+
+    if os.name == "posix":
+        assert stat.S_IMODE(custom_db.stat().st_mode) == 0o600
+
+    # Gracefully ignore OSError from os.chmod on unsupported filesystems
+    chmod_err_db = tmp_path / "chmod_err" / "db.duckdb"
+    monkeypatch.setattr(
+        "imednet_workflows._store_paths.os.chmod",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unsupported fs")),
+    )
+    with DuckDBIngestionWorkflow(sdk, db_path=str(chmod_err_db)) as wf_err:
+        assert wf_err.ingest_revisions("STUDY") == 1
+    assert chmod_err_db.is_file()
+
+    # Unsafe origin URLs are rejected before creating directories
+    bad_home = tmp_path / "bad_home"
+    bad_home.mkdir()
+    monkeypatch.setenv("HOME", str(bad_home))
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+    bad_sdk = MagicMock()
+    bad_sdk.base_url = "https://edc.example.test/../../escaped"
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: bad_sdk)
+
+    res_bad_origin = runner.invoke(
+        cli.app,
+        ["workflows", "ingest-revisions", "STUDY"],
+    )
+    assert res_bad_origin.exit_code == 1
+    assert "Error:" in res_bad_origin.stderr
+    assert not (bad_home / ".imednet").exists()
 
 
 def test_ingest_revisions_export_orders_null_revisions_and_ties_first(

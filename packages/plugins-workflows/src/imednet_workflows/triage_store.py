@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import time
 import uuid
@@ -13,7 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 from imednet.spi.models import (
     TriageAnnotation,
@@ -23,13 +21,11 @@ from imednet.spi.models import (
     validate_transition,
 )
 from imednet.spi.utils import (
-    PathTraversalValidationError,
     SensitivityRegistry,
     build_study_sensitivity_registry,
     extract_sdk_security_key,
     get_base_url_context,
     get_security_key_context,
-    get_study_context,
     normalize_cache_origin,
     redact_sensitive_payload,
     redact_sensitive_text,
@@ -41,164 +37,32 @@ from imednet.spi.utils import (
     set_base_url_context,
     set_security_key_context,
     sqlite_connection,
-    validate_partition_key,
 )
 
-from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT, is_simulation_mode_active
+from ._store_paths import (
+    compute_scoped_db_path,
+    ensure_secure_directory,
+    expand_store_path,
+    harden_posix_files,
+    resolve_dynamic_home,
+    resolve_store_origin,
+)
+from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT
 
 DEFAULT_TRIAGE_DB_PATH = Path("~/.imednet/triage.sqlite3")
-_ORIG_PATH_HOME_FUNC = getattr(Path.home, "__func__", Path.home)
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
-_SAFE_SEGMENT_SUB_RE = re.compile(r"[^a-zA-Z0-9_.-]")
 _LATEST_SCHEMA_VERSION = 3
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _RETRY_BASE_DELAY_SECONDS = 0.05
 
 
-def _resolve_dynamic_home() -> Path:
-    """Resolve user home directory dynamically honoring monkeypatched ``Path.home()`` and ``HOME``."""
-    home_fn = Path.home
-    if getattr(home_fn, "__func__", home_fn) is not _ORIG_PATH_HOME_FUNC:
-        return Path(home_fn())
-    env_home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
-    if env_home and env_home.strip():
-        return Path(env_home.strip())
-    return Path.home()
-
-
-def _expand_triage_path(raw_path: str | Path) -> Path:
-    """Expand leading ``~`` using dynamic home resolution."""
-    raw_str = os.fspath(raw_path)
-    if raw_str == "~":
-        return _resolve_dynamic_home()
-    if raw_str.startswith(("~/", "~\\")):
-        return _resolve_dynamic_home() / raw_str[2:]
-    return Path(raw_str).expanduser()
-
-
 def _resolve_raw_triage_db_path(db_path: str | Path | None) -> Path:
     """Resolve unpartitioned base SQLite file path from argument, env, or dynamic home."""
     if db_path is not None:
-        return _expand_triage_path(db_path)
+        return expand_store_path(db_path)
     raw_env = os.environ.get("IMEDNET_TRIAGE_DB_PATH")
     if raw_env and raw_env.strip():
-        return _expand_triage_path(raw_env.strip())
-    return _resolve_dynamic_home() / ".imednet" / "triage.sqlite3"
-
-
-def _has_control_or_null(value: str) -> bool:
-    """Return True if *value* contains NUL or ASCII control characters."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
-
-
-def _sanitize_origin_segment(raw_url: str) -> str:
-    """Normalize and validate an origin URL into a safe single directory segment."""
-    candidate = raw_url.strip() if raw_url and raw_url.strip() else "http://localhost"
-    decoded = unquote(candidate)
-    if _has_control_or_null(candidate) or _has_control_or_null(decoded):
-        raise PathTraversalValidationError("Origin URL must not contain control characters.")
-    if "\\" in candidate or "\\" in decoded or _WINDOWS_DRIVE_RE.match(decoded):
-        raise PathTraversalValidationError(f"Unsafe path delimiters in origin URL: {raw_url!r}")
-    if candidate.startswith("/") or decoded.startswith("/"):
-        raise PathTraversalValidationError(f"Origin URL must not be a rooted path: {raw_url!r}")
-
-    probe = decoded if "://" in decoded else f"https://{decoded}"
-    parsed_probe = urlsplit(probe)
-    if parsed_probe.scheme.lower() not in {"http", "https"}:
-        raise PathTraversalValidationError(
-            f"Unsupported origin URL scheme: {parsed_probe.scheme!r}"
-        )
-    hostname = parsed_probe.hostname or ""
-    if not hostname or hostname in {".", ".."} or ".." in hostname:
-        raise PathTraversalValidationError(f"Unsafe hostname in origin URL: {raw_url!r}")
-    for part in parsed_probe.path.split("/"):
-        if part in {".", ".."}:
-            raise PathTraversalValidationError(
-                f"Relative dot-segments are not allowed in origin URL: {raw_url!r}"
-            )
-
-    normalized_origin = normalize_cache_origin(candidate)
-    parsed_norm = urlsplit(normalized_origin)
-    raw_segment = (
-        f"{parsed_norm.netloc}{parsed_norm.path}"
-        if parsed_norm.path and parsed_norm.path != "/"
-        else (parsed_norm.netloc or parsed_norm.path)
-    )
-    sanitized = _SAFE_SEGMENT_SUB_RE.sub("_", raw_segment)
-    if not sanitized or sanitized in {".", ".."}:
-        raise PathTraversalValidationError(f"Invalid sanitized origin segment: {sanitized!r}")
-    validate_partition_key(sanitized)
-    return sanitized
-
-
-def _resolve_store_origin(
-    *,
-    explicit_db_path: bool,
-    base_url: str | None,
-    sdk: Any,
-) -> str | None:
-    """Determine normalized origin URL for store scoping, or ``None`` for unscoped explicit paths."""
-    if base_url is not None:
-        return base_url if base_url.strip() else "http://localhost"
-    if explicit_db_path:
-        return None
-    if is_simulation_mode_active(sdk):
-        return SIMULATION_ORIGIN_SEGMENT
-    if sdk is not None:
-        return resolve_sdk_base_url(sdk)
-    ctx_url = get_base_url_context()
-    if ctx_url is not None:
-        return ctx_url if ctx_url.strip() else "http://localhost"
-    env_url = os.environ.get("IMEDNET_BASE_URL")
-    if env_url is not None and env_url.strip():
-        return env_url.strip()
-    return resolve_sdk_base_url(None)
-
-
-def _compute_scoped_db_path(base_db_path: Path, origin_url: str | None) -> tuple[Path, bool]:
-    """Compute validated ``(target_db_path, is_origin_scoped)`` with traversal checks."""
-    ctx_study = get_study_context()
-    if ctx_study:
-        validate_partition_key(ctx_study)
-
-    if origin_url is None:
-        return (base_db_path, False)
-
-    segment = (
-        SIMULATION_ORIGIN_SEGMENT
-        if origin_url == SIMULATION_ORIGIN_SEGMENT
-        else _sanitize_origin_segment(origin_url)
-    )
-    base_dir = base_db_path.parent
-    host_dir = base_dir / segment
-    resolved_base = base_dir.resolve()
-    resolved_host = host_dir.resolve()
-    if resolved_host == resolved_base or not resolved_host.is_relative_to(resolved_base):
-        raise PathTraversalValidationError(
-            f"Resolved target directory {resolved_host} escapes base directory {resolved_base}"
-        )
-    return (host_dir / base_db_path.name, True)
-
-
-def _ensure_secure_directory(target_dir: Path, *, harden_existing_leaf: bool) -> None:
-    """Create ``target_dir`` and enforce ``0700`` permissions on created/store directories on POSIX."""
-    missing_ancestors: list[Path] = []
-    if os.name == "posix":
-        probe = target_dir
-        while not probe.exists() and probe != probe.parent:
-            missing_ancestors.append(probe)
-            probe = probe.parent
-
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name != "posix":
-        return
-
-    for created_dir in reversed(missing_ancestors):
-        with suppress(OSError):
-            os.chmod(created_dir, 0o700)
-    if harden_existing_leaf or target_dir.name == ".imednet":
-        with suppress(OSError):
-            os.chmod(target_dir, 0o700)
+        return expand_store_path(raw_env.strip())
+    return resolve_dynamic_home() / ".imednet" / "triage.sqlite3"
 
 
 def _precreate_and_harden_sqlite_files(db_path: Path, *, create_if_missing: bool) -> None:
@@ -209,10 +73,7 @@ def _precreate_and_harden_sqlite_files(db_path: Path, *, create_if_missing: bool
         with suppress(OSError):
             fd = os.open(db_path, os.O_CREAT | os.O_WRONLY, 0o600)
             os.close(fd)
-    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-        if candidate.exists():
-            with suppress(OSError):
-                os.chmod(candidate, 0o600)
+    harden_posix_files((db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")))
 
 
 class TriageStore:
@@ -238,12 +99,12 @@ class TriageStore:
             retry_attempts: Number of write retry attempts.
         """
         raw_base_path = _resolve_raw_triage_db_path(db_path)
-        origin_url = _resolve_store_origin(
+        origin_url = resolve_store_origin(
             explicit_db_path=db_path is not None,
             base_url=base_url,
             sdk=sdk,
         )
-        resolved_db_path, is_origin_scoped = _compute_scoped_db_path(raw_base_path, origin_url)
+        resolved_db_path, is_origin_scoped = compute_scoped_db_path(raw_base_path, origin_url)
         ambient_origin = None if origin_url == SIMULATION_ORIGIN_SEGMENT else origin_url
         if ambient_origin is None:
             if sdk is not None:
@@ -262,7 +123,7 @@ class TriageStore:
         )
         self._is_origin_scoped = is_origin_scoped
         self.db_path = resolved_db_path
-        _ensure_secure_directory(
+        ensure_secure_directory(
             self.db_path.parent,
             harden_existing_leaf=is_origin_scoped or db_path is None,
         )
@@ -274,7 +135,7 @@ class TriageStore:
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         """Context manager for a configured SQLite connection."""
-        _ensure_secure_directory(
+        ensure_secure_directory(
             self.db_path.parent,
             harden_existing_leaf=self._is_origin_scoped,
         )
