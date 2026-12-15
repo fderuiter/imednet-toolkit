@@ -26,6 +26,8 @@ from typing import Any
 
 import yaml
 from defusedxml import ElementTree as DefusedET
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -947,8 +949,248 @@ def check_package_docs(repo_root: Path | None = None) -> bool:
                 print(f"Error: {manifest_path} is missing classifier '{required_classifier}'.")
                 has_errors = True
 
+    if check_manifest_doc_bounds(root):
+        has_errors = True
+
     if not has_errors:
         print("All package docs, MyST changelogs, and manifest metadata checks passed.")
+    return has_errors
+
+
+_COMPAT_TABLE_ROW_RE = re.compile(
+    r"^\s*\*\s+-\s+``([^`]+)``\s*\n\s*-\s+([^\n]+)",
+    re.MULTILINE,
+)
+_DOC_IMEDNET_SPEC_RE = re.compile(r"(?<![A-Za-z0-9_-])imednet([><=!~][0-9A-Za-z.,*<>=!~]+)")
+_DOC_WORKFLOWS_SPEC_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])imednet-workflows([><=!~][0-9A-Za-z.,*<>=!~]+)"
+)
+
+
+def _spec_matches_major_bound(
+    doc_spec: SpecifierSet,
+    manifest_spec: SpecifierSet,
+    target_major: int,
+) -> bool:
+    """Return True when doc_spec agrees with manifest_spec on the target major line."""
+    probe_versions = [
+        Version(f"{target_major}.0.0"),
+        Version(f"{target_major + 1}.0.0"),
+    ]
+    if target_major > 1:
+        probe_versions.append(Version(f"{target_major - 1}.0.0"))
+    return all((ver in doc_spec) == (ver in manifest_spec) for ver in probe_versions)
+
+
+def _find_outdated_major_tokens(text: str, current_major: int) -> list[str]:
+    """Return any outdated '<N>.x' major-line tokens found in text for 1 <= N < current_major."""
+    found: list[str] = []
+    for old_major in range(1, current_major):
+        token = f"{old_major}.x"
+        if re.search(rf"(?<![0-9.]){old_major}\.x(?![0-9A-Za-z])", text):
+            found.append(token)
+    return found
+
+
+def check_manifest_doc_bounds(repo_root: Path | None = None) -> bool:
+    """Validate that compatibility, Airflow, and changelog docs match package manifest version bounds."""
+    root = repo_root or REPO_ROOT
+    packages_dir = root / "packages"
+    if not packages_dir.is_dir():
+        return False
+
+    manifests: dict[str, dict[str, Any]] = {}
+    for manifest_path in sorted(packages_dir.glob("*/pyproject.toml")):
+        try:
+            data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            print(f"Error: Failed to parse {manifest_path}: {exc}")
+            return True
+        project = data.get("project", {})
+        if isinstance(project, dict) and isinstance(project.get("name"), str):
+            manifests[project["name"].strip().lower()] = project
+
+    core_project = manifests.get("imednet")
+    if core_project is None:
+        return False
+
+    has_errors = False
+    core_version_raw = core_project.get("version")
+    if not isinstance(core_version_raw, str):
+        print("Error: packages/core/pyproject.toml is missing [project].version.")
+        return True
+    try:
+        core_version = Version(core_version_raw)
+    except InvalidVersion:
+        print(f"Error: Invalid core [project].version '{core_version_raw}'.")
+        return True
+
+    core_major = core_version.major
+    core_major_token = f"{core_major}.x"
+    core_requires_python = core_project.get("requires-python")
+
+    imednet_bounds: dict[str, SpecifierSet] = {}
+    airflow_workflows_bound: SpecifierSet | None = None
+    for dist_name, project in manifests.items():
+        raw_deps = project.get("dependencies", [])
+        if not isinstance(raw_deps, list):
+            continue
+        for raw_dep in raw_deps:
+            if not isinstance(raw_dep, str):
+                continue
+            try:
+                req = Requirement(raw_dep)
+            except InvalidRequirement:
+                continue
+            req_name = req.name.lower()
+            if req_name == "imednet" and str(req.specifier):
+                imednet_bounds[dist_name] = req.specifier
+            elif (
+                dist_name == "apache-airflow-providers-imednet"
+                and req_name == "imednet-workflows"
+                and str(req.specifier)
+            ):
+                airflow_workflows_bound = req.specifier
+
+    # 1. Validate docs/reference/compatibility.rst
+    compatibility_rst = root / "docs" / "reference" / "compatibility.rst"
+    if compatibility_rst.is_file():
+        compat_text = compatibility_rst.read_text(encoding="utf-8")
+        if core_major_token not in compat_text:
+            print(
+                f"Error: {compatibility_rst} does not reference active core major line '{core_major_token}'."
+            )
+            has_errors = True
+        for stale_token in _find_outdated_major_tokens(compat_text, core_major):
+            print(
+                f"Error: {compatibility_rst} advertises outdated major line '{stale_token}' "
+                f"(core manifest is {core_version})."
+            )
+            has_errors = True
+
+        if isinstance(core_requires_python, str) and core_requires_python.strip():
+            normalized_py = core_requires_python.replace(" ", "")
+            if normalized_py not in compat_text.replace(" ", ""):
+                print(
+                    f"Error: {compatibility_rst} does not document core requires-python "
+                    f"'{core_requires_python}'."
+                )
+                has_errors = True
+
+        table_rows = {
+            match.group(1).strip().lower(): match.group(2).strip()
+            for match in _COMPAT_TABLE_ROW_RE.finditer(compat_text)
+        }
+        core_cell = table_rows.get("imednet")
+        if core_cell is None or core_major_token not in core_cell:
+            print(
+                f"Error: {compatibility_rst} compatibility table must list '{core_major_token}' for 'imednet'."
+            )
+            has_errors = True
+
+        for dist_name, manifest_spec in sorted(imednet_bounds.items()):
+            cell = table_rows.get(dist_name)
+            if cell is None:
+                print(
+                    f"Error: {compatibility_rst} compatibility table is missing row for '{dist_name}'."
+                )
+                has_errors = True
+                continue
+            spec_part = cell.split("/", 1)[1].strip() if "/" in cell else cell
+            try:
+                doc_spec = SpecifierSet(spec_part)
+            except InvalidSpecifier:
+                print(
+                    f"Error: {compatibility_rst} has invalid core bound '{spec_part}' for '{dist_name}'."
+                )
+                has_errors = True
+                continue
+            if not _spec_matches_major_bound(doc_spec, manifest_spec, core_major):
+                print(
+                    f"Error: {compatibility_rst} core bound '{doc_spec}' for '{dist_name}' "
+                    f"does not match manifest bound '{manifest_spec}'."
+                )
+                has_errors = True
+
+    # 2. Validate docs/how-to/airflow.rst
+    airflow_rst = root / "docs" / "how-to" / "airflow.rst"
+    if airflow_rst.is_file() and "apache-airflow-providers-imednet" in manifests:
+        airflow_text = airflow_rst.read_text(encoding="utf-8")
+        if core_major_token not in airflow_text:
+            print(
+                f"Error: {airflow_rst} does not reference active major line '{core_major_token}'."
+            )
+            has_errors = True
+        for stale_token in _find_outdated_major_tokens(airflow_text, core_major):
+            print(
+                f"Error: {airflow_rst} advertises outdated major line '{stale_token}' "
+                f"(core manifest is {core_version})."
+            )
+            has_errors = True
+
+        provider_core_spec = imednet_bounds.get("apache-airflow-providers-imednet")
+        if provider_core_spec is not None:
+            core_matches = _DOC_IMEDNET_SPEC_RE.findall(airflow_text)
+            if not core_matches:
+                print(
+                    f"Error: {airflow_rst} must document core bound 'imednet{provider_core_spec}'."
+                )
+                has_errors = True
+            for raw_spec in core_matches:
+                try:
+                    doc_spec = SpecifierSet(raw_spec)
+                except InvalidSpecifier:
+                    print(f"Error: {airflow_rst} contains invalid imednet specifier '{raw_spec}'.")
+                    has_errors = True
+                    continue
+                if not _spec_matches_major_bound(doc_spec, provider_core_spec, core_major):
+                    print(
+                        f"Error: {airflow_rst} documents 'imednet{raw_spec}' which conflicts with "
+                        f"provider manifest bound 'imednet{provider_core_spec}'."
+                    )
+                    has_errors = True
+
+        if airflow_workflows_bound is not None:
+            wf_project = manifests.get("imednet-workflows", {})
+            wf_ver_raw = wf_project.get("version")
+            wf_major = core_major
+            if isinstance(wf_ver_raw, str):
+                with contextlib.suppress(InvalidVersion):
+                    wf_major = Version(wf_ver_raw).major
+            wf_matches = _DOC_WORKFLOWS_SPEC_RE.findall(airflow_text)
+            if not wf_matches:
+                print(
+                    f"Error: {airflow_rst} must document workflows bound "
+                    f"'imednet-workflows{airflow_workflows_bound}'."
+                )
+                has_errors = True
+            for raw_spec in wf_matches:
+                try:
+                    doc_spec = SpecifierSet(raw_spec)
+                except InvalidSpecifier:
+                    print(
+                        f"Error: {airflow_rst} contains invalid imednet-workflows specifier '{raw_spec}'."
+                    )
+                    has_errors = True
+                    continue
+                if not _spec_matches_major_bound(doc_spec, airflow_workflows_bound, wf_major):
+                    print(
+                        f"Error: {airflow_rst} documents 'imednet-workflows{raw_spec}' which conflicts "
+                        f"with provider manifest bound 'imednet-workflows{airflow_workflows_bound}'."
+                    )
+                    has_errors = True
+
+    # 3. Validate docs/reference/changelogs/index.rst
+    changelogs_hub = root / "docs" / "reference" / "changelogs" / "index.rst"
+    if changelogs_hub.is_file():
+        hub_text = changelogs_hub.read_text(encoding="utf-8")
+        for stale_token in _find_outdated_major_tokens(hub_text, core_major):
+            print(
+                f"Error: {changelogs_hub} advertises outdated major line '{stale_token}' "
+                f"(core manifest is {core_version})."
+            )
+            has_errors = True
+
     return has_errors
 
 
