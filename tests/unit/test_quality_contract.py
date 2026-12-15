@@ -131,7 +131,8 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "verify-contracts": 15,
         "verify-consumption": 20,
         "verify": 5,
-        "publish": 15,
+        "publish-companions": 15,
+        "publish-core": 15,
         "release-assets": 10,
         "verify-pypi-parity": 10,
     },
@@ -2208,7 +2209,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 48
+    assert total_jobs == 49
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
