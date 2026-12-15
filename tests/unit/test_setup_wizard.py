@@ -1,13 +1,25 @@
 """Unit tests for the setup wizard environment script and workspace TUI parity."""
 
+import os
 import re
+import select
+import shutil
+import stat
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
 import pytest
 from scripts.validate_docs import check_packages_registered
+
+WIZARD_SCRIPTS = (
+    "setup-imednet-env.sh",
+    "setup-ci-live-testing.sh",
+    "setup-pypi-oidc.sh",
+    "setup-release-please-app.sh",
+)
 
 
 def _get_repo_root() -> Path:
@@ -209,23 +221,33 @@ def test_setup_wizard_stage1_enforces_supported_python_range() -> None:
 
 
 def test_setup_wizard_bash_syntax() -> None:
-    """Verify that the setup wizard script passes bash syntax validation."""
-    wizard_path = _get_setup_wizard_path()
-    result = subprocess.run(
-        ["bash", "-n", str(wizard_path)],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"Bash syntax check failed: {result.stderr}"
+    """Verify all four wizard scripts pass bash syntax validation and guard _clear()."""
+    wizards_dir = _get_repo_root() / "scripts" / "wizards"
+    found_scripts = sorted(p.name for p in wizards_dir.glob("*.sh"))
+    assert found_scripts == sorted(WIZARD_SCRIPTS)
+
+    for script_name in WIZARD_SCRIPTS:
+        wizard_path = wizards_dir / script_name
+        result = subprocess.run(
+            ["bash", "-n", str(wizard_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, (
+            f"Bash syntax check failed for {script_name}: {result.stderr}"
+        )
+
+        content = wizard_path.read_text(encoding="utf-8")
+        assert '[[ -n "${TERM:-}" ]]' in content, f"{script_name} does not guard TERM in _clear()"
+        assert "tput clear 2>/dev/null" in content, (
+            f"{script_name} does not guard tput clear return code in _clear()"
+        )
 
 
 def test_setup_wizard_hardening_permissions_oidc_cleanup_and_safe_env_load(
     tmp_path: Path,
 ) -> None:
     """Verify setup-imednet-env.sh enforces 0600, removes stale OIDC token, and avoids shell execution."""
-    import os
-    import stat
-
     wizard_path = _get_setup_wizard_path()
     content = wizard_path.read_text(encoding="utf-8")
 
@@ -271,3 +293,307 @@ printf 'OIDC=%s\\n' "${{IMEDNET_OIDC_TOKEN:-UNSET}}"
     env_example = (_get_repo_root() / ".env.example").read_text(encoding="utf-8")
     assert "chmod 600" in env_example
     assert "imednet auth login" in env_example
+
+
+def _read_pty_until(
+    master_fd: int,
+    marker: str,
+    *,
+    timeout: float = 15.0,
+    buf: str = "",
+) -> str:
+    """Read from a POSIX PTY master fd until *marker* appears or *timeout* elapses."""
+    deadline = time.monotonic() + timeout
+    while marker not in buf:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for {marker!r} in PTY output:\n{buf}")
+        ready, _, _ = select.select([master_fd], [], [], min(0.2, remaining))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk.decode("utf-8", errors="replace")
+    assert marker in buf, f"PTY closed before seeing {marker!r}. Output:\n{buf}"
+    return buf
+
+
+def _drain_pty(master_fd: int, *, timeout: float = 10.0, buf: str = "") -> str:
+    """Read remaining output from a POSIX PTY master fd until EOF or *timeout*."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([master_fd], [], [], min(0.2, remaining))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk.decode("utf-8", errors="replace")
+    return buf
+
+
+def _spawn_wizard_in_pty(
+    script_path: Path,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+) -> tuple[subprocess.Popen[bytes], int]:
+    """Spawn a wizard Bash script attached to a fresh POSIX PTY."""
+    import pty
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            ["bash", str(script_path)],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            cwd=cwd,
+            close_fds=True,
+        )
+    except Exception:
+        os.close(master_fd)
+        raise
+    finally:
+        os.close(slave_fd)
+    return proc, master_fd
+
+
+def _cleanup_pty_proc(proc: subprocess.Popen[bytes], master_fd: int) -> None:
+    """Terminate a PTY subprocess if still alive and close its master fd."""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+
+def _make_executable_shim(bin_dir: Path, name: str, script_body: str) -> Path:
+    """Write an executable POSIX shell shim script into *bin_dir*."""
+    shim = bin_dir / name
+    shim.write_text(script_body, encoding="utf-8")
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return shim
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+@pytest.mark.parametrize("script_name", WIZARD_SCRIPTS)
+def test_setup_wizards_clear_handles_unset_term_in_pty(
+    tmp_path: Path,
+    script_name: str,
+) -> None:
+    """All four wizards reach the banner prompt in a PTY when TERM is unset."""
+    wizard_path = _get_repo_root() / "scripts" / "wizards" / script_name
+    env = dict(os.environ)
+    env.pop("TERM", None)
+    env.pop("IMEDNET_NON_INTERACTIVE", None)
+    env["ENV_FILE"] = str(tmp_path / ".env")
+
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _read_pty_until(master_fd, "Ready to start?", timeout=15.0)
+        assert "tput:" not in output
+        assert proc.poll() is None
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+def test_setup_wizard_stage1_uv_absent_and_windows_env_unset_in_pty(tmp_path: Path) -> None:
+    """Stage 1 completes cleanly in a PTY when uv is absent and APPDATA/USER/TERM are unset."""
+    wizard_path = _get_setup_wizard_path()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+
+    base_path_parts = [str(fake_bin)]
+    for sys_dir in ("/usr/bin", "/bin"):
+        if Path(sys_dir).is_dir() and not (Path(sys_dir) / "uv").exists():
+            base_path_parts.append(sys_dir)
+    test_path = os.pathsep.join(base_path_parts)
+    if shutil.which("uv", path=test_path) is not None:
+        pytest.skip("uv is installed in /usr/bin or /bin on this runner")
+
+    empty_home = tmp_path / "home"
+    empty_home.mkdir()
+
+    env = {
+        "PATH": test_path,
+        "HOME": str(empty_home),
+        "ENV_FILE": str(tmp_path / ".env"),
+    }
+
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _read_pty_until(master_fd, "Ready to start?", timeout=15.0)
+        os.write(master_fd, b"\n")
+        output = _read_pty_until(master_fd, "Install uv now via pip?", timeout=15.0, buf=output)
+        os.write(master_fd, b"n\n")
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to proceed to encoding configuration...",
+            timeout=15.0,
+            buf=output,
+        )
+        assert "unbound variable" not in output
+        assert "tput:" not in output
+        assert proc.poll() is None
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+def test_setup_wizard_offline_simulation_flow_stages_1_to_6_in_pty(tmp_path: Path) -> None:
+    """Completing Stages 1-6 in Offline Simulation Mode writes expected .env and Stage 6 output."""
+    wizard_path = _get_setup_wizard_path()
+    env_file = tmp_path / ".env"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+    _make_executable_shim(
+        fake_bin,
+        "uv",
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "uv 0.0.0-test"
+  exit 0
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "python" ]]; then
+  shift 2
+  exec "{sys.executable}" "$@"
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "imednet" ]]; then
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    env = dict(os.environ)
+    env.pop("IMEDNET_NON_INTERACTIVE", None)
+    env.pop("IMEDNET_BASE_URL", None)
+    env.pop("IMEDNET_API_KEY", None)
+    env.pop("IMEDNET_SECURITY_KEY", None)
+    env.pop("IMEDNET_OIDC_TOKEN", None)
+    env.pop("IMEDNET_STUDY_KEY", None)
+    env.pop("IMEDNET_SIMULATION_MODE", None)
+    env["TERM"] = "xterm-256color"
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+    env["ENV_FILE"] = str(env_file)
+
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _read_pty_until(master_fd, "Ready to start?", timeout=15.0)
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to proceed to encoding configuration...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to proceed to workspace dependency sync...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Run 'uv sync --locked --all-packages --all-extras' now?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to proceed to EDC credentials configuration...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Select authentication mode [1/2/3, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"3\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter default IMEDNET_STUDY_KEY [press Enter for DEMO-STUDY]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Allow write/mutation operations during tests (IMEDNET_ALLOW_MUTATION=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enable strict schema validation (IMEDNET_STRICT_MODE=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to finish setup...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _drain_pty(master_fd, timeout=10.0, buf=output)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+    env_contents = env_file.read_text(encoding="utf-8")
+    assert "IMEDNET_SIMULATION_MODE=true" in env_contents
+    assert "IMEDNET_STUDY_KEY=DEMO-STUDY" in env_contents
+    assert "IMEDNET_BASE_URL=https://edc.prod.imednetapi.com" not in env_contents
+    assert "IMEDNET_BASE_URL=" not in env_contents
+
+    assert "EDC portal" not in output
+    assert "DEMO-STUDY" in output
+    assert "offline simulation" in output
+    assert "Simulation: True" in output
+    assert "hatch run verify" in output
+    assert "hatch run docs" in output
+    assert "hatch run lint:audit" in output
+    assert "uv run --with pip-audit pip-audit -s osv" not in output

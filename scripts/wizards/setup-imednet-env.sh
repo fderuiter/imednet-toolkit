@@ -32,7 +32,10 @@ SKIPPED=()        # things we couldn't do (e.g. gh missing)
 # output isn't a terminal, so piped logs stay readable.
 _clear() {
   [[ -t 1 ]] || return 0
-  if command -v tput >/dev/null 2>&1; then tput clear; else printf '\033[2J\033[3J\033[H'; fi
+  if [[ -n "${TERM:-}" ]] && command -v tput >/dev/null 2>&1 && tput clear 2>/dev/null; then
+    return 0
+  fi
+  printf '\033[2J\033[3J\033[H'
 }
 
 # banner "Title" shows the opening frame: what this wizard does.
@@ -288,34 +291,49 @@ else
 fi
 
 # 2. Check uv and locate if not in PATH
+_find_uv() {
+  local candidates=() pattern match
+  if [[ -n "${HOME:-}" ]]; then
+    candidates+=(
+      "${HOME}/.local/bin/uv"
+      "${HOME}/.cargo/bin/uv"
+      "${HOME}/.cargo/bin/uv.exe"
+      "${HOME}/AppData/Roaming/Python/Python*/Scripts/uv.exe"
+    )
+  fi
+  if [[ -n "${APPDATA:-}" ]]; then
+    candidates+=("${APPDATA}/Python/Python*/Scripts/uv.exe")
+  fi
+  if [[ -n "${USER:-}" ]]; then
+    candidates+=("/c/Users/${USER}/AppData/Roaming/Python/Python*/Scripts/uv.exe")
+  fi
+  candidates+=(
+    "/opt/homebrew/bin/uv"
+    "/c/Python*/Scripts/uv.exe"
+  )
+
+  for pattern in "${candidates[@]}"; do
+    if compgen -G "$pattern" >/dev/null 2>&1; then
+      while IFS= read -r match; do
+        if [[ -x "$match" || -f "$match" ]]; then
+          printf '%s\n' "$match"
+          return 0
+        fi
+      done < <(compgen -G "$pattern")
+    fi
+  done
+  return 1
+}
+
 if ! command -v uv >/dev/null 2>&1; then
   warn "'uv' is not currently in your system PATH."
   say "Searching common install locations..."
 
-  FOUND_UV=""
-  # Common Windows locations (Git Bash / MSYS2 syntax and Windows syntax)
-  for candidate in \
-    "$APPDATA/Python/Python"*/Scripts/uv.exe \
-    "$HOME/AppData/Roaming/Python/Python"*/Scripts/uv.exe \
-    "$HOME/.cargo/bin/uv.exe" \
-    "$HOME/.cargo/bin/uv" \
-    "$HOME/.local/bin/uv" \
-    "/c/Python"*/Scripts/uv.exe \
-    "/c/Users/$USER/AppData/Roaming/Python/Python"*/Scripts/uv.exe \
-    "/opt/homebrew/bin/uv"; do
-    if compgen -G "$candidate" >/dev/null 2>&1; then
-      for match in $candidate; do
-        if [[ -x "$match" || -f "$match" ]]; then
-          FOUND_UV="$match"
-          break 2
-        fi
-      done
-    fi
-  done
+  FOUND_UV=$(_find_uv || true)
 
   if [[ -n "$FOUND_UV" ]]; then
     UV_DIR=$(dirname "$FOUND_UV")
-    export PATH="$UV_DIR:$PATH"
+    export PATH="$UV_DIR:${PATH:-}"
     say "✓ Discovered uv at: $FOUND_UV"
     say "  Temporarily added $UV_DIR to PATH for this session."
     note "To add permanently on Windows: setx PATH \"%PATH%;$UV_DIR\""
@@ -324,17 +342,13 @@ if ! command -v uv >/dev/null 2>&1; then
     say "uv could not be found automatically."
     if confirm "Install uv now via pip?"; then
       "$PYTHON_BIN" -m pip install --user uv || warn "Failed to install uv via pip."
-      # Try finding again
-      for candidate in "$APPDATA/Python/Python"*/Scripts/uv.exe "$HOME/AppData/Roaming/Python/Python"*/Scripts/uv.exe; do
-        if compgen -G "$candidate" >/dev/null 2>&1; then
-          for match in $candidate; do
-            UV_DIR=$(dirname "$match")
-            export PATH="$UV_DIR:$PATH"
-            say "✓ Installed and added uv to PATH: $match"
-            break 2
-          done
-        fi
-      done
+      # Try finding again across POSIX and Windows install locations
+      FOUND_UV=$(_find_uv || true)
+      if [[ -n "$FOUND_UV" ]]; then
+        UV_DIR=$(dirname "$FOUND_UV")
+        export PATH="$UV_DIR:${PATH:-}"
+        say "✓ Installed and added uv to PATH: $FOUND_UV"
+      fi
     else
       note "Install uv manually: https://docs.astral.sh/uv/getting-started/installation/"
     fi
@@ -390,14 +404,6 @@ pause "Press Enter to proceed to EDC credentials configuration..."
 
 # ── Stage 4: EDC Endpoint & Authentication ────────────────────────────────
 stage "iMedNet EDC Endpoint & Authentication"
-say "Specify the base API URL for your iMedNet EDC instance."
-say "Default is production: https://edc.prod.imednetapi.com"
-ask IMEDNET_BASE_URL "Enter IMEDNET_BASE_URL [press Enter for default]:"
-if [[ -z "$IMEDNET_BASE_URL" ]]; then
-  IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
-fi
-write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
-
 say "Choose how you want to authenticate:"
 say "  1) API Key & Security Key (default)"
 say "  2) OIDC Bearer Token (IMEDNET_OIDC_TOKEN)"
@@ -405,12 +411,25 @@ say "  3) Offline Simulation Mode (IMEDNET_SIMULATION_MODE=true)"
 ask IMEDNET_AUTH_MODE "Select authentication mode [1/2/3, default 1]:"
 IMEDNET_AUTH_MODE="${IMEDNET_AUTH_MODE:-1}"
 
+_prompt_base_url() {
+  say "Specify the base API URL for your iMedNet EDC instance."
+  say "Default is production: https://edc.prod.imednetapi.com"
+  ask IMEDNET_BASE_URL "Enter IMEDNET_BASE_URL [press Enter for default]:"
+  if [[ -z "$IMEDNET_BASE_URL" ]]; then
+    IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
+  fi
+  write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+}
+
+SIMULATION_MODE="false"
 case "$IMEDNET_AUTH_MODE" in
   3|[Ss][Ii][Mm]|[Ss][Ii][Mm][Uu][Ll][Aa][Tt][Ii][Oo][Nn])
-    say "Configuring offline simulation mode (no live API credentials required)."
+    SIMULATION_MODE="true"
+    say "Configuring offline simulation mode (no live API URL or credentials required)."
     write_env IMEDNET_SIMULATION_MODE "true"
     ;;
   2|[Oo][Ii][Dd][Cc])
+    _prompt_base_url
     write_env IMEDNET_SIMULATION_MODE "false"
     say "Provide your OIDC bearer token for iMedNet API authentication."
     note "Per repository rules, tokens are entered masked and stored only in git-ignored .env."
@@ -424,6 +443,7 @@ case "$IMEDNET_AUTH_MODE" in
     fi
     ;;
   *)
+    _prompt_base_url
     write_env IMEDNET_SIMULATION_MODE "false"
     delete_env IMEDNET_OIDC_TOKEN
     say "Retrieve your API credentials from your iMedNet EDC account."
@@ -447,13 +467,23 @@ esac
 
 # ── Stage 5: Study Configuration & Safety Guardrails ──────────────────────
 stage "Study Configuration & Safety Guardrails"
-say "Configure a default study key for local queries, CLI operations, and opt-in live tests."
-step "In the EDC portal, look at the Study list for your trial identifier."
-ask IMEDNET_STUDY_KEY "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):"
-if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
+if [[ "$SIMULATION_MODE" == "true" ]]; then
+  say "Configure a default study key for offline simulation queries and CLI operations."
+  note "Offline Simulation Mode includes the built-in DEMO-STUDY fixture (Demo Oncology Trial)."
+  ask IMEDNET_STUDY_KEY "Enter default IMEDNET_STUDY_KEY [press Enter for DEMO-STUDY]:"
+  if [[ -z "$IMEDNET_STUDY_KEY" ]]; then
+    IMEDNET_STUDY_KEY="DEMO-STUDY"
+  fi
   write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
 else
-  say "No static study key set; SDK and scripts will discover study keys dynamically."
+  say "Configure a default study key for local queries, CLI operations, and opt-in live tests."
+  step "In the EDC portal, look at the Study list for your trial identifier."
+  ask IMEDNET_STUDY_KEY "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):"
+  if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
+    write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
+  else
+    say "No static study key set; SDK and scripts will discover study keys dynamically."
+  fi
 fi
 
 say "Configure runtime safety guardrails:"
@@ -476,19 +506,20 @@ if [[ -f "$ENV_FILE" ]]; then
   load_env_file "$ENV_FILE"
 fi
 
+_SDK_SELFTEST="from imednet.config import load_config; cfg = load_config(); mode = 'offline simulation' if cfg.simulation_mode else f'live ({cfg.base_url})'; study = cfg.default_study_key or 'dynamic'; print(f'  ✓ Config loaded successfully. Mode: {mode} | Simulation: {cfg.simulation_mode} | Default study: {study}')"
 if command -v uv >/dev/null 2>&1; then
-  uv run python -c "from imednet.config import load_config; cfg = load_config(); print('  ✓ Config loaded successfully. Base URL:', cfg.base_url)" || warn "Could not verify SDK config via uv. Check your credentials in $ENV_FILE or run 'uv sync --locked --all-packages --all-extras'."
+  uv run python -c "$_SDK_SELFTEST" || warn "Could not verify SDK config via uv. Check your credentials in $ENV_FILE or run 'uv sync --locked --all-packages --all-extras'."
   uv run imednet --help >/dev/null 2>&1 && say "  ✓ imednet CLI is installed and accessible." || true
-elif command -v python >/dev/null 2>&1; then
-  python -c "from imednet.config import load_config; cfg = load_config(); print('  ✓ Config loaded successfully. Base URL:', cfg.base_url)" || warn "Could not verify SDK config. Check your credentials in $ENV_FILE or ensure your virtual environment is activated."
+elif [[ -n "${PYTHON_BIN:-}" ]] && command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  "$PYTHON_BIN" -c "$_SDK_SELFTEST" || warn "Could not verify SDK config. Check your credentials in $ENV_FILE or ensure your virtual environment is activated."
 fi
 
 say ""
 say "Common Developer Commands Cheatsheet:"
-say "  • Run full CI quality gate:   uv run ruff check . && uv run ruff format --check . && uv run mypy packages examples tests/typing/endpoint_contracts.py"
+say "  • Run full verification gate: hatch run verify"
 say "  • Run test suite:             uv run pytest -q"
-say "  • Build documentation:        uv run python scripts/build_docs.py"
-say "  • Run security audit:         uv run --with pip-audit pip-audit -s osv"
+say "  • Build documentation:        hatch run docs"
+say "  • Run security audit:         hatch run lint:audit"
 say "  • Launch CLI:                 uv run imednet --help"
 pause "Press Enter to finish setup..."
 
