@@ -52,6 +52,8 @@ jobs:
       contents: read
     outputs:
       packages: ${{ steps.determine-packages.outputs.packages }}
+      companion_packages: ${{ steps.determine-packages.outputs.companion_packages }}
+      core_in_packages: ${{ steps.determine-packages.outputs.core_in_packages }}
       test_packages: ${{ steps.determine-packages.outputs.test_packages }}
       core_in_test_packages: ${{ steps.determine-packages.outputs.core_in_test_packages }}
       plugin_test_packages: ${{ steps.determine-packages.outputs.plugin_test_packages }}
@@ -82,15 +84,21 @@ jobs:
               --dispatch-packages="${DISPATCH_PACKAGES:-}")
           fi
 
+          COMPANION_PACKAGES=$(echo "$PACKAGES" | jq -c '[.[] | select(. != "core")]')
+          CORE_IN_PACKAGES=$(echo "$PACKAGES" | jq -r 'any(. == "core")')
           TEST_PACKAGES=$(python3 scripts/ci_plan.py --release-test-packages "$PACKAGES")
           CORE_IN_TEST_PACKAGES=$(echo "$TEST_PACKAGES" | jq -r 'any(. == "core")')
           PLUGIN_TEST_PACKAGES=$(echo "$TEST_PACKAGES" | jq -c '[.[] | select(. != "core")]')
 
           echo "Release packages: $PACKAGES"
+          echo "Companion release packages: $COMPANION_PACKAGES"
+          echo "Core in release packages: $CORE_IN_PACKAGES"
           echo "Test packages: $TEST_PACKAGES"
           echo "Core in test packages: $CORE_IN_TEST_PACKAGES"
           echo "Plugin test packages: $PLUGIN_TEST_PACKAGES"
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "companion_packages=$COMPANION_PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "core_in_packages=$CORE_IN_PACKAGES" >> "$GITHUB_OUTPUT"
           echo "test_packages=$TEST_PACKAGES" >> "$GITHUB_OUTPUT"
           echo "core_in_test_packages=$CORE_IN_TEST_PACKAGES" >> "$GITHUB_OUTPUT"
           echo "plugin_test_packages=$PLUGIN_TEST_PACKAGES" >> "$GITHUB_OUTPUT"
@@ -731,12 +739,12 @@ jobs:
           fi
 
   # ------------------------------------------------------------------
-  # JOB 4: PUBLISH TO PYPI
+  # JOB 4A: PUBLISH COMPANION PACKAGES TO PYPI (BEFORE CORE)
   # ------------------------------------------------------------------
-  publish:
+  publish-companions:
     name: Publish ${{ matrix.package }} to PyPI
     needs: [plan, build, verify]
-    if: needs.plan.outputs.packages != '[]'
+    if: needs.plan.outputs.companion_packages != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: pypi
@@ -747,7 +755,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.plan.outputs.packages) }}
+        package: ${{ fromJSON(needs.plan.outputs.companion_packages) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -773,68 +781,7 @@ jobs:
         id: pypi-check
         env:
           PACKAGE: ${{ matrix.package }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-          import tomllib
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-          from pathlib import Path
-
-          pkg = os.environ["PACKAGE"]
-          pyproject = Path("packages", pkg, "pyproject.toml")
-          if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", pkg) or not pyproject.is_file():
-              print(f"Unexpected release package: {pkg}", file=sys.stderr)
-              sys.exit(1)
-
-          data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-          name = data["project"]["name"]
-          version = data["project"]["version"]
-
-          base_url = os.environ.get("PYPI_BASE_URL", "https://pypi.org").rstrip("/")
-          url = (
-              f"{base_url}/pypi/"
-              f"{urllib.parse.quote(name, safe='')}/"
-              f"{urllib.parse.quote(version, safe='')}/json"
-          )
-          req = urllib.request.Request(
-              url,
-              headers={"Accept": "application/json", "User-Agent": "imednet-toolkit-release"},
-          )
-          try:
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  status = resp.status
-          except urllib.error.HTTPError as exc:
-              status = exc.code
-          except urllib.error.URLError as exc:
-              print(f"Failed to query PyPI metadata at {url}: {exc}", file=sys.stderr)
-              sys.exit(1)
-
-          if status == 200:
-              already_published = "true"
-              print(
-                  f"{name}=={version} is already published on PyPI ({url}); "
-                  "skipping attestation and upload."
-              )
-          elif status == 404:
-              already_published = "false"
-              print(
-                  f"{name}=={version} is not yet published on PyPI ({url}); "
-                  "proceeding with publish."
-              )
-          else:
-              print(
-                  f"Unexpected HTTP status {status} from PyPI metadata endpoint {url}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
-              fh.write(f"already_published={already_published}\n")
-          PY
+        run: python3 scripts/pypi_release_preflight.py --check-state
 
       - name: Attest Build Provenance
         if: steps.pypi-check.outputs.already_published != 'true'
@@ -843,10 +790,33 @@ jobs:
           subject-path: 'dist/*'
 
       - name: Publish to PyPI
+        id: pypi-publish
         if: steps.pypi-check.outputs.already_published != 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
+
+      - name: Diagnose First-Time OIDC Publish Failure
+        if: >-
+          failure() &&
+          steps.pypi-publish.outcome == 'failure' &&
+          steps.pypi-check.outputs.project_exists == 'false'
+        env:
+          PYPI_PROJECT_NAME: ${{ steps.pypi-check.outputs.package_name }}
+        run: |
+          {
+            echo "ERROR: First-time OIDC publish failed for new PyPI project '${PYPI_PROJECT_NAME}'."
+            echo "PyPI rejects new project creation from GitHub Actions OIDC unless a Pending Trusted Publisher is registered first."
+            echo ""
+            echo "Register a Pending Trusted Publisher at https://pypi.org/manage/account/publishing/ with:"
+            echo "  - PyPI Project Name: ${PYPI_PROJECT_NAME}"
+            echo "  - Owner: fderuiter"
+            echo "  - Repository name: imednet-toolkit"
+            echo "  - Workflow name: release.yml"
+            echo "  - Environment name: pypi"
+            echo ""
+            echo "Run 'bash scripts/wizards/setup-pypi-oidc.sh' for interactive guidance, then re-run this workflow via workflow_dispatch on main."
+          } >&2
 
       - name: Upload Checksum Artifact
         if: steps.pypi-check.outputs.already_published != 'true'
@@ -858,17 +828,118 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
+  # JOB 4B: PUBLISH CORE TO PYPI (AFTER COMPANIONS)
+  # ------------------------------------------------------------------
+  publish-core:
+    name: Publish core to PyPI
+    needs: [plan, build, verify, publish-companions]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.plan.outputs.core_in_packages == 'true' &&
+      (needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      id-token: write # Mandatory for trusted publishing
+      attestations: write # Required to sign SLSA build provenance attestations
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Download Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-core
+          path: raw-dist
+
+      - name: Verify SHA-256 Checksum Manifest and Stage Distributions
+        run: |
+          (cd raw-dist && sha256sum --check --strict SHA256SUMS)
+          mkdir -p dist checksums
+          cp raw-dist/*.whl raw-dist/*.tar.gz dist/
+          cp raw-dist/SHA256SUMS checksums/SHA256SUMS
+          cat checksums/SHA256SUMS
+
+      - name: Check PyPI Publication State
+        id: pypi-check
+        env:
+          PACKAGE: core
+        run: python3 scripts/pypi_release_preflight.py --check-state
+
+      - name: Verify Core Companion Dependencies on PyPI
+        if: steps.pypi-check.outputs.already_published != 'true'
+        run: python3 scripts/pypi_release_preflight.py --verify-core-companions
+
+      - name: Attest Build Provenance
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+
+      - name: Publish to PyPI
+        id: pypi-publish
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+      - name: Diagnose First-Time OIDC Publish Failure
+        if: >-
+          failure() &&
+          steps.pypi-publish.outcome == 'failure' &&
+          steps.pypi-check.outputs.project_exists == 'false'
+        env:
+          PYPI_PROJECT_NAME: ${{ steps.pypi-check.outputs.package_name }}
+        run: |
+          {
+            echo "ERROR: First-time OIDC publish failed for new PyPI project '${PYPI_PROJECT_NAME}'."
+            echo "PyPI rejects new project creation from GitHub Actions OIDC unless a Pending Trusted Publisher is registered first."
+            echo ""
+            echo "Register a Pending Trusted Publisher at https://pypi.org/manage/account/publishing/ with:"
+            echo "  - PyPI Project Name: ${PYPI_PROJECT_NAME}"
+            echo "  - Owner: fderuiter"
+            echo "  - Repository name: imednet-toolkit"
+            echo "  - Workflow name: release.yml"
+            echo "  - Environment name: pypi"
+            echo ""
+            echo "Run 'bash scripts/wizards/setup-pypi-oidc.sh' for interactive guidance, then re-run this workflow via workflow_dispatch on main."
+          } >&2
+
+      - name: Upload Checksum Artifact
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums-core
+          path: checksums/SHA256SUMS
+          retention-days: 90
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
   # JOB 5: ATTACH CHECKSUM MANIFESTS TO GITHUB RELEASES
   # ------------------------------------------------------------------
   release-assets:
     name: Attach Checksums to GitHub Releases
-    needs: [plan, publish]
+    needs: [plan, publish-companions, publish-core]
     if: >-
       always() &&
       !cancelled() &&
       needs.plan.result == 'success' &&
       needs.plan.outputs.packages != '[]' &&
-      (needs.publish.result == 'success' || needs.publish.result == 'failure')
+      (
+        needs.publish-companions.result == 'success' ||
+        needs.publish-companions.result == 'failure' ||
+        needs.publish-core.result == 'success' ||
+        needs.publish-core.result == 'failure'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -954,9 +1025,9 @@ jobs:
           fi
 
       - name: Report Partial Publish Failure
-        if: needs.publish.result == 'failure'
+        if: needs.publish-companions.result == 'failure' || needs.publish-core.result == 'failure'
         run: |
-          echo "One or more publish matrix jobs failed; available SHA256SUMS assets were attached above." >&2
+          echo "One or more publish jobs failed; available SHA256SUMS assets were attached above." >&2
           exit 1
 
   # ------------------------------------------------------------------
@@ -964,8 +1035,15 @@ jobs:
   # ------------------------------------------------------------------
   verify-pypi-parity:
     name: Verify PyPI Parity & Quick Start
-    needs: [plan, publish]
-    if: needs.plan.outputs.packages != '[]'
+    needs: [plan, publish-companions, publish-core]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.packages != '[]' &&
+      (needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped') &&
+      (needs.publish-core.result == 'success' || needs.publish-core.result == 'skipped') &&
+      (needs.publish-companions.result == 'success' || needs.publish-core.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

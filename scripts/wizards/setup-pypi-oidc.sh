@@ -194,6 +194,49 @@ finish() {
 # ──────────────────────────────────────────────────────────────────────────
 
 TOTAL_STAGES=7
+PYPI_BASE_URL="${PYPI_BASE_URL:-https://pypi.org}"
+
+# check_pypi_project_status PKG queries /pypi/<name>/json and reports whether
+# the project already exists on PyPI or requires a Pending Trusted Publisher.
+check_pypi_project_status() {
+  local pkg="$1"
+  local url="${PYPI_BASE_URL%/}/pypi/${pkg}/json"
+  local code=""
+  if command -v curl >/dev/null 2>&1; then
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$url" 2>/dev/null || echo "000")
+  elif command -v python3 >/dev/null 2>&1; then
+    code=$(python3 - "$url" <<'PY' 2>/dev/null || echo "000"
+import sys
+import urllib.error
+import urllib.request
+
+req = urllib.request.Request(
+    sys.argv[1],
+    headers={"Accept": "application/json", "User-Agent": "imednet-toolkit-oidc-wizard"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        print(resp.status)
+except urllib.error.HTTPError as exc:
+    print(exc.code)
+except Exception:
+    print("000")
+PY
+    )
+  else
+    code="000"
+  fi
+
+  if [[ "$code" == "200" ]]; then
+    say "Live PyPI status: '${pkg}' already exists on PyPI (HTTP 200)."
+    note "Manage its Trusted Publisher under project Settings -> Publishing, or review https://pypi.org/manage/account/publishing/."
+  elif [[ "$code" == "404" ]]; then
+    warn "Live PyPI status: '${pkg}' is NOT YET PUBLISHED on PyPI (HTTP 404)."
+    warn "Action required: Register a Pending Trusted Publisher at https://pypi.org/manage/account/publishing/ before running release.yml."
+  else
+    warn "Live PyPI status: Could not verify '${pkg}' at ${url} (HTTP ${code}); check https://pypi.org/manage/account/publishing/ manually."
+  fi
+}
 
 banner "PyPI Trusted Publishing Setup (5 packages)"
 
@@ -210,6 +253,7 @@ pause "Press Enter once the 'pypi' environment is configured in GitHub..."
 # ── Stage 2: Package 1 - imednet ──────────────────────────────────────────
 stage "PyPI Publisher: imednet (Core SDK)"
 say "Register Trusted Publisher for 'imednet' (packages/core)."
+check_pypi_project_status "imednet"
 open_url "https://pypi.org/manage/account/publishing/"
 step "On the PyPI Publishing page, fill in the GitHub Publisher fields:"
 step "  • PyPI Project Name:  imednet"
@@ -223,8 +267,9 @@ pause "Press Enter once 'imednet' publisher is added on PyPI..."
 # ── Stage 3: Package 2 - imednet-workflows ────────────────────────────────
 stage "PyPI Publisher: imednet-workflows"
 say "Register Trusted Publisher for 'imednet-workflows' (packages/plugins-workflows)."
+check_pypi_project_status "imednet-workflows"
 open_url "https://pypi.org/manage/account/publishing/"
-step "On the PyPI Publishing page, enter:"
+step "On the PyPI Publishing page (Add a new pending publisher), enter:"
 step "  • PyPI Project Name:  imednet-workflows"
 step "  • Owner:              fderuiter"
 step "  • Repository name:    imednet-toolkit"
@@ -236,8 +281,9 @@ pause "Press Enter once 'imednet-workflows' publisher is added on PyPI..."
 # ── Stage 4: Package 3 - apache-airflow-providers-imednet ─────────────────
 stage "PyPI Publisher: apache-airflow-providers-imednet"
 say "Register Trusted Publisher for 'apache-airflow-providers-imednet' (packages/providers-airflow)."
+check_pypi_project_status "apache-airflow-providers-imednet"
 open_url "https://pypi.org/manage/account/publishing/"
-step "On the PyPI Publishing page, enter:"
+step "On the PyPI Publishing page (Add a new pending publisher), enter:"
 step "  • PyPI Project Name:  apache-airflow-providers-imednet"
 step "  • Owner:              fderuiter"
 step "  • Repository name:    imednet-toolkit"
@@ -249,8 +295,9 @@ pause "Press Enter once 'apache-airflow-providers-imednet' publisher is added on
 # ── Stage 5: Package 4 - imednet-plugins-sinks ────────────────────────────
 stage "PyPI Publisher: imednet-plugins-sinks"
 say "Register Trusted Publisher for 'imednet-plugins-sinks' (packages/plugins-sinks)."
+check_pypi_project_status "imednet-plugins-sinks"
 open_url "https://pypi.org/manage/account/publishing/"
-step "On the PyPI Publishing page, enter:"
+step "On the PyPI Publishing page (Add a new pending publisher), enter:"
 step "  • PyPI Project Name:  imednet-plugins-sinks"
 step "  • Owner:              fderuiter"
 step "  • Repository name:    imednet-toolkit"
@@ -262,8 +309,9 @@ pause "Press Enter once 'imednet-plugins-sinks' publisher is added on PyPI..."
 # ── Stage 6: Package 5 - imednet-tui ─────────────────────────────────────
 stage "PyPI Publisher: imednet-tui"
 say "Register Trusted Publisher for 'imednet-tui' (packages/plugins-tui)."
+check_pypi_project_status "imednet-tui"
 open_url "https://pypi.org/manage/account/publishing/"
-step "On the PyPI Publishing page, enter:"
+step "On the PyPI Publishing page (Add a new pending publisher), enter:"
 step "  • PyPI Project Name:  imednet-tui"
 step "  • Owner:              fderuiter"
 step "  • Repository name:    imednet-toolkit"
@@ -272,19 +320,14 @@ step "  • Environment name:   pypi"
 step "Click 'Add'."
 pause "Press Enter once 'imednet-tui' publisher is added on PyPI..."
 
-# ── Stage 7: Optional Fallback Token ──────────────────────────────────────
-stage "PyPI Fallback: API Token (Optional)"
-say "PyPI Trusted Publishing eliminates the need for long-lived tokens in CI."
-say "However, if you want an emergency fallback token (PYPI_API_TOKEN secret):"
-if confirm "Do you want to configure an emergency fallback PYPI_API_TOKEN GitHub secret?"; then
-  open_url "https://pypi.org/manage/account/token/"
-  step "Create an API token on PyPI with upload permissions across your projects."
-  ask_secret PYPI_API_TOKEN "Paste the PyPI API token (starts with pypi-):"
-  if [[ -n "$PYPI_API_TOKEN" ]]; then
-    set_secret PYPI_API_TOKEN "$PYPI_API_TOKEN"
-  fi
-else
-  say "Skipping fallback API token. Pure OIDC Trusted Publishing will be used."
-fi
+# ── Stage 7: Pure OIDC Policy & Release Trigger ───────────────────────────
+stage "Verify Pure OIDC Policy & Trigger Release"
+say "This repository enforces pure OIDC Trusted Publishing with zero long-lived PyPI API tokens."
+say ".github/workflows/release.yml does not read PYPI_API_TOKEN; do not create or store long-lived PyPI tokens."
+step "Confirm every unpublished package above has a Pending Trusted Publisher at https://pypi.org/manage/account/publishing/."
+step "Trigger the Release workflow on 'main' via GitHub Actions -> Release -> Run workflow (workflow_dispatch)."
+step "Companion packages publish first; already-published versions (such as imednet) skip cleanly."
+open_url "https://github.com/fderuiter/imednet-toolkit/actions/workflows/release.yml"
+pause "Press Enter once you are ready to finish..."
 
 finish

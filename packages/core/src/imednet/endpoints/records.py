@@ -113,7 +113,11 @@ class RecordsOperationDef:
         bound_records_data = require_bound_argument(
             records_data, name="records_data", method="create"
         )
-        resolved_study_key = resolve_study_key(study_key, requires_study_key=True)
+        resolved_study_key = resolve_study_key(
+            study_key,
+            requires_study_key=True,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
         self._validate_study_key(resolved_study_key)  # type: ignore
         sim_kw = (
             extract_sequence_keywords(bound_records_data) or get_simulated_record_keywords_context()
@@ -303,6 +307,7 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
                 requires_study_key=self.requires_study_key,
                 allow_missing=True,
                 validate=False,
+                default_study_key=getattr(self, "_default_study_key", None),
             )
             records = list(self.list(study_key=study_key, **filters))
             return records_to_dataframe(
@@ -480,6 +485,7 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
                 requires_study_key=self.requires_study_key,
                 allow_missing=True,
                 validate=False,
+                default_study_key=getattr(self, "_default_study_key", None),
             )
             records = [record async for record in self.list(study_key=study_key, **filters)]
             return records_to_dataframe(

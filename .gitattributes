@@ -1,7 +1,7 @@
 # Normalize line endings across platforms to prevent spurious EOL merge conflicts.
 * text=auto eol=lf
 
-# Generated lockfiles, security baselines, release changelogs, model stubs, and docs indexes.
+# Generated lockfiles, security baselines, release changelogs, model stubs, and docs indices.
 uv.lock linguist-generated=true
 .secrets.baseline linguist-generated=true
 packages/*/CHANGELOG.md linguist-generated=true

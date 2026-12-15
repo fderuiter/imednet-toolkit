@@ -9,8 +9,8 @@ from contextlib import contextmanager
 from typing import Any, Literal, overload
 from unittest.mock import NonCallableMock
 
-from imednet.errors.validation import ConfigurationError, PathTraversalValidationError
-from imednet.utils.security import validate_partition_key
+from imednet.errors.validation import ConfigurationError
+from imednet.utils.security import validate_profile_name
 from imednet.utils.url import sanitize_base_url, validate_path_segment
 from imednet.utils.validators import parse_bool
 
@@ -83,16 +83,7 @@ def security_key_context(security_key: str | None) -> Iterator[None]:
 
 def _validate_profile_value(profile: str | None) -> str | None:
     """Validate an optional profile identifier against empty values and path traversal."""
-    if profile is None:
-        return None
-    if not isinstance(profile, str) or not profile.strip():
-        raise ValueError("Profile name must be a non-empty string.")
-    if profile in {".", ".."}:
-        raise PathTraversalValidationError(
-            f"Partition key must not contain relative directory references: {profile!r}"
-        )
-    validate_partition_key(profile)
-    return profile
+    return validate_profile_name(profile)
 
 
 def set_profile_context(profile: str | None) -> contextvars.Token[str | None]:
@@ -244,16 +235,40 @@ def extract_sdk_security_key(sdk: Any) -> str | None:
     return simulated_fallback
 
 
+def extract_sdk_profile(sdk: Any) -> str | None:
+    """Extract a validated profile name from an SDK or client instance, if present."""
+    if sdk is None:
+        return None
+    cfg = _safe_context_attr(sdk, "config")
+    candidates = (
+        _safe_context_attr(sdk, "profile"),
+        _safe_context_attr(cfg, "profile"),
+        _safe_context_attr(_safe_context_attr(sdk, "_client"), "profile"),
+        _safe_context_attr(_safe_context_attr(sdk, "client"), "profile"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return _validate_profile_value(candidate.strip())
+    wrapped_sync = _safe_context_attr(sdk, "_sync_sdk")
+    if wrapped_sync is not None and wrapped_sync is not sdk:
+        return extract_sdk_profile(wrapped_sync)
+    return None
+
+
 @contextmanager
 def sdk_governance_context(sdk: Any) -> Iterator[None]:
-    """Bind normalized ``base_url`` and ``security_key`` context from *sdk* for the block."""
+    """Bind normalized ``base_url``, ``security_key``, and ``profile`` context from *sdk*."""
     resolved_base = extract_sdk_base_url(sdk)
     resolved_sec = extract_sdk_security_key(sdk)
+    resolved_profile = extract_sdk_profile(sdk)
     token_base = set_base_url_context(resolved_base) if resolved_base is not None else None
     token_sec = set_security_key_context(resolved_sec) if resolved_sec is not None else None
+    token_profile = set_profile_context(resolved_profile) if resolved_profile is not None else None
     try:
         yield
     finally:
+        if token_profile is not None:
+            reset_profile_context(token_profile)
         if token_sec is not None:
             reset_security_key_context(token_sec)
         if token_base is not None:
@@ -362,6 +377,7 @@ def resolve_study_key(
     requires_study_key: Literal[True] = True,
     allow_missing: Literal[False] = False,
     validate: bool = True,
+    default_study_key: str | None = None,
 ) -> str: ...
 
 
@@ -372,6 +388,7 @@ def resolve_study_key(
     requires_study_key: bool = True,
     allow_missing: bool = False,
     validate: bool = True,
+    default_study_key: str | None = None,
 ) -> str | None: ...
 
 
@@ -381,21 +398,36 @@ def resolve_study_key(
     requires_study_key: bool = True,
     allow_missing: bool = False,
     validate: bool = True,
+    default_study_key: str | None = None,
 ) -> str | None:
-    """Resolve and validate a study key from an explicit argument or active study context.
+    """Resolve and validate a study key from explicit arg, active context, SDK default, or env.
 
-    When ``requires_study_key`` is ``True`` and ``study_key`` is ``None``, falls back to
-    :func:`get_study_context`. When ``requires_study_key`` is ``False``, ambient study
-    context is never consulted so study-independent endpoints remain exempt.
+    Precedence when ``requires_study_key`` is ``True``:
+    1. Explicit ``study_key`` argument
+    2. Active ``_active_study`` ContextVar (:func:`get_study_context`)
+    3. ``default_study_key`` (e.g. from SDK ``Config.default_study_key`` / profile)
+    4. ``IMEDNET_STUDY_KEY`` environment variable
+
+    When ``requires_study_key`` is ``False``, ambient study context, SDK defaults,
+    and environment variables are never consulted so study-independent endpoints remain exempt.
     """
     if requires_study_key:
-        candidate = get_study_context() if study_key is None else study_key
+        candidate: Any = study_key
+        if candidate is None:
+            candidate = get_study_context()
+        if candidate is None and isinstance(default_study_key, str) and default_study_key.strip():
+            candidate = default_study_key.strip()
+        if candidate is None:
+            env_study = os.getenv("IMEDNET_STUDY_KEY")
+            if isinstance(env_study, str) and env_study.strip():
+                candidate = env_study.strip()
         if candidate is None:
             if allow_missing:
                 return None
             raise ConfigurationError(
                 "No study key provided. You must either pass 'study_key' explicitly "
-                "to the endpoint method or set it using ImednetSDK.study_context(...)."
+                "to the endpoint method, set it using ImednetSDK.study_context(...), "
+                "configure default_study_key/profile, or set IMEDNET_STUDY_KEY."
             )
         if validate:
             validate_path_segment(candidate, name="study_key")

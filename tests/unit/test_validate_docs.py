@@ -39,6 +39,7 @@ from scripts.validate_docs import (
     check_examples_index_parity,
     check_governance_and_issue_templates,
     check_hatch_run_commands,
+    check_manifest_doc_bounds,
     check_no_autodoc_typehints_dependency,
     check_no_duplicate_suppression,
     check_package_docs,
@@ -1115,6 +1116,163 @@ def test_check_package_docs_enforces_wheel_metadata_and_absolute_links(tmp_path:
         '[project]\nname = "demo"\nreadme = "README.md"\n',
         encoding="utf-8",
     )
+    assert check_package_docs(tmp_path) is True
+
+
+def _write_manifest_bounds_fixture(
+    tmp_path: Path,
+    *,
+    core_version: str = "2.1.0",
+    requires_python: str = ">=3.12,<3.15",
+    ext_core_bound: str = ">=2.0.0,<3.0.0",
+    workflows_bound: str = ">=2.0.0,<3.0.0",
+    compat_core_line: str = "2.x",
+    compat_ext_bound: str = ">=2.0.0,<3.0.0",
+    compat_requires_python: str = ">=3.12,<3.15",
+    airflow_core_line: str = "2.x",
+    airflow_core_bound: str = ">=2.0.0,<3.0.0",
+    airflow_workflows_bound: str = ">=2.0.0,<3.0.0",
+    changelogs_line: str = "2.x",
+) -> None:
+    """Create a minimal workspace fixture for testing check_manifest_doc_bounds."""
+    classifiers = (
+        "classifiers = [\n"
+        '  "Programming Language :: Python :: 3.12",\n'
+        '  "Programming Language :: Python :: 3.13",\n'
+        '  "Programming Language :: Python :: 3.14",\n'
+        "]\n"
+    )
+    packages = {
+        "core": (
+            f'[project]\nname = "imednet"\nversion = "{core_version}"\n'
+            f'requires-python = "{requires_python}"\n'
+            'readme = "README.md"\nlicense = "MIT"\n'
+            f"{classifiers}"
+        ),
+        "plugins-workflows": (
+            f'[project]\nname = "imednet-workflows"\nversion = "{core_version}"\n'
+            f'requires-python = "{requires_python}"\n'
+            'readme = "README.md"\nlicense = "MIT"\n'
+            f"{classifiers}"
+            f'dependencies = ["imednet{ext_core_bound}"]\n'
+        ),
+        "plugins-sinks": (
+            '[project]\nname = "imednet-plugins-sinks"\nversion = "2.0.1"\n'
+            f'requires-python = "{requires_python}"\n'
+            'readme = "README.md"\nlicense = "MIT"\n'
+            f"{classifiers}"
+            f'dependencies = ["imednet{ext_core_bound}"]\n'
+        ),
+        "providers-airflow": (
+            f'[project]\nname = "apache-airflow-providers-imednet"\nversion = "{core_version}"\n'
+            f'requires-python = "{requires_python}"\n'
+            'readme = "README.md"\nlicense = "MIT"\n'
+            f"{classifiers}"
+            f'dependencies = ["imednet{ext_core_bound}", "imednet-workflows{workflows_bound}"]\n'
+        ),
+        "plugins-tui": (
+            '[project]\nname = "imednet-tui"\nversion = "1.1.1"\n'
+            f'requires-python = "{requires_python}"\n'
+            'readme = "README.md"\nlicense = "MIT"\n'
+            f"{classifiers}"
+            f'dependencies = ["imednet{ext_core_bound}"]\n'
+        ),
+    }
+
+    changelog_links: list[str] = []
+    changelogs_dir = tmp_path / "docs" / "reference" / "changelogs"
+    changelogs_dir.mkdir(parents=True, exist_ok=True)
+    for pkg_id, toml_content in packages.items():
+        pkg_dir = tmp_path / "packages" / pkg_id
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "pyproject.toml").write_text(toml_content, encoding="utf-8")
+        (pkg_dir / "README.md").write_text(f"# {pkg_id}\n", encoding="utf-8")
+        (pkg_dir / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+        (changelogs_dir / f"{pkg_id}.md").write_text(
+            f"```{{include}} ../../../packages/{pkg_id}/CHANGELOG.md\n```\n",
+            encoding="utf-8",
+        )
+        changelog_links.append(f"- packages/{pkg_id}/CHANGELOG.md")
+
+    (tmp_path / "CHANGELOG.md").write_text(
+        "# Changelog\n\n" + "\n".join(changelog_links) + "\n",
+        encoding="utf-8",
+    )
+    (changelogs_dir / "index.rst").write_text(
+        "Package Changelogs\n==================\n\n"
+        f"Review changelogs before upgrading ``{changelogs_line}`` distributions.\n\n"
+        ".. toctree::\n\n" + "\n".join(f"   {pkg_id}" for pkg_id in packages) + "\n",
+        encoding="utf-8",
+    )
+    ref_dir = tmp_path / "docs" / "reference"
+    (ref_dir / "compatibility.rst").write_text(
+        "Package compatibility\n=====================\n\n"
+        f"Current {compat_core_line} contracts require Python ``{compat_requires_python}``.\n"
+        "See :doc:`changelogs/index`.\n\n"
+        ".. list-table:: Supported combinations\n"
+        "   :header-rows: 1\n\n"
+        "   * - Distribution\n"
+        "     - Python / core\n"
+        "   * - ``imednet``\n"
+        f"     - 3.12, 3.13, 3.14 / {compat_core_line}\n"
+        "   * - ``imednet-workflows``\n"
+        f"     - 3.12, 3.13, 3.14 / {compat_ext_bound}\n"
+        "   * - ``imednet-plugins-sinks``\n"
+        f"     - 3.12, 3.13, 3.14 / {compat_ext_bound}\n"
+        "   * - ``apache-airflow-providers-imednet``\n"
+        f"     - 3.12, 3.13, 3.14 / {compat_ext_bound}\n"
+        "   * - ``imednet-tui``\n"
+        f"     - 3.12, 3.13, 3.14 / {compat_ext_bound}\n",
+        encoding="utf-8",
+    )
+    (ref_dir / "contributing.rst").write_text(
+        "Contributing\n============\n\nSee :doc:`changelogs/index`.\n",
+        encoding="utf-8",
+    )
+    how_to_dir = tmp_path / "docs" / "how-to"
+    how_to_dir.mkdir(parents=True, exist_ok=True)
+    (how_to_dir / "airflow.rst").write_text(
+        "Airflow Integration\n===================\n\n"
+        f"The current {airflow_core_line} packages require ``imednet{airflow_core_bound}`` "
+        f"and ``imednet-workflows{airflow_workflows_bound}``.\n",
+        encoding="utf-8",
+    )
+
+
+def test_check_manifest_doc_bounds_passes_for_matching_bounds(tmp_path: Path) -> None:
+    """check_manifest_doc_bounds and check_package_docs pass when docs match manifest bounds."""
+    _write_manifest_bounds_fixture(tmp_path)
+    assert check_manifest_doc_bounds(tmp_path) is False
+    assert check_package_docs(tmp_path) is False
+
+    # Short semantic range notation (>=2.0,<3) is also accepted in compatibility.rst
+    _write_manifest_bounds_fixture(tmp_path, compat_ext_bound=">=2.0,<3")
+    assert check_manifest_doc_bounds(tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"compat_ext_bound": ">=1.0,<2"},
+        {"compat_core_line": "1.x"},
+        {"compat_requires_python": ">=3.11,<3.15"},
+        {"airflow_core_bound": ">=1.0.0,<2.0.0"},
+        {"airflow_workflows_bound": ">=1.0.0,<2.0.0"},
+        {"airflow_core_line": "1.x"},
+        {"changelogs_line": "1.x"},
+        {
+            "core_version": "3.0.0",
+            "ext_core_bound": ">=3.0.0,<4.0.0",
+            "workflows_bound": ">=3.0.0,<4.0.0",
+        },
+    ],
+)
+def test_check_manifest_doc_bounds_detects_drifted_bounds(
+    tmp_path: Path, overrides: dict[str, str]
+) -> None:
+    """check_manifest_doc_bounds flags stale or mismatched major bounds across docs."""
+    _write_manifest_bounds_fixture(tmp_path, **overrides)
+    assert check_manifest_doc_bounds(tmp_path) is True
     assert check_package_docs(tmp_path) is True
 
 

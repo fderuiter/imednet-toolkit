@@ -65,6 +65,14 @@ imednet.plugins module
    :members:
    :show-inheritance:
 
+imednet.profiles module
+-----------------------
+
+.. automodule:: imednet.profiles
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.sdk module
 ------------------
 

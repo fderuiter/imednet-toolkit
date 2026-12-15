@@ -66,8 +66,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, TypeVar, runtime_checkable
 
-from imednet.errors.validation import PathTraversalValidationError
-from imednet.utils.security import validate_partition_key
+from imednet.utils.security import validate_profile_name
 
 if TYPE_CHECKING:
     from imednet.orchestration.logging import StudyContextLogAdapter
@@ -151,13 +150,7 @@ class StudyTarget:
         if not isinstance(self.study_key, str) or not self.study_key.strip():
             raise ValueError("study_key must be a non-empty string.")
         if self.profile is not None:
-            if not isinstance(self.profile, str) or not self.profile.strip():
-                raise ValueError("profile must be a non-empty string when provided.")
-            if self.profile in {".", ".."}:
-                raise PathTraversalValidationError(
-                    f"Partition key must not contain relative directory references: {self.profile!r}"
-                )
-            validate_partition_key(self.profile)
+            validate_profile_name(self.profile, label="profile")
         if self.base_url is not None and (
             not isinstance(self.base_url, str) or not self.base_url.strip()
         ):

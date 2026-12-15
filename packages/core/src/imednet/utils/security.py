@@ -676,3 +676,17 @@ def validate_partition_key(key: str) -> None:
         raise PathTraversalValidationError(
             f"Partition key must not contain path separators: {key!r}"
         )
+
+
+def validate_profile_name(profile: str | None, *, label: str = "Profile name") -> str | None:
+    """Validate an optional profile identifier against empty values and path traversal."""
+    if profile is None:
+        return None
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError(f"{label} must be a non-empty string.")
+    if profile in {".", ".."}:
+        raise PathTraversalValidationError(
+            f"Partition key must not contain relative directory references: {profile!r}"
+        )
+    validate_partition_key(profile)
+    return profile
