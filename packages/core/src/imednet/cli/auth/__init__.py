@@ -55,6 +55,11 @@ def _resolve_store_for_command(
     )
 
 
+def _is_env_configured(var_name: str) -> bool:
+    """Return True when *var_name* is set to a non-empty value in the environment."""
+    return bool(os.environ.get(var_name, "").strip())
+
+
 def _describe_store_backend(store: CredentialStore | None) -> str:
     """Return a human-readable backend identifier without exposing secrets."""
     if isinstance(store, KeyringCredentialStore):
@@ -209,9 +214,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
     backend_arg: str | None = getattr(args, "backend", None)
     vault_path_arg: str | None = getattr(args, "vault_path", None)
 
-    env_oidc = bool(os.getenv("IMEDNET_OIDC_TOKEN", "").strip())
-    env_api_key = bool(os.getenv("IMEDNET_API_KEY", "").strip())
-    env_sec_key = bool(os.getenv("IMEDNET_SECURITY_KEY", "").strip())
+    has_env_oidc = _is_env_configured("IMEDNET_OIDC_TOKEN")
+    has_env_api = _is_env_configured("IMEDNET_API_KEY")
+    has_env_security = _is_env_configured("IMEDNET_SECURITY_KEY")
     env_simulation = parse_bool(os.getenv(SIMULATION_MODE_ENV, "false"), strict=False)
 
     keyring_available = KeyringCredentialStore.is_available()
@@ -276,10 +281,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if env_simulation:
         active_source = "simulation"
         active_auth_mode = "simulation"
-    elif env_oidc:
+    elif has_env_oidc:
         active_source = "environment"
         active_auth_mode = "oidc"
-    elif env_api_key and env_sec_key:
+    elif has_env_api and has_env_security:
         active_source = "environment"
         active_auth_mode = "api-key"
     elif store_state == "configured" and store_auth_mode is not None:
@@ -300,9 +305,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
         "vault_path": str(effective_vault_path),
         "vault_exists": effective_vault_path.exists(),
         "vault_permissions": vault_permissions,
-        "env_api_key_set": env_api_key,
-        "env_security_key_set": env_sec_key,
-        "env_oidc_token_set": env_oidc,
+        "env_api_key_set": has_env_api,
+        "env_security_key_set": has_env_security,
+        "env_oidc_token_set": has_env_oidc,
         "simulation_mode": env_simulation,
     }
 

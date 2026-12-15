@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
 from typing import Any
 
 import pytest
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from imednet.auth import (
     Credentials,
@@ -138,7 +139,7 @@ def test_encrypted_file_store_fernet_key_crud_and_permissions(tmp_path: Path) ->
     # Wrong key fails closed
     wrong_key = Fernet.generate_key().decode("ascii")
     wrong_store = EncryptedFileCredentialStore(path=vault_path, key=wrong_key)
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidToken):
         wrong_store.get_credentials()
 
     # Clear removes file idempotently without needing key
@@ -172,6 +173,13 @@ def test_encrypted_file_store_passphrase_crud_and_fail_closed(
     assert exc_info.value.cause_type is not None
     assert "wrong-passphrase" not in str(exc_info.value)
     assert "vault-oidc-token-xyz" not in str(exc_info.value)
+
+    # Vault envelope with weakened PBKDF2 iteration count is rejected
+    tampered = json.loads(vault_path.read_text(encoding="utf-8"))
+    tampered["iterations"] = 1000
+    vault_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid vault key derivation metadata"):
+        store.get_credentials()
 
 
 def test_resolve_credential_store_selection(

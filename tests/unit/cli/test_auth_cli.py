@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from cryptography.fernet import Fernet
 
+from imednet.auth.credentials import Credentials
 from imednet.auth.stores import EncryptedFileCredentialStore, KeyringCredentialStore
 from imednet.cli import app
 from imednet.errors.hints import resolve_config_recovery_hint
@@ -214,7 +215,7 @@ def test_with_sdk_registers_store_credentials_in_cli_secret_context(
     fernet_key = Fernet.generate_key().decode("ascii")
     store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
     store.set_credentials(
-        __import__("imednet.auth.credentials", fromlist=["Credentials"]).Credentials(
+        Credentials(
             api_key="stored-runtime-api-secret-999",  # pragma: allowlist secret
             security_key="stored-runtime-sec-secret-888",  # pragma: allowlist secret
         )

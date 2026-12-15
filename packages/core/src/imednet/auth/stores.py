@@ -23,6 +23,7 @@ VAULT_PASSPHRASE_ENV = "IMEDNET_VAULT_PASSPHRASE"  # noqa: S105
 DEFAULT_KEYRING_SERVICE = "imednet-toolkit"
 DEFAULT_KEYRING_ACCOUNT = "default"
 _PBKDF2_ITERATIONS = 600_000
+_MIN_PBKDF2_ITERATIONS = 100_000
 _VALID_BACKENDS = ("auto", "keyring", "vault", "none")
 
 __all__ = [
@@ -277,21 +278,10 @@ class EncryptedFileCredentialStore:
         """Return True when a Fernet key or passphrase is configured."""
         return self._effective_key() is not None or self._effective_passphrase() is not None
 
-    def _import_fernet(self) -> Any:
-        try:
-            from cryptography.fernet import Fernet
-        except ImportError:
-            raise ConfigurationError(
-                "Encrypted vault backend requires the optional crypto extra. "
-                "Install it with: pip install 'imednet[crypto]'"
-            ) from None
-        return Fernet
-
-    def _build_fernet_for_write(self) -> tuple[Any, dict[str, Any]]:
-        fernet_cls = self._import_fernet()
+    def _resolve_write_material(self) -> tuple[bytes, dict[str, Any]]:
         key_bytes = self._effective_key()
         if key_bytes is not None:
-            return fernet_cls(key_bytes), {"version": 1, "kdf": "fernet"}
+            return key_bytes, {"version": 1, "kdf": "fernet"}
         passphrase = self._effective_passphrase()
         if passphrase is not None:
             salt = secrets.token_bytes(16)
@@ -300,7 +290,7 @@ class EncryptedFileCredentialStore:
                 salt=salt,
                 iterations=_PBKDF2_ITERATIONS,
             )
-            return fernet_cls(derived), {
+            return derived, {
                 "version": 1,
                 "kdf": "pbkdf2-sha256",
                 "iterations": _PBKDF2_ITERATIONS,
@@ -311,8 +301,7 @@ class EncryptedFileCredentialStore:
             f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV})."
         )
 
-    def _build_fernet_for_read(self, envelope: dict[str, Any]) -> Any:
-        fernet_cls = self._import_fernet()
+    def _resolve_read_key(self, envelope: dict[str, Any]) -> bytes:
         kdf_name = envelope.get("kdf")
         if kdf_name == "fernet":
             key_bytes = self._effective_key()
@@ -320,7 +309,7 @@ class EncryptedFileCredentialStore:
                 raise ConfigurationError(
                     f"Encrypted credential vault requires {VAULT_KEY_ENV} to unlock."
                 )
-            return fernet_cls(key_bytes)
+            return key_bytes
         if kdf_name == "pbkdf2-sha256":
             passphrase = self._effective_passphrase()
             if passphrase is None:
@@ -329,15 +318,18 @@ class EncryptedFileCredentialStore:
                 )
             salt_b64 = envelope.get("salt")
             iterations = envelope.get("iterations", _PBKDF2_ITERATIONS)
-            if not isinstance(salt_b64, str) or not isinstance(iterations, int) or iterations <= 0:
+            if (
+                not isinstance(salt_b64, str)
+                or not isinstance(iterations, int)
+                or iterations < _MIN_PBKDF2_ITERATIONS
+            ):
                 raise ValueError("Invalid vault key derivation metadata")
             salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
-            derived = _derive_fernet_key_from_passphrase(
+            return _derive_fernet_key_from_passphrase(
                 passphrase,
                 salt=salt,
                 iterations=iterations,
             )
-            return fernet_cls(derived)
         raise ValueError(f"Unsupported vault KDF: {kdf_name!r}")
 
     def get_credentials(self) -> Credentials | None:
@@ -348,15 +340,31 @@ class EncryptedFileCredentialStore:
         envelope = json.loads(raw_envelope)
         if not isinstance(envelope, dict) or not isinstance(envelope.get("ciphertext"), str):
             raise ValueError("Invalid encrypted credential vault format")
-        fernet = self._build_fernet_for_read(envelope)
-        plaintext = fernet.decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError:
+            raise ConfigurationError(
+                "Encrypted vault backend requires the optional crypto extra. "
+                "Install it with: pip install 'imednet[crypto]'"
+            ) from None
+        key_bytes = self._resolve_read_key(envelope)
+        plaintext = (
+            Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
+        )
         return _deserialize_credentials(plaintext)
 
     def set_credentials(self, credentials: Credentials) -> None:
         """Encrypt *credentials* and atomically write the ``0600`` vault file."""
-        fernet, header = self._build_fernet_for_write()
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError:
+            raise ConfigurationError(
+                "Encrypted vault backend requires the optional crypto extra. "
+                "Install it with: pip install 'imednet[crypto]'"
+            ) from None
+        key_bytes, header = self._resolve_write_material()
         plaintext = _serialize_credentials(credentials).encode("utf-8")
-        ciphertext = fernet.encrypt(plaintext).decode("ascii")
+        ciphertext = Fernet(key_bytes).encrypt(plaintext).decode("ascii")
         envelope = {**header, "ciphertext": ciphertext}
         serialized = json.dumps(envelope, separators=(",", ":")) + "\n"
 
@@ -368,8 +376,10 @@ class EncryptedFileCredentialStore:
         tmp_name = f".{self._path.name}.{secrets.token_hex(8)}.tmp"
         tmp_path = parent / tmp_name
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd_owned = False
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd_owned = True
                 handle.write(serialized)
             if os.name == "posix":
                 os.chmod(tmp_path, 0o600)
@@ -377,6 +387,8 @@ class EncryptedFileCredentialStore:
             if os.name == "posix":
                 os.chmod(self._path, 0o600)
         except Exception:
+            if not fd_owned:
+                os.close(fd)
             tmp_path.unlink(missing_ok=True)
             raise
 
