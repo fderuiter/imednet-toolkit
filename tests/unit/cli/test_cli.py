@@ -1869,7 +1869,7 @@ def test_get_sdk_skips_dotenv_when_credentials_present(monkeypatch: pytest.Monke
     sdk_instance = get_sdk()
     try:
         assert called is False
-        assert sdk_instance.config.api_key == "env_key"
+        assert sdk_instance.config.api_key == "env_key"  # pragma: allowlist secret
         assert sdk_instance.config.security_key == "env_secret"
     finally:
         sdk_instance.close()
