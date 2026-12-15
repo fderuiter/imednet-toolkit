@@ -216,3 +216,210 @@ def test_documented_cli_subject_data_succeeds_across_studies_in_simulation(
         assert len(item["visits"]) >= 2
         assert len(item["records"]) >= 2
         assert len(item["queries"]) >= 2
+
+
+@pytest.mark.parametrize("study_key", ["DEMO-STUDY", "STUDY", "MY_STUDY"])
+def test_post_register_subjects_example_succeeds_across_studies_in_simulation(
+    study_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify examples/post_register_subjects.py resolves active sites across simulated studies."""
+    pytest.importorskip("imednet_workflows")
+    for env_key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_SITE_NAME",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", study_key)
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+
+    script_path = REPO_ROOT / "examples" / "post_register_subjects.py"
+    capsys.readouterr()
+    runpy.run_path(str(script_path), run_name="__main__")
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "Registered 2 subjects." in out
+
+
+def test_post_register_subjects_example_preserves_site_in_live_mode_and_honors_override(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ensure live runs never rewrite siteName unless IMEDNET_SITE_NAME is explicitly set."""
+    pytest.importorskip("imednet_workflows")
+    from types import SimpleNamespace
+
+    from imednet_workflows.register_subjects import RegisterSubjectsWorkflow
+
+    captured_requests: list[Any] = []
+    sites_listed = False
+
+    class _DummySites:
+        def list(self, _study_key: str) -> list[Any]:
+            nonlocal sites_listed
+            sites_listed = True
+            return []
+
+    class _DummySDK:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.config = SimpleNamespace(simulation_mode=False)
+            self.sites = _DummySites()
+
+        def __enter__(self) -> _DummySDK:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    def _fake_register(self: Any, *, study_key: str, subjects: list[Any]) -> dict[str, Any]:
+        captured_requests.extend(subjects)
+        return {"study_key": study_key, "count": len(subjects)}
+
+    monkeypatch.setattr("imednet.ImednetSDK", _DummySDK)
+    monkeypatch.setattr(RegisterSubjectsWorkflow, "register_subjects", _fake_register)
+    monkeypatch.delenv("IMEDNET_SITE_NAME", raising=False)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "STUDY")
+
+    script_path = REPO_ROOT / "examples" / "post_register_subjects.py"
+    capsys.readouterr()
+    runpy.run_path(str(script_path), run_name="__main__")
+    assert not sites_listed
+    assert [req.site_name for req in captured_requests] == ["North Site", "North Site"]
+
+    captured_requests.clear()
+    monkeypatch.setenv("IMEDNET_SITE_NAME", "Custom Site")
+    capsys.readouterr()
+    runpy.run_path(str(script_path), run_name="__main__")
+    assert not sites_listed
+    assert [req.site_name for req in captured_requests] == ["Custom Site", "Custom Site"]
+
+
+@pytest.mark.parametrize(
+    ("study_key", "expected_site"),
+    [("DEMO-STUDY", "North Site"), ("STUDY", "SITE"), ("MY_STUDY", "Main Site")],
+)
+def test_queries_by_site_example_succeeds_across_studies_in_simulation(
+    study_key: str,
+    expected_site: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify examples/workflows/queries_by_site.py resolves the study's site and finds queries."""
+    pytest.importorskip("imednet_workflows")
+    for env_key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_SITE_NAME",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", study_key)
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+
+    script_path = REPO_ROOT / "examples" / "workflows" / "queries_by_site.py"
+    capsys.readouterr()
+    runpy.run_path(str(script_path), run_name="__main__")
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert f"Queries for site {expected_site}: 2" in out
+
+
+@pytest.mark.parametrize(
+    ("study_key", "expected_subject"),
+    [("DEMO-STUDY", "SUBJ-001"), ("STUDY", "SUB1"), ("MY_STUDY", "SUB1")],
+)
+def test_subject_data_example_succeeds_across_studies_in_simulation(
+    study_key: str,
+    expected_subject: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify examples/workflows/subject_data.py resolves the study's subject and prints details."""
+    pytest.importorskip("imednet_workflows")
+    for env_key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_SUBJECT_KEY",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", study_key)
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+
+    script_path = REPO_ROOT / "examples" / "workflows" / "subject_data.py"
+    capsys.readouterr()
+    runpy.run_path(str(script_path), run_name="__main__")
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert expected_subject in out
+    assert "Subject Details:\nNone" not in out
+    assert "Visits (2):" in out
+    assert "Records (3):" in out
+    assert "Queries (2):" in out
+
+
+def test_workflow_examples_fall_back_when_study_has_no_sites_or_subjects(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ensure workflow examples fall back to SITE and SUB1 when a study has no sites/subjects."""
+    pytest.importorskip("imednet_workflows")
+    from imednet.endpoints.sites import SitesEndpoint
+    from imednet.endpoints.subjects import SubjectsEndpoint
+
+    for env_key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_SITE_NAME",
+        "IMEDNET_SUBJECT_KEY",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "DEMO-STUDY")
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+    monkeypatch.setattr(SitesEndpoint, "list", lambda _self, *_a, **_kw: iter(()))
+    monkeypatch.setattr(SubjectsEndpoint, "list", lambda _self, *_a, **_kw: iter(()))
+
+    capsys.readouterr()
+    runpy.run_path(
+        str(REPO_ROOT / "examples" / "workflows" / "queries_by_site.py"),
+        run_name="__main__",
+    )
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "Queries for site SITE: 0" in out
+
+    capsys.readouterr()
+    runpy.run_path(
+        str(REPO_ROOT / "examples" / "workflows" / "subject_data.py"),
+        run_name="__main__",
+    )
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "Subject Details:\nNone" in out
+
+
+def test_cli_subjects_register_demo_study_sample_payload_in_simulation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify imednet subjects register DEMO-STUDY succeeds with sample_subjects.json in simulation."""
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    sample_path = REPO_ROOT / "examples" / "register_subjects_input" / "sample_subjects.json"
+    capsys.readouterr()
+    app(
+        [
+            "subjects",
+            "register",
+            "DEMO-STUDY",
+            "--file",
+            str(sample_path),
+            "--simulation",
+        ]
+    )
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert out.strip()
