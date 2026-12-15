@@ -1850,7 +1850,9 @@ os.environ["IMEDNET_STUDY_KEY"] = "STUDY"
 os.environ.pop("IMEDNET_JOB_STUDY_KEY", None)
 os.environ.pop("IMEDNET_BATCH_ID", None)
 os.environ.pop("IMEDNET_CLI_OUTPUT_FORMAT", None)
-os.environ["AIRFLOW_CONN_IMEDNET_DEFAULT"] = "http://mock:mock@localhost"  # pragma: allowlist secret
+os.environ["AIRFLOW_CONN_IMEDNET_DEFAULT"] = (
+    "http://mock:mock@localhost?simulation_mode=true"  # pragma: allowlist secret
+)
 os.environ["AIRFLOW__CORE__UNIT_TEST_MODE"] = "True"
 
 _executor_safeguard_prev = None

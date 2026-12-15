@@ -1355,7 +1355,7 @@ def test_imednet_hook_isolates_resolved_connections_from_ambient_env(monkeypatch
     hook = ImednetHook("imednet_study_a")
     sdk = hook.get_conn()
     try:
-        assert sdk.config.api_key == "conn-api-key"
+        assert sdk.config.api_key == "conn-api-key"  # pragma: allowlist secret
         assert sdk.config.security_key == "conn-sec-key"
         assert sdk.config.oidc_token is None
         assert sdk.config.base_url is None
@@ -1372,7 +1372,7 @@ def test_imednet_hook_isolates_resolved_connections_from_ambient_env(monkeypatch
 
     async def _check_async_api_key() -> None:
         async with await hook.get_async_conn() as async_sdk:
-            assert async_sdk.config.api_key == "conn-api-key"
+            assert async_sdk.config.api_key == "conn-api-key"  # pragma: allowlist secret
             assert async_sdk.config.security_key == "conn-sec-key"
             assert async_sdk.config.oidc_token is None
             assert async_sdk.config.base_url is None
@@ -1423,7 +1423,7 @@ def test_imednet_hook_isolates_resolved_connections_from_ambient_env(monkeypatch
     sim_sdk = sim_hook.get_conn()
     try:
         assert sim_sdk.config.simulation_mode is True
-        assert sim_sdk.config.api_key == "simulated_api_key"
+        assert sim_sdk.config.api_key == "simulated_api_key"  # pragma: allowlist secret
         assert sim_sdk.config.security_key == "simulated_security_key"
         assert sim_sdk.config.oidc_token is None
         assert sim_sdk.config.base_url is None
