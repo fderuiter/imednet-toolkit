@@ -137,6 +137,7 @@ if TYPE_CHECKING:
         transform_records_to_sdtm,
         transform_records_to_sdtm_rows,
         validate_cdash_variable,
+        validate_sdtm_domain,
     )
     from imednet.models.studies import Study
     from imednet.models.study_config import MappingRule, StudyConfiguration, WidgetConfig
@@ -303,6 +304,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "transform_records_to_sdtm",
         "transform_records_to_sdtm_rows",
         "validate_cdash_variable",
+        "validate_sdtm_domain",
     ),
     "imednet.models.studies": ("Study",),
     "imednet.models.study_config": ("MappingRule", "StudyConfiguration", "WidgetConfig"),
@@ -512,6 +514,7 @@ __all__: list[str] = [
     "validate_query_transition",
     "validate_record_revision_chain",
     "validate_record_transition",
+    "validate_sdtm_domain",
     "validate_status_transition",
     "validate_subject_transition",
     "validate_transition",

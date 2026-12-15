@@ -74,10 +74,14 @@ runs:
       env:
         EXTRA_GROUPS: ${{ inputs.extra-groups }}
       run: |
+        set -euo pipefail
         args=(--locked --all-packages --all-extras)
-        for group in $EXTRA_GROUPS; do
-          args+=(--group "$group")
-        done
+        if [[ -n "$EXTRA_GROUPS" ]]; then
+          read -r -a extra_groups <<< "$EXTRA_GROUPS"
+          for group in "${extra_groups[@]}"; do
+            args+=(--group "$group")
+          done
+        fi
         uv sync "${args[@]}"
         echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 

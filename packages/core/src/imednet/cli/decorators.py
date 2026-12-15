@@ -6,7 +6,7 @@ import inspect
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
@@ -42,6 +42,11 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_API_KEY",
     "IMEDNET_SECURITY_KEY",
     "IMEDNET_OIDC_TOKEN",
+    "IMEDNET_OIDC_PUBLIC_KEY",
+    "IMEDNET_CONFIG_ENCRYPTION_KEY",
+    "IMEDNET_ENCRYPTION_KEY",
+    "IMEDNET_VAULT_KEY",
+    "IMEDNET_VAULT_PASSPHRASE",
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
 )
@@ -63,16 +68,17 @@ def cli_secret_context(*secrets: str | None) -> Iterator[None]:
         _CLI_RUNTIME_SECRETS.reset(token)
 
 
+def _collect_cli_secret_values() -> list[str]:
+    """Return active CLI secret values from environment variables and runtime context."""
+    secret_values = [val for env_var in _CLI_SECRET_ENV_VARS if (val := os.environ.get(env_var))]
+    secret_values.extend(_CLI_RUNTIME_SECRETS.get())
+    return secret_values
+
+
 def _redact_env_and_runtime_secrets(msg: str) -> str:
     """Replace active environment and runtime CLI secret literals with ``********``."""
     redacted = msg
-    secret_values: list[str] = []
-    for env_var in _CLI_SECRET_ENV_VARS:
-        val = os.environ.get(env_var)
-        if val:
-            secret_values.append(val)
-    secret_values.extend(_CLI_RUNTIME_SECRETS.get())
-    for val in secret_values:
+    for val in _collect_cli_secret_values():
         if val in redacted:
             redacted = redacted.replace(val, "********")
         stripped = val.strip()
@@ -209,7 +215,7 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
         from imednet.utils.job_poller import JobFailedError, JobTimeoutError
 
         sdk: Any = None
-        with cli_study_ctx:
+        with cli_study_ctx, ExitStack() as secret_stack:
             try:
                 with _context_mod.offline_dry_run_context(is_offline_dry_run):
                     if (
@@ -219,6 +225,15 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         sdk = mod_get_sdk()
                     else:
                         sdk = _context_mod.get_sdk()
+                sdk_config = getattr(sdk, "config", None)
+                if sdk_config is not None:
+                    secret_stack.enter_context(
+                        cli_secret_context(
+                            getattr(sdk_config, "api_key", None),
+                            getattr(sdk_config, "security_key", None),
+                            getattr(sdk_config, "oidc_token", None),
+                        )
+                    )
                 return func(sdk, *args, **kwargs)
             except SystemExit:
                 raise
