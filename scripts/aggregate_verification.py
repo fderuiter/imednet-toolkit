@@ -102,6 +102,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         report_lines = drift_violations or failed_summaries
         with open(report_dir / "drift_report.txt", "w", encoding="utf-8") as f:
             f.writelines(f"{line}\n" for line in report_lines)
+        for line in report_lines:
+            print(line)
         print(f"::error::Detected {drift_count} verification violations.")
 
     if missing_tracks:

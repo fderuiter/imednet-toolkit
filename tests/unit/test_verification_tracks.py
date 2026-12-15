@@ -228,6 +228,13 @@ def test_performance_benchmarks_isolate_gc_between_timed_phases(
     assert set(results) == set(test_performance.BENCHMARK_METRICS)
     assert gc_calls == len(test_performance.BENCHMARK_METRICS)
 
+    assert test_performance.gc.isenabled()
+    with pytest.raises(RuntimeError, match="boom"):
+        with test_performance._gc_isolated():
+            assert not test_performance.gc.isenabled()
+            raise RuntimeError("boom")
+    assert test_performance.gc.isenabled()
+
 
 def test_postman_drift_checks_all_endpoints_and_records_every_mismatch(
     tmp_path: Path,
@@ -293,14 +300,19 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
 
     for wf_label, wf in (("ci.yml", ci_wf), ("main-assurance.yml", assurance_wf)):
         fast_steps = wf["jobs"]["fast-checks"]["steps"]
-        assert any(
-            "aggregate_verification.py --report-dir reports/verification --expect-track performance"
-            in s.get("run", "")
+        perf_agg = next(
+            s
             for s in fast_steps
-        ), wf_label
+            if "aggregate_verification.py --report-dir reports/verification --expect-track performance"
+            in s.get("run", "")
+        )
+        assert "!cancelled()" in str(perf_agg["if"]), wf_label
+        assert "steps.run-performance.outcome" in str(perf_agg["if"]), wf_label
         perf_upload = next(
             s for s in fast_steps if s.get("name") == "Save Performance Verification Artifact"
         )
+        assert "!cancelled()" in str(perf_upload["if"]), wf_label
+        assert "steps.run-performance.outcome" in str(perf_upload["if"]), wf_label
         assert perf_upload["with"]["path"] == "reports/verification/performance_report.json"
         assert perf_upload["with"]["if-no-files-found"] == "error"
 
@@ -711,6 +723,7 @@ def test_pytest_fuzzing_signal_terminates_child_and_writes_aggregatable_report(
     )
     assert agg.returncode == 1
     assert "Detected 1 verification violations." in agg.stdout
+    assert "in track `fuzzing`:" in agg.stdout
     assert "Missing expected verification track" not in agg.stdout
     assert "malformed" not in agg.stdout
 
