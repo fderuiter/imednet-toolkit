@@ -6,7 +6,7 @@ import inspect
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
@@ -42,6 +42,10 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_API_KEY",
     "IMEDNET_SECURITY_KEY",
     "IMEDNET_OIDC_TOKEN",
+    "IMEDNET_OIDC_PUBLIC_KEY",
+    "IMEDNET_CONFIG_ENCRYPTION_KEY",
+    "IMEDNET_ENCRYPTION_KEY",
+    "IMEDNET_VAULT_KEY",
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
 )
@@ -209,7 +213,7 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
         from imednet.utils.job_poller import JobFailedError, JobTimeoutError
 
         sdk: Any = None
-        with cli_study_ctx:
+        with cli_study_ctx, ExitStack() as secret_stack:
             try:
                 with _context_mod.offline_dry_run_context(is_offline_dry_run):
                     if (
@@ -219,6 +223,17 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         sdk = mod_get_sdk()
                     else:
                         sdk = _context_mod.get_sdk()
+                sdk_cfg = getattr(sdk, "config", None) or getattr(
+                    getattr(sdk, "client", None), "config", None
+                )
+                if sdk_cfg is not None:
+                    secret_stack.enter_context(
+                        cli_secret_context(
+                            getattr(sdk_cfg, "api_key", None),
+                            getattr(sdk_cfg, "security_key", None),
+                            getattr(sdk_cfg, "oidc_token", None),
+                        )
+                    )
                 return func(sdk, *args, **kwargs)
             except SystemExit:
                 raise

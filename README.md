@@ -167,6 +167,13 @@ Or synchronize the locked workspace manually with `uv`:
 uv sync --locked --all-packages --all-extras
 ```
 
+Optional credential store extras (`keyring` for native OS keyring support and `crypto` for encrypted `0600` local vault fallback via `imednet auth login`) can also be installed from a source checkout:
+
+```bash
+pip install -e "./packages/core[keyring]"
+pip install -e "./packages/core[crypto]"
+```
+
 </details>
 
 > [!NOTE]

@@ -39,6 +39,15 @@ Environment Variables
    * - IMEDNET_OIDC_ISSUER
      - Optional expected JWT ``iss`` claim enforced by ``OIDCAuth``.
      - None
+   * - IMEDNET_CREDENTIAL_BACKEND
+     - Persistent credential store backend selector (``auto``, ``keyring``, ``vault``, or ``none``) consulted after explicit arguments, caller ``CredentialSource``, and ``IMEDNET_*`` environment variables.
+     - ``auto``
+   * - IMEDNET_VAULT_KEY
+     - Passphrase or 32-byte urlsafe base64 Fernet key used to unlock ``EncryptedFileCredentialStore`` without interactive prompting.
+     - None
+   * - IMEDNET_CREDENTIAL_VAULT_PATH
+     - Optional filesystem path override for the ``0600`` encrypted local credential vault.
+     - ``~/.config/imednet/credentials.vault``
    * - IMEDNET_SIMULATION_MODE
      - Set to ``true`` / ``1`` (or pass ``--simulation``) to run offline against ``SimulationTransport``.
      - ``false``

@@ -217,3 +217,47 @@ def test_setup_wizard_bash_syntax() -> None:
         text=True,
     )
     assert result.returncode == 0, f"Bash syntax check failed: {result.stderr}"
+
+
+def test_setup_wizard_hardening_chmod_600_remove_oidc_and_safe_load(tmp_path: Path) -> None:
+    """Verify write_env enforces 0600, remove_env drops stale OIDC tokens, and load_env_safe never executes shell syntax."""
+    import os
+    import stat
+
+    wizard_path = _get_setup_wizard_path()
+    script_text = wizard_path.read_text(encoding="utf-8")
+    non_comment_lines = [
+        line for line in script_text.splitlines() if not line.lstrip().startswith("#")
+    ]
+    assert all('source "$ENV_FILE"' not in line for line in non_comment_lines)
+    assert "remove_env IMEDNET_OIDC_TOKEN" in script_text
+
+    # Extract only the wizard library functions (everything before TOTAL_STAGES=6)
+    library_code = script_text.split("TOTAL_STAGES=6", maxsplit=1)[0]
+    env_file = tmp_path / ".env"
+    pwn_marker = tmp_path / "should_not_exist"
+
+    bash_snippet = (
+        f"{library_code}\n"
+        f'ENV_FILE="{env_file}"\n'
+        'write_env IMEDNET_OIDC_TOKEN "stale-oidc-token"\n'
+        'write_env IMEDNET_API_KEY "api key with spaces"\n'
+        f"write_env IMEDNET_SECURITY_KEY '$(touch {pwn_marker})'\n"
+        "remove_env IMEDNET_OIDC_TOKEN\n"
+        'load_env_safe "$ENV_FILE"\n'
+        'printf "API=%s\\nSEC=%s\\nOIDC=%s\\n" "$IMEDNET_API_KEY" "$IMEDNET_SECURITY_KEY" "${IMEDNET_OIDC_TOKEN:-<unset>}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", bash_snippet],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not pwn_marker.exists(), "Shell metacharacters in .env were executed!"
+    assert "API=api key with spaces" in result.stdout
+    assert f"SEC=$(touch {pwn_marker})" in result.stdout
+    assert "OIDC=<unset>" in result.stdout
+    assert "IMEDNET_OIDC_TOKEN=" not in env_file.read_text(encoding="utf-8")
+
+    if os.name == "posix":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600

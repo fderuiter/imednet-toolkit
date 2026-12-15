@@ -12,6 +12,7 @@ Subpackages
 .. toctree::
    :maxdepth: 4
 
+   imednet.cli.auth
    imednet.cli.codings
    imednet.cli.datadict
    imednet.cli.export

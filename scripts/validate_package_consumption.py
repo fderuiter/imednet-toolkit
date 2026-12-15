@@ -2165,6 +2165,22 @@ def build_scenarios() -> list[dict[str, Any]]:
             ],
         },
         {
+            "name": "core-crypto",
+            "install": ["imednet[crypto]"],
+            "smoke": [
+                {"cmd": "import cryptography.fernet"},
+                {
+                    "cmd": (
+                        "from imednet.auth import EncryptedFileCredentialStore; "
+                        "assert EncryptedFileCredentialStore.is_available()"
+                    ),
+                },
+                {"cmd": "import imednet_workflows", "expect_fail": True},
+                {"cmd": "import imednet_sinks", "expect_fail": True},
+                {"cmd": "import imednet_tui", "expect_fail": True},
+            ],
+        },
+        {
             "name": "core-duckdb",
             "install": ["imednet[duckdb]"],
             "smoke": [
@@ -2194,6 +2210,22 @@ def build_scenarios() -> list[dict[str, Any]]:
                     ),
                 },
                 {"cmd": "imednet export csv --help", "contains": "usage:"},
+                {"cmd": "import imednet_sinks", "expect_fail": True},
+                {"cmd": "import imednet_tui", "expect_fail": True},
+            ],
+        },
+        {
+            "name": "core-keyring",
+            "install": ["imednet[keyring]"],
+            "smoke": [
+                {"cmd": "import keyring"},
+                {
+                    "cmd": (
+                        "from imednet.auth import KeyringCredentialStore; "
+                        "assert KeyringCredentialStore is not None"
+                    ),
+                },
+                {"cmd": "import imednet_workflows", "expect_fail": True},
                 {"cmd": "import imednet_sinks", "expect_fail": True},
                 {"cmd": "import imednet_tui", "expect_fail": True},
             ],

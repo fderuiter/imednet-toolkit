@@ -160,16 +160,59 @@ ask_secret() {
 }
 
 # write_env KEY VALUE upserts KEY=VALUE into ENV_FILE (creates it; replaces
-# any existing line). Idempotent.
+# any existing line) and enforces 0600 permissions. Idempotent.
 write_env() {
   local key="$1" value="$2" tmp
   touch "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
   tmp=$(mktemp)
+  chmod 600 "$tmp"
   grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
   printf '%s=%s\n' "$key" "$value" >> "$tmp"
   mv "$tmp" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
   WRITTEN_ENV+=("$key")
   printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
+}
+
+# remove_env KEY deletes any KEY=... line from ENV_FILE while preserving 0600
+# permissions. No-op when ENV_FILE does not exist.
+remove_env() {
+  local key="$1" tmp
+  [[ -f "$ENV_FILE" ]] || return 0
+  if grep -qE "^${key}=" "$ENV_FILE"; then
+    tmp=$(mktemp)
+    chmod 600 "$tmp"
+    grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
+    mv "$tmp" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    printf '  %s✓ removed%s stale %s from %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
+  fi
+}
+
+# load_env_safe FILE parses KEY=VALUE lines and exports them without executing
+# shell syntax (replaces unsafe `source "$ENV_FILE"`).
+load_env_safe() {
+  local env_path="$1" line key value
+  [[ -f "$env_path" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#value} -ge 2 ]]; then
+      if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+        value="${value:1:${#value}-2}"
+      elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+        value="${value:1:${#value}-2}"
+      fi
+    fi
+    export "${key}=${value}"
+  done < "$env_path"
 }
 
 # set_secret NAME VALUE sets a GitHub Actions repo secret via gh. Falls back
@@ -385,6 +428,7 @@ case "$IMEDNET_AUTH_MODE" in
     ;;
   *)
     write_env IMEDNET_SIMULATION_MODE "false"
+    remove_env IMEDNET_OIDC_TOKEN
     say "Retrieve your API credentials from your iMedNet EDC account."
     step "In the EDC portal, navigate to User Profile / Settings → API Access."
     step "Copy the API Key and Security Key."
@@ -432,10 +476,7 @@ stage "SDK Self-Test & Verification"
 say "Verifying that your .env file can be loaded by the SDK..."
 
 if [[ -f "$ENV_FILE" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
+  load_env_safe "$ENV_FILE"
 fi
 
 if command -v uv >/dev/null 2>&1; then

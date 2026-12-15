@@ -125,6 +125,7 @@ _SENSITIVE_KEY_MODIFIERS = frozenset(
         "secret",
         "signing",
         "encryption",
+        "vault",
         "csrf",
     }
 )
@@ -132,7 +133,8 @@ _SENSITIVE_KEY_MODIFIERS = frozenset(
 _EXPLICIT_CREDENTIAL_KEY_EXPR = (
     r"x-imn-security-key|x-api-key|"
     r"(?:[a-z0-9]+[_-]+)*(?:api[_-]?key|security[_-]?key|auth[_-]?key|access[_-]?key|"
-    r"private[_-]?key|secret[_-]?key|csrf[_-]?key|client[_-]?secret|"
+    r"private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|vault[_-]?key|"
+    r"oidc[_-]?public[_-]?key|csrf[_-]?key|client[_-]?secret|"
     r"oidc[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?token|"
     r"auth[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token)|"
     r"(?:[a-z0-9]+[_-]+)+(?:token|tokens|secret|secrets|password|passwords|passwd|credential|credentials)|"
@@ -194,6 +196,11 @@ def _is_sensitive_key_uncached(key: Any) -> bool:
         ("token", "value"),
         ("token", "val"),
     }:
+        return True
+
+    if len(tokens) >= 3 and any(
+        tokens[idx : idx + 3] == ("oidc", "public", "key") for idx in range(len(tokens) - 2)
+    ):
         return True
 
     return any(

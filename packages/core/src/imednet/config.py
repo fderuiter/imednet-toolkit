@@ -308,6 +308,24 @@ def load_config(
         else:
             simulation_mode = False
 
+    has_complete_credentials = oidc_token is not None or (
+        api_key is not None and security_key is not None
+    )
+    if (
+        require_credentials
+        and not simulation_mode
+        and not has_transport
+        and not has_complete_credentials
+    ):
+        from imednet.auth.stores import resolve_credential_store
+
+        persistent_store = resolve_credential_store()
+        if persistent_store is not None:
+            stored = _read_credential_source(persistent_store)
+            api_key = api_key if api_key is not None else stored.api_key
+            security_key = security_key if security_key is not None else stored.security_key
+            oidc_token = oidc_token if oidc_token is not None else stored.oidc_token
+
     resolved_result_policy = parse_result_resolution_policy(
         result_resolution_policy
         if result_resolution_policy is not None

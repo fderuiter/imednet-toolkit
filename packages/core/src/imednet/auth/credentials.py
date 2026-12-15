@@ -1,9 +1,9 @@
-"""Explicit, in-memory credential capabilities; no persistent storage or renewal."""
+"""Credential snapshots, read-only sources, and pluggable credential store protocols."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 @dataclass(frozen=True, repr=False)
@@ -19,11 +19,29 @@ class Credentials:
         return "Credentials(<redacted>)"
 
 
+@runtime_checkable
 class CredentialSource(Protocol):
     """Read a caller-owned credential snapshot; None permits environment fallback."""
 
     def get_credentials(self) -> Credentials | None:
         """Return current credentials without logging or persisting their contents."""
+        ...
+
+
+@runtime_checkable
+class CredentialStore(CredentialSource, Protocol):
+    """Pluggable credential store supporting read, write, clear, and redacted repr."""
+
+    def set_credentials(self, credentials: Credentials) -> None:
+        """Persist or replace the stored credential snapshot."""
+        ...
+
+    def clear(self) -> None:
+        """Delete any stored credentials from this store."""
+        ...
+
+    def __repr__(self) -> str:
+        """Return a redacted description that never includes secret values."""
         ...
 
 
