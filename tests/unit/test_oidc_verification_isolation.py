@@ -78,8 +78,15 @@ def test_oidc_verification_config_frozen_normalization_and_repr_masking() -> Non
 
     verification_repr = repr(verification)
     assert secret_key not in verification_repr
-    assert "public_key='********'" in verification_repr
-    assert "https://uat.idp.example" in verification_repr
+    assert verification_repr == (
+        "OIDCVerificationConfig("
+        "issuer='https://uat.idp.example', "
+        "audience=('aud-one', 'aud-two'), "
+        "jwks_url='https://uat.idp.example/.well-known/jwks.json', "
+        "public_key='********', "
+        "algorithms=('HS256', 'HS384'), "
+        "leeway=15.0)"
+    )
 
     cfg = Config(
         oidc_token="sensitive-oidc-bearer-token",  # pragma: allowlist secret  # noqa: S106
