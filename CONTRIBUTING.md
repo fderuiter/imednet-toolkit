@@ -31,16 +31,16 @@ For the architecture view, see `docs/explanation/architecture.rst`.
 
 Hatch uses `uv` as a backend installer. Ensure `uv` is installed (`hatch` can also be invoked via `uvx hatch`).
 
-To initialize the locked development workspace `.venv` with all five packages, member extras, and default `dev` and `docs` dependency groups:
+To initialize the locked development workspace `.venv` with all five packages, member extras, and the default `dev` dependency group:
 
 ```bash
 uv sync --locked --all-packages --all-extras
 ```
 
-You can also initialize the Hatch environment directly with:
+To also install Sphinx and documentation dependencies for local docs builds, include `--group docs` (or run `hatch run docs`, which invokes `uv run --locked --group docs`):
 
 ```bash
-hatch env create
+uv sync --locked --all-packages --all-extras --group docs
 ```
 
 To interactively configure your `.env` credentials, endpoints, and test flags, run:
@@ -71,7 +71,7 @@ hatch run test
 To install the lightweight pre-commit hooks for automatic formatting, lint fixes, non-mutating spell checking, and secret leak prevention:
 
 ```bash
-pre-commit install
+uvx pre-commit install
 ```
 
 Our pre-commit configuration is optimized for developer velocity: hooks execute in <1.5s on staged files only (`ruff-format`, `ruff-check --fix`, non-mutating `typos --force-exclude`, `detect-secrets`, root sanitization, and model-scoped `python -m imednet.models.engine --check`). Slower, whole-codebase checks (`mypy`, `python -m imednet.models.engine --typecheck`, `pytest`, `pylint-sim`, `vulture`, `pip-audit`) are reserved for pre-PR verification and CI.
@@ -358,6 +358,6 @@ Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/ci.yml` for PRs and `
 - **Unified Static Analysis:** Locally, we provide a centralized framework using Hatch on the active Python 3.12-3.14 interpreter under workspace security constraints. To execute Ruff, MyPy, secret scanning, `uvx`-isolated Semgrep, universal `uv.lock` auditing (`scripts/audit_dependencies.py`), and similarity audits locally, run:
   `hatch run lint:all` (or `uvx hatch run quality:all`)
 - **Adding or Updating Tools:** To add or update a package-scoped linting or security tool, do **not** add it to `.pre-commit-config.yaml` as an external hook or install it manually. Instead:
-  1. Add or update the dependency in the `[tool.hatch.envs.lint]` block in the root `pyproject.toml` (or invoke via pinned `uvx --from "<tool>==<version>"` when upstream vendor pins conflict with `[tool.uv].constraint-dependencies`).
+  1. Add or update the dependency in `[dependency-groups].dev` in the root `pyproject.toml` (or invoke it via a pinned `uvx --from "<tool>==<version>"` command when upstream vendor pins conflict with `[tool.uv].constraint-dependencies`), since `[tool.hatch.envs.lint]` is detached and wraps `uv run` / `uvx`.
   2. Define or update the command in the `[tool.hatch.envs.lint.scripts]` section.
   3. Ensure your new script is included in the `all` command sequence and the `quality` job in `.github/workflows/ci.yml` and `.github/workflows/main-assurance.yml` so local runs and CI stay aligned.

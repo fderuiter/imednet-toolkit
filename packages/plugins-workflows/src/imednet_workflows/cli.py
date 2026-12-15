@@ -81,6 +81,7 @@ from imednet.spi.utils import (
 from imednet.spi.validation import DataDictionary, ValidationSchemaProtocol
 
 from ._audit_cli import setup_audit_parsers
+from ._config_cli import setup_config_parsers
 
 if TYPE_CHECKING:
     from imednet.sdk import ImednetSDK
@@ -2382,6 +2383,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         resolve_phi_fields=_resolve_workflow_phi_fields,
         emit_line=_emit_line,
     )
+    setup_config_parsers(sub, emit_line=_emit_line)
     _setup_query_and_triage_parsers(sub)
 
 

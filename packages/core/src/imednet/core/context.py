@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from typing import Any, Literal, overload
 from unittest.mock import NonCallableMock
 
-from imednet.errors.validation import ConfigurationError
+from imednet.errors.validation import ConfigurationError, PathTraversalValidationError
+from imednet.utils.security import validate_partition_key
 from imednet.utils.url import sanitize_base_url, validate_path_segment
 from imednet.utils.validators import parse_bool
 
@@ -24,6 +25,9 @@ _active_security_key: contextvars.ContextVar[str | None] = contextvars.ContextVa
 )
 _active_strict_mode: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
     "active_strict_mode", default=None
+)
+_active_profile: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "active_profile", default=None
 )
 
 
@@ -75,6 +79,46 @@ def security_key_context(security_key: str | None) -> Iterator[None]:
         yield
     finally:
         reset_security_key_context(token)
+
+
+def _validate_profile_value(profile: str | None) -> str | None:
+    """Validate an optional profile identifier against empty values and path traversal."""
+    if profile is None:
+        return None
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError("Profile name must be a non-empty string.")
+    if profile in {".", ".."}:
+        raise PathTraversalValidationError(
+            f"Partition key must not contain relative directory references: {profile!r}"
+        )
+    validate_partition_key(profile)
+    return profile
+
+
+def set_profile_context(profile: str | None) -> contextvars.Token[str | None]:
+    """Set the active profile name for the current thread/task context."""
+    validated = _validate_profile_value(profile)
+    return _active_profile.set(validated)
+
+
+def reset_profile_context(token: contextvars.Token[str | None]) -> None:
+    """Reset the active profile name using a token from :func:`set_profile_context`."""
+    _active_profile.reset(token)
+
+
+def get_profile_context() -> str | None:
+    """Get the current profile name for the active thread/task context."""
+    return _active_profile.get()
+
+
+@contextmanager
+def profile_context(profile: str | None) -> Iterator[None]:
+    """Temporarily set the active profile name for the current thread/task context."""
+    token = set_profile_context(profile)
+    try:
+        yield
+    finally:
+        reset_profile_context(token)
 
 
 def _safe_context_attr(obj: Any, attr: str) -> Any:

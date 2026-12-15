@@ -21,15 +21,23 @@ versions.
 
 .. rubric:: Key properties
 
-* **AES-256 / Fernet payload encryption** — serialized ``StudyConfiguration``
-  JSON payloads are encrypted at rest before SQLite persistence using
-  ``cryptography.fernet.Fernet``. Key material is resolved from
-  ``IMEDNET_ENCRYPTION_KEY``, falling back to ``IMEDNET_SECURITY_KEY``, the
-  active ``security_key_context`` bound by ``ImednetSDK`` /
-  ``sdk.study_context(...)``, or the ``sdk`` security key captured during
-  ``commit_config``: a 32-byte URL-safe base64 Fernet key is used directly,
-  while passphrases are hashed with SHA-256 into a 32-byte key. Missing or
-  mismatched keys fail closed with ``ValueError``.
+* **AES-256 / Fernet payload encryption & MultiFernet key rotation** —
+  serialized ``StudyConfiguration`` JSON payloads are encrypted at rest before
+  SQLite persistence using ``cryptography.fernet.Fernet``. Active encryption
+  keys are resolved in strict order from ``IMEDNET_CONFIG_ENCRYPTION_KEY``,
+  then ``IMEDNET_ENCRYPTION_KEY``, then a dedicated owner-only (``0600``) local
+  key-ring file (``.config_keyring``) stored alongside the store base directory
+  and auto-provisioned atomically under ``filelock`` on first write. Write
+  encryption is decoupled from volatile authentication credentials
+  (``IMEDNET_SECURITY_KEY``, OIDC bearer tokens, and ``api_key``). Payloads are
+  decrypted via ``MultiFernet`` across all active key-ring entries followed by
+  a read-only legacy fallback list (``IMEDNET_SECURITY_KEY``, SDK session
+  ``fallback_key``, active ``security_key_context``, and
+  ``IMEDNET_LEGACY_ENCRYPTION_KEYS``). Rotate the local key ring via
+  :meth:`~imednet_workflows.config_version_control.ConfigVersionStore.rotate_encryption_key`
+  or ``imednet workflows config rotate-key`` to prepend a new primary key while
+  retaining prior keys for historical reads. Missing, mismatched, or overly
+  permissive key-ring files fail closed with ``ValueError``.
 * **Dynamic host path scoping & legacy fallback** — the base SQLite path
   defaults to ``IMEDNET_CONFIG_DB_PATH`` or
   ``~/.imednet/config_versions.sqlite3``. At runtime, ``db_path`` isolates

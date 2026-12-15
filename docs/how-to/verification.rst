@@ -17,25 +17,19 @@ Before proposing any code change, execute and pass all CI quality gates locally.
    .. code-block:: bash
 
       uvx pre-commit run --all-files
-      hatch run ruff format --check .
-      hatch run ruff check .
-      hatch run typos --force-exclude .
-      hatch run python -m imednet.models.engine --check
-      hatch run python -m imednet.models.engine --typecheck
-      hatch run mypy packages/core/src/imednet
-      hatch run mypy packages/plugins-workflows/src/imednet_workflows
-      hatch run mypy packages/providers-airflow/src/apache_airflow_providers_imednet
-      hatch run mypy packages/plugins-sinks/src/imednet_sinks
-      hatch run mypy packages/plugins-tui/src/imednet_tui
-      hatch run mypy examples
-      hatch run mypy tests/typing/endpoint_contracts.py
-      hatch run pytest -q \
-        --cov=imednet \
-        --cov=imednet_workflows \
-        --cov=apache_airflow_providers_imednet \
-        --cov=imednet_sinks \
-        --cov=imednet_tui \
-        --cov-fail-under=90
+      hatch run lint:fmt
+      hatch run lint:ruff-check
+      hatch run lint:typos-check
+      hatch run lint:model-stubs
+      hatch run lint:model-typecheck
+      hatch run lint:mypy-check packages/core/src/imednet
+      hatch run lint:mypy-check packages/plugins-workflows/src/imednet_workflows
+      hatch run lint:mypy-check packages/providers-airflow/src/apache_airflow_providers_imednet
+      hatch run lint:mypy-check packages/plugins-sinks/src/imednet_sinks
+      hatch run lint:mypy-check packages/plugins-tui/src/imednet_tui
+      hatch run lint:mypy-check examples
+      hatch run lint:mypy-check tests/typing/endpoint_contracts.py
+      hatch run verify-tests
 
 3. Fix every reported error before marking a task complete. Re-run until the entire sequence exits 0.
 4. Build documentation and confirm zero warnings:
@@ -117,7 +111,7 @@ requires ``IMEDNET_TEST_CONTAINERS=1`` with ``docker compose up -d --wait`` and
 suite and require explicit authorization and the live-test charter. Security
 exception ownership and review dates are in :doc:`/reference/security_exceptions`.
 
-With uv, run the expanded commands above via ``uv run`` and build documentation
-with ``uv run python scripts/build_docs.py``. The Hatch and uv routes use the
+With uv, run the expanded commands above via ``uv run --locked --all-packages --all-extras`` and build documentation
+with ``uv run --locked --group docs python scripts/build_docs.py``. The Hatch and uv routes use the
 same repository configuration and installed package sources; do not skip gates
 when using a different environment manager.

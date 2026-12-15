@@ -16,6 +16,10 @@ class _StdlibJsonFormatter(logging.Formatter):
             "name": record.name,
             "message": record.getMessage(),
         }
+        for field in ("study_key", "studyKey", "profile", "base_url"):
+            value = getattr(record, field, None)
+            if value is not None:
+                payload[field] = value
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
         return json.dumps(payload, default=str)

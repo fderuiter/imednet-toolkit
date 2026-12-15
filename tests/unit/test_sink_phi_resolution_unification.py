@@ -228,7 +228,7 @@ def test_spi_reexports_and_sink_enrichment_resolvers(
     )
     ConfigVersionStore().commit_config("STUDY_STORE", store_cfg, "commit store phi", sdk=sdk)
 
-    b_tok = set_base_url_context(None)
+    b_tok = set_base_url_context("https://origin-a.imednet.example")
     s_tok = set_security_key_context(None)
     try:
         # 1. Store resolution via study_key or record study_key when config.study_key is unset
@@ -598,8 +598,9 @@ def test_all_thirteen_export_paths_and_standalone_multi_origin_mask_custom_phi(
         assert long_map["clinicalScore"] == "98"
 
         # Path 13: Standalone write_batch across CSV, Parquet, SQL, DuckDB, and CustomSpiSink
-        # with IMEDNET_BASE_URL unset and NO active ImednetSDK session (committed to non-default origin!)
+        # with explicit IMEDNET_BASE_URL and NO active ImednetSDK session (cross-origin scan disabled by default)
         assert get_base_url_context() is None
+        monkeypatch.setenv("IMEDNET_BASE_URL", "https://edc.trn.imednetapi.com")
         standalone_rec = Record(
             record_id=777,
             study_key="STUDY_COMMITTED",
@@ -707,10 +708,18 @@ def test_guardrails_origin_isolation_fail_closed_exemptions_and_sdtm_birth_year(
     b_tok = set_base_url_context(None)
     s_tok = set_security_key_context(None)
     try:
-        # Unscoped lookup finds Origin A commit
-        resolved_unscoped = resolve_study_configuration("STUDY_ISO")
-        assert resolved_unscoped is not None
-        assert "medicalRecordNumber" in resolved_unscoped.phi_fields
+        # Unscoped lookup does NOT leak Origin A commit by default; explicit fallback or origin context finds it
+        assert resolve_study_configuration("STUDY_ISO") is None
+        resolved_fallback = ConfigVersionStore.resolve_committed_config(
+            "STUDY_ISO",
+            allow_multi_origin_fallback=True,
+        )
+        assert resolved_fallback is not None
+        assert "medicalRecordNumber" in resolved_fallback.phi_fields
+        with sdk_a:
+            resolved_origin_a = resolve_study_configuration("STUDY_ISO")
+            assert resolved_origin_a is not None
+            assert "medicalRecordNumber" in resolved_origin_a.phi_fields
 
         # 2. Strict single-origin isolation when IMEDNET_BASE_URL is set to Origin B
         monkeypatch.setenv("IMEDNET_BASE_URL", "https://origin-b.imednet.example")
@@ -721,7 +730,7 @@ def test_guardrails_origin_isolation_fail_closed_exemptions_and_sdtm_birth_year(
         with sdk_b:
             assert resolve_study_configuration("STUDY_ISO") is None
 
-        # Multi-origin conflict deterministically selects latest commit timestamp
+        # Multi-origin conflict never leaks by default; explicit legacy fallback selects latest commit timestamp
         sdk_b_commit, _ = _build_simulation_sdk(
             ["STUDY_ISO"],
             base_url="https://origin-b.imednet.example",
@@ -738,7 +747,11 @@ def test_guardrails_origin_isolation_fail_closed_exemptions_and_sdtm_birth_year(
         )
         b_tok_clear = set_base_url_context(None)
         try:
-            resolved_latest = resolve_study_configuration("STUDY_ISO")
+            assert resolve_study_configuration("STUDY_ISO") is None
+            resolved_latest = ConfigVersionStore.resolve_committed_config(
+                "STUDY_ISO",
+                allow_multi_origin_fallback=True,
+            )
             assert resolved_latest is not None
             assert "siteChartId" in resolved_latest.phi_fields
         finally:
@@ -773,61 +786,64 @@ def test_guardrails_origin_isolation_fail_closed_exemptions_and_sdtm_birth_year(
 
         # Restore valid key and verify structural exemptions + 21 CFR Part 11 SDTM 4-digit birth-year truncation
         monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", valid_key)
-
-        sdtm_mapping = {
-            "STUDYID": "STUDY_ISO",
-            "USUBJID": "STUDY_ISO-SUBJ-001",
-            "SUBJID": "SUBJ-001",
-            "study_key": "STUDY_ISO",
-            "subject_key": "SUBJ-001",
-            "record_id": 1001,
-            "BRTHDTC": "1980-05-20",
-            "medicalRecordNumber": MARKER_MRN,
-            "siteChartId": MARKER_CHART,
-            "ssn": MARKER_SSN,
-        }
-        redacted_map = redact_batch_records(
-            sdtm_mapping,
-            mask_phi=True,
-            as_sdtm=True,
-            config=SinkConfig(study_key="STUDY_ISO", mask_phi=True, as_sdtm=True),
-        )
-        assert redacted_map["STUDYID"] == "STUDY_ISO"
-        assert redacted_map["USUBJID"] == "STUDY_ISO-SUBJ-001"
-        assert redacted_map["SUBJID"] == "SUBJ-001"
-        assert redacted_map["study_key"] == "STUDY_ISO"
-        assert redacted_map["subject_key"] == "SUBJ-001"
-        assert redacted_map["record_id"] == 1001
-        assert redacted_map["BRTHDTC"] == "1980"
-        assert redacted_map["medicalRecordNumber"] == MASKED_SENTINEL
-        assert redacted_map["siteChartId"] == MASKED_SENTINEL
-        assert redacted_map["ssn"] == MASKED_SENTINEL
-
-        # Verify DataFrame and single-pass generator inputs to redact_batch_records
-        sdtm_df = pd.DataFrame([sdtm_mapping])
-        redacted_df = redact_batch_records(
-            sdtm_df,
-            mask_phi=True,
-            as_sdtm=True,
-            study_key="STUDY_ISO",
-        )
-        assert redacted_df.loc[0, "STUDYID"] == "STUDY_ISO"
-        assert redacted_df.loc[0, "USUBJID"] == "STUDY_ISO-SUBJ-001"
-        assert redacted_df.loc[0, "BRTHDTC"] == "1980"
-        assert redacted_df.loc[0, "medicalRecordNumber"] == MASKED_SENTINEL
-        assert redacted_df.loc[0, "siteChartId"] == MASKED_SENTINEL
-
-        def _gen_records() -> Iterator[dict[str, Any]]:
-            yield {
+        b_tok_origin_b = set_base_url_context("https://origin-b.imednet.example")
+        try:
+            sdtm_mapping = {
+                "STUDYID": "STUDY_ISO",
+                "USUBJID": "STUDY_ISO-SUBJ-001",
+                "SUBJID": "SUBJ-001",
                 "study_key": "STUDY_ISO",
-                "subject_key": "SUBJ-GEN",
+                "subject_key": "SUBJ-001",
+                "record_id": 1001,
+                "BRTHDTC": "1980-05-20",
                 "medicalRecordNumber": MARKER_MRN,
+                "siteChartId": MARKER_CHART,
+                "ssn": MARKER_SSN,
             }
+            redacted_map = redact_batch_records(
+                sdtm_mapping,
+                mask_phi=True,
+                as_sdtm=True,
+                config=SinkConfig(study_key="STUDY_ISO", mask_phi=True, as_sdtm=True),
+            )
+            assert redacted_map["STUDYID"] == "STUDY_ISO"
+            assert redacted_map["USUBJID"] == "STUDY_ISO-SUBJ-001"
+            assert redacted_map["SUBJID"] == "SUBJ-001"
+            assert redacted_map["study_key"] == "STUDY_ISO"
+            assert redacted_map["subject_key"] == "SUBJ-001"
+            assert redacted_map["record_id"] == 1001
+            assert redacted_map["BRTHDTC"] == "1980"
+            assert redacted_map["medicalRecordNumber"] == MASKED_SENTINEL
+            assert redacted_map["siteChartId"] == MASKED_SENTINEL
+            assert redacted_map["ssn"] == MASKED_SENTINEL
 
-        gen_out = redact_batch_records(_gen_records(), mask_phi=True)
-        assert len(gen_out) == 1
-        assert gen_out[0]["subject_key"] == "SUBJ-GEN"
-        assert gen_out[0]["medicalRecordNumber"] == MASKED_SENTINEL
+            # Verify DataFrame and single-pass generator inputs to redact_batch_records
+            sdtm_df = pd.DataFrame([sdtm_mapping])
+            redacted_df = redact_batch_records(
+                sdtm_df,
+                mask_phi=True,
+                as_sdtm=True,
+                study_key="STUDY_ISO",
+            )
+            assert redacted_df.loc[0, "STUDYID"] == "STUDY_ISO"
+            assert redacted_df.loc[0, "USUBJID"] == "STUDY_ISO-SUBJ-001"
+            assert redacted_df.loc[0, "BRTHDTC"] == "1980"
+            assert redacted_df.loc[0, "medicalRecordNumber"] == MASKED_SENTINEL
+            assert redacted_df.loc[0, "siteChartId"] == MASKED_SENTINEL
+
+            def _gen_records() -> Iterator[dict[str, Any]]:
+                yield {
+                    "study_key": "STUDY_ISO",
+                    "subject_key": "SUBJ-GEN",
+                    "medicalRecordNumber": MARKER_MRN,
+                }
+
+            gen_out = redact_batch_records(_gen_records(), mask_phi=True)
+            assert len(gen_out) == 1
+            assert gen_out[0]["subject_key"] == "SUBJ-GEN"
+            assert gen_out[0]["medicalRecordNumber"] == MASKED_SENTINEL
+        finally:
+            reset_base_url_context(b_tok_origin_b)
 
         # Also verify export_to_csv with extra MappingRule + phiFields in SDTM and non-SDTM modes
         mapped_extra = StudyConfiguration(
