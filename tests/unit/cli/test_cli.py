@@ -908,6 +908,46 @@ def test_export_parquet_missing_pyarrow(runner: CliRunner, monkeypatch: pytest.M
     assert result.stdout == ""
 
 
+def test_export_csv_missing_pandas(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that export csv missing pandas prints an actionable install hint."""
+    original_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str) -> object | None:
+        """Helper function to fake find spec."""
+        if name == "pandas":
+            return None
+        return original_find_spec(name)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    result = runner.invoke(cli.app, ["--simulation", "export", "csv", "STUDY", "out.csv"])
+    assert result.exit_code == 1
+    assert "pandas is required for CSV export" in result.stderr
+    assert 'pip install "imednet[export]"' in result.stderr
+    assert "Unexpected error:" not in result.stderr
+    assert result.stdout == ""
+
+
+def test_export_excel_missing_dependencies(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that export excel missing openpyxl prints an actionable install hint."""
+    original_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str) -> object | None:
+        """Helper function to fake find spec."""
+        if name == "openpyxl":
+            return None
+        return original_find_spec(name)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    result = runner.invoke(cli.app, ["--simulation", "export", "excel", "STUDY", "out.xlsx"])
+    assert result.exit_code == 1
+    assert "pandas and openpyxl are required for Excel export" in result.stderr
+    assert 'pip install "imednet[export]"' in result.stderr
+    assert "Unexpected error:" not in result.stderr
+    assert result.stdout == ""
+
+
 def test_export_sql_missing_sqlalchemy(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that export sql missing sqlalchemy."""
     original_find_spec = importlib.util.find_spec
@@ -925,6 +965,24 @@ def test_export_sql_missing_sqlalchemy(runner: CliRunner, monkeypatch: pytest.Mo
     )
     assert result.exit_code == 1
     assert "SQLAlchemy is required" in result.stderr
+    assert 'pip install "imednet[export]"' in result.stderr
+    assert "Unexpected error:" not in result.stderr
+    assert result.stdout == ""
+
+
+def test_export_json_missing_mapper_plugin(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that export json missing RecordMapper plugin prints a clean dependency error."""
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_kwargs: [])
+    result = runner.invoke(cli.app, ["--simulation", "export", "json", "STUDY", "out.json"])
+    assert result.exit_code == 1
+    assert "Dependency Error:" in result.stderr
+    assert 'pip install "imednet[export]"' in result.stderr
+    assert "imednet-workflows" in result.stderr
+    assert "Unexpected error:" not in result.stderr
     assert result.stdout == ""
 
 

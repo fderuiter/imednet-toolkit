@@ -173,7 +173,7 @@ def _record_mapper() -> Any:
     if not mappers:
         raise ImportError(
             "Record export requires an installed mapper plugin. "
-            "Please install a package that provides this capability."
+            'Install with: pip install "imednet[export]" (or pip install imednet-workflows).'
         )
     return mappers[0].load()
 

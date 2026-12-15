@@ -273,6 +273,10 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         msg = f"{msg} ({cause_msg})"
                 print_error(f"Export Error: {msg}")
                 sys.exit(1)
+            except ImportError as exc:
+                msg = _redact_secrets(str(exc), sdk=sdk)
+                print_error(f"Dependency Error: {msg}")
+                sys.exit(1)
             except KeyboardInterrupt:
                 clear_line()
                 print_error("\nAborted by user.")
