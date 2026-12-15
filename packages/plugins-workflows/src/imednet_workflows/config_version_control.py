@@ -32,12 +32,19 @@ from imednet.spi.utils import (
     extract_sdk_security_key,
     flatten,
     get_base_url_context,
+    get_profile_context,
     get_security_key_context,
     get_study_context,
     sdk_governance_context,
     set_security_key_context,
     sqlite_connection,
     validate_partition_key,
+)
+
+from ._store_paths import (
+    ensure_secure_directory,
+    resolve_effective_profile,
+    validate_profile_name,
 )
 
 _MAX_RAW_DB_PATH_CACHE = 64
@@ -65,7 +72,7 @@ class _OriginLayout:
 
 
 _RAW_DB_PATH_CACHE: dict[tuple[str, str, str], Path] = {}
-_ORIGIN_LAYOUT_CACHE: dict[tuple[str, str], _OriginLayout] = {}
+_ORIGIN_LAYOUT_CACHE: dict[tuple[str, str, str | None], _OriginLayout] = {}
 _BASE_DIR_ENTRIES_CACHE: dict[tuple[Path, int, int, int, int, int, int], frozenset[str]] = {}
 _HOST_SUBDIR_CACHE: dict[
     tuple[Path, int, int, int, int, int, int], tuple[frozenset[str], frozenset[str]]
@@ -293,25 +300,40 @@ def _resolve_effective_base_url(pinned_base_url: str | None = None) -> tuple[str
 
 
 def _get_origin_layout(
-    base_db_path: Path, *, base_url_override: str | None = None
+    base_db_path: Path,
+    *,
+    base_url_override: str | None = None,
+    profile: str | None = None,
 ) -> _OriginLayout:
-    """Validate active study context and return memoized canonical/legacy layout for ``base_db_path``."""
+    """Validate active study/profile context and return memoized canonical/legacy layout."""
     ctx_study_key = get_study_context()
     if ctx_study_key:
         validate_partition_key(ctx_study_key)
 
+    validated_profile = validate_profile_name(profile)
     base_url = (
         base_url_override if base_url_override is not None else _resolve_effective_base_url()[0]
     )
-    cache_key = (os.fspath(base_db_path), base_url)
+    cache_key = (os.fspath(base_db_path), base_url, validated_profile)
     cached = _bounded_cache_get(_ORIGIN_LAYOUT_CACHE, cache_key)
     if cached is not None:
         return cast(_OriginLayout, cached)
 
     sanitized_url = _sanitize_base_url_for_path(base_url)
-    base_dir = base_db_path.parent
+    root_dir = base_db_path.parent
+    resolved_root = root_dir.resolve()
+    if validated_profile is not None:
+        base_dir = root_dir / "profiles" / validated_profile
+        resolved_base = base_dir.resolve()
+        if resolved_base == resolved_root or not resolved_base.is_relative_to(resolved_root):
+            raise PathTraversalValidationError(
+                f"Resolved profile directory {resolved_base} escapes base directory {resolved_root}"
+            )
+    else:
+        base_dir = root_dir
+        resolved_base = resolved_root
+
     host_dir = base_dir / sanitized_url
-    resolved_base = base_dir.resolve()
     resolved_host = host_dir.resolve()
     if not resolved_host.is_relative_to(resolved_base):
         raise PathTraversalValidationError(
@@ -322,7 +344,8 @@ def _get_origin_layout(
     canonical_db_path = host_dir / db_name
     flat_db_path = (
         base_db_path
-        if base_db_path != canonical_db_path
+        if validated_profile is None
+        and base_db_path != canonical_db_path
         and base_db_path.resolve().is_relative_to(resolved_base)
         else None
     )
@@ -434,6 +457,7 @@ class ConfigVersionStore:
         *,
         base_url: str | None = None,
         sdk: Any = None,
+        profile: str | None = None,
     ) -> None:
         """Initialize the configuration version store.
 
@@ -441,7 +465,10 @@ class ConfigVersionStore:
             db_path: Path to the SQLite database file.
             base_url: Optional explicit API origin URL to pin this store to.
             sdk: Optional SDK instance to extract pinned origin and session credentials from.
+            profile: Optional profile name for directory isolation under
+                ``~/.imednet/profiles/<profile>/<host>/config_versions.sqlite3``.
         """
+        self._profile: str | None = resolve_effective_profile(profile)
         self._original_db_path = _get_raw_db_path(db_path)
         self._lock = RLock()
         self._sdk_security_key: str | None = (
@@ -463,6 +490,11 @@ class ConfigVersionStore:
         self._ensure_schema_initialized(self.db_path)
 
     @property
+    def profile(self) -> str | None:
+        """Return the optional profile name partitioning this configuration store."""
+        return self._profile
+
+    @property
     def db_path(self) -> Path:
         """Return the dynamically selected database file path based on pinned or active base URL."""
         return self._get_get_dynamic_db_path()
@@ -474,11 +506,18 @@ class ConfigVersionStore:
 
     @staticmethod
     def _get_dynamic_db_path_no_create(
-        base_db_path: Path, *, pinned_base_url: str | None = None
+        base_db_path: Path,
+        *,
+        pinned_base_url: str | None = None,
+        profile: str | None = None,
     ) -> Path:
-        """Compute host-scoped dynamic DB path without splitting by study_context or creating dirs."""
+        """Compute host- and profile-scoped dynamic DB path without creating dirs."""
         effective_url, _ = _resolve_effective_base_url(pinned_base_url)
-        return _get_origin_layout(base_db_path, base_url_override=effective_url).canonical_db_path
+        return _get_origin_layout(
+            base_db_path,
+            base_url_override=effective_url,
+            profile=profile,
+        ).canonical_db_path
 
     @staticmethod
     def _get_legacy_db_paths_no_create(base_db_path: Path, study_key: str) -> list[Path]:
@@ -694,11 +733,25 @@ class ConfigVersionStore:
         raw_db_path: Path,
         layout: _OriginLayout,
         base_entries: frozenset[str],
+        *,
+        profile: str | None = None,
+        allow_multi_origin_fallback: bool = False,
     ) -> list[tuple[_OriginLayout, frozenset[str], frozenset[str]]]:
-        """Return ``(cand_layout, cand_entries, cand_subdirs)`` for discovered multi-origin host directories."""
-        if _has_explicit_origin_context():
+        """Return ``(cand_layout, cand_entries, cand_subdirs)`` for discovered multi-origin host directories.
+
+        Disabled by default to prevent cross-origin commit leakage; callers must explicitly
+        opt in via ``allow_multi_origin_fallback=True``.
+        """
+        if not allow_multi_origin_fallback or _has_explicit_origin_context():
             return []
-        skipped_entries = {layout.host_dir.name, "localhost", layout.db_name, ".", ".."}
+        skipped_entries = {
+            layout.host_dir.name,
+            "localhost",
+            "profiles",
+            layout.db_name,
+            ".",
+            "..",
+        }
         scanned = 0
         discovered: list[tuple[_OriginLayout, frozenset[str], frozenset[str]]] = []
         for entry_name in sorted(base_entries):
@@ -715,6 +768,7 @@ class ConfigVersionStore:
                 cand_layout = _get_origin_layout(
                     raw_db_path,
                     base_url_override=f"https://{entry_name}",
+                    profile=profile,
                 )
             except PathTraversalValidationError:
                 continue
@@ -726,11 +780,19 @@ class ConfigVersionStore:
         return discovered
 
     @classmethod
-    def resolve_committed_config(cls, study_key: str) -> StudyConfiguration | None:
+    def resolve_committed_config(
+        cls,
+        study_key: str,
+        *,
+        profile: str | None = None,
+        base_url: str | None = None,
+        allow_multi_origin_fallback: bool = False,
+    ) -> StudyConfiguration | None:
         """Read the latest committed :class:`StudyConfiguration` without creating empty DB files."""
         validate_partition_key(study_key)
+        effective_profile = resolve_effective_profile(profile)
         if hasattr(cls.get_history, "_mock_name") or hasattr(cls.rollback_config, "_mock_name"):
-            store = cls()
+            store = cls(base_url=base_url, profile=effective_profile)
             history = store.get_history(study_key)
             if not history or not isinstance(history, list):
                 return None
@@ -741,8 +803,14 @@ class ConfigVersionStore:
             return cfg if isinstance(cfg, StudyConfiguration) else None
 
         raw_db_path = _get_raw_db_path()
-        effective_url, allow_localhost_fallback = _resolve_effective_base_url()
-        layout = _get_origin_layout(raw_db_path, base_url_override=effective_url)
+        effective_url, allow_localhost_fallback = _resolve_effective_base_url(base_url)
+        if effective_profile is not None:
+            allow_localhost_fallback = False
+        layout = _get_origin_layout(
+            raw_db_path,
+            base_url_override=effective_url,
+            profile=effective_profile,
+        )
         base_entries = _get_base_dir_entries(layout.base_dir, layout.db_name)
         if base_entries is None:
             return None
@@ -759,7 +827,9 @@ class ConfigVersionStore:
                 )
                 if resolved is not None:
                     return resolved
-            has_legacy_study_dir = bool(study_key and study_key in host_subdirs)
+            has_legacy_study_dir = bool(
+                effective_profile is None and study_key and study_key in host_subdirs
+            )
 
         has_localhost_legacy = False
         if allow_localhost_fallback and "localhost" in base_entries:
@@ -775,7 +845,17 @@ class ConfigVersionStore:
                     return resolved
             has_localhost_legacy = bool(study_key and study_key in lh_subdirs)
 
-        multi_origins = cls._scan_multi_origin_entries(raw_db_path, layout, base_entries)
+        multi_origins = (
+            cls._scan_multi_origin_entries(
+                raw_db_path,
+                layout,
+                base_entries,
+                profile=effective_profile,
+                allow_multi_origin_fallback=allow_multi_origin_fallback,
+            )
+            if allow_multi_origin_fallback and base_url is None
+            else []
+        )
         if multi_origins:
             matched_candidates: list[tuple[Path, StudyConfiguration]] = []
             legacy_host_candidates: list[Path] = []
@@ -829,7 +909,11 @@ class ConfigVersionStore:
                     if resolved is not None:
                         return resolved
 
-        has_flat_db = layout.flat_db_path is not None and layout.db_name in base_entries
+        has_flat_db = (
+            effective_profile is None
+            and layout.flat_db_path is not None
+            and layout.db_name in base_entries
+        )
         if (
             hasattr(cls.resolve_legacy_committed_config, "_mock_name")
             or has_legacy_study_dir
@@ -855,6 +939,7 @@ class ConfigVersionStore:
             os.environ.get("IMEDNET_BASE_URL") or "",
             get_base_url_context(),
             get_study_context(),
+            get_profile_context(),
             is_home_patched,
             home_tok,
             time.monotonic_ns() // 50_000_000,
@@ -863,6 +948,9 @@ class ConfigVersionStore:
     @classmethod
     def resolve_committed_study_keys(
         cls,
+        *,
+        profile: str | None = None,
+        allow_multi_origin_fallback: bool = False,
     ) -> tuple[tuple[Any, ...], frozenset[str]] | None:
         """Return ``(state_token, known_study_keys)`` across active SQLite/legacy paths, or ``None`` if mocked."""
         if (
@@ -878,10 +966,17 @@ class ConfigVersionStore:
 
         token = cls.current_store_state_token()
         try:
+            effective_profile = resolve_effective_profile(profile)
             raw_db_path = _get_raw_db_path()
             effective_url, allow_localhost_fallback = _resolve_effective_base_url()
-            layout = _get_origin_layout(raw_db_path, base_url_override=effective_url)
-        except PathTraversalValidationError:
+            if effective_profile is not None:
+                allow_localhost_fallback = False
+            layout = _get_origin_layout(
+                raw_db_path,
+                base_url_override=effective_url,
+                profile=effective_profile,
+            )
+        except (PathTraversalValidationError, ValueError):
             return (token, frozenset())
 
         base_entries = _get_base_dir_entries(layout.base_dir, layout.db_name)
@@ -894,7 +989,8 @@ class ConfigVersionStore:
             host_entries, host_subdirs = _get_host_dir_listing(layout.host_dir, layout.db_name)
             if layout.db_name in host_entries:
                 db_candidates.append(layout.canonical_db_path)
-            known_keys.update(host_subdirs)
+            if effective_profile is None:
+                known_keys.update(host_subdirs)
 
         if allow_localhost_fallback and "localhost" in base_entries:
             lh_layout = _get_origin_layout(raw_db_path, base_url_override="http://localhost")
@@ -904,13 +1000,22 @@ class ConfigVersionStore:
             known_keys.update(lh_subdirs)
 
         for cand_layout, cand_entries, cand_subdirs in cls._scan_multi_origin_entries(
-            raw_db_path, layout, base_entries
+            raw_db_path,
+            layout,
+            base_entries,
+            profile=effective_profile,
+            allow_multi_origin_fallback=allow_multi_origin_fallback,
         ):
             if cand_layout.db_name in cand_entries:
                 db_candidates.append(cand_layout.canonical_db_path)
-            known_keys.update(cand_subdirs)
+            if effective_profile is None:
+                known_keys.update(cand_subdirs)
 
-        if layout.flat_db_path is not None and layout.db_name in base_entries:
+        if (
+            effective_profile is None
+            and layout.flat_db_path is not None
+            and layout.db_name in base_entries
+        ):
             db_candidates.append(layout.flat_db_path)
 
         for db_cand in db_candidates:
@@ -921,20 +1026,27 @@ class ConfigVersionStore:
         return (token, frozenset(known_keys))
 
     def _get_get_dynamic_db_path(self) -> Path:
-        """Resolve database path dynamically based on pinned or active base URL without splitting by study_context."""
+        """Resolve database path dynamically based on pinned or active base URL and profile."""
         pinned = getattr(self, "_pinned_base_url", None)
+        profile = getattr(self, "_profile", None)
         result = self._get_dynamic_db_path_no_create(
             self._original_db_path,
             pinned_base_url=pinned,
+            profile=profile,
         )
         parent_existed = result.parent.exists()
-        result.parent.mkdir(parents=True, exist_ok=True)
+        if profile is not None:
+            ensure_secure_directory(result.parent, harden_existing_leaf=True)
+        else:
+            result.parent.mkdir(parents=True, exist_ok=True)
         if not parent_existed:
             _bump_write_generation()
         return result
 
     def _get_fallback_localhost_db_path(self) -> Path | None:
         """Return existing legacy ``localhost`` SQLite path when resolved origin is production."""
+        if getattr(self, "_profile", None) is not None:
+            return None
         pinned = getattr(self, "_pinned_base_url", None)
         _effective_url, allow_localhost_fallback = _resolve_effective_base_url(pinned)
         if not allow_localhost_fallback:
