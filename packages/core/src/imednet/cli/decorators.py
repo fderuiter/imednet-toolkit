@@ -68,16 +68,17 @@ def cli_secret_context(*secrets: str | None) -> Iterator[None]:
         _CLI_RUNTIME_SECRETS.reset(token)
 
 
+def _collect_cli_secret_values() -> list[str]:
+    """Return active CLI secret values from environment variables and runtime context."""
+    secret_values = [val for env_var in _CLI_SECRET_ENV_VARS if (val := os.environ.get(env_var))]
+    secret_values.extend(_CLI_RUNTIME_SECRETS.get())
+    return secret_values
+
+
 def _redact_env_and_runtime_secrets(msg: str) -> str:
     """Replace active environment and runtime CLI secret literals with ``********``."""
     redacted = msg
-    secret_values: list[str] = []
-    for env_var in _CLI_SECRET_ENV_VARS:
-        val = os.environ.get(env_var)
-        if val:
-            secret_values.append(val)
-    secret_values.extend(_CLI_RUNTIME_SECRETS.get())
-    for val in secret_values:
+    for val in _collect_cli_secret_values():
         if val in redacted:
             redacted = redacted.replace(val, "********")
         stripped = val.strip()
