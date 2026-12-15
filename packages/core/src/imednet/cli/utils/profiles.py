@@ -212,6 +212,20 @@ class ProfileSpec:
             return AUTH_MODE_OIDC
         return AUTH_MODE_API_KEY
 
+    @property
+    def secret_env_vars(self) -> tuple[str, ...]:
+        """Return configured custom secret environment variable names for redaction."""
+        return tuple(
+            cleaned
+            for var_name in (
+                self.api_key_env,
+                self.security_key_env,
+                self.oidc_token_env,
+                self.oidc_public_key_env,
+            )
+            if isinstance(var_name, str) and (cleaned := var_name.strip())
+        )
+
 
 @dataclass(frozen=True)
 class ProfileRegistry:
@@ -345,18 +359,11 @@ def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
         raise ConfigurationError("Profiles config '[profiles]' section must be a table")
 
     profiles: dict[str, ProfileSpec] = {}
-    custom_secret_env_vars: list[str | None] = []
+    custom_secret_env_vars: list[str] = []
     for prof_name, prof_entry in raw_profiles.items():
         spec = _parse_profile_entry(str(prof_name), prof_entry)
         profiles[spec.name] = spec
-        custom_secret_env_vars.extend(
-            (
-                spec.api_key_env,
-                spec.security_key_env,
-                spec.oidc_token_env,
-                spec.oidc_public_key_env,
-            )
-        )
+        custom_secret_env_vars.extend(spec.secret_env_vars)
 
     if custom_secret_env_vars:
         from imednet.cli._redaction import register_cli_secret_env_vars
@@ -453,12 +460,7 @@ def resolve_profile_config(
     """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
     from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
 
-    register_cli_secret_env_vars(
-        profile.api_key_env,
-        profile.security_key_env,
-        profile.oidc_token_env,
-        profile.oidc_public_key_env,
-    )
+    register_cli_secret_env_vars(*profile.secret_env_vars)
 
     effective_sim = (
         bool(simulation_override) if simulation_override is not None else profile.simulation

@@ -73,3 +73,20 @@ def test_airflow_provider_cannot_import_sinks(tmp_path, statement):
     path.write_text(statement)
     errors = violations(path, tmp_path)
     assert any("Airflow provider cannot import sinks" in error for error in errors)
+
+
+def test_public_symbols_tracks_imednet_all(tmp_path):
+    """PUBLIC_SYMBOLS stays synchronized with imednet.__all__ without manual duplication."""
+    from import_rules import PUBLIC_SYMBOLS
+
+    import imednet
+
+    expected = frozenset(name for name in imednet.__all__ if name != "__version__")
+    assert PUBLIC_SYMBOLS == expected
+    assert "OIDCVerificationConfig" in PUBLIC_SYMBOLS
+    assert "StudyTarget" in PUBLIC_SYMBOLS
+
+    path = tmp_path / "imednet_workflows" / "example.py"
+    path.parent.mkdir(parents=True)
+    path.write_text("from imednet import OIDCVerificationConfig, StudyTarget\n")
+    assert violations(path, tmp_path) == []

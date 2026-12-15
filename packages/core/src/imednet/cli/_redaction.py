@@ -74,14 +74,7 @@ def _collect_profile_secret_env_vars() -> set[str]:
 
         registry = load_profile_registry()
         for profile in registry.profiles.values():
-            for var_name in (
-                profile.api_key_env,
-                profile.security_key_env,
-                profile.oidc_token_env,
-                profile.oidc_public_key_env,
-            ):
-                if isinstance(var_name, str) and var_name.strip():
-                    env_vars.add(var_name.strip())
+            env_vars.update(profile.secret_env_vars)
     return env_vars
 
 

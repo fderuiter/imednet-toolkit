@@ -426,3 +426,80 @@ oidc_algorithms = ["HS256"]
         assert sdk_no_aud.config.oidc_verification is not None
         assert sdk_no_aud.config.oidc_verification.audience is None
         assert sdk_no_aud.auth.get_headers() == {"Authorization": f"Bearer {uat_token}"}
+
+
+def test_profile_oidc_public_key_dynamic_cli_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ProfileSpec.secret_env_vars and CLI redaction scrub custom and env_file OIDC public keys."""
+    from imednet.cli._redaction import (
+        _extract_config_secrets,
+        redact_cli_secrets,
+        set_active_profile_secrets,
+    )
+
+    custom_env_secret = "custom-oidc-env-hmac-secret-999"  # pragma: allowlist secret
+    env_file_secret = "env-file-only-oidc-hmac-secret-888"  # pragma: allowlist secret
+    uat_token = _make_hs256_jwt(
+        {"sub": "uat-user", "iss": "https://uat.idp.example", "exp": int(time.time()) + 600},
+        env_file_secret,
+    )
+
+    monkeypatch.setenv("CUSTOM_UAT_OIDC_PUBKEY", custom_env_secret)
+
+    profile_custom = ProfileSpec(
+        name="uat-custom-key",
+        base_url="https://uat.imednetapi.com",
+        auth_mode=AUTH_MODE_OIDC,
+        oidc_token_env="CUSTOM_UAT_OIDC_TOKEN",
+        oidc_public_key_env="CUSTOM_UAT_OIDC_PUBKEY",
+    )
+    assert profile_custom.secret_env_vars == (
+        "CUSTOM_UAT_OIDC_TOKEN",
+        "CUSTOM_UAT_OIDC_PUBKEY",
+    )
+
+    env_file = tmp_path / "uat_redact.env"
+    env_file.write_text(
+        f"IMEDNET_OIDC_TOKEN={uat_token}\n"
+        f"IMEDNET_OIDC_PUBLIC_KEY={env_file_secret}\n"
+        "IMEDNET_OIDC_ISSUER=https://uat.idp.example\n"
+        "IMEDNET_OIDC_ALGORITHMS=HS256\n",
+        encoding="utf-8",
+    )
+    profile_env_file = ProfileSpec(
+        name="uat-env-file",
+        base_url="https://uat.imednetapi.com",
+        auth_mode=AUTH_MODE_OIDC,
+        env_file=str(env_file),
+        oidc_public_key_env="CUSTOM_UAT_OIDC_PUBKEY",
+    )
+
+    try:
+        cfg = resolve_profile_config(profile_env_file)
+        assert cfg.oidc_verification is not None
+        assert cfg.oidc_verification.public_key == custom_env_secret
+        assert custom_env_secret in _extract_config_secrets(cfg)
+
+        redacted_custom = redact_cli_secrets(f"Failed verifying with {custom_env_secret}")
+        assert custom_env_secret not in redacted_custom
+        assert "********" in redacted_custom
+
+        # Profile reading IMEDNET_OIDC_PUBLIC_KEY solely from env_file (not in os.environ)
+        profile_only_file = ProfileSpec(
+            name="uat-only-file",
+            base_url="https://uat.imednetapi.com",
+            auth_mode=AUTH_MODE_OIDC,
+            env_file=str(env_file),
+        )
+        cfg_file = resolve_profile_config(profile_only_file)
+        assert cfg_file.oidc_verification is not None
+        assert cfg_file.oidc_verification.public_key == env_file_secret
+        assert env_file_secret in _extract_config_secrets(cfg_file)
+
+        redacted_file = redact_cli_secrets(f"Failed verifying with {env_file_secret}")
+        assert env_file_secret not in redacted_file
+        assert "********" in redacted_file
+    finally:
+        set_active_profile_secrets()
