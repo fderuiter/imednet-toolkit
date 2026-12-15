@@ -27,6 +27,57 @@ Use typed exceptions to respond to different failure modes:
    except ServerError as exc:
        print(f"Server error: {exc}")
 
+Pagination retries and completeness
+-----------------------------------
+
+When a transient read timeout occurs during an idempotent page request, the
+default retry policy retries that request within the configured retry budget.
+If the retry succeeds, iteration continues from that page. Rows already yielded
+from earlier pages stay with the caller and the SDK does not fetch them again
+as part of the request retry.
+
+When the paginator needs to decide whether to fetch another page, it uses
+``totalPages``. When it is missing from a full page, the paginator raises :class:`~imednet.errors.PaginationError` before
+yielding rows from that page. Earlier pages may already have been consumed.
+When ``totalPages`` is missing from a short page, the paginator treats it as the
+last page. The paginator does not validate completeness against
+``totalElements``, even when that field suggests more rows were expected. An
+empty result with zero pages and zero elements also exhausts normally. A
+successful HTTP response follows these rules without a request retry.
+
+For a fixed snapshot, get a trustworthy count of distinct study keys for the
+same query, filters, and snapshot. The example stages one row per key and calls
+the application's commit function only after the count matches. Supply a
+``commit_snapshot`` function that publishes the staged rows and advances the
+checkpoint together, ideally in one transaction.
+
+.. testcode::
+
+   from collections.abc import Callable
+
+   from imednet import ImednetSDK
+   from imednet.models.studies import Study
+
+   def load_study_snapshot(
+       sdk: ImednetSDK,
+       expected_count: int,
+       commit_snapshot: Callable[[dict[str, Study]], None],
+   ) -> None:
+       staged = {study.study_key: study for study in sdk.studies.list()}
+       if len(staged) != expected_count:
+           raise ValueError(
+               f"Incomplete snapshot: expected {expected_count} distinct studies, "
+               f"received {len(staged)}."
+           )
+       commit_snapshot(staged)
+
+If iteration raises or the count differs, keep the previous checkpoint. A
+matching count verifies cardinality. To verify which keys were returned, reconcile
+against an independent inventory. For a mutable result set, obtain a stable
+snapshot before treating any count as authoritative. Restarting iteration can
+replay rows from earlier pages. If you write rows before validation, make those writes
+idempotent, for example by upserting by study key.
+
 Custom strategies
 -----------------
 

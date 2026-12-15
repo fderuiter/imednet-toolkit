@@ -63,7 +63,8 @@ List studies asynchronously and optionally poll a job:
 
    asyncio.run(main())
 
-For synchronous usage, see :doc:`quick_start`.
+For synchronous usage, see :doc:`quick_start`. Async records use the same
+:ref:`records-to-rows` mapping for incremental loads.
 
 The example script :doc:`examples/async_quick_start` provides a runnable version that
 validates required environment variables and optionally polls a job when
