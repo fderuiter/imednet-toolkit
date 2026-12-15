@@ -60,6 +60,7 @@ from imednet.orchestration.orchestrator import (
 from imednet.orchestration.types import (
     AsyncStudyWorkerCallable,
     OrchestratorResult,
+    StudyTarget,
     StudyWorkerCallable,
     T_Output,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "MultiStudyOrchestrator",
     "OrchestratorResult",
     "StudyContextLogAdapter",
+    "StudyTarget",
     "StudyWorkerCallable",
     "T_Output",
     "make_study_logger",

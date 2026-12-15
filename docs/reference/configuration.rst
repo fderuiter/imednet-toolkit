@@ -70,10 +70,13 @@ Environment Variables
      - Enable the opt-in local CDASH/SDTM naming-prefix heuristic on ``MappingRule`` and ``StudyConfiguration``.
      - ``false``
    * - IMEDNET_CONFIG_ENCRYPTION_KEY
-     - Optional dedicated Fernet key or passphrase used by ``ConfigVersionStore`` to encrypt and decrypt ``StudyConfiguration`` payloads at rest (takes precedence over ``IMEDNET_ENCRYPTION_KEY`` and ``IMEDNET_SECURITY_KEY``).
+     - Optional dedicated Fernet key or passphrase used by ``ConfigVersionStore`` to encrypt and decrypt ``StudyConfiguration`` payloads at rest (takes precedence over ``IMEDNET_ENCRYPTION_KEY`` and the dedicated ``0600`` local key-ring file).
      - None
    * - IMEDNET_ENCRYPTION_KEY
-     - Fernet key or passphrase used by ``ConfigVersionStore`` to encrypt and decrypt ``StudyConfiguration`` payloads at rest (falls back to ``IMEDNET_SECURITY_KEY``).
+     - Optional Fernet key or passphrase used by ``ConfigVersionStore`` to encrypt and decrypt ``StudyConfiguration`` payloads at rest when ``IMEDNET_CONFIG_ENCRYPTION_KEY`` is unset (overrides the dedicated ``0600`` local key-ring file).
+     - None
+   * - IMEDNET_LEGACY_ENCRYPTION_KEYS
+     - Optional comma- or newline-delimited list of retired Fernet keys or passphrases appended to the read-only ``MultiFernet`` legacy decryption fallback chain in ``ConfigVersionStore`` (never used to encrypt new commits).
      - None
    * - IMEDNET_CONFIG_DB_PATH
      - Base SQLite ledger path for ``ConfigVersionStore`` prior to dynamic host and ``Study`` directory scoping.

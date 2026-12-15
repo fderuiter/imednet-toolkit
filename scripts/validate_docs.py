@@ -96,6 +96,95 @@ _DOC_EXCLUDED_PARTS = {"_build", "agents", "superpowers"}
 _DOCUMENTED_EXTRA_RE = re.compile(
     r"\b(imednet(?:-[a-z0-9]+)*|apache-airflow-providers-imednet)\[([a-z0-9_,\s-]+)\]"
 )
+_HATCH_RUN_COMMAND_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:uvx[ \t]+)?hatch[ \t]+run[ \t]+([A-Za-z0-9_.:-]+)"
+)
+
+
+def _load_declared_hatch_scripts(repo_root: Path) -> dict[str, set[str]]:
+    """Load declared [tool.hatch.envs.<env>.scripts] names keyed by environment name."""
+    pyproject_path = repo_root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return {}
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    envs = data.get("tool", {}).get("hatch", {}).get("envs", {})
+    if not isinstance(envs, dict):
+        return {}
+    declared: dict[str, set[str]] = {}
+    for env_name, env_cfg in envs.items():
+        if not isinstance(env_name, str) or not isinstance(env_cfg, dict):
+            continue
+        scripts = env_cfg.get("scripts", {})
+        if isinstance(scripts, dict):
+            declared[env_name] = {str(script_name) for script_name in scripts}
+    return declared
+
+
+def check_hatch_run_commands(repo_root: Path | None = None) -> bool:
+    """Validate that every documented 'hatch run' command targets a declared Hatch script."""
+    print("Checking documented Hatch run commands against pyproject.toml declarations...")
+    root = repo_root or REPO_ROOT
+    declared_scripts = _load_declared_hatch_scripts(root)
+    if not declared_scripts:
+        print(
+            f"Error: No [tool.hatch.envs.*.scripts] definitions found in {root / 'pyproject.toml'}."
+        )
+        return True
+
+    scan_candidates: list[Path] = []
+    for rel_file in (
+        "README.md",
+        "CONTRIBUTING.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+    ):
+        candidate = root / rel_file
+        if candidate.is_file():
+            scan_candidates.append(candidate)
+
+    docs_dir = root / "docs"
+    if docs_dir.exists():
+        scan_candidates.extend(sorted(docs_dir.rglob("*.rst")))
+        scan_candidates.extend(sorted(docs_dir.rglob("*.md")))
+
+    if not scan_candidates:
+        print(f"Error: No documentation files found to scan under {root}.")
+        return True
+
+    default_scripts = declared_scripts.get("default", set())
+    has_errors = False
+    seen: set[Path] = set()
+    for path in scan_candidates:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            continue
+        seen.add(resolved)
+        rel_parts = path.relative_to(root).parts
+        if any(part in _DOC_EXCLUDED_PARTS for part in rel_parts):
+            continue
+
+        rel_display = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in _HATCH_RUN_COMMAND_RE.finditer(line):
+                target = match.group(1).rstrip(".")
+                if not target:
+                    continue
+                if ":" in target:
+                    env_name, script_name = target.split(":", 1)
+                    is_declared = script_name in declared_scripts.get(env_name, set())
+                else:
+                    is_declared = target in default_scripts
+                if not is_declared:
+                    print(
+                        f"Error: Undeclared Hatch command 'hatch run {target}' at "
+                        f"{rel_display}:{lineno} (use a declared [tool.hatch.envs.*.scripts] "
+                        "script or 'uv run --locked --all-packages --all-extras')."
+                    )
+                    has_errors = True
+
+    if not has_errors:
+        print("All documented Hatch run commands match pyproject.toml declarations.")
+    return has_errors
 
 
 def _load_declared_package_extras(repo_root: Path) -> dict[str, set[str]]:
@@ -4485,6 +4574,9 @@ _FIRST_PARTY_XREF_PREFIXES = (
     "AuthStrategy",
     "ApiKeyAuth",
     "CredentialSource",
+    "CredentialStore",
+    "EncryptedFileCredentialStore",
+    "KeyringCredentialStore",
     "MemoryCredentialStore",
     "Credentials",
     "StandardsReadinessValidator",
@@ -4642,6 +4734,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     todos_failed = check_todos_in_init()
     extras_failed = check_documented_extras()
+    hatch_commands_failed = check_hatch_run_commands()
     cli_failed = check_cli_snippets()
     packages_failed = check_packages_registered()
     docs_failed = check_package_docs()
@@ -4677,6 +4770,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if (
         todos_failed
         or extras_failed
+        or hatch_commands_failed
         or cli_failed
         or packages_failed
         or docs_failed

@@ -101,10 +101,13 @@ def _extract_config_secrets(cfg: Any) -> list[str]:
 
 
 def _extract_sdk_config_secrets(sdk: Any) -> list[str]:
-    """Extract active non-placeholder credential strings from ``sdk.config`` if present."""
+    """Extract active non-placeholder credential strings from ``sdk.config`` or ``sdk.client.config``."""
     if sdk is None:
         return []
-    return _extract_config_secrets(getattr(sdk, "config", None))
+    sdk_config = getattr(sdk, "config", None) or getattr(
+        getattr(sdk, "client", None), "config", None
+    )
+    return _extract_config_secrets(sdk_config)
 
 
 def _collect_cli_secret_values(*, sdk: Any = None) -> list[str]:

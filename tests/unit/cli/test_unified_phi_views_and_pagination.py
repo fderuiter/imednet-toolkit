@@ -175,8 +175,10 @@ def test_encrypted_store_upper_snake_and_camel_case_phi_masked_across_commands(
     b_tok = set_base_url_context(None)
     s_tok = set_security_key_context(None)
     try:
-        # Outside sdk_governance_context, encrypted commit cannot be decrypted
-        assert resolve_study_configuration(study_key) is None
+        # Dedicated 0600 local key-ring decrypts commits without volatile sdk.security_key context
+        resolved_cfg = resolve_study_configuration(study_key)
+        assert resolved_cfg is not None
+        assert resolved_cfg.phi_fields == ["CUSTOM_SECRET_NOTE", "patientAlias"]
         resolved_phi = spi_cli.resolve_cli_phi_fields(study_key, sdk=sdk)
         assert {"customsecretnote", "patientalias"}.issubset(resolved_phi)
 

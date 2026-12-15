@@ -41,17 +41,26 @@ import inspect
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from unittest.mock import NonCallableMock
 
+from imednet.core.context import (
+    extract_sdk_base_url,
+    get_base_url_context,
+    reset_base_url_context,
+    set_base_url_context,
+)
+from imednet.core.context import profile_context as _profile_context
 from imednet.core.context import sdk_governance_context as _sdk_governance_context
 from imednet.core.context import study_context as _study_context
 from imednet.errors.orchestration import FilterConflictError
+from imednet.errors.validation import PathTraversalValidationError
 from imednet.orchestration.logging import StudyContextLogAdapter, make_study_logger
 from imednet.orchestration.types import (
     AsyncStudyWorkerCallable,
     OrchestratorResult,
+    StudyTarget,
     StudyWorkerCallable,
     T_Output,
 )
@@ -62,6 +71,7 @@ from imednet.utils.async_bridge import (
     maybe_to_thread,
     run_sync_over_async,
 )
+from imednet.utils.security import validate_partition_key
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -205,44 +215,167 @@ async def _fetch_study_keys_async(sdk: AsyncImednetFacade) -> list[str]:
     return [str(study.study_key) for study in studies_items]
 
 
+def _validate_profile_key(profile: str) -> str:
+    """Validate a profile map key against empty values and path traversal."""
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError("Profile name must be a non-empty string.")
+    if profile in {".", ".."}:
+        raise PathTraversalValidationError(
+            f"Partition key must not contain relative directory references: {profile!r}"
+        )
+    validate_partition_key(profile)
+    return profile
+
+
+def _validate_async_sdk(sdk: Any) -> AsyncImednetFacade:
+    """Validate that *sdk* is an async SDK facade (or adapter/mock)."""
+    if type(sdk).__name__ == "ImednetSDK" or (
+        not isinstance(sdk, (SyncToAsyncFacadeAdapter, NonCallableMock))
+        and not is_async_facade(sdk)
+    ):
+        raise TypeError(
+            "AsyncMultiStudyOrchestrator requires an AsyncImednetSDK or AsyncImednetFacade "
+            "instance; for synchronous ImednetSDK, use MultiStudyOrchestrator(sdk)."
+        )
+    return sdk  # type: ignore[no-any-return]
+
+
+def _validate_sync_sdk(sdk: Any) -> ImednetFacade:
+    """Validate that *sdk* is a synchronous SDK facade."""
+    if is_async_facade(sdk):
+        raise TypeError(
+            "MultiStudyOrchestrator requires a synchronous ImednetSDK or ImednetFacade "
+            "instance; for AsyncImednetSDK, use AsyncMultiStudyOrchestrator(sdk)."
+        )
+    return sdk  # type: ignore[no-any-return]
+
+
+def _matches_target_filters(
+    target: StudyTarget,
+    whitelist: set[str] | None,
+    blacklist: set[str] | None,
+) -> bool:
+    """Return True when *target* passes optional whitelist/blacklist filtering."""
+    if whitelist:
+        return target.study_key in whitelist or target.result_key in whitelist
+    if blacklist:
+        return target.study_key not in blacklist and target.result_key not in blacklist
+    return True
+
+
+def _build_orchestrator_result(
+    *,
+    status: str,
+    data: Any | None,
+    error: str | None,
+    duration: float,
+    target: StudyTarget,
+    resolved_base_url: str | None,
+) -> OrchestratorResult:
+    """Construct an :class:`OrchestratorResult` preserving legacy keys for unprofiled runs."""
+    result = OrchestratorResult(
+        status=status,
+        data=data,
+        error=error,
+        duration_seconds=round(duration, _DURATION_PRECISION),
+    )
+    if target.profile is not None or target.base_url is not None:
+        result["profile"] = target.profile
+        result["base_url"] = resolved_base_url
+    return result
+
+
 class AsyncMultiStudyOrchestrator:
     """Canonical asynchronous multi-study pipeline engine.
 
     Executes asynchronous pipeline coroutines concurrently across active clinical
     studies resolved via :class:`~imednet.spi.facade.AsyncImednetFacade`, enforcing
-    per-task ``study_context`` isolation, adaptive latency-based backpressure, and
-    fault isolation.
+    per-task ``study_context`` and ``profile_context`` isolation, adaptive
+    latency-based backpressure, and fault isolation.
     """
 
-    def __init__(self, sdk: AsyncImednetFacade, max_workers: int = 4) -> None:
+    def __init__(
+        self,
+        sdk: AsyncImednetFacade | Mapping[str, AsyncImednetFacade] | None = None,
+        max_workers: int = 4,
+        *,
+        sdks: Mapping[str, AsyncImednetFacade] | None = None,
+        profile_resolver: Callable[[str], AsyncImednetFacade] | None = None,
+    ) -> None:
         """Initialize the asynchronous multi-study orchestrator.
 
         Args:
-            sdk: An initialized :class:`AsyncImednetSDK` or :class:`AsyncImednetFacade`.
+            sdk: An initialized :class:`AsyncImednetSDK` / :class:`AsyncImednetFacade`,
+                or a mapping of ``profile -> AsyncImednetFacade``.
             max_workers: Maximum number of concurrent study tasks. Defaults to 4.
+            sdks: Optional mapping of ``profile -> AsyncImednetFacade``.
+            profile_resolver: Optional callable resolving a profile name to an async SDK facade.
         """
         if max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
-        if type(sdk).__name__ == "ImednetSDK" or (
-            not isinstance(sdk, (SyncToAsyncFacadeAdapter, NonCallableMock))
-            and not is_async_facade(sdk)
-        ):
-            raise TypeError(
-                "AsyncMultiStudyOrchestrator requires an AsyncImednetSDK or AsyncImednetFacade "
-                "instance; for synchronous ImednetSDK, use MultiStudyOrchestrator(sdk)."
-            )
-        self._sdk: AsyncImednetFacade = sdk
+
+        resolved_sdks: Mapping[str, AsyncImednetFacade] | None = sdks
+        single_sdk: AsyncImednetFacade | None = None
+        if isinstance(sdk, Mapping) and not isinstance(sdk, NonCallableMock):
+            if resolved_sdks is not None:
+                raise ValueError(
+                    "Pass profile SDKs via either the 'sdk' mapping or 'sdks', not both."
+                )
+            resolved_sdks = sdk
+        elif sdk is not None:
+            if resolved_sdks is not None:
+                raise ValueError("Cannot provide both a single 'sdk' and a 'sdks' mapping.")
+            single_sdk = _validate_async_sdk(sdk)
+
+        if single_sdk is None and resolved_sdks is None and profile_resolver is None:
+            raise ValueError("Either 'sdk', 'sdks', or 'profile_resolver' must be provided.")
+
+        validated_profile_sdks: dict[str, AsyncImednetFacade] | None = None
+        if resolved_sdks is not None:
+            validated_profile_sdks = {
+                _validate_profile_key(profile): _validate_async_sdk(profile_sdk)
+                for profile, profile_sdk in resolved_sdks.items()
+            }
+            if not validated_profile_sdks and profile_resolver is None:
+                raise ValueError("'sdks' mapping must not be empty.")
+
+        self._sdk: AsyncImednetFacade | None = single_sdk
+        self._profile_sdks: dict[str, AsyncImednetFacade] | None = validated_profile_sdks
+        self._profile_resolver: Callable[[str], AsyncImednetFacade] | None = profile_resolver
         self._max_workers = max_workers
 
     @property
     def sdk(self) -> AsyncImednetFacade:
-        """The shared read-only asynchronous SDK facade."""
+        """The shared read-only asynchronous SDK facade for single-SDK orchestrators."""
+        if self._sdk is None:
+            raise ValueError(
+                "Multi-profile orchestrator has no single bound SDK; use profile_sdks instead."
+            )
         return self._sdk
+
+    @property
+    def profile_sdks(self) -> Mapping[str, AsyncImednetFacade]:
+        """Mapping of profile names to bound asynchronous SDK facades."""
+        return dict(self._profile_sdks) if self._profile_sdks is not None else {}
 
     @property
     def max_workers(self) -> int:
         """Maximum number of concurrent study tasks."""
         return self._max_workers
+
+    def _resolve_sdk_for_target(self, target: StudyTarget) -> AsyncImednetFacade:
+        """Return the asynchronous SDK facade bound to *target*."""
+        if target.profile is None:
+            if self._sdk is None:
+                raise ValueError(
+                    f"StudyTarget {target.study_key!r} must specify a profile in multi-profile mode."
+                )
+            return self._sdk
+        if self._profile_sdks is not None and target.profile in self._profile_sdks:
+            return self._profile_sdks[target.profile]
+        if self._profile_resolver is not None:
+            return _validate_async_sdk(self._profile_resolver(target.profile))
+        raise KeyError(f"Unknown profile {target.profile!r} for study {target.study_key!r}.")
 
     async def resolve_active_studies(
         self,
@@ -252,6 +385,10 @@ class AsyncMultiStudyOrchestrator:
         """Asynchronously query the iMednet study registry and apply filtering rules."""
         if whitelist and blacklist:
             raise FilterConflictError(whitelist=whitelist, blacklist=blacklist)
+
+        if self._sdk is None:
+            targets = await self.resolve_study_targets(whitelist=whitelist, blacklist=blacklist)
+            return [target.result_key for target in targets]
 
         all_studies = await _fetch_study_keys_async(self._sdk)
         logger.debug("Resolved %d studies from registry.", len(all_studies))
@@ -276,18 +413,67 @@ class AsyncMultiStudyOrchestrator:
 
         return all_studies
 
+    async def resolve_study_targets(
+        self,
+        whitelist: set[str] | None = None,
+        blacklist: set[str] | None = None,
+        *,
+        targets: Sequence[StudyTarget] | None = None,
+    ) -> list[StudyTarget]:
+        """Resolve filtered :class:`StudyTarget` descriptors across configured SDKs."""
+        if whitelist and blacklist:
+            raise FilterConflictError(whitelist=whitelist, blacklist=blacklist)
+
+        if targets is not None:
+            return [
+                target
+                for target in targets
+                if _matches_target_filters(target, whitelist, blacklist)
+            ]
+
+        if self._profile_sdks is not None:
+            resolved: list[StudyTarget] = []
+            for profile, profile_sdk in self._profile_sdks.items():
+                study_keys = await _fetch_study_keys_async(profile_sdk)
+                gov_target: Any = (
+                    profile_sdk.sync_sdk
+                    if isinstance(profile_sdk, SyncToAsyncFacadeAdapter)
+                    else profile_sdk
+                )
+                base_url = extract_sdk_base_url(gov_target)
+                for study_key in study_keys:
+                    candidate = StudyTarget(
+                        study_key=study_key,
+                        profile=profile,
+                        base_url=base_url,
+                    )
+                    if _matches_target_filters(candidate, whitelist, blacklist):
+                        resolved.append(candidate)
+            return resolved
+
+        if self._sdk is not None:
+            active_studies = await self.resolve_active_studies(
+                whitelist=whitelist,
+                blacklist=blacklist,
+            )
+            return [StudyTarget(study_key=study_key) for study_key in active_studies]
+
+        return []
+
     async def execute_pipeline(
         self,
         pipeline_func: (AsyncStudyWorkerCallable[T_Output] | Callable[..., Awaitable[T_Output]]),
         whitelist: set[str] | None = None,
         blacklist: set[str] | None = None,
         *args: Any,
+        targets: Sequence[StudyTarget] | None = None,
         **kwargs: Any,
     ) -> dict[str, OrchestratorResult]:
         """Asynchronously execute a pipeline coroutine concurrently across resolved studies."""
-        target_studies = await self.resolve_active_studies(
+        target_studies = await self.resolve_study_targets(
             whitelist=whitelist,
             blacklist=blacklist,
+            targets=targets,
         )
 
         logger.info(
@@ -302,68 +488,111 @@ class AsyncMultiStudyOrchestrator:
 
         results: dict[str, OrchestratorResult] = {}
         start_times: dict[asyncio.Task[Any], float] = {}
-        task_to_study: dict[asyncio.Task[Any], str] = {}
+        task_to_meta: dict[asyncio.Task[Any], tuple[StudyTarget, str | None]] = {}
         limiter = AdaptiveConcurrencyLimiter(self._max_workers)
         timeout_seconds = 300.0
-        gov_target: Any = (
-            self._sdk.sync_sdk if isinstance(self._sdk, SyncToAsyncFacadeAdapter) else self._sdk
-        )
 
         async def _run_study_task(
-            study_key: str,
+            target: StudyTarget,
+            target_sdk: AsyncImednetFacade,
+            gov_target: Any,
+            resolved_base_url: str | None,
             study_logger: StudyContextLogAdapter,
         ) -> T_Output:
             await limiter.acquire_async()
             try:
-                with _sdk_governance_context(gov_target), _study_context(study_key):
-                    return await pipeline_func(
-                        study_key,
-                        self._sdk,
-                        study_logger,
-                        *args,
-                        **kwargs,
+                with (
+                    _sdk_governance_context(gov_target),
+                    _study_context(target.study_key),
+                    _profile_context(target.profile),
+                ):
+                    base_token = (
+                        set_base_url_context(resolved_base_url)
+                        if resolved_base_url is not None
+                        and get_base_url_context() != resolved_base_url
+                        else None
                     )
+                    try:
+                        return await pipeline_func(
+                            target.study_key,
+                            target_sdk,
+                            study_logger,
+                            *args,
+                            **kwargs,
+                        )
+                    finally:
+                        if base_token is not None:
+                            reset_base_url_context(base_token)
             finally:
                 await limiter.release_async()
 
-        for study_key in target_studies:
-            study_logger = make_study_logger(study_key)
-            task: asyncio.Task[Any] = asyncio.create_task(_run_study_task(study_key, study_logger))
-            task_to_study[task] = study_key
+        for target in target_studies:
+            target_sdk = self._resolve_sdk_for_target(target)
+            gov_target = (
+                target_sdk.sync_sdk
+                if isinstance(target_sdk, SyncToAsyncFacadeAdapter)
+                else target_sdk
+            )
+            resolved_base_url = target.base_url or extract_sdk_base_url(gov_target)
+            log_base_url = (
+                resolved_base_url
+                if (target.profile is not None or target.base_url is not None)
+                else None
+            )
+            study_logger = make_study_logger(
+                target.study_key,
+                profile=target.profile,
+                base_url=log_base_url,
+            )
+            task: asyncio.Task[Any] = asyncio.create_task(
+                _run_study_task(
+                    target,
+                    target_sdk,
+                    gov_target,
+                    resolved_base_url,
+                    study_logger,
+                )
+            )
+            task_to_meta[task] = (target, resolved_base_url)
             start_times[task] = time.monotonic()
 
         done, pending = await asyncio.wait(
-            task_to_study.keys(),
+            task_to_meta.keys(),
             timeout=timeout_seconds,
         )
 
         for task in done:
-            study_key = task_to_study[task]
+            target, resolved_base_url = task_to_meta[task]
+            result_key = target.result_key
             duration = time.monotonic() - start_times[task]
             limiter.record_latency(duration)
             try:
                 data = task.result()
-                results[study_key] = OrchestratorResult(
+                results[result_key] = _build_orchestrator_result(
                     status="SUCCESS",
                     data=data,
                     error=None,
-                    duration_seconds=round(duration, _DURATION_PRECISION),
+                    duration=duration,
+                    target=target,
+                    resolved_base_url=resolved_base_url,
                 )
                 logger.info(
                     "[%s] Pipeline completed successfully in %.2fs.",
-                    study_key,
+                    result_key,
                     duration,
                 )
             except Exception as exc:
-                results[study_key] = OrchestratorResult(
+                results[result_key] = _build_orchestrator_result(
                     status="FAILED",
                     data=None,
                     error=repr(exc),
-                    duration_seconds=round(duration, _DURATION_PRECISION),
+                    duration=duration,
+                    target=target,
+                    resolved_base_url=resolved_base_url,
                 )
                 logger.error(
                     "[%s] Pipeline execution failed after %.2fs: %s",
-                    study_key,
+                    result_key,
                     duration,
                     repr(exc),
                     exc_info=exc,
@@ -376,13 +605,16 @@ class AsyncMultiStudyOrchestrator:
             )
             for task in pending:
                 task.cancel()
-                study_key = task_to_study[task]
+                target, resolved_base_url = task_to_meta[task]
+                result_key = target.result_key
                 duration = time.monotonic() - start_times[task]
-                results[study_key] = OrchestratorResult(
+                results[result_key] = _build_orchestrator_result(
                     status="FAILED",
                     data=None,
                     error="TimeoutError: Global orchestration timeout reached.",
-                    duration_seconds=round(duration, _DURATION_PRECISION),
+                    duration=duration,
+                    target=target,
+                    resolved_base_url=resolved_base_url,
                 )
             await asyncio.gather(*pending, return_exceptions=True)
 
@@ -398,36 +630,97 @@ class MultiStudyOrchestrator:
     in Jupyter or Pyodide.
     """
 
-    def __init__(self, sdk: ImednetFacade, max_workers: int = 4) -> None:
+    def __init__(
+        self,
+        sdk: ImednetFacade | Mapping[str, ImednetFacade] | None = None,
+        max_workers: int = 4,
+        *,
+        sdks: Mapping[str, ImednetFacade] | None = None,
+        profile_resolver: Callable[[str], ImednetFacade] | None = None,
+    ) -> None:
         """Initialize the multi-study orchestrator.
 
         Args:
-            sdk: An initialized synchronous :class:`ImednetSDK` or :class:`ImednetFacade`.
+            sdk: An initialized synchronous :class:`ImednetSDK` / :class:`ImednetFacade`,
+                or a mapping of ``profile -> ImednetFacade``.
             max_workers: Maximum number of concurrent worker threads. Defaults to 4.
+            sdks: Optional mapping of ``profile -> ImednetFacade``.
+            profile_resolver: Optional callable resolving a profile name to a sync SDK facade.
 
         Raises:
-            ValueError: If ``max_workers < 1``.
+            ValueError: If ``max_workers < 1`` or SDK configuration is invalid.
             TypeError: If an :class:`AsyncImednetSDK` or async facade is provided.
         """
         if max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
-        if is_async_facade(sdk):
-            raise TypeError(
-                "MultiStudyOrchestrator requires a synchronous ImednetSDK or ImednetFacade "
-                "instance; for AsyncImednetSDK, use AsyncMultiStudyOrchestrator(sdk)."
-            )
-        self._sdk: ImednetFacade = sdk
+
+        resolved_sdks: Mapping[str, ImednetFacade] | None = sdks
+        single_sdk: ImednetFacade | None = None
+        if isinstance(sdk, Mapping) and not isinstance(sdk, NonCallableMock):
+            if resolved_sdks is not None:
+                raise ValueError(
+                    "Pass profile SDKs via either the 'sdk' mapping or 'sdks', not both."
+                )
+            resolved_sdks = sdk
+        elif sdk is not None:
+            if resolved_sdks is not None:
+                raise ValueError("Cannot provide both a single 'sdk' and a 'sdks' mapping.")
+            single_sdk = _validate_sync_sdk(sdk)
+
+        if single_sdk is None and resolved_sdks is None and profile_resolver is None:
+            raise ValueError("Either 'sdk', 'sdks', or 'profile_resolver' must be provided.")
+
+        self._sdk: ImednetFacade | None = single_sdk
+        self._profile_sdks: dict[str, ImednetFacade] | None = None
         self._max_workers = max_workers
-        self._adapter = SyncToAsyncFacadeAdapter(sdk, offload_threads=False)
+        self._adapter: SyncToAsyncFacadeAdapter | None = None
+
+        adapted_sdks: dict[str, AsyncImednetFacade] | None = None
+        if resolved_sdks is not None:
+            validated_sync_sdks = {
+                _validate_profile_key(profile): _validate_sync_sdk(profile_sdk)
+                for profile, profile_sdk in resolved_sdks.items()
+            }
+            if not validated_sync_sdks and profile_resolver is None:
+                raise ValueError("'sdks' mapping must not be empty.")
+            self._profile_sdks = validated_sync_sdks
+            adapted_sdks = {
+                profile: SyncToAsyncFacadeAdapter(profile_sdk, offload_threads=False)
+                for profile, profile_sdk in validated_sync_sdks.items()
+            }
+
+        adapted_resolver: Callable[[str], AsyncImednetFacade] | None = None
+        if profile_resolver is not None:
+
+            def _adapt_profile_sdk(profile: str) -> AsyncImednetFacade:
+                resolved = _validate_sync_sdk(profile_resolver(profile))
+                return SyncToAsyncFacadeAdapter(resolved, offload_threads=False)
+
+            adapted_resolver = _adapt_profile_sdk
+
+        if single_sdk is not None:
+            self._adapter = SyncToAsyncFacadeAdapter(single_sdk, offload_threads=False)
+
         self._async_orchestrator = AsyncMultiStudyOrchestrator(
             self._adapter,
             max_workers=max_workers,
+            sdks=adapted_sdks,
+            profile_resolver=adapted_resolver,
         )
 
     @property
     def sdk(self) -> ImednetFacade:
-        """The shared read-only synchronous SDK facade."""
+        """The shared read-only synchronous SDK facade for single-SDK orchestrators."""
+        if self._sdk is None:
+            raise ValueError(
+                "Multi-profile orchestrator has no single bound SDK; use profile_sdks instead."
+            )
         return self._sdk
+
+    @property
+    def profile_sdks(self) -> Mapping[str, ImednetFacade]:
+        """Mapping of profile names to bound synchronous SDK facades."""
+        return dict(self._profile_sdks) if self._profile_sdks is not None else {}
 
     @property
     def max_workers(self) -> int:
@@ -447,28 +740,50 @@ class MultiStudyOrchestrator:
             )
         )
 
+    def resolve_study_targets(
+        self,
+        whitelist: set[str] | None = None,
+        blacklist: set[str] | None = None,
+        *,
+        targets: Sequence[StudyTarget] | None = None,
+    ) -> list[StudyTarget]:
+        """Resolve filtered :class:`StudyTarget` descriptors across configured SDKs."""
+        return run_sync_over_async(
+            lambda: self._async_orchestrator.resolve_study_targets(
+                whitelist=whitelist,
+                blacklist=blacklist,
+                targets=targets,
+            )
+        )
+
     def execute_pipeline(
         self,
         pipeline_func: (StudyWorkerCallable[T_Output] | Callable[..., T_Output]),
         whitelist: set[str] | None = None,
         blacklist: set[str] | None = None,
         *args: Any,
+        targets: Sequence[StudyTarget] | None = None,
         **kwargs: Any,
     ) -> dict[str, OrchestratorResult]:
         """Execute a synchronous pipeline function concurrently across resolved studies."""
-        sync_sdk = self._sdk
+        fallback_sync_sdk = self._sdk
 
         async def _async_worker(
             study_key: str,
-            _adapted_sdk: AsyncImednetFacade,
+            adapted_sdk: AsyncImednetFacade,
             study_logger: StudyContextLogAdapter,
             *worker_args: Any,
             **worker_kwargs: Any,
         ) -> T_Output:
+            worker_sync_sdk: Any = (
+                adapted_sdk.sync_sdk
+                if isinstance(adapted_sdk, SyncToAsyncFacadeAdapter)
+                else fallback_sync_sdk
+            )
             return await maybe_to_thread(
                 pipeline_func,
                 study_key,
-                sync_sdk,
+                worker_sync_sdk,
                 study_logger,
                 *worker_args,
                 **worker_kwargs,
@@ -480,6 +795,7 @@ class MultiStudyOrchestrator:
                 whitelist,
                 blacklist,
                 *args,
+                targets=targets,
                 **kwargs,
             )
         )

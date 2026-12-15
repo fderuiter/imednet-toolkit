@@ -37,6 +37,7 @@ from imednet.spi.errors import (
 from imednet.spi.models import Record
 from imednet.spi.sink_base import is_record_deleted
 from imednet.spi.utils import (
+    PathTraversalValidationError,
     build_filter_string,
     delegates_to_sdk_retry_policy,
     get_db_init_lock,
@@ -50,6 +51,12 @@ from ._filter_bounds import (
     build_delta_watermark_filter,
     plan_missing_record_id_batches,
     plan_missing_record_id_bound,
+)
+from ._store_paths import (
+    ensure_secure_directory,
+    expand_store_path,
+    resolve_dynamic_home,
+    resolve_effective_profile,
 )
 from ._workflow_helpers import SIMULATION_ORIGIN_SEGMENT, is_simulation_mode_active
 from .chunked_pipeline import DEFAULT_CHUNK_SIZE
@@ -242,6 +249,7 @@ class CachedRecordsLoader:
         *,
         cache_dir: str | Path | None = None,
         database_name: str = "records_cache.sqlite3",
+        profile: str | None = None,
         retry_attempts: int = 3,
         lock_timeout_seconds: int = 30,
         lock: FileLock | None = None,
@@ -250,17 +258,41 @@ class CachedRecordsLoader:
 
         Args:
             sdk: An instance of the iMednet SDK facade.
-            cache_dir: Directory to store the SQLite cache. Defaults to ~/.imednet/cache.
+            cache_dir: Directory to store the SQLite cache. Defaults to ``~/.imednet/cache``
+                (or ``~/.imednet/profiles/<profile>/cache`` when profiled).
             database_name: Name of the SQLite database file.
+            profile: Optional profile name for directory and lock-file isolation.
             retry_attempts: Number of API retry attempts for facade implementations without SDK retry policy.
             lock_timeout_seconds: Number of seconds to wait when acquiring the cache file lock.
             lock: Optional FileLock instance for synchronizing write transactions.
         """
         self._sdk = sdk
+        effective_profile = resolve_effective_profile(profile)
+        self._profile = effective_profile
         is_simulation = is_simulation_mode_active(sdk)
         self._base_url = SIMULATION_ORIGIN_SEGMENT if is_simulation else resolve_sdk_base_url(sdk)
         self._tx_state = threading.local()
-        if cache_dir is None:
+        if effective_profile is not None:
+            if cache_dir is None:
+                profile_root = resolve_dynamic_home() / ".imednet" / "profiles" / effective_profile
+                base_dir = (
+                    profile_root / SIMULATION_ORIGIN_SEGMENT
+                    if is_simulation
+                    else profile_root / "cache"
+                )
+            else:
+                root_dir = expand_store_path(cache_dir)
+                base_dir = root_dir / "profiles" / effective_profile
+                resolved_root = root_dir.resolve()
+                resolved_base = base_dir.resolve()
+                if resolved_base == resolved_root or not resolved_base.is_relative_to(
+                    resolved_root
+                ):
+                    raise PathTraversalValidationError(
+                        f"Resolved profile directory {resolved_base} escapes base directory {resolved_root}"
+                    )
+            ensure_secure_directory(base_dir, harden_existing_leaf=True)
+        elif cache_dir is None:
             if is_simulation:
                 base_dir = Path.home() / ".imednet" / SIMULATION_ORIGIN_SEGMENT
                 base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -338,6 +370,11 @@ class CachedRecordsLoader:
                 _close_sqlite_quietly,
                 anchor,
             )
+
+    @property
+    def profile(self) -> str | None:
+        """Return the optional profile name partitioning this loader's cache directory."""
+        return self._profile
 
     @property
     def base_url(self) -> str:
