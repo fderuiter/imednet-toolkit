@@ -261,6 +261,8 @@ class ImednetExportOperator(BaseOperator):
         "record_filter",
         "record_data_filter",
         "stream_name",
+        "imednet_conn_id",
+        "destination_conn_id",
     )
     template_fields_renderers = {"export_kwargs": "json"}  # noqa: RUF012
     _explicit_tabular_options: frozenset[str] = frozenset()
