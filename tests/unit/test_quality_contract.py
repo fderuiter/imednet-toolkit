@@ -82,7 +82,7 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
         "plan": 5,
         "fast-checks": 15,
         "quality": 15,
-        "test-core": 15,
+        "test-core": 25,
         "core-coverage": 5,
         "test-plugins": 20,
         "workspace-contracts": 15,
