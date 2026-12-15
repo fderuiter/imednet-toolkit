@@ -55,15 +55,18 @@ INSPECTOR_DEPRECATED_SHIMS: tuple[str, ...] = ("async_inspect",)
 
 
 def test_async_sdk_dir_matches_sync_sdk_and_excludes_deprecated_shims() -> None:
-    """AsyncImednetSDK.__dir__() exposes 39 public attributes matching ImednetSDK."""
+    """AsyncImednetSDK.__dir__() exposes 42 public attributes matching ImednetSDK."""
     sync_sdk = ImednetSDK(api_key="mock", security_key="mock", simulation_mode=True)
     async_sdk = AsyncImednetSDK(api_key="mock", security_key="mock", simulation_mode=True)
 
     sync_public = [a for a in dir(sync_sdk) if not a.startswith("_")]
     async_public = [a for a in dir(async_sdk) if not a.startswith("_")]
 
-    assert len(async_public) == 39
+    assert len(async_public) == 42
     assert "result_resolution_policy" in async_public
+    assert "profile" in async_public
+    assert "default_study_key" in async_public
+    assert "from_profile" in async_public
     assert async_public == sync_public
     for shim in SDK_DEPRECATED_ASYNC_SHIMS:
         assert shim not in async_public
