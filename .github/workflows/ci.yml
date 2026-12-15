@@ -300,7 +300,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.core_impacted == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:

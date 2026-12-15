@@ -299,6 +299,59 @@ def test_package_tests_sharding_partitions_deterministically_and_validates_bound
     assert not called
 
 
+def test_select_shard_tests_balances_heavy_files_across_distinct_shards(tmp_path: Path) -> None:
+    """Heavy test modules must be spread across distinct shards deterministically."""
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    # Create 8 files where the 4 heaviest happen to sit at indices 0, 4, 8, ... under
+    # alphabetical sorting if not weight-balanced; verify each lands in a distinct shard.
+    heavy_specs = {
+        "tests/test_a0_heavy.py": "x = '" + ("a" * 50_000) + "'\n",
+        "tests/test_a4_mypy.py": "import mypy\n",
+        "tests/test_b0_sphinx.py": "import sphinx\n",
+        "tests/test_b4_heavy.py": "y = '" + ("b" * 40_000) + "'\n",
+    }
+    light_specs = {f"tests/test_a{i}_light.py": "pass\n" for i in (1, 2, 3, 5, 6, 7, 8, 9)}
+    all_specs = {**heavy_specs, **light_specs}
+    for rel, content in all_specs.items():
+        (tmp_path / rel).write_text(content, encoding="utf-8")
+
+    ordered_paths = sorted(all_specs)
+    shards = [
+        run_package_tests.select_shard_tests(
+            ordered_paths,
+            shard_index=idx,
+            shard_total=4,
+            cwd=tmp_path,
+        )
+        for idx in range(1, 5)
+    ]
+
+    # Exact disjoint partition with +/- 1 file count balance.
+    combined = [p for shard in shards for p in shard]
+    assert sorted(combined) == ordered_paths
+    assert len(combined) == len(set(combined))
+    sizes = [len(shard) for shard in shards]
+    assert max(sizes) - min(sizes) <= 1
+
+    # Each of the 4 heaviest files must be assigned to a different shard.
+    heavy_shard_indices = {
+        idx for idx, shard in enumerate(shards) if any(p in heavy_specs for p in shard)
+    }
+    assert heavy_shard_indices == {0, 1, 2, 3}
+
+    # Determinism across repeated invocations.
+    assert shards == [
+        run_package_tests.select_shard_tests(
+            ordered_paths,
+            shard_index=idx,
+            shard_total=4,
+            cwd=tmp_path,
+        )
+        for idx in range(1, 5)
+    ]
+
+
 def test_package_tests_all_mode_runs_all_five_packages_and_validates_flags(
     tmp_path: Path,
 ) -> None:

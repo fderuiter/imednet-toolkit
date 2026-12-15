@@ -459,24 +459,132 @@ class _QueryManagementBase:
             return target_store.get_queue(study_key)
 
     @staticmethod
-    def _queries_to_odm_annotations(
+    def _resolve_odm_phi_keys(
         study_key: str,
-        queries: Iterable[Query],
         *,
         mask_phi: bool,
         phi_keys: Collection[str] | None,
-    ) -> list[OdmAnnotation]:
-        """Map fetched study Query records to deterministically ordered ODM 1.3.2 annotations."""
+    ) -> set[str]:
+        """Resolve combined explicit and study-enrichment PHI keys for ODM masking."""
         resolved_phi: set[str] = set(phi_keys) if phi_keys is not None else set()
         if mask_phi:
             pipeline = resolve_enrichment_pipeline(study_key)
             if pipeline is not None and getattr(pipeline, "phi_keys", None):
                 resolved_phi.update(pipeline.phi_keys)
+        return resolved_phi
+
+    @staticmethod
+    def _has_queried_variables(queries: Iterable[Query]) -> bool:
+        """Return True when at least one query specifies a non-empty variable name."""
+        for query in queries:
+            raw_var = getattr(query, "variable", None)
+            if isinstance(raw_var, str) and raw_var.strip():
+                return True
+        return False
+
+    @classmethod
+    def _build_variable_labels(
+        cls,
+        study_key: str,
+        variables: Iterable[Any],
+        *,
+        phi_keys: Collection[str] | None = None,
+    ) -> dict[str, str | None]:
+        """Build a variable_name -> label map with conservative PHI collision precedence."""
+        resolved_phi = cls._resolve_odm_phi_keys(
+            study_key,
+            mask_phi=True,
+            phi_keys=phi_keys,
+        )
+        reg = build_study_sensitivity_registry(resolved_phi or None)
+
+        def _is_label_sensitive(label: str | None) -> bool:
+            return bool(label and label.strip() and reg.is_sensitive(label))
+
+        variable_labels: dict[str, str | None] = {}
+        for var in variables:
+            if isinstance(var, Mapping):
+                raw_name = var.get("variable_name") or var.get("variableName")
+                raw_label = var.get("label")
+            else:
+                raw_name = getattr(var, "variable_name", None)
+                if raw_name is None:
+                    raw_name = getattr(var, "variableName", None)
+                raw_label = getattr(var, "label", None)
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            v_name = raw_name.strip()
+            v_label = raw_label if isinstance(raw_label, str) else None
+            if v_name not in variable_labels:
+                variable_labels[v_name] = v_label
+            else:
+                existing_label = variable_labels[v_name]
+                if (not _is_label_sensitive(existing_label) and _is_label_sensitive(v_label)) or (
+                    existing_label is None and v_label is not None
+                ):
+                    variable_labels[v_name] = v_label
+        return variable_labels
+
+    @classmethod
+    async def _fetch_study_variable_labels(
+        cls,
+        sdk: Any,
+        study_key: str,
+        queries: Iterable[Query],
+        *,
+        mask_phi: bool,
+        phi_keys: Collection[str] | None = None,
+    ) -> dict[str, str | None]:
+        """Fetch study variables and build label map when PHI masking needs variable labels."""
+        if not mask_phi or not cls._has_queried_variables(queries):
+            return {}
+
+        list_fn = resolve_endpoint_list_callable(sdk, "variables", "get_variables")
+        variables: list[Any]
+        if list_fn is not None:
+            raw_variables = list_fn(study_key=study_key)
+            variables = await collect_post_filtered_async(raw_variables, None)
+        else:
+            try:
+                raw_variables = await call_async_facade_method(
+                    sdk,
+                    "get_variables",
+                    study_key,
+                )
+            except AttributeError:
+                return {}
+            if raw_variables is None:
+                return {}
+            variables = await collect_post_filtered_async(raw_variables, None)
+
+        return cls._build_variable_labels(
+            study_key,
+            variables,
+            phi_keys=phi_keys,
+        )
+
+    @classmethod
+    def _queries_to_odm_annotations(
+        cls,
+        study_key: str,
+        queries: Iterable[Query],
+        *,
+        mask_phi: bool,
+        phi_keys: Collection[str] | None,
+        variable_labels: Mapping[str, str | None] | None = None,
+    ) -> list[OdmAnnotation]:
+        """Map fetched study Query records to deterministically ordered ODM 1.3.2 annotations."""
+        resolved_phi = cls._resolve_odm_phi_keys(
+            study_key,
+            mask_phi=mask_phi,
+            phi_keys=phi_keys,
+        )
 
         by_rec_var, by_rec, by_subj, unattached = map_queries_to_annotations(
             queries,
             mask_phi=mask_phi,
             custom_phi_keys=resolved_phi or None,
+            variable_labels=variable_labels or None,
         )
         ordered: list[OdmAnnotation] = []
         for _key, anns in sorted(by_rec_var.items()):
@@ -848,11 +956,19 @@ class AsyncQueryManagementWorkflow(_QueryManagementBase):
             merged.update(kwargs)
             queries = await self._fetch_filtered_queries(study_key, merged)
         with sdk_governance_context(self._sdk):
+            variable_labels = await self._fetch_study_variable_labels(
+                self._sdk,
+                study_key,
+                queries,
+                mask_phi=mask_phi,
+                phi_keys=phi_keys,
+            )
             return self._queries_to_odm_annotations(
                 study_key,
                 queries,
                 mask_phi=mask_phi,
                 phi_keys=phi_keys,
+                variable_labels=variable_labels,
             )
 
 
@@ -866,7 +982,8 @@ class QueryManagementWorkflow(_QueryManagementBase):
     def __init__(self, sdk: ImednetFacade) -> None:
         """Initialize the query management workflow."""
         self._sdk = sdk
-        self._async_core = AsyncQueryManagementWorkflow(SyncToAsyncFacadeAdapter(sdk))
+        self._async_sdk = SyncToAsyncFacadeAdapter(sdk)
+        self._async_core = AsyncQueryManagementWorkflow(self._async_sdk)
 
     def list_queries(
         self,
@@ -1066,11 +1183,23 @@ class QueryManagementWorkflow(_QueryManagementBase):
                 **kwargs,
             )
             with sdk_governance_context(self._sdk):
+                variable_labels: dict[str, str | None] = {}
+                if mask_phi and self._has_queried_variables(queries):
+                    variable_labels = run_sync_over_async(
+                        lambda: self._fetch_study_variable_labels(
+                            self._async_sdk,
+                            study_key,
+                            queries,
+                            mask_phi=mask_phi,
+                            phi_keys=phi_keys,
+                        )
+                    )
                 return self._queries_to_odm_annotations(
                     study_key,
                     queries,
                     mask_phi=mask_phi,
                     phi_keys=phi_keys,
+                    variable_labels=variable_labels,
                 )
         with sdk_governance_context(self._sdk):
             return run_sync_over_async(

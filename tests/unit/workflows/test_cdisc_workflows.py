@@ -605,3 +605,230 @@ async def test_record_mapper_and_async_record_mapper_naming_and_sdtm_contracts()
 
     adj = await amapper.sdtm_dataset_json("CDISC_WF", domain="DM", preserve_record_id=True)
     assert validate_dataset_json(adj) == []
+
+
+@pytest.mark.asyncio
+async def test_extract_odm_annotations_masks_coded_phi_variable_labels_sync_and_async() -> None:
+    """Sync and async extract_odm_annotations mask coded variables with PHI labels under mask_phi=True."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from imednet.models.queries import Query, QueryComment, QueryStatus
+    from imednet_workflows.query_management import (
+        AsyncQueryManagementWorkflow,
+        QueryManagementWorkflow,
+    )
+
+    coded_query = Query(
+        annotation_id=901,
+        annotation_type="Monitor Query",
+        record_id=55,
+        subject_key="SUBJ-901",
+        variable="Q_001",
+        description=None,
+        status=QueryStatus.OPEN,
+        query_comments=[
+            QueryComment(
+                sequence=1,
+                user="monitor",
+                comment="Confirm Jane Doe name",
+                closed=False,
+                date="2026-04-01T10:00:00Z",
+            )
+        ],
+    )
+    phi_variable = Variable(
+        variable_id=10,
+        variable_name="Q_001",
+        label="Patient Name",
+        variable_type="text",
+        form_id=101,
+        form_key="DM",
+        sequence=1,
+    )
+
+    # Sync workflow (both standard and instance-override open_only branch)
+    sync_sdk = MagicMock()
+    sync_sdk._async_client = None
+    sync_sdk.queries.list.return_value = [coded_query]
+    sync_sdk.get_queries.return_value = [coded_query]
+    sync_sdk.variables.list.return_value = [phi_variable]
+    sync_sdk.get_variables.return_value = [phi_variable]
+
+    wf = QueryManagementWorkflow(sync_sdk)
+    masked = wf.extract_odm_annotations("PHI_ST", mask_phi=True)
+    assert len(masked) == 1
+    assert masked[0].comment == "***MASKED***"
+
+    sync_sdk.variables.list.reset_mock()
+    sync_sdk.get_variables.reset_mock()
+    unmasked = wf.extract_odm_annotations("PHI_ST", mask_phi=False)
+    assert len(unmasked) == 1
+    assert unmasked[0].comment == "Confirm Jane Doe name"
+    sync_sdk.variables.list.assert_not_called()
+    sync_sdk.get_variables.assert_not_called()
+
+    # Instance-override open_only branch in QueryManagementWorkflow
+    wf_override = QueryManagementWorkflow(sync_sdk)
+    wf_override.get_open_queries = MagicMock(return_value=[coded_query])  # type: ignore[method-assign]
+    masked_override = wf_override.extract_odm_annotations("PHI_ST", open_only=True, mask_phi=True)
+    assert len(masked_override) == 1
+    assert masked_override[0].comment == "***MASKED***"
+
+    # Async workflow
+    async_sdk = MagicMock()
+    async_sdk._client = None
+    async_sdk._async_client = MagicMock()
+    async_sdk.queries.list = AsyncMock(return_value=[coded_query])
+    async_sdk.get_queries = AsyncMock(return_value=[coded_query])
+    async_sdk.variables.list = AsyncMock(return_value=[phi_variable])
+    async_sdk.get_variables = AsyncMock(return_value=[phi_variable])
+
+    awf = AsyncQueryManagementWorkflow(async_sdk)
+    async_masked = await awf.extract_odm_annotations("PHI_ST", mask_phi=True)
+    assert len(async_masked) == 1
+    assert async_masked[0].comment == "***MASKED***"
+
+    async_sdk.variables.list.reset_mock()
+    async_sdk.get_variables.reset_mock()
+    async_unmasked = await awf.extract_odm_annotations("PHI_ST", mask_phi=False)
+    assert len(async_unmasked) == 1
+    assert async_unmasked[0].comment == "Confirm Jane Doe name"
+    async_sdk.variables.list.assert_not_called()
+    async_sdk.get_variables.assert_not_called()
+
+    # Minimal stub lacking variables and get_variables falls back cleanly without AttributeError
+    minimal_sync_sdk = SimpleNamespace(get_queries=lambda *_a, **_k: [coded_query])
+    minimal_sync_anns = QueryManagementWorkflow(minimal_sync_sdk).extract_odm_annotations(  # type: ignore[arg-type]
+        "PHI_ST", mask_phi=True
+    )
+    assert len(minimal_sync_anns) == 1
+
+    async def _minimal_get_queries(*_a: object, **_k: object) -> list[Query]:
+        return [coded_query]
+
+    minimal_async_sdk = SimpleNamespace(get_queries=_minimal_get_queries)
+    minimal_async_anns = await AsyncQueryManagementWorkflow(
+        minimal_async_sdk  # type: ignore[arg-type]
+    ).extract_odm_annotations("PHI_ST", mask_phi=True)
+    assert len(minimal_async_anns) == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_odm_annotations_duplicate_variable_labels_and_skip_fetch_guards() -> None:
+    """Duplicate variable names across forms mask conservatively, and no variables fetch occurs when unnecessary."""
+    from unittest.mock import AsyncMock
+
+    from imednet.models.queries import Query, QueryComment, QueryStatus
+    from imednet_workflows.query_management import (
+        AsyncQueryManagementWorkflow,
+        QueryManagementWorkflow,
+    )
+
+    coded_query = Query(
+        annotation_id=902,
+        annotation_type="Monitor Query",
+        record_id=56,
+        subject_key="SUBJ-902",
+        variable="Q_001",
+        description="Confirm Jane Doe name",
+        status=QueryStatus.OPEN,
+        query_comments=[
+            QueryComment(
+                sequence=1,
+                user="monitor",
+                comment="Confirm Jane Doe name",
+                closed=False,
+                date="2026-04-01T10:00:00Z",
+            )
+        ],
+    )
+    non_phi_var = Variable(
+        variable_id=11,
+        variable_name="Q_001",
+        label="General Notes",
+        variable_type="text",
+        form_id=101,
+        form_key="F1",
+        sequence=1,
+    )
+    phi_var = Variable(
+        variable_id=12,
+        variable_name="Q_001",
+        label="Patient Name",
+        variable_type="text",
+        form_id=102,
+        form_key="F2",
+        sequence=1,
+    )
+    none_label_var = Variable(
+        variable_id=13,
+        variable_name="Q_001",
+        label=None,
+        variable_type="text",
+        form_id=103,
+        form_key="F3",
+        sequence=1,
+    )
+
+    # Test both orderings (non-PHI before PHI, PHI before non-PHI, None before PHI) for sync and async
+    for var_order in (
+        [non_phi_var, phi_var],
+        [phi_var, non_phi_var],
+        [none_label_var, phi_var],
+    ):
+        sync_sdk = MagicMock()
+        sync_sdk._async_client = None
+        sync_sdk.queries.list.return_value = [coded_query]
+        sync_sdk.variables.list.return_value = var_order
+        anns = QueryManagementWorkflow(sync_sdk).extract_odm_annotations("DUP_ST", mask_phi=True)
+        assert len(anns) == 1
+        assert anns[0].comment == "***MASKED***"
+
+        async_sdk = MagicMock()
+        async_sdk._client = None
+        async_sdk._async_client = MagicMock()
+        async_sdk.queries.list = AsyncMock(return_value=[coded_query])
+        async_sdk.variables.list = AsyncMock(return_value=var_order)
+        async_anns = await AsyncQueryManagementWorkflow(async_sdk).extract_odm_annotations(
+            "DUP_ST", mask_phi=True
+        )
+        assert len(async_anns) == 1
+        assert async_anns[0].comment == "***MASKED***"
+
+    # Skip fetching variables when queries is empty or no query specifies a non-empty variable
+    no_var_query = Query(
+        annotation_id=903,
+        annotation_type="Monitor Query",
+        record_id=57,
+        subject_key="SUBJ-903",
+        variable="   ",
+        description="General study note",
+        status=QueryStatus.OPEN,
+        query_comments=[],
+    )
+    for query_batch in ([], [no_var_query]):
+        sync_sdk = MagicMock()
+        sync_sdk._async_client = None
+        sync_sdk.queries.list.return_value = query_batch
+        sync_sdk.get_queries.return_value = query_batch
+        sync_sdk.variables.list.return_value = [phi_var]
+        sync_sdk.get_variables.return_value = [phi_var]
+
+        QueryManagementWorkflow(sync_sdk).extract_odm_annotations("SKIP_ST", mask_phi=True)
+        sync_sdk.variables.list.assert_not_called()
+        sync_sdk.get_variables.assert_not_called()
+
+        async_sdk = MagicMock()
+        async_sdk._client = None
+        async_sdk._async_client = MagicMock()
+        async_sdk.queries.list = AsyncMock(return_value=query_batch)
+        async_sdk.get_queries = AsyncMock(return_value=query_batch)
+        async_sdk.variables.list = AsyncMock(return_value=[phi_var])
+        async_sdk.get_variables = AsyncMock(return_value=[phi_var])
+
+        await AsyncQueryManagementWorkflow(async_sdk).extract_odm_annotations(
+            "SKIP_ST", mask_phi=True
+        )
+        async_sdk.variables.list.assert_not_called()
+        async_sdk.get_variables.assert_not_called()

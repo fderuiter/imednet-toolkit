@@ -44,18 +44,62 @@ def has_built_wheels(wheel_dir: Path) -> bool:
     return wheel_dir.is_dir() and any(wheel_dir.glob("*.whl"))
 
 
+_MYPY_WEIGHT_BONUS = 200_000
+_SPHINX_WEIGHT_BONUS = 150_000
+
+
+def _estimate_test_file_weight(test_path: str, cwd: Path | None) -> int:
+    """Return a deterministic static runtime-weight estimate for ``test_path``.
+
+    Uses file size in bytes plus fixed bonuses for test modules that invoke
+    ``mypy`` or ``sphinx`` subprocesses/builds, falling back to ``0`` when
+    ``cwd`` is omitted or the file cannot be read.
+    """
+    if cwd is None:
+        return 0
+    candidate = Path(test_path)
+    resolved = candidate if candidate.is_absolute() else cwd / candidate
+    try:
+        raw = resolved.read_bytes()
+    except OSError:
+        return 0
+    weight = len(raw)
+    if b"mypy" in raw:
+        weight += _MYPY_WEIGHT_BONUS
+    if b"sphinx" in raw:
+        weight += _SPHINX_WEIGHT_BONUS
+    return weight
+
+
 def select_shard_tests(
     tests: Sequence[str],
     *,
     shard_index: int,
     shard_total: int,
+    cwd: Path | None = None,
 ) -> list[str]:
-    """Return the deterministic 1-based shard slice of ``tests`` using round-robin striping."""
+    """Return the deterministic 1-based shard slice of ``tests`` using weight-balanced striping.
+
+    Sorts test files by descending estimated weight (breaking ties by path) and
+    assigns each row of ``shard_total`` files in alternating (snake) order so
+    heavyweight suites spread evenly across shards while keeping shard file
+    counts balanced within ``+/- 1``.
+    """
     if shard_total < 1:
         raise ValueError(f"--shard-total must be >= 1, got {shard_total}")
     if shard_index < 1 or shard_index > shard_total:
         raise ValueError(f"--shard-index must be between 1 and {shard_total}, got {shard_index}")
-    return [test for idx, test in enumerate(tests) if idx % shard_total == shard_index - 1]
+    ordered = sorted(
+        tests,
+        key=lambda test: (-_estimate_test_file_weight(test, cwd), test),
+    )
+    selected: list[str] = []
+    for rank, test in enumerate(ordered):
+        row, col = divmod(rank, shard_total)
+        bucket = col if row % 2 == 0 else (shard_total - 1 - col)
+        if bucket == shard_index - 1:
+            selected.append(test)
+    return sorted(selected)
 
 
 def build_pytest_command(
@@ -77,7 +121,12 @@ def build_pytest_command(
     if shard_index is not None or shard_total is not None:
         if shard_index is None or shard_total is None:
             raise ValueError("--shard-index and --shard-total must be provided together.")
-        tests = select_shard_tests(tests, shard_index=shard_index, shard_total=shard_total)
+        tests = select_shard_tests(
+            tests,
+            shard_index=shard_index,
+            shard_total=shard_total,
+            cwd=cwd,
+        )
     return [
         *resolve_pytest_command(cwd),
         "-q",
@@ -278,6 +327,7 @@ def main(
                 selected_tests,
                 shard_index=args.shard_index,
                 shard_total=args.shard_total,
+                cwd=work_dir,
             )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
