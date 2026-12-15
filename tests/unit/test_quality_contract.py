@@ -3266,6 +3266,25 @@ def test_main_assurance_core_coverage_and_build_descendants_guard_skipped_build(
             "build_matrix != '[]' and must declare !cancelled()"
         )
 
+    fast_save_corpus = next(
+        step
+        for step in jobs["fast-checks"]["steps"]
+        if step.get("name") == "Save Fuzzing Corpus Cache"
+    )
+    fast_save_if = " ".join(str(fast_save_corpus.get("if", "")).split())
+    assert "!cancelled()" in fast_save_if
+    assert "github.ref == 'refs/heads/main'" in fast_save_if
+
+    deep_steps = {step.get("name"): step for step in jobs["deep-fuzzing"]["steps"]}
+    deep_save_corpus_if = " ".join(
+        str(deep_steps["Save Fuzzing Corpus Cache"].get("if", "")).split()
+    )
+    assert "!cancelled()" in deep_save_corpus_if
+    assert "github.ref == 'refs/heads/main'" in deep_save_corpus_if
+    deep_report_step = deep_steps["Save Verification Artifact"]
+    assert "!cancelled()" in str(deep_report_step.get("if", ""))
+    assert deep_report_step.get("with", {}).get("retention-days") == 5
+
 
 def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> None:
     from scripts.ci_plan import load_workspace_packages, plan_ci_impact
