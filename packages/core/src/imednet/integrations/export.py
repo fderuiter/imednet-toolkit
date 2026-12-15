@@ -8107,6 +8107,445 @@ async def _async_build_form_export_contexts(
     )
 
 
+@dataclass(frozen=True)
+class _MultiFormStreamPlan:
+    """Precomputed routing, watermark, and filter plan shared by sync and async form streams."""
+
+    study_watermark: datetime | None
+    any_reconcile_voided: bool
+    exclude_deleted_upstream: bool
+    by_form_id: dict[int, _FormExportContext]
+    by_form_key: dict[str, _FormExportContext]
+    merged_filter: Any
+    sdtm_sort: str | None
+
+    def resolve_ctx(self, record: Any) -> _FormExportContext | None:
+        fid, fk = extract_record_form_ref(record)
+        if fid is not None and fid in self.by_form_id:
+            return self.by_form_id[fid]
+        if fk is not None and fk in self.by_form_key:
+            return self.by_form_key[fk]
+        return None
+
+
+def _build_study_standards_gate_session(
+    study_key: str,
+    config: TabularSinkConfig,
+    opts: Mapping[str, Any],
+    *,
+    form_domain_map: Mapping[Any, str] | None = None,
+) -> _StudyStandardsGateSession:
+    """Create a study-level standards gate session from normalized config options."""
+    return _StudyStandardsGateSession(
+        study_key=study_key,
+        config=config,
+        standards_profile=opts["standards_profile"],
+        min_standards_score=opts["min_standards_score"],
+        sdtm_domain=opts["sdtm_domain"],
+        form_domain_map=form_domain_map,
+        unconfigured_domain_policy=(
+            opts["unconfigured_domain_policy"]
+            if opts["unconfigured_domain_policy_explicit"]
+            else None
+        ),
+        allow_standards_errors=opts["allow_standards_errors"],
+    )
+
+
+def _open_forms_standards_spools(
+    study_key: str,
+    config: TabularSinkConfig,
+    opts: Mapping[str, Any],
+    contexts: Sequence[_FormExportContext],
+) -> tuple[_StudyStandardsGateSession, _RecordSpool, _RecordSpool]:
+    """Create a standards gate session and active/voided record spools for multi-form contexts."""
+    study_forms = [ctx.form for ctx in contexts]
+    base_form_map = build_form_sdtm_domain_map(study_forms, study_key=study_key)
+    readiness_form_map = _build_readiness_form_domain_map(
+        study_forms,
+        base_form_map,
+        configured_domain=opts["sdtm_domain"],
+    )
+    gate_session = _build_study_standards_gate_session(
+        study_key,
+        config,
+        opts,
+        form_domain_map=readiness_form_map or None,
+    )
+    max_buffered = resolve_max_buffered_records(
+        opts["batch_size"],
+        opts["max_buffered_records"],
+    )
+    return gate_session, _RecordSpool(max_buffered), _RecordSpool(max_buffered)
+
+
+def _resolve_batch_transaction_fn(
+    provider: StateProviderProtocol | None,
+) -> Callable[..., Any] | None:
+    """Return ``provider.batch_transaction`` when available and not shadowed by a custom ``transaction``."""
+    if provider is None:
+        return None
+    batch_tx_fn = getattr(provider, "batch_transaction", None)
+    inst_dict = getattr(provider, "__dict__", {})
+    has_custom_instance_tx = "transaction" in inst_dict and "batch_transaction" not in inst_dict
+    if callable(batch_tx_fn) and not has_custom_instance_tx:
+        return cast(Callable[..., Any], batch_tx_fn)
+    return None
+
+
+def _bind_form_context_transactions(
+    contexts: Sequence[_FormExportContext],
+    study_key: str,
+    config: TabularSinkConfig,
+    opts: Mapping[str, Any],
+    lineage_provider: StateProviderProtocol | None,
+) -> None:
+    """Bind transaction watermarks, stream metadata, and active runtime state onto form contexts."""
+    for ctx in contexts:
+        if ctx.tx is not None:
+            raw_last = ctx.tx.get("last_timestamp")
+            ctx.watermark = (
+                normalize_watermark_datetime(raw_last)
+                if isinstance(raw_last, (datetime, str))
+                else None
+            ) or opts["modified_since"]
+            raw_meta = ctx.tx.get("metadata")
+            if isinstance(raw_meta, dict):
+                ctx_meta = raw_meta
+            else:
+                ctx_meta = {}
+                ctx.tx["metadata"] = ctx_meta
+            if (
+                not config.as_sdtm
+                and ctx.sink is not None
+                and hasattr(ctx.sink, "bind_stream_metadata")
+            ):
+                ctx.sink.bind_stream_metadata(ctx_meta)
+        else:
+            ctx.watermark = opts["modified_since"]
+
+        ctx._active_state_provider = lineage_provider
+        ctx._active_stream_name = ctx.stream_name
+        ctx._active_study_key = study_key
+        ctx._active_tx = ctx.tx
+        ctx._active_form_domain_map = build_form_sdtm_domain_map(
+            [ctx.form],
+            study_key=study_key,
+        )
+
+
+def _group_form_contexts_by_sdtm_domain(
+    contexts: Sequence[_FormExportContext],
+    config: TabularSinkConfig,
+) -> list[tuple[str, list[_FormExportContext]]]:
+    """Group form export contexts by resolved SDTM domain code."""
+    grouped_ctxs: dict[str, list[_FormExportContext]] = {}
+    for ctx in contexts:
+        dom_code = resolve_sdtm_domain(
+            ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
+            fallback="AE",
+        )
+        grouped_ctxs.setdefault(dom_code, []).append(ctx)
+    return list(grouped_ctxs.items())
+
+
+def _build_domain_sdtm_lineage_session(
+    study_key: str,
+    dom_code: str,
+    group_ctxs: list[_FormExportContext],
+    provider_payloads: Sequence[tuple[dict[str, dict[str, Any]], dict[str, int]] | None],
+) -> SdtmLineageSession:
+    """Merge provider and transaction SDTM metadata for a domain group and seed shared session state."""
+    merged_lin: dict[str, dict[str, Any]] = {}
+    merged_wm: dict[str, int] = {}
+    merged_seq_counters: dict[str, int] = {}
+    merged_record_seqs: dict[str, int] = {}
+    for g_ctx, payload in zip(group_ctxs, provider_payloads, strict=True):
+        if payload is not None:
+            p_lin, p_wm = payload
+            _merge_lineage_mapping(merged_lin, merged_wm, p_lin, p_wm)
+        if isinstance(g_ctx.tx, dict):
+            g_meta = g_ctx.tx.get("metadata")
+            if isinstance(g_meta, Mapping):
+                _merge_lineage_mapping(
+                    merged_lin,
+                    merged_wm,
+                    g_meta.get("sdtm_lineage"),
+                    g_meta.get("sdtm_seq_watermarks"),
+                )
+                raw_sc = g_meta.get("sdtm_seq_counters")
+                if isinstance(raw_sc, Mapping):
+                    for sk, sv in raw_sc.items():
+                        if isinstance(sv, int) and not isinstance(sv, bool):
+                            sk_s = str(sk)
+                            merged_seq_counters[sk_s] = max(
+                                merged_seq_counters.get(sk_s, 0),
+                                sv,
+                            )
+                raw_rs = g_meta.get("sdtm_record_seqs")
+                if isinstance(raw_rs, Mapping):
+                    for rk, rv in raw_rs.items():
+                        if isinstance(rv, int) and not isinstance(rv, bool):
+                            merged_record_seqs[str(rk)] = rv
+    domain_session = SdtmLineageSession.from_payload(
+        study_key,
+        f"domain:{dom_code}",
+        lineage=merged_lin,
+        watermarks=merged_wm,
+    )
+    if dom_code != "DM" and merged_seq_counters:
+        domain_session.seed_watermarks(dom_code, merged_seq_counters)
+    shared_sc = (
+        domain_session.domain_seq_counters.setdefault(dom_code, {})
+        if dom_code != "DM"
+        else merged_seq_counters
+    )
+    shared_rs = dict(merged_record_seqs)
+    for g_ctx in group_ctxs:
+        g_ctx.seq_counters = shared_sc
+        g_ctx.record_seqs = shared_rs
+        g_ctx._domain_sdtm_session = domain_session
+        g_ctx.domain_group_contexts = group_ctxs
+    return domain_session
+
+
+def _attach_form_sink_runtime_attrs(
+    contexts: Sequence[_FormExportContext],
+    study_key: str,
+    lineage_provider: StateProviderProtocol | None,
+) -> None:
+    """Attach active transaction and SDTM session attributes to each form sink and inner sink."""
+    for ctx in contexts:
+        if ctx.sink is not None:
+            for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
+                if target_obj is not None:
+                    with contextlib.suppress(Exception):
+                        target_obj._active_state_provider = lineage_provider
+                        target_obj._active_stream_name = ctx.stream_name
+                        target_obj._active_study_key = study_key
+                        target_obj._active_tx = ctx.tx
+                        target_obj._active_form_domain_map = ctx._active_form_domain_map
+                        target_obj._domain_sdtm_session = ctx._domain_sdtm_session
+
+
+def _prepare_multi_form_stream_plan(
+    contexts: Sequence[_FormExportContext],
+    config: TabularSinkConfig,
+    opts: Mapping[str, Any],
+    *,
+    use_checkpoint: bool,
+) -> _MultiFormStreamPlan:
+    """Compute study watermark, deleted-record bounds, lookup maps, and upstream filter."""
+    if all(ctx.watermark is not None for ctx in contexts):
+        study_watermark: datetime | None = min(cast(datetime, ctx.watermark) for ctx in contexts)
+    else:
+        study_watermark = None
+
+    any_reconcile_voided = any(
+        (not opts["include_deleted"])
+        and opts["idempotent"]
+        and (use_checkpoint or ctx.watermark is not None)
+        for ctx in contexts
+    )
+    exclude_deleted_upstream = (not opts["include_deleted"]) and (not any_reconcile_voided)
+    by_form_id = {ctx.form_id: ctx for ctx in contexts}
+    by_form_key = {ctx.form_key: ctx for ctx in contexts}
+    effective_form_whitelist = (
+        [ctx.form_id for ctx in contexts]
+        if (
+            config.form_whitelist is not None or (config.as_sdtm and config.sdtm_domain is not None)
+        )
+        else None
+    )
+    merged_filter = _merge_form_whitelist_into_filter(
+        opts["record_filter"], effective_form_whitelist
+    )
+    sdtm_sort = _SDTM_RECORDS_SORT if config.as_sdtm else None
+    return _MultiFormStreamPlan(
+        study_watermark=study_watermark,
+        any_reconcile_voided=any_reconcile_voided,
+        exclude_deleted_upstream=exclude_deleted_upstream,
+        by_form_id=by_form_id,
+        by_form_key=by_form_key,
+        merged_filter=merged_filter,
+        sdtm_sort=sdtm_sort,
+    )
+
+
+def _build_combined_form_domain_map(
+    contexts: Sequence[_FormExportContext],
+) -> dict[Any, str] | None:
+    """Merge per-form SDTM domain maps across all form contexts."""
+    combined_form_map: dict[Any, str] = {}
+    for ctx in contexts:
+        combined_form_map.update(ctx._active_form_domain_map)
+    return combined_form_map or None
+
+
+def _pop_form_accepted_candidate(ctx: _FormExportContext, rec: Any) -> None:
+    """Remove an accepted quality-gate candidate from a form context's pending map."""
+    bucket = ctx.pending_gate.get(id(rec))
+    if bucket:
+        bucket.pop(0)
+        if not bucket:
+            del ctx.pending_gate[id(rec)]
+        return
+    rec_id = extract_record_id(rec)
+    if rec_id is None:
+        return
+    for obj_id, candidate_bucket in list(ctx.pending_gate.items()):
+        for idx, (cand_rec, _) in enumerate(candidate_bucket):
+            if extract_record_id(cand_rec) == rec_id:
+                candidate_bucket.pop(idx)
+                if not candidate_bucket:
+                    del ctx.pending_gate[obj_id]
+                return
+
+
+def _classify_form_stream_record(
+    rec: Any,
+    plan: _MultiFormStreamPlan,
+    *,
+    include_deleted: bool,
+    idempotent: bool,
+    use_checkpoint: bool,
+) -> tuple[Literal["skip", "voided", "active"], _FormExportContext | None, datetime | None]:
+    """Classify an incoming record against per-form watermarks and deleted-record rules."""
+    ctx = plan.resolve_ctx(rec)
+    if ctx is None:
+        return ("skip", None, None)
+    rec_ts = extract_record_timestamp(rec)
+    if ctx.watermark is not None:
+        if rec_ts is not None:
+            if rec_ts < ctx.watermark:
+                return ("skip", None, None)
+        elif plan.study_watermark is None or plan.study_watermark < ctx.watermark:
+            return ("skip", None, None)
+
+    if not include_deleted and is_record_deleted(rec):
+        if idempotent and (use_checkpoint or ctx.watermark is not None):
+            return ("voided", ctx, rec_ts)
+        return ("skip", None, None)
+
+    ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
+    return ("active", ctx, rec_ts)
+
+
+def _accept_gated_form_record(rec: Any, plan: _MultiFormStreamPlan) -> _FormExportContext | None:
+    """Resolve a post-gate record to its form context, pop its candidate, and track its timestamp."""
+    matched_ctx = plan.resolve_ctx(rec)
+    if matched_ctx is not None:
+        _pop_form_accepted_candidate(matched_ctx, rec)
+        rec_ts = extract_record_timestamp(rec)
+        if rec_ts is not None:
+            matched_ctx.exported_timestamps.append(rec_ts)
+    return matched_ctx
+
+
+def _clamp_form_context_watermarks(contexts: Sequence[_FormExportContext]) -> None:
+    """Clamp per-form watermarks below the earliest quality-gate rejected record timestamp."""
+    for ctx in contexts:
+        rejected_timestamps = [
+            rec_ts for bucket in ctx.pending_gate.values() for _, rec_ts in bucket
+        ]
+        ctx.pending_gate.clear()
+        if rejected_timestamps:
+            if any(rec_ts is None for rec_ts in rejected_timestamps):
+                ctx.max_ts = None
+            else:
+                min_rejected_ts = min(ts for ts in rejected_timestamps if ts is not None)
+                eligible_ts = [ts for ts in ctx.exported_timestamps if ts <= min_rejected_ts]
+                ctx.max_ts = max(eligible_ts) if eligible_ts else None
+        elif ctx.exported_timestamps:
+            ctx.max_ts = max(ctx.exported_timestamps)
+        ctx.exported_timestamps.clear()
+
+
+def _persist_sdtm_domain_sessions_to_tx(
+    domain_sessions_by_group: Sequence[tuple[str, SdtmLineageSession, list[_FormExportContext]]],
+) -> list[tuple[str, dict[str, dict[str, Any] | None], dict[str, int]]]:
+    """Write SDTM lineage payloads into active tx metadata and return non-tx provider writes."""
+    provider_writes: list[tuple[str, dict[str, dict[str, Any] | None], dict[str, int]]] = []
+    for _dom_code, domain_session, group_ctxs in domain_sessions_by_group:
+        if domain_session.deleted_lineage_ids:
+            persisted_lineage: dict[str, dict[str, Any] | None] = {
+                **domain_session.full_lineage,
+                **dict.fromkeys(domain_session.deleted_lineage_ids, None),
+            }
+        else:
+            persisted_lineage = dict(domain_session.full_lineage)
+        persisted_wm = dict(domain_session.watermarks)
+        for g_ctx in group_ctxs:
+            if isinstance(g_ctx.tx, dict):
+                g_meta = g_ctx.tx.setdefault("metadata", {})
+                if not isinstance(g_meta, dict):
+                    g_meta = {}
+                    g_ctx.tx["metadata"] = g_meta
+                g_meta["sdtm_lineage"] = dict(persisted_lineage)
+                g_meta["sdtm_seq_watermarks"] = dict(persisted_wm)
+                g_meta["sdtm_seq_counters"] = dict(g_ctx.seq_counters)
+                g_meta["sdtm_record_seqs"] = dict(g_ctx.record_seqs)
+            elif persisted_lineage or persisted_wm:
+                provider_writes.append(
+                    (g_ctx.stream_name, dict(persisted_lineage), dict(persisted_wm))
+                )
+    return provider_writes
+
+
+def _finalize_form_context_transactions(contexts: Sequence[_FormExportContext]) -> None:
+    """Populate records_processed and new_timestamp on each form context's active transaction."""
+    for ctx in contexts:
+        if ctx.tx is not None:
+            ctx.tx["records_processed"] = ctx.total_written + ctx.total_reconciled
+            if ctx.max_ts is not None:
+                ctx.tx["new_timestamp"] = ctx.max_ts
+
+
+def _cleanup_form_export_contexts(
+    contexts: Sequence[_FormExportContext],
+    *,
+    stream_failed: bool,
+) -> None:
+    """Clear transient runtime state on form contexts and sinks, evicting uncommitted DM on failure."""
+    for ctx in contexts:
+        if stream_failed:
+            _evict_uncommitted_dm_from_target(ctx)
+        ctx.tx = None
+        ctx._active_tx = None
+        ctx._active_state_provider = None
+        ctx._active_stream_name = None
+        ctx._active_study_key = None
+        ctx._active_form_domain_map.clear()
+        ctx._synced_sdtm_session_id = None
+        ctx._domain_sdtm_session = None
+        if stream_failed:
+            ctx.seq_counters.clear()
+            ctx.record_seqs.clear()
+        if ctx.sink is not None:
+            for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
+                if target_obj is not None:
+                    if stream_failed:
+                        _evict_uncommitted_dm_from_target(target_obj)
+                    for attr_name in (
+                        "_active_tx",
+                        "_active_state_provider",
+                        "_active_stream_name",
+                        "_active_study_key",
+                        "_active_form_domain_map",
+                        "_domain_sdtm_session",
+                    ):
+                        with contextlib.suppress(Exception):
+                            setattr(target_obj, attr_name, None)
+                    if hasattr(target_obj, "_synced_sdtm_session_id"):
+                        with contextlib.suppress(Exception):
+                            target_obj._synced_sdtm_session_id = None
+                    if stream_failed:
+                        for dict_attr in ("_seq_counters", "_record_seqs"):
+                            transient_map = getattr(target_obj, dict_attr, None)
+                            if isinstance(transient_map, dict):
+                                transient_map.clear()
+
+
 def _stream_records_across_forms(
     sdk: Any,
     study_key: str,
@@ -8149,19 +8588,7 @@ def _stream_records_across_forms(
                     )
                 )
             )
-            empty_gate = _StudyStandardsGateSession(
-                study_key=study_key,
-                config=config,
-                standards_profile=opts["standards_profile"],
-                min_standards_score=opts["min_standards_score"],
-                sdtm_domain=opts["sdtm_domain"],
-                unconfigured_domain_policy=(
-                    opts["unconfigured_domain_policy"]
-                    if opts["unconfigured_domain_policy_explicit"]
-                    else None
-                ),
-                allow_standards_errors=opts["allow_standards_errors"],
-            )
+            empty_gate = _build_study_standards_gate_session(study_key, config, opts)
             empty_gate.enforce(prior_checkpoint_exists=prior_checkpoint_exists)
         if on_before_checkpoints is not None:
             on_before_checkpoints()
@@ -8170,14 +8597,8 @@ def _stream_records_across_forms(
     stream_failed = False
     try:
         with contextlib.ExitStack() as tx_stack:
-            batch_tx_fn = (
-                getattr(provider, "batch_transaction", None) if provider is not None else None
-            )
-            inst_dict = getattr(provider, "__dict__", {}) if provider is not None else {}
-            has_custom_instance_tx = (
-                "transaction" in inst_dict and "batch_transaction" not in inst_dict
-            )
-            if provider is not None and callable(batch_tx_fn) and not has_custom_instance_tx:
+            batch_tx_fn = _resolve_batch_transaction_fn(provider)
+            if batch_tx_fn is not None:
                 tx_map = tx_stack.enter_context(
                     batch_tx_fn(
                         study_key,
@@ -8197,170 +8618,48 @@ def _stream_records_across_forms(
                         )
                     )
 
-            for ctx in contexts:
-                if ctx.tx is not None:
-                    raw_last = ctx.tx.get("last_timestamp")
-                    ctx.watermark = (
-                        normalize_watermark_datetime(raw_last)
-                        if isinstance(raw_last, (datetime, str))
-                        else None
-                    ) or opts["modified_since"]
-                    raw_meta = ctx.tx.get("metadata")
-                    if isinstance(raw_meta, dict):
-                        ctx_meta = raw_meta
-                    else:
-                        ctx_meta = {}
-                        ctx.tx["metadata"] = ctx_meta
-                    if (
-                        not config.as_sdtm
-                        and ctx.sink is not None
-                        and hasattr(ctx.sink, "bind_stream_metadata")
-                    ):
-                        ctx.sink.bind_stream_metadata(ctx_meta)
-                else:
-                    ctx.watermark = opts["modified_since"]
-
-                ctx._active_state_provider = lineage_provider
-                ctx._active_stream_name = ctx.stream_name
-                ctx._active_study_key = study_key
-                ctx._active_tx = ctx.tx
-                ctx._active_form_domain_map = build_form_sdtm_domain_map(
-                    [ctx.form],
-                    study_key=study_key,
-                )
+            _bind_form_context_transactions(contexts, study_key, config, opts, lineage_provider)
 
             domain_sessions_by_group: list[
                 tuple[str, SdtmLineageSession, list[_FormExportContext]]
             ] = []
             if config.as_sdtm:
-                grouped_ctxs: dict[str, list[_FormExportContext]] = {}
-                for ctx in contexts:
-                    dom_code = resolve_sdtm_domain(
-                        ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
-                        fallback="AE",
-                    )
-                    grouped_ctxs.setdefault(dom_code, []).append(ctx)
-                for dom_code, group_ctxs in grouped_ctxs.items():
-                    merged_lin: dict[str, dict[str, Any]] = {}
-                    merged_wm: dict[str, int] = {}
-                    merged_seq_counters: dict[str, int] = {}
-                    merged_record_seqs: dict[str, int] = {}
-                    for g_ctx in group_ctxs:
-                        if lineage_provider is not None and (
-                            g_ctx.tx is None or g_ctx.tx.get("_lineage_hydrated") is not True
-                        ):
-                            p_lin, p_wm = _read_provider_lineage_payload(
-                                lineage_provider,
-                                study_key,
-                                g_ctx.stream_name,
+                for dom_code, group_ctxs in _group_form_contexts_by_sdtm_domain(contexts, config):
+                    provider_payloads: list[
+                        tuple[dict[str, dict[str, Any]], dict[str, int]] | None
+                    ] = [
+                        (
+                            _read_provider_lineage_payload(
+                                lineage_provider, study_key, g_ctx.stream_name
                             )
-                            _merge_lineage_mapping(merged_lin, merged_wm, p_lin, p_wm)
-                        if isinstance(g_ctx.tx, dict):
-                            g_meta = g_ctx.tx.get("metadata")
-                            if isinstance(g_meta, Mapping):
-                                _merge_lineage_mapping(
-                                    merged_lin,
-                                    merged_wm,
-                                    g_meta.get("sdtm_lineage"),
-                                    g_meta.get("sdtm_seq_watermarks"),
-                                )
-                                raw_sc = g_meta.get("sdtm_seq_counters")
-                                if isinstance(raw_sc, Mapping):
-                                    for sk, sv in raw_sc.items():
-                                        if isinstance(sv, int) and not isinstance(sv, bool):
-                                            sk_s = str(sk)
-                                            merged_seq_counters[sk_s] = max(
-                                                merged_seq_counters.get(sk_s, 0),
-                                                sv,
-                                            )
-                                raw_rs = g_meta.get("sdtm_record_seqs")
-                                if isinstance(raw_rs, Mapping):
-                                    for rk, rv in raw_rs.items():
-                                        if isinstance(rv, int) and not isinstance(rv, bool):
-                                            merged_record_seqs[str(rk)] = rv
-                    domain_session = SdtmLineageSession.from_payload(
-                        study_key,
-                        f"domain:{dom_code}",
-                        lineage=merged_lin,
-                        watermarks=merged_wm,
+                            if lineage_provider is not None
+                            and (g_ctx.tx is None or g_ctx.tx.get("_lineage_hydrated") is not True)
+                            else None
+                        )
+                        for g_ctx in group_ctxs
+                    ]
+                    domain_session = _build_domain_sdtm_lineage_session(
+                        study_key, dom_code, group_ctxs, provider_payloads
                     )
-                    if dom_code != "DM" and merged_seq_counters:
-                        domain_session.seed_watermarks(dom_code, merged_seq_counters)
-                    shared_sc = (
-                        domain_session.domain_seq_counters.setdefault(dom_code, {})
-                        if dom_code != "DM"
-                        else merged_seq_counters
-                    )
-                    shared_rs = dict(merged_record_seqs)
-                    for g_ctx in group_ctxs:
-                        g_ctx.seq_counters = shared_sc
-                        g_ctx.record_seqs = shared_rs
-                        g_ctx._domain_sdtm_session = domain_session
-                        g_ctx.domain_group_contexts = group_ctxs
                     domain_sessions_by_group.append((dom_code, domain_session, group_ctxs))
 
-            for ctx in contexts:
-                if ctx.sink is not None:
-                    for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
-                        if target_obj is not None:
-                            with contextlib.suppress(Exception):
-                                target_obj._active_state_provider = lineage_provider
-                                target_obj._active_stream_name = ctx.stream_name
-                                target_obj._active_study_key = study_key
-                                target_obj._active_tx = ctx.tx
-                                target_obj._active_form_domain_map = ctx._active_form_domain_map
-                                target_obj._domain_sdtm_session = ctx._domain_sdtm_session
-
-            if all(ctx.watermark is not None for ctx in contexts):
-                study_watermark: datetime | None = min(
-                    cast(datetime, ctx.watermark) for ctx in contexts
-                )
-            else:
-                study_watermark = None
-
-            any_reconcile_voided = any(
-                (not opts["include_deleted"])
-                and opts["idempotent"]
-                and (use_checkpoint or ctx.watermark is not None)
-                for ctx in contexts
+            _attach_form_sink_runtime_attrs(contexts, study_key, lineage_provider)
+            plan = _prepare_multi_form_stream_plan(
+                contexts, config, opts, use_checkpoint=use_checkpoint
             )
-            exclude_deleted_upstream = (not opts["include_deleted"]) and (not any_reconcile_voided)
 
-            by_form_id = {ctx.form_id: ctx for ctx in contexts}
-            by_form_key = {ctx.form_key: ctx for ctx in contexts}
-
-            def _resolve_ctx(record: Any) -> _FormExportContext | None:
-                fid, fk = extract_record_form_ref(record)
-                if fid is not None and fid in by_form_id:
-                    return by_form_id[fid]
-                if fk is not None and fk in by_form_key:
-                    return by_form_key[fk]
-                return None
-
-            effective_form_whitelist = (
-                [ctx.form_id for ctx in contexts]
-                if (
-                    config.form_whitelist is not None
-                    or (config.as_sdtm and config.sdtm_domain is not None)
-                )
-                else None
-            )
-            merged_filter = _merge_form_whitelist_into_filter(
-                opts["record_filter"], effective_form_whitelist
-            )
-            sdtm_sort = _SDTM_RECORDS_SORT if config.as_sdtm else None
             raw_records = iter_filtered_sdk_records(
                 sdk,
                 study_key,
-                watermark=study_watermark,
-                record_filter=merged_filter,
+                watermark=plan.study_watermark,
+                record_filter=plan.merged_filter,
                 record_data_filter=opts["record_data_filter"],
-                exclude_deleted_upstream=exclude_deleted_upstream,
-                sort=sdtm_sort,
+                exclude_deleted_upstream=plan.exclude_deleted_upstream,
+                sort=plan.sdtm_sort,
             )
 
             def _handle_active_flush(fk: str, batch: list[Any], batch_idx: int) -> None:
-                ctx = by_form_key[fk]
+                ctx = plan.by_form_key[fk]
                 written = on_active_batch(ctx, batch, batch_idx)
                 ctx.total_written += written
                 if written > 0:
@@ -8369,7 +8668,7 @@ def _stream_records_across_forms(
             def _handle_voided_flush(fk: str, batch: list[Any], batch_idx: int) -> None:
                 if on_voided_batch is None:
                     return
-                ctx = by_form_key[fk]
+                ctx = plan.by_form_key[fk]
                 ctx.total_reconciled += on_voided_batch(ctx, batch, batch_idx)
 
             router = BoundedFormBufferRouter(
@@ -8377,123 +8676,61 @@ def _stream_records_across_forms(
                 batch_size=opts["batch_size"],
                 max_buffered_records=opts["max_buffered_records"],
                 on_flush_active=_handle_active_flush,
-                on_flush_voided=_handle_voided_flush if any_reconcile_voided else None,
+                on_flush_voided=_handle_voided_flush if plan.any_reconcile_voided else None,
             )
 
-            def _pop_form_accepted_candidate(ctx: _FormExportContext, rec: Any) -> None:
-                bucket = ctx.pending_gate.get(id(rec))
-                if bucket:
-                    bucket.pop(0)
-                    if not bucket:
-                        del ctx.pending_gate[id(rec)]
-                    return
-                rec_id = extract_record_id(rec)
-                if rec_id is None:
-                    return
-                for obj_id, candidate_bucket in list(ctx.pending_gate.items()):
-                    for idx, (cand_rec, _) in enumerate(candidate_bucket):
-                        if extract_record_id(cand_rec) == rec_id:
-                            candidate_bucket.pop(idx)
-                            if not candidate_bucket:
-                                del ctx.pending_gate[obj_id]
-                            return
+            def _gate_and_order_sync(stream: Iterator[Any]) -> Iterable[Any]:
+                if apply_quality_gate is _DEFAULT_APPLY_QUALITY_GATE:
+                    gated: Iterable[Any] = apply_quality_gate(
+                        sdk,
+                        study_key,
+                        stream,
+                        config,
+                        variables=all_variables,
+                        forms=[ctx.form for ctx in contexts],
+                    )
+                else:
+                    gated = apply_quality_gate(sdk, study_key, stream, config)
+                if config.as_sdtm:
+                    gated = iter_subject_ordered_sdtm_records(
+                        gated,
+                        study_key=study_key,
+                        sdtm_domain=opts["sdtm_domain"],
+                        form_domain_map=_build_combined_form_domain_map(contexts),
+                        mask_phi=config.mask_phi,
+                        source_is_ordered=_is_bound_real_records_endpoint(sdk),
+                        variable_label_index=(
+                            contexts[0].variable_label_index if contexts else None
+                        ),
+                    )
+                return gated
 
             if check_standards:
-                study_forms = [ctx.form for ctx in contexts]
-                base_form_map = build_form_sdtm_domain_map(study_forms, study_key=study_key)
-                readiness_form_map = _build_readiness_form_domain_map(
-                    study_forms,
-                    base_form_map,
-                    configured_domain=opts["sdtm_domain"],
+                gate_session, active_spool, voided_spool = _open_forms_standards_spools(
+                    study_key, config, opts, contexts
                 )
-                gate_session = _StudyStandardsGateSession(
-                    study_key=study_key,
-                    config=config,
-                    standards_profile=opts["standards_profile"],
-                    min_standards_score=opts["min_standards_score"],
-                    sdtm_domain=opts["sdtm_domain"],
-                    form_domain_map=readiness_form_map or None,
-                    unconfigured_domain_policy=(
-                        opts["unconfigured_domain_policy"]
-                        if opts["unconfigured_domain_policy_explicit"]
-                        else None
-                    ),
-                    allow_standards_errors=opts["allow_standards_errors"],
-                )
-                max_buffered = resolve_max_buffered_records(
-                    opts["batch_size"],
-                    opts["max_buffered_records"],
-                )
-                active_spool = _RecordSpool(max_buffered)
-                voided_spool = _RecordSpool(max_buffered)
                 spooled_voided_ts: list[tuple[str, datetime]] = []
                 try:
 
                     def _observe_and_spool() -> Iterator[Any]:
                         for rec in raw_records:
-                            ctx = _resolve_ctx(rec)
-                            if ctx is None:
-                                continue
-                            rec_ts = extract_record_timestamp(rec)
-                            if ctx.watermark is not None:
+                            kind, ctx, rec_ts = _classify_form_stream_record(
+                                rec,
+                                plan,
+                                include_deleted=opts["include_deleted"],
+                                idempotent=opts["idempotent"],
+                                use_checkpoint=use_checkpoint,
+                            )
+                            if kind == "voided" and ctx is not None:
                                 if rec_ts is not None:
-                                    if rec_ts < ctx.watermark:
-                                        continue
-                                elif study_watermark is None or study_watermark < ctx.watermark:
-                                    continue
+                                    spooled_voided_ts.append((ctx.form_key, rec_ts))
+                                voided_spool.append((ctx.form_key, rec))
+                            elif kind == "active":
+                                yield rec
 
-                            if not opts["include_deleted"] and is_record_deleted(rec):
-                                if opts["idempotent"] and (
-                                    use_checkpoint or ctx.watermark is not None
-                                ):
-                                    if rec_ts is not None:
-                                        spooled_voided_ts.append((ctx.form_key, rec_ts))
-                                    voided_spool.append((ctx.form_key, rec))
-                                continue
-
-                            ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
-                            yield rec
-
-                    if apply_quality_gate is _DEFAULT_APPLY_QUALITY_GATE:
-                        spooled_gated: Iterable[Any] = apply_quality_gate(
-                            sdk,
-                            study_key,
-                            _observe_and_spool(),
-                            config,
-                            variables=all_variables,
-                            forms=study_forms,
-                        )
-                    else:
-                        spooled_gated = apply_quality_gate(
-                            sdk,
-                            study_key,
-                            _observe_and_spool(),
-                            config,
-                        )
-
-                    if config.as_sdtm:
-                        combined_form_map: dict[Any, str] = {}
-                        for ctx in contexts:
-                            combined_form_map.update(ctx._active_form_domain_map)
-                        spooled_gated = iter_subject_ordered_sdtm_records(
-                            spooled_gated,
-                            study_key=study_key,
-                            sdtm_domain=opts["sdtm_domain"],
-                            form_domain_map=combined_form_map or None,
-                            mask_phi=config.mask_phi,
-                            source_is_ordered=_is_bound_real_records_endpoint(sdk),
-                            variable_label_index=(
-                                contexts[0].variable_label_index if contexts else None
-                            ),
-                        )
-
-                    for rec in spooled_gated:
-                        matched_ctx = _resolve_ctx(rec)
+                    for rec in _gate_and_order_sync(_observe_and_spool()):
+                        matched_ctx = _accept_gated_form_record(rec, plan)
                         if matched_ctx is not None:
-                            _pop_form_accepted_candidate(matched_ctx, rec)
-                            rec_ts = extract_record_timestamp(rec)
-                            if rec_ts is not None:
-                                matched_ctx.exported_timestamps.append(rec_ts)
                             gate_session.add_record(rec)
                             active_spool.append((matched_ctx.form_key, rec))
 
@@ -8511,7 +8748,7 @@ def _stream_records_across_forms(
                     gate_session.enforce(prior_checkpoint_exists=prior_checkpoint_exists)
 
                     for fk, ts in spooled_voided_ts:
-                        by_form_key[fk].exported_timestamps.append(ts)
+                        plan.by_form_key[fk].exported_timestamps.append(ts)
                     for fk, v_rec in voided_spool.iter_items():
                         router.add_voided(fk, v_rec)
                     for fk, a_rec in active_spool.iter_items():
@@ -8524,168 +8761,54 @@ def _stream_records_across_forms(
 
                 def _observe_and_route() -> Iterator[Any]:
                     for rec in raw_records:
-                        ctx = _resolve_ctx(rec)
-                        if ctx is None:
-                            continue
-                        rec_ts = extract_record_timestamp(rec)
-                        if ctx.watermark is not None:
+                        kind, ctx, rec_ts = _classify_form_stream_record(
+                            rec,
+                            plan,
+                            include_deleted=opts["include_deleted"],
+                            idempotent=opts["idempotent"],
+                            use_checkpoint=use_checkpoint,
+                        )
+                        if kind == "voided" and ctx is not None:
                             if rec_ts is not None:
-                                if rec_ts < ctx.watermark:
-                                    continue
-                            elif study_watermark is None or study_watermark < ctx.watermark:
-                                continue
+                                ctx.exported_timestamps.append(rec_ts)
+                            router.add_voided(ctx.form_key, rec)
+                        elif kind == "active":
+                            yield rec
 
-                        if not opts["include_deleted"] and is_record_deleted(rec):
-                            if opts["idempotent"] and (use_checkpoint or ctx.watermark is not None):
-                                if rec_ts is not None:
-                                    ctx.exported_timestamps.append(rec_ts)
-                                router.add_voided(ctx.form_key, rec)
-                            continue
-
-                        ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
-                        yield rec
-
-                if apply_quality_gate is _DEFAULT_APPLY_QUALITY_GATE:
-                    gated_records: Iterable[Any] = apply_quality_gate(
-                        sdk,
-                        study_key,
-                        _observe_and_route(),
-                        config,
-                        variables=all_variables,
-                        forms=[ctx.form for ctx in contexts],
-                    )
-                else:
-                    gated_records = apply_quality_gate(
-                        sdk,
-                        study_key,
-                        _observe_and_route(),
-                        config,
-                    )
-
-                if config.as_sdtm:
-                    combined_form_map = {}
-                    for ctx in contexts:
-                        combined_form_map.update(ctx._active_form_domain_map)
-                    gated_records = iter_subject_ordered_sdtm_records(
-                        gated_records,
-                        study_key=study_key,
-                        sdtm_domain=opts["sdtm_domain"],
-                        form_domain_map=combined_form_map or None,
-                        mask_phi=config.mask_phi,
-                        source_is_ordered=_is_bound_real_records_endpoint(sdk),
-                        variable_label_index=(
-                            contexts[0].variable_label_index if contexts else None
-                        ),
-                    )
-
-                for rec in gated_records:
-                    matched_ctx = _resolve_ctx(rec)
+                for rec in _gate_and_order_sync(_observe_and_route()):
+                    matched_ctx = _accept_gated_form_record(rec, plan)
                     if matched_ctx is not None:
-                        _pop_form_accepted_candidate(matched_ctx, rec)
-                        rec_ts = extract_record_timestamp(rec)
-                        if rec_ts is not None:
-                            matched_ctx.exported_timestamps.append(rec_ts)
                         router.add_active(matched_ctx.form_key, rec)
                 router.flush_all()
 
-            for ctx in contexts:
-                rejected_timestamps = [
-                    rec_ts for bucket in ctx.pending_gate.values() for _, rec_ts in bucket
-                ]
-                ctx.pending_gate.clear()
-                if rejected_timestamps:
-                    if any(rec_ts is None for rec_ts in rejected_timestamps):
-                        ctx.max_ts = None
-                    else:
-                        min_rejected_ts = min(ts for ts in rejected_timestamps if ts is not None)
-                        eligible_ts = [
-                            ts for ts in ctx.exported_timestamps if ts <= min_rejected_ts
-                        ]
-                        ctx.max_ts = max(eligible_ts) if eligible_ts else None
-                elif ctx.exported_timestamps:
-                    ctx.max_ts = max(ctx.exported_timestamps)
-                ctx.exported_timestamps.clear()
+            _clamp_form_context_watermarks(contexts)
 
             if on_before_checkpoints is not None:
                 on_before_checkpoints()
 
             if config.as_sdtm and domain_sessions_by_group:
-                for _dom_code, domain_session, group_ctxs in domain_sessions_by_group:
-                    if domain_session.deleted_lineage_ids:
-                        persisted_lineage: dict[str, dict[str, Any] | None] = {
-                            **domain_session.full_lineage,
-                            **dict.fromkeys(domain_session.deleted_lineage_ids, None),
-                        }
-                    else:
-                        persisted_lineage = dict(domain_session.full_lineage)
-                    persisted_wm = dict(domain_session.watermarks)
-                    for g_ctx in group_ctxs:
-                        if isinstance(g_ctx.tx, dict):
-                            g_meta = g_ctx.tx.setdefault("metadata", {})
-                            if not isinstance(g_meta, dict):
-                                g_meta = {}
-                                g_ctx.tx["metadata"] = g_meta
-                            g_meta["sdtm_lineage"] = dict(persisted_lineage)
-                            g_meta["sdtm_seq_watermarks"] = dict(persisted_wm)
-                            g_meta["sdtm_seq_counters"] = dict(g_ctx.seq_counters)
-                            g_meta["sdtm_record_seqs"] = dict(g_ctx.record_seqs)
-                        elif lineage_provider is not None and (persisted_lineage or persisted_wm):
-                            record_fn = getattr(lineage_provider, "record_sdtm_lineage", None)
-                            if callable(record_fn):
-                                with contextlib.suppress(Exception):
-                                    record_fn(
-                                        study_key,
-                                        g_ctx.stream_name,
-                                        lineage_updates=dict(persisted_lineage),
-                                        seq_watermarks=dict(persisted_wm),
-                                    )
+                provider_writes = _persist_sdtm_domain_sessions_to_tx(domain_sessions_by_group)
+                record_fn = (
+                    getattr(lineage_provider, "record_sdtm_lineage", None)
+                    if lineage_provider is not None
+                    else None
+                )
+                if callable(record_fn):
+                    for stream_name, lin_updates, wm_updates in provider_writes:
+                        with contextlib.suppress(Exception):
+                            record_fn(
+                                study_key,
+                                stream_name,
+                                lineage_updates=lin_updates,
+                                seq_watermarks=wm_updates,
+                            )
 
-            for ctx in contexts:
-                if ctx.tx is not None:
-                    ctx.tx["records_processed"] = ctx.total_written + ctx.total_reconciled
-                    if ctx.max_ts is not None:
-                        ctx.tx["new_timestamp"] = ctx.max_ts
+            _finalize_form_context_transactions(contexts)
     except BaseException:
         stream_failed = True
         raise
     finally:
-        for ctx in contexts:
-            if stream_failed:
-                _evict_uncommitted_dm_from_target(ctx)
-            ctx.tx = None
-            ctx._active_tx = None
-            ctx._active_state_provider = None
-            ctx._active_stream_name = None
-            ctx._active_study_key = None
-            ctx._active_form_domain_map.clear()
-            ctx._synced_sdtm_session_id = None
-            ctx._domain_sdtm_session = None
-            if stream_failed:
-                ctx.seq_counters.clear()
-                ctx.record_seqs.clear()
-            if ctx.sink is not None:
-                for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
-                    if target_obj is not None:
-                        if stream_failed:
-                            _evict_uncommitted_dm_from_target(target_obj)
-                        for attr_name in (
-                            "_active_tx",
-                            "_active_state_provider",
-                            "_active_stream_name",
-                            "_active_study_key",
-                            "_active_form_domain_map",
-                            "_domain_sdtm_session",
-                        ):
-                            with contextlib.suppress(Exception):
-                                setattr(target_obj, attr_name, None)
-                        if hasattr(target_obj, "_synced_sdtm_session_id"):
-                            with contextlib.suppress(Exception):
-                                target_obj._synced_sdtm_session_id = None
-                        if stream_failed:
-                            for dict_attr in ("_seq_counters", "_record_seqs"):
-                                transient_map = getattr(target_obj, dict_attr, None)
-                                if isinstance(transient_map, dict):
-                                    transient_map.clear()
+        _cleanup_form_export_contexts(contexts, stream_failed=stream_failed)
 
 
 async def _async_stream_records_across_forms(
@@ -8733,19 +8856,7 @@ async def _async_stream_records_across_forms(
                     )
                 )
             )
-            empty_gate = _StudyStandardsGateSession(
-                study_key=study_key,
-                config=config,
-                standards_profile=opts["standards_profile"],
-                min_standards_score=opts["min_standards_score"],
-                sdtm_domain=opts["sdtm_domain"],
-                unconfigured_domain_policy=(
-                    opts["unconfigured_domain_policy"]
-                    if opts["unconfigured_domain_policy_explicit"]
-                    else None
-                ),
-                allow_standards_errors=opts["allow_standards_errors"],
-            )
+            empty_gate = _build_study_standards_gate_session(study_key, config, opts)
             await maybe_to_thread(
                 empty_gate.enforce, prior_checkpoint_exists=prior_checkpoint_exists
             )
@@ -8756,14 +8867,8 @@ async def _async_stream_records_across_forms(
     stream_failed = False
     try:
         async with contextlib.AsyncExitStack() as tx_stack:
-            batch_tx_fn = (
-                getattr(provider, "batch_transaction", None) if provider is not None else None
-            )
-            inst_dict = getattr(provider, "__dict__", {}) if provider is not None else {}
-            has_custom_instance_tx = (
-                "transaction" in inst_dict and "batch_transaction" not in inst_dict
-            )
-            if provider is not None and callable(batch_tx_fn) and not has_custom_instance_tx:
+            batch_tx_fn = _resolve_batch_transaction_fn(provider)
+            if batch_tx_fn is not None:
                 tx_map = await tx_stack.enter_async_context(
                     _async_offload_context_manager(
                         batch_tx_fn(
@@ -8787,167 +8892,48 @@ async def _async_stream_records_across_forms(
                         )
                     )
 
-            for ctx in contexts:
-                if ctx.tx is not None:
-                    raw_last = ctx.tx.get("last_timestamp")
-                    ctx.watermark = (
-                        normalize_watermark_datetime(raw_last)
-                        if isinstance(raw_last, (datetime, str))
-                        else None
-                    ) or opts["modified_since"]
-                    raw_meta = ctx.tx.get("metadata")
-                    if isinstance(raw_meta, dict):
-                        ctx_meta = raw_meta
-                    else:
-                        ctx_meta = {}
-                        ctx.tx["metadata"] = ctx_meta
-                    if (
-                        not config.as_sdtm
-                        and ctx.sink is not None
-                        and hasattr(ctx.sink, "bind_stream_metadata")
-                    ):
-                        ctx.sink.bind_stream_metadata(ctx_meta)
-                else:
-                    ctx.watermark = opts["modified_since"]
-
-                ctx._active_state_provider = lineage_provider
-                ctx._active_stream_name = ctx.stream_name
-                ctx._active_study_key = study_key
-                ctx._active_tx = ctx.tx
-                ctx._active_form_domain_map = build_form_sdtm_domain_map(
-                    [ctx.form],
-                    study_key=study_key,
-                )
+            _bind_form_context_transactions(contexts, study_key, config, opts, lineage_provider)
 
             domain_sessions_by_group: list[
                 tuple[str, SdtmLineageSession, list[_FormExportContext]]
             ] = []
             if config.as_sdtm:
-                grouped_ctxs: dict[str, list[_FormExportContext]] = {}
-                for ctx in contexts:
-                    dom_code = resolve_sdtm_domain(
-                        ctx.sdtm_domain or config.sdtm_domain or ctx.form_key,
-                        fallback="AE",
-                    )
-                    grouped_ctxs.setdefault(dom_code, []).append(ctx)
-                for dom_code, group_ctxs in grouped_ctxs.items():
-                    merged_lin: dict[str, dict[str, Any]] = {}
-                    merged_wm: dict[str, int] = {}
-                    merged_seq_counters: dict[str, int] = {}
-                    merged_record_seqs: dict[str, int] = {}
+                for dom_code, group_ctxs in _group_form_contexts_by_sdtm_domain(contexts, config):
+                    provider_payloads: list[
+                        tuple[dict[str, dict[str, Any]], dict[str, int]] | None
+                    ] = []
                     for g_ctx in group_ctxs:
                         if lineage_provider is not None and (
                             g_ctx.tx is None or g_ctx.tx.get("_lineage_hydrated") is not True
                         ):
-                            p_lin, p_wm = await maybe_to_thread(
-                                _read_provider_lineage_payload,
-                                lineage_provider,
-                                study_key,
-                                g_ctx.stream_name,
-                            )
-                            _merge_lineage_mapping(merged_lin, merged_wm, p_lin, p_wm)
-                        if isinstance(g_ctx.tx, dict):
-                            g_meta = g_ctx.tx.get("metadata")
-                            if isinstance(g_meta, Mapping):
-                                _merge_lineage_mapping(
-                                    merged_lin,
-                                    merged_wm,
-                                    g_meta.get("sdtm_lineage"),
-                                    g_meta.get("sdtm_seq_watermarks"),
+                            provider_payloads.append(
+                                await maybe_to_thread(
+                                    _read_provider_lineage_payload,
+                                    lineage_provider,
+                                    study_key,
+                                    g_ctx.stream_name,
                                 )
-                                raw_sc = g_meta.get("sdtm_seq_counters")
-                                if isinstance(raw_sc, Mapping):
-                                    for sk, sv in raw_sc.items():
-                                        if isinstance(sv, int) and not isinstance(sv, bool):
-                                            sk_s = str(sk)
-                                            merged_seq_counters[sk_s] = max(
-                                                merged_seq_counters.get(sk_s, 0),
-                                                sv,
-                                            )
-                                raw_rs = g_meta.get("sdtm_record_seqs")
-                                if isinstance(raw_rs, Mapping):
-                                    for rk, rv in raw_rs.items():
-                                        if isinstance(rv, int) and not isinstance(rv, bool):
-                                            merged_record_seqs[str(rk)] = rv
-                    domain_session = SdtmLineageSession.from_payload(
-                        study_key,
-                        f"domain:{dom_code}",
-                        lineage=merged_lin,
-                        watermarks=merged_wm,
+                            )
+                        else:
+                            provider_payloads.append(None)
+                    domain_session = _build_domain_sdtm_lineage_session(
+                        study_key, dom_code, group_ctxs, provider_payloads
                     )
-                    if dom_code != "DM" and merged_seq_counters:
-                        domain_session.seed_watermarks(dom_code, merged_seq_counters)
-                    shared_sc = (
-                        domain_session.domain_seq_counters.setdefault(dom_code, {})
-                        if dom_code != "DM"
-                        else merged_seq_counters
-                    )
-                    shared_rs = dict(merged_record_seqs)
-                    for g_ctx in group_ctxs:
-                        g_ctx.seq_counters = shared_sc
-                        g_ctx.record_seqs = shared_rs
-                        g_ctx._domain_sdtm_session = domain_session
-                        g_ctx.domain_group_contexts = group_ctxs
                     domain_sessions_by_group.append((dom_code, domain_session, group_ctxs))
 
-            for ctx in contexts:
-                if ctx.sink is not None:
-                    for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
-                        if target_obj is not None:
-                            with contextlib.suppress(Exception):
-                                target_obj._active_state_provider = lineage_provider
-                                target_obj._active_stream_name = ctx.stream_name
-                                target_obj._active_study_key = study_key
-                                target_obj._active_tx = ctx.tx
-                                target_obj._active_form_domain_map = ctx._active_form_domain_map
-                                target_obj._domain_sdtm_session = ctx._domain_sdtm_session
-
-            if all(ctx.watermark is not None for ctx in contexts):
-                study_watermark: datetime | None = min(
-                    cast(datetime, ctx.watermark) for ctx in contexts
-                )
-            else:
-                study_watermark = None
-
-            any_reconcile_voided = any(
-                (not opts["include_deleted"])
-                and opts["idempotent"]
-                and (use_checkpoint or ctx.watermark is not None)
-                for ctx in contexts
+            _attach_form_sink_runtime_attrs(contexts, study_key, lineage_provider)
+            plan = _prepare_multi_form_stream_plan(
+                contexts, config, opts, use_checkpoint=use_checkpoint
             )
-            exclude_deleted_upstream = (not opts["include_deleted"]) and (not any_reconcile_voided)
 
-            by_form_id = {ctx.form_id: ctx for ctx in contexts}
-            by_form_key = {ctx.form_key: ctx for ctx in contexts}
-
-            def _resolve_ctx(record: Any) -> _FormExportContext | None:
-                fid, fk = extract_record_form_ref(record)
-                if fid is not None and fid in by_form_id:
-                    return by_form_id[fid]
-                if fk is not None and fk in by_form_key:
-                    return by_form_key[fk]
-                return None
-
-            effective_form_whitelist = (
-                [ctx.form_id for ctx in contexts]
-                if (
-                    config.form_whitelist is not None
-                    or (config.as_sdtm and config.sdtm_domain is not None)
-                )
-                else None
-            )
-            merged_filter = _merge_form_whitelist_into_filter(
-                opts["record_filter"], effective_form_whitelist
-            )
-            sdtm_sort = _SDTM_RECORDS_SORT if config.as_sdtm else None
             raw_records = async_iter_filtered_sdk_records(
                 sdk,
                 study_key,
-                watermark=study_watermark,
-                record_filter=merged_filter,
+                watermark=plan.study_watermark,
+                record_filter=plan.merged_filter,
                 record_data_filter=opts["record_data_filter"],
-                exclude_deleted_upstream=exclude_deleted_upstream,
-                sort=sdtm_sort,
+                exclude_deleted_upstream=plan.exclude_deleted_upstream,
+                sort=plan.sdtm_sort,
             )
 
             pending_flushes: list[tuple[Literal["active", "voided"], str, list[Any], int]] = []
@@ -8964,7 +8950,7 @@ async def _async_stream_records_across_forms(
                     flushes = list(pending_flushes)
                     pending_flushes.clear()
                     for kind, fk, batch, batch_idx in flushes:
-                        ctx = by_form_key[fk]
+                        ctx = plan.by_form_key[fk]
                         if kind == "active":
                             written = await maybe_to_thread(on_active_batch, ctx, batch, batch_idx)
                             ctx.total_written += written
@@ -8980,115 +8966,58 @@ async def _async_stream_records_across_forms(
                 batch_size=opts["batch_size"],
                 max_buffered_records=opts["max_buffered_records"],
                 on_flush_active=_enqueue_active_flush,
-                on_flush_voided=_enqueue_voided_flush if any_reconcile_voided else None,
+                on_flush_voided=_enqueue_voided_flush if plan.any_reconcile_voided else None,
             )
 
-            def _pop_form_accepted_candidate(ctx: _FormExportContext, rec: Any) -> None:
-                bucket = ctx.pending_gate.get(id(rec))
-                if bucket:
-                    bucket.pop(0)
-                    if not bucket:
-                        del ctx.pending_gate[id(rec)]
-                    return
-                rec_id = extract_record_id(rec)
-                if rec_id is None:
-                    return
-                for obj_id, candidate_bucket in list(ctx.pending_gate.items()):
-                    for idx, (cand_rec, _) in enumerate(candidate_bucket):
-                        if extract_record_id(cand_rec) == rec_id:
-                            candidate_bucket.pop(idx)
-                            if not candidate_bucket:
-                                del ctx.pending_gate[obj_id]
-                            return
+            def _gate_and_order_async(stream: AsyncIterator[Any]) -> AsyncIterable[Any]:
+                gated: AsyncIterable[Any] = async_apply_quality_gate(
+                    sdk,
+                    study_key,
+                    stream,
+                    config,
+                    variables=all_variables,
+                    forms=[ctx.form for ctx in contexts],
+                )
+                if config.as_sdtm:
+                    gated = async_iter_subject_ordered_sdtm_records(
+                        gated,
+                        study_key=study_key,
+                        sdtm_domain=opts["sdtm_domain"],
+                        form_domain_map=_build_combined_form_domain_map(contexts),
+                        mask_phi=config.mask_phi,
+                        source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
+                        variable_label_index=(
+                            contexts[0].variable_label_index if contexts else None
+                        ),
+                    )
+                return gated
 
             if check_standards:
-                study_forms = [ctx.form for ctx in contexts]
-                base_form_map = build_form_sdtm_domain_map(study_forms, study_key=study_key)
-                readiness_form_map = _build_readiness_form_domain_map(
-                    study_forms,
-                    base_form_map,
-                    configured_domain=opts["sdtm_domain"],
+                gate_session, active_spool, voided_spool = _open_forms_standards_spools(
+                    study_key, config, opts, contexts
                 )
-                gate_session = _StudyStandardsGateSession(
-                    study_key=study_key,
-                    config=config,
-                    standards_profile=opts["standards_profile"],
-                    min_standards_score=opts["min_standards_score"],
-                    sdtm_domain=opts["sdtm_domain"],
-                    form_domain_map=readiness_form_map or None,
-                    unconfigured_domain_policy=(
-                        opts["unconfigured_domain_policy"]
-                        if opts["unconfigured_domain_policy_explicit"]
-                        else None
-                    ),
-                    allow_standards_errors=opts["allow_standards_errors"],
-                )
-                max_buffered = resolve_max_buffered_records(
-                    opts["batch_size"],
-                    opts["max_buffered_records"],
-                )
-                active_spool = _RecordSpool(max_buffered)
-                voided_spool = _RecordSpool(max_buffered)
                 spooled_voided_ts: list[tuple[str, datetime]] = []
                 try:
 
                     async def _observe_and_spool() -> AsyncIterator[Any]:
                         async for rec in raw_records:
-                            ctx = _resolve_ctx(rec)
-                            if ctx is None:
-                                continue
-                            rec_ts = extract_record_timestamp(rec)
-                            if ctx.watermark is not None:
+                            kind, ctx, rec_ts = _classify_form_stream_record(
+                                rec,
+                                plan,
+                                include_deleted=opts["include_deleted"],
+                                idempotent=opts["idempotent"],
+                                use_checkpoint=use_checkpoint,
+                            )
+                            if kind == "voided" and ctx is not None:
                                 if rec_ts is not None:
-                                    if rec_ts < ctx.watermark:
-                                        continue
-                                elif study_watermark is None or study_watermark < ctx.watermark:
-                                    continue
+                                    spooled_voided_ts.append((ctx.form_key, rec_ts))
+                                voided_spool.append((ctx.form_key, rec))
+                            elif kind == "active":
+                                yield rec
 
-                            if not opts["include_deleted"] and is_record_deleted(rec):
-                                if opts["idempotent"] and (
-                                    use_checkpoint or ctx.watermark is not None
-                                ):
-                                    if rec_ts is not None:
-                                        spooled_voided_ts.append((ctx.form_key, rec_ts))
-                                    voided_spool.append((ctx.form_key, rec))
-                                continue
-
-                            ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
-                            yield rec
-
-                    spooled_gated: AsyncIterable[Any] = async_apply_quality_gate(
-                        sdk,
-                        study_key,
-                        _observe_and_spool(),
-                        config,
-                        variables=all_variables,
-                        forms=study_forms,
-                    )
-
-                    if config.as_sdtm:
-                        combined_form_map: dict[Any, str] = {}
-                        for ctx in contexts:
-                            combined_form_map.update(ctx._active_form_domain_map)
-                        spooled_gated = async_iter_subject_ordered_sdtm_records(
-                            spooled_gated,
-                            study_key=study_key,
-                            sdtm_domain=opts["sdtm_domain"],
-                            form_domain_map=combined_form_map or None,
-                            mask_phi=config.mask_phi,
-                            source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
-                            variable_label_index=(
-                                contexts[0].variable_label_index if contexts else None
-                            ),
-                        )
-
-                    async for rec in spooled_gated:
-                        matched_ctx = _resolve_ctx(rec)
+                    async for rec in _gate_and_order_async(_observe_and_spool()):
+                        matched_ctx = _accept_gated_form_record(rec, plan)
                         if matched_ctx is not None:
-                            _pop_form_accepted_candidate(matched_ctx, rec)
-                            rec_ts = extract_record_timestamp(rec)
-                            if rec_ts is not None:
-                                matched_ctx.exported_timestamps.append(rec_ts)
                             gate_session.add_record(rec)
                             active_spool.append((matched_ctx.form_key, rec))
 
@@ -9113,7 +9042,7 @@ async def _async_stream_records_across_forms(
                     )
 
                     for fk, ts in spooled_voided_ts:
-                        by_form_key[fk].exported_timestamps.append(ts)
+                        plan.by_form_key[fk].exported_timestamps.append(ts)
                     for fk, v_rec in voided_spool.iter_items():
                         router.add_voided(fk, v_rec)
                         await _drain_pending_flushes()
@@ -9129,164 +9058,58 @@ async def _async_stream_records_across_forms(
 
                 async def _observe_and_route() -> AsyncIterator[Any]:
                     async for rec in raw_records:
-                        ctx = _resolve_ctx(rec)
-                        if ctx is None:
-                            continue
-                        rec_ts = extract_record_timestamp(rec)
-                        if ctx.watermark is not None:
+                        kind, ctx, rec_ts = _classify_form_stream_record(
+                            rec,
+                            plan,
+                            include_deleted=opts["include_deleted"],
+                            idempotent=opts["idempotent"],
+                            use_checkpoint=use_checkpoint,
+                        )
+                        if kind == "voided" and ctx is not None:
                             if rec_ts is not None:
-                                if rec_ts < ctx.watermark:
-                                    continue
-                            elif study_watermark is None or study_watermark < ctx.watermark:
-                                continue
+                                ctx.exported_timestamps.append(rec_ts)
+                            router.add_voided(ctx.form_key, rec)
+                            await _drain_pending_flushes()
+                        elif kind == "active":
+                            yield rec
 
-                        if not opts["include_deleted"] and is_record_deleted(rec):
-                            if opts["idempotent"] and (use_checkpoint or ctx.watermark is not None):
-                                if rec_ts is not None:
-                                    ctx.exported_timestamps.append(rec_ts)
-                                router.add_voided(ctx.form_key, rec)
-                                await _drain_pending_flushes()
-                            continue
-
-                        ctx.pending_gate.setdefault(id(rec), []).append((rec, rec_ts))
-                        yield rec
-
-                gated_records: AsyncIterable[Any] = async_apply_quality_gate(
-                    sdk,
-                    study_key,
-                    _observe_and_route(),
-                    config,
-                    variables=all_variables,
-                    forms=[ctx.form for ctx in contexts],
-                )
-
-                if config.as_sdtm:
-                    combined_form_map = {}
-                    for ctx in contexts:
-                        combined_form_map.update(ctx._active_form_domain_map)
-                    gated_records = async_iter_subject_ordered_sdtm_records(
-                        gated_records,
-                        study_key=study_key,
-                        sdtm_domain=opts["sdtm_domain"],
-                        form_domain_map=combined_form_map or None,
-                        mask_phi=config.mask_phi,
-                        source_is_ordered=_is_bound_real_async_records_endpoint(sdk),
-                        variable_label_index=(
-                            contexts[0].variable_label_index if contexts else None
-                        ),
-                    )
-
-                async for rec in gated_records:
-                    matched_ctx = _resolve_ctx(rec)
+                async for rec in _gate_and_order_async(_observe_and_route()):
+                    matched_ctx = _accept_gated_form_record(rec, plan)
                     if matched_ctx is not None:
-                        _pop_form_accepted_candidate(matched_ctx, rec)
-                        rec_ts = extract_record_timestamp(rec)
-                        if rec_ts is not None:
-                            matched_ctx.exported_timestamps.append(rec_ts)
                         router.add_active(matched_ctx.form_key, rec)
                         await _drain_pending_flushes()
                 router.flush_all()
                 await _drain_pending_flushes()
 
-            for ctx in contexts:
-                rejected_timestamps = [
-                    rec_ts for bucket in ctx.pending_gate.values() for _, rec_ts in bucket
-                ]
-                ctx.pending_gate.clear()
-                if rejected_timestamps:
-                    if any(rec_ts is None for rec_ts in rejected_timestamps):
-                        ctx.max_ts = None
-                    else:
-                        min_rejected_ts = min(ts for ts in rejected_timestamps if ts is not None)
-                        eligible_ts = [
-                            ts for ts in ctx.exported_timestamps if ts <= min_rejected_ts
-                        ]
-                        ctx.max_ts = max(eligible_ts) if eligible_ts else None
-                elif ctx.exported_timestamps:
-                    ctx.max_ts = max(ctx.exported_timestamps)
-                ctx.exported_timestamps.clear()
+            _clamp_form_context_watermarks(contexts)
 
             if on_before_checkpoints is not None:
                 await maybe_to_thread(on_before_checkpoints)
 
             if config.as_sdtm and domain_sessions_by_group:
-                for _dom_code, domain_session, group_ctxs in domain_sessions_by_group:
-                    if domain_session.deleted_lineage_ids:
-                        persisted_lineage: dict[str, dict[str, Any] | None] = {
-                            **domain_session.full_lineage,
-                            **dict.fromkeys(domain_session.deleted_lineage_ids, None),
-                        }
-                    else:
-                        persisted_lineage = dict(domain_session.full_lineage)
-                    persisted_wm = dict(domain_session.watermarks)
-                    for g_ctx in group_ctxs:
-                        if isinstance(g_ctx.tx, dict):
-                            g_meta = g_ctx.tx.setdefault("metadata", {})
-                            if not isinstance(g_meta, dict):
-                                g_meta = {}
-                                g_ctx.tx["metadata"] = g_meta
-                            g_meta["sdtm_lineage"] = dict(persisted_lineage)
-                            g_meta["sdtm_seq_watermarks"] = dict(persisted_wm)
-                            g_meta["sdtm_seq_counters"] = dict(g_ctx.seq_counters)
-                            g_meta["sdtm_record_seqs"] = dict(g_ctx.record_seqs)
-                        elif lineage_provider is not None and (persisted_lineage or persisted_wm):
-                            record_fn = getattr(lineage_provider, "record_sdtm_lineage", None)
-                            if callable(record_fn):
-                                with contextlib.suppress(Exception):
-                                    await maybe_to_thread(
-                                        record_fn,
-                                        study_key,
-                                        g_ctx.stream_name,
-                                        lineage_updates=dict(persisted_lineage),
-                                        seq_watermarks=dict(persisted_wm),
-                                    )
+                provider_writes = _persist_sdtm_domain_sessions_to_tx(domain_sessions_by_group)
+                record_fn = (
+                    getattr(lineage_provider, "record_sdtm_lineage", None)
+                    if lineage_provider is not None
+                    else None
+                )
+                if callable(record_fn):
+                    for stream_name, lin_updates, wm_updates in provider_writes:
+                        with contextlib.suppress(Exception):
+                            await maybe_to_thread(
+                                record_fn,
+                                study_key,
+                                stream_name,
+                                lineage_updates=lin_updates,
+                                seq_watermarks=wm_updates,
+                            )
 
-            for ctx in contexts:
-                if ctx.tx is not None:
-                    ctx.tx["records_processed"] = ctx.total_written + ctx.total_reconciled
-                    if ctx.max_ts is not None:
-                        ctx.tx["new_timestamp"] = ctx.max_ts
+            _finalize_form_context_transactions(contexts)
     except BaseException:
         stream_failed = True
         raise
     finally:
-        for ctx in contexts:
-            if stream_failed:
-                _evict_uncommitted_dm_from_target(ctx)
-            ctx.tx = None
-            ctx._active_tx = None
-            ctx._active_state_provider = None
-            ctx._active_stream_name = None
-            ctx._active_study_key = None
-            ctx._active_form_domain_map.clear()
-            ctx._synced_sdtm_session_id = None
-            ctx._domain_sdtm_session = None
-            if stream_failed:
-                ctx.seq_counters.clear()
-                ctx.record_seqs.clear()
-            if ctx.sink is not None:
-                for target_obj in (ctx.sink, getattr(ctx.sink, "_inner", None)):
-                    if target_obj is not None:
-                        if stream_failed:
-                            _evict_uncommitted_dm_from_target(target_obj)
-                        for attr_name in (
-                            "_active_tx",
-                            "_active_state_provider",
-                            "_active_stream_name",
-                            "_active_study_key",
-                            "_active_form_domain_map",
-                            "_domain_sdtm_session",
-                        ):
-                            with contextlib.suppress(Exception):
-                                setattr(target_obj, attr_name, None)
-                        if hasattr(target_obj, "_synced_sdtm_session_id"):
-                            with contextlib.suppress(Exception):
-                                target_obj._synced_sdtm_session_id = None
-                        if stream_failed:
-                            for dict_attr in ("_seq_counters", "_record_seqs"):
-                                transient_map = getattr(target_obj, dict_attr, None)
-                                if isinstance(transient_map, dict):
-                                    transient_map.clear()
+        _cleanup_form_export_contexts(contexts, stream_failed=stream_failed)
 
 
 def _make_form_sink_config(
@@ -9407,6 +9230,82 @@ def _build_mock_form_df(
     return cast(pd.DataFrame, df)
 
 
+def _apply_form_variable_refresh(
+    ctx: _FormExportContext,
+    inner_sink: ExportSink,
+    form_config: TabularSinkConfig,
+    state: _FormExportState,
+    updated_keys: list[str],
+    updated_labels: dict[str, str],
+    updated_raw: Any,
+) -> tuple[list[str], dict[str, str], Any] | None:
+    """Rebuild contract types, update form context and sink contracts, and rebuild record model."""
+    if not updated_keys:
+        return None
+    updated_contract = _build_tabular_contract_types(
+        updated_keys,
+        updated_labels,
+        updated_raw if isinstance(updated_raw, list) else (),
+        use_labels_as_columns=form_config.use_labels_as_columns,
+        mask_phi=form_config.mask_phi,
+        pipeline=state.pipeline,
+        naming_convention=form_config.naming_convention,
+        sdtm_domain=form_config.sdtm_domain,
+    )
+    ctx.variable_keys = list(updated_keys)
+    ctx.label_map = dict(updated_labels)
+    ctx.contract_types = updated_contract
+    if isinstance(inner_sink, (TabularDuckDBSink, TabularSQLSink)):
+        inner_sink.set_contract_types(updated_contract)
+    updated_model = state.mapper._build_record_model(updated_keys, updated_labels)
+    ctx.record_model = updated_model
+    return updated_keys, updated_labels, updated_model
+
+
+def _make_async_form_refresh_callback(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    ctx: _FormExportContext,
+    inner_sink: ExportSink,
+    form_config: TabularSinkConfig,
+    state: _FormExportState,
+    *,
+    study_variable_whitelist: Sequence[str] | None,
+    running_loop: asyncio.AbstractEventLoop,
+) -> Callable[[], tuple[list[str], dict[str, str], Any] | None] | None:
+    """Build a thread-safe async variable metadata refresh callback for a single form sink."""
+    if form_config.as_sdtm or _is_mock_mapper(state.mapper):
+        return None
+
+    def _refresh_form_variables_from_thread() -> tuple[list[str], dict[str, str], Any] | None:
+        wl_list = list(study_variable_whitelist) if study_variable_whitelist is not None else None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                _async_fetch_variable_metadata(
+                    sdk,
+                    study_key,
+                    state.mapper,
+                    variable_whitelist=wl_list,
+                    form_whitelist=[ctx.form_id],
+                ),
+                running_loop,
+            )
+            updated_keys, updated_labels, updated_raw = fut.result()
+        except Exception:
+            return None
+        return _apply_form_variable_refresh(
+            ctx,
+            inner_sink,
+            form_config,
+            state,
+            updated_keys,
+            updated_labels,
+            updated_raw,
+        )
+
+    return _refresh_form_variables_from_thread
+
+
 def _enter_form_transform_sink(
     sink_stack: contextlib.ExitStack,
     ctx: _FormExportContext,
@@ -9417,11 +9316,13 @@ def _enter_form_transform_sink(
     study_key: str | None = None,
     study_variable_whitelist: Sequence[str] | None = None,
     allow_sync_refresh: bool = True,
+    refresh_variables_fn: Callable[[], tuple[list[str], dict[str, str], Any] | None] | None = None,
 ) -> None:
     """Wrap ``inner_sink`` in ``_TabularTransformSink`` and register it on ``sink_stack``."""
-    refresh_fn: Callable[[], tuple[list[str], dict[str, str], Any] | None] | None = None
+    refresh_fn = refresh_variables_fn
     if (
-        allow_sync_refresh
+        refresh_fn is None
+        and allow_sync_refresh
         and study_key
         and not form_config.as_sdtm
         and not _is_mock_mapper(state.mapper)
@@ -9436,29 +9337,18 @@ def _enter_form_transform_sink(
                 variable_whitelist=wl_list,
                 form_whitelist=[ctx.form_id],
             )
-            if not updated_keys:
-                return None
             updated_raw = (
                 state.mapper._last_variables if hasattr(state.mapper, "_last_variables") else None
             )
-            updated_contract = _build_tabular_contract_types(
+            return _apply_form_variable_refresh(
+                ctx,
+                inner_sink,
+                form_config,
+                state,
                 updated_keys,
                 updated_labels,
-                updated_raw if isinstance(updated_raw, list) else (),
-                use_labels_as_columns=form_config.use_labels_as_columns,
-                mask_phi=form_config.mask_phi,
-                pipeline=state.pipeline,
-                naming_convention=form_config.naming_convention,
-                sdtm_domain=form_config.sdtm_domain,
+                updated_raw,
             )
-            ctx.variable_keys = list(updated_keys)
-            ctx.label_map = dict(updated_labels)
-            ctx.contract_types = updated_contract
-            if isinstance(inner_sink, (TabularDuckDBSink, TabularSQLSink)):
-                inner_sink.set_contract_types(updated_contract)
-            updated_model = state.mapper._build_record_model(updated_keys, updated_labels)
-            ctx.record_model = updated_model
-            return updated_keys, updated_labels, updated_model
 
         refresh_fn = _refresh_form_variables
 
@@ -9760,6 +9650,7 @@ async def async_export_to_duckdb_by_form(
         return shared_conn
 
     sink_stack = contextlib.ExitStack()
+    running_loop = asyncio.get_running_loop()
 
     def _setup_ddb_sinks() -> None:
         for ctx in contexts:
@@ -9776,6 +9667,16 @@ async def async_export_to_duckdb_by_form(
                 contract_types=ctx.contract_types,
                 conn_factory=_get_shared_conn,
             )
+            refresh_fn = _make_async_form_refresh_callback(
+                sdk,
+                study_key,
+                ctx,
+                inner_ddb_sink,
+                form_config,
+                state,
+                study_variable_whitelist=config.variable_whitelist,
+                running_loop=running_loop,
+            )
             _enter_form_transform_sink(
                 sink_stack,
                 ctx,
@@ -9785,6 +9686,7 @@ async def async_export_to_duckdb_by_form(
                 study_key=study_key,
                 study_variable_whitelist=config.variable_whitelist,
                 allow_sync_refresh=False,
+                refresh_variables_fn=refresh_fn,
             )
 
     def _finalize_and_flush_ddb_sinks() -> None:
@@ -10028,6 +9930,7 @@ async def async_export_to_sql_by_form(
 
     is_incremental = _is_incremental_config(config)
     sink_stack = contextlib.ExitStack()
+    running_loop = asyncio.get_running_loop()
 
     def _setup_sql_sinks() -> None:
         for ctx in contexts:
@@ -10043,6 +9946,16 @@ async def async_export_to_sql_by_form(
             )
             inner_sql_sink = TabularSQLSink(ctx.form_key, engine, form_config)
             inner_sql_sink.set_contract_types(ctx.contract_types)
+            refresh_fn = _make_async_form_refresh_callback(
+                sdk,
+                study_key,
+                ctx,
+                inner_sql_sink,
+                form_config,
+                state,
+                study_variable_whitelist=config.variable_whitelist,
+                running_loop=running_loop,
+            )
             _enter_form_transform_sink(
                 sink_stack,
                 ctx,
@@ -10052,6 +9965,7 @@ async def async_export_to_sql_by_form(
                 study_key=study_key,
                 study_variable_whitelist=config.variable_whitelist,
                 allow_sync_refresh=False,
+                refresh_variables_fn=refresh_fn,
             )
 
     def _finalize_and_flush_sql_sinks() -> None:
