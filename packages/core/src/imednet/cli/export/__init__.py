@@ -17,6 +17,7 @@ from ...integrations._record_timestamp_bounds import (
     normalize_watermark_datetime,
 )
 from ...models.records import Record
+from ...models.sdtm import validate_sdtm_domain
 from ...sdk import ImednetSDK
 from ...spi.models import PROFILE_REGISTRY
 from ..decorators import cli_secret_context, validate_cli_path_segment, with_sdk
@@ -101,6 +102,23 @@ def _resolve_export_study(parser: argparse.ArgumentParser, args: argparse.Namesp
     assert study_key is not None
     validate_cli_path_segment(study_key, name="study_key")
     return study_key
+
+
+def _emit_export_summary(
+    *,
+    export_format: str,
+    target: str | Path,
+    record_count: Any,
+) -> None:
+    """Emit a single-line export completion summary or zero-record warning to stderr."""
+    if isinstance(record_count, int) and not isinstance(record_count, bool):
+        if record_count == 0:
+            print_error(f"Warning: Exported 0 records ({export_format}) to {target}.")
+            return
+        noun = "record" if record_count == 1 else "records"
+        print_error(f"Exported {record_count} {noun} ({export_format}) to {target}.")
+        return
+    print_error(f"Completed {export_format} export to {target}.")
 
 
 def _add_streaming_export_args(
@@ -225,6 +243,17 @@ def _add_streaming_export_args(
                 "Target CDISC SDTM domain code (e.g. AE, DM, VS, LB, CM, EX, MH, DV, DE, DD); "
                 "implies --as-sdtm."
             )
+            if allow_sdtm_and_naming
+            else argparse.SUPPRESS
+        ),
+    )
+    parser.add_argument(
+        "--allow-custom-sdtm-domain",
+        dest="allow_custom_sdtm_domain",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow non-standard custom SDTM domain codes with --sdtm-domain."
             if allow_sdtm_and_naming
             else argparse.SUPPRESS
         ),
@@ -369,9 +398,20 @@ def _extract_streaming_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         print_error(f"Warning: {flags_display} {verb} no effect unless --quality-gate is enabled.")
     if getattr(args, "as_sdtm", False):
         opts["as_sdtm"] = True
+    allow_custom_sdtm_domain = bool(getattr(args, "allow_custom_sdtm_domain", False))
+    if allow_custom_sdtm_domain:
+        opts["allow_custom_sdtm_domain"] = True
     sdtm_domain = getattr(args, "sdtm_domain", None)
     if sdtm_domain is not None:
-        opts["sdtm_domain"] = sdtm_domain
+        try:
+            validated_domain = validate_sdtm_domain(
+                sdtm_domain,
+                allow_custom=allow_custom_sdtm_domain,
+            )
+        except ValueError as exc:
+            print_error(f"Error: {exc}")
+            sys.exit(1)
+        opts["sdtm_domain"] = validated_domain
     standards_profile = getattr(args, "standards_profile", None)
     if standards_profile is not None:
         opts["standards_profile"] = standards_profile
@@ -425,13 +465,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         from .. import export_to_parquet
 
         with fetching_status("records for Parquet export", study_key):
-            export_to_parquet(
+            count = export_to_parquet(
                 sdk,
                 study_key,
                 str(path),
                 use_labels_as_columns=use_labels,
                 **stream_kwargs,
             )
+        _emit_export_summary(export_format="Parquet", target=path, record_count=count)
 
     def _dispatch_pq(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(pq_parser, args)
@@ -474,13 +515,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         from .. import export_to_csv
 
         with fetching_status("records for CSV export", study_key):
-            export_to_csv(
+            count = export_to_csv(
                 sdk,
                 study_key,
                 str(path),
                 use_labels_as_columns=use_labels,
                 **stream_kwargs,
             )
+        _emit_export_summary(export_format="CSV", target=path, record_count=count)
 
     def _dispatch_csv(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(csv_parser, args)
@@ -526,13 +568,14 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         from .. import export_to_excel
 
         with fetching_status("records for Excel export", study_key):
-            export_to_excel(
+            count = export_to_excel(
                 sdk,
                 study_key,
                 str(path),
                 use_labels_as_columns=use_labels,
                 **stream_kwargs,
             )
+        _emit_export_summary(export_format="Excel", target=path, record_count=count)
 
     def _dispatch_xl(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(xl_parser, args)
@@ -576,7 +619,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         from .. import export_to_json
 
         with fetching_status("records for JSON export", study_key):
-            export_to_json(
+            count = export_to_json(
                 sdk,
                 study_key,
                 str(path),
@@ -584,6 +627,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 hierarchical=hierarchical,
                 **stream_kwargs,
             )
+        _emit_export_summary(export_format="JSON", target=path, record_count=count)
 
     def _dispatch_json(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(json_parser, args)
@@ -668,7 +712,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         if creation_datetime is not None:
             stream_kwargs["creation_datetime"] = creation_datetime
         with fetching_status("records for CDISC ODM 1.3.2 export", study_key):
-            export_to_odm(
+            count = export_to_odm(
                 sdk,
                 study_key,
                 str(path),
@@ -678,6 +722,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 include_annotations=include_annotations,
                 **stream_kwargs,
             )
+        _emit_export_summary(export_format="CDISC ODM", target=path, record_count=count)
 
     def _dispatch_odm(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(odm_parser, args)
@@ -687,6 +732,8 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             unsupported_odm_flags.append("--as-sdtm")
         if stream_kwargs.get("sdtm_domain") is not None:
             unsupported_odm_flags.append("--sdtm-domain")
+        if stream_kwargs.get("allow_custom_sdtm_domain"):
+            unsupported_odm_flags.append("--allow-custom-sdtm-domain")
         if stream_kwargs.get("naming_convention") is not None:
             unsupported_odm_flags.append("--naming-convention")
         if unsupported_odm_flags:
@@ -777,7 +824,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         if creation_datetime is not None:
             stream_kwargs["creation_datetime"] = creation_datetime
         with fetching_status("records for CDISC Dataset-JSON v1.1 export", study_key):
-            export_to_dataset_json(
+            count = export_to_dataset_json(
                 sdk,
                 study_key,
                 str(path),
@@ -786,6 +833,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 form_whitelist=form_list,
                 **stream_kwargs,
             )
+        _emit_export_summary(export_format="Dataset-JSON", target=path, record_count=count)
 
     def _dispatch_dataset_json(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(dsj_parser, args)
@@ -851,7 +899,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         var_list = [v.strip() for v in vars_.split(",")] if vars_ else None
         form_list = [int(f.strip()) for f in forms.split(",")] if forms else None
         with fetching_status("records for DuckDB export", study_key):
-            export_to_duckdb(
+            count = export_to_duckdb(
                 sdk,
                 study_key,
                 str(db_path),
@@ -861,6 +909,11 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                 form_whitelist=form_list,
                 **stream_kwargs,
             )
+        _emit_export_summary(
+            export_format="DuckDB",
+            target=f"{db_path} (table {table_name})",
+            record_count=count,
+        )
 
     def _dispatch_ddb(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(ddb_parser, args)
@@ -931,6 +984,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
 
         var_list = [v.strip() for v in vars_.split(",")] if vars_ else None
         form_list = [int(f.strip()) for f in forms.split(",")] if forms else None
+        summary_target = f"table {table}"
         with fetching_status("records for SQL export", study_key):
             if long_format:
                 long_kwargs: dict[str, Any] = dict(stream_kwargs)
@@ -938,10 +992,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                     long_kwargs["variable_whitelist"] = var_list
                 if form_list is not None:
                     long_kwargs["form_whitelist"] = form_list
-                export_to_long_sql(sdk, study_key, table, connection_string, **long_kwargs)
-                return
-            if not single_table and _is_sqlite_connection(connection_string):
-                export_to_sql_by_form(
+                count = export_to_long_sql(sdk, study_key, table, connection_string, **long_kwargs)
+            elif not single_table and _is_sqlite_connection(connection_string):
+                summary_target = "SQLite per-form tables"
+                count = export_to_sql_by_form(
                     sdk,
                     study_key,
                     connection_string,
@@ -950,7 +1004,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                     **stream_kwargs,
                 )
             else:
-                export_to_sql(
+                count = export_to_sql(
                     sdk,
                     study_key,
                     table,
@@ -959,6 +1013,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
                     form_whitelist=form_list,
                     **stream_kwargs,
                 )
+        _emit_export_summary(export_format="SQL", target=summary_target, record_count=count)
 
     def _dispatch_sql(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(sql_parser, args)
@@ -1020,7 +1075,12 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             **stream_kwargs,
         )
         with fetching_status("records for MongoDB export", study_key):
-            sdk.sinks.export_to_mongodb(study_key, config=cfg)
+            count = sdk.sinks.export_to_mongodb(study_key, config=cfg)
+        _emit_export_summary(
+            export_format="MongoDB",
+            target=f"{database}.{collection}",
+            record_count=count,
+        )
 
     def _dispatch_mongodb(args: argparse.Namespace) -> None:
         study_key = _resolve_export_study(m_parser, args)
@@ -1098,7 +1158,12 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             **stream_kwargs,
         )
         with fetching_status("records for Neo4j export", study_key):
-            sdk.sinks.export_to_neo4j(study_key, config=cfg)
+            count = sdk.sinks.export_to_neo4j(study_key, config=cfg)
+        _emit_export_summary(
+            export_format="Neo4j",
+            target=f"database {database}",
+            record_count=count,
+        )
 
     def _dispatch_neo4j(args: argparse.Namespace) -> None:
         uri = args.uri
@@ -1227,7 +1292,12 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             **stream_kwargs,
         )
         with fetching_status("records for Snowflake export", study_key):
-            sdk.sinks.export_to_snowflake(study_key, config=cfg)
+            count = sdk.sinks.export_to_snowflake(study_key, config=cfg)
+        _emit_export_summary(
+            export_format="Snowflake",
+            target=f"{database}.{schema}.{table}",
+            record_count=count,
+        )
 
     def _dispatch_snowflake(args: argparse.Namespace) -> None:
         account = args.account

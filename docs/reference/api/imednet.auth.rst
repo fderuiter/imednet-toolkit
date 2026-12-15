@@ -33,6 +33,14 @@ imednet.auth.oidc module
    :members:
    :show-inheritance:
 
+imednet.auth.stores module
+--------------------------
+
+.. automodule:: imednet.auth.stores
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet.auth.strategy module
 ----------------------------
 
