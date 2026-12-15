@@ -155,6 +155,7 @@ jobs:
             fuzz-corpus-${{ runner.os }}-
 
       - name: Run Coverage-Guided Fuzzing (25,000 iterations)
+        id: run-fuzzing
         if: needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true'
         env:
           IMEDNET_FUZZ_RUNS: "25000"
@@ -163,11 +164,11 @@ jobs:
         run: pytest tests/core/test_fuzz.py -m fuzzing -v
 
       - name: Aggregate Fuzzing Verification Report
-        if: always() && (needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true')
+        if: always() && !cancelled() && (steps.run-fuzzing.outcome == 'success' || steps.run-fuzzing.outcome == 'failure')
         run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track fuzzing
 
       - name: Save Fuzzing Verification Artifact
-        if: always() && (needs.plan.outputs.build_matrix != '[]' || needs.plan.outputs.run_fuzzing == 'true')
+        if: always() && !cancelled() && (steps.run-fuzzing.outcome == 'success' || steps.run-fuzzing.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzzing-report
@@ -197,17 +198,18 @@ jobs:
           key: fuzz-corpus-${{ runner.os }}-sha256-${{ hashFiles('.cache/verification/fuzz_corpus/**') }}
 
       - name: Run Performance Benchmarks
+        id: run-performance
         if: needs.plan.outputs.run_quality == 'true'
         env:
           IMEDNET_POSTMAN_PATH: ${{ github.workspace }}/imednet.postman_collection.json
         run: pytest tests/core/test_performance.py -m performance -v
 
       - name: Aggregate Performance Verification Report
-        if: always() && needs.plan.outputs.run_quality == 'true'
+        if: always() && !cancelled() && (steps.run-performance.outcome == 'success' || steps.run-performance.outcome == 'failure')
         run: python scripts/aggregate_verification.py --report-dir reports/verification --expect-track performance
 
       - name: Save Performance Verification Artifact
-        if: always() && needs.plan.outputs.run_quality == 'true'
+        if: always() && !cancelled() && (steps.run-performance.outcome == 'success' || steps.run-performance.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: performance-report

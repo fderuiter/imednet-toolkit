@@ -3,6 +3,8 @@ import json
 import logging
 import statistics
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pyarrow as pa
@@ -54,26 +56,40 @@ class _CalibrationItem(BaseModel):
     payload: dict[str, int | str]
 
 
+@contextmanager
+def _gc_isolated() -> Iterator[None]:
+    """Collect prior garbage and pause cyclic GC during a timed microbenchmark phase."""
+    gc.collect()
+    was_enabled = gc.isenabled()
+    if was_enabled:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def calibrate_runner_cpu(runs: int = BENCHMARK_RUNS, iterations: int = 5000) -> float:
     """Measure median CPU speed on a deterministic synthetic Python/Pydantic workload."""
     samples: list[float] = []
     for _ in range(runs):
-        gc.collect()
-        start = time.perf_counter()
-        items = [
-            _CalibrationItem.model_validate(
-                {
-                    "item_id": idx,
-                    "code": f"CODE_{idx % 64}",
-                    "payload": {"bucket": idx % 16, "label": f"val_{idx}"},
-                }
-            )
-            for idx in range(iterations)
-        ]
-        dumped = [it.model_dump() for it in items]
-        edges = [{"from": row["code"], "to": row["item_id"]} for row in dumped]
-        assert len(edges) == iterations
-        samples.append(time.perf_counter() - start)
+        with _gc_isolated():
+            start = time.perf_counter()
+            items = [
+                _CalibrationItem.model_validate(
+                    {
+                        "item_id": idx,
+                        "code": f"CODE_{idx % 64}",
+                        "payload": {"bucket": idx % 16, "label": f"val_{idx}"},
+                    }
+                )
+                for idx in range(iterations)
+            ]
+            dumped = [it.model_dump() for it in items]
+            edges = [{"from": row["code"], "to": row["item_id"]} for row in dumped]
+            assert len(edges) == iterations
+            samples.append(time.perf_counter() - start)
     return max(statistics.median(samples), 1e-6)
 
 
@@ -89,29 +105,29 @@ def run_benchmarks(record_count: int = 10000) -> dict[str, float]:
     results = {}
     cache = SchemaCache()
 
-    gc.collect()
-    start = time.perf_counter()
-    records = generate_records(record_count, cache)
-    elapsed = time.perf_counter() - start
+    with _gc_isolated():
+        start = time.perf_counter()
+        records = generate_records(record_count, cache)
+        elapsed = time.perf_counter() - start
     results["record_generation_latency"] = elapsed
     print(f"Generated {record_count} records in {elapsed:.4f}s")
 
-    gc.collect()
-    start = time.perf_counter()
-    for r in records:
-        if isinstance(r, BaseModel):
-            r.model_dump(by_alias=True)
-        else:
-            r.model_dump()
-    elapsed = time.perf_counter() - start
+    with _gc_isolated():
+        start = time.perf_counter()
+        for r in records:
+            if isinstance(r, BaseModel):
+                r.model_dump(by_alias=True)
+            else:
+                r.model_dump()
+        elapsed = time.perf_counter() - start
     results["mongo_conversion_latency"] = elapsed
     print(f"Mongo conversion (serialization) for {record_count} records in {elapsed:.4f}s")
 
-    gc.collect()
-    start = time.perf_counter()
-    _to_snake_case.cache_clear()
-    _records_to_arrow_table(records)
-    elapsed = time.perf_counter() - start
+    with _gc_isolated():
+        start = time.perf_counter()
+        _to_snake_case.cache_clear()
+        _records_to_arrow_table(records)
+        elapsed = time.perf_counter() - start
     results["snowflake_arrow_conversion_latency"] = elapsed
     cache_info = _to_snake_case.cache_info()
     print(
@@ -119,15 +135,15 @@ def run_benchmarks(record_count: int = 10000) -> dict[str, float]:
         f"(cache hits: {cache_info.hits}, misses: {cache_info.misses})"
     )
 
-    gc.collect()
-    start = time.perf_counter()
-    nodes = []
-    edges = []
-    for r in records:
-        nodes.append({"id": r.record_id, "label": "Record"})
-        if getattr(r, "subject_key", None):
-            edges.append({"from": r.subject_key, "to": r.record_id, "type": "HAS_RECORD"})
-    elapsed = time.perf_counter() - start
+    with _gc_isolated():
+        start = time.perf_counter()
+        nodes = []
+        edges = []
+        for r in records:
+            nodes.append({"id": r.record_id, "label": "Record"})
+            if getattr(r, "subject_key", None):
+                edges.append({"from": r.subject_key, "to": r.record_id, "type": "HAS_RECORD"})
+        elapsed = time.perf_counter() - start
     results["neo4j_conversion_latency"] = elapsed
     print(f"Neo4j Graph conversion for {record_count} records in {elapsed:.4f}s")
 

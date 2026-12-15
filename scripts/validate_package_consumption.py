@@ -2047,6 +2047,7 @@ def build_scenarios() -> list[dict[str, Any]]:
             "install": ["imednet"],
             "smoke": [
                 {"cmd": "import imednet"},
+                {"cmd": "import jsonschema"},
                 {"cmd": "import snowflake.connector", "expect_fail": True},
                 {"cmd": "import imednet_workflows", "expect_fail": True},
                 {"cmd": "import imednet_sinks", "expect_fail": True},

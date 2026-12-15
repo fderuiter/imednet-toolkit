@@ -403,3 +403,41 @@ def test_with_sdk_redacts_secrets_in_error_hint(
     assert "Hint:" in err
     assert secret_token not in err
     assert "********" in err
+
+
+def test_with_sdk_handles_import_error_as_dependency_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """@with_sdk prints a clean Dependency Error for ImportError instead of Unexpected error."""
+    from imednet.cli.decorators import with_sdk
+
+    secret_token = "import-error-secret-token-456"  # pragma: allowlist secret
+    vault_passphrase = "import-error-vault-passphrase-789"  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", secret_token)
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", vault_passphrase)
+    fake_sdk = MagicMock()
+    fake_sdk.config.api_key = None
+    fake_sdk.config.security_key = None
+    fake_sdk.config.oidc_token = None
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
+
+    @with_sdk
+    def cmd(_sdk: object) -> None:
+        raise ImportError(
+            f"Record export requires an installed mapper plugin ({secret_token} / {vault_passphrase}). "
+            'Install with: pip install "imednet[export]"'
+        )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cmd()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "Dependency Error:" in err
+    assert 'pip install "imednet[export]"' in err
+    assert "Unexpected error:" not in err
+    assert secret_token not in err
+    assert vault_passphrase not in err
+    assert "********" in err
+    fake_sdk.close.assert_called_once()

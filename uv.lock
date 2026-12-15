@@ -1585,6 +1585,7 @@ source = { editable = "packages/core" }
 dependencies = [
     { name = "defusedxml" },
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "pydantic" },
     { name = "tenacity" },
 ]
@@ -1641,6 +1642,7 @@ requires-dist = [
     { name = "imednet-plugins-sinks", marker = "extra == 'snowflake'", editable = "packages/plugins-sinks" },
     { name = "imednet-tui", marker = "extra == 'tui'", editable = "packages/plugins-tui" },
     { name = "imednet-workflows", marker = "extra == 'export'", editable = "packages/plugins-workflows" },
+    { name = "jsonschema", specifier = ">=4.20.0" },
     { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0.0" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=6.2.0,<7.0.0" },
     { name = "openpyxl", marker = "extra == 'export'", specifier = ">=3.1,<4.0" },

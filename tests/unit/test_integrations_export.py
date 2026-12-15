@@ -535,6 +535,18 @@ def test_export_to_long_sql_missing_pandas(monkeypatch):
         export_mod.export_to_long_sql(MagicMock(), "STUDY", "table", "sqlite://")
 
 
+def test_record_mapper_missing_plugin_includes_install_hints(monkeypatch):
+    """Test that _record_mapper recommends imednet[export] or imednet-workflows when missing."""
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_kwargs: [])
+    with pytest.raises(
+        ImportError,
+        match=r'pip install "imednet\[export\]".*imednet-workflows',
+    ):
+        export_mod._record_mapper()
+
+
 def test_exports_with_multi_item_whitelists_and_quality_gate_end_to_end(tmp_path: Path) -> None:
     """Verify CSV, SQL, DuckDB-by-form, and SQL-by-form retain Record models and emit singular filters."""
     import sqlite3

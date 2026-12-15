@@ -519,7 +519,9 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         **stream_kwargs: Any,
     ) -> None:
         if importlib.util.find_spec("pandas") is None:
-            print_error("Error: pandas is required for CSV export.")
+            print_error(
+                'Error: pandas is required for CSV export. Install with: pip install "imednet[export]"'
+            )
             sys.exit(1)
         from .. import export_to_csv
 
@@ -570,7 +572,9 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             importlib.util.find_spec("pandas") is None
             or importlib.util.find_spec("openpyxl") is None
         ):
-            print_error("Error: pandas and openpyxl are required for Excel export.")
+            print_error(
+                'Error: pandas and openpyxl are required for Excel export. Install with: pip install "imednet[export]"'
+            )
             sys.exit(1)
         from .. import export_to_excel
 
@@ -982,7 +986,9 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         **stream_kwargs: Any,
     ) -> None:
         if importlib.util.find_spec("sqlalchemy") is None:
-            print_error("Error: SQLAlchemy is required for SQL export.")
+            print_error(
+                'Error: SQLAlchemy is required for SQL export. Install with: pip install "imednet[export]"'
+            )
             sys.exit(1)
 
         from .. import export_to_long_sql, export_to_sql, export_to_sql_by_form
