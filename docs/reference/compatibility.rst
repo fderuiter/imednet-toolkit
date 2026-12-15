@@ -3,8 +3,9 @@ Package compatibility and release policy
 
 The five distributions ship independently. Release-please owns their versions,
 package tags and release notes. A workspace checkout is a development environment,
-not an installable substitute for any published extension. Current 1.x contracts
-use semantic versioning even while the core classifier remains Beta.
+not an installable substitute for any published extension. Current 2.x contracts
+use semantic versioning even while the core classifier remains Beta. When
+migrating from earlier major releases, follow :doc:`/how-to/upgrading_to_v2`.
 
 .. list-table:: Supported combinations
    :header-rows: 1
@@ -13,19 +14,19 @@ use semantic versioning even while the core classifier remains Beta.
      - Python / core
      - Dependency authority
    * - ``imednet``
-     - 3.12, 3.13, 3.14 / 1.x
+     - 3.12, 3.13, 3.14 / 2.x
      - Pydantic 2, HTTPX 0.28, Tenacity 9 within manifest bounds
    * - ``imednet-workflows``
-     - 3.12, 3.13, 3.14 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=2.0.0,<3.0.0
      - Pandas 2, filelock >=4.2.1,<5, cryptography per manifest
    * - ``imednet-plugins-sinks``
-     - 3.12, 3.13, 3.14 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=2.0.0,<3.0.0
      - Optional destination drivers per selected extra
    * - ``apache-airflow-providers-imednet``
-     - 3.12, 3.13, 3.14 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=2.0.0,<3.0.0
      - Airflow >=3.2,<4; additionally obey Airflow's Python constraints
    * - ``imednet-tui``
-     - 3.12, 3.13, 3.14 / >=1.0,<2
+     - 3.12, 3.13, 3.14 / >=2.0.0,<3.0.0
      - Textual >=0.86 per manifest
 
 Newer Python versions allowed by metadata are not claimed tested until added to
