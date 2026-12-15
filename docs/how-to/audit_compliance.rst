@@ -52,9 +52,12 @@ versioned JSON envelopes, or PHI-masked CSV/JSON file exports using
    # Filter server-side by Record ID and dual dateCreated bounds
    imednet record-revisions list STUDY -f "recordId==601" -f "dateCreated>=2026-01-01" -f "dateCreated<=2026-01-31" --sort "recordRevision,asc"
 
-   # Extract a verified audit slice or ingest revisions into ./audit_lakehouse.duckdb via workflows CLI
+   # Extract a verified audit slice or ingest revisions into ~/.imednet/<origin>/audit_lakehouse.duckdb via workflows CLI
    imednet workflows extract-audit-trail STUDY --start-date 2026-01-01 --end-date 2026-01-31 --validate-chain -o ./audit_trail.json
    imednet workflows ingest-revisions STUDY --mode replace --validate-chain
+
+   # Run a zero-footprint 21 CFR Part 11 chain check in memory without writing files on disk
+   imednet workflows ingest-revisions STUDY --db-path :memory: --validate-chain
 
 ``RecordRevisionsEndpoint.FILTER_ATTRIBUTES`` supports server-side filtering on
 all 18 revision-level attributes (``recordRevisionId``, ``recordId``,
@@ -236,12 +239,17 @@ across the toolkit:
    or unnumbered revisions and ``'window_baseline'`` with
    ``data_changed IS NULL`` when a date-bounded slice starts at
    ``record_revision > 1``) via ``DuckDBIngestionWorkflow.build_silver_view``.
-   On the CLI, ``imednet workflows ingest-revisions`` persists to
-   ``./audit_lakehouse.duckdb`` by default, rejects ``--db-path :memory:``
-   without ``-o``/``--output``, validates merged ``bronze_revisions`` chains in
-   a single fetch when ``--validate-chain`` is passed, and omits voided
-   ``deleted=True`` rows from ``-o`` file exports unless ``--include-deleted``
-   is specified.
+   On the CLI, ``imednet workflows ingest-revisions`` persists by default to
+   ``~/.imednet/<origin>/audit_lakehouse.duckdb`` (or
+   ``~/.imednet/simulation/audit_lakehouse.duckdb`` in simulation mode) with
+   ``0700`` directory and ``0600`` file permissions on POSIX, honors
+   ``IMEDNET_AUDIT_LAKEHOUSE_DB_PATH`` or explicit ``--db-path`` overrides
+   without origin rewriting, supports ephemeral ``--db-path :memory:`` runs
+   (including ``--validate-chain``) without ``-o``/``--output`` while printing
+   the resolved ``db_path`` in the summary output, validates merged
+   ``bronze_revisions`` chains in a single fetch when ``--validate-chain`` is
+   passed, and omits voided ``deleted=True`` rows from ``-o`` file exports
+   unless ``--include-deleted`` is specified.
 2. **PHI Masking & Redaction** (:doc:`export_destinations`): All sink plugins,
    CLI revision exports, and ``DuckDBIngestionWorkflow`` default to
    ``mask_phi=True`` and honor global ``SensitivityRegistry`` rules plus

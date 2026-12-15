@@ -15,9 +15,18 @@ api_key = os.getenv("IMEDNET_API_KEY") or None
 security_key = os.getenv("IMEDNET_SECURITY_KEY") or None
 base_url = os.getenv("IMEDNET_BASE_URL") or None
 study_key = os.getenv("IMEDNET_STUDY_KEY") or "STUDY"
-subject_key = os.getenv("IMEDNET_SUBJECT_KEY") or "SUB1"
+subject_key = os.getenv("IMEDNET_SUBJECT_KEY") or None
 
 with ImednetSDK(api_key=api_key, security_key=security_key, base_url=base_url) as sdk:
+    if subject_key is None:
+        subject_key = next(
+            (
+                subject.subject_key
+                for subject in sdk.subjects.list(study_key)
+                if subject.subject_key
+            ),
+            "SUB1",
+        )
     workflow = SubjectDataWorkflow(sdk)
     data = workflow.get_all_subject_data(study_key=study_key, subject_key=subject_key)
 

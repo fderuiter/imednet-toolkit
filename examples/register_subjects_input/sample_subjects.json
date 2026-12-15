@@ -1,7 +1,7 @@
 [
   {
     "formKey": "F_DM",
-    "siteName": "SITE",
+    "siteName": "North Site",
     "data": {
       "V_AGE": 34,
       "V_GENDER": "Female"
@@ -9,7 +9,7 @@
   },
   {
     "formKey": "F_DM",
-    "siteName": "SITE",
+    "siteName": "North Site",
     "data": {
       "V_AGE": 42,
       "V_GENDER": "Female"
