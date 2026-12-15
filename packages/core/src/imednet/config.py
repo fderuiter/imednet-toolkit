@@ -6,8 +6,10 @@ This module provides the core configuration object for the iMednet SDK.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from typing import Any
 
 from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.errors.base import DiagnosticContext
@@ -17,6 +19,7 @@ from imednet.utils.validators import parse_bool
 
 __all__ = [
     "Config",
+    "OIDCVerificationConfig",
     "ResultResolutionPolicy",
     "load_config",
     "parse_result_resolution_policy",
@@ -69,6 +72,108 @@ def should_resolve_results(
     return policy is not ResultResolutionPolicy.NEVER
 
 
+def _normalize_optional_str(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _normalize_algorithms(
+    value: str | tuple[str, ...] | list[str] | None,
+) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parsed = tuple(item.strip() for item in value.split(",") if item.strip())
+        return parsed or None
+    parsed = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+    return parsed or None
+
+
+def _normalize_audience(
+    value: str | tuple[str, ...] | list[str] | None,
+) -> str | tuple[str, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    parsed = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+    return parsed or None
+
+
+@dataclass(frozen=True)
+class OIDCVerificationConfig:
+    """Immutable OIDC JWT verification configuration.
+
+    Attributes:
+        issuer: Expected JWT ``iss`` claim.
+        audience: Expected JWT ``aud`` claim or allowlist of audiences.
+        jwks_url: HTTPS JWKS endpoint URL used to fetch verification keys.
+        public_key: Cryptographic public key (PEM/SSH/JWK/key object) or symmetric secret.
+        algorithms: Allowed JWS signing algorithms.
+        leeway: Clock skew leeway in seconds for temporal claims.
+    """
+
+    issuer: str | None = None
+    audience: str | tuple[str, ...] | list[str] | None = None
+    jwks_url: str | None = None
+    public_key: str | bytes | Any | None = None
+    algorithms: tuple[str, ...] | list[str] | None = None
+    leeway: float = 0.0
+
+    def __post_init__(self) -> None:
+        """Normalize optional string and sequence fields into immutable values."""
+        object.__setattr__(self, "issuer", _normalize_optional_str(self.issuer))
+        object.__setattr__(self, "audience", _normalize_audience(self.audience))
+        object.__setattr__(self, "jwks_url", _normalize_optional_str(self.jwks_url))
+        if isinstance(self.public_key, str) and not self.public_key.strip():
+            object.__setattr__(self, "public_key", None)
+        object.__setattr__(self, "algorithms", _normalize_algorithms(self.algorithms))
+        if isinstance(self.leeway, int) and not isinstance(self.leeway, bool):
+            object.__setattr__(self, "leeway", float(self.leeway))
+
+    def __repr__(self) -> str:
+        """Return a redacted representation masking ``public_key``."""
+        masked_key = "'********'" if self.public_key is not None else "None"
+        return (
+            f"OIDCVerificationConfig(issuer={self.issuer!r}, audience={self.audience!r}, "
+            f"jwks_url={self.jwks_url!r}, public_key={masked_key}, "
+            f"algorithms={self.algorithms!r}, leeway={self.leeway!r})"
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+    ) -> OIDCVerificationConfig | None:
+        """Parse ``IMEDNET_OIDC_*`` verification settings from *env* (default ``os.environ``).
+
+        Returns ``None`` when none of the OIDC verification variables are configured.
+        """
+        source = os.environ if env is None else env
+        raw_public_key = source.get("IMEDNET_OIDC_PUBLIC_KEY")
+        public_key = (
+            raw_public_key if isinstance(raw_public_key, str) and raw_public_key.strip() else None
+        )
+        jwks_url = _normalize_optional_str(source.get("IMEDNET_OIDC_JWKS_URL"))
+        audience = _normalize_optional_str(source.get("IMEDNET_OIDC_AUDIENCE"))
+        algorithms = _normalize_algorithms(source.get("IMEDNET_OIDC_ALGORITHMS"))
+        issuer = _normalize_optional_str(source.get("IMEDNET_OIDC_ISSUER"))
+
+        if all(value is None for value in (public_key, jwks_url, audience, algorithms, issuer)):
+            return None
+
+        return cls(
+            issuer=issuer,
+            audience=audience,
+            jwks_url=jwks_url,
+            public_key=public_key,
+            algorithms=algorithms,
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     """Configuration object for the SDK client.
@@ -82,6 +187,7 @@ class Config:
         strict_mode: Toggle strict mode for data validation.
         simulation_mode: Toggle offline simulation mode.
         result_resolution_policy: Policy for resolving terminal job ``resultUrl`` payloads.
+        oidc_verification: Optional immutable OIDC token verification settings.
     """
 
     api_key: str | None = None
@@ -92,6 +198,7 @@ class Config:
     strict_mode: bool = False
     simulation_mode: bool = False
     result_resolution_policy: ResultResolutionPolicy = ResultResolutionPolicy.IF_RESULT_URL
+    oidc_verification: OIDCVerificationConfig | None = None
 
     def __repr__(self) -> str:
         """Return a string representation of the configuration.
@@ -105,7 +212,8 @@ class Config:
             "Config(api_key='********', security_key='********', oidc_token='********', "
             f"base_url={self.base_url!r}, timeout={self.timeout!r}, "
             f"strict_mode={self.strict_mode!r}, simulation_mode={self.simulation_mode!r}, "
-            f"result_resolution_policy={self.result_resolution_policy!r})"
+            f"result_resolution_policy={self.result_resolution_policy!r}, "
+            f"oidc_verification={self.oidc_verification!r})"
         )
 
 
@@ -176,6 +284,7 @@ def merge_config_overrides(
     strict_mode: bool | None = None,
     simulation_mode: bool | None = None,
     result_resolution_policy: ResultResolutionPolicy | str | None = None,
+    oidc_verification: OIDCVerificationConfig | None = None,
     credential_source: CredentialSource | None = None,
     require_credentials: bool = True,
     has_transport: bool = False,
@@ -212,6 +321,9 @@ def merge_config_overrides(
         if result_resolution_policy is not None
         else config.result_resolution_policy
     )
+    resolved_oidc_verification = (
+        oidc_verification if oidc_verification is not None else config.oidc_verification
+    )
 
     resolved_api_key, resolved_security_key, resolved_base_url, resolved_oidc_token = (
         _finalize_credentials(
@@ -234,6 +346,7 @@ def merge_config_overrides(
         strict_mode=resolved_strict_mode,
         simulation_mode=resolved_simulation_mode,
         result_resolution_policy=resolved_result_policy,
+        oidc_verification=resolved_oidc_verification,
     )
     return config if updated == config else updated
 
@@ -248,6 +361,7 @@ def load_config(
     simulation_mode: bool | None = None,
     *,
     result_resolution_policy: ResultResolutionPolicy | str | None = None,
+    oidc_verification: OIDCVerificationConfig | None = None,
     credential_source: CredentialSource | None = None,
     require_credentials: bool = True,
     has_transport: bool = False,
@@ -264,6 +378,8 @@ def load_config(
         simulation_mode: Toggle offline simulation mode. Defaults to IMEDNET_SIMULATION_MODE environment variable or False.
         result_resolution_policy: Policy governing automatic terminal ``resultUrl`` verification.
             Defaults to IMEDNET_RESULT_RESOLUTION_POLICY environment variable or ``if_result_url``.
+        oidc_verification: Optional immutable OIDC token verification configuration. Defaults to
+            values parsed from ``IMEDNET_OIDC_*`` environment variables.
         credential_source: Optional caller-owned source, consulted before the environment.
         require_credentials: Validate default credential requirements. Custom authentication
             or an injected client owns authentication when this is False.
@@ -324,6 +440,10 @@ def load_config(
         has_transport=has_transport,
     )
 
+    resolved_oidc_verification = (
+        oidc_verification if oidc_verification is not None else OIDCVerificationConfig.from_env()
+    )
+
     return Config(
         api_key=api_key,
         security_key=security_key,
@@ -333,4 +453,5 @@ def load_config(
         strict_mode=strict_mode,
         simulation_mode=simulation_mode,
         result_resolution_policy=resolved_result_policy,
+        oidc_verification=resolved_oidc_verification,
     )

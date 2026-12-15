@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from imednet.auth.credentials import Credentials, CredentialSource
-from imednet.config import Config, load_config
+from imednet.config import Config, OIDCVerificationConfig, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.validation import ConfigurationError
 from imednet.utils.url import validate_path_segment
@@ -68,6 +68,8 @@ _FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset(
         "securitykey",
         "oidc_token",
         "oidctoken",
+        "oidc_public_key",
+        "oidcpublickey",
         "token",
         "password",
         "secret",
@@ -184,6 +186,11 @@ class ProfileSpec:
     api_key_env: str | None = None
     security_key_env: str | None = None
     oidc_token_env: str | None = None
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_algorithms: tuple[str, ...] | None = None
+    oidc_public_key_env: str | None = None
 
     @property
     def resolved_tier(self) -> EnvironmentTier:
@@ -231,6 +238,26 @@ def _optional_str(mapping: Mapping[str, Any], key: str, *, profile_name: str) ->
         raise ConfigurationError(f"Profile {profile_name!r} field {key!r} must be a string")
     cleaned = raw.strip()
     return cleaned or None
+
+
+def _optional_algorithms(
+    mapping: Mapping[str, Any],
+    key: str,
+    *,
+    profile_name: str,
+) -> tuple[str, ...] | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parsed = tuple(item.strip() for item in raw.split(",") if item.strip())
+        return parsed or None
+    if isinstance(raw, (list, tuple)) and all(isinstance(item, str) for item in raw):
+        parsed = tuple(item.strip() for item in raw if item.strip())
+        return parsed or None
+    raise ConfigurationError(
+        f"Profile {profile_name!r} field {key!r} must be a string or list of strings"
+    )
 
 
 def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
@@ -288,6 +315,11 @@ def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
         api_key_env=_optional_str(entry, "api_key_env", profile_name=cleaned_name),
         security_key_env=_optional_str(entry, "security_key_env", profile_name=cleaned_name),
         oidc_token_env=_optional_str(entry, "oidc_token_env", profile_name=cleaned_name),
+        oidc_issuer=_optional_str(entry, "oidc_issuer", profile_name=cleaned_name),
+        oidc_audience=_optional_str(entry, "oidc_audience", profile_name=cleaned_name),
+        oidc_jwks_url=_optional_str(entry, "oidc_jwks_url", profile_name=cleaned_name),
+        oidc_algorithms=_optional_algorithms(entry, "oidc_algorithms", profile_name=cleaned_name),
+        oidc_public_key_env=_optional_str(entry, "oidc_public_key_env", profile_name=cleaned_name),
     )
 
 
@@ -355,17 +387,44 @@ def _lookup_env_value(
     *,
     env_file_values: Mapping[str, str],
     fallback_dotenv: Mapping[str, str],
+    prefer_env_file: bool = False,
 ) -> str | None:
     """Resolve an environment variable from ``os.environ``, profile ``env_file``, or ``.env``."""
+    if prefer_env_file:
+        from_profile = env_file_values.get(var_name)
+        if from_profile is not None and from_profile.strip():
+            return from_profile.strip()
     direct = os.environ.get(var_name)
     if direct is not None and direct.strip():
         return direct.strip()
-    from_profile = env_file_values.get(var_name)
-    if from_profile is not None and from_profile.strip():
-        return from_profile.strip()
+    if not prefer_env_file:
+        from_profile = env_file_values.get(var_name)
+        if from_profile is not None and from_profile.strip():
+            return from_profile.strip()
     from_default = fallback_dotenv.get(var_name)
     if from_default is not None and from_default.strip():
         return from_default.strip()
+    return None
+
+
+def _lookup_profile_raw_value(
+    var_name: str,
+    *,
+    env_file_values: Mapping[str, str],
+    fallback_dotenv: Mapping[str, str],
+    allow_ambient_env: bool = False,
+) -> str | None:
+    """Resolve a profile-scoped value preserving multiline formatting (e.g. PEM keys)."""
+    from_profile = env_file_values.get(var_name)
+    if from_profile is not None and from_profile.strip():
+        return from_profile
+    if allow_ambient_env:
+        direct = os.environ.get(var_name)
+        if direct is not None and direct.strip():
+            return direct
+        from_default = fallback_dotenv.get(var_name)
+        if from_default is not None and from_default.strip():
+            return from_default
     return None
 
 
@@ -381,7 +440,8 @@ def resolve_profile_config(
     )
 
     if effective_sim:
-        return load_config(
+        return merge_config_overrides(
+            Config(),
             base_url=profile.base_url,
             simulation_mode=True,
             credential_source=credential_source,
@@ -412,34 +472,88 @@ def resolve_profile_config(
         api_key_var,
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
+        prefer_env_file=profile.api_key_env is None,
     )
     security_key = snapshot.security_key or _lookup_env_value(
         security_key_var,
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
+        prefer_env_file=profile.security_key_env is None,
     )
     oidc_token = snapshot.oidc_token or _lookup_env_value(
         oidc_var,
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
+        prefer_env_file=profile.oidc_token_env is None,
     )
     base_url = profile.base_url or _lookup_env_value(
         "IMEDNET_BASE_URL",
         env_file_values=env_file_values,
         fallback_dotenv=fallback_dotenv,
+        prefer_env_file=True,
     )
+
+    oidc_issuer = (
+        profile.oidc_issuer or (env_file_values.get("IMEDNET_OIDC_ISSUER") or "").strip() or None
+    )
+    oidc_audience = (
+        profile.oidc_audience
+        or (env_file_values.get("IMEDNET_OIDC_AUDIENCE") or "").strip()
+        or None
+    )
+    oidc_jwks_url = (
+        profile.oidc_jwks_url
+        or (env_file_values.get("IMEDNET_OIDC_JWKS_URL") or "").strip()
+        or None
+    )
+    env_file_algos_raw = env_file_values.get("IMEDNET_OIDC_ALGORITHMS")
+    oidc_algorithms: tuple[str, ...] | None = profile.oidc_algorithms
+    if oidc_algorithms is None and env_file_algos_raw and env_file_algos_raw.strip():
+        parsed_algos = tuple(item.strip() for item in env_file_algos_raw.split(",") if item.strip())
+        oidc_algorithms = parsed_algos or None
+
+    if profile.oidc_public_key_env:
+        oidc_public_key = _lookup_profile_raw_value(
+            profile.oidc_public_key_env,
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+            allow_ambient_env=True,
+        )
+    else:
+        oidc_public_key = _lookup_profile_raw_value(
+            "IMEDNET_OIDC_PUBLIC_KEY",
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+            allow_ambient_env=False,
+        )
+
+    oidc_verification: OIDCVerificationConfig | None = None
+    if any(
+        value is not None
+        for value in (oidc_issuer, oidc_audience, oidc_jwks_url, oidc_public_key, oidc_algorithms)
+    ):
+        oidc_verification = OIDCVerificationConfig(
+            issuer=oidc_issuer,
+            audience=oidc_audience,
+            jwks_url=oidc_jwks_url,
+            public_key=oidc_public_key,
+            algorithms=oidc_algorithms,
+        )
 
     if profile.auth_mode == AUTH_MODE_OIDC:
         api_key = None
         security_key = None
     elif profile.auth_mode == AUTH_MODE_API_KEY:
         oidc_token = None
+        oidc_verification = None
 
-    return load_config(
+    return merge_config_overrides(
+        Config(),
         api_key=api_key,
         security_key=security_key,
         base_url=base_url,
         oidc_token=oidc_token,
+        oidc_verification=oidc_verification,
         simulation_mode=False,
     )
 
