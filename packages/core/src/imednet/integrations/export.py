@@ -68,6 +68,7 @@ from imednet.integrations.sink_base import (
     _is_bound_real_async_records_endpoint,
     _is_bound_real_records_endpoint,
     _merge_lineage_mapping,
+    _persist_lineage_updates_to_provider,
     _read_provider_lineage_payload,
     _RecordSpool,
     _StudyStandardsGateSession,
@@ -87,6 +88,7 @@ from imednet.integrations.sink_base import (
     extract_record_id,
     extract_record_timestamp,
     filter_forms_by_sdtm_domain,
+    flush_sdtm_lineage,
     get_state_provider,
     get_tabular_batch_stamp,
     has_valid_tabular_batch_stamp,
@@ -4847,7 +4849,10 @@ class _TabularTransformSink(ExportSink):
         self._inner.flush()
 
     def close(self) -> None:
-        self._inner.close()
+        try:
+            flush_sdtm_lineage(self)
+        finally:
+            self._inner.close()
 
 
 def _make_mapper_records_source(
@@ -8499,14 +8504,19 @@ def _persist_sdtm_domain_sessions_to_tx(
     """Write SDTM lineage payloads into active tx metadata and return non-tx provider writes."""
     provider_writes: list[tuple[str, dict[str, dict[str, Any] | None], dict[str, int]]] = []
     for _dom_code, domain_session, group_ctxs in domain_sessions_by_group:
-        if domain_session.deleted_lineage_ids:
-            persisted_lineage: dict[str, dict[str, Any] | None] = {
-                **domain_session.full_lineage,
-                **dict.fromkeys(domain_session.deleted_lineage_ids, None),
-            }
-        else:
-            persisted_lineage = dict(domain_session.full_lineage)
-        persisted_wm = dict(domain_session.watermarks)
+        pending_lineage, pending_wm = domain_session.consume_pending_lineage_updates()
+        has_tx_ctx = any(isinstance(g_ctx.tx, dict) for g_ctx in group_ctxs)
+        persisted_lineage: dict[str, dict[str, Any] | None] = {}
+        persisted_wm: dict[str, int] = {}
+        if has_tx_ctx:
+            if domain_session.deleted_lineage_ids:
+                persisted_lineage = {
+                    **domain_session.full_lineage,
+                    **dict.fromkeys(domain_session.deleted_lineage_ids, None),
+                }
+            else:
+                persisted_lineage = dict(domain_session.full_lineage)
+            persisted_wm = dict(domain_session.watermarks)
         for g_ctx in group_ctxs:
             if isinstance(g_ctx.tx, dict):
                 g_meta = g_ctx.tx.setdefault("metadata", {})
@@ -8517,10 +8527,8 @@ def _persist_sdtm_domain_sessions_to_tx(
                 g_meta["sdtm_seq_watermarks"] = dict(persisted_wm)
                 g_meta["sdtm_seq_counters"] = dict(g_ctx.seq_counters)
                 g_meta["sdtm_record_seqs"] = dict(g_ctx.record_seqs)
-            elif persisted_lineage or persisted_wm:
-                provider_writes.append(
-                    (g_ctx.stream_name, dict(persisted_lineage), dict(persisted_wm))
-                )
+            elif pending_lineage or pending_wm:
+                provider_writes.append((g_ctx.stream_name, dict(pending_lineage), dict(pending_wm)))
     return provider_writes
 
 
@@ -8820,20 +8828,15 @@ def _stream_records_across_forms(
 
             if config.as_sdtm and domain_sessions_by_group:
                 provider_writes = _persist_sdtm_domain_sessions_to_tx(domain_sessions_by_group)
-                record_fn = (
-                    getattr(lineage_provider, "record_sdtm_lineage", None)
-                    if lineage_provider is not None
-                    else None
-                )
-                if callable(record_fn):
+                if lineage_provider is not None:
                     for stream_name, lin_updates, wm_updates in provider_writes:
-                        with contextlib.suppress(Exception):
-                            record_fn(
-                                study_key,
-                                stream_name,
-                                lineage_updates=lin_updates,
-                                seq_watermarks=wm_updates,
-                            )
+                        _persist_lineage_updates_to_provider(
+                            lineage_provider,
+                            study_key,
+                            stream_name,
+                            lin_updates,
+                            wm_updates,
+                        )
 
             _finalize_form_context_transactions(contexts)
     except BaseException:
@@ -9120,21 +9123,16 @@ async def _async_stream_records_across_forms(
 
             if config.as_sdtm and domain_sessions_by_group:
                 provider_writes = _persist_sdtm_domain_sessions_to_tx(domain_sessions_by_group)
-                record_fn = (
-                    getattr(lineage_provider, "record_sdtm_lineage", None)
-                    if lineage_provider is not None
-                    else None
-                )
-                if callable(record_fn):
+                if lineage_provider is not None:
                     for stream_name, lin_updates, wm_updates in provider_writes:
-                        with contextlib.suppress(Exception):
-                            await maybe_to_thread(
-                                record_fn,
-                                study_key,
-                                stream_name,
-                                lineage_updates=lin_updates,
-                                seq_watermarks=wm_updates,
-                            )
+                        await maybe_to_thread(
+                            _persist_lineage_updates_to_provider,
+                            lineage_provider,
+                            study_key,
+                            stream_name,
+                            lin_updates,
+                            wm_updates,
+                        )
 
             _finalize_form_context_transactions(contexts)
     except BaseException:

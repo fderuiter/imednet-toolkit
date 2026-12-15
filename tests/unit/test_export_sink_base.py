@@ -1769,6 +1769,14 @@ class TestAsyncExportSinkOffloadHooks:
         assert spi_sinks.async_commit_sdtm_lineage is sink_base_mod.async_commit_sdtm_lineage
         assert "async_commit_sdtm_lineage" in spi_sink_base.__all__
         assert spi_sink_base.async_commit_sdtm_lineage is sink_base_mod.async_commit_sdtm_lineage
+        assert "flush_sdtm_lineage" in spi_sinks.__all__
+        assert spi_sinks.flush_sdtm_lineage is sink_base_mod.flush_sdtm_lineage
+        assert "flush_sdtm_lineage" in spi_sink_base.__all__
+        assert spi_sink_base.flush_sdtm_lineage is sink_base_mod.flush_sdtm_lineage
+        assert "async_flush_sdtm_lineage" in spi_sinks.__all__
+        assert spi_sinks.async_flush_sdtm_lineage is sink_base_mod.async_flush_sdtm_lineage
+        assert "async_flush_sdtm_lineage" in spi_sink_base.__all__
+        assert spi_sink_base.async_flush_sdtm_lineage is sink_base_mod.async_flush_sdtm_lineage
 
     @pytest.mark.asyncio
     async def test_run_cpu_bound_inline_offloaded_contextvars_and_emscripten(
@@ -1877,7 +1885,13 @@ class TestAsyncExportSinkOffloadHooks:
         cfg_prov = SinkConfig(study_key="STUDY1", as_sdtm=True, state_provider=_StubProvider())
         sink_prov = self._make_dummy_sink(cfg_prov)
         await sink_base_mod.async_commit_sdtm_lineage(sink_prov, updates)
+        assert recorded_tids == []
+        await sink_base_mod.async_flush_sdtm_lineage(sink_prov)
         assert recorded_tids and recorded_tids[-1] != main_tid
+        # Idempotent second flush is a no-op
+        prior_len = len(recorded_tids)
+        await sink_base_mod.async_flush_sdtm_lineage(sink_prov)
+        assert len(recorded_tids) == prior_len
 
         # 3. Persistent ledger_path: offloads via maybe_to_thread
         ledger_file = tmp_path / "lineage_ledger.json"
@@ -1895,6 +1909,8 @@ class TestAsyncExportSinkOffloadHooks:
         await sink_base_mod.async_commit_sdtm_lineage(sink_ledger, updates)
         assert called_offload == [True]
         assert "101" in sink_ledger._sdtm_lineage
+        await sink_base_mod.async_flush_sdtm_lineage(sink_ledger)
+        assert called_offload == [True, True]
 
         # 4. Emscripten fallback mode: runs inline on main thread even with state_provider
         monkeypatch.setattr(sink_base_mod, "maybe_to_thread", orig_maybe_to_thread)
@@ -1904,4 +1920,6 @@ class TestAsyncExportSinkOffloadHooks:
             SinkConfig(study_key="STUDY1", as_sdtm=True, state_provider=_StubProvider())
         )
         await sink_base_mod.async_commit_sdtm_lineage(sink_wasm, updates)
+        assert recorded_tids == []
+        await sink_base_mod.async_flush_sdtm_lineage(sink_wasm)
         assert recorded_tids == [main_tid]

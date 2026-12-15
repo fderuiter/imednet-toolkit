@@ -1161,7 +1161,10 @@ class ExportSink(ABC):
             if exc_type is None:
                 self.flush()
         finally:
-            self.close()
+            try:
+                flush_sdtm_lineage(self)
+            finally:
+                self.close()
 
 
 _T = TypeVar("_T")
@@ -1334,6 +1337,7 @@ class AsyncExportSink(ABC):
             return await executor.execute_async(execute_batch)
         except Exception as exec_err:
             if getattr(self, "_active_tx", None) is None:
+                await async_flush_sdtm_lineage(self)
                 _reset_standalone_sink_sdtm_cache(self)
             root_exc = last_raw_exc if last_raw_exc is not None else exec_err
             sanitized_cause = _sanitize_batch_cause(root_exc)
@@ -1357,7 +1361,10 @@ class AsyncExportSink(ABC):
             if exc_type is None:
                 await self.flush()
         finally:
-            await self.close()
+            try:
+                await async_flush_sdtm_lineage(self)
+            finally:
+                await self.close()
 
 
 # ---------------------------------------------------------------------------
@@ -4149,10 +4156,12 @@ def _evict_uncommitted_dm_from_target(target: Any) -> None:
 
 
 def _reset_standalone_sink_sdtm_cache(sink_target: Any) -> None:
-    """Evict uncommitted standalone SDTM session and sequence caches after a failed batch."""
+    """Flush committed standalone SDTM lineage and evict uncommitted caches after a failed batch."""
+    flush_sdtm_lineage(sink_target)
     _evict_uncommitted_dm_from_target(sink_target)
     inner_target = getattr(sink_target, "_inner", None)
     if inner_target is not None:
+        flush_sdtm_lineage(inner_target)
         _evict_uncommitted_dm_from_target(inner_target)
     for dict_attr in ("_sdtm_lineage_session", "_seq_counters", "_record_seqs"):
         transient_map = getattr(sink_target, dict_attr, None)
@@ -4406,6 +4415,12 @@ class SdtmLineageSession:
     )
     _dirty_dm_subjects_set: set[tuple[str, str]] = field(
         default_factory=set, init=False, repr=False, compare=False
+    )
+    pending_lineage_updates: dict[str, dict[str, Any] | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    pending_watermarks: dict[str, int] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -5202,6 +5217,7 @@ class SdtmLineageSession:
                             )
                 self.deleted_lineage_ids.add(rec_id_str)
                 clean_updates[rec_id_str] = None
+                self.pending_lineage_updates[rec_id_str] = None
                 continue
 
             if not isinstance(entry, Mapping):
@@ -5277,6 +5293,7 @@ class SdtmLineageSession:
             self.full_lineage[rec_id_str] = copied_entry
             self._index_dm_lineage_entry(rec_id_str, copied_entry)
             clean_updates[rec_id_str] = copied_entry
+            self.pending_lineage_updates[rec_id_str] = copied_entry
 
             dom = str(copied_entry.get("domain") or "").strip().upper()
             usubjid = str(copied_entry.get("usubjid") or "")
@@ -5301,13 +5318,33 @@ class SdtmLineageSession:
                 dom_map[usubjid] = max(dom_map.get(usubjid, 0), seq_val)
 
         for wk, wv in wm_updates.items():
-            self.watermarks[wk] = max(self.watermarks.get(wk, 0), wv)
+            merged_wm = max(self.watermarks.get(wk, 0), wv)
+            self.watermarks[wk] = merged_wm
+            self.pending_watermarks[wk] = max(self.pending_watermarks.get(wk, 0), merged_wm)
             dom_part, sep, subj_part = wk.partition(":")
             if sep and dom_part:
                 dom_map = self.domain_seq_counters.setdefault(dom_part, {})
                 dom_map[subj_part] = max(dom_map.get(subj_part, 0), wv)
 
         return clean_updates, wm_updates
+
+    def has_pending_lineage_updates(self) -> bool:
+        """Return True when uncommitted lineage mutations, tombstones, or watermarks are buffered."""
+        return bool(self.pending_lineage_updates or self.pending_watermarks)
+
+    def consume_pending_lineage_updates(
+        self,
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, int]]:
+        """Drain and return buffered ``(lineage_updates, watermarks)`` for provider persistence."""
+        if not self.pending_lineage_updates and not self.pending_watermarks:
+            return {}, {}
+        updates = dict(self.pending_lineage_updates)
+        watermarks = dict(self.watermarks)
+        for wk, wv in self.pending_watermarks.items():
+            watermarks[wk] = max(watermarks.get(wk, 0), wv)
+        self.pending_lineage_updates.clear()
+        self.pending_watermarks.clear()
+        return updates, watermarks
 
 
 def _merge_lineage_mapping(
@@ -5468,6 +5505,72 @@ def rehydrate_sdtm_lineage(
     return session.domain_seq_counters, session.seq_overrides, session.full_lineage
 
 
+def _persist_lineage_updates_to_provider(
+    provider: Any,
+    study_key: str,
+    stream_name: str,
+    lineage_updates: Mapping[str, dict[str, Any] | None],
+    seq_watermarks: Mapping[str, int],
+) -> None:
+    """Persist SDTM lineage deltas and monotonic watermarks to *provider*."""
+    if provider is None or (not lineage_updates and not seq_watermarks):
+        return
+    record_fn = getattr(provider, "record_sdtm_lineage", None)
+    if callable(record_fn) and _is_callable_provider_method(provider, record_fn):
+        with contextlib.suppress(Exception):
+            record_fn(
+                study_key,
+                stream_name,
+                lineage_updates=dict(lineage_updates),
+                seq_watermarks=dict(seq_watermarks),
+            )
+        return
+    tx_fn = getattr(provider, "transaction", None)
+    if callable(tx_fn) and _is_callable_provider_method(provider, tx_fn):
+        with (
+            contextlib.suppress(Exception),
+            tx_fn(study_key, stream_name) as fallback_tx,
+        ):
+            if isinstance(fallback_tx, dict):
+                fb_meta = fallback_tx.setdefault("metadata", {})
+                if isinstance(fb_meta, dict):
+                    fb_lin = dict(fb_meta.get("sdtm_lineage") or {})
+                    for rk, rv in lineage_updates.items():
+                        if rv is None:
+                            fb_lin.pop(rk, None)
+                        else:
+                            fb_lin[rk] = rv
+                    fb_meta["sdtm_lineage"] = fb_lin
+                    fb_wm = dict(fb_meta.get("sdtm_seq_watermarks") or {})
+                    for wk, wv in seq_watermarks.items():
+                        if isinstance(wv, int) and not isinstance(wv, bool):
+                            fb_wm[wk] = max(fb_wm.get(wk, 0), wv)
+                    fb_meta["sdtm_seq_watermarks"] = fb_wm
+
+
+def _iter_cached_sdtm_lineage_sessions(
+    sink_or_config: Any,
+) -> list[SdtmLineageSession]:
+    """Return distinct cached :class:`SdtmLineageSession` instances attached to *sink_or_config*."""
+    sessions: list[SdtmLineageSession] = []
+    seen_ids: set[int] = set()
+    shared = getattr(sink_or_config, "_domain_sdtm_session", None)
+    if isinstance(shared, SdtmLineageSession):
+        seen_ids.add(id(shared))
+        sessions.append(shared)
+    raw_sink_sessions = getattr(sink_or_config, "_sdtm_lineage_session", None)
+    if isinstance(raw_sink_sessions, SdtmLineageSession):
+        if id(raw_sink_sessions) not in seen_ids:
+            seen_ids.add(id(raw_sink_sessions))
+            sessions.append(raw_sink_sessions)
+    elif isinstance(raw_sink_sessions, Mapping):
+        for sess in raw_sink_sessions.values():
+            if isinstance(sess, SdtmLineageSession) and id(sess) not in seen_ids:
+                seen_ids.add(id(sess))
+                sessions.append(sess)
+    return sessions
+
+
 def commit_sdtm_lineage(
     sink_or_config: Any,
     lineage_updates: Mapping[str, dict[str, Any] | None],
@@ -5495,13 +5598,24 @@ def commit_sdtm_lineage(
         if not isinstance(tx_meta, dict):
             tx_meta = {}
             active_tx["metadata"] = tx_meta
+        tx_lin = tx_meta.get("sdtm_lineage")
         if session.deleted_lineage_ids:
-            tx_meta["sdtm_lineage"] = {
-                **session.full_lineage,
-                **dict.fromkeys(session.deleted_lineage_ids, None),
-            }
+            if (
+                active_tx.get("_sdtm_lineage_incremental_dict") is not tx_lin
+                or not isinstance(tx_lin, dict)
+                or tx_lin is session.full_lineage
+            ):
+                tx_lin = {
+                    **session.full_lineage,
+                    **dict.fromkeys(session.deleted_lineage_ids, None),
+                }
+                tx_meta["sdtm_lineage"] = tx_lin
+                active_tx["_sdtm_lineage_incremental_dict"] = tx_lin
+            else:
+                tx_lin.update(clean_updates)
         else:
             tx_meta["sdtm_lineage"] = session.full_lineage
+            active_tx.pop("_sdtm_lineage_incremental_dict", None)
         tx_meta["sdtm_seq_watermarks"] = session.watermarks
         return
 
@@ -5525,41 +5639,85 @@ def commit_sdtm_lineage(
         for wk, wv in wm_updates.items():
             mem_wm[wk] = max(mem_wm.get(wk, 0), wv)
 
-    if provider is not None:
-        merged_wm_for_provider = dict(session.watermarks)
-        for wk, wv in wm_updates.items():
-            merged_wm_for_provider[wk] = max(merged_wm_for_provider.get(wk, 0), wv)
-        record_fn = getattr(provider, "record_sdtm_lineage", None)
-        if callable(record_fn) and _is_callable_provider_method(provider, record_fn):
-            with contextlib.suppress(Exception):
-                record_fn(
-                    resolved_study,
-                    resolved_stream,
-                    lineage_updates=clean_updates,
-                    seq_watermarks=merged_wm_for_provider,
-                )
-        else:
-            tx_fn = getattr(provider, "transaction", None)
-            if callable(tx_fn) and _is_callable_provider_method(provider, tx_fn):
-                with (
-                    contextlib.suppress(Exception),
-                    tx_fn(resolved_study, resolved_stream) as fallback_tx,
-                ):
-                    if isinstance(fallback_tx, dict):
-                        fb_meta = fallback_tx.setdefault("metadata", {})
-                        if isinstance(fb_meta, dict):
-                            fb_lin = dict(fb_meta.get("sdtm_lineage") or {})
-                            for rk, rv in clean_updates.items():
-                                if rv is None:
-                                    fb_lin.pop(rk, None)
-                                else:
-                                    fb_lin[rk] = rv
-                            fb_meta["sdtm_lineage"] = fb_lin
-                            fb_wm = dict(fb_meta.get("sdtm_seq_watermarks") or {})
-                            for wk, wv in merged_wm_for_provider.items():
-                                if isinstance(wv, int) and not isinstance(wv, bool):
-                                    fb_wm[wk] = max(fb_wm.get(wk, 0), wv)
-                            fb_meta["sdtm_seq_watermarks"] = fb_wm
+    has_managed_session = is_sink or isinstance(
+        getattr(sink_or_config, "_domain_sdtm_session", None), SdtmLineageSession
+    )
+    if provider is not None and not has_managed_session:
+        pending_updates, merged_wm_for_provider = session.consume_pending_lineage_updates()
+        _persist_lineage_updates_to_provider(
+            provider,
+            resolved_study,
+            resolved_stream,
+            pending_updates,
+            merged_wm_for_provider,
+        )
+
+
+def flush_sdtm_lineage(
+    sink_or_config: Any,
+    *,
+    study_key: str | None = None,
+    stream_name: str | None = None,
+) -> None:
+    """Persist any buffered SDTM lineage mutations and watermarks for *sink_or_config* once."""
+    if isinstance(getattr(sink_or_config, "_active_tx", None), dict):
+        return
+    dirty_sessions = [
+        sess
+        for sess in _iter_cached_sdtm_lineage_sessions(sink_or_config)
+        if sess.has_pending_lineage_updates()
+    ]
+    if not dirty_sessions:
+        return
+
+    for session in dirty_sessions:
+        target_study = study_key or session.study_key
+        target_stream = stream_name or session.stream_name
+        provider, _cfg, resolved_study, resolved_stream, active_tx = _resolve_lineage_target(
+            sink_or_config,
+            study_key=target_study,
+            stream_name=target_stream,
+        )
+        if active_tx is not None:
+            continue
+        pending_updates, pending_wm = session.consume_pending_lineage_updates()
+        if provider is not None and (pending_updates or pending_wm):
+            _persist_lineage_updates_to_provider(
+                provider,
+                resolved_study,
+                resolved_stream,
+                pending_updates,
+                pending_wm,
+            )
+
+
+async def async_flush_sdtm_lineage(
+    sink_or_config: Any,
+    *,
+    study_key: str | None = None,
+    stream_name: str | None = None,
+) -> None:
+    """Asynchronously persist buffered SDTM lineage mutations and watermarks once."""
+    if isinstance(getattr(sink_or_config, "_active_tx", None), dict):
+        return
+    if not any(
+        sess.has_pending_lineage_updates()
+        for sess in _iter_cached_sdtm_lineage_sessions(sink_or_config)
+    ):
+        return
+    if _has_persistent_sdtm_lineage_backend(sink_or_config):
+        await maybe_to_thread(
+            flush_sdtm_lineage,
+            sink_or_config,
+            study_key=study_key,
+            stream_name=stream_name,
+        )
+        return
+    flush_sdtm_lineage(
+        sink_or_config,
+        study_key=study_key,
+        stream_name=stream_name,
+    )
 
 
 def _has_persistent_sdtm_lineage_backend(sink_or_config: Any) -> bool:
@@ -6685,6 +6843,8 @@ __all__ = [
     "_require_optional_dep",
     "apply_quality_gate",
     "async_apply_quality_gate",
+    "async_commit_sdtm_lineage",
+    "async_flush_sdtm_lineage",
     "async_iter_batches",
     "async_iter_filtered_sdk_records",
     "async_iter_subject_ordered_sdtm_records",
@@ -6701,6 +6861,7 @@ __all__ = [
     "extract_record_timestamp",
     "extract_sdtm_composite_key",
     "filter_forms_by_sdtm_domain",
+    "flush_sdtm_lineage",
     "format_nested_variable_name",
     "get_state_provider",
     "get_tabular_batch_stamp",
