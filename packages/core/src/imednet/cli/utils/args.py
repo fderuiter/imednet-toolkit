@@ -120,23 +120,17 @@ def _contains_study_key_filter(parsed: dict[str, Any]) -> bool:
 
 def _sanitize_cli_arg_error(msg: str) -> str:
     """Mask inline clinical PHI and redact standalone credential tokens in CLI arg errors."""
+    from ..decorators import _collect_cli_secret_values
+
     redacted = msg
-    for env_var in (
-        "IMEDNET_API_KEY",
-        "IMEDNET_SECURITY_KEY",
-        "IMEDNET_OIDC_TOKEN",
-        "IMEDNET_NEO4J_PASSWORD",
-        "IMEDNET_SNOWFLAKE_PASSWORD",
-    ):
-        val = os.environ.get(env_var)
-        if val:
-            for candidate in (val, val.strip()):
-                if candidate:
-                    redacted = re.sub(
-                        rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])",
-                        "********",
-                        redacted,
-                    )
+    for val in _collect_cli_secret_values():
+        for candidate in (val, val.strip()):
+            if candidate:
+                redacted = re.sub(
+                    rf"(?<![A-Za-z0-9_]){re.escape(candidate)}(?![A-Za-z0-9_])",
+                    "********",
+                    redacted,
+                )
     return sanitize_diagnostic_text(redacted)
 
 
