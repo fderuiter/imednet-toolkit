@@ -12,6 +12,7 @@ from typing import Any, TypeAlias, Union, cast
 from urllib.parse import quote_plus, urlsplit
 
 from imednet import AsyncImednetSDK, Config, ImednetSDK, load_config
+from imednet.config import merge_config_overrides
 from imednet.spi.utils import (
     is_boolean_token,
     parse_bool,
@@ -59,10 +60,16 @@ class ImednetHook(BaseHook):
     conn_type = "imednet"
     hook_name = "iMednet"
 
-    def __init__(self, imednet_conn_id: str = default_conn_name) -> None:
+    def __init__(
+        self,
+        imednet_conn_id: str = default_conn_name,
+        *,
+        allow_env_fallback: bool = False,
+    ) -> None:
         """Initialize the Imednet hook."""
         super().__init__()
         self.imednet_conn_id = imednet_conn_id
+        self.allow_env_fallback = bool(allow_env_fallback)
         if self.conn_name_attr != "imednet_conn_id":
             setattr(self, self.conn_name_attr, imednet_conn_id)
 
@@ -581,19 +588,67 @@ class ImednetHook(BaseHook):
 
         return sanitize_base_url(f"{scheme}://{netloc}{path}")
 
-    def _config_from_connection(self, conn: object) -> Config:
-        """Build SDK ``Config`` from a resolved Airflow connection and env fallbacks."""
+    def get_default_study_key(self) -> str | None:
+        """Return optional default ``study_key`` configured on the Airflow connection."""
+        conn = self._get_airflow_connection(self.imednet_conn_id)
         extras_dict = self._connection_extras(conn)
-        return load_config(
-            api_key=self._string_or_none(self._extra_field(extras_dict, "api_key"))
-            or self._string_or_none(getattr(conn, "login", None)),
-            security_key=self._string_or_none(self._extra_field(extras_dict, "security_key"))
-            or self._string_or_none(getattr(conn, "password", None)),
-            base_url=self._resolve_connection_base_url(conn, extras_dict),
-            oidc_token=self._string_or_none(self._extra_field(extras_dict, "oidc_token")),
-            timeout=self._float_or_none(self._extra_field(extras_dict, "timeout")),
-            strict_mode=self._bool_or_none(self._extra_field(extras_dict, "strict_mode")),
-            simulation_mode=self._bool_or_none(self._extra_field(extras_dict, "simulation_mode")),
+        return self._string_or_none(self._extra_field(extras_dict, "study_key"))
+
+    def _config_from_connection(self, conn: object) -> Config:
+        """Build SDK ``Config`` from a resolved Airflow connection with explicit env isolation."""
+        extras_dict = self._connection_extras(conn)
+        api_key = self._string_or_none(
+            self._extra_field(extras_dict, "api_key")
+        ) or self._string_or_none(getattr(conn, "login", None))
+        security_key = self._string_or_none(
+            self._extra_field(extras_dict, "security_key")
+        ) or self._string_or_none(getattr(conn, "password", None))
+        base_url = self._resolve_connection_base_url(conn, extras_dict)
+        oidc_token = self._string_or_none(self._extra_field(extras_dict, "oidc_token"))
+        timeout = self._float_or_none(self._extra_field(extras_dict, "timeout"))
+        strict_mode = self._bool_or_none(self._extra_field(extras_dict, "strict_mode"))
+        simulation_mode = self._bool_or_none(self._extra_field(extras_dict, "simulation_mode"))
+        result_resolution_policy = self._string_or_none(
+            self._extra_field(extras_dict, "result_resolution_policy")
+        )
+
+        has_connection_values = any(
+            value is not None
+            for value in (
+                api_key,
+                security_key,
+                base_url,
+                oidc_token,
+                timeout,
+                strict_mode,
+                simulation_mode,
+                result_resolution_policy,
+            )
+        )
+        if self.allow_env_fallback or (
+            self.imednet_conn_id == self.default_conn_name and not has_connection_values
+        ):
+            return load_config(
+                api_key=api_key,
+                security_key=security_key,
+                base_url=base_url,
+                oidc_token=oidc_token,
+                timeout=timeout,
+                strict_mode=strict_mode,
+                simulation_mode=simulation_mode,
+                result_resolution_policy=result_resolution_policy,
+            )
+
+        return merge_config_overrides(
+            Config(),
+            api_key=api_key,
+            security_key=security_key,
+            base_url=base_url,
+            oidc_token=oidc_token,
+            timeout=timeout,
+            strict_mode=strict_mode,
+            simulation_mode=simulation_mode,
+            result_resolution_policy=result_resolution_policy,
         )
 
     def _resolved_config(self) -> Config:
@@ -624,7 +679,12 @@ class ImednetHook(BaseHook):
             except Exception:
                 raw_url = None
 
-        env_url = self._string_or_none(os.environ.get("IMEDNET_BASE_URL"))
+        use_env_base_url = self.allow_env_fallback or (
+            conn is None and self.imednet_conn_id == self.default_conn_name
+        )
+        env_url = (
+            self._string_or_none(os.environ.get("IMEDNET_BASE_URL")) if use_env_base_url else None
+        )
         resolved = raw_url or (sanitize_base_url(env_url) if env_url else None) or default_url
         return redact_uri(redact_sensitive_text(resolved)).rstrip("/")
 
