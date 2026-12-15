@@ -100,6 +100,22 @@ class _InMemoryMongoCollection:
         res.upserted_count = len(ops)
         return res
 
+    def insert_many(self, docs: list[dict[str, Any]], ordered: bool = False) -> Any:
+        del ordered
+        inserted_ids: list[Any] = []
+        for doc in docs:
+            doc_copy = dict(doc)
+            doc_id = doc_copy.get("_id")
+            if doc_id is None:
+                self._auto_id += 1
+                doc_id = f"auto_{self._auto_id}"
+                doc_copy["_id"] = doc_id
+            self.docs[doc_id] = doc_copy
+            inserted_ids.append(doc_id)
+        res = MagicMock()
+        res.inserted_ids = inserted_ids
+        return res
+
     def delete_many(self, flt: dict[str, Any]) -> Any:
         matched = [k for k, d in list(self.docs.items()) if self._matches(d, flt)]
         for k in matched:
@@ -1018,3 +1034,197 @@ def test_plugin_sinks_dm_sibling_void_stale_clearing_and_dm_reassignment(
     assert len(mongo_store.docs) == 0
     assert len(neo_store.nodes) == 0
     assert len(sf_emu.read_table_df("DM")) == 0
+
+
+def test_non_dm_and_non_idempotent_batches_do_not_scan_dm_records(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """MongoDB, Neo4j, and Snowflake sinks must not iterate over session.dm_records on non-DM batches."""
+
+    class _NoFullScanDict(dict[tuple[str, str], dict[str, dict[str, Any]]]):
+        def __init__(self, initial: dict[tuple[str, str], dict[str, dict[str, Any]]]) -> None:
+            super().__init__(initial)
+            self.get_calls = 0
+
+        def get(self, key: tuple[str, str], default: Any = None) -> Any:
+            self.get_calls += 1
+            return super().get(key, default)
+
+        def items(self) -> Any:
+            raise AssertionError("Unexpected full scan via dm_records.items()")
+
+        def __iter__(self) -> Any:
+            raise AssertionError("Unexpected full scan via iter(dm_records)")
+
+        def keys(self) -> Any:
+            raise AssertionError("Unexpected full scan via dm_records.keys()")
+
+        def values(self) -> Any:
+            raise AssertionError("Unexpected full scan via dm_records.values()")
+
+    mongo_store = _InMemoryMongoCollection()
+    pymongo_mod, motor_mod = _build_fake_mongo_deps(mongo_store)
+    monkeypatch.setattr(
+        doc_mod,
+        "_require_optional_dep",
+        lambda pkg, _ex: motor_mod if "motor" in pkg else pymongo_mod,
+    )
+
+    neo_store = _InMemoryNeo4jStore()
+    monkeypatch.setattr(graph_mod, "_require_optional_dep", lambda *_: _build_fake_neo4j(neo_store))
+
+    sf_emu = _SQLiteSnowflakeEmulator()
+    sf_mod = MagicMock()
+    sf_mod.connect.return_value = sf_emu
+    monkeypatch.setattr(
+        wh_mod,
+        "_require_optional_dep",
+        lambda pkg, _ex: (
+            sf_mod if pkg == "snowflake.connector" else (pq if "parquet" in pkg else pa)
+        ),
+    )
+
+    t1 = datetime(2026, 8, 2, 9, 0, tzinfo=UTC)
+    dm_seed = [
+        Record(
+            record_id=i + 1,
+            study_key="S_SCAN",
+            subject_key=f"SUBJ-{i:03d}",
+            visit_id=1,
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_created=t1,
+            date_modified=t1,
+            record_data={"SEX": "F", "COUNTRY": "USA"},
+        )
+        for i in range(10)
+    ]
+    ae_rec = Record(
+        record_id=1001,
+        study_key="S_SCAN",
+        subject_key="SUBJ-000",
+        visit_id=1,
+        form_id=20,
+        form_key="AE",
+        deleted=False,
+        date_created=t1,
+        date_modified=t1,
+        record_data={"AETERM": "Headache"},
+    )
+    ae_void = ae_rec.model_copy(update={"deleted": True})
+    dm_update_drop_country = dm_seed[0].model_copy(update={"record_data": {"SEX": "F"}})
+
+    def _guard_dm_records(
+        sink: Any,
+        *,
+        seed: dict[tuple[str, str], dict[str, dict[str, Any]]] | None = None,
+    ) -> _NoFullScanDict:
+        session = doc_mod.get_or_create_sdtm_lineage_session(sink)
+        initial = seed if seed is not None else session.dm_records
+        assert len(initial) == 10
+        guarded = _NoFullScanDict(initial)
+        session.dm_records = guarded
+        return guarded
+
+    seeded_dm_map: dict[tuple[str, str], dict[str, dict[str, Any]]] = {
+        ("S_SCAN", f"SUBJ-{i:03d}"): {
+            str(i + 1): {
+                "STUDYID": "S_SCAN",
+                "DOMAIN": "DM",
+                "USUBJID": f"SUBJ-{i:03d}",
+                "SEX": "F",
+                "COUNTRY": "USA",
+            }
+        }
+        for i in range(10)
+    }
+
+    # 1. MongoDB: non-DM write_batch, non-DM reconcile_deleted, and dirty-subject DM update
+    m_cfg = MongoDbSinkConfig(
+        study_key="S_SCAN",
+        uri="mongodb://localhost:27017",
+        database="clinical",
+        collection="sdtm",
+        as_sdtm=True,
+        incremental=True,
+        state_provider=FileStateProvider(tmp_path / "scan_mongo.json"),
+    )
+    with MongoDbExportSink(m_cfg) as ms:
+        ms.write_batch(dm_seed, batch_id="dm-seed")
+        guarded = _guard_dm_records(ms)
+        ms.write_batch([ae_rec], batch_id="ae-1")
+        assert guarded.get_calls == 0
+        ms.reconcile_deleted([ae_void], batch_id="ae-void")
+        assert guarded.get_calls == 0
+        ms.write_batch([dm_update_drop_country], batch_id="dm-upd")
+        assert guarded.get_calls > 0
+        assert "COUNTRY" not in mongo_store.docs["S_SCAN/DM/SUBJ-000"]
+
+    # 2. MongoDB non-idempotent DM batch skips prior_dm_keys lookup completely
+    m_non_idem_cfg = MongoDbSinkConfig(
+        study_key="S_SCAN",
+        uri="mongodb://localhost:27017",
+        database="clinical",
+        collection="sdtm_non_idem",
+        as_sdtm=True,
+        idempotent=False,
+    )
+    with MongoDbExportSink(m_non_idem_cfg) as ms_ni:
+        guarded_ni = _guard_dm_records(ms_ni, seed=seeded_dm_map)
+        ms_ni.write_batch([dm_update_drop_country], batch_id="dm-non-idem")
+        assert guarded_ni.get_calls == 0
+
+    # 3. Neo4j: non-DM write_batch, non-idempotent DM write_batch, and dirty-subject DM update
+    n_cfg = Neo4jSinkConfig(
+        study_key="S_SCAN",
+        uri="bolt://localhost:7687",
+        auth=("neo4j", "pwd"),  # pragma: allowlist secret
+        as_sdtm=True,
+        incremental=True,
+        state_provider=FileStateProvider(tmp_path / "scan_neo.json"),
+    )
+    with Neo4jExportSink(n_cfg) as ns:
+        ns.write_batch(dm_seed, batch_id="dm-seed")
+        guarded_neo = _guard_dm_records(ns)
+        ns.write_batch([ae_rec], batch_id="ae-1")
+        assert guarded_neo.get_calls == 0
+        ns.write_batch([dm_update_drop_country], batch_id="dm-upd")
+        assert guarded_neo.get_calls > 0
+
+    n_non_idem_cfg = Neo4jSinkConfig(
+        study_key="S_SCAN",
+        uri="bolt://localhost:7687",
+        auth=("neo4j", "pwd"),  # pragma: allowlist secret
+        as_sdtm=True,
+        idempotent=False,
+    )
+    with Neo4jExportSink(n_non_idem_cfg) as ns_ni:
+        guarded_neo_ni = _guard_dm_records(ns_ni, seed=seeded_dm_map)
+        ns_ni.write_batch([dm_update_drop_country], batch_id="dm-non-idem")
+        assert guarded_neo_ni.get_calls == 0
+
+    # 4. Snowflake: non-DM write_batch and dirty-subject DM update
+    s_cfg = SnowflakeSinkConfig(
+        study_key="S_SCAN",
+        account="acct",
+        user="usr",
+        password="pwd",  # pragma: allowlist secret
+        database="CLINICAL",
+        schema="SDTM",
+        warehouse="WH",
+        stage="STG",
+        table="SDTM_ALL",
+        as_sdtm=True,
+        incremental=True,
+        state_provider=FileStateProvider(tmp_path / "scan_sf.json"),
+        local_staging_dir=tmp_path / "scan_sf_stage",
+    )
+    with SnowflakeExportSink(s_cfg) as ss:
+        ss.write_batch(dm_seed, batch_id="dm-seed")
+        guarded_sf = _guard_dm_records(ss)
+        ss.write_batch([ae_rec], batch_id="ae-1")
+        assert guarded_sf.get_calls == 0
+        ss.write_batch([dm_update_drop_country], batch_id="dm-upd")
+        assert guarded_sf.get_calls > 0

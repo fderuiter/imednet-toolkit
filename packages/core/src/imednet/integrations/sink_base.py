@@ -97,6 +97,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -5114,6 +5115,29 @@ class SdtmLineageSession:
             ordered_row["RECORD_ID"] = merged_row["RECORD_ID"]
 
         return ordered_row, self._is_subject_dm_state_complete(subj_key)
+
+    def get_prior_dm_keys_for_dirty_subjects(
+        self,
+        *,
+        exclude_keys: AbstractSet[str] = frozenset(),
+    ) -> dict[tuple[str, str], set[str]]:
+        """Return prior committed DM attribute keys for active dirty subjects."""
+        if not self.dirty_dm_subjects:
+            return {}
+        prior_keys: dict[tuple[str, str], set[str]] = {}
+        for subj_key in self.dirty_dm_subjects:
+            if subj_key in self.uncommitted_voided_dm_subjects:
+                continue
+            bucket = self.dm_records.get(subj_key)
+            if not bucket:
+                continue
+            if exclude_keys:
+                keys = {k for row in bucket.values() for k in row if k not in exclude_keys}
+            else:
+                keys = {k for row in bucket.values() for k in row}
+            if keys:
+                prior_keys[subj_key] = keys
+        return prior_keys
 
     def flush_dm_rows(
         self,

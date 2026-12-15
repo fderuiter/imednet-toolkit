@@ -654,10 +654,6 @@ class _MongoDbSinkCoreMixin:
             self._stale_dm_fields_by_id.clear()
             if self.config.as_sdtm:
                 session = get_or_create_sdtm_lineage_session(self)
-                prior_dm_keys: dict[tuple[str, str], set[str]] = {
-                    subj: {k for row in bucket.values() for k in row if k != "_id"}
-                    for subj, bucket in session.dm_records.items()
-                }
                 pairs = mapper.map_batch_with_sources(records, study_key=self._study_key)
                 raw_docs: list[dict[str, Any]] = []
                 dm_rows: list[dict[str, Any]] = []
@@ -691,6 +687,9 @@ class _MongoDbSinkCoreMixin:
                         raw_docs.append(_attach_sdtm_document_id(doc, src_rec, self._study_key))
                 if dm_rows:
                     session.stage_dm_rows(dm_rows, lineage_entries=dm_lineage)
+                    prior_dm_keys = session.get_prior_dm_keys_for_dirty_subjects(
+                        exclude_keys=frozenset({"_id"})
+                    )
                     flushed_dm, dm_muts, _ = session.flush_dm_rows(
                         preserve_record_id=should_preserve_sdtm_record_id(self.config)
                     )
@@ -824,10 +823,6 @@ class _MongoDbSinkCoreMixin:
             dq, cnt, is_sdtm = self._build_reconcile_query(records)
             return dq, cnt, is_sdtm, [], {}, {}
         session = get_or_create_sdtm_lineage_session(self)
-        prior_dm_keys: dict[tuple[str, str], set[str]] = {
-            subj: {k for row in bucket.values() for k in row if k != "_id"}
-            for subj, bucket in session.dm_records.items()
-        }
         passthrough, _ = session.reconcile_voided_dm(
             records,
             study_key=getattr(self, "_active_study_key", None) or self._study_key,
@@ -841,6 +836,9 @@ class _MongoDbSinkCoreMixin:
         reproj_docs: list[dict[str, Any]] = []
         reproj_stale: dict[str, list[str]] = {}
         if session.has_pending_dm_work():
+            prior_dm_keys = session.get_prior_dm_keys_for_dirty_subjects(
+                exclude_keys=frozenset({"_id"})
+            )
             flushed_dm, dm_muts, _ = session.flush_dm_rows(
                 preserve_record_id=should_preserve_sdtm_record_id(self.config)
             )
