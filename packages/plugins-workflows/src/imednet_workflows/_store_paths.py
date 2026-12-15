@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 from imednet.spi.utils import (
     PathTraversalValidationError,
     get_base_url_context,
+    get_profile_context,
     get_study_context,
     normalize_cache_origin,
     resolve_sdk_base_url,
@@ -92,16 +93,37 @@ def sanitize_origin_segment(raw_url: str) -> str:
     return sanitized
 
 
+def validate_profile_name(profile: str | None) -> str | None:
+    """Validate an optional profile name against empty values and path traversal."""
+    if profile is None:
+        return None
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError("Profile name must be a non-empty string.")
+    if profile in {".", ".."}:
+        raise PathTraversalValidationError(
+            f"Partition key must not contain relative directory references: {profile!r}"
+        )
+    validate_partition_key(profile)
+    return profile
+
+
+def resolve_effective_profile(profile: str | None) -> str | None:
+    """Resolve explicit or ambient profile name and validate it against path traversal."""
+    candidate = profile if profile is not None else get_profile_context()
+    return validate_profile_name(candidate)
+
+
 def resolve_store_origin(
     *,
     explicit_db_path: bool,
     base_url: str | None,
     sdk: Any,
+    profile: str | None = None,
 ) -> str | None:
     """Determine normalized origin URL for store scoping, or ``None`` for unscoped explicit paths."""
     if base_url is not None:
         return base_url if base_url.strip() else "http://localhost"
-    if explicit_db_path:
+    if explicit_db_path and profile is None:
         return None
     if is_simulation_mode_active(sdk):
         return SIMULATION_ORIGIN_SEGMENT
@@ -116,13 +138,36 @@ def resolve_store_origin(
     return resolve_sdk_base_url(None)
 
 
-def compute_scoped_db_path(base_db_path: Path, origin_url: str | None) -> tuple[Path, bool]:
+def compute_scoped_db_path(
+    base_db_path: Path,
+    origin_url: str | None,
+    *,
+    profile: str | None = None,
+) -> tuple[Path, bool]:
     """Compute validated ``(target_db_path, is_origin_scoped)`` with traversal checks."""
     ctx_study = get_study_context()
     if ctx_study:
         validate_partition_key(ctx_study)
 
+    validated_profile = validate_profile_name(profile)
+    root_dir = base_db_path.parent
+    resolved_root = root_dir.resolve()
+    if validated_profile is not None:
+        profile_dir = root_dir / "profiles" / validated_profile
+        resolved_profile = profile_dir.resolve()
+        if resolved_profile == resolved_root or not resolved_profile.is_relative_to(resolved_root):
+            raise PathTraversalValidationError(
+                f"Resolved profile directory {resolved_profile} escapes base directory {resolved_root}"
+            )
+        base_dir = profile_dir
+        resolved_base = resolved_profile
+    else:
+        base_dir = root_dir
+        resolved_base = resolved_root
+
     if origin_url is None:
+        if validated_profile is not None:
+            return (base_dir / base_db_path.name, True)
         return (base_db_path, False)
 
     segment = (
@@ -130,9 +175,7 @@ def compute_scoped_db_path(base_db_path: Path, origin_url: str | None) -> tuple[
         if origin_url == SIMULATION_ORIGIN_SEGMENT
         else sanitize_origin_segment(origin_url)
     )
-    base_dir = base_db_path.parent
     host_dir = base_dir / segment
-    resolved_base = base_dir.resolve()
     resolved_host = host_dir.resolve()
     if resolved_host == resolved_base or not resolved_host.is_relative_to(resolved_base):
         raise PathTraversalValidationError(

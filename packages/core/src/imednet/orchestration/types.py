@@ -63,7 +63,11 @@ Example::
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, TypeVar, runtime_checkable
+
+from imednet.errors.validation import PathTraversalValidationError
+from imednet.utils.security import validate_partition_key
 
 if TYPE_CHECKING:
     from imednet.orchestration.logging import StudyContextLogAdapter
@@ -134,6 +138,39 @@ class AsyncStudyWorkerCallable(Protocol[T_Output]):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class StudyTarget:
+    """Immutable descriptor binding a study execution to an optional profile and origin."""
+
+    study_key: str
+    profile: str | None = None
+    base_url: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate study_key, optional profile partition key, and optional base_url."""
+        if not isinstance(self.study_key, str) or not self.study_key.strip():
+            raise ValueError("study_key must be a non-empty string.")
+        if self.profile is not None:
+            if not isinstance(self.profile, str) or not self.profile.strip():
+                raise ValueError("profile must be a non-empty string when provided.")
+            if self.profile in {".", ".."}:
+                raise PathTraversalValidationError(
+                    f"Partition key must not contain relative directory references: {self.profile!r}"
+                )
+            validate_partition_key(self.profile)
+        if self.base_url is not None and (
+            not isinstance(self.base_url, str) or not self.base_url.strip()
+        ):
+            raise ValueError("base_url must be a non-empty string when provided.")
+
+    @property
+    def result_key(self) -> str:
+        """Return the result dictionary key for this target."""
+        if self.profile is not None:
+            return f"{self.profile}:{self.study_key}"
+        return self.study_key
+
+
 class OrchestratorResult(TypedDict, total=False):
     """Normalized result entry returned per study by ``execute_pipeline``."""
 
@@ -141,11 +178,14 @@ class OrchestratorResult(TypedDict, total=False):
     data: Any | None
     error: str | None
     duration_seconds: float
+    profile: str | None
+    base_url: str | None
 
 
 __all__ = [
     "AsyncStudyWorkerCallable",
     "OrchestratorResult",
+    "StudyTarget",
     "StudyWorkerCallable",
     "T_Output",
 ]
