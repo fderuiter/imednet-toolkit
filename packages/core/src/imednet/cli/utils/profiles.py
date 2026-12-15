@@ -322,7 +322,7 @@ def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
         )
 
     if custom_secret_env_vars:
-        from imednet.cli.decorators import register_cli_secret_env_vars
+        from imednet.cli._redaction import register_cli_secret_env_vars
 
         register_cli_secret_env_vars(*custom_secret_env_vars)
 
@@ -393,7 +393,7 @@ def resolve_profile_config(
     simulation_override: bool | None = None,
 ) -> Config:
     """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
-    from imednet.cli.decorators import register_cli_secret_env_vars, set_active_profile_secrets
+    from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
 
     register_cli_secret_env_vars(
         profile.api_key_env,
@@ -487,7 +487,7 @@ def build_profile_sdk(
     simulation_override: bool | None = None,
 ) -> ImednetSDK:
     """Construct a fresh :class:`ImednetSDK` bound to *profile* and fresh credentials."""
-    from imednet.cli.decorators import cli_secret_context
+    from imednet.cli._redaction import _extract_config_secrets, cli_secret_context
     from imednet.sdk import ImednetSDK
 
     config = resolve_profile_config(
@@ -495,10 +495,7 @@ def build_profile_sdk(
         credential_source=credential_source,
         simulation_override=simulation_override,
     )
-    runtime_secrets: tuple[str | None, ...] = (
-        () if config.simulation_mode else (config.api_key, config.security_key, config.oidc_token)
-    )
-    with cli_secret_context(*runtime_secrets):
+    with cli_secret_context(*_extract_config_secrets(config)):
         return ImednetSDK(config=config)
 
 

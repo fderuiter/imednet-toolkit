@@ -480,3 +480,83 @@ def test_resolve_study_key_precedence_with_session_state(
     # 3. Explicit --study-key overrides both IMEDNET_STUDY_KEY and session state
     args_flag = parser.parse_args(["--study-key", "STUDY-CLI"])
     assert resolve_study_key(parser, args_flag, required=False) == "STUDY-CLI"
+
+
+def test_resolve_profile_config_isolated_from_persistent_vault_unless_passed_explicitly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Named profile resolution ignores ambient persistent CredentialStore unless passed as credential_source."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    vault_path = tmp_path / "prod_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    store.set_credentials(
+        Credentials(
+            api_key="prod-vault-api-secret",  # pragma: allowlist secret
+            security_key="prod-vault-sec-secret",  # pragma: allowlist secret
+        )
+    )
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    monkeypatch.delenv("UAT_ISOLATED_API", raising=False)
+    monkeypatch.delenv("UAT_ISOLATED_SEC", raising=False)
+
+    profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_API_KEY,
+        api_key_env="UAT_ISOLATED_API",  # pragma: allowlist secret
+        security_key_env="UAT_ISOLATED_SEC",
+    )
+
+    with pytest.raises(ConfigurationError):
+        resolve_profile_config(profile)
+
+    explicit_cfg = resolve_profile_config(profile, credential_source=store)
+    assert explicit_cfg.api_key == "prod-vault-api-secret"  # pragma: allowlist secret
+    assert explicit_cfg.security_key == "prod-vault-sec-secret"  # pragma: allowlist secret
+
+
+def test_sanitize_cli_arg_error_masks_vault_and_custom_profile_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_sanitize_cli_arg_error scrubs both main vault env vars and dynamic profile *_env vars."""
+    from imednet.cli._redaction import register_cli_secret_env_vars
+    from imednet.cli.utils.args import _sanitize_cli_arg_error
+
+    register_cli_secret_env_vars("CUSTOM_ARG_API_KEY")
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", "vault-pass-987654")
+    monkeypatch.setenv("CUSTOM_ARG_API_KEY", "custom-arg-secret-123456")
+
+    sanitized = _sanitize_cli_arg_error(
+        "Invalid filter using vault-pass-987654 and custom-arg-secret-123456"
+    )
+    assert "vault-pass-987654" not in sanitized
+    assert "custom-arg-secret-123456" not in sanitized
+    assert sanitized.count("********") >= 2
+
+
+def test_extract_config_secrets_skips_simulation_placeholders() -> None:
+    """_extract_config_secrets skips simulation placeholder credentials when simulation_mode is True."""
+    from imednet.cli._redaction import _extract_config_secrets
+    from imednet.config import Config
+
+    sim_cfg = Config(
+        api_key="simulated_api_key",  # pragma: allowlist secret
+        security_key="simulated_security_key",  # pragma: allowlist secret
+        simulation_mode=True,
+    )
+    assert _extract_config_secrets(sim_cfg) == []
+
+    live_cfg = Config(
+        api_key="live-api-secret",  # pragma: allowlist secret
+        security_key="live-sec-secret",  # pragma: allowlist secret
+        simulation_mode=False,
+    )
+    assert _extract_config_secrets(live_cfg) == ["live-api-secret", "live-sec-secret"]
