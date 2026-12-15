@@ -56,6 +56,7 @@ from imednet.cli.utils import (
 )
 
 if TYPE_CHECKING:
+    from imednet.auth.credentials import Credentials, CredentialSource
     from imednet.cli.utils import is_interactive_terminal
     from imednet.cli.utils.args import collect_list_items_with_remainder, prepare_list_query
     from imednet.cli.utils.export import (
@@ -69,14 +70,52 @@ if TYPE_CHECKING:
         sanitize_cli_diagnostic_text,
         sanitize_cli_job,
     )
+    from imednet.cli.utils.profiles import (
+        AUTH_MODE_API_KEY,
+        AUTH_MODE_OIDC,
+        AUTH_MODE_SIM,
+        DEFAULT_PROFILE_NAME,
+        PROFILE_ENV,
+        PROFILES_FILE_ENV,
+        SESSION_FILE_ENV,
+        AuthMode,
+        EnvironmentTier,
+        ProfileRegistry,
+        ProfileSpec,
+        SessionState,
+        SessionStateStore,
+        build_profile_sdk,
+        default_profiles_path,
+        default_session_path,
+        infer_auth_mode,
+        infer_environment_tier,
+        load_profile_registry,
+        load_session_state,
+        resolve_profile_config,
+    )
 
 __all__ = [
+    "AUTH_MODE_API_KEY",
+    "AUTH_MODE_OIDC",
+    "AUTH_MODE_SIM",
+    "DEFAULT_PROFILE_NAME",
     "NON_INTERACTIVE_ENV",
     "NO_COLOR_ENV",
     "OUTPUT_FORMAT_ENV",
+    "PROFILES_FILE_ENV",
+    "PROFILE_ENV",
+    "SESSION_FILE_ENV",
     "SIMULATION_MODE_ENV",
     "STUDY_KEY_ARG",
+    "AuthMode",
     "Console",
+    "CredentialSource",
+    "Credentials",
+    "EnvironmentTier",
+    "ProfileRegistry",
+    "ProfileSpec",
+    "SessionState",
+    "SessionStateStore",
     "Status",
     "UniqueStoreAction",
     "add_high_contrast",
@@ -86,22 +125,29 @@ __all__ = [
     "add_record_data_filter_arg",
     "add_simulation_arg",
     "add_study_key_args",
+    "build_profile_sdk",
     "clear_line",
     "cli_execution_guard",
     "collect_list_items_with_remainder",
     "console",
+    "default_profiles_path",
+    "default_session_path",
     "display_list",
     "emit_json",
     "export_list_to_file",
     "fetching_status",
     "flush_stdout",
     "format_job_progress",
+    "infer_auth_mode",
+    "infer_environment_tier",
     "is_dumb_terminal",
     "is_interactive_terminal",
     "is_json_output_mode",
     "is_non_interactive",
     "is_tty",
     "load_offline_schema",
+    "load_profile_registry",
+    "load_session_state",
     "mask_cli_models",
     "mask_cli_records",
     "mask_odm_archive",
@@ -118,6 +164,7 @@ __all__ = [
     "resolve_endpoint_filter_attributes",
     "resolve_hybrid_study_and_key",
     "resolve_output_format",
+    "resolve_profile_config",
     "resolve_records_export_target",
     "resolve_study_key",
     "sanitize_cli_diagnostic_text",
@@ -152,10 +199,36 @@ _LAZY_ARGS_NAMES = frozenset(
         "prepare_list_query",
     }
 )
+_LAZY_PROFILE_NAMES = frozenset(
+    {
+        "AUTH_MODE_API_KEY",
+        "AUTH_MODE_OIDC",
+        "AUTH_MODE_SIM",
+        "DEFAULT_PROFILE_NAME",
+        "PROFILES_FILE_ENV",
+        "PROFILE_ENV",
+        "SESSION_FILE_ENV",
+        "AuthMode",
+        "EnvironmentTier",
+        "ProfileRegistry",
+        "ProfileSpec",
+        "SessionState",
+        "SessionStateStore",
+        "build_profile_sdk",
+        "default_profiles_path",
+        "default_session_path",
+        "infer_auth_mode",
+        "infer_environment_tier",
+        "load_profile_registry",
+        "load_session_state",
+        "resolve_profile_config",
+    }
+)
+_LAZY_CREDENTIAL_NAMES = frozenset({"CredentialSource", "Credentials"})
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily resolve interactive terminal, pagination, and PHI helpers from ``imednet.cli.utils``."""
+    """Lazily resolve interactive terminal, pagination, profile, and PHI helpers from ``imednet.cli.utils``."""
     if name == "is_interactive_terminal":
         from imednet.cli.utils import is_interactive_terminal
 
@@ -168,6 +241,14 @@ def __getattr__(name: str) -> Any:
         from imednet.cli.utils import args as _cli_args
 
         return getattr(_cli_args, name)
+    if name in _LAZY_PROFILE_NAMES:
+        from imednet.cli.utils import profiles as _cli_profiles
+
+        return getattr(_cli_profiles, name)
+    if name in _LAZY_CREDENTIAL_NAMES:
+        from imednet.auth import credentials as _auth_credentials
+
+        return getattr(_auth_credentials, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

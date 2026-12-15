@@ -29,7 +29,6 @@ from imednet.endpoints.jobs import JobsEndpoint
 from imednet.models.jobs import JobState, JobStatus
 from imednet.models.subjects import Subject
 from imednet.sdk import AsyncImednetSDK, ImednetSDK
-from imednet.spi.constants import DEFAULT_BASE_URL
 from imednet.spi.errors import NotFoundError
 from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
 from imednet_tui.app import (
@@ -201,9 +200,10 @@ async def test_app_subtitle_uses_sdk_config_base_url() -> None:
 
     sdk: Any = _StrictAsyncFacade()
     app = ImednetTuiApp(sdk)
-    async with app.run_test() as pilot:
+    async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
-        assert app.sub_title == "Env: https://strict-async.imednetapi.com"
+        assert "[PROD]" in app.sub_title
+        assert "strict-async.imednetapi.com" in app.sub_title
 
 
 def test_high_contrast_mode_detection(mock_sdk: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4188,19 +4188,19 @@ async def test_log_viewer_captures_imednet_and_tui_logs_redacts_secrets_and_rest
 @pytest.mark.asyncio
 async def test_app_env_subtitle_resolution_simulation_client_and_default_fallback() -> None:
     """Resolve Env subtitle from simulation_mode, client base_url, or DEFAULT_BASE_URL."""
-    # 1. Sync simulation SDK -> Env: Simulation
+    # 1. Sync simulation SDK -> [SIM] simulation | Sim
     with ImednetSDK(simulation_mode=True) as sim_sdk:
         sim_app = ImednetTuiApp(sim_sdk)
-        async with sim_app.run_test() as pilot:
+        async with sim_app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
-            assert sim_app.sub_title == "Env: Simulation"
+            assert sim_app.sub_title == "[SIM] | simulation | Sim"
 
-    # 2. Async simulation SDK -> Env: Simulation
+    # 2. Async simulation SDK -> [SIM] simulation | Sim
     async with AsyncImednetSDK(simulation_mode=True) as async_sim_sdk:
         async_sim_app = ImednetTuiApp(async_sim_sdk)
-        async with async_sim_app.run_test() as pilot:
+        async with async_sim_app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
-            assert async_sim_app.sub_title == "Env: Simulation"
+            assert async_sim_app.sub_title == "[SIM] | simulation | Sim"
 
     # 3. Client base_url when config.base_url is None (e.g. default ImednetSDK construction)
     class _ClientUrlFacade:
@@ -4220,9 +4220,10 @@ async def test_app_env_subtitle_resolution_simulation_client_and_default_fallbac
 
     client_sdk: Any = _ClientUrlFacade()
     client_app = ImednetTuiApp(client_sdk)
-    async with client_app.run_test() as pilot:
+    async with client_app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
-        assert client_app.sub_title == "Env: https://staging.imednetapi.com"
+        assert "[STAGING]" in client_app.sub_title
+        assert "staging.imednetapi.com" in client_app.sub_title
 
     # 4. Bare facade without config or client -> DEFAULT_BASE_URL (never None or Unknown)
     class _BareFacade:
@@ -4235,9 +4236,10 @@ async def test_app_env_subtitle_resolution_simulation_client_and_default_fallbac
 
     bare_sdk: Any = _BareFacade()
     bare_app = ImednetTuiApp(bare_sdk)
-    async with bare_app.run_test() as pilot:
+    async with bare_app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
-        assert bare_app.sub_title == f"Env: {DEFAULT_BASE_URL}"
+        assert "[PROD]" in bare_app.sub_title
+        assert "default" in bare_app.sub_title
         assert "None" not in bare_app.sub_title
         assert "Unknown" not in bare_app.sub_title
 
@@ -6985,7 +6987,7 @@ async def test_unmasked_phi_header_chrome_and_high_contrast() -> None:
             await pilot.pause()
             dashboard = masked_app.screen
             assert isinstance(dashboard, DashboardScreen)
-            assert masked_app.sub_title == "Env: Simulation"
+            assert masked_app.sub_title == "[SIM] | simulation | Sim"
             assert not masked_app.has_class("phi-unmasked")
             assert not dashboard.has_class("phi-unmasked")
             default_header_bg = dashboard.query_one(Header).styles.background
@@ -6996,7 +6998,7 @@ async def test_unmasked_phi_header_chrome_and_high_contrast() -> None:
             await pilot.pause()
             dashboard = unmasked_app.screen
             assert isinstance(dashboard, DashboardScreen)
-            assert unmasked_app.sub_title == "Env: Simulation | PHI UNMASKED"
+            assert unmasked_app.sub_title == "[SIM] | simulation | Sim | PHI UNMASKED"
             assert unmasked_app.has_class("phi-unmasked")
             assert dashboard.has_class("phi-unmasked")
             header = dashboard.query_one(Header)

@@ -1,0 +1,682 @@
+"""Opt-in named profile resolution and atomic user-local session state for CLI and TUI."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import stat
+import tempfile
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
+
+from imednet.auth.credentials import Credentials, CredentialSource
+from imednet.config import Config, load_config
+from imednet.constants import DEFAULT_BASE_URL
+from imednet.errors.validation import ConfigurationError
+from imednet.utils.url import validate_path_segment
+from imednet.utils.validators import parse_bool
+
+if TYPE_CHECKING:
+    from imednet.sdk import ImednetSDK
+
+__all__ = [
+    "AUTH_MODE_API_KEY",
+    "AUTH_MODE_OIDC",
+    "AUTH_MODE_SIM",
+    "DEFAULT_PROFILE_NAME",
+    "PROFILES_FILE_ENV",
+    "PROFILE_ENV",
+    "SESSION_FILE_ENV",
+    "AuthMode",
+    "EnvironmentTier",
+    "ProfileRegistry",
+    "ProfileSpec",
+    "SessionState",
+    "SessionStateStore",
+    "build_profile_sdk",
+    "default_profiles_path",
+    "default_session_path",
+    "infer_auth_mode",
+    "infer_environment_tier",
+    "load_profile_registry",
+    "load_session_state",
+    "resolve_profile_config",
+]
+
+EnvironmentTier = Literal["PROD", "UAT", "STAGING", "SIM"]
+AuthMode = Literal["OIDC", "API Key", "Sim"]
+
+AUTH_MODE_OIDC: AuthMode = "OIDC"
+AUTH_MODE_API_KEY: AuthMode = "API Key"
+AUTH_MODE_SIM: AuthMode = "Sim"
+
+DEFAULT_PROFILE_NAME = "default"
+PROFILE_ENV = "IMEDNET_PROFILE"
+PROFILES_FILE_ENV = "IMEDNET_PROFILES_FILE"
+SESSION_FILE_ENV = "IMEDNET_SESSION_FILE"
+
+_FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "security_key",
+        "securitykey",
+        "oidc_token",
+        "oidctoken",
+        "token",
+        "password",
+        "secret",
+        "client_secret",
+    }
+)
+
+
+def default_profiles_path() -> Path:
+    """Return the user-local path for opt-in named profile metadata."""
+    override = os.environ.get(PROFILES_FILE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "imednet" / "profiles.toml"
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_config).expanduser() if xdg_config else Path.home() / ".config"
+    return base / "imednet" / "profiles.toml"
+
+
+def default_session_path() -> Path:
+    """Return the user-local path for persisted CLI/TUI session state."""
+    override = os.environ.get(SESSION_FILE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_appdata:
+            return Path(local_appdata) / "imednet" / "session.json"
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    return base / "imednet" / "session.json"
+
+
+def infer_environment_tier(
+    base_url: str | None = None,
+    *,
+    simulation: bool = False,
+    explicit: str | None = None,
+) -> EnvironmentTier:
+    """Classify an endpoint into ``PROD``, ``UAT``, ``STAGING``, or ``SIM``."""
+    if simulation:
+        return "SIM"
+    if explicit and explicit.strip():
+        normalized = explicit.strip().lower()
+        if normalized in {"sim", "simulation", "offline"}:
+            return "SIM"
+        if normalized in {"uat", "validation", "val"}:
+            return "UAT"
+        if normalized in {"staging", "stage", "qa", "dev", "development", "sandbox", "test"}:
+            return "STAGING"
+        if normalized in {"prod", "production", "live"}:
+            return "PROD"
+        raise ConfigurationError(
+            f"Invalid profile environment tier {explicit!r}; "
+            "expected one of: PROD, UAT, STAGING, SIM"
+        )
+
+    candidate = (base_url or DEFAULT_BASE_URL).strip().lower()
+    parsed = urlparse(candidate if "://" in candidate else f"https://{candidate}")
+    host_and_path = f"{parsed.hostname or ''}{parsed.path}".lower()
+    if "uat" in host_and_path:
+        return "UAT"
+    if any(
+        marker in host_and_path
+        for marker in ("staging", "stage", "sandbox", ".qa.", "-qa", "qa.", "dev.", "-dev", "test")
+    ):
+        return "STAGING"
+    return "PROD"
+
+
+def infer_auth_mode(
+    *,
+    simulation: bool = False,
+    oidc_token: str | None = None,
+    api_key: str | None = None,
+    security_key: str | None = None,
+    explicit: str | None = None,
+) -> AuthMode:
+    """Resolve the display authentication mode (``OIDC``, ``API Key``, or ``Sim``)."""
+    if simulation:
+        return AUTH_MODE_SIM
+    if explicit and explicit.strip():
+        normalized = explicit.strip().lower().replace("-", "_").replace(" ", "_")
+        if normalized in {"sim", "simulation"}:
+            return AUTH_MODE_SIM
+        if normalized in {"oidc", "bearer", "token"}:
+            return AUTH_MODE_OIDC
+        if normalized in {"api_key", "apikey", "keys"}:
+            return AUTH_MODE_API_KEY
+        raise ConfigurationError(
+            f"Invalid profile auth_mode {explicit!r}; expected one of: oidc, api_key, sim"
+        )
+    if oidc_token and oidc_token.strip():
+        return AUTH_MODE_OIDC
+    if (api_key and api_key.strip()) or (security_key and security_key.strip()):
+        return AUTH_MODE_API_KEY
+    return AUTH_MODE_API_KEY
+
+
+@dataclass(frozen=True)
+class ProfileSpec:
+    """Named profile metadata; never stores plaintext credentials."""
+
+    name: str
+    base_url: str | None = None
+    environment: EnvironmentTier | None = None
+    auth_mode: AuthMode | None = None
+    default_study: str | None = None
+    simulation: bool = False
+    env_file: str | None = None
+    api_key_env: str | None = None
+    security_key_env: str | None = None
+    oidc_token_env: str | None = None
+
+    @property
+    def resolved_tier(self) -> EnvironmentTier:
+        """Return the effective environment tier for this profile."""
+        return infer_environment_tier(
+            self.base_url,
+            simulation=self.simulation,
+            explicit=self.environment,
+        )
+
+    @property
+    def resolved_auth_mode(self) -> AuthMode:
+        """Return the effective authentication mode label for this profile."""
+        if self.simulation:
+            return AUTH_MODE_SIM
+        if self.auth_mode is not None:
+            return self.auth_mode
+        if self.oidc_token_env:
+            return AUTH_MODE_OIDC
+        return AUTH_MODE_API_KEY
+
+
+@dataclass(frozen=True)
+class ProfileRegistry:
+    """Loaded collection of named profiles from an opt-in config file."""
+
+    profiles: dict[str, ProfileSpec] = field(default_factory=dict)
+    default_profile: str | None = None
+    source_path: Path | None = None
+
+    def get(self, name: str) -> ProfileSpec | None:
+        """Return the ``ProfileSpec`` matching *name*, or ``None`` if absent."""
+        return self.profiles.get(name.strip())
+
+    def names(self) -> tuple[str, ...]:
+        """Return configured profile names in deterministic order."""
+        return tuple(self.profiles.keys())
+
+
+def _optional_str(mapping: Mapping[str, Any], key: str, *, profile_name: str) -> str | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ConfigurationError(f"Profile {profile_name!r} field {key!r} must be a string")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
+    if not isinstance(entry, Mapping):
+        raise ConfigurationError(f"Profile {name!r} must be a TOML table")
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        raise ConfigurationError("Profile name must not be empty")
+
+    for raw_key in entry:
+        normalized_key = str(raw_key).strip().lower()
+        if normalized_key in _FORBIDDEN_SECRET_KEYS:
+            raise ConfigurationError(
+                f"Profile {cleaned_name!r} must not store plaintext secret {raw_key!r}; "
+                "use '*_env' variable references, 'env_file', or a CredentialSource instead."
+            )
+
+    raw_sim = entry.get("simulation", False)
+    if isinstance(raw_sim, bool):
+        simulation = raw_sim
+    elif isinstance(raw_sim, str):
+        simulation = parse_bool(raw_sim, strict=True)
+    else:
+        raise ConfigurationError(f"Profile {cleaned_name!r} field 'simulation' must be a boolean")
+
+    base_url = _optional_str(entry, "base_url", profile_name=cleaned_name)
+    raw_env = _optional_str(entry, "environment", profile_name=cleaned_name) or _optional_str(
+        entry, "tier", profile_name=cleaned_name
+    )
+    environment = (
+        infer_environment_tier(base_url, simulation=simulation, explicit=raw_env)
+        if raw_env is not None or simulation
+        else infer_environment_tier(base_url, simulation=False)
+    )
+
+    raw_auth = _optional_str(entry, "auth_mode", profile_name=cleaned_name)
+    auth_mode: AuthMode | None = (
+        infer_auth_mode(simulation=simulation, explicit=raw_auth)
+        if raw_auth is not None
+        else (AUTH_MODE_SIM if simulation else None)
+    )
+
+    default_study = _optional_str(entry, "default_study", profile_name=cleaned_name)
+    if default_study is not None:
+        validate_path_segment(default_study, name="default_study")
+
+    return ProfileSpec(
+        name=cleaned_name,
+        base_url=base_url,
+        environment=environment,
+        auth_mode=auth_mode,
+        default_study=default_study,
+        simulation=simulation,
+        env_file=_optional_str(entry, "env_file", profile_name=cleaned_name),
+        api_key_env=_optional_str(entry, "api_key_env", profile_name=cleaned_name),
+        security_key_env=_optional_str(entry, "security_key_env", profile_name=cleaned_name),
+        oidc_token_env=_optional_str(entry, "oidc_token_env", profile_name=cleaned_name),
+    )
+
+
+def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
+    """Load opt-in named profile metadata from *path* (or the default user config path).
+
+    Returns an empty :class:`ProfileRegistry` when the config file does not exist.
+    """
+    target = path if path is not None else default_profiles_path()
+    if not target.exists():
+        return ProfileRegistry(profiles={}, default_profile=None, source_path=target)
+
+    try:
+        raw_bytes = target.read_bytes()
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigurationError(
+            f"Failed to read profiles config at '{target}': {type(exc).__name__}"
+        ) from None
+
+    raw_profiles = parsed.get("profiles", {})
+    if not isinstance(raw_profiles, Mapping):
+        raise ConfigurationError("Profiles config '[profiles]' section must be a table")
+
+    profiles: dict[str, ProfileSpec] = {}
+    for prof_name, prof_entry in raw_profiles.items():
+        spec = _parse_profile_entry(str(prof_name), prof_entry)
+        profiles[spec.name] = spec
+
+    raw_default = parsed.get("default_profile")
+    default_profile: str | None = None
+    if raw_default is not None:
+        if not isinstance(raw_default, str) or not raw_default.strip():
+            raise ConfigurationError("Profiles config 'default_profile' must be a non-empty string")
+        default_profile = raw_default.strip()
+        if default_profile not in profiles:
+            raise ConfigurationError(
+                f"Default profile {default_profile!r} is not defined in '{target}'"
+            )
+
+    return ProfileRegistry(
+        profiles=profiles,
+        default_profile=default_profile,
+        source_path=target,
+    )
+
+
+def _read_dotenv_file(env_file: Path | None) -> dict[str, str]:
+    """Read key/value pairs from a ``.env`` file without mutating ``os.environ``."""
+    try:
+        from dotenv import dotenv_values
+    except Exception:
+        return {}
+    try:
+        raw = dotenv_values(env_file) if env_file is not None else dotenv_values()
+    except Exception:
+        return {}
+    return {
+        str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v
+    }
+
+
+def _lookup_env_value(
+    var_name: str,
+    *,
+    env_file_values: Mapping[str, str],
+    fallback_dotenv: Mapping[str, str],
+) -> str | None:
+    """Resolve an environment variable from ``os.environ``, profile ``env_file``, or ``.env``."""
+    direct = os.environ.get(var_name)
+    if direct is not None and direct.strip():
+        return direct.strip()
+    from_profile = env_file_values.get(var_name)
+    if from_profile is not None and from_profile.strip():
+        return from_profile.strip()
+    from_default = fallback_dotenv.get(var_name)
+    if from_default is not None and from_default.strip():
+        return from_default.strip()
+    return None
+
+
+def resolve_profile_config(
+    profile: ProfileSpec,
+    *,
+    credential_source: CredentialSource | None = None,
+    simulation_override: bool | None = None,
+) -> Config:
+    """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
+    effective_sim = (
+        bool(simulation_override) if simulation_override is not None else profile.simulation
+    )
+
+    if effective_sim:
+        return load_config(
+            base_url=profile.base_url,
+            simulation_mode=True,
+            credential_source=credential_source,
+        )
+
+    env_file_values: dict[str, str] = {}
+    if profile.env_file:
+        env_path = Path(profile.env_file).expanduser()
+        if not env_path.exists():
+            raise ConfigurationError(
+                f"Profile {profile.name!r} env_file does not exist: '{env_path}'"
+            )
+        env_file_values = _read_dotenv_file(env_path)
+
+    fallback_dotenv = _read_dotenv_file(None)
+
+    snapshot = Credentials()
+    if credential_source is not None:
+        raw_snap = credential_source.get_credentials()
+        if raw_snap is not None:
+            snapshot = raw_snap
+
+    api_key_var = profile.api_key_env or "IMEDNET_API_KEY"
+    security_key_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
+    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
+
+    api_key = snapshot.api_key or _lookup_env_value(
+        api_key_var,
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+    )
+    security_key = snapshot.security_key or _lookup_env_value(
+        security_key_var,
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+    )
+    oidc_token = snapshot.oidc_token or _lookup_env_value(
+        oidc_var,
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+    )
+    base_url = profile.base_url or _lookup_env_value(
+        "IMEDNET_BASE_URL",
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+    )
+
+    if profile.auth_mode == AUTH_MODE_OIDC:
+        api_key = None
+        security_key = None
+    elif profile.auth_mode == AUTH_MODE_API_KEY:
+        oidc_token = None
+
+    return load_config(
+        api_key=api_key,
+        security_key=security_key,
+        base_url=base_url,
+        oidc_token=oidc_token,
+        simulation_mode=False,
+    )
+
+
+def build_profile_sdk(
+    profile: ProfileSpec,
+    *,
+    credential_source: CredentialSource | None = None,
+    simulation_override: bool | None = None,
+) -> ImednetSDK:
+    """Construct a fresh :class:`ImednetSDK` bound to *profile* and fresh credentials."""
+    from imednet.sdk import ImednetSDK
+
+    config = resolve_profile_config(
+        profile,
+        credential_source=credential_source,
+        simulation_override=simulation_override,
+    )
+    return ImednetSDK(config=config)
+
+
+@dataclass
+class SessionState:
+    """Persisted non-PHI session context shared between CLI and TUI."""
+
+    active_profile: str | None = None
+    study_by_profile: dict[str, str] = field(default_factory=dict)
+    batches_by_profile: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+
+    def study_for(self, profile_name: str | None) -> str | None:
+        """Return the persisted ``study_key`` for *profile_name*, or ``None``."""
+        key = (profile_name or self.active_profile or DEFAULT_PROFILE_NAME).strip()
+        val = self.study_by_profile.get(key)
+        return val if isinstance(val, str) and val.strip() else None
+
+    def batches_for(self, profile_name: str | None, study_key: str | None) -> list[str]:
+        """Return persisted non-PHI batch IDs for ``(profile_name, study_key)``."""
+        if not study_key or not study_key.strip():
+            return []
+        prof_key = (profile_name or self.active_profile or DEFAULT_PROFILE_NAME).strip()
+        prof_batches = self.batches_by_profile.get(prof_key, {})
+        raw = prof_batches.get(study_key.strip(), [])
+        return list(raw)
+
+
+def _sanitize_profile_id(value: str | None) -> str:
+    cleaned = (value or DEFAULT_PROFILE_NAME).strip()
+    return cleaned or DEFAULT_PROFILE_NAME
+
+
+def _validate_safe_token(value: str, *, name: str) -> str | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        validate_path_segment(cleaned, name=name)
+    except Exception:
+        return None
+    return cleaned
+
+
+class SessionStateStore:
+    """Atomic, owner-only (``0600``) store for non-PHI CLI/TUI session continuity."""
+
+    SCHEMA_VERSION = 1
+
+    def __init__(self, path: Path | None = None) -> None:
+        """Initialize the session state store targeting *path* or the default state file."""
+        self.path = path if path is not None else default_session_path()
+
+    def load(self) -> SessionState:
+        """Load persisted session state, returning an empty state if absent or unreadable."""
+        if not self.path.exists():
+            return SessionState()
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return SessionState()
+        if not isinstance(payload, dict):
+            return SessionState()
+
+        raw_active = payload.get("active_profile")
+        active_profile = (
+            raw_active.strip() if isinstance(raw_active, str) and raw_active.strip() else None
+        )
+
+        study_by_profile: dict[str, str] = {}
+        raw_studies = payload.get("study_by_profile")
+        if isinstance(raw_studies, dict):
+            for prof, study in raw_studies.items():
+                if isinstance(prof, str) and isinstance(study, str):
+                    safe_study = _validate_safe_token(study, name="study_key")
+                    if prof.strip() and safe_study is not None:
+                        study_by_profile[prof.strip()] = safe_study
+
+        batches_by_profile: dict[str, dict[str, list[str]]] = {}
+        raw_batches = payload.get("batches_by_profile")
+        if isinstance(raw_batches, dict):
+            for prof, by_study in raw_batches.items():
+                if not isinstance(prof, str) or not prof.strip() or not isinstance(by_study, dict):
+                    continue
+                cleaned_studies: dict[str, list[str]] = {}
+                for study, batch_list in by_study.items():
+                    if not isinstance(study, str) or not isinstance(batch_list, list):
+                        continue
+                    safe_study = _validate_safe_token(study, name="study_key")
+                    if safe_study is None:
+                        continue
+                    safe_batches: list[str] = []
+                    for item in batch_list:
+                        if isinstance(item, str):
+                            safe_batch = _validate_safe_token(item, name="batch_id")
+                            if safe_batch is not None and safe_batch not in safe_batches:
+                                safe_batches.append(safe_batch)
+                    if safe_batches:
+                        cleaned_studies[safe_study] = safe_batches
+                if cleaned_studies:
+                    batches_by_profile[prof.strip()] = cleaned_studies
+
+        return SessionState(
+            active_profile=active_profile,
+            study_by_profile=study_by_profile,
+            batches_by_profile=batches_by_profile,
+        )
+
+    def save(self, state: SessionState) -> None:
+        """Atomically persist *state* with owner-only ``0600`` permissions."""
+        parent = self.path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(parent, stat.S_IRWXU)
+
+        sanitized_studies: dict[str, str] = {}
+        for prof, study in state.study_by_profile.items():
+            safe_study = _validate_safe_token(study, name="study_key")
+            if prof.strip() and safe_study is not None:
+                sanitized_studies[prof.strip()] = safe_study
+
+        sanitized_batches: dict[str, dict[str, list[str]]] = {}
+        for prof, by_study in state.batches_by_profile.items():
+            if not prof.strip():
+                continue
+            cleaned_studies: dict[str, list[str]] = {}
+            for study, batch_list in by_study.items():
+                safe_study = _validate_safe_token(study, name="study_key")
+                if safe_study is None:
+                    continue
+                safe_batches = [
+                    safe_b
+                    for b in batch_list
+                    if (safe_b := _validate_safe_token(b, name="batch_id")) is not None
+                ]
+                if safe_batches:
+                    cleaned_studies[safe_study] = list(dict.fromkeys(safe_batches))
+            if cleaned_studies:
+                sanitized_batches[prof.strip()] = cleaned_studies
+
+        payload: dict[str, Any] = {
+            "version": self.SCHEMA_VERSION,
+            "active_profile": state.active_profile.strip() if state.active_profile else None,
+            "study_by_profile": sanitized_studies,
+            "batches_by_profile": sanitized_batches,
+        }
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".session-",
+            suffix=".tmp",
+            dir=str(parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            if os.name != "nt":
+                os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.path)
+            if os.name != "nt":
+                os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def record_active_profile(self, profile_name: str) -> SessionState:
+        """Persist *profile_name* as the active profile."""
+        state = self.load()
+        state.active_profile = _sanitize_profile_id(profile_name)
+        self.save(state)
+        return state
+
+    def record_active_study(self, profile_name: str, study_key: str) -> SessionState:
+        """Persist *study_key* as the active study for *profile_name*."""
+        safe_study = _validate_safe_token(study_key, name="study_key")
+        state = self.load()
+        prof = _sanitize_profile_id(profile_name)
+        state.active_profile = prof
+        if safe_study is not None:
+            state.study_by_profile[prof] = safe_study
+        self.save(state)
+        return state
+
+    def record_batches(
+        self,
+        profile_name: str,
+        study_key: str,
+        batch_ids: list[str],
+    ) -> SessionState:
+        """Persist validated non-PHI *batch_ids* for ``(profile_name, study_key)``."""
+        safe_study = _validate_safe_token(study_key, name="study_key")
+        state = self.load()
+        prof = _sanitize_profile_id(profile_name)
+        if safe_study is not None:
+            safe_batches = [
+                safe_b
+                for b in batch_ids
+                if (safe_b := _validate_safe_token(b, name="batch_id")) is not None
+            ]
+            prof_map = state.batches_by_profile.setdefault(prof, {})
+            if safe_batches:
+                prof_map[safe_study] = list(dict.fromkeys(safe_batches))
+            else:
+                prof_map.pop(safe_study, None)
+        self.save(state)
+        return state
+
+    def resolve_study_key(self, profile_name: str | None = None) -> str | None:
+        """Return persisted ``study_key`` for *profile_name* (or active profile), if present."""
+        if not self.path.exists():
+            return None
+        state = self.load()
+        return state.study_for(profile_name)
+
+
+def load_session_state(path: Path | None = None) -> SessionState:
+    """Load persisted session state from *path* or the default user state path."""
+    return SessionStateStore(path).load()
