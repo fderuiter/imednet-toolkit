@@ -278,7 +278,35 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 elif snapshot.api_key and snapshot.security_key:
                     store_auth_mode = "api-key"
 
-    if env_simulation:
+    from imednet.profiles import PROFILE_ENV, load_config_registry
+
+    requested_profile = getattr(args, "profile", None) or os.getenv(PROFILE_ENV)
+    if isinstance(requested_profile, str):
+        requested_profile = requested_profile.strip() or None
+    else:
+        requested_profile = None
+
+    active_profile_name: str | None = None
+    profile_simulation = False
+    profile_auth_mode: str | None = None
+    try:
+        registry = load_config_registry()
+        if requested_profile is not None or registry.active_profile is not None:
+            active_profile_name, selected_profile = registry.resolve_profile(requested_profile)
+            if selected_profile is not None:
+                profile_simulation = bool(selected_profile.simulation_mode)
+                if selected_profile.oidc_token:
+                    profile_auth_mode = "oidc"
+                elif selected_profile.api_key and selected_profile.security_key:
+                    profile_auth_mode = "api-key"
+    except ConfigurationError:
+        active_profile_name = None
+
+    effective_simulation = (
+        env_simulation if os.getenv(SIMULATION_MODE_ENV) is not None else profile_simulation
+    )
+
+    if effective_simulation:
         active_source = "simulation"
         active_auth_mode = "simulation"
     elif has_env_oidc:
@@ -287,6 +315,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
     elif has_env_api and has_env_security:
         active_source = "environment"
         active_auth_mode = "api-key"
+    elif profile_auth_mode is not None:
+        active_source = "profile"
+        active_auth_mode = profile_auth_mode
     elif store_state == "configured" and store_auth_mode is not None:
         active_source = backend_name
         active_auth_mode = store_auth_mode
@@ -297,6 +328,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
     status_record: dict[str, Any] = {
         "active_source": active_source,
         "auth_mode": active_auth_mode,
+        "active_profile": active_profile_name,
         "backend": backend_name,
         "configured_backend": backend_arg or os.getenv(CREDENTIAL_BACKEND_ENV, "auto"),
         "store_state": store_state,
@@ -308,7 +340,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
         "env_api_key_set": has_env_api,
         "env_security_key_set": has_env_security,
         "env_oidc_token_set": has_env_oidc,
-        "simulation_mode": env_simulation,
+        "simulation_mode": effective_simulation,
     }
 
     if resolved_format == "json":
@@ -321,6 +353,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
         f"OS keyring available:     {'yes' if keyring_available else 'no'}",
         f"Encrypted vault ready:    {'yes' if vault_available else 'no'} ({effective_vault_path})",
     ]
+    if active_profile_name is not None:
+        lines.insert(1, f"Active profile:           {active_profile_name}")
     if vault_permissions is not None:
         lines.append(f"Vault permissions:        {vault_permissions}")
     write_stdout("\n".join(lines))

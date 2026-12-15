@@ -246,3 +246,79 @@ def test_config_recovery_hints_mention_auth_login() -> None:
     for kind in ("both", "api_key", "security_key"):
         hint = resolve_config_recovery_hint(kind)  # type: ignore[arg-type]
         assert "imednet auth login" in hint
+
+
+def test_auth_status_respects_toml_profile_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """imednet auth status reports config.toml profile credentials ahead of persistent vault."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "status_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    vault = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    vault.set_credentials(
+        Credentials(
+            api_key="vault-status-api",  # pragma: allowlist secret
+            security_key="vault-status-sec",  # pragma: allowlist secret
+        )
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat-creds",
+            api_key="profile-status-api",  # pragma: allowlist secret
+            security_key="profile-status-sec",  # pragma: allowlist secret
+        ),
+        activate=True,
+    )
+    res_profile = _run_cli(
+        [
+            "auth",
+            "status",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_profile.exit_code == 0, res_profile.stderr
+    assert "profile-status-api" not in res_profile.stdout
+    assert "vault-status-api" not in res_profile.stdout
+    item_profile = json.loads(res_profile.stdout)["items"][0]
+    assert item_profile["active_source"] == "profile"
+    assert item_profile["auth_mode"] == "api-key"
+    assert item_profile["active_profile"] == "uat-creds"
+
+    # Metadata-only profile falls back to persistent vault credentials
+    upsert_profile(
+        ProfileConfig(
+            name="uat-meta",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="STUDY_UAT",
+        ),
+        activate=True,
+    )
+    res_meta = _run_cli(
+        [
+            "auth",
+            "status",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_meta.exit_code == 0, res_meta.stderr
+    item_meta = json.loads(res_meta.stdout)["items"][0]
+    assert item_meta["active_source"] == "vault"
+    assert item_meta["auth_mode"] == "api-key"
+    assert item_meta["active_profile"] == "uat-meta"

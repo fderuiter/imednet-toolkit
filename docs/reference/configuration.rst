@@ -3,7 +3,8 @@ Configuration
 
 The SDK and CLI read settings from explicit arguments, caller credential sources,
 environment variables (including ``.env`` files loaded automatically by the CLI),
-and named profiles stored in ``~/.imednet/config.toml``.
+named profiles stored in ``~/.imednet/config.toml``, and persistent credential stores
+(OS keyring or encrypted local vault via ``imednet auth login``).
 
 Environment Variables
 ---------------------
@@ -182,7 +183,8 @@ Configuration precedence (highest to lowest):
 2. Caller-owned ``credential_source``.
 3. ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
 4. Selected TOML profile and active study in ``config.toml``.
-5. Built-in defaults.
+5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted local vault via ``imednet auth login``).
+6. Built-in defaults.
 
 
 Using a .env File

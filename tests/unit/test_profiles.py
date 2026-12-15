@@ -376,3 +376,76 @@ def test_airflow_hook_config_from_connection_overrides_local_profile(
     assert merged.profile == "uat"
     assert merged.default_study_key == "STUDY_1"
     assert merged.timeout == 20.0
+
+
+def test_toml_profile_and_persistent_credential_store_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Tier 4 TOML profiles override Tier 5 persistent stores and compose with metadata-only profiles."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    vault = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    vault.set_credentials(
+        Credentials(
+            api_key="vault-api-key",  # pragma: allowlist secret
+            security_key="vault-sec-key",  # pragma: allowlist secret
+        )
+    )
+
+    # Metadata-only profile composes with Tier 5 persistent vault credentials
+    upsert_profile(
+        ProfileConfig(
+            name="uat-meta",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="STUDY_UAT",
+        ),
+        activate=True,
+    )
+    cfg_composed = load_config()
+    assert cfg_composed.profile == "uat-meta"
+    assert cfg_composed.base_url == "https://edc.uat.imednetapi.com"
+    assert cfg_composed.default_study_key == "STUDY_UAT"
+    assert cfg_composed.api_key == "vault-api-key"  # pragma: allowlist secret
+    assert cfg_composed.security_key == "vault-sec-key"  # pragma: allowlist secret
+
+    # Profile with explicit credentials (Tier 4) overrides Tier 5 persistent vault
+    upsert_profile(
+        ProfileConfig(
+            name="uat-creds",
+            base_url="https://edc.uat.imednetapi.com",
+            api_key="profile-api-key",  # pragma: allowlist secret
+            security_key="profile-sec-key",  # pragma: allowlist secret
+            study_key="STUDY_UAT",
+        ),
+        activate=True,
+    )
+    cfg_profile = load_config()
+    assert cfg_profile.profile == "uat-creds"
+    assert cfg_profile.api_key == "profile-api-key"  # pragma: allowlist secret
+    assert cfg_profile.security_key == "profile-sec-key"  # pragma: allowlist secret
+
+    # Profile with OIDC token (Tier 4) does not pull API keys from Tier 5 vault
+    upsert_profile(
+        ProfileConfig(
+            name="uat-oidc",
+            oidc_token="profile-oidc-token",  # pragma: allowlist secret
+        ),
+        activate=True,
+    )
+    cfg_oidc = load_config()
+    assert cfg_oidc.profile == "uat-oidc"
+    assert cfg_oidc.oidc_token == "profile-oidc-token"  # pragma: allowlist secret
+    assert cfg_oidc.api_key is None
+    assert cfg_oidc.security_key is None
