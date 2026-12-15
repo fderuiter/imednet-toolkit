@@ -6,44 +6,17 @@ import ast
 from importlib.util import resolve_name
 from pathlib import Path
 
+import imednet
+
 PUBLIC_CORE = (
     "imednet.spi",
     "imednet.sdk",
     "imednet.config",
     "imednet.errors",
 )
-PUBLIC_SYMBOLS = {
-    "ImednetSDK",
-    "AsyncImednetSDK",
-    "Config",
-    "PluginLoadError",
-    "FilterConflictError",
-    "OrchestratorError",
-    "AsyncMultiStudyOrchestrator",
-    "AsyncStudyWorkerCallable",
-    "MultiStudyOrchestrator",
-    "OrchestratorResult",
-    "StudyWorkerCallable",
-    "PluginProtocol",
-    "AsyncSinksNamespaceProtocol",
-    "AsyncWorkflowsNamespaceProtocol",
-    "RecordsInput",
-    "SinksNamespaceProtocol",
-    "SyncWorkflowsNamespaceProtocol",
-    "WorkflowsNamespaceProtocol",
-    "BaseClient",
-    "DataFrameLike",
-    "DefaultRetryPolicy",
-    "FilterScalar",
-    "FilterValue",
-    "ImednetClient",
-    "ItemId",
-    "JsonDict",
-    "ResultResolutionPolicy",
-    "RetryPolicy",
-    "RetryState",
-    "load_config",
-}
+PUBLIC_SYMBOLS: frozenset[str] = frozenset(
+    name for name in imednet.__all__ if name != "__version__"
+)
 
 
 def within(name: str, prefix: str) -> bool:

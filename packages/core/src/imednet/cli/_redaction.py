@@ -74,13 +74,7 @@ def _collect_profile_secret_env_vars() -> set[str]:
 
         registry = load_profile_registry()
         for profile in registry.profiles.values():
-            for var_name in (
-                profile.api_key_env,
-                profile.security_key_env,
-                profile.oidc_token_env,
-            ):
-                if isinstance(var_name, str) and var_name.strip():
-                    env_vars.add(var_name.strip())
+            env_vars.update(profile.secret_env_vars)
     return env_vars
 
 
@@ -97,6 +91,10 @@ def _extract_config_secrets(cfg: Any) -> list[str]:
         if is_sim and val.strip() in _SIMULATION_PLACEHOLDER_SECRETS:
             continue
         secrets.append(val)
+    oidc_verification = getattr(cfg, "oidc_verification", None)
+    oidc_public_key = getattr(oidc_verification, "public_key", None)
+    if isinstance(oidc_public_key, str) and oidc_public_key.strip():
+        secrets.append(oidc_public_key)
     return secrets
 
 

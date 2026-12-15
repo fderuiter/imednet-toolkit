@@ -12,7 +12,7 @@ from typing import Any, TypeAlias, Union, cast
 from urllib.parse import quote_plus, urlsplit
 
 from imednet import AsyncImednetSDK, Config, ImednetSDK, load_config
-from imednet.config import merge_config_overrides
+from imednet.config import OIDCVerificationConfig, merge_config_overrides
 from imednet.spi.utils import (
     is_boolean_token,
     parse_bool,
@@ -38,6 +38,7 @@ _SENSITIVE_KEYS = {
     "auth_token",
     "authorization",
     "client_secret",
+    "oidc_public_key",
     "oidc_token",
     "passphrase",
     "password",
@@ -97,6 +98,28 @@ class ImednetHook(BaseHook):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @staticmethod
+    def _string_or_str_tuple(value: object) -> str | tuple[str, ...] | None:
+        """Return a stripped string, tuple of non-empty strings, or ``None``."""
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        if isinstance(value, (list, tuple)):
+            items = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+            return items or None
+        return None
+
+    @staticmethod
+    def _algorithms_or_none(value: object) -> tuple[str, ...] | None:
+        """Parse comma-separated or list-valued JWS algorithm names."""
+        if isinstance(value, str):
+            items = tuple(item.strip() for item in value.split(",") if item.strip())
+            return items or None
+        if isinstance(value, (list, tuple)):
+            items = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+            return items or None
+        return None
 
     @staticmethod
     def _parsed_extras(value: object) -> MutableMapping[str, object] | None:
@@ -617,6 +640,40 @@ class ImednetHook(BaseHook):
         result_resolution_policy = self._string_or_none(
             self._extra_field(extras_dict, "result_resolution_policy")
         )
+        oidc_issuer = self._string_or_none(self._extra_field(extras_dict, "oidc_issuer"))
+        oidc_audience = self._string_or_str_tuple(self._extra_field(extras_dict, "oidc_audience"))
+        oidc_jwks_url = self._string_or_none(self._extra_field(extras_dict, "oidc_jwks_url"))
+        raw_oidc_public_key = self._extra_field(extras_dict, "oidc_public_key")
+        oidc_public_key = (
+            raw_oidc_public_key
+            if isinstance(raw_oidc_public_key, str) and raw_oidc_public_key.strip()
+            else None
+        )
+        oidc_algorithms = self._algorithms_or_none(
+            self._extra_field(extras_dict, "oidc_algorithms")
+        )
+        oidc_leeway = self._float_or_none(self._extra_field(extras_dict, "oidc_leeway"))
+
+        oidc_verification: OIDCVerificationConfig | None = None
+        if any(
+            value is not None
+            for value in (
+                oidc_issuer,
+                oidc_audience,
+                oidc_jwks_url,
+                oidc_public_key,
+                oidc_algorithms,
+                oidc_leeway,
+            )
+        ):
+            oidc_verification = OIDCVerificationConfig(
+                issuer=oidc_issuer,
+                audience=oidc_audience,
+                jwks_url=oidc_jwks_url,
+                public_key=oidc_public_key,
+                algorithms=oidc_algorithms,
+                leeway=oidc_leeway if oidc_leeway is not None else 0.0,
+            )
 
         has_connection_values = any(
             value is not None
@@ -629,6 +686,7 @@ class ImednetHook(BaseHook):
                 strict_mode,
                 simulation_mode,
                 result_resolution_policy,
+                oidc_verification,
             )
         )
         if self.allow_env_fallback or (
@@ -643,6 +701,7 @@ class ImednetHook(BaseHook):
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
                 result_resolution_policy=result_resolution_policy,
+                oidc_verification=oidc_verification,
             )
 
         return merge_config_overrides(
@@ -655,6 +714,7 @@ class ImednetHook(BaseHook):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            oidc_verification=oidc_verification,
         )
 
     def _resolved_config(self) -> Config:
@@ -743,7 +803,12 @@ class ImednetHook(BaseHook):
         with contextlib.suppress(Exception):
             conn = await self._aget_airflow_connection(self.imednet_conn_id)
             config = self._config_from_connection(conn)
-            for secret in (config.api_key, config.security_key, config.oidc_token):
+            oidc_public_key = (
+                config.oidc_verification.public_key
+                if config.oidc_verification is not None
+                else None
+            )
+            for secret in (config.api_key, config.security_key, config.oidc_token, oidc_public_key):
                 if isinstance(secret, str) and secret:
                     message = message.replace(secret, "***")
         return message
@@ -775,7 +840,17 @@ class ImednetHook(BaseHook):
 
             message = str(redact_sensitive_payload(redact_uri(redact_sensitive_text(str(exc)))))
             if config is not None:
-                for secret in (config.api_key, config.security_key, config.oidc_token):
+                oidc_public_key = (
+                    config.oidc_verification.public_key
+                    if config.oidc_verification is not None
+                    else None
+                )
+                for secret in (
+                    config.api_key,
+                    config.security_key,
+                    config.oidc_token,
+                    oidc_public_key,
+                ):
                     if isinstance(secret, str) and secret:
                         message = message.replace(secret, "***")
             return False, message or exc.__class__.__name__

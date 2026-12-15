@@ -80,6 +80,62 @@ def get_provider_info() -> dict[str, Any]:
                             "format": "password",
                         },
                     },
+                    "oidc_issuer": {
+                        "label": "OIDC Issuer",
+                        "description": "Optional expected JWT issuer (iss) claim for OIDC verification.",
+                        "schema": {
+                            "type": ["string", "null"],
+                        },
+                    },
+                    "oidc_audience": {
+                        "label": "OIDC Audience",
+                        "description": (
+                            "Optional expected JWT audience (aud) claim for OIDC verification."
+                        ),
+                        "schema": {
+                            "type": ["string", "null"],
+                        },
+                    },
+                    "oidc_jwks_url": {
+                        "label": "OIDC JWKS URL",
+                        "description": (
+                            "Optional HTTPS JWKS endpoint URL used to fetch OIDC verification keys."
+                        ),
+                        "schema": {
+                            "type": ["string", "null"],
+                        },
+                    },
+                    "oidc_public_key": {
+                        "label": "OIDC Public Key / Secret",
+                        "description": (
+                            "Optional PEM/JWK public key or symmetric signing secret for OIDC "
+                            "token verification."
+                        ),
+                        "schema": {
+                            "type": ["string", "null"],
+                            "format": "password",
+                        },
+                    },
+                    "oidc_algorithms": {
+                        "label": "OIDC Algorithms",
+                        "description": (
+                            "Optional comma-separated list of allowed JWS signing algorithms "
+                            "(e.g. RS256,ES256)."
+                        ),
+                        "schema": {
+                            "type": ["string", "null"],
+                        },
+                    },
+                    "oidc_leeway": {
+                        "label": "OIDC Clock Leeway (seconds)",
+                        "description": (
+                            "Optional clock skew leeway in seconds for OIDC exp/nbf validation."
+                        ),
+                        "schema": {
+                            "type": ["number", "null"],
+                            "minimum": 0,
+                        },
+                    },
                     "timeout": {
                         "label": "Request Timeout (seconds)",
                         "description": "Optional HTTP request timeout in seconds.",

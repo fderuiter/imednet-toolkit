@@ -215,9 +215,16 @@ def test_provider_info_and_hook_metadata_contract():
         == ImednetHook.get_ui_field_behaviour()["placeholders"]
     )
     assert conn_type_meta["conn-fields"]["oidc_token"]["schema"]["format"] == "password"
+    assert conn_type_meta["conn-fields"]["oidc_public_key"]["schema"]["format"] == "password"
     assert set(conn_type_meta["conn-fields"]) == {
         "base_url",
         "oidc_token",
+        "oidc_issuer",
+        "oidc_audience",
+        "oidc_jwks_url",
+        "oidc_public_key",
+        "oidc_algorithms",
+        "oidc_leeway",
         "timeout",
         "strict_mode",
         "simulation_mode",

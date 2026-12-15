@@ -109,6 +109,16 @@ def test_provider_discovery_aliases_and_ui_metadata() -> None:
     widgets = pm.connection_form_widgets
     assert "extra__imednet__oidc_token" in widgets
     assert widgets["extra__imednet__oidc_token"].is_sensitive is True
+    assert "extra__imednet__oidc_public_key" in widgets
+    assert widgets["extra__imednet__oidc_public_key"].is_sensitive is True
+    for field_name in (
+        "extra__imednet__oidc_issuer",
+        "extra__imednet__oidc_audience",
+        "extra__imednet__oidc_jwks_url",
+        "extra__imednet__oidc_algorithms",
+        "extra__imednet__oidc_leeway",
+    ):
+        assert field_name in widgets
     assert "extra__imednet__base_url" in widgets
     assert "extra__imednet__timeout" in widgets
     assert pm.field_behaviours["imednet"]["hidden_fields"] == ["host", "schema", "port", "extra"]
@@ -1464,3 +1474,148 @@ def test_trigger_and_sensor_phi_scrubbing_timeout_and_lexical_id_guards() -> Non
                 await ImednetHook("denied_conn").get_async_conn()
 
     asyncio.run(_run_async_checks())
+
+
+def test_hook_oidc_verification_isolation_fallback_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ImednetHook isolates OIDC verification per connection and redacts oidc_public_key."""
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+    from imednet.auth.oidc import OIDCAuth
+
+    def _b64url(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    def _sign_hs256(claims: dict[str, Any], secret: str) -> str:
+        hdr = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        pay = _b64url(json.dumps(claims, separators=(",", ":")).encode())
+        sig = hmac.new(
+            secret.encode("utf-8"), f"{hdr}.{pay}".encode("ascii"), hashlib.sha256
+        ).digest()
+        return f"{hdr}.{pay}.{_b64url(sig)}"
+
+    now = int(time.time())
+    ambient_secret = "airflow-worker-prod-secret"  # pragma: allowlist secret
+    uat_secret = "airflow-conn-uat-secret"  # pragma: allowlist secret
+    staging_secret = "airflow-conn-staging-secret"  # pragma: allowlist secret
+
+    monkeypatch.setenv("IMEDNET_OIDC_ISSUER", "https://worker-prod.idp.example")
+    monkeypatch.setenv("IMEDNET_OIDC_AUDIENCE", "worker-prod-aud")
+    monkeypatch.setenv("IMEDNET_OIDC_PUBLIC_KEY", ambient_secret)
+    monkeypatch.setenv("IMEDNET_OIDC_ALGORITHMS", "HS256")
+    monkeypatch.setenv(
+        "IMEDNET_OIDC_TOKEN",
+        _sign_hs256(
+            {
+                "sub": "worker-prod",
+                "iss": "https://worker-prod.idp.example",
+                "aud": "worker-prod-aud",
+                "exp": now + 600,
+            },
+            ambient_secret,
+        ),
+    )
+
+    uat_token = _sign_hs256(
+        {"sub": "uat-dag", "iss": "https://uat.idp.example", "aud": "uat-aud", "exp": now + 600},
+        uat_secret,
+    )
+    staging_token = _sign_hs256(
+        {
+            "sub": "staging-dag",
+            "iss": "https://staging.idp.example",
+            "aud": "staging-aud",
+            "exp": now + 600,
+        },
+        staging_secret,
+    )
+
+    connections = {
+        "imednet_uat": SimpleNamespace(
+            login="",
+            password="",
+            extra_dejson={
+                "extra__imednet__base_url": "https://uat.imednet.example",
+                "extra__imednet__oidc_token": uat_token,
+                "extra__imednet__oidc_issuer": "https://uat.idp.example",
+                "extra__imednet__oidc_audience": "uat-aud",
+                "extra__imednet__oidc_public_key": uat_secret,
+                "extra__imednet__oidc_algorithms": "HS256",
+                "extra__imednet__oidc_leeway": "10",
+            },
+        ),
+        "imednet_staging": SimpleNamespace(
+            login="",
+            password="",
+            extra_dejson={
+                "extra__imednet__base_url": "https://staging.imednet.example",
+                "extra__imednet__oidc_token": staging_token,
+                "extra__imednet__oidc_issuer": "https://staging.idp.example",
+                "extra__imednet__oidc_public_key": staging_secret,
+                "extra__imednet__oidc_algorithms": ["HS256"],
+            },
+        ),
+        "imednet_default": SimpleNamespace(login="", password="", extra_dejson={}),
+    }
+
+    monkeypatch.setattr(
+        ImednetHook,
+        "_get_airflow_connection",
+        classmethod(lambda cls, cid: connections[cid]),
+    )
+
+    async def _aget(cls: type[ImednetHook], cid: str) -> Any:
+        return connections[cid]
+
+    monkeypatch.setattr(ImednetHook, "_aget_airflow_connection", classmethod(_aget))
+
+    # 1. Distinct connections authenticate independently with allow_env_fallback=False
+    uat_hook = ImednetHook("imednet_uat", allow_env_fallback=False)
+    staging_hook = ImednetHook("imednet_staging", allow_env_fallback=False)
+
+    with uat_hook.get_conn() as uat_sdk, staging_hook.get_conn() as staging_sdk:
+        assert isinstance(uat_sdk.auth, OIDCAuth)
+        assert isinstance(staging_sdk.auth, OIDCAuth)
+        assert uat_sdk.auth.get_headers() == {"Authorization": f"Bearer {uat_token}"}
+        assert uat_sdk.auth.get_user_id() == "uat-dag"
+        assert uat_sdk.auth.leeway == 10.0
+        # Staging connection has no audience extra and must NOT inherit ambient worker-prod-aud
+        assert staging_sdk.auth.audience is None
+        assert staging_sdk.auth.get_headers() == {"Authorization": f"Bearer {staging_token}"}
+        assert staging_sdk.auth.get_user_id() == "staging-dag"
+
+    # 2. Empty default connection falls back to ambient IMEDNET_OIDC_* env vars
+    default_hook = ImednetHook("imednet_default", allow_env_fallback=False)
+    with default_hook.get_conn() as default_sdk:
+        assert isinstance(default_sdk.auth, OIDCAuth)
+        assert default_sdk.auth.get_user_id() == "worker-prod"
+
+    # 3. Async get_async_conn isolation + redact_error_message masks oidc_public_key & oidc_token
+    async def _run_async() -> None:
+        async with (
+            await uat_hook.get_async_conn() as async_uat,
+            await staging_hook.get_async_conn() as async_staging,
+        ):
+            assert async_uat.auth.get_headers() == {"Authorization": f"Bearer {uat_token}"}
+            assert async_staging.auth.get_headers() == {"Authorization": f"Bearer {staging_token}"}
+
+        redacted = await uat_hook.redact_error_message(
+            f"Verification failed for token={uat_token} using key={uat_secret}"
+        )
+        assert uat_token not in redacted
+        assert uat_secret not in redacted
+        assert "***" in redacted
+
+    asyncio.run(_run_async())
+
+    # 4. _to_primitive masks oidc_public_key in nested payloads
+    primitive = ImednetHook._to_primitive(
+        {"oidc_public_key": uat_secret, "issuer": "https://uat.idp.example"}
+    )
+    assert primitive == {"oidc_public_key": "***", "issuer": "https://uat.idp.example"}

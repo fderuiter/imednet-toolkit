@@ -38,6 +38,8 @@ def _default_auth(
             config.oidc_token,
             api_key=config.api_key,
             security_key=config.security_key,
+            verification=config.oidc_verification,
+            allow_env_fallback=False,
         )
     if is_simulation:
         return ApiKeyAuth(

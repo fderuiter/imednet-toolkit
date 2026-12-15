@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from imednet.auth.credentials import Credentials, CredentialSource
-from imednet.config import Config, merge_config_overrides
+from imednet.config import Config, OIDCVerificationConfig, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.validation import ConfigurationError
 from imednet.utils.url import validate_path_segment
@@ -68,6 +68,8 @@ _FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset(
         "securitykey",
         "oidc_token",
         "oidctoken",
+        "oidc_public_key",
+        "oidcpublickey",
         "token",
         "password",
         "secret",
@@ -184,6 +186,11 @@ class ProfileSpec:
     api_key_env: str | None = None
     security_key_env: str | None = None
     oidc_token_env: str | None = None
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_algorithms: tuple[str, ...] | None = None
+    oidc_public_key_env: str | None = None
 
     @property
     def resolved_tier(self) -> EnvironmentTier:
@@ -204,6 +211,20 @@ class ProfileSpec:
         if self.oidc_token_env:
             return AUTH_MODE_OIDC
         return AUTH_MODE_API_KEY
+
+    @property
+    def secret_env_vars(self) -> tuple[str, ...]:
+        """Return configured custom secret environment variable names for redaction."""
+        return tuple(
+            cleaned
+            for var_name in (
+                self.api_key_env,
+                self.security_key_env,
+                self.oidc_token_env,
+                self.oidc_public_key_env,
+            )
+            if isinstance(var_name, str) and (cleaned := var_name.strip())
+        )
 
 
 @dataclass(frozen=True)
@@ -231,6 +252,26 @@ def _optional_str(mapping: Mapping[str, Any], key: str, *, profile_name: str) ->
         raise ConfigurationError(f"Profile {profile_name!r} field {key!r} must be a string")
     cleaned = raw.strip()
     return cleaned or None
+
+
+def _optional_algorithms(
+    mapping: Mapping[str, Any],
+    key: str,
+    *,
+    profile_name: str,
+) -> tuple[str, ...] | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parsed = tuple(item.strip() for item in raw.split(",") if item.strip())
+        return parsed or None
+    if isinstance(raw, (list, tuple)) and all(isinstance(item, str) for item in raw):
+        parsed = tuple(item.strip() for item in raw if item.strip())
+        return parsed or None
+    raise ConfigurationError(
+        f"Profile {profile_name!r} field {key!r} must be a string or list of strings"
+    )
 
 
 def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
@@ -288,6 +329,11 @@ def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
         api_key_env=_optional_str(entry, "api_key_env", profile_name=cleaned_name),
         security_key_env=_optional_str(entry, "security_key_env", profile_name=cleaned_name),
         oidc_token_env=_optional_str(entry, "oidc_token_env", profile_name=cleaned_name),
+        oidc_issuer=_optional_str(entry, "oidc_issuer", profile_name=cleaned_name),
+        oidc_audience=_optional_str(entry, "oidc_audience", profile_name=cleaned_name),
+        oidc_jwks_url=_optional_str(entry, "oidc_jwks_url", profile_name=cleaned_name),
+        oidc_algorithms=_optional_algorithms(entry, "oidc_algorithms", profile_name=cleaned_name),
+        oidc_public_key_env=_optional_str(entry, "oidc_public_key_env", profile_name=cleaned_name),
     )
 
 
@@ -313,13 +359,11 @@ def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
         raise ConfigurationError("Profiles config '[profiles]' section must be a table")
 
     profiles: dict[str, ProfileSpec] = {}
-    custom_secret_env_vars: list[str | None] = []
+    custom_secret_env_vars: list[str] = []
     for prof_name, prof_entry in raw_profiles.items():
         spec = _parse_profile_entry(str(prof_name), prof_entry)
         profiles[spec.name] = spec
-        custom_secret_env_vars.extend(
-            (spec.api_key_env, spec.security_key_env, spec.oidc_token_env)
-        )
+        custom_secret_env_vars.extend(spec.secret_env_vars)
 
     if custom_secret_env_vars:
         from imednet.cli._redaction import register_cli_secret_env_vars
@@ -386,6 +430,27 @@ def _lookup_env_value(
     return None
 
 
+def _lookup_profile_raw_value(
+    var_name: str,
+    *,
+    env_file_values: Mapping[str, str],
+    fallback_dotenv: Mapping[str, str],
+    allow_ambient_env: bool = False,
+) -> str | None:
+    """Resolve a profile-scoped value preserving multiline formatting (e.g. PEM keys)."""
+    from_profile = env_file_values.get(var_name)
+    if from_profile is not None and from_profile.strip():
+        return from_profile
+    if allow_ambient_env:
+        direct = os.environ.get(var_name)
+        if direct is not None and direct.strip():
+            return direct
+        from_default = fallback_dotenv.get(var_name)
+        if from_default is not None and from_default.strip():
+            return from_default
+    return None
+
+
 def resolve_profile_config(
     profile: ProfileSpec,
     *,
@@ -395,11 +460,7 @@ def resolve_profile_config(
     """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
     from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
 
-    register_cli_secret_env_vars(
-        profile.api_key_env,
-        profile.security_key_env,
-        profile.oidc_token_env,
-    )
+    register_cli_secret_env_vars(*profile.secret_env_vars)
 
     effective_sim = (
         bool(simulation_override) if simulation_override is not None else profile.simulation
@@ -462,13 +523,68 @@ def resolve_profile_config(
         fallback_dotenv=fallback_dotenv,
     )
 
+    oidc_issuer = (
+        profile.oidc_issuer or (env_file_values.get("IMEDNET_OIDC_ISSUER") or "").strip() or None
+    )
+    oidc_audience = (
+        profile.oidc_audience
+        or (env_file_values.get("IMEDNET_OIDC_AUDIENCE") or "").strip()
+        or None
+    )
+    oidc_jwks_url = (
+        profile.oidc_jwks_url
+        or (env_file_values.get("IMEDNET_OIDC_JWKS_URL") or "").strip()
+        or None
+    )
+    env_file_algos_raw = env_file_values.get("IMEDNET_OIDC_ALGORITHMS")
+    oidc_algorithms: tuple[str, ...] | None = profile.oidc_algorithms
+    if oidc_algorithms is None and env_file_algos_raw and env_file_algos_raw.strip():
+        parsed_algos = tuple(item.strip() for item in env_file_algos_raw.split(",") if item.strip())
+        oidc_algorithms = parsed_algos or None
+
+    if profile.oidc_public_key_env:
+        oidc_public_key = _lookup_profile_raw_value(
+            profile.oidc_public_key_env,
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+            allow_ambient_env=True,
+        )
+    else:
+        oidc_public_key = _lookup_profile_raw_value(
+            "IMEDNET_OIDC_PUBLIC_KEY",
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+            allow_ambient_env=False,
+        )
+
+    oidc_verification: OIDCVerificationConfig | None = None
+    if any(
+        value is not None
+        for value in (oidc_issuer, oidc_audience, oidc_jwks_url, oidc_public_key, oidc_algorithms)
+    ):
+        oidc_verification = OIDCVerificationConfig(
+            issuer=oidc_issuer,
+            audience=oidc_audience,
+            jwks_url=oidc_jwks_url,
+            public_key=oidc_public_key,
+            algorithms=oidc_algorithms,
+        )
+
     if profile.auth_mode == AUTH_MODE_OIDC:
         api_key = None
         security_key = None
     elif profile.auth_mode == AUTH_MODE_API_KEY:
         oidc_token = None
+        oidc_verification = None
 
-    set_active_profile_secrets(api_key, security_key, oidc_token)
+    set_active_profile_secrets(
+        api_key,
+        security_key,
+        oidc_token,
+        oidc_verification.public_key
+        if oidc_verification is not None and isinstance(oidc_verification.public_key, str)
+        else None,
+    )
 
     return merge_config_overrides(
         Config(),
@@ -476,6 +592,7 @@ def resolve_profile_config(
         security_key=security_key,
         base_url=base_url,
         oidc_token=oidc_token,
+        oidc_verification=oidc_verification,
         simulation_mode=False,
     )
 

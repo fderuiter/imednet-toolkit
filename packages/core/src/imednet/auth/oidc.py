@@ -1,5 +1,7 @@
 """OIDC authentication strategy."""
 
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
@@ -9,11 +11,14 @@ import math
 import os
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from imednet.auth.api_key import ApiKeyAuth
 from imednet.errors.api import UnauthorizedError
 from imednet.errors.validation import ConfigurationError
+
+if TYPE_CHECKING:
+    from imednet.config import OIDCVerificationConfig
 
 _CRYPTOGRAPHY_AVAILABLE: bool | None = None
 _CRYPTO_MODULES: SimpleNamespace | None = None
@@ -434,7 +439,7 @@ def _normalize_aud_claim(value: Any) -> list[str] | None:
     if isinstance(value, str):
         return [value] if value.strip() else None
     if (
-        isinstance(value, list)
+        isinstance(value, (list, tuple))
         and value
         and all(isinstance(item, str) and bool(item.strip()) for item in value)
     ):
@@ -452,10 +457,11 @@ class OIDCAuth:
         public_key: str | bytes | Any | None = None,
         jwks_url: str | None = None,
         jwks: dict[str, Any] | None = None,
-        audience: str | list[str] | None = None,
-        algorithms: list[str] | None = None,
+        audience: str | list[str] | tuple[str, ...] | None = None,
+        algorithms: list[str] | tuple[str, ...] | None = None,
         issuer: str | None = None,
         leeway: float = 0.0,
+        allow_env_fallback: bool = True,
     ) -> None:
         """Initialize the OIDC authentication strategy.
 
@@ -468,27 +474,45 @@ class OIDCAuth:
             algorithms: Optional list of allowed algorithms.
             issuer: Optional expected issuer.
             leeway: Clock skew leeway in seconds for time-based claims.
+            allow_env_fallback: Whether to fall back to ``IMEDNET_OIDC_*`` environment variables
+                when verification arguments are ``None``.
         """
         self.token = token
-        env_pub_key = os.getenv("IMEDNET_OIDC_PUBLIC_KEY")
-        self.public_key = public_key if public_key is not None else (env_pub_key or None)
-        env_jwks_url = os.getenv("IMEDNET_OIDC_JWKS_URL")
-        self.jwks_url = jwks_url if jwks_url is not None else (env_jwks_url or None)
-        self.jwks = jwks
-        env_audience = os.getenv("IMEDNET_OIDC_AUDIENCE")
-        self.audience = audience if audience is not None else (env_audience or None)
-        env_algos = os.getenv("IMEDNET_OIDC_ALGORITHMS")
-        self.algorithms = (
-            algorithms
-            if algorithms is not None
-            else (
-                [a.strip() for a in env_algos.split(",") if a.strip()]
-                if env_algos and env_algos.strip()
-                else None
-            )
+        normalized_audience: str | list[str] | None = (
+            list(audience) if isinstance(audience, tuple) else audience
         )
-        env_issuer = os.getenv("IMEDNET_OIDC_ISSUER")
-        self.issuer = issuer if issuer is not None else (env_issuer or None)
+        normalized_algorithms: list[str] | None = (
+            list(algorithms) if algorithms is not None else None
+        )
+        if allow_env_fallback:
+            env_pub_key = os.getenv("IMEDNET_OIDC_PUBLIC_KEY")
+            self.public_key = public_key if public_key is not None else (env_pub_key or None)
+            env_jwks_url = os.getenv("IMEDNET_OIDC_JWKS_URL")
+            self.jwks_url = jwks_url if jwks_url is not None else (env_jwks_url or None)
+            self.jwks = jwks
+            env_audience = os.getenv("IMEDNET_OIDC_AUDIENCE")
+            self.audience = (
+                normalized_audience if normalized_audience is not None else (env_audience or None)
+            )
+            env_algos = os.getenv("IMEDNET_OIDC_ALGORITHMS")
+            self.algorithms = (
+                normalized_algorithms
+                if normalized_algorithms is not None
+                else (
+                    [a.strip() for a in env_algos.split(",") if a.strip()]
+                    if env_algos and env_algos.strip()
+                    else None
+                )
+            )
+            env_issuer = os.getenv("IMEDNET_OIDC_ISSUER")
+            self.issuer = issuer if issuer is not None else (env_issuer or None)
+        else:
+            self.public_key = public_key
+            self.jwks_url = jwks_url
+            self.jwks = jwks
+            self.audience = normalized_audience
+            self.algorithms = normalized_algorithms
+            self.issuer = issuer
         self.leeway = leeway
 
         self._verification_configured = any(
@@ -999,8 +1023,28 @@ def build_oidc_auth(
     *,
     api_key: str | None = None,
     security_key: str | None = None,
+    verification: OIDCVerificationConfig | None = None,
+    allow_env_fallback: bool = True,
 ) -> OIDCAuth:
     """Create OIDCAuth composed with ApiKeyAuth when both API keys are configured."""
+    verification_kwargs: dict[str, Any] = {"allow_env_fallback": allow_env_fallback}
+    if verification is not None:
+        verification_kwargs.update(
+            {
+                "public_key": verification.public_key,
+                "jwks_url": verification.jwks_url,
+                "audience": (
+                    list(verification.audience)
+                    if isinstance(verification.audience, tuple)
+                    else verification.audience
+                ),
+                "algorithms": (
+                    list(verification.algorithms) if verification.algorithms is not None else None
+                ),
+                "issuer": verification.issuer,
+                "leeway": verification.leeway,
+            }
+        )
     if (
         isinstance(api_key, str)
         and api_key.strip()
@@ -1010,5 +1054,6 @@ def build_oidc_auth(
         return _ApiKeyOIDCAuth(
             oidc_token,
             api_key_auth=ApiKeyAuth(api_key, security_key),
+            **verification_kwargs,
         )
-    return OIDCAuth(oidc_token)
+    return OIDCAuth(oidc_token, **verification_kwargs)

@@ -13,7 +13,7 @@ if not any(isinstance(handler, logging.NullHandler) for handler in _pkg_logger.h
     _pkg_logger.addHandler(logging.NullHandler())
 
 if TYPE_CHECKING:
-    from .config import Config, ResultResolutionPolicy, load_config
+    from .config import Config, OIDCVerificationConfig, ResultResolutionPolicy, load_config
     from .core.base_client import BaseClient
     from .core.retry import DefaultRetryPolicy, RetryPolicy, RetryState
     from .errors import ApiError, ImednetError, NotFoundError, PluginLoadError
@@ -72,6 +72,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "JsonDict": ("imednet.utils.typing", "JsonDict"),
     "MultiStudyOrchestrator": ("imednet.orchestration", "MultiStudyOrchestrator"),
     "NotFoundError": ("imednet.errors", "NotFoundError"),
+    "OIDCVerificationConfig": ("imednet.config", "OIDCVerificationConfig"),
     "OrchestratorError": ("imednet.errors.orchestration", "OrchestratorError"),
     "OrchestratorResult": ("imednet.orchestration", "OrchestratorResult"),
     "PluginLoadError": ("imednet.errors", "PluginLoadError"),
@@ -132,6 +133,7 @@ __all__ = [
     "JsonDict",
     "MultiStudyOrchestrator",
     "NotFoundError",
+    "OIDCVerificationConfig",
     "OrchestratorError",
     "OrchestratorResult",
     "PluginLoadError",
