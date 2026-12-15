@@ -296,7 +296,7 @@ def test_secret_redaction_covers_encryption_signing_oidc_and_vault_keys(
         "IMEDNET_OIDC_PUBLIC_KEY=hmac-secret "
         "signing_key=sign-secret "
         "IMEDNET_VAULT_KEY=vault-key-secret "
-        "IMEDNET_VAULT_PASSPHRASE=vault-pass-secret"
+        "IMEDNET_VAULT_PASSPHRASE=vault-pass-secret"  # pragma: allowlist secret
     )
     redacted = redact_sensitive_payload(raw_text)
     for secret in (
