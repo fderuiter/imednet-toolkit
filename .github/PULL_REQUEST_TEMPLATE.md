@@ -28,20 +28,20 @@ Describe the tests added or updated. If tests were intentionally skipped, explai
 ## Quality Gate Checklist
 
 ### Formatting & linting
-- [ ] `hatch run ruff format --check .`
-- [ ] `hatch run ruff check .`
+- [ ] `hatch run lint:fmt`
+- [ ] `hatch run lint:ruff-check`
 - [ ] Strict duplicate-code gate passes locally (`hatch run lint:symilar-check` or `uvx hatch run quality:all`)
 
 ### Type checking (run for each affected package)
-- [ ] `hatch run mypy packages/core/src/imednet`
-- [ ] `hatch run mypy packages/plugins-workflows/src/imednet_workflows` _(if workflows changed)_
-- [ ] `hatch run mypy packages/providers-airflow/src/apache_airflow_providers_imednet` _(if Airflow changed)_
-- [ ] `hatch run mypy packages/plugins-sinks/src/imednet_sinks` _(if sinks changed)_
-- [ ] `hatch run mypy packages/plugins-tui/src/imednet_tui` _(if TUI changed)_
-- [ ] `hatch run mypy examples tests/typing/endpoint_contracts.py`
+- [ ] `hatch run lint:mypy-check packages/core/src/imednet`
+- [ ] `hatch run lint:mypy-check packages/plugins-workflows/src/imednet_workflows` _(if workflows changed)_
+- [ ] `hatch run lint:mypy-check packages/providers-airflow/src/apache_airflow_providers_imednet` _(if Airflow changed)_
+- [ ] `hatch run lint:mypy-check packages/plugins-sinks/src/imednet_sinks` _(if sinks changed)_
+- [ ] `hatch run lint:mypy-check packages/plugins-tui/src/imednet_tui` _(if TUI changed)_
+- [ ] `hatch run lint:mypy-check examples tests/typing/endpoint_contracts.py`
 
 ### Tests
-- [ ] `hatch run pytest -q --cov=imednet --cov=imednet_workflows --cov=apache_airflow_providers_imednet --cov=imednet_sinks --cov=imednet_tui --cov-fail-under=90`
+- [ ] `hatch run verify-tests`
 - [ ] All new and existing tests pass
 - [ ] Coverage remains >= 90%
 

@@ -23,6 +23,7 @@ stores occurs. Missing snapshots permit environment fallback; lookup failures fa
 closed with a generic error and no original message. Config, store, credentials and
 built-in auth reprs are redacted. Third-party sources/strategies own their own logging.
 
+*Superseded by ADR-0008 (`0008-pluggable-credential-store.md`):*
 No requirement demonstrates a need for OS keyring or encrypted persistence. Defer both
 rather than introducing key management, unlock UI and platform dependencies. Nothing
 writes credentials to disk. Python strings cannot guarantee memory zeroization.

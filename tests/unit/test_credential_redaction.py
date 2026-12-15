@@ -188,3 +188,118 @@ def test_is_sensitive_key_cache_hits_and_unhashable_fallback() -> None:
     # Unhashable inputs must fall back cleanly without TypeError
     for unhashable in (["api_key"], {"password": 1}, {"token"}):
         assert is_sensitive_key(unhashable) == _is_sensitive_key_uncached(unhashable)
+
+
+def test_redact_sensitive_payload_masks_encryption_signing_vault_and_oidc_keys() -> None:
+    """redact_sensitive_payload masks encryption, signing, vault, and OIDC public keys."""
+    from imednet.utils.secrets import redact_sensitive_payload
+
+    raw = (
+        "IMEDNET_CONFIG_ENCRYPTION_KEY=cfg-enc-secret "
+        "IMEDNET_ENCRYPTION_KEY=enc-secret "
+        "IMEDNET_OIDC_PUBLIC_KEY=hmac-oidc-secret "
+        "IMEDNET_VAULT_KEY=vault-unlock-secret "
+        "IMEDNET_VAULT_PASSPHRASE=vault-passphrase-secret "
+        "signing_key: sig-secret"
+    )
+    redacted = redact_sensitive_payload(raw)
+    for secret in (
+        "cfg-enc-secret",
+        "enc-secret",
+        "hmac-oidc-secret",
+        "vault-unlock-secret",
+        "vault-passphrase-secret",
+        "sig-secret",
+    ):
+        assert secret not in redacted
+    assert "***" in redacted
+
+    dict_redacted = redact_sensitive_payload(
+        {
+            "IMEDNET_CONFIG_ENCRYPTION_KEY": "cfg-enc-secret",
+            "IMEDNET_ENCRYPTION_KEY": "enc-secret",
+            "IMEDNET_OIDC_PUBLIC_KEY": "hmac-oidc-secret",
+            "IMEDNET_VAULT_KEY": "vault-unlock-secret",
+            "IMEDNET_VAULT_PASSPHRASE": "vault-passphrase-secret",
+            "signing_key": "sig-secret",
+        }
+    )
+    assert all(val == "***" for val in dict_redacted.values())
+
+
+def test_sanitize_cli_arg_error_masks_encryption_oidc_and_runtime_store_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_sanitize_cli_arg_error reuses _CLI_SECRET_ENV_VARS and scrubs _CLI_RUNTIME_SECRETS."""
+    from imednet.cli.decorators import cli_secret_context
+    from imednet.cli.utils.args import _sanitize_cli_arg_error
+
+    monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", "cfg-enc-val-999")
+    monkeypatch.setenv("IMEDNET_ENCRYPTION_KEY", "enc-val-888")
+    monkeypatch.setenv("IMEDNET_OIDC_PUBLIC_KEY", "oidc-hmac-777")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", "vault-unlock-666")
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", "vault-pass-333")
+
+    with cli_secret_context("store-resolved-api-555", "store-resolved-sec-444"):
+        msg = (
+            "Invalid filter containing cfg-enc-val-999 enc-val-888 "
+            "oidc-hmac-777 vault-unlock-666 vault-pass-333 "
+            "store-resolved-api-555 store-resolved-sec-444"
+        )
+        sanitized = _sanitize_cli_arg_error(msg)
+
+    for leaked in (
+        "cfg-enc-val-999",
+        "enc-val-888",
+        "oidc-hmac-777",
+        "vault-unlock-666",
+        "vault-pass-333",
+        "store-resolved-api-555",
+        "store-resolved-sec-444",
+    ):
+        assert leaked not in sanitized
+    assert "********" in sanitized
+
+
+def test_with_sdk_registers_store_resolved_credentials_in_cli_secret_context(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """with_sdk registers credentials loaded from a persistent CredentialStore in cli_secret_context."""
+    from pathlib import Path
+
+    from imednet.auth import Credentials, EncryptedFileCredentialStore
+    from imednet.cli.decorators import with_sdk
+    from imednet.errors import ApiError
+
+    vault_file = Path(str(tmp_path)) / "credentials.enc"
+    vault_passphrase = "runtime-redaction-vault-passphrase"  # pragma: allowlist secret
+    stored_api = "stored-runtime-api-12345"  # pragma: allowlist secret
+    stored_sec = "stored-runtime-sec-67890"  # pragma: allowlist secret
+    EncryptedFileCredentialStore(path=vault_file, passphrase=vault_passphrase).set_credentials(
+        Credentials(api_key=stored_api, security_key=stored_sec)
+    )
+
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_file))
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", vault_passphrase)
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    @with_sdk
+    def _failing_cmd(sdk: object) -> None:
+        raise ApiError(f"leaked {stored_api} and {stored_sec}", status_code=500)
+
+    import io
+    from contextlib import redirect_stderr
+
+    err_buf = io.StringIO()
+    with pytest.raises(SystemExit) as exc_info, redirect_stderr(err_buf):
+        _failing_cmd()
+    assert exc_info.value.code == 1
+    stderr_text = err_buf.getvalue()
+    assert stored_api not in stderr_text
+    assert stored_sec not in stderr_text
+    assert "********" in stderr_text

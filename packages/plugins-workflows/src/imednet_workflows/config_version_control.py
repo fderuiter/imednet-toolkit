@@ -12,10 +12,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,6 +24,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, cast
 from urllib.parse import urlparse
+
+from filelock import FileLock
 
 from imednet.spi.constants import DEFAULT_BASE_URL
 from imednet.spi.models import StudyConfiguration
@@ -36,7 +39,6 @@ from imednet.spi.utils import (
     get_security_key_context,
     get_study_context,
     sdk_governance_context,
-    set_security_key_context,
     sqlite_connection,
     validate_partition_key,
 )
@@ -144,22 +146,14 @@ def _sanitize_base_url_for_path(url: str) -> str:
 _SAFE_HOST_ENTRY_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
 _MAX_MULTI_ORIGIN_HOST_SCAN = 64
 
+_KEYRING_FILENAME = ".config_keyring"
+_KEYRING_LOCK_FILENAME = ".config_keyring.lock"
+_KEYRING_SCHEMA_VERSION = 1
+_KEYRING_LOCK_TIMEOUT_SECONDS = 30.0
 
-def _get_fernet_key(fallback_key: str | None = None) -> bytes:
-    """Retrieve and derive a valid 32-byte base64-encoded Fernet key."""
-    raw_key = (
-        os.environ.get("IMEDNET_CONFIG_ENCRYPTION_KEY")
-        or os.environ.get("IMEDNET_ENCRYPTION_KEY")
-        or os.environ.get("IMEDNET_SECURITY_KEY")
-        or fallback_key
-        or get_security_key_context()
-    )
-    if not raw_key:
-        raise ValueError(
-            "Encryption/decryption key is missing. Please set "
-            "IMEDNET_CONFIG_ENCRYPTION_KEY, IMEDNET_ENCRYPTION_KEY or IMEDNET_SECURITY_KEY."
-        )
 
+def _derive_fernet_key(raw_key: str) -> bytes:
+    """Derive a valid 32-byte URL-safe base64-encoded Fernet key from *raw_key*."""
     try:
         decoded = base64.urlsafe_b64decode(raw_key)
         if len(decoded) == 32:
@@ -171,29 +165,258 @@ def _get_fernet_key(fallback_key: str | None = None) -> bytes:
     return base64.urlsafe_b64encode(digest)
 
 
-def _encrypt_payload(payload: str, *, fallback_key: str | None = None) -> str:
-    """Encrypt payload string using AES-256 Fernet encryption."""
+def _deduplicate_keys(keys: Sequence[bytes]) -> tuple[bytes, ...]:
+    """Return unique Fernet key bytes preserving first-seen order."""
+    seen: set[bytes] = set()
+    ordered: list[bytes] = []
+    for key in keys:
+        if key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    return tuple(ordered)
+
+
+def _parse_legacy_encryption_keys(raw_value: str | None) -> list[str]:
+    """Parse optional comma- or newline-delimited legacy encryption keys."""
+    if not raw_value:
+        return []
+    return [part.strip() for part in re.split(r"[,\r\n]+", raw_value) if part.strip()]
+
+
+def _keyring_path_for_base_dir(base_dir: Path) -> Path:
+    """Return the dedicated local key-ring file path stored alongside *base_dir*."""
+    return base_dir / _KEYRING_FILENAME
+
+
+def _keyring_lock_path_for_base_dir(base_dir: Path) -> Path:
+    """Return the FileLock path synchronizing writes to the local key-ring file."""
+    return base_dir / _KEYRING_LOCK_FILENAME
+
+
+def _validate_keyring_permissions(keyring_path: Path) -> None:
+    """Fail closed on POSIX if the local key-ring file is not a regular 0600 file."""
+    try:
+        st = os.lstat(keyring_path)
+    except OSError as exc:
+        raise ValueError("Unable to inspect local key-ring file permissions.") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Local key-ring path must be a regular file.")
+
+    if os.name == "posix":
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & 0o077) != 0:
+            raise ValueError(
+                "Local key-ring file permissions are overly broad; expected owner-only (0600)."
+            )
+
+
+def _read_keyring_file(keyring_path: Path) -> tuple[bytes, ...]:
+    """Load and validate Fernet keys from *keyring_path*, or return ``()`` if absent."""
+    if not keyring_path.exists() and not keyring_path.is_symlink():
+        return ()
+
+    _validate_keyring_permissions(keyring_path)
+
+    try:
+        raw_text = keyring_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        raise ValueError("Local key-ring file is unreadable or corrupted.") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Local key-ring file format is invalid.")
+
+    raw_keys = parsed.get("keys")
+    if not isinstance(raw_keys, list) or not raw_keys:
+        raise ValueError("Local key-ring file contains no valid encryption keys.")
+
+    derived: list[bytes] = []
+    for entry in raw_keys:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("Local key-ring file contains an invalid key entry.")
+        derived.append(_derive_fernet_key(entry.strip()))
+    return _deduplicate_keys(derived)
+
+
+def _write_keyring_file_atomic(keyring_path: Path, keys: Sequence[bytes]) -> None:
+    """Atomically write *keys* to *keyring_path* with owner-only ``0600`` permissions."""
+    keyring_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "version": _KEYRING_SCHEMA_VERSION,
+            "keys": [key.decode("ascii") for key in keys],
+        },
+        indent=2,
+    ).encode("utf-8")
+    tmp_name = f".config_keyring.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    tmp_path = keyring_path.parent / tmp_name
+    fd: int | None = None
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_path, flags, 0o600)
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.write(fd, payload)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, keyring_path)
+        if os.name == "posix":
+            os.chmod(keyring_path, 0o600)
+    except Exception:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _ensure_keyring_provisioned(base_dir: Path) -> tuple[bytes, ...]:
+    """Load the local key-ring file, auto-provisioning it atomically under FileLock if absent."""
     from cryptography.fernet import Fernet
 
-    key = _get_fernet_key(fallback_key=fallback_key)
-    f = Fernet(key)
+    keyring_path = _keyring_path_for_base_dir(base_dir)
+    existing = _read_keyring_file(keyring_path)
+    if existing:
+        return existing
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = _keyring_lock_path_for_base_dir(base_dir)
+    with FileLock(str(lock_path), timeout=_KEYRING_LOCK_TIMEOUT_SECONDS):
+        existing = _read_keyring_file(keyring_path)
+        if existing:
+            return existing
+        new_key = Fernet.generate_key()
+        _write_keyring_file_atomic(keyring_path, (new_key,))
+        _bump_write_generation()
+        return (new_key,)
+
+
+def _rotate_keyring_file(base_dir: Path) -> tuple[Path, int]:
+    """Generate a new Fernet key and prepend it to the local key-ring file."""
+    from cryptography.fernet import Fernet
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    keyring_path = _keyring_path_for_base_dir(base_dir)
+    lock_path = _keyring_lock_path_for_base_dir(base_dir)
+    with FileLock(str(lock_path), timeout=_KEYRING_LOCK_TIMEOUT_SECONDS):
+        existing = _read_keyring_file(keyring_path)
+        new_key = Fernet.generate_key()
+        updated_keys = _deduplicate_keys((new_key, *existing))
+        _write_keyring_file_atomic(keyring_path, updated_keys)
+        _bump_write_generation()
+        return (keyring_path, len(updated_keys))
+
+
+def _get_explicit_encryption_env_key() -> bytes | None:
+    """Return explicit encryption override key from environment if configured."""
+    raw_config_key = os.environ.get("IMEDNET_CONFIG_ENCRYPTION_KEY")
+    if raw_config_key and raw_config_key.strip():
+        return _derive_fernet_key(raw_config_key)
+    raw_enc_key = os.environ.get("IMEDNET_ENCRYPTION_KEY")
+    if raw_enc_key and raw_enc_key.strip():
+        return _derive_fernet_key(raw_enc_key)
+    return None
+
+
+def _resolve_active_keys(base_dir: Path, *, auto_provision: bool) -> tuple[bytes, ...]:
+    """Resolve active encryption keys from explicit env vars or the dedicated local key-ring file."""
+    explicit_key = _get_explicit_encryption_env_key()
+    if explicit_key is not None:
+        return (explicit_key,)
+    if auto_provision:
+        return _ensure_keyring_provisioned(base_dir)
+    return _read_keyring_file(_keyring_path_for_base_dir(base_dir))
+
+
+def _resolve_legacy_fallback_keys(*, fallback_key: str | None = None) -> tuple[bytes, ...]:
+    """Resolve read-only legacy decryption fallback keys without affecting write encryption."""
+    raw_candidates: list[str] = []
+    env_sec_key = os.environ.get("IMEDNET_SECURITY_KEY")
+    if env_sec_key and env_sec_key.strip():
+        raw_candidates.append(env_sec_key)
+    if fallback_key and fallback_key.strip():
+        raw_candidates.append(fallback_key)
+    ctx_sec_key = get_security_key_context()
+    if ctx_sec_key and ctx_sec_key.strip():
+        raw_candidates.append(ctx_sec_key)
+    raw_candidates.extend(
+        _parse_legacy_encryption_keys(os.environ.get("IMEDNET_LEGACY_ENCRYPTION_KEYS"))
+    )
+    return _deduplicate_keys([_derive_fernet_key(candidate) for candidate in raw_candidates])
+
+
+def _resolve_decryption_keys(
+    base_dir: Path,
+    *,
+    fallback_key: str | None = None,
+) -> tuple[bytes, ...]:
+    """Resolve ordered decryption keys: active key ring followed by read-only legacy fallbacks."""
+    active_keys = _resolve_active_keys(base_dir, auto_provision=False)
+    legacy_keys = _resolve_legacy_fallback_keys(fallback_key=fallback_key)
+    all_keys = _deduplicate_keys((*active_keys, *legacy_keys))
+    if not all_keys:
+        raise ValueError(
+            "Encryption/decryption key is missing. Set IMEDNET_CONFIG_ENCRYPTION_KEY or "
+            "IMEDNET_ENCRYPTION_KEY, or ensure the local key-ring file is present."
+        )
+    return all_keys
+
+
+def _keyring_digest(keys: Sequence[bytes]) -> bytes:
+    """Compute a SHA-256 digest representing the ordered set of active/fallback decryption keys."""
+    hasher = hashlib.sha256()
+    for key in keys:
+        hasher.update(len(key).to_bytes(4, "big"))
+        hasher.update(key)
+    return hasher.digest()
+
+
+def _encrypt_payload(
+    payload: str,
+    *,
+    fallback_key: str | None = None,
+    base_dir: Path | None = None,
+) -> str:
+    """Encrypt payload string using AES-256 Fernet with the active key ring.
+
+    Write encryption is decoupled from volatile authentication credentials:
+    *fallback_key*, ``IMEDNET_SECURITY_KEY``, OIDC tokens, and ``api_key`` are
+    never used for encrypting new commits.
+    """
+    from cryptography.fernet import Fernet
+
+    del fallback_key  # Retained in signature for compatibility; never used for write encryption.
+    target_base_dir = base_dir if base_dir is not None else _get_raw_db_path().parent
+    active_keys = _resolve_active_keys(target_base_dir, auto_provision=True)
+    f = Fernet(active_keys[0])
     return f.encrypt(payload.encode("utf-8")).decode("utf-8")
 
 
-def _decrypt_payload(encrypted_payload: str, *, fallback_key: str | None = None) -> str:
-    """Decrypt Fernet encrypted payload or raise clear ValueError if key is incorrect or missing."""
-    from cryptography.fernet import Fernet, InvalidToken
+def _decrypt_payload(
+    encrypted_payload: str,
+    *,
+    fallback_key: str | None = None,
+    base_dir: Path | None = None,
+) -> str:
+    """Decrypt Fernet payload via MultiFernet across active keys and read-only legacy fallbacks."""
+    from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
+    target_base_dir = base_dir if base_dir is not None else _get_raw_db_path().parent
     try:
-        key = _get_fernet_key(fallback_key=fallback_key)
+        keys = _resolve_decryption_keys(target_base_dir, fallback_key=fallback_key)
     except Exception as exc:
         raise ValueError(
             "Configuration data integrity check failed: "
             f"Decryption key is incorrect or missing: {exc}"
         ) from exc
     try:
-        f = Fernet(key)
-        return f.decrypt(encrypted_payload.encode("utf-8")).decode("utf-8")
+        mf = MultiFernet([Fernet(key) for key in keys])
+        return mf.decrypt(encrypted_payload.encode("utf-8")).decode("utf-8")
     except (InvalidToken, Exception) as exc:
         raise ValueError(
             "Configuration data integrity check failed: "
@@ -504,6 +727,24 @@ class ConfigVersionStore:
         """Set the original base path for database files."""
         self._original_db_path = _expand_path_with_home(value)
 
+    @property
+    def keyring_path(self) -> Path:
+        """Return the dedicated local key-ring file path stored alongside the store base directory."""
+        return _keyring_path_for_base_dir(self._original_db_path.parent)
+
+    def rotate_encryption_key(self) -> int:
+        """Generate a new Fernet key and prepend it to the local key-ring file.
+
+        Existing keys are retained for read-only ``MultiFernet`` decryption so all
+        immutable historical commits remain readable without modifying SQLite rows.
+
+        Returns:
+            Total number of keys present in the local key-ring file after rotation.
+        """
+        with self._lock:
+            _path, key_count = _rotate_keyring_file(self._original_db_path.parent)
+        return key_count
+
     @staticmethod
     def _get_dynamic_db_path_no_create(
         base_db_path: Path,
@@ -655,15 +896,18 @@ class ConfigVersionStore:
         if not head_id:
             return None
 
+        resolved_raw_db_path = raw_db_path if raw_db_path is not None else _get_raw_db_path()
+        base_dir = resolved_raw_db_path.parent
         try:
-            fernet_key = _get_fernet_key()
+            decryption_keys = _resolve_decryption_keys(base_dir)
+            keyring_digest = _keyring_digest(decryption_keys)
         except Exception as exc:
             raise ValueError(
                 "Configuration data integrity check failed: "
                 f"Decryption key is incorrect or missing: {exc}"
             ) from exc
 
-        cfg_cache_key = (snap_key, study_key, head_id, fernet_key)
+        cfg_cache_key = (snap_key, study_key, head_id, keyring_digest)
         cached_cfg = _bounded_cache_get(_COMMITTED_CONFIG_CACHE, cfg_cache_key)
         if cached_cfg is not None:
             return cast(StudyConfiguration, cached_cfg).model_copy(deep=True)
@@ -695,7 +939,10 @@ class ConfigVersionStore:
                 ).fetchone()
         if row is None:
             return None
-        decrypted_data = _decrypt_payload(row["config_data"])
+        if raw_db_path is None or resolved_raw_db_path == _get_raw_db_path():
+            decrypted_data = _decrypt_payload(row["config_data"])
+        else:
+            decrypted_data = _decrypt_payload(row["config_data"], base_dir=base_dir)
         cls._verify_commit_signature_static(
             str(row["commit_id"]),
             decrypted_data,
@@ -1254,25 +1501,16 @@ class ConfigVersionStore:
         sdk_sec_key = extract_sdk_security_key(sdk)
         if sdk_sec_key is not None:
             self._sdk_security_key = sdk_sec_key
-            if (
-                not (
-                    os.environ.get("IMEDNET_CONFIG_ENCRYPTION_KEY")
-                    or os.environ.get("IMEDNET_ENCRYPTION_KEY")
-                    or os.environ.get("IMEDNET_SECURITY_KEY")
-                )
-                and get_security_key_context() is None
-            ):
-                set_security_key_context(sdk_sec_key)
 
         config_json = json.dumps(config.model_dump(mode="json", by_alias=True), sort_keys=True)
         content_hash = _sha256_of(config_json)
         timestamp = datetime.now(UTC).isoformat()
 
         with sdk_governance_context(sdk):
-            # Secure the payload using Fernet encryption before writing to SQLite
+            # Secure the payload using the active key ring before writing to SQLite
             encrypted_config_json = _encrypt_payload(
                 config_json,
-                fallback_key=self._sdk_security_key,
+                base_dir=self._original_db_path.parent,
             )
 
             with self._lock, self._connection() as conn:
@@ -1422,7 +1660,7 @@ class ConfigVersionStore:
         for row in rows:
             commit = dict(row)
             # Decrypt payload before verification
-            decrypted_data = _decrypt_payload(
+            decrypted_data = self._decrypt_store_payload(
                 commit["config_data"],
                 fallback_key=fallback_key,
             )
@@ -1513,7 +1751,7 @@ class ConfigVersionStore:
             raise KeyError(f"Commit {commit_id!r} not found for study {study_key!r}.")
         fallback_key = getattr(self, "_sdk_security_key", None)
         # Decrypt payload before validation
-        decrypted_data = _decrypt_payload(
+        decrypted_data = self._decrypt_store_payload(
             row["config_data"],
             fallback_key=fallback_key,
         )
@@ -1529,6 +1767,18 @@ class ConfigVersionStore:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _decrypt_store_payload(
+        self,
+        encrypted_payload: str,
+        *,
+        fallback_key: str | None = None,
+    ) -> str:
+        """Decrypt a stored payload using this store's base directory for local key-ring lookup."""
+        base_dir = self._original_db_path.parent
+        if base_dir == _get_raw_db_path().parent:
+            return _decrypt_payload(encrypted_payload, fallback_key=fallback_key)
+        return _decrypt_payload(encrypted_payload, fallback_key=fallback_key, base_dir=base_dir)
 
     def _fetch_config_data(self, commit_id: str) -> dict[str, Any]:
         """Retrieve the raw configuration JSON for a specific commit."""
@@ -1550,7 +1800,7 @@ class ConfigVersionStore:
             raise KeyError(f"Commit {commit_id!r} not found.")
         fallback_key = getattr(self, "_sdk_security_key", None)
         # Decrypt payload first
-        decrypted_data = _decrypt_payload(
+        decrypted_data = self._decrypt_store_payload(
             row["config_data"],
             fallback_key=fallback_key,
         )

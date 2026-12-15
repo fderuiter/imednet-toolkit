@@ -707,32 +707,31 @@ def test_dynamic_sqlite_selection_per_study_context(tmp_path: Path) -> None:
         reset_study_context(t1)
 
 
-def test_decryption_incorrect_or_missing_key_raises(tmp_path: Path, mock_sdk: MockSDK) -> None:
-    """Verify that configuration reads fail if the decryption key is incorrect or missing."""
-    import os
+def test_decryption_incorrect_or_missing_key_raises(
+    tmp_path: Path, mock_sdk: MockSDK, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify that configuration reads fail if the explicit encryption key is wrong or the key ring is missing."""
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_LEGACY_ENCRYPTION_KEYS", raising=False)
 
-    import pytest
-
-    os.environ["IMEDNET_SECURITY_KEY"] = "secret1"
     store = ConfigVersionStore(db_path=tmp_path / "versions.sqlite3")
     config = _make_config()
     commit_id = store.commit_config("STUDY-01", config, desc="env1 commit", sdk=mock_sdk)
 
-    os.environ["IMEDNET_SECURITY_KEY"] = "wrong_secret"
+    # Setting an explicit wrong override key fails closed
+    monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", "wrong_secret")  # pragma: allowlist secret
     with pytest.raises(ValueError, match="Decryption failed|integrity check failed"):
         store.get_history("STUDY-01")
 
-    if "IMEDNET_SECURITY_KEY" in os.environ:
-        del os.environ["IMEDNET_SECURITY_KEY"]
-    if "IMEDNET_ENCRYPTION_KEY" in os.environ:
-        del os.environ["IMEDNET_ENCRYPTION_KEY"]
-
+    # Removing both explicit env overrides and the local key-ring file fails closed
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    store.keyring_path.unlink()
     with pytest.raises(
         ValueError, match="key is missing|incorrect or missing|integrity check failed"
     ):
         store.rollback_config("STUDY-01", commit_id)
-
-    os.environ["IMEDNET_SECURITY_KEY"] = "test_sec_key"
 
 
 @pytest.mark.parametrize(
@@ -870,7 +869,9 @@ def test_legacy_sqlite_schema_automatic_migration_and_rollback(
     monkeypatch.setenv(
         "IMEDNET_SECURITY_KEY", "legacy_migration_test_key"
     )  # pragma: allowlist secret
-    from imednet_workflows.config_version_control import _encrypt_payload
+    from cryptography.fernet import Fernet
+
+    from imednet_workflows.config_version_control import _derive_fernet_key
 
     # First resolve the dynamic path that ConfigVersionStore will use
     probe = ConfigVersionStore(db_path=tmp_path / "legacy.sqlite3")
@@ -880,7 +881,12 @@ def test_legacy_sqlite_schema_automatic_migration_and_rollback(
     v1 = _make_config(study_key="STUDY-01", version="1.0.0")
     v1_json = json.dumps(v1.model_dump(mode="json", by_alias=True), sort_keys=True)
     legacy_id_v1 = _sha256_of(v1_json)
-    encrypted_v1 = _encrypt_payload(v1_json)
+    # Simulate a pre-existing legacy row encrypted under IMEDNET_SECURITY_KEY before local key-ring adoption
+    encrypted_v1 = (
+        Fernet(_derive_fernet_key("legacy_migration_test_key"))
+        .encrypt(v1_json.encode("utf-8"))
+        .decode("utf-8")
+    )
 
     # Create pre-existing 7-column schema without parent_commit_id, content_hash, or config_heads
     with sqlite3.connect(actual_db_path) as conn:
@@ -980,6 +986,7 @@ def test_resolve_committed_config_fast_path_and_mock_fallback(
     import shutil
 
     shutil.copy2(store.db_path, empty_base_db)
+    shutil.copy2(store.keyring_path, empty_base_db.parent / store.keyring_path.name)
     flat_resolved = ConfigVersionStore.resolve_committed_config("STUDY-01")
     assert flat_resolved is not None
     assert flat_resolved.phi_fields == ["custom_mrn"]
@@ -1157,13 +1164,17 @@ def test_legacy_study_partitioned_sqlite_fallback_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify legacy <host>/<study_key>/config_versions.sqlite3 resolves and bad keys fail closed."""
+    from cryptography.fernet import Fernet
+
     from imednet.core.context import reset_base_url_context, set_base_url_context
     from imednet.errors import PathTraversalValidationError
     from imednet.integrations.enrichment import CentralizedMapper, resolve_study_configuration
-    from imednet_workflows.config_version_control import _encrypt_payload, _sha256_of
+    from imednet_workflows.config_version_control import _derive_fernet_key, _sha256_of
 
     base_db = tmp_path / "config_versions.sqlite3"
     monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(base_db))
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
     monkeypatch.setenv("IMEDNET_SECURITY_KEY", "legacy-secret-key")  # pragma: allowlist secret
 
     b_tok = set_base_url_context("https://edc.prod.imednetapi.com")
@@ -1173,7 +1184,12 @@ def test_legacy_study_partitioned_sqlite_fallback_and_fail_closed(
         cfg = StudyConfiguration(study_key="STUDY-LEG", phi_fields=["LEGACY_MRN"])
         cfg_json = json.dumps(cfg.model_dump(mode="json", by_alias=True), sort_keys=True)
         commit_hash = _sha256_of(cfg_json)
-        enc_payload = _encrypt_payload(cfg_json)
+        # Encrypt with legacy IMEDNET_SECURITY_KEY directly to simulate a pre-keyring legacy ledger
+        enc_payload = (
+            Fernet(_derive_fernet_key("legacy-secret-key"))
+            .encrypt(cfg_json.encode("utf-8"))
+            .decode("utf-8")
+        )
 
         with sqlite3.connect(legacy_file) as conn:
             conn.execute(
@@ -1333,15 +1349,26 @@ def test_committed_config_cache_deep_copy_invalidation_and_bounds(
     assert third.phi_fields == ["beta_mrn"]
     assert decrypt_calls == 2
 
-    # Key rotation or removal fails closed immediately without serving prior cached config
-    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "cache-key-rotated")  # pragma: allowlist secret
+    # Explicit encryption key override with a wrong key fails closed immediately without serving prior cached config
+    monkeypatch.setenv(
+        "IMEDNET_CONFIG_ENCRYPTION_KEY", "cache-key-wrong-override"
+    )  # pragma: allowlist secret
     assert resolve_study_configuration("STUDY-CACHE") is None
-    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
-    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
-    assert resolve_study_configuration("STUDY-CACHE") is None
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+
+    # Rotating the local key ring keeps cached/resolved configs readable with the updated keyring digest
+    assert store.rotate_encryption_key() == 2
+    after_rotate = ConfigVersionStore.resolve_committed_config("STUDY-CACHE")
+    assert after_rotate is not None
+    assert after_rotate.phi_fields == ["beta_mrn"]
+    assert decrypt_calls == 4
+    # Subsequent lookup hits cache under the new keyring digest
+    after_rotate_cached = ConfigVersionStore.resolve_committed_config("STUDY-CACHE")
+    assert after_rotate_cached is not None
+    assert after_rotate_cached.phi_fields == ["beta_mrn"]
+    assert decrypt_calls == 4
 
     # Mocked get_head still instantiates ConfigVersionStore fallback
-    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "cache-key-alpha")  # pragma: allowlist secret
     head_id = store.get_head("STUDY-CACHE")
     with patch.object(ConfigVersionStore, "get_head", return_value=head_id) as mock_get_head:
         via_mock_head = ConfigVersionStore.resolve_committed_config("STUDY-CACHE")
@@ -1492,7 +1519,7 @@ def test_multi_origin_sdk_instantiation_preserves_pinned_store_and_default_origi
             simulation_mode=True,
         )
         assert get_base_url_context() is None
-        assert get_security_key_context() == "prod-sec-key"
+        assert get_security_key_context() is None
 
         # Even inside `with trn_sdk:`, prod_store stays pinned to prod origin and prod key
         with trn_sdk:
@@ -1717,21 +1744,25 @@ def test_oidc_credential_source_commits_reads_and_masks_without_env_keys(
             assert resolved_opaque is not None
             assert resolved_opaque.phi_fields == ["OIDC_CUSTOM_SSN"]
 
-        # Unauthenticated/unpinned fresh store without key or wrong key fails closed on decrypt & resolve
+        # Fresh store without OIDC token still reads commits via the local key-ring file
         reset_security_key_context(sec_tok)
         sec_tok = set_security_key_context(None)
         fresh_unkeyed_store = ConfigVersionStore(db_path=opaque_db)
-        with pytest.raises(ValueError, match="key is missing|Decryption failed"):
-            fresh_unkeyed_store.get_history("STUDY")
-        assert resolve_study_configuration("STUDY") is None
+        assert len(fresh_unkeyed_store.get_history("STUDY")) == 1
+        resolved_after_token_clear = resolve_study_configuration("STUDY")
+        assert resolved_after_token_clear is not None
+        assert resolved_after_token_clear.phi_fields == ["OIDC_CUSTOM_SSN"]
 
-        wrong_tok = set_security_key_context("wrong-oidc-token")
+        # Overriding with a wrong explicit IMEDNET_CONFIG_ENCRYPTION_KEY fails closed
+        monkeypatch.setenv(
+            "IMEDNET_CONFIG_ENCRYPTION_KEY", "wrong-override-key"
+        )  # pragma: allowlist secret
         try:
             with pytest.raises(ValueError, match="Decryption failed|integrity check failed"):
                 fresh_unkeyed_store.get_history("STUDY")
             assert resolve_study_configuration("STUDY") is None
         finally:
-            reset_security_key_context(wrong_tok)
+            monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
 
         # 3. Unverified/forged 3-part JWT via MemoryCredentialStore must still fail closed with PermissionError
         forged_hdr = (
@@ -1851,3 +1882,403 @@ def test_resolve_committed_study_keys_and_mapper_topology_invalidation(
     # Mocking get_history disables pre-indexing so mock-based tests fall back cleanly
     with patch.object(ConfigVersionStore, "get_history", return_value=[]):
         assert ConfigVersionStore.resolve_committed_study_keys() is None
+
+
+# ---------------------------------------------------------------------------
+# Dedicated local key-ring, MultiFernet rotation, legacy fallback, and CLI
+# ---------------------------------------------------------------------------
+
+
+def test_local_keyring_auto_provisions_0600_and_decouples_from_auth_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First commit auto-provisions a 0600 key-ring file and stays readable across credential rotations."""
+    import os
+    import stat
+
+    from cryptography.fernet import Fernet
+
+    from imednet.core.context import reset_security_key_context, set_security_key_context
+    from imednet_workflows.config_version_control import _derive_fernet_key
+
+    db_path = tmp_path / "keyring_decoupled" / "config_versions.sqlite3"
+    monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(db_path))
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_LEGACY_ENCRYPTION_KEYS", raising=False)
+    monkeypatch.setenv(
+        "IMEDNET_SECURITY_KEY", "initial-volatile-sec-key"
+    )  # pragma: allowlist secret
+
+    store = ConfigVersionStore(db_path=db_path)
+    assert not store.keyring_path.exists()
+
+    sdk_v1 = MockSDK(MockAuth(user_id="alice", api_key="api-key-v1"))
+    sdk_v1.security_key = "volatile-sdk-sec-key-v1"  # type: ignore[attr-defined]  # pragma: allowlist secret
+
+    cfg_v1 = _make_config(study_key="STUDY-ROT", version="1.0.0")
+    cid_v1 = store.commit_config("STUDY-ROT", cfg_v1, desc="v1 under keyring", sdk=sdk_v1)
+
+    assert store.keyring_path.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(store.keyring_path).st_mode) == 0o600
+
+    # Verify ciphertext was NOT encrypted with IMEDNET_SECURITY_KEY or sdk security_key
+    with sqlite3.connect(store.db_path) as conn:
+        raw_ct = str(
+            conn.execute(
+                "SELECT config_data FROM config_commits WHERE commit_id = ?",
+                (cid_v1,),
+            ).fetchone()[0]
+        )
+    for volatile_secret in ("initial-volatile-sec-key", "volatile-sdk-sec-key-v1", "api-key-v1"):
+        with pytest.raises(Exception):
+            Fernet(_derive_fernet_key(volatile_secret)).decrypt(raw_ct.encode("utf-8"))
+
+    # Rotate IMEDNET_SECURITY_KEY, rotate SDK security_key, and change security_key_context
+    monkeypatch.setenv(
+        "IMEDNET_SECURITY_KEY", "rotated-volatile-sec-key"
+    )  # pragma: allowlist secret
+    sdk_v2 = MockSDK(MockAuth(user_id="alice", api_key="api-key-v2"))
+    sdk_v2.security_key = "volatile-sdk-sec-key-v2"  # type: ignore[attr-defined]  # pragma: allowlist secret
+
+    cfg_v2 = _make_config(study_key="STUDY-ROT", version="2.0.0", extra_mapping=True)
+    cid_v2 = store.commit_config("STUDY-ROT", cfg_v2, desc="v2 after cred rotation", sdk=sdk_v2)
+
+    tok = set_security_key_context("ephemeral-oidc-bearer-token-refreshed")
+    try:
+        fresh_store = ConfigVersionStore(db_path=db_path)
+        history = fresh_store.get_history("STUDY-ROT")
+        assert [row["commit_id"] for row in history] == [cid_v1, cid_v2]
+
+        diff = fresh_store.diff_configs(cid_v1, cid_v2)
+        assert diff["changed"]["version"] == {"before": "1.0.0", "after": "2.0.0"}
+
+        restored_v1 = fresh_store.rollback_config("STUDY-ROT", cid_v1)
+        assert restored_v1.version == "1.0.0"
+
+        resolved = ConfigVersionStore.resolve_committed_config("STUDY-ROT")
+        assert resolved is not None
+        assert resolved.version == "2.0.0"
+    finally:
+        reset_security_key_context(tok)
+
+
+def test_multifernet_key_rotation_switches_primary_key_and_preserves_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_sdk: MockSDK,
+) -> None:
+    """rotate_encryption_key() prepends a new primary key while keeping all historical commits readable."""
+    from cryptography.fernet import Fernet, InvalidToken
+
+    db_path = tmp_path / "rotation_test" / "config_versions.sqlite3"
+    monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(db_path))
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    store = ConfigVersionStore(db_path=db_path)
+    cid_1 = store.commit_config(
+        "STUDY-KEYROT",
+        _make_config(study_key="STUDY-KEYROT", version="1.0.0"),
+        desc="before rotation",
+        sdk=mock_sdk,
+    )
+    keys_before = json.loads(store.keyring_path.read_text(encoding="utf-8"))["keys"]
+    assert len(keys_before) == 1
+
+    key_count = store.rotate_encryption_key()
+    assert key_count == 2
+    keys_after = json.loads(store.keyring_path.read_text(encoding="utf-8"))["keys"]
+    assert len(keys_after) == 2
+    assert keys_after[1] == keys_before[0]
+    assert keys_after[0] != keys_before[0]
+
+    cid_2 = store.commit_config(
+        "STUDY-KEYROT",
+        _make_config(study_key="STUDY-KEYROT", version="2.0.0"),
+        desc="after rotation",
+        sdk=mock_sdk,
+    )
+
+    # Confirm cid_1 was encrypted with old key and cid_2 with the new primary key
+    with sqlite3.connect(store.db_path) as conn:
+        ct_1 = str(
+            conn.execute(
+                "SELECT config_data FROM config_commits WHERE commit_id = ?", (cid_1,)
+            ).fetchone()[0]
+        )
+        ct_2 = str(
+            conn.execute(
+                "SELECT config_data FROM config_commits WHERE commit_id = ?", (cid_2,)
+            ).fetchone()[0]
+        )
+    assert Fernet(keys_before[0].encode("ascii")).decrypt(ct_1.encode("utf-8"))
+    assert Fernet(keys_after[0].encode("ascii")).decrypt(ct_2.encode("utf-8"))
+    with pytest.raises(InvalidToken):
+        Fernet(keys_before[0].encode("ascii")).decrypt(ct_2.encode("utf-8"))
+
+    # Both commits remain readable via MultiFernet without mutating immutable SQLite rows
+    history = store.get_history("STUDY-KEYROT")
+    assert [row["commit_id"] for row in history] == [cid_1, cid_2]
+    assert store.rollback_config("STUDY-KEYROT", cid_1).version == "1.0.0"
+    assert store.rollback_config("STUDY-KEYROT", cid_2).version == "2.0.0"
+    resolved = ConfigVersionStore.resolve_committed_config("STUDY-KEYROT")
+    assert resolved is not None
+    assert resolved.version == "2.0.0"
+
+
+def test_legacy_fallback_reads_old_commits_without_mutating_immutable_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_sdk: MockSDK,
+) -> None:
+    """Legacy commits encrypted with old IMEDNET_SECURITY_KEY or IMEDNET_LEGACY_ENCRYPTION_KEYS remain readable."""
+    from cryptography.fernet import Fernet
+
+    from imednet_workflows.config_version_control import _derive_fernet_key
+
+    db_path = tmp_path / "legacy_fallback" / "config_versions.sqlite3"
+    monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(db_path))
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_LEGACY_ENCRYPTION_KEYS", raising=False)
+
+    store = ConfigVersionStore(db_path=db_path)
+
+    # Insert a pre-existing immutable row encrypted under an old retired passphrase
+    legacy_cfg = _make_config(study_key="STUDY-LEG-FB", version="1.0.0")
+    legacy_json = json.dumps(legacy_cfg.model_dump(mode="json", by_alias=True), sort_keys=True)
+    legacy_cid = _sha256_of(legacy_json)
+    legacy_ct = (
+        Fernet(_derive_fernet_key("retired-legacy-passphrase-2025"))
+        .encrypt(legacy_json.encode("utf-8"))
+        .decode("utf-8")
+    )
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO config_commits
+                (commit_id, study_key, version_tag, config_data,
+                 modified_by, description, timestamp, parent_commit_id, content_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                legacy_cid,
+                "STUDY-LEG-FB",
+                "1.0.0",
+                legacy_ct,
+                "legacy-user",
+                "pre-upgrade commit",
+                "2025-06-01T00:00:00+00:00",
+                None,
+                legacy_cid,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO config_heads (study_key, head_commit_id, updated_at) VALUES (?, ?, ?)",
+            ("STUDY-LEG-FB", legacy_cid, "2025-06-01T00:00:00+00:00"),
+        )
+        conn.commit()
+
+    # Commit a new version using the dedicated local key-ring file
+    new_cfg = _make_config(study_key="STUDY-LEG-FB", version="2.0.0")
+    new_cid = store.commit_config("STUDY-LEG-FB", new_cfg, desc="post-upgrade commit", sdk=mock_sdk)
+    assert store.keyring_path.is_file()
+
+    # Supplying retired key via IMEDNET_LEGACY_ENCRYPTION_KEYS unlocks historical row alongside new commit
+    monkeypatch.setenv(
+        "IMEDNET_LEGACY_ENCRYPTION_KEYS",
+        "unused-old-key, retired-legacy-passphrase-2025",  # pragma: allowlist secret
+    )
+    history = store.get_history("STUDY-LEG-FB")
+    assert [row["commit_id"] for row in history] == [legacy_cid, new_cid]
+    assert store.rollback_config("STUDY-LEG-FB", legacy_cid).version == "1.0.0"
+    assert store.rollback_config("STUDY-LEG-FB", new_cid).version == "2.0.0"
+
+    # Confirm immutable SQLite triggers remain intact
+    with (
+        sqlite3.connect(store.db_path) as conn,
+        pytest.raises(sqlite3.IntegrityError, match="immutable"),
+    ):
+        conn.execute("DELETE FROM config_commits WHERE commit_id = ?", (legacy_cid,))
+
+
+def test_explicit_config_encryption_key_overrides_local_keyring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_sdk: MockSDK,
+) -> None:
+    """IMEDNET_CONFIG_ENCRYPTION_KEY overrides the local key-ring file for both encryption and decryption."""
+    from cryptography.fernet import Fernet
+
+    db_path = tmp_path / "env_override" / "config_versions.sqlite3"
+    monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(db_path))
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_LEGACY_ENCRYPTION_KEYS", raising=False)
+
+    explicit_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", explicit_key)
+
+    store = ConfigVersionStore(db_path=db_path)
+    cfg = _make_config(study_key="STUDY-ENV", version="1.0.0")
+    cid = store.commit_config("STUDY-ENV", cfg, desc="explicit env commit", sdk=mock_sdk)
+
+    # Local key-ring file must NOT be auto-provisioned when explicit env var is set
+    assert not store.keyring_path.exists()
+    assert store.rollback_config("STUDY-ENV", cid).version == "1.0.0"
+
+    # Creating a local key-ring file does not allow decrypting when IMEDNET_CONFIG_ENCRYPTION_KEY overrides it
+    store.rotate_encryption_key()
+    assert store.keyring_path.is_file()
+    wrong_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", wrong_key)
+    with pytest.raises(ValueError, match="Decryption failed|integrity check failed"):
+        store.get_history("STUDY-ENV")
+
+    # Restoring explicit key succeeds again
+    monkeypatch.setenv("IMEDNET_CONFIG_ENCRYPTION_KEY", explicit_key)
+    assert len(store.get_history("STUDY-ENV")) == 1
+
+
+def test_keyring_overly_broad_permissions_fail_closed_without_leaking_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_sdk: MockSDK,
+) -> None:
+    """POSIX key-ring files with group/other permissions fail closed without exposing raw key contents."""
+    import os
+
+    if os.name != "posix":
+        pytest.skip("POSIX file permission check only applies on POSIX systems")
+
+    db_path = tmp_path / "perm_test" / "config_versions.sqlite3"
+    monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(db_path))
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    store = ConfigVersionStore(db_path=db_path)
+    store.commit_config(
+        "STUDY-PERM", _make_config(study_key="STUDY-PERM"), desc="init", sdk=mock_sdk
+    )
+    raw_key = json.loads(store.keyring_path.read_text(encoding="utf-8"))["keys"][0]
+
+    os.chmod(store.keyring_path, 0o644)
+    with pytest.raises(ValueError, match="overly broad|0600") as exc_info:
+        store.get_history("STUDY-PERM")
+    assert raw_key not in str(exc_info.value)
+
+
+def test_commit_config_preserves_security_key_context_on_return_and_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """commit_config() leaves get_security_key_context() unchanged on both normal return and exception."""
+    from imednet.core.context import (
+        get_security_key_context,
+        reset_security_key_context,
+        set_security_key_context,
+    )
+
+    db_path = tmp_path / "ctx_cleanup" / "config_versions.sqlite3"
+    monkeypatch.setenv("IMEDNET_CONFIG_DB_PATH", str(db_path))
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    sdk = MockSDK(MockAuth(user_id="alice"))
+    sdk.security_key = "sdk-session-secret"  # type: ignore[attr-defined]  # pragma: allowlist secret
+
+    tok = set_security_key_context("pre-existing-ctx-secret")
+    try:
+        store = ConfigVersionStore(db_path=db_path)
+        cfg = _make_config(study_key="STUDY-CTX-CLEAN")
+        store.commit_config("STUDY-CTX-CLEAN", cfg, desc="normal commit", sdk=sdk)
+        assert get_security_key_context() == "pre-existing-ctx-secret"
+
+        # Duplicate commit raises ValueError; context must still be restored
+        with pytest.raises(ValueError, match="already exists"):
+            store.commit_config("STUDY-CTX-CLEAN", cfg, desc="duplicate commit", sdk=sdk)
+        assert get_security_key_context() == "pre-existing-ctx-secret"
+    finally:
+        reset_security_key_context(tok)
+
+
+def test_cli_workflows_config_rotate_key_json_and_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI `imednet workflows config rotate-key` rotates the local key ring without leaking key material."""
+    import argparse
+
+    from imednet_workflows.cli import setup_parser
+
+    db_path = tmp_path / "cli_rotate" / "config_versions.sqlite3"
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    setup_parser(sub)
+
+    # First rotation via text output creates the 0600 keyring with 1 key
+    args_text = parser.parse_args(["workflows", "config", "rotate-key", "--db-path", str(db_path)])
+    args_text.func(args_text)
+    out_text = capsys.readouterr().out
+    assert "active keys: 1" in out_text
+
+    keyring_file = db_path.parent / ".config_keyring"
+    assert keyring_file.is_file()
+    first_key = json.loads(keyring_file.read_text(encoding="utf-8"))["keys"][0]
+    assert first_key not in out_text
+
+    # Second rotation via JSON output prepends a second key and emits safe metadata
+    args_json = parser.parse_args(
+        ["workflows", "config", "rotate-key", "--db-path", str(db_path), "--format", "json"]
+    )
+    args_json.func(args_json)
+    out_json = capsys.readouterr().out
+    payload = json.loads(out_json)
+    keys_after = json.loads(keyring_file.read_text(encoding="utf-8"))["keys"]
+    assert len(keys_after) == 2
+    assert keys_after[1] == first_key
+    for raw_k in keys_after:
+        assert raw_k not in out_json
+    items = payload.get("items") or payload.get("data") or []
+    assert len(items) == 1
+    assert items[0]["keyCount"] == 2
+    assert items[0]["rotated"] is True
+
+    # Rotation while IMEDNET_CONFIG_ENCRYPTION_KEY is set notes the active override in text and JSON
+    monkeypatch.setenv(
+        "IMEDNET_CONFIG_ENCRYPTION_KEY", "override-active-key"
+    )  # pragma: allowlist secret
+    args_override_text = parser.parse_args(
+        ["workflows", "config", "rotate-key", "--db-path", str(db_path)]
+    )
+    args_override_text.func(args_override_text)
+    override_text = capsys.readouterr().out
+    assert "IMEDNET_CONFIG_ENCRYPTION_KEY" in override_text
+    assert "override-active-key" not in override_text
+
+    args_override_json = parser.parse_args(
+        ["workflows", "config", "rotate-key", "--db-path", str(db_path), "--format", "json"]
+    )
+    args_override_json.func(args_override_json)
+    override_json = json.loads(capsys.readouterr().out)
+    override_items = override_json.get("items") or override_json.get("data") or []
+    assert override_items[0]["envOverride"] == "IMEDNET_CONFIG_ENCRYPTION_KEY"
+    assert override_items[0]["keyCount"] == 4
+
+    # Corrupted keyring file causes CLI rotate-key to exit 1 cleanly
+    keyring_file.write_text("not-valid-json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exit_info:
+        args_text.func(args_text)
+    assert exit_info.value.code == 1
