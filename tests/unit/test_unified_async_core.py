@@ -1184,7 +1184,7 @@ async def test_streaming_export_sdtm_standards_watermarks_and_sync_adapter(
         assert vs_count >= 0
 
         # 2. Unmatched SDTM domain ("ZZ") when study_forms exist -> empty stream
-        zz_cfg = SinkConfig(study_key="STUDY", sdtm_domain="ZZ")
+        zz_cfg = SinkConfig(study_key="STUDY", sdtm_domain="ZZ", allow_custom_sdtm_domain=True)
         zz_sink = _CollectAsyncSink(zz_cfg)
         assert await async_run_streaming_export(async_sdk, "STUDY", zz_sink, zz_cfg) == 0
 

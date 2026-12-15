@@ -903,6 +903,38 @@ def resolve_sdtm_domain(domain: str | None, *, fallback: str = "AE") -> str:
     return resolved if resolved else fallback
 
 
+def validate_sdtm_domain(domain: str | None, *, allow_custom: bool = False) -> str:
+    """Validate and canonicalize an explicit SDTM domain code or alias.
+
+    Checks *domain* against ``SDTM_DOMAIN_SPECS`` and ``_DOMAIN_NAME_ALIASES`` via
+    ``_match_known_sdtm_domain`` (preserving case-insensitive matching and aliases
+    such as ``'pd'`` -> ``'DV'``). Raises :class:`ValueError` listing the 10
+    supported SDTM domain codes when an unknown domain is provided unless
+    ``allow_custom=True``.
+    """
+    if not isinstance(domain, str) or not domain.strip():
+        raise ValueError("sdtm_domain must be a non-empty string when provided")
+
+    known = _match_known_sdtm_domain(domain)
+    if known:
+        return known
+
+    if allow_custom:
+        custom = _resolve_sdtm_domain_str(domain)
+        if not custom:
+            raise ValueError(
+                f"Invalid custom SDTM domain {domain!r}: must contain at least one letter."
+            )
+        return custom
+
+    supported = ", ".join(sorted(SDTM_DOMAIN_SPECS))
+    raise ValueError(
+        f"Unknown SDTM domain {domain!r}. Supported SDTM domains: {supported}. "
+        "Pass allow_custom_sdtm_domain=True (SDK) or --allow-custom-sdtm-domain (CLI) "
+        "to allow custom domains."
+    )
+
+
 def _extract_study_config_form_domains(
     *,
     study_config: Any | None = None,
@@ -4158,4 +4190,5 @@ __all__ = [
     "resolve_sdtm_domain",
     "transform_records_to_sdtm",
     "transform_records_to_sdtm_rows",
+    "validate_sdtm_domain",
 ]

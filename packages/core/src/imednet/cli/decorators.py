@@ -6,7 +6,7 @@ import inspect
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
@@ -42,6 +42,11 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_API_KEY",
     "IMEDNET_SECURITY_KEY",
     "IMEDNET_OIDC_TOKEN",
+    "IMEDNET_OIDC_PUBLIC_KEY",
+    "IMEDNET_CONFIG_ENCRYPTION_KEY",
+    "IMEDNET_ENCRYPTION_KEY",
+    "IMEDNET_VAULT_KEY",
+    "IMEDNET_VAULT_PASSPHRASE",
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
 )
@@ -126,9 +131,8 @@ def _extract_sdk_config_secrets(sdk: Any) -> list[str]:
     return secrets
 
 
-def _redact_env_and_runtime_secrets(msg: str, *, sdk: Any = None) -> str:
-    """Replace active environment, profile, SDK config, and runtime CLI secrets with ``********``."""
-    redacted = msg
+def _collect_cli_secret_values(*, sdk: Any = None) -> list[str]:
+    """Return active CLI secret values from environment, profile, SDK config, and runtime context."""
     secret_values: list[str] = []
     env_vars: list[str] = list(_CLI_SECRET_ENV_VARS)
     for dynamic_var in sorted(_collect_profile_secret_env_vars()):
@@ -141,8 +145,13 @@ def _redact_env_and_runtime_secrets(msg: str, *, sdk: Any = None) -> str:
     secret_values.extend(_CLI_RUNTIME_SECRETS.get())
     secret_values.extend(_CLI_ACTIVE_PROFILE_SECRETS.get())
     secret_values.extend(_extract_sdk_config_secrets(sdk))
-    unique_secrets = sorted(set(secret_values), key=len, reverse=True)
-    for val in unique_secrets:
+    return sorted(set(secret_values), key=len, reverse=True)
+
+
+def _redact_env_and_runtime_secrets(msg: str, *, sdk: Any = None) -> str:
+    """Replace active environment, profile, SDK config, and runtime CLI secrets with ``********``."""
+    redacted = msg
+    for val in _collect_cli_secret_values(sdk=sdk):
         if val in redacted:
             redacted = redacted.replace(val, "********")
         stripped = val.strip()
@@ -279,7 +288,7 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
         from imednet.utils.job_poller import JobFailedError, JobTimeoutError
 
         sdk: Any = None
-        with cli_study_ctx:
+        with cli_study_ctx, ExitStack() as secret_stack:
             try:
                 with _context_mod.offline_dry_run_context(is_offline_dry_run):
                     if (
@@ -289,6 +298,9 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                         sdk = mod_get_sdk()
                     else:
                         sdk = _context_mod.get_sdk()
+                sdk_secrets = _extract_sdk_config_secrets(sdk)
+                if sdk_secrets:
+                    secret_stack.enter_context(cli_secret_context(*sdk_secrets))
                 return func(sdk, *args, **kwargs)
             except SystemExit:
                 raise

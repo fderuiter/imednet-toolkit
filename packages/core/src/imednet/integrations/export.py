@@ -5182,9 +5182,9 @@ def _tabular_export(
     sanitize: bool = False,
     *,
     stream_name: str | None = None,
-) -> None:
+) -> int:
     with sdk_governance_context(sdk):
-        _tabular_export_impl(
+        return _tabular_export_impl(
             sdk,
             study_key,
             sink,
@@ -5202,7 +5202,7 @@ def _tabular_export_impl(
     sanitize: bool = False,
     *,
     stream_name: str | None = None,
-) -> None:
+) -> int:
     mapper = _create_record_mapper(sdk, mask_phi=config.mask_phi)
     empty_whitelist = (
         config.variable_whitelist is not None and len(config.variable_whitelist) == 0
@@ -5223,7 +5223,7 @@ def _tabular_export_impl(
             if not check_standards:
                 with sink:
                     pass
-                return
+                return 0
             force_empty_records = True
         variable_keys: list[str] = []
         label_map: dict[str, str] = {}
@@ -5257,7 +5257,7 @@ def _tabular_export_impl(
             if not check_standards:
                 with sink:
                     pass
-                return
+                return 0
             variable_keys = []
             label_map = {}
             force_empty_records = True
@@ -5271,7 +5271,7 @@ def _tabular_export_impl(
                 if not check_standards:
                     with sink:
                         pass
-                    return
+                    return 0
                 force_empty_records = True
 
         raw_variables = mapper._last_variables if hasattr(mapper, "_last_variables") else None
@@ -5385,6 +5385,7 @@ def _tabular_export_impl(
     ):
         empty_sdtm_df = _build_empty_contract_df(contract_types)
         empty_sdtm_df.to_csv(sink.path, index=False, **config.pandas_kwargs)
+    return written
 
 
 async def _async_prime_mapper_lookup_caches(
@@ -5484,7 +5485,7 @@ async def _async_tabular_export(
     sanitize: bool = False,
     *,
     stream_name: str | None = None,
-) -> None:
+) -> int:
     """Native async counterpart to :func:`_tabular_export` streaming via ``async_run_streaming_export``."""
     with sdk_governance_context(sdk):
         mapper = _create_record_mapper(sdk, mask_phi=config.mask_phi)
@@ -5507,7 +5508,7 @@ async def _async_tabular_export(
                 if not check_standards:
                     async with _SyncExportSinkAdapter(sink, offload_to_thread=True):
                         pass
-                    return
+                    return 0
                 force_empty_records = True
             variable_keys: list[str] = []
             label_map: dict[str, str] = {}
@@ -5541,7 +5542,7 @@ async def _async_tabular_export(
                 if not check_standards:
                     async with _SyncExportSinkAdapter(sink, offload_to_thread=True):
                         pass
-                    return
+                    return 0
                 variable_keys = []
                 label_map = {}
                 raw_variables: list[Any] = []
@@ -5558,7 +5559,7 @@ async def _async_tabular_export(
                     if not check_standards:
                         async with _SyncExportSinkAdapter(sink, offload_to_thread=True):
                             pass
-                        return
+                        return 0
                     force_empty_records = True
 
             pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
@@ -5693,6 +5694,7 @@ async def _async_tabular_export(
                 empty_sdtm_df.to_csv(sink.path, index=False, **config.pandas_kwargs)
 
             await maybe_to_thread(_write_empty_sdtm_csv)
+        return written
 
 
 class _TabularCallableSink(ExportSink):
@@ -5783,6 +5785,7 @@ def _pop_sink_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         "state_provider",
         "as_sdtm",
         "sdtm_domain",
+        "allow_custom_sdtm_domain",
         "standards_profile",
         "min_standards_score",
         "unconfigured_domain_policy",
@@ -5935,7 +5938,7 @@ def export_to_parquet(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export study records to a Parquet file.
 
     All exports now inherit StudyConfiguration rules by default.
@@ -5970,11 +5973,10 @@ def export_to_parquet(
             return len(df_mock)
 
         with _TabularCallableSink(config, "export_parquet", _write_parquet) as legacy_sink:
-            legacy_sink.write_batch([1], batch_id=f"{study_key}/parquet/0")
-        return
+            return legacy_sink.write_batch([1], batch_id=f"{study_key}/parquet/0")
 
     sink = TabularParquetSink(path, config)
-    _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
+    return _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
 
 
 @require_async_sdk
@@ -5989,7 +5991,7 @@ async def async_export_to_parquet(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to a Parquet file via native streaming."""
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -6004,7 +6006,9 @@ async def async_export_to_parquet(
         mask_phi=mask_phi,
     )
     sink = TabularParquetSink(path, config)
-    await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="parquet")
+    return await _async_tabular_export(
+        sdk, study_key, sink, config, sanitize=False, stream_name="parquet"
+    )
 
 
 @require_sync_sdk
@@ -6020,7 +6024,7 @@ def export_to_csv(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export Study Records to a CSV file.
 
     All exports inherit StudyConfiguration rules by default.
@@ -6052,7 +6056,9 @@ def export_to_csv(
     )
 
     sink = TabularCSVSink(path, config)
-    _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="csv")
+    return _tabular_export(
+        sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="csv"
+    )
 
 
 @require_async_sdk
@@ -6068,7 +6074,7 @@ async def async_export_to_csv(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to a CSV file via native streaming."""
     cfg_manifest = resolve_config_manifest_path(kwargs.get("config"), manifest_path)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -6084,7 +6090,7 @@ async def async_export_to_csv(
         mask_phi=mask_phi,
     )
     sink = TabularCSVSink(path, config)
-    await _async_tabular_export(
+    return await _async_tabular_export(
         sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="csv"
     )
 
@@ -6101,7 +6107,7 @@ def export_to_excel(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export study records to an Excel workbook.
 
     All exports now inherit StudyConfiguration rules by default.
@@ -6137,12 +6143,13 @@ def export_to_excel(
             return len(df_mock)
 
         with _TabularCallableSink(config, "export_excel", _write_excel) as legacy_sink:
-            legacy_sink.write_batch([1], batch_id=f"{study_key}/excel/0")
-        return
+            return legacy_sink.write_batch([1], batch_id=f"{study_key}/excel/0")
 
     excel_study_forms = _try_fetch_study_forms(sdk, study_key) if config.as_sdtm else []
     sink = _build_excel_collecting_sink(path, study_key, config, excel_study_forms)
-    _tabular_export(sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel")
+    return _tabular_export(
+        sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel"
+    )
 
 
 def _build_excel_collecting_sink(
@@ -6408,7 +6415,7 @@ async def async_export_to_excel(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to an Excel workbook via native streaming."""
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -6425,7 +6432,7 @@ async def async_export_to_excel(
     )
     excel_study_forms = await _async_try_fetch_study_forms(sdk, study_key) if config.as_sdtm else []
     sink = _build_excel_collecting_sink(path, study_key, config, excel_study_forms)
-    await _async_tabular_export(
+    return await _async_tabular_export(
         sdk, study_key, sink, config, sanitize=config.sanitize, stream_name="excel"
     )
 
@@ -7108,7 +7115,7 @@ def export_to_json(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export study records to a JSON file.
 
     All exports now inherit StudyConfiguration rules by default.
@@ -7194,8 +7201,7 @@ def export_to_json(
                 "export_json",
                 lambda: _dump_json_payload(path, data, config),
             ) as legacy_hier_sink:
-                legacy_hier_sink.write_batch([1], batch_id=f"{study_key}/json/0")
-            return
+                return legacy_hier_sink.write_batch([1], batch_id=f"{study_key}/json/0")
 
         with sdk_governance_context(sdk):
             hier_pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
@@ -7210,7 +7216,7 @@ def export_to_json(
             is_mock_hier_mapper=is_mock_hier_mapper,
         )
         records_source = _make_mapper_records_source(sdk, study_key, mapper, config)
-        run_streaming_export(
+        return run_streaming_export(
             sdk,
             study_key,
             hier_sink,
@@ -7221,7 +7227,6 @@ def export_to_json(
             quality_gate_fn=apply_quality_gate,
             iter_batches_fn=iter_batches,
         )
-        return
 
     df_mock = _resolve_non_streaming_export_df(sdk, study_key, config)
     if df_mock is not None:
@@ -7238,11 +7243,10 @@ def export_to_json(
             "export_json",
             lambda: _dump_json_payload(path, mock_data, config),
         ) as legacy_sink:
-            legacy_sink.write_batch([1], batch_id=f"{study_key}/json/0")
-        return
+            return legacy_sink.write_batch([1], batch_id=f"{study_key}/json/0")
 
     sink = _build_json_collecting_sink(path, study_key, config)
-    _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
+    return _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
 
 
 class _HierarchyMetadataFacade:
@@ -7428,7 +7432,7 @@ async def async_export_to_json(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to a JSON file via native streaming."""
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -7497,7 +7501,7 @@ async def async_export_to_json(
             is_mock_hier_mapper=is_mock_hier_mapper,
         )
         records_source = _make_async_records_source(sdk, study_key, config)
-        await async_run_streaming_export(
+        return await async_run_streaming_export(
             sdk,
             study_key,
             _SyncExportSinkAdapter(hier_sink, offload_to_thread=True),
@@ -7508,10 +7512,11 @@ async def async_export_to_json(
             quality_gate_fn=async_apply_quality_gate,
             iter_batches_fn=async_iter_batches,
         )
-        return
 
     sink = _build_json_collecting_sink(path, study_key, config)
-    await _async_tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name="json")
+    return await _async_tabular_export(
+        sdk, study_key, sink, config, sanitize=False, stream_name="json"
+    )
 
 
 def _dispose_sql_engine(engine: Any) -> None:
@@ -7565,7 +7570,7 @@ def export_to_sql(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export Study Records to a SQL table.
 
     All exports inherit StudyConfiguration rules by default.
@@ -7602,7 +7607,9 @@ def export_to_sql(
 
     with _managed_sql_engine(conn_str) as engine:
         sink = TabularSQLSink(table, engine, config)
-        _tabular_export(sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}")
+        return _tabular_export(
+            sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}"
+        )
 
 
 @require_async_sdk
@@ -7620,7 +7627,7 @@ async def async_export_to_sql(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to a SQL table via native streaming."""
     manifest_path = kwargs.pop("manifest_path", manifest_path)
     if if_exists is not None:
@@ -7638,7 +7645,7 @@ async def async_export_to_sql(
     )
     async with _async_managed_sql_engine(conn_str) as engine:
         sink = TabularSQLSink(table, engine, config)
-        await _async_tabular_export(
+        return await _async_tabular_export(
             sdk, study_key, sink, config, sanitize=False, stream_name=f"sql_{table}"
         )
 
@@ -7656,7 +7663,7 @@ def export_to_duckdb(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export study records to a DuckDB table using native DataFrame registration.
 
     All exports now inherit StudyConfiguration rules by default.
@@ -7741,13 +7748,11 @@ def export_to_duckdb(
 
         if has_explicit_retry:
             with _TabularCallableSink(config, "export_duckdb", _write_duckdb) as legacy_sink:
-                legacy_sink.write_batch([1], batch_id=f"{study_key}/duckdb/0")
-        else:
-            _write_duckdb()
-        return
+                return legacy_sink.write_batch([1], batch_id=f"{study_key}/duckdb/0")
+        return _write_duckdb()
 
     sink = TabularDuckDBSink(db_path, table_name, config)
-    _tabular_export(
+    return _tabular_export(
         sdk,
         study_key,
         sink,
@@ -7770,7 +7775,7 @@ async def async_export_to_duckdb(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to a DuckDB table via native streaming."""
     try:
         import duckdb  # noqa: F401
@@ -7794,7 +7799,7 @@ async def async_export_to_duckdb(
         mask_phi=mask_phi,
     )
     sink = TabularDuckDBSink(db_path, table_name, config)
-    await _async_tabular_export(
+    return await _async_tabular_export(
         sdk,
         study_key,
         sink,
@@ -8596,7 +8601,7 @@ def _stream_records_across_forms(
     on_active_batch: Callable[[_FormExportContext, list[Any], int], int],
     on_voided_batch: Callable[[_FormExportContext, list[Any], int], int] | None = None,
     on_before_checkpoints: Callable[[], None] | None = None,
-) -> None:
+) -> int:
     """Stream study records once, route batches per form, and commit checkpoints post-flush."""
     opts = _extract_safe_config_options(config)
     check_standards = (
@@ -8632,7 +8637,7 @@ def _stream_records_across_forms(
             empty_gate.enforce(prior_checkpoint_exists=prior_checkpoint_exists)
         if on_before_checkpoints is not None:
             on_before_checkpoints()
-        return
+        return 0
 
     stream_failed = False
     try:
@@ -8839,6 +8844,7 @@ def _stream_records_across_forms(
                         )
 
             _finalize_form_context_transactions(contexts)
+            return sum(ctx.total_written for ctx in contexts)
     except BaseException:
         stream_failed = True
         raise
@@ -8856,7 +8862,7 @@ async def _async_stream_records_across_forms(
     on_active_batch: Callable[[_FormExportContext, list[Any], int], int],
     on_voided_batch: Callable[[_FormExportContext, list[Any], int], int] | None = None,
     on_before_checkpoints: Callable[[], None] | None = None,
-) -> None:
+) -> int:
     """Asynchronously stream study records once, route batches per form, and commit checkpoints."""
     opts = _extract_safe_config_options(config)
     check_standards = (
@@ -8897,7 +8903,7 @@ async def _async_stream_records_across_forms(
             )
         if on_before_checkpoints is not None:
             await maybe_to_thread(on_before_checkpoints)
-        return
+        return 0
 
     stream_failed = False
     try:
@@ -9135,6 +9141,7 @@ async def _async_stream_records_across_forms(
                         )
 
             _finalize_form_context_transactions(contexts)
+        return sum(ctx.total_written for ctx in contexts)
     except BaseException:
         stream_failed = True
         raise
@@ -9180,6 +9187,8 @@ def _make_form_sink_config(
         state_provider=config.state_provider,
         as_sdtm=config.as_sdtm,
         sdtm_domain=ctx.sdtm_domain,
+        allow_custom_sdtm_domain=config.allow_custom_sdtm_domain
+        or (config.sdtm_domain is None and ctx.sdtm_domain is not None),
         standards_profile=config.standards_profile,
         min_standards_score=config.min_standards_score,
         unconfigured_domain_policy=(
@@ -9459,7 +9468,7 @@ def export_to_duckdb_by_form(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export Study Records to separate DuckDB tables for each Form.
 
     Each Form is exported to a table named after ``form.form_key``.
@@ -9542,6 +9551,7 @@ def export_to_duckdb_by_form(
     try:
         if state.use_mock_fetch:
             conn = _get_shared_conn()
+            total_written = 0
             for ctx in contexts:
                 df = _build_mock_form_df(
                     study_key,
@@ -9567,7 +9577,8 @@ def export_to_duckdb_by_form(
                     )
                 finally:
                     conn.unregister(_DUCKDB_DF_ALIAS)
-            return
+                total_written += len(df) if hasattr(df, "__len__") else 0
+            return total_written
 
         with contextlib.ExitStack() as sink_stack:
             for ctx in contexts:
@@ -9602,7 +9613,7 @@ def export_to_duckdb_by_form(
                         ctx.sink.flush_pending_sdtm()
                 sink_stack.close()
 
-            _stream_records_across_forms(
+            return _stream_records_across_forms(
                 sdk,
                 study_key,
                 config,
@@ -9629,7 +9640,7 @@ async def async_export_to_duckdb_by_form(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to separate DuckDB tables for each form."""
     try:
         import duckdb
@@ -9730,7 +9741,7 @@ async def async_export_to_duckdb_by_form(
             await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
         await maybe_to_thread(_setup_ddb_sinks)
         on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
-        await _async_stream_records_across_forms(
+        return await _async_stream_records_across_forms(
             sdk,
             study_key,
             config,
@@ -9759,7 +9770,7 @@ def export_to_sql_by_form(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export Study Records to separate SQL tables for each Form."""
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -9797,6 +9808,7 @@ def export_to_sql_by_form(
         )
 
         if state.use_mock_fetch:
+            total_written = 0
             for ctx in contexts:
                 df = _build_mock_form_df(
                     study_key,
@@ -9824,8 +9836,10 @@ def export_to_sql_by_form(
                 with _TabularCallableSink(
                     config, "export_sql_by_form", _write_form_sql
                 ) as legacy_sink:
-                    legacy_sink.write_batch([1], batch_id=f"{study_key}/{form_table}/0")
-            return
+                    total_written += legacy_sink.write_batch(
+                        [1], batch_id=f"{study_key}/{form_table}/0"
+                    )
+            return total_written
 
         is_incremental = _is_incremental_config(config)
 
@@ -9893,7 +9907,7 @@ def export_to_sql_by_form(
                             )
                 sink_stack.close()
 
-            _stream_records_across_forms(
+            return _stream_records_across_forms(
                 sdk,
                 study_key,
                 config,
@@ -9918,7 +9932,7 @@ async def async_export_to_sql_by_form(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to separate SQL tables for each form."""
     manifest_path = kwargs.pop("manifest_path", None)
     kwargs.setdefault("quality_gate_enabled", quality_gate_enabled)
@@ -10038,7 +10052,7 @@ async def async_export_to_sql_by_form(
                 await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
             await maybe_to_thread(_setup_sql_sinks)
             on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
-            await _async_stream_records_across_forms(
+            return await _async_stream_records_across_forms(
                 sdk,
                 study_key,
                 config,
@@ -10342,7 +10356,7 @@ def export_to_long_sql(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Export Study Records to a normalized long-format SQL table.
 
     Parameters
@@ -10431,11 +10445,11 @@ def export_to_long_sql(
                     )
                 )
                 empty_df.to_sql(table_name, engine, if_exists="replace", index=False)
-            return
+            return len(long_rows)
 
         if config.as_sdtm:
             sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
-            _tabular_export(
+            return _tabular_export(
                 sdk,
                 study_key,
                 sdtm_sql_sink,
@@ -10443,7 +10457,6 @@ def export_to_long_sql(
                 sanitize=False,
                 stream_name=f"long_sql_{table_name}",
             )
-            return
 
         if (
             variable_label_index is not None
@@ -10470,7 +10483,7 @@ def export_to_long_sql(
             variable_label_index=variable_label_index,
             dispose_engine_on_close=False,
         )
-        run_streaming_export(
+        return run_streaming_export(
             sdk,
             study_key,
             long_sink,
@@ -10496,7 +10509,7 @@ async def async_export_to_long_sql(
     quality_gate_enabled: bool = False,
     mask_phi: bool = True,
     **kwargs: Any,
-) -> None:
+) -> int:
     """Asynchronously export study records to a normalized long-format SQL table."""
     if pd is None:
         raise ImportError(
@@ -10521,7 +10534,7 @@ async def async_export_to_long_sql(
 
         if config.as_sdtm:
             sdtm_sql_sink = TabularSQLSink(table_name, engine, config)
-            await _async_tabular_export(
+            return await _async_tabular_export(
                 sdk,
                 study_key,
                 sdtm_sql_sink,
@@ -10529,7 +10542,6 @@ async def async_export_to_long_sql(
                 sanitize=False,
                 stream_name=f"long_sql_{table_name}",
             )
-            return
 
         variable_label_index: VariableLabelIndex | None = None
         if config.mask_phi:
@@ -10562,7 +10574,7 @@ async def async_export_to_long_sql(
             variable_label_index=variable_label_index,
             dispose_engine_on_close=False,
         )
-        await async_run_streaming_export(
+        return await async_run_streaming_export(
             sdk,
             study_key,
             _SyncExportSinkAdapter(long_sink, offload_to_thread=True),
@@ -10589,28 +10601,28 @@ async def async_export_to_hive_parquet(*args: Any, **kwargs: Any) -> None:
     return await _async_hive_export(*args, **kwargs)
 
 
-def export_to_odm(*args: Any, **kwargs: Any) -> None:
+def export_to_odm(*args: Any, **kwargs: Any) -> int:
     """Export study snapshot to CDISC ODM 1.3.2 XML."""
     from .cdisc_export import export_to_odm as _odm_export
 
     return _odm_export(*args, **kwargs)
 
 
-async def async_export_to_odm(*args: Any, **kwargs: Any) -> None:
+async def async_export_to_odm(*args: Any, **kwargs: Any) -> int:
     """Asynchronously export study snapshot to CDISC ODM 1.3.2 XML."""
     from .cdisc_export import async_export_to_odm as _async_odm_export
 
     return await _async_odm_export(*args, **kwargs)
 
 
-def export_to_dataset_json(*args: Any, **kwargs: Any) -> None:
+def export_to_dataset_json(*args: Any, **kwargs: Any) -> int:
     """Export study clinical datasets to CDISC Dataset-JSON v1.1."""
     from .cdisc_export import export_to_dataset_json as _dsj_export
 
     return _dsj_export(*args, **kwargs)
 
 
-async def async_export_to_dataset_json(*args: Any, **kwargs: Any) -> None:
+async def async_export_to_dataset_json(*args: Any, **kwargs: Any) -> int:
     """Asynchronously export study clinical datasets to CDISC Dataset-JSON v1.1."""
     from .cdisc_export import async_export_to_dataset_json as _async_dsj_export
 
