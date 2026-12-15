@@ -55,7 +55,7 @@ oidc_token_env = "UAT_TOKEN"
 [profiles.prod]
 base_url = "https://api.imednet.com"
 auth_mode = "api_key"
-api_key_env = "PROD_API_KEY"
+api_key_env = "PROD_API_KEY"  # pragma: allowlist secret
 security_key_env = "PROD_SEC_KEY"
 
 [profiles.sim]

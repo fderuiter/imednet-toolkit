@@ -232,7 +232,6 @@ _LAZY_PROFILE_FUNCTIONS = frozenset(
         "resolve_profile_config",
     }
 )
-_LAZY_PROFILE_NAMES = _LAZY_PROFILE_CONSTANTS | _LAZY_PROFILE_TYPES | _LAZY_PROFILE_FUNCTIONS
 _LAZY_CREDENTIAL_NAMES = frozenset({"CredentialSource", "Credentials"})
 
 
@@ -250,7 +249,11 @@ def __getattr__(name: str) -> Any:
         from imednet.cli.utils import args as _cli_args
 
         return getattr(_cli_args, name)
-    if name in _LAZY_PROFILE_NAMES:
+    if (
+        name in _LAZY_PROFILE_CONSTANTS
+        or name in _LAZY_PROFILE_TYPES
+        or name in _LAZY_PROFILE_FUNCTIONS
+    ):
         from imednet.cli.utils import profiles as _cli_profiles
 
         return getattr(_cli_profiles, name)
