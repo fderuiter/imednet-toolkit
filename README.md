@@ -135,14 +135,12 @@ pip install apache-airflow-providers-imednet
 ### Source Checkouts (Pre-Release Extras & Contributor Setup)
 
 <details>
-<summary>Install <code>imednet-tui</code> / <code>imednet[tui]</code>, <code>imednet[keyring]</code>, or <code>imednet[crypto]</code> from a source checkout</summary>
+<summary>Install <code>imednet-tui</code> / <code>imednet[tui]</code> from a source checkout</summary>
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
 cd imednet-toolkit
 pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
-pip install -e "./packages/core[keyring]"   # OS keyring credential storage
-pip install -e "./packages/core[crypto]"    # Encrypted local vault credential storage
 ```
 
 Or install all locked workspace packages and extras with `uv` and launch the TUI in offline simulation mode:
@@ -150,6 +148,18 @@ Or install all locked workspace packages and extras with `uv` and launch the TUI
 ```bash
 uv sync --locked --all-packages --all-extras
 uv run imednet tui --simulation
+```
+
+</details>
+
+<details>
+<summary>Install <code>imednet[keyring]</code> or <code>imednet[crypto]</code> from a source checkout</summary>
+
+```bash
+git clone https://github.com/fderuiter/imednet-toolkit.git
+cd imednet-toolkit
+pip install -e "./packages/core[keyring]"   # OS keyring credential storage
+pip install -e "./packages/core[crypto]"    # Encrypted local vault credential storage
 ```
 
 </details>
