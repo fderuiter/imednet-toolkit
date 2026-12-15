@@ -711,10 +711,6 @@ class _Neo4jSinkCoreMixin:
         try:
             if self.config.as_sdtm:
                 session_obj = get_or_create_sdtm_lineage_session(self)
-                prior_dm_keys: dict[tuple[str, str], set[str]] = {
-                    subj: {k for row in bucket.values() for k in row}
-                    for subj, bucket in session_obj.dm_records.items()
-                }
                 pairs = mapper.map_batch_with_sources(records, study_key=self._study_key)
                 non_dm_rows: list[dict[str, Any]] = []
                 dm_rows: list[dict[str, Any]] = []
@@ -752,6 +748,7 @@ class _Neo4jSinkCoreMixin:
                 flushed_dm: list[dict[str, Any]] = []
                 if dm_rows:
                     session_obj.stage_dm_rows(dm_rows, lineage_entries=dm_lineage)
+                    prior_dm_keys = session_obj.get_prior_dm_keys_for_dirty_subjects()
                     raw_flushed_dm, dm_muts, _ = session_obj.flush_dm_rows(
                         preserve_record_id=should_preserve_sdtm_record_id(self.config)
                     )

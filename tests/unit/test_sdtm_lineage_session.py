@@ -1522,3 +1522,150 @@ def test_transactional_commit_with_deletions_updates_in_place_without_recopying(
         "_sdtm_lineage_incremental_dict"
         not in raw_disk["studies"]["S_TX_DEL"]["streams"]["tx_stream"]
     )
+
+
+def test_get_prior_dm_keys_for_dirty_subjects_semantics() -> None:
+    """get_prior_dm_keys_for_dirty_subjects inspects only active dirty subjects and honors exclude_keys."""
+    session = SdtmLineageSession.from_payload(
+        "STUDY1",
+        "mongo",
+        lineage={
+            "101": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "SUBJ-01",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {
+                    "_id": "STUDY1/DM/SUBJ-01",
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "DM",
+                    "USUBJID": "SUBJ-01",
+                    "SEX": "F",
+                    "COUNTRY": "USA",
+                },
+            },
+            "102": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "SUBJ-01",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "DM",
+                    "USUBJID": "SUBJ-01",
+                    "RACE": "ASIAN",
+                },
+            },
+            "201": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "SUBJ-02",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {
+                    "_id": "STUDY1/DM/SUBJ-02",
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "DM",
+                    "USUBJID": "SUBJ-02",
+                    "SEX": "M",
+                    "ARM": "PLACEBO",
+                },
+            },
+            "301": {
+                "study_id": "STUDY1",
+                "domain": "DM",
+                "usubjid": "SUBJ-03",
+                "seq_col": None,
+                "seq_val": None,
+                "dm_row": {
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "DM",
+                    "USUBJID": "SUBJ-03",
+                    "SEX": "F",
+                },
+            },
+        },
+        watermarks={},
+    )
+
+    # 1. Empty dirty list returns {} immediately without scanning dm_records
+    assert session.dirty_dm_subjects == []
+    assert session.get_prior_dm_keys_for_dirty_subjects() == {}
+    assert session.get_prior_dm_keys_for_dirty_subjects(exclude_keys=frozenset({"_id"})) == {}
+
+    # 2. Dirty subset + exclude_keys returns only dirty subjects' committed keys
+    session.stage_dm_rows(
+        [
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "SUBJ-01",
+                "SEX": "F",
+                "record_id": 101,
+            },
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "SUBJ-NEW",
+                "SEX": "M",
+                "record_id": 401,
+            },
+        ]
+    )
+    keys_all = session.get_prior_dm_keys_for_dirty_subjects()
+    assert set(keys_all) == {("STUDY1", "SUBJ-01")}
+    assert keys_all[("STUDY1", "SUBJ-01")] == {
+        "_id",
+        "STUDYID",
+        "DOMAIN",
+        "USUBJID",
+        "SEX",
+        "COUNTRY",
+        "RACE",
+    }
+
+    keys_filtered = session.get_prior_dm_keys_for_dirty_subjects(
+        exclude_keys=frozenset({"_id", "COUNTRY"})
+    )
+    assert keys_filtered == {("STUDY1", "SUBJ-01"): {"STUDYID", "DOMAIN", "USUBJID", "SEX", "RACE"}}
+    assert ("STUDY1", "SUBJ-02") not in keys_filtered
+    assert ("STUDY1", "SUBJ-NEW") not in keys_filtered
+
+    # 3. Subject explicitly in uncommitted_voided_dm_subjects is excluded even if dirty
+    session.uncommitted_voided_dm_subjects.add(("STUDY1", "SUBJ-01"))
+    assert session.get_prior_dm_keys_for_dirty_subjects() == {}
+    session.evict_uncommitted_dm()
+
+    # 4. Partial vs full DM void via reconcile_voided_dm
+    session.reconcile_voided_dm(
+        [
+            {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "SUBJ-01", "record_id": 102},
+            {"STUDYID": "STUDY1", "DOMAIN": "DM", "USUBJID": "SUBJ-02", "record_id": 201},
+        ]
+    )
+    void_prior = session.get_prior_dm_keys_for_dirty_subjects(exclude_keys=frozenset({"_id"}))
+    # SUBJ-01 is partially voided (dirty), SUBJ-02 is fully voided (excluded), SUBJ-03 is clean
+    assert set(void_prior) == {("STUDY1", "SUBJ-01")}
+    assert "RACE" in void_prior[("STUDY1", "SUBJ-01")]
+    assert "_id" not in void_prior[("STUDY1", "SUBJ-01")]
+    session.evict_uncommitted_dm()
+
+    # 5. Subject reassignment marks old subject dirty when sibling remains; prior keys preserved
+    session.stage_dm_rows(
+        [
+            {
+                "STUDYID": "STUDY1",
+                "DOMAIN": "DM",
+                "USUBJID": "SUBJ-04",
+                "RACE": "ASIAN",
+                "record_id": 102,
+            }
+        ]
+    )
+    reassign_prior = session.get_prior_dm_keys_for_dirty_subjects(exclude_keys=frozenset({"_id"}))
+    assert set(reassign_prior) == {("STUDY1", "SUBJ-01")}
+    assert "RACE" in reassign_prior[("STUDY1", "SUBJ-01")]
+    assert ("STUDY1", "SUBJ-03") not in reassign_prior
+    assert ("STUDY1", "SUBJ-04") not in reassign_prior

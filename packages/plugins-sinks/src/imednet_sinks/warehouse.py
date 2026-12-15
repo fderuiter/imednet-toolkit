@@ -2425,10 +2425,6 @@ class _SnowflakeSinkCoreMixin:
                 if raw_rd is not None and isinstance(raw_rd, Mapping):
                     _validate_nested_variable_keys(raw_rd)
             session_obj = get_or_create_sdtm_lineage_session(self)
-            prior_dm_keys: dict[tuple[str, str], set[str]] = {
-                subj: {k for row in bucket.values() for k in row}
-                for subj, bucket in session_obj.dm_records.items()
-            }
             pairs = mapper.map_batch_with_sources(active_records, study_key=cfg.study_key)
             non_dm_rows: list[dict[str, Any]] = []
             dm_rows: list[dict[str, Any]] = []
@@ -2458,6 +2454,7 @@ class _SnowflakeSinkCoreMixin:
             flushed_dm: list[dict[str, Any]] = []
             if dm_rows:
                 session_obj.stage_dm_rows(dm_rows, lineage_entries=dm_lineage)
+                prior_dm_keys = session_obj.get_prior_dm_keys_for_dirty_subjects()
                 raw_flushed_dm, dm_muts, _ = session_obj.flush_dm_rows(
                     preserve_record_id=should_preserve_sdtm_record_id(cfg)
                 )
