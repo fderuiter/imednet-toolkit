@@ -119,15 +119,22 @@ def preserve_working_directory_between_tests():
 @pytest.fixture(autouse=True)
 def reset_study_context_between_tests():
     """Reset global study and governance contexts before and after each test to ensure isolation."""
-    from imednet.core.context import _active_base_url, _active_security_key, clear_study_context
+    from imednet.core.context import (
+        _active_base_url,
+        _active_profile,
+        _active_security_key,
+        clear_study_context,
+    )
 
     clear_study_context()
     _active_base_url.set(None)
     _active_security_key.set(None)
+    _active_profile.set(None)
     yield
     clear_study_context()
     _active_base_url.set(None)
     _active_security_key.set(None)
+    _active_profile.set(None)
 
 
 @pytest.fixture(autouse=True)

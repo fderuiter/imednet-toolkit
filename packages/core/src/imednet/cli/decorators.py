@@ -236,6 +236,11 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
                             getattr(sdk_config, "oidc_token", None),
                         )
                     )
+                    sdk_profile = getattr(sdk_config, "profile", None)
+                    if isinstance(sdk_profile, str) and sdk_profile.strip():
+                        from imednet.core.context import profile_context
+
+                        secret_stack.enter_context(profile_context(sdk_profile.strip()))
                 return func(sdk, *args, **kwargs)
             except SystemExit:
                 raise

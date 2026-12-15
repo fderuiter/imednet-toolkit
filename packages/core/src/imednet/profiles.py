@@ -49,6 +49,21 @@ def _validate_study_key(value: str, *, name: str) -> None:
     validate_path_segment(value, name=name)
 
 
+def _validate_profile_name(name: str) -> str:
+    """Validate a profile name against empty values and path traversal."""
+    cleaned = name.strip()
+    if not cleaned:
+        raise ConfigurationError("Profile name must not be empty")
+    from imednet.errors.validation import PathTraversalValidationError
+    from imednet.utils.security import validate_profile_name
+
+    try:
+        validate_profile_name(cleaned)
+    except (PathTraversalValidationError, ValueError) as exc:
+        raise ConfigurationError(f"Invalid profile name {cleaned!r}: {exc}") from None
+    return cleaned
+
+
 def default_config_path() -> Path:
     """Return the path to the unified TOML profile configuration file.
 
@@ -220,9 +235,7 @@ def _clean_optional_bool(
 
 
 def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
-    cleaned_name = name.strip()
-    if not cleaned_name:
-        raise ConfigurationError("Profile name must not be empty")
+    cleaned_name = _validate_profile_name(name)
     if not isinstance(entry, Mapping):
         raise ConfigurationError(f"Profile {cleaned_name!r} must be a TOML table")
     ctx = f"Profile {cleaned_name!r}"
@@ -263,6 +276,8 @@ def load_config_registry(path: Path | str | None = None) -> ConfigRegistry:
         ) from None
 
     active_profile = _clean_optional_str(parsed, "active_profile", context="Config")
+    if active_profile is not None:
+        active_profile = _validate_profile_name(active_profile)
     active_study = _clean_optional_str(parsed, "active_study", context="Config")
     if active_study is not None:
         _validate_study_key(active_study, name="active_study")
@@ -377,9 +392,7 @@ def upsert_profile(
     path: Path | str | None = None,
 ) -> ConfigRegistry:
     """Insert or update *profile* in ``config.toml`` and save atomically."""
-    cleaned_name = profile.name.strip()
-    if not cleaned_name:
-        raise ConfigurationError("Profile name must not be empty")
+    cleaned_name = _validate_profile_name(profile.name)
     if profile.study_key is not None:
         _validate_study_key(profile.study_key, name="study_key")
     normalized = replace(profile, name=cleaned_name)
@@ -397,9 +410,7 @@ def set_active_profile(
     path: Path | str | None = None,
 ) -> ConfigRegistry:
     """Set ``active_profile`` in ``config.toml`` to an existing profile *name*."""
-    cleaned = name.strip()
-    if not cleaned:
-        raise ConfigurationError("Profile name must not be empty")
+    cleaned = _validate_profile_name(name)
     registry = load_config_registry(path)
     if cleaned not in registry.profiles:
         raise ConfigurationError(f"Profile {cleaned!r} is not defined in '{registry.source_path}'")
@@ -414,9 +425,7 @@ def remove_profile(
     path: Path | str | None = None,
 ) -> ConfigRegistry:
     """Remove *name* from ``config.toml``, clearing ``active_profile`` if it matched."""
-    cleaned = name.strip()
-    if not cleaned:
-        raise ConfigurationError("Profile name must not be empty")
+    cleaned = _validate_profile_name(name)
     registry = load_config_registry(path)
     if cleaned not in registry.profiles:
         raise ConfigurationError(f"Profile {cleaned!r} is not defined in '{registry.source_path}'")

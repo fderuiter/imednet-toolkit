@@ -9,8 +9,8 @@ from contextlib import contextmanager
 from typing import Any, Literal, overload
 from unittest.mock import NonCallableMock
 
-from imednet.errors.validation import ConfigurationError, PathTraversalValidationError
-from imednet.utils.security import validate_partition_key
+from imednet.errors.validation import ConfigurationError
+from imednet.utils.security import validate_profile_name
 from imednet.utils.url import sanitize_base_url, validate_path_segment
 from imednet.utils.validators import parse_bool
 
@@ -83,16 +83,7 @@ def security_key_context(security_key: str | None) -> Iterator[None]:
 
 def _validate_profile_value(profile: str | None) -> str | None:
     """Validate an optional profile identifier against empty values and path traversal."""
-    if profile is None:
-        return None
-    if not isinstance(profile, str) or not profile.strip():
-        raise ValueError("Profile name must be a non-empty string.")
-    if profile in {".", ".."}:
-        raise PathTraversalValidationError(
-            f"Partition key must not contain relative directory references: {profile!r}"
-        )
-    validate_partition_key(profile)
-    return profile
+    return validate_profile_name(profile)
 
 
 def set_profile_context(profile: str | None) -> contextvars.Token[str | None]:
@@ -244,16 +235,40 @@ def extract_sdk_security_key(sdk: Any) -> str | None:
     return simulated_fallback
 
 
+def extract_sdk_profile(sdk: Any) -> str | None:
+    """Extract a validated profile name from an SDK or client instance, if present."""
+    if sdk is None:
+        return None
+    cfg = _safe_context_attr(sdk, "config")
+    candidates = (
+        _safe_context_attr(sdk, "profile"),
+        _safe_context_attr(cfg, "profile"),
+        _safe_context_attr(_safe_context_attr(sdk, "_client"), "profile"),
+        _safe_context_attr(_safe_context_attr(sdk, "client"), "profile"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return _validate_profile_value(candidate.strip())
+    wrapped_sync = _safe_context_attr(sdk, "_sync_sdk")
+    if wrapped_sync is not None and wrapped_sync is not sdk:
+        return extract_sdk_profile(wrapped_sync)
+    return None
+
+
 @contextmanager
 def sdk_governance_context(sdk: Any) -> Iterator[None]:
-    """Bind normalized ``base_url`` and ``security_key`` context from *sdk* for the block."""
+    """Bind normalized ``base_url``, ``security_key``, and ``profile`` context from *sdk*."""
     resolved_base = extract_sdk_base_url(sdk)
     resolved_sec = extract_sdk_security_key(sdk)
+    resolved_profile = extract_sdk_profile(sdk)
     token_base = set_base_url_context(resolved_base) if resolved_base is not None else None
     token_sec = set_security_key_context(resolved_sec) if resolved_sec is not None else None
+    token_profile = set_profile_context(resolved_profile) if resolved_profile is not None else None
     try:
         yield
     finally:
+        if token_profile is not None:
+            reset_profile_context(token_profile)
         if token_sec is not None:
             reset_security_key_context(token_sec)
         if token_base is not None:

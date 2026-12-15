@@ -213,3 +213,33 @@ def test_cli_dotenv_single_load_cleanup_and_stdlib_fallback(
     assert "IMEDNET_SIMULATION_MODE" not in os.environ
     assert "IMEDNET_STUDY_KEY" not in os.environ
     assert "IMEDNET_CUSTOM_DOTENV_MARKER" not in os.environ
+
+
+def test_with_sdk_binds_profile_context_from_active_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """@with_sdk binds profile_context from sdk.config.profile and resets it on exit."""
+    from imednet.cli.decorators import with_sdk
+    from imednet.core.context import get_profile_context
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(name="uat-cli", simulation_mode=True, study_key="DEMO"),
+        activate=True,
+        path=cfg_path,
+    )
+
+    observed: list[str | None] = []
+
+    @with_sdk
+    def _sample_cmd(sdk: Any) -> str | None:
+        observed.append(get_profile_context())
+        return sdk.profile
+
+    assert get_profile_context() is None
+    assert _sample_cmd() == "uat-cli"
+    assert observed == ["uat-cli"]
+    assert get_profile_context() is None

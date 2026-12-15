@@ -449,3 +449,59 @@ def test_toml_profile_and_persistent_credential_store_precedence(
     assert cfg_oidc.oidc_token == "profile-oidc-token"  # pragma: allowlist secret
     assert cfg_oidc.api_key is None
     assert cfg_oidc.security_key is None
+
+
+@pytest.mark.parametrize("bad_name", [".", "..", "../escape", "a/b", "a\\b", "bad\x00name"])
+def test_profile_registry_rejects_path_traversal_names(tmp_path: Path, bad_name: str) -> None:
+    """Profile registry enforces the same path-traversal safety as profile_context and StudyTarget."""
+    cfg_path = tmp_path / "config.toml"
+
+    with pytest.raises(ConfigurationError, match="Invalid profile name"):
+        upsert_profile(ProfileConfig(name=bad_name, simulation_mode=True), path=cfg_path)
+
+    with pytest.raises(ConfigurationError, match="Invalid profile name"):
+        set_active_profile(bad_name, path=cfg_path)
+
+    with pytest.raises(ConfigurationError, match="Invalid profile name"):
+        remove_profile(bad_name, path=cfg_path)
+
+    escaped = bad_name.replace("\\", "\\\\").replace('"', '\\"').replace("\x00", "\\u0000")
+    cfg_path.write_text(
+        f'[profiles."{escaped}"]\nsimulation_mode = true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="Invalid profile name"):
+        load_config_registry(cfg_path)
+
+
+def test_sdk_study_context_propagates_profile_context_for_workflow_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ImednetSDK.from_profile binds profile_context inside study_context and resets on exit."""
+    from imednet.core.context import get_profile_context
+
+    for key in (
+        "IMEDNET_PROFILE",
+        "IMEDNET_STUDY_KEY",
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(
+            name="uat-isolated",
+            simulation_mode=True,
+            study_key="STUDY_UAT",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+
+    sdk = ImednetSDK.from_profile("uat-isolated")
+    assert get_profile_context() is None
+    with sdk.study_context("STUDY_UAT"):
+        assert get_profile_context() == "uat-isolated"
+    assert get_profile_context() is None
