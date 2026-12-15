@@ -38,6 +38,7 @@ from scripts.validate_docs import (
     check_env_vars_documented,
     check_examples_index_parity,
     check_governance_and_issue_templates,
+    check_hatch_run_commands,
     check_no_autodoc_typehints_dependency,
     check_no_duplicate_suppression,
     check_package_docs,
@@ -2134,3 +2135,97 @@ def test_find_stale_schema_cache_claims_handles_multiline_and_adversarial_inputs
     assert _find_stale_schema_cache_claims(adversarial_continuations) == []
     elapsed = time.perf_counter() - start
     assert elapsed < 0.25, f"Expected linear-time scan (<0.25s), took {elapsed:.3f}s"
+
+
+def test_check_hatch_run_commands_passes_on_repository() -> None:
+    """Live repository docs and templates only invoke declared Hatch scripts."""
+    assert check_hatch_run_commands() is False
+
+
+def test_check_hatch_run_commands_validates_declared_and_rejects_raw(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """check_hatch_run_commands allows declared scripts and flags undeclared raw commands."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.hatch.envs.default.scripts]\n'
+        'verify = "uv run pytest"\n'
+        'docs = "uv run python scripts/build_docs.py"\n\n'
+        '[tool.hatch.envs.lint.scripts]\n'
+        'mypy-check = "uv run mypy"\n'
+        'all = "uv run python scripts/run_quality_gates.py"\n\n'
+        '[tool.hatch.envs.quality.scripts]\n'
+        'all = ["hatch run lint:all"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "how-to").mkdir(parents=True)
+    (tmp_path / "docs" / "agents").mkdir(parents=True)
+    (tmp_path / "docs" / "superpowers").mkdir(parents=True)
+    (tmp_path / "docs" / "_build").mkdir(parents=True)
+    (tmp_path / ".github").mkdir(parents=True)
+
+    (tmp_path / "README.md").write_text(
+        "Run `hatch run verify` or `uvx hatch run quality:all`.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "CONTRIBUTING.md").write_text(
+        "Run `hatch run docs.` and `hatch run lint:mypy-check packages/core/src/imednet`.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".github" / "PULL_REQUEST_TEMPLATE.md").write_text(
+        "- [ ] `hatch run lint:all`\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "how-to" / "verification.rst").write_text(
+        ".. code-block:: bash\n\n   hatch run verify\n   uvx hatch run lint:mypy-check\n",
+        encoding="utf-8",
+    )
+    # Excluded archived/generated directories should not trigger errors
+    (tmp_path / "docs" / "agents" / "notes.md").write_text(
+        "Legacy `hatch run mypy` note.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "superpowers" / "plan.md").write_text(
+        "Legacy `hatch run pytest` note.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "_build" / "out.md").write_text(
+        "Generated `hatch run python` note.\n",
+        encoding="utf-8",
+    )
+
+    assert check_hatch_run_commands(tmp_path) is False
+    capsys.readouterr()
+
+    # Raw commands across scanned files must fail with file path and line number
+    bad_cases = [
+        (
+            "docs/how-to/verification.rst",
+            "Run ``hatch run mypy packages/core/src/imednet``\n",
+            "mypy",
+        ),
+        ("docs/how-to/verification.rst", "Run ``hatch run pytest -q``\n", "pytest"),
+        (
+            "docs/how-to/verification.rst",
+            "Run ``hatch run python examples/custom_retry.py``\n",
+            "python",
+        ),
+        ("CONTRIBUTING.md", "Run `uvx hatch run ruff check .`\n", "ruff"),
+        ("README.md", "Run `hatch run lint:nonexistent`\n", "lint:nonexistent"),
+        (
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "- [ ] `hatch run unknown:script`\n",
+            "unknown:script",
+        ),
+    ]
+    for rel_path, content, expected_target in bad_cases:
+        target_file = tmp_path / rel_path
+        original = target_file.read_text(encoding="utf-8")
+        try:
+            target_file.write_text(f"Line 1\n{content}", encoding="utf-8")
+            assert check_hatch_run_commands(tmp_path) is True
+            captured = capsys.readouterr().out
+            assert f"hatch run {expected_target}" in captured
+            assert f"{rel_path}:2" in captured
+        finally:
+            target_file.write_text(original, encoding="utf-8")
