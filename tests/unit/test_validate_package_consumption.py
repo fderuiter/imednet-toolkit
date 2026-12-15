@@ -70,10 +70,10 @@ def _write_fake_workspace(root: Path) -> tuple[Path, Path, dict[str, Path]]:
 
 def test_checked_in_manifests_have_complete_isolated_scenarios() -> None:
     extras = vpc.collect_manifest_extras()
-    assert len(extras["imednet"]) == 7
+    assert len(extras["imednet"]) == 9
     assert len(extras["imednet-plugins-sinks"]) == 4
     assert len(extras["apache-airflow-providers-imednet"]) == 10
-    assert sum(len(v) for v in extras.values()) == 21
+    assert sum(len(v) for v in extras.values()) == 23
 
     scenarios = vpc.build_scenarios()
     vpc.verify_manifest_extra_coverage(scenarios)

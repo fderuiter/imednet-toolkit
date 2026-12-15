@@ -2037,7 +2037,7 @@ def _extra_requires_check(dist_name: str, extra_name: str, expected_pkgs: Sequen
 
 
 def build_scenarios() -> list[dict[str, Any]]:
-    """Build isolated validation scenarios covering base packages and all 21 extras."""
+    """Build isolated validation scenarios covering base packages and all 23 extras."""
     return [
         # ------------------------------------------------------------------
         # Base workspace package scenarios
