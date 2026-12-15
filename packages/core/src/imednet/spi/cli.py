@@ -199,7 +199,7 @@ _LAZY_ARGS_NAMES = frozenset(
         "prepare_list_query",
     }
 )
-_LAZY_PROFILE_NAMES = frozenset(
+_LAZY_PROFILE_CONSTANTS = frozenset(
     {
         "AUTH_MODE_API_KEY",
         "AUTH_MODE_OIDC",
@@ -208,12 +208,20 @@ _LAZY_PROFILE_NAMES = frozenset(
         "PROFILES_FILE_ENV",
         "PROFILE_ENV",
         "SESSION_FILE_ENV",
+    }
+)
+_LAZY_PROFILE_TYPES = frozenset(
+    {
         "AuthMode",
         "EnvironmentTier",
         "ProfileRegistry",
         "ProfileSpec",
         "SessionState",
         "SessionStateStore",
+    }
+)
+_LAZY_PROFILE_FUNCTIONS = frozenset(
+    {
         "build_profile_sdk",
         "default_profiles_path",
         "default_session_path",
@@ -224,6 +232,7 @@ _LAZY_PROFILE_NAMES = frozenset(
         "resolve_profile_config",
     }
 )
+_LAZY_PROFILE_NAMES = _LAZY_PROFILE_CONSTANTS | _LAZY_PROFILE_TYPES | _LAZY_PROFILE_FUNCTIONS
 _LAZY_CREDENTIAL_NAMES = frozenset({"CredentialSource", "Credentials"})
 
 
