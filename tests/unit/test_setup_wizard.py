@@ -217,3 +217,57 @@ def test_setup_wizard_bash_syntax() -> None:
         text=True,
     )
     assert result.returncode == 0, f"Bash syntax check failed: {result.stderr}"
+
+
+def test_setup_wizard_hardening_permissions_oidc_cleanup_and_safe_env_load(
+    tmp_path: Path,
+) -> None:
+    """Verify setup-imednet-env.sh enforces 0600, removes stale OIDC token, and avoids shell execution."""
+    import os
+    import stat
+
+    wizard_path = _get_setup_wizard_path()
+    content = wizard_path.read_text(encoding="utf-8")
+
+    # Static checks on wizard script
+    assert "chmod 600" in content
+    assert "delete_env IMEDNET_OIDC_TOKEN" in content
+    assert 'source "$ENV_FILE"' not in content
+    assert 'load_env_file "$ENV_FILE"' in content
+
+    # Extract library functions (everything before TOTAL_STAGES=6) and run them in bash
+    lib_code = content.split("TOTAL_STAGES=6", maxsplit=1)[0]
+    env_file = tmp_path / ".env"
+    pwn_marker = tmp_path / "pwned"
+
+    bash_harness = f"""
+{lib_code}
+ENV_FILE={str(env_file)!r}
+write_env IMEDNET_OIDC_TOKEN "stale-oidc-token"
+write_env IMEDNET_API_KEY "my api key with spaces"
+write_env IMEDNET_METACHAR '$(touch {pwn_marker});echo_literal'
+delete_env IMEDNET_OIDC_TOKEN
+load_env_file "$ENV_FILE"
+printf 'API=%s\\n' "$IMEDNET_API_KEY"
+printf 'META=%s\\n' "$IMEDNET_METACHAR"
+printf 'OIDC=%s\\n' "${{IMEDNET_OIDC_TOKEN:-UNSET}}"
+"""
+    res = subprocess.run(
+        ["bash", "-c", bash_harness],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not pwn_marker.exists(), "Shell metacharacter in .env was executed!"
+    assert "API=my api key with spaces" in res.stdout
+    assert f"META=$(touch {pwn_marker});echo_literal" in res.stdout
+    assert "OIDC=UNSET" in res.stdout
+    assert "IMEDNET_OIDC_TOKEN" not in env_file.read_text(encoding="utf-8")
+    if os.name == "posix":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # Verify .env.example includes permission & auth login guidance
+    env_example = (_get_repo_root() / ".env.example").read_text(encoding="utf-8")
+    assert "chmod 600" in env_example
+    assert "imednet auth login" in env_example
