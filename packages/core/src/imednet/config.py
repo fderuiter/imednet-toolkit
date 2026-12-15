@@ -238,6 +238,13 @@ def merge_config_overrides(
     return config if updated == config else updated
 
 
+def _resolve_persistent_store() -> CredentialSource | None:
+    """Resolve the default persistent credential store if configured or available."""
+    from imednet.auth.stores import resolve_credential_store
+
+    return resolve_credential_store()
+
+
 def load_config(
     api_key: str | None = None,
     security_key: str | None = None,
@@ -252,7 +259,13 @@ def load_config(
     require_credentials: bool = True,
     has_transport: bool = False,
 ) -> Config:
-    """Return configuration using arguments or environment variables.
+    """Return configuration using arguments, credential source, environment, or persistent store.
+
+    Credential precedence per field is:
+    1. Explicit function arguments
+    2. Caller-provided ``credential_source`` snapshot
+    3. ``IMEDNET_*`` environment variables (and opt-in ``.env`` in CLI)
+    4. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted vault)
 
     Args:
         api_key: The API key for authentication. Defaults to IMEDNET_API_KEY environment variable.
@@ -307,6 +320,24 @@ def load_config(
             simulation_mode = parse_bool(env_simulation_mode, strict=False)
         else:
             simulation_mode = False
+
+    if (
+        require_credentials
+        and not simulation_mode
+        and not has_transport
+        and oidc_token is None
+        and (api_key is None or security_key is None)
+    ):
+        persistent_store = _resolve_persistent_store()
+        if persistent_store is not None:
+            stored = _read_credential_source(persistent_store)
+            has_higher_api_pair_input = api_key is not None or security_key is not None
+            if api_key is None:
+                api_key = stored.api_key
+            if security_key is None:
+                security_key = stored.security_key
+            if not has_higher_api_pair_input and oidc_token is None:
+                oidc_token = stored.oidc_token
 
     resolved_result_policy = parse_result_resolution_policy(
         result_resolution_policy
