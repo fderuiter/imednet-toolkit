@@ -221,6 +221,8 @@ def test_provider_info_and_hook_metadata_contract():
         "timeout",
         "strict_mode",
         "simulation_mode",
+        "study_key",
+        "result_resolution_policy",
     }
 
     eps = entry_points(group="apache_airflow_provider")
