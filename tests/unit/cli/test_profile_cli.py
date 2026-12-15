@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import sys
@@ -25,22 +23,24 @@ class _CliResult:
 
 
 class _LocalCliRunner:
+    def __init__(self, capsys: pytest.CaptureFixture[str]) -> None:
+        self._capsys = capsys
+
     def invoke(self, app_fn: Any, args: list[str]) -> _CliResult:
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        self._capsys.readouterr()
         exit_code = 0
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            try:
-                app_fn(args)
-            except SystemExit as exc:
-                exit_code = exc.code if isinstance(exc.code, int) else 1
-        return _CliResult(exit_code=exit_code, stdout=out_buf.getvalue(), stderr=err_buf.getvalue())
+        try:
+            app_fn(args)
+        except SystemExit as exc:
+            exit_code = exc.code if isinstance(exc.code, int) else 1
+        captured = self._capsys.readouterr()
+        return _CliResult(exit_code=exit_code, stdout=captured.out, stderr=captured.err)
 
 
 @pytest.fixture
-def runner() -> _LocalCliRunner:
+def runner(capsys: pytest.CaptureFixture[str]) -> _LocalCliRunner:
     """Provide a lightweight CLI runner capturing stdout, stderr, and exit codes."""
-    return _LocalCliRunner()
+    return _LocalCliRunner(capsys)
 
 
 def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:

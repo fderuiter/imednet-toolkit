@@ -786,7 +786,6 @@ jobs:
         if: >-
           always() &&
           !cancelled() &&
-          github.ref == 'refs/heads/main' &&
           hashFiles('.cache/verification/fuzz_corpus/**') != '' &&
           steps.restore-fuzz-corpus.outputs.cache-matched-key != format('fuzz-corpus-{0}-sha256-{1}', runner.os, hashFiles('.cache/verification/fuzz_corpus/**'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

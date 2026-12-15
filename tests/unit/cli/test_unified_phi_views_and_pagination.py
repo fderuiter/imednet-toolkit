@@ -175,10 +175,18 @@ def test_encrypted_store_upper_snake_and_camel_case_phi_masked_across_commands(
     b_tok = set_base_url_context(None)
     s_tok = set_security_key_context(None)
     try:
-        # Dedicated 0600 local key-ring decrypts commits without volatile sdk.security_key context
-        resolved_cfg = resolve_study_configuration(study_key)
-        assert resolved_cfg is not None
-        assert resolved_cfg.phi_fields == ["CUSTOM_SECRET_NOTE", "patientAlias"]
+        # Cross-origin isolation (#2411): commits under scoped-origin do not leak to default origin
+        assert resolve_study_configuration(study_key) is None
+
+        # Dedicated 0600 local key-ring (#2410) decrypts commits for the matching origin
+        # without volatile sdk.security_key context
+        origin_tok = set_base_url_context("https://scoped-origin.imednet.example")
+        try:
+            resolved_cfg = resolve_study_configuration(study_key)
+            assert resolved_cfg is not None
+            assert resolved_cfg.phi_fields == ["CUSTOM_SECRET_NOTE", "patientAlias"]
+        finally:
+            set_base_url_context(origin_tok)
         resolved_phi = spi_cli.resolve_cli_phi_fields(study_key, sdk=sdk)
         assert {"customsecretnote", "patientalias"}.issubset(resolved_phi)
 

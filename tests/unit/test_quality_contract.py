@@ -3280,7 +3280,6 @@ def test_main_assurance_core_coverage_and_build_descendants_guard_skipped_build(
         str(deep_steps["Save Fuzzing Corpus Cache"].get("if", "")).split()
     )
     assert "!cancelled()" in deep_save_corpus_if
-    assert "github.ref == 'refs/heads/main'" in deep_save_corpus_if
     deep_report_step = deep_steps["Save Verification Artifact"]
     assert "!cancelled()" in str(deep_report_step.get("if", ""))
     assert deep_report_step.get("with", {}).get("retention-days") == 5
