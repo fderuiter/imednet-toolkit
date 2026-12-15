@@ -38,6 +38,7 @@ from imednet.models.sdtm import (
     resolve_sdtm_domain,
     transform_records_to_sdtm,
     transform_records_to_sdtm_rows,
+    validate_sdtm_domain,
 )
 from imednet.utils.dates import normalize_iso_date
 from imednet.utils.validators import (
@@ -1723,4 +1724,5 @@ __all__ = [
     "transform_records_to_sdtm",
     "transform_records_to_sdtm_rows",
     "validate_cdash_variable",
+    "validate_sdtm_domain",
 ]
