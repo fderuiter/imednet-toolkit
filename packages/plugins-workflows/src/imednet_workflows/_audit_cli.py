@@ -32,6 +32,7 @@ from imednet.spi.cli import (
 )
 from imednet.spi.utils import (
     REVISION_DATE_ATTRIBUTES,
+    PathTraversalValidationError,
     build_study_sensitivity_registry,
     compile_sort_parameter,
     normalize_utc_timestamp_bound,
@@ -40,6 +41,8 @@ from imednet.spi.utils import (
     sanitize_diagnostic_text,
     sdk_governance_context,
 )
+
+from ._store_paths import resolve_audit_lakehouse_db_path
 
 if TYPE_CHECKING:
     from imednet import ImednetSDK
@@ -58,12 +61,6 @@ def _resolve_audit_odm_target(output: str) -> Path | None:
             return None
         return candidate
     return None
-
-
-def _is_ephemeral_memory_db(db_path: str) -> bool:
-    """Return True when *db_path* targets an in-memory DuckDB instance."""
-    stripped = db_path.strip().lower()
-    return stripped == ":memory:" or stripped.startswith(":memory:")
 
 
 def setup_audit_parsers(
@@ -384,10 +381,12 @@ def setup_audit_parsers(
     ingest_parser.add_argument(
         "--db-path",
         dest="db_path",
-        default="./audit_lakehouse.duckdb",
+        default=None,
         help=(
-            "Path to DuckDB database file, or ':memory:' when paired with -o/--output "
-            "(default: ./audit_lakehouse.duckdb)."
+            "Path to DuckDB database file or ':memory:' for ephemeral runs "
+            "(defaults to IMEDNET_AUDIT_LAKEHOUSE_DB_PATH, "
+            "~/.imednet/<origin>/audit_lakehouse.duckdb, or "
+            "~/.imednet/simulation/audit_lakehouse.duckdb in simulation mode)."
         ),
     )
     ingest_parser.add_argument(
@@ -455,7 +454,7 @@ def setup_audit_parsers(
     def ingest_revisions_cmd(
         sdk: ImednetSDK,
         study_key: str,
-        db_path: str = "./audit_lakehouse.duckdb",
+        db_path: str | None = None,
         mode: Literal["append", "replace"] = "append",
         start_date: str | None = None,
         end_date: str | None = None,
@@ -468,18 +467,20 @@ def setup_audit_parsers(
         no_interactive: bool = False,
     ) -> None:
         del no_interactive
-        if _is_ephemeral_memory_db(db_path) and not output:
-            print_error(
-                "Error: Ephemeral '--db-path :memory:' discards ingested tables on exit when no "
-                "export file is specified. Omit '--db-path' (or pass '--db-path "
-                "./audit_lakehouse.duckdb') to persist DuckDB tables, or add "
-                "'-o/--output <path.json|path.csv>' to export history."
-            )
-            sys.exit(1)
-
         resolved_format = resolve_output_format(output_format)
         custom_phi = resolve_phi_fields(study_key, sdk=sdk)
         study_reg = build_study_sensitivity_registry(custom_phi)
+        try:
+            resolved_db_path = resolve_audit_lakehouse_db_path(db_path, sdk=sdk)
+        except PathTraversalValidationError as exc:
+            sanitized_err = redact_cli_secrets(
+                sanitize_diagnostic_text(
+                    redact_sensitive_text(str(exc), registry=study_reg),
+                    registry=study_reg,
+                )
+            )
+            print_error(f"Error: {sanitized_err}")
+            sys.exit(1)
 
         chain_kwargs: dict[str, Any] = {}
         if validate_chain or allow_partial is not None:
@@ -488,7 +489,7 @@ def setup_audit_parsers(
 
         history_rows: list[dict[str, Any]] = []
         workflow_cls = resolve_attr("DuckDBIngestionWorkflow")
-        with workflow_cls(sdk, db_path=db_path, mask_phi=mask_phi) as lakehouse:
+        with workflow_cls(sdk, db_path=resolved_db_path, mask_phi=mask_phi) as lakehouse:
             try:
                 inserted = lakehouse.ingest_revisions(
                     study_key,
@@ -587,7 +588,7 @@ def setup_audit_parsers(
 
         summary_row = {
             "study_key": study_key,
-            "db_path": db_path,
+            "db_path": resolved_db_path,
             "mode": mode,
             "inserted": int(inserted),
             "mask_phi": bool(mask_phi),
@@ -615,14 +616,6 @@ def setup_audit_parsers(
         study_key = resolve_study_key(ingest_parser, args, required=True)
         assert study_key is not None
         validate_cli_path_segment(study_key, name="study_key")
-        if _is_ephemeral_memory_db(str(getattr(args, "db_path", ""))) and not output_arg:
-            print_error(
-                "Error: Ephemeral '--db-path :memory:' discards ingested tables on exit when no "
-                "export file is specified. Omit '--db-path' (or pass '--db-path "
-                "./audit_lakehouse.duckdb') to persist DuckDB tables, or add "
-                "'-o/--output <path.json|path.csv>' to export history."
-            )
-            sys.exit(1)
         study_reg = build_study_sensitivity_registry(resolve_phi_fields(study_key))
 
         try:

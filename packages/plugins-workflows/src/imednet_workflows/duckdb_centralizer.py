@@ -6,11 +6,13 @@ Provides an incremental record centralization pipeline using DuckDB.
 from __future__ import annotations
 
 import inspect
+import os
 import re
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from datetime import UTC, date, datetime
 from enum import Enum
+from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self
 from uuid import uuid4
@@ -30,6 +32,12 @@ from imednet.spi.utils import (
     sdk_governance_context,
 )
 
+from ._store_paths import (
+    ensure_secure_directory,
+    expand_store_path,
+    harden_posix_files,
+    is_ephemeral_memory_db,
+)
 from ._workflow_helpers import ensure_sync_workflow_mode
 from .data_extraction import AsyncDataExtractionWorkflow, DataExtractionWorkflow
 
@@ -135,9 +143,29 @@ class _DuckDBCentralizerBase:
                 "Install with `pip install 'imednet[duckdb]'`."
             ) from error
 
-        self._connection: Any = duckdb.connect(db_path)
+        resolved_db_path = db_path
+        self._db_file_path: Path | None = None
+        if isinstance(db_path, (str, os.PathLike)):
+            raw_db_path = os.fspath(db_path).strip()
+            if raw_db_path and not is_ephemeral_memory_db(raw_db_path):
+                file_path = expand_store_path(raw_db_path)
+                ensure_secure_directory(
+                    file_path.parent,
+                    harden_existing_leaf=file_path.parent.parent.name == ".imednet",
+                )
+                self._db_file_path = file_path
+                resolved_db_path = str(file_path)
+
+        self._connection: Any = duckdb.connect(resolved_db_path)
+        self._harden_db_files()
         self._mask_phi = bool(mask_phi)
         self._closed = False
+
+    def _harden_db_files(self) -> None:
+        """Enforce 0600 permissions on file-backed DuckDB database and .wal sidecar on POSIX."""
+        if self._db_file_path is None:
+            return
+        harden_posix_files((self._db_file_path, Path(f"{self._db_file_path}.wal")))
 
     def close(self) -> None:
         """Close the underlying DuckDB connection idempotently."""
@@ -146,6 +174,7 @@ class _DuckDBCentralizerBase:
         self._closed = True
         if self._connection is not None:
             self._connection.close()
+        self._harden_db_files()
 
     def __enter__(self) -> Self:
         """Enter the context manager and return the workflow instance."""
@@ -461,6 +490,7 @@ class _DuckDBCentralizerBase:
                 raise
         finally:
             self._connection.unregister(view_name)
+            self._harden_db_files()
 
         return max(0, len(rows) - existing_overlap_count)
 
@@ -661,6 +691,7 @@ class _DuckDBCentralizerBase:
             {history_union_sql}
             """
         self._connection.execute(combined_history_query)  # nosem
+        self._harden_db_files()
 
     def _ensure_bronze_table(self) -> None:
         """Ensure the bronze_revisions table and record_revisions view exist in DuckDB."""
