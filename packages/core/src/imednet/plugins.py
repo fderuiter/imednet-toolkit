@@ -1990,6 +1990,7 @@ class MongoDbSinkConfigProtocol(Protocol):
     max_buffered_records: int | None
     as_sdtm: bool
     sdtm_domain: str | None
+    allow_custom_sdtm_domain: bool
     standards_profile: str | Any | None
     min_standards_score: float | None
     naming_convention: str | None
@@ -2031,6 +2032,7 @@ class MongoDbSinkConfigFactoryProtocol(Protocol):
         max_buffered_records: int | None = None,
         as_sdtm: bool = False,
         sdtm_domain: str | None = None,
+        allow_custom_sdtm_domain: bool = False,
         standards_profile: str | Any | None = None,
         min_standards_score: float | None = None,
         naming_convention: str | None = None,
@@ -2153,6 +2155,7 @@ class Neo4jSinkConfigProtocol(Protocol):
     max_buffered_records: int | None
     as_sdtm: bool
     sdtm_domain: str | None
+    allow_custom_sdtm_domain: bool
     standards_profile: str | Any | None
     min_standards_score: float | None
     naming_convention: str | None
@@ -2194,6 +2197,7 @@ class Neo4jSinkConfigFactoryProtocol(Protocol):
         max_buffered_records: int | None = None,
         as_sdtm: bool = False,
         sdtm_domain: str | None = None,
+        allow_custom_sdtm_domain: bool = False,
         standards_profile: str | Any | None = None,
         min_standards_score: float | None = None,
         naming_convention: str | None = None,
@@ -2317,6 +2321,7 @@ class SnowflakeSinkConfigProtocol(Protocol):
     max_buffered_records: int | None
     as_sdtm: bool
     sdtm_domain: str | None
+    allow_custom_sdtm_domain: bool
     standards_profile: str | Any | None
     min_standards_score: float | None
     naming_convention: str | None
@@ -2358,6 +2363,7 @@ class SnowflakeSinkConfigFactoryProtocol(Protocol):
         max_buffered_records: int | None = None,
         as_sdtm: bool = False,
         sdtm_domain: str | None = None,
+        allow_custom_sdtm_domain: bool = False,
         standards_profile: str | Any | None = None,
         min_standards_score: float | None = None,
         naming_convention: str | None = None,

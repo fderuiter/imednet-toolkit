@@ -1,0 +1,405 @@
+"""CLI commands for managing persistent iMednet authentication credentials."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+from typing import Any
+
+from imednet.auth.credentials import Credentials, CredentialStore
+from imednet.auth.stores import (
+    CREDENTIAL_BACKEND_ENV,
+    VAULT_KEY_ENV,
+    VAULT_PASSPHRASE_ENV,
+    EncryptedFileCredentialStore,
+    KeyringCredentialStore,
+    default_vault_path,
+    resolve_credential_store,
+)
+from imednet.errors.validation import ConfigurationError
+from imednet.utils.validators import parse_bool
+
+from ..decorators import cli_secret_context, redact_cli_secrets
+from ..utils.args import add_output_format, resolve_output_format
+from ..utils.output import emit_json, print_error, write_stdout
+from ..utils.terminal import SIMULATION_MODE_ENV, supports_interactive_stdin
+
+
+def _prompt_secret(prompt: str) -> str:
+    """Prompt for a masked secret value on an interactive TTY."""
+    if not supports_interactive_stdin():
+        raise ConfigurationError(
+            "Interactive TTY required to prompt for credentials; pass flags or set "
+            "environment variables in non-interactive sessions."
+        )
+    return getpass.getpass(prompt).strip()
+
+
+def _resolve_store_for_command(
+    *,
+    backend: str | None,
+    vault_path: str | None,
+    vault_key: str | None = None,
+    vault_passphrase: str | None = None,
+    for_write: bool = False,
+) -> CredentialStore | None:
+    """Resolve a persistent credential store from CLI flags and environment."""
+    return resolve_credential_store(
+        backend=backend,
+        vault_path=vault_path,
+        vault_key=vault_key,
+        vault_passphrase=vault_passphrase,
+        for_write=for_write,
+    )
+
+
+def _is_env_configured(var_name: str) -> bool:
+    """Return True when *var_name* is set to a non-empty value in the environment."""
+    return bool(os.environ.get(var_name, "").strip())
+
+
+def _describe_store_backend(store: CredentialStore | None) -> str:
+    """Return a human-readable backend identifier without exposing secrets."""
+    if isinstance(store, KeyringCredentialStore):
+        return "keyring"
+    if isinstance(store, EncryptedFileCredentialStore):
+        return "vault"
+    return "none"
+
+
+def _cmd_login(args: argparse.Namespace) -> None:
+    """Persist API key/security key or OIDC token into the active credential store."""
+    resolved_format = resolve_output_format(getattr(args, "output_format", None))
+    backend_arg: str | None = getattr(args, "backend", None)
+    auth_mode: str | None = getattr(args, "auth_mode", None)
+    api_key: str | None = getattr(args, "api_key", None)
+    security_key: str | None = getattr(args, "security_key", None)
+    oidc_token: str | None = getattr(args, "oidc_token", None)
+    vault_path: str | None = getattr(args, "vault_path", None)
+    vault_key: str | None = getattr(args, "vault_key", None)
+    vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
+
+    with cli_secret_context(api_key, security_key, oidc_token, vault_key, vault_passphrase):
+        try:
+            if auth_mode is None:
+                auth_mode = "oidc" if oidc_token is not None else "api-key"
+
+            if auth_mode == "oidc":
+                if not oidc_token:
+                    oidc_token = _prompt_secret("OIDC Bearer Token: ")
+                if not oidc_token:
+                    raise ConfigurationError("OIDC token cannot be empty.")
+                creds = Credentials(oidc_token=oidc_token)
+            else:
+                if not api_key:
+                    api_key = _prompt_secret("iMednet API Key: ")
+                if not security_key:
+                    security_key = _prompt_secret("iMednet Security Key: ")
+                if not api_key or not security_key:
+                    raise ConfigurationError("Both API key and security key are required.")
+                creds = Credentials(api_key=api_key, security_key=security_key)
+
+            with cli_secret_context(creds.api_key, creds.security_key, creds.oidc_token):
+                store = _resolve_store_for_command(
+                    backend=backend_arg,
+                    vault_path=vault_path,
+                    vault_key=vault_key,
+                    vault_passphrase=vault_passphrase,
+                    for_write=True,
+                )
+                if store is None:
+                    raise ConfigurationError(
+                        "No persistent credential backend is available. Install "
+                        "'imednet[keyring]' for OS keyring support or 'imednet[crypto]' "
+                        "for encrypted vault fallback."
+                    )
+
+                if (
+                    isinstance(store, EncryptedFileCredentialStore)
+                    and not store.has_unlock_material()
+                ):
+                    if not supports_interactive_stdin():
+                        raise ConfigurationError(
+                            "Encrypted vault requires a key or passphrase in non-interactive "
+                            f"sessions. Set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV}."
+                        )
+                    passphrase = _prompt_secret("Vault passphrase: ")
+                    confirm = _prompt_secret("Confirm vault passphrase: ")
+                    if not passphrase:
+                        raise ConfigurationError("Vault passphrase cannot be empty.")
+                    if passphrase != confirm:
+                        raise ConfigurationError("Vault passphrases do not match.")
+                    with cli_secret_context(passphrase):
+                        store = EncryptedFileCredentialStore(
+                            path=store.path,
+                            passphrase=passphrase,
+                        )
+                        store.set_credentials(creds)
+                else:
+                    store.set_credentials(creds)
+
+                backend_name = _describe_store_backend(store)
+                item: dict[str, Any] = {
+                    "action": "login",
+                    "backend": backend_name,
+                    "auth_mode": auth_mode,
+                    "stored": True,
+                }
+                if isinstance(store, EncryptedFileCredentialStore):
+                    item["vault_path"] = str(store.path)
+                    item["permissions"] = store.file_mode_octal()
+
+                if resolved_format == "json":
+                    emit_json([item], "auth")
+                    return
+
+                if isinstance(store, EncryptedFileCredentialStore):
+                    write_stdout(
+                        f"Credentials saved to encrypted vault ({store.path}, mode {item['permissions']})."
+                    )
+                else:
+                    write_stdout(f"Credentials saved to {backend_name} backend.")
+        except ConfigurationError as exc:
+            print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+        except Exception as exc:
+            print_error(f"Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+
+
+def _cmd_logout(args: argparse.Namespace) -> None:
+    """Remove persisted credentials from the active credential store."""
+    resolved_format = resolve_output_format(getattr(args, "output_format", None))
+    backend_arg: str | None = getattr(args, "backend", None)
+    vault_path: str | None = getattr(args, "vault_path", None)
+
+    try:
+        store = _resolve_store_for_command(
+            backend=backend_arg,
+            vault_path=vault_path,
+            for_write=False,
+        )
+        backend_name = _describe_store_backend(store)
+        if store is not None:
+            store.clear()
+        item: dict[str, Any] = {
+            "action": "logout",
+            "backend": backend_name,
+            "cleared": store is not None,
+        }
+        if isinstance(store, EncryptedFileCredentialStore):
+            item["vault_path"] = str(store.path)
+
+        if resolved_format == "json":
+            emit_json([item], "auth")
+            return
+
+        if store is None:
+            write_stdout("No active persistent credential store configured; nothing to clear.")
+        else:
+            write_stdout(f"Cleared stored credentials from {backend_name} backend.")
+    except ConfigurationError as exc:
+        print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+    except Exception as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+
+def _cmd_status(args: argparse.Namespace) -> None:
+    """Report active credential source and backend status without printing secrets."""
+    resolved_format = resolve_output_format(getattr(args, "output_format", None))
+    backend_arg: str | None = getattr(args, "backend", None)
+    vault_path_arg: str | None = getattr(args, "vault_path", None)
+
+    has_env_oidc = _is_env_configured("IMEDNET_OIDC_TOKEN")
+    has_env_api = _is_env_configured("IMEDNET_API_KEY")
+    has_env_security = _is_env_configured("IMEDNET_SECURITY_KEY")
+    env_simulation = parse_bool(os.getenv(SIMULATION_MODE_ENV, "false"), strict=False)
+
+    keyring_available = KeyringCredentialStore.is_available()
+    vault_available = EncryptedFileCredentialStore.is_available()
+    effective_vault_path = (
+        EncryptedFileCredentialStore(path=vault_path_arg).path
+        if vault_path_arg is not None
+        else default_vault_path()
+    )
+
+    try:
+        store = _resolve_store_for_command(
+            backend=backend_arg,
+            vault_path=vault_path_arg,
+            for_write=False,
+        )
+    except ConfigurationError as exc:
+        print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    backend_name = _describe_store_backend(store)
+    store_state = "unconfigured"
+    store_auth_mode: str | None = None
+    vault_permissions: str | None = None
+
+    if isinstance(store, EncryptedFileCredentialStore):
+        if not store.path.exists():
+            store_state = "empty"
+        else:
+            vault_permissions = store.file_mode_octal()
+            if not store.has_unlock_material():
+                store_state = "locked"
+            else:
+                try:
+                    snapshot = store.get_credentials()
+                except Exception:
+                    store_state = "error"
+                else:
+                    if snapshot is None:
+                        store_state = "empty"
+                    else:
+                        store_state = "configured"
+                        if snapshot.oidc_token:
+                            store_auth_mode = "oidc"
+                        elif snapshot.api_key and snapshot.security_key:
+                            store_auth_mode = "api-key"
+    elif isinstance(store, KeyringCredentialStore):
+        try:
+            snapshot = store.get_credentials()
+        except Exception:
+            store_state = "error"
+        else:
+            if snapshot is None:
+                store_state = "empty"
+            else:
+                store_state = "configured"
+                if snapshot.oidc_token:
+                    store_auth_mode = "oidc"
+                elif snapshot.api_key and snapshot.security_key:
+                    store_auth_mode = "api-key"
+
+    if env_simulation:
+        active_source = "simulation"
+        active_auth_mode = "simulation"
+    elif has_env_oidc:
+        active_source = "environment"
+        active_auth_mode = "oidc"
+    elif has_env_api and has_env_security:
+        active_source = "environment"
+        active_auth_mode = "api-key"
+    elif store_state == "configured" and store_auth_mode is not None:
+        active_source = backend_name
+        active_auth_mode = store_auth_mode
+    else:
+        active_source = "none"
+        active_auth_mode = "unconfigured"
+
+    status_record: dict[str, Any] = {
+        "active_source": active_source,
+        "auth_mode": active_auth_mode,
+        "backend": backend_name,
+        "configured_backend": backend_arg or os.getenv(CREDENTIAL_BACKEND_ENV, "auto"),
+        "store_state": store_state,
+        "keyring_available": keyring_available,
+        "vault_available": vault_available,
+        "vault_path": str(effective_vault_path),
+        "vault_exists": effective_vault_path.exists(),
+        "vault_permissions": vault_permissions,
+        "env_api_key_set": has_env_api,
+        "env_security_key_set": has_env_security,
+        "env_oidc_token_set": has_env_oidc,
+        "simulation_mode": env_simulation,
+    }
+
+    if resolved_format == "json":
+        emit_json([status_record], "auth")
+        return
+
+    lines = [
+        f"Active credential source: {active_source} ({active_auth_mode})",
+        f"Persistent backend:       {backend_name} ({store_state})",
+        f"OS keyring available:     {'yes' if keyring_available else 'no'}",
+        f"Encrypted vault ready:    {'yes' if vault_available else 'no'} ({effective_vault_path})",
+    ]
+    if vault_permissions is not None:
+        lines.append(f"Vault permissions:        {vault_permissions}")
+    write_stdout("\n".join(lines))
+
+
+def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """Register the ``auth`` command group and its subcommands."""
+    parser = subparsers.add_parser("auth", help="Manage stored authentication credentials.")
+    sub = parser.add_subparsers(dest="auth_command")
+
+    login_parser = sub.add_parser(
+        "login",
+        help="Store API keys or an OIDC token in the OS keyring or encrypted local vault.",
+    )
+    login_parser.add_argument(
+        "--backend",
+        choices=("auto", "keyring", "vault"),
+        default=None,
+        help="Credential store backend (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
+    )
+    login_parser.add_argument(
+        "--auth-mode",
+        choices=("api-key", "oidc"),
+        default=None,
+        help="Authentication mode to store (default: api-key, or oidc if --oidc-token is passed).",
+    )
+    login_parser.add_argument("--api-key", default=None, help="iMednet API key.")
+    login_parser.add_argument("--security-key", default=None, help="iMednet security key.")
+    login_parser.add_argument("--oidc-token", default=None, help="OIDC bearer token.")
+    login_parser.add_argument(
+        "--vault-path",
+        default=None,
+        help="Override path for the encrypted local credential vault.",
+    )
+    login_parser.add_argument(
+        "--vault-key",
+        default=None,
+        help=f"Fernet key for encrypting the local vault (or set {VAULT_KEY_ENV}).",
+    )
+    login_parser.add_argument(
+        "--vault-passphrase",
+        default=None,
+        help=f"Passphrase for encrypting the local vault (or set {VAULT_PASSPHRASE_ENV}).",
+    )
+    add_output_format(login_parser)
+    login_parser.set_defaults(func=_cmd_login)
+
+    logout_parser = sub.add_parser(
+        "logout",
+        help="Remove stored credentials from the OS keyring or encrypted local vault.",
+    )
+    logout_parser.add_argument(
+        "--backend",
+        choices=("auto", "keyring", "vault"),
+        default=None,
+        help="Credential store backend to clear (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
+    )
+    logout_parser.add_argument(
+        "--vault-path",
+        default=None,
+        help="Override path for the encrypted local credential vault.",
+    )
+    add_output_format(logout_parser)
+    logout_parser.set_defaults(func=_cmd_logout)
+
+    status_parser = sub.add_parser(
+        "status",
+        help="Show active credential source and backend status without printing secrets.",
+    )
+    status_parser.add_argument(
+        "--backend",
+        choices=("auto", "keyring", "vault"),
+        default=None,
+        help="Credential store backend to inspect (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
+    )
+    status_parser.add_argument(
+        "--vault-path",
+        default=None,
+        help="Override path for the encrypted local credential vault.",
+    )
+    add_output_format(status_parser)
+    status_parser.set_defaults(func=_cmd_status)

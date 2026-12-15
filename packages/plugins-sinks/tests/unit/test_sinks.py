@@ -4934,6 +4934,7 @@ class TestPluginSinksSdtmAndNamingConventionParity:
                 auth=("neo4j", "pass"),
                 as_sdtm=True,
                 sdtm_domain=custom_dom,
+                allow_custom_sdtm_domain=True,
                 preserve_record_id=False,
             )
             with Neo4jExportSink(config=custom_cfg) as custom_sink:
