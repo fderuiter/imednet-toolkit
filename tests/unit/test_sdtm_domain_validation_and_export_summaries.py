@@ -260,7 +260,11 @@ def test_cli_export_allow_custom_sdtm_domain_flag_permits_custom_domain(
         ("duckdb", ["records_tbl", "out.duckdb"], "export_to_duckdb", "DuckDB", "records_tbl"),
         (
             "sql",
-            ["records_tbl", "postgresql://user:supersecret@localhost/db", "--single-table"],
+            [
+                "records_tbl",
+                "postgresql://user:supersecret@localhost/db",  # pragma: allowlist secret
+                "--single-table",
+            ],
             "export_to_sql",
             "SQL",
             "table records_tbl",
@@ -274,14 +278,22 @@ def test_cli_export_allow_custom_sdtm_domain_flag_permits_custom_domain(
         ),
         (
             "sql",
-            ["long_tbl", "postgresql://user:supersecret@localhost/db", "--long-format"],
+            [
+                "long_tbl",
+                "postgresql://user:supersecret@localhost/db",  # pragma: allowlist secret
+                "--long-format",
+            ],
             "export_to_long_sql",
             "SQL",
             "table long_tbl",
         ),
         (
             "mongodb",
-            ["mongodb://user:supersecret@localhost:27017", "clinical_db", "records_col"],
+            [
+                "mongodb://user:supersecret@localhost:27017",  # pragma: allowlist secret
+                "clinical_db",
+                "records_col",
+            ],
             "sinks.export_to_mongodb",
             "MongoDB",
             "clinical_db.records_col",
