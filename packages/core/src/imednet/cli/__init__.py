@@ -524,18 +524,18 @@ def app(args: list[str] | None = None) -> None:
     old_profile = os.environ.get(_PROFILE_ENV)
     dotenv_added = _preload_cli_dotenv()
 
-    sink_logger = logging.getLogger("imednet.integrations.sink_base")
+    integrations_logger = logging.getLogger("imednet.integrations")
     pkg_logger = logging.getLogger("imednet")
     root_logger = logging.getLogger()
     cli_log_handler: logging.Handler | None = None
     if not any(
         not isinstance(handler, logging.NullHandler)
-        for handler in (*sink_logger.handlers, *pkg_logger.handlers, *root_logger.handlers)
+        for handler in (*integrations_logger.handlers, *pkg_logger.handlers, *root_logger.handlers)
     ):
         cli_log_handler = logging.StreamHandler(sys.stderr)
         cli_log_handler.setLevel(logging.WARNING)
         cli_log_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-        sink_logger.addHandler(cli_log_handler)
+        integrations_logger.addHandler(cli_log_handler)
 
     try:
         parser = _build_scoped_parser(args)
@@ -580,7 +580,7 @@ def app(args: list[str] | None = None) -> None:
                 active_parser.print_help()
     finally:
         if cli_log_handler is not None:
-            sink_logger.removeHandler(cli_log_handler)
+            integrations_logger.removeHandler(cli_log_handler)
         for key in dotenv_added:
             os.environ.pop(key, None)
         if old_high_contrast is not None:

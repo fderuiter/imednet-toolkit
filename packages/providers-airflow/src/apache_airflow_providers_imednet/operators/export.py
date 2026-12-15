@@ -14,14 +14,15 @@ from urllib.parse import quote_plus, urlsplit
 from imednet import ImednetSDK
 from imednet.spi import sink_base
 from imednet.spi.sinks import redact_uri
-from imednet.spi.utils import (
-    redact_sensitive_text,
-    validate_path_segment,
-)
+from imednet.spi.utils import redact_sensitive_text
 
 from .. import export
 from .._airflow_compat import AirflowException, BaseOperator, Context
-from .._guards import has_embedded_uri_credentials, has_inline_secret_tokens
+from .._guards import (
+    has_embedded_uri_credentials,
+    has_inline_secret_tokens,
+    validate_resolved_study_key,
+)
 from ..hooks import ImednetHook
 from . import _stream_naming
 
@@ -280,7 +281,7 @@ class ImednetExportOperator(BaseOperator):
     def __init__(
         self,
         *,
-        study_key: str,
+        study_key: str | None = None,
         destination: str | None = None,
         output_path: str | None = None,
         export_func: str | None = None,
@@ -315,7 +316,8 @@ class ImednetExportOperator(BaseOperator):
     ) -> None:
         """Initialize the operator.
 
-        :param study_key: The study key identifier.
+        :param study_key: Optional study key identifier; falls back to the Airflow connection's
+            default ``study_key`` at runtime when omitted.
         :param destination: The destination sink format or database.
         :param output_path: The filesystem path or SQL table target to export to (if applicable).
         :param export_func: Deprecated legacy export function name (retained in 1.x; use ``destination`` instead).
@@ -383,12 +385,12 @@ class ImednetExportOperator(BaseOperator):
         self.state_provider = state_provider
 
     @property
-    def study_key(self) -> str:
+    def study_key(self) -> str | None:
         """Return the configured study key."""
-        return getattr(self, "_study_key", "")
+        return getattr(self, "_study_key", None)
 
     @study_key.setter
-    def study_key(self, value: str) -> None:
+    def study_key(self, value: str | None) -> None:
         """Validate and set study_key, rejecting embedded credentials."""
         if value is not None:
             _validate_no_secrets_in_value(value, field_name="study_key")
@@ -535,6 +537,18 @@ class ImednetExportOperator(BaseOperator):
     def _get_sdk(self) -> ImednetSDK:
         """Resolve the SDK client from the configured Airflow connection at execute time."""
         return ImednetHook(self.imednet_conn_id).get_sdk_client()
+
+    def _resolve_study_key(self, *, hook: ImednetHook | None = None) -> str:
+        """Resolve and validate ``study_key`` from the operator or Airflow connection default."""
+        raw_study_key = self.study_key
+        if raw_study_key is None:
+            resolved_hook = hook if hook is not None else ImednetHook(self.imednet_conn_id)
+            raw_study_key = resolved_hook.get_default_study_key()
+        return validate_resolved_study_key(
+            raw_study_key,
+            conn_id=self.imednet_conn_id,
+            parameter_kind="operator parameter",
+        )
 
     def _resolve_destination_connection(self, destination: str) -> dict[str, Any]:
         """Resolve destination credentials at runtime from ``destination_conn_id`` if configured."""
@@ -874,8 +888,15 @@ class ImednetExportOperator(BaseOperator):
 
     def _build_openlineage_datasets(self, dataset_cls: Any) -> tuple[list[Any], list[Any]]:
         """Construct redacted OpenLineage source and destination datasets."""
-        source_namespace = _lineage_authority(ImednetHook(self.imednet_conn_id).get_base_url())
-        source_study = _sanitize_lineage_text(str(self.study_key or "unknown"))
+        hook = ImednetHook(self.imednet_conn_id)
+        source_namespace = _lineage_authority(hook.get_base_url())
+        raw_study_key = self.study_key
+        if raw_study_key is None:
+            try:
+                raw_study_key = hook.get_default_study_key()
+            except Exception:
+                raw_study_key = None
+        source_study = _sanitize_lineage_text(str(raw_study_key or "unknown"))
         inputs = [dataset_cls(namespace=source_namespace, name=f"study.{source_study}.records")]
 
         dest = self._effective_destination()
@@ -1041,7 +1062,9 @@ class ImednetExportOperator(BaseOperator):
         _ = context
         # Validate templated fields at runtime prior to any export work.
         self._validate_templated_attributes()
-        validate_path_segment(self.study_key, name="study_key")
+        resolved_study_key: str | None = None
+        if self.study_key is not None:
+            resolved_study_key = self._resolve_study_key()
         runtime_kwargs = self._get_runtime_export_kwargs()
         # Resolve destination early to fail fast on invalid configs before opening an SDK client.
         dest = self._effective_destination()
@@ -1057,13 +1080,18 @@ class ImednetExportOperator(BaseOperator):
         if export_callable is None and dest not in _SINK_DESTINATIONS:
             raise self._unsupported_target_error(dest)
 
+        hook: ImednetHook | None = None
+        if resolved_study_key is None:
+            hook = ImednetHook(self.imednet_conn_id)
+            resolved_study_key = self._resolve_study_key(hook=hook)
+
         stream_opts = self._collect_streaming_options(runtime_kwargs)
         sink_stream_opts = {
             k: v for k, v in stream_opts.items() if k not in ("mask_phi", "allow_schema_errors")
         }
 
         config = sink_base.SinkConfig(
-            study_key=self.study_key,
+            study_key=resolved_study_key,
             batch_size=int(runtime_kwargs.get("batch_size", self.batch_size)),
             max_buffered_records=runtime_kwargs.get("max_buffered_records"),
             max_retries=int(runtime_kwargs.get("max_retries", self.max_retries)),
@@ -1086,7 +1114,15 @@ class ImednetExportOperator(BaseOperator):
             **sink_stream_opts,
         )
 
-        with closing(self._get_sdk()) as sdk:
+        sdk_client = (
+            hook.get_sdk_client()
+            if hook is not None
+            and "_get_sdk" not in self.__dict__
+            and getattr(type(self), "_get_sdk", None)
+            is getattr(ImednetExportOperator, "_get_sdk", None)
+            else self._get_sdk()
+        )
+        with closing(sdk_client) as sdk:
             sink = None
             if export_callable is None:
                 sink = self._resolve_sink(config, sdk=sdk)
@@ -1116,16 +1152,17 @@ class ImednetExportOperator(BaseOperator):
                         state_provider=config.state_provider,
                         ledger_path=config.ledger_path,
                         default_provider_name=default_provider_name,
+                        study_key=resolved_study_key,
                     )
                     if seeded_sink_ts is not None and config.modified_since is None:
                         config.modified_since = seeded_sink_ts
                 sink_base.run_streaming_export(
                     sdk,
-                    self.study_key,
+                    resolved_study_key,
                     sink,
                     config,
                     stream_name=default_sink_stream,
-                    batch_id_prefix=f"{self.study_key}/batch/{run_token}",
+                    batch_id_prefix=f"{resolved_study_key}/batch/{run_token}",
                     quality_gate_fn=sink_base.apply_quality_gate,
                     default_provider_name=default_provider_name,
                 )
@@ -1165,6 +1202,7 @@ class ImednetExportOperator(BaseOperator):
                         state_provider=built_tabular_kwargs.get("state_provider"),
                         ledger_path=built_tabular_kwargs.get("ledger_path"),
                         default_provider_name=default_tab_provider,
+                        study_key=resolved_study_key,
                     )
                     if seeded_tab_ts is not None and "modified_since" not in built_tabular_kwargs:
                         built_tabular_kwargs["modified_since"] = seeded_tab_ts
@@ -1187,7 +1225,7 @@ class ImednetExportOperator(BaseOperator):
                         _validate_no_secrets_in_value(db_path_arg, field_name="output_path")
                     export_callable(
                         sdk,
-                        self.study_key,
+                        resolved_study_key,
                         db_path_arg,
                         **tabular_kwargs,
                     )
@@ -1208,7 +1246,7 @@ class ImednetExportOperator(BaseOperator):
                     _validate_no_secrets_in_value(base_dir_arg, field_name="output_path")
                     export_callable(
                         sdk,
-                        self.study_key,
+                        resolved_study_key,
                         base_dir_arg,
                         **tabular_kwargs,
                     )
@@ -1231,7 +1269,7 @@ class ImednetExportOperator(BaseOperator):
                     )
                     export_callable(
                         sdk,
-                        self.study_key,
+                        resolved_study_key,
                         db_path_arg,
                         table_name_arg,
                         **tabular_kwargs,
@@ -1244,7 +1282,7 @@ class ImednetExportOperator(BaseOperator):
                         conn_str_arg = (
                             self.output_path or kw_conn_str or conn_settings.get("conn_str")
                         )
-                        export_callable(sdk, self.study_key, conn_str_arg, **tabular_kwargs)
+                        export_callable(sdk, resolved_study_key, conn_str_arg, **tabular_kwargs)
                         return redact_uri(str(conn_str_arg)) if conn_str_arg is not None else None
                     kw_table = tabular_kwargs.pop("table", None)
                     kw_table_name = tabular_kwargs.pop("table_name", None)
@@ -1253,11 +1291,11 @@ class ImednetExportOperator(BaseOperator):
                     )
                     if "conn_str" not in tabular_kwargs and conn_settings.get("conn_str"):
                         tabular_kwargs["conn_str"] = conn_settings["conn_str"]
-                    export_callable(sdk, self.study_key, table_arg, **tabular_kwargs)
+                    export_callable(sdk, resolved_study_key, table_arg, **tabular_kwargs)
                     if self.output_path is not None:
                         return redact_uri(self.output_path)
                     return redact_uri(str(table_arg)) if table_arg is not None else None
-                export_callable(sdk, self.study_key, self.output_path, **tabular_kwargs)
+                export_callable(sdk, resolved_study_key, self.output_path, **tabular_kwargs)
             return redact_uri(self.output_path) if self.output_path is not None else None
 
 

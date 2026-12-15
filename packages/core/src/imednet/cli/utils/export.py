@@ -575,9 +575,9 @@ def sanitize_cli_diagnostic_text(
     registry: SensitivityRegistry | None = None,
 ) -> str:
     """Redact credentials and optionally mask study-scoped PHI in CLI diagnostic text."""
-    from ..decorators import _redact_env_and_runtime_secrets
+    from .._redaction import _redact_env_and_runtime_secrets
 
-    redacted = _redact_env_and_runtime_secrets(text)
+    redacted = _redact_env_and_runtime_secrets(text, sdk=sdk)
     with sdk_governance_context(sdk):
         active_registry = (
             registry
@@ -602,7 +602,7 @@ def sanitize_cli_job(
     """Return a copy of ``job`` with secrets redacted and study-scoped PHI masked when ``mask_phi`` is True."""
     from imednet.utils.batch_coordinator import sanitize_job_diagnostics
 
-    from ..decorators import _redact_env_and_runtime_secrets
+    from .._redaction import _redact_env_and_runtime_secrets
 
     with sdk_governance_context(sdk):
         active_registry = (

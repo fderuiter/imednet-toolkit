@@ -120,7 +120,7 @@ def _contains_study_key_filter(parsed: dict[str, Any]) -> bool:
 
 def _sanitize_cli_arg_error(msg: str) -> str:
     """Mask inline clinical PHI and redact standalone credential tokens in CLI arg errors."""
-    from ..decorators import _collect_cli_secret_values
+    from .._redaction import _collect_cli_secret_values
 
     redacted = msg
     for val in _collect_cli_secret_values():

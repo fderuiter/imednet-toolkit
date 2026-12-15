@@ -87,7 +87,7 @@ def simulation_mode_context(enabled: bool = False) -> Iterator[None]:
 def _format_config_error(exc: ValueError) -> str:
     from imednet.errors.validation import ConfigurationError
 
-    from ..decorators import redact_cli_secrets
+    from .._redaction import redact_cli_secrets
 
     cli_tip = "Tip: Pass --simulation or set IMEDNET_SIMULATION_MODE=true for offline simulation."
     if isinstance(exc, ConfigurationError):
@@ -119,7 +119,7 @@ def get_sdk() -> ImednetSDK:
                 transport=httpx.MockTransport(_forbid_offline_http),
             )
         except Exception as exc:  # pragma: no cover - defensive
-            from ..decorators import redact_cli_secrets
+            from .._redaction import redact_cli_secrets
 
             print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
@@ -130,9 +130,9 @@ def get_sdk() -> ImednetSDK:
         print_error(_format_config_error(exc))
         sys.exit(1)
 
-    from ..decorators import cli_secret_context, redact_cli_secrets
+    from .._redaction import _extract_config_secrets, cli_secret_context, redact_cli_secrets
 
-    with cli_secret_context(config.api_key, config.security_key, config.oidc_token):
+    with cli_secret_context(*_extract_config_secrets(config)):
         try:
             sdk_cls = globals()["ImednetSDK"] if "ImednetSDK" in globals() else _load_sdk_cls()
             return sdk_cls(config=config)
