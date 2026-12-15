@@ -498,6 +498,9 @@ Shared :class:`~imednet.spi.sink_base.SinkConfig` fields:
    * - ``sdtm_domain``
      - ``None``
      - Optional 2-character CDISC SDTM domain code (for example ``"AE"``, ``"DM"``, or ``"VS"``) selecting the target domain for ``as_sdtm`` transformation or ``naming_convention="sdtm"`` alias resolution.
+   * - ``allow_custom_sdtm_domain``
+     - ``False``
+     - When ``False`` (default), explicit ``sdtm_domain`` values are validated via :func:`~imednet.models.sdtm.validate_sdtm_domain` against supported CDISC SDTM domain codes and aliases; set ``True`` to allow custom or non-standard domain codes.
    * - ``preserve_record_id``
      - ``None``
      - Optional override controlling whether ``RECORD_ID`` is retained on ``as_sdtm=True`` projections (defaults to ``True`` only for incremental exports — when ``incremental=True``, ``modified_since`` is set, or ``state_provider`` is supplied — so delta syncs merge and reconcile voided ``Record`` items deterministically while full baseline SDTM exports omit EDC ``RECORD_ID`` columns by default; set ``True`` or ``False`` to override explicitly).
