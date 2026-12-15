@@ -318,6 +318,7 @@ def resolve_study_key(
     requires_study_key: Literal[True] = True,
     allow_missing: Literal[False] = False,
     validate: bool = True,
+    default_study_key: str | None = None,
 ) -> str: ...
 
 
@@ -328,6 +329,7 @@ def resolve_study_key(
     requires_study_key: bool = True,
     allow_missing: bool = False,
     validate: bool = True,
+    default_study_key: str | None = None,
 ) -> str | None: ...
 
 
@@ -337,21 +339,36 @@ def resolve_study_key(
     requires_study_key: bool = True,
     allow_missing: bool = False,
     validate: bool = True,
+    default_study_key: str | None = None,
 ) -> str | None:
-    """Resolve and validate a study key from an explicit argument or active study context.
+    """Resolve and validate a study key from explicit arg, active context, SDK default, or env.
 
-    When ``requires_study_key`` is ``True`` and ``study_key`` is ``None``, falls back to
-    :func:`get_study_context`. When ``requires_study_key`` is ``False``, ambient study
-    context is never consulted so study-independent endpoints remain exempt.
+    Precedence when ``requires_study_key`` is ``True``:
+    1. Explicit ``study_key`` argument
+    2. Active ``_active_study`` ContextVar (:func:`get_study_context`)
+    3. ``default_study_key`` (e.g. from SDK ``Config.default_study_key`` / profile)
+    4. ``IMEDNET_STUDY_KEY`` environment variable
+
+    When ``requires_study_key`` is ``False``, ambient study context, SDK defaults,
+    and environment variables are never consulted so study-independent endpoints remain exempt.
     """
     if requires_study_key:
-        candidate = get_study_context() if study_key is None else study_key
+        candidate: Any = study_key
+        if candidate is None:
+            candidate = get_study_context()
+        if candidate is None and isinstance(default_study_key, str) and default_study_key.strip():
+            candidate = default_study_key.strip()
+        if candidate is None:
+            env_study = os.getenv("IMEDNET_STUDY_KEY")
+            if isinstance(env_study, str) and env_study.strip():
+                candidate = env_study.strip()
         if candidate is None:
             if allow_missing:
                 return None
             raise ConfigurationError(
                 "No study key provided. You must either pass 'study_key' explicitly "
-                "to the endpoint method or set it using ImednetSDK.study_context(...)."
+                "to the endpoint method, set it using ImednetSDK.study_context(...), "
+                "configure default_study_key/profile, or set IMEDNET_STUDY_KEY."
             )
         if validate:
             validate_path_segment(candidate, name="study_key")

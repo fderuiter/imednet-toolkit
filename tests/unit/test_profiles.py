@@ -1,0 +1,378 @@
+"""Unit tests for the unified TOML profile registry, config precedence, and SDK factories."""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from imednet.auth.credentials import Credentials, MemoryCredentialStore
+from imednet.config import Config, ResultResolutionPolicy, load_config, merge_config_overrides
+from imednet.core.context import resolve_study_key, study_context
+from imednet.errors.validation import ConfigurationError
+from imednet.profiles import (
+    CONFIG_FILE_ENV,
+    PROFILE_ENV,
+    ProfileConfig,
+    default_config_path,
+    load_config_registry,
+    remove_profile,
+    set_active_profile,
+    set_active_study,
+    upsert_profile,
+)
+from imednet.sdk import AsyncImednetSDK, ImednetSDK
+from imednet.simulation import create_simulation_transport
+
+
+def _clear_imednet_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_TIMEOUT",
+        "IMEDNET_STRICT_MODE",
+        "IMEDNET_SIMULATION_MODE",
+        "IMEDNET_RESULT_RESOLUTION_POLICY",
+        "IMEDNET_STUDY_KEY",
+        PROFILE_ENV,
+        CONFIG_FILE_ENV,
+        "XDG_CONFIG_HOME",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_default_config_path_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """IMEDNET_CONFIG_FILE > XDG_CONFIG_HOME/imednet/config.toml > ~/.imednet/config.toml."""
+    _clear_imednet_env(monkeypatch)
+    assert default_config_path() == Path.home() / ".imednet" / "config.toml"
+
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    assert default_config_path() == xdg / "imednet" / "config.toml"
+
+    explicit = tmp_path / "custom.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(explicit))
+    assert default_config_path() == explicit
+
+
+def test_profile_registry_round_trip_permissions_and_redaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Profiles persist atomically with 0600 POSIX mode and mask secrets in repr/dict."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    prof = ProfileConfig(
+        name="uat",
+        base_url="https://edc.uat.imednetapi.com",
+        api_key="uat-secret-api",  # pragma: allowlist secret
+        security_key="uat-secret-sec",  # pragma: allowlist secret
+        study_key="STUDY_UAT",
+        timeout=45.0,
+        strict_mode=True,
+        simulation_mode=False,
+        result_resolution_policy="always",
+    )
+    upsert_profile(prof, activate=True)
+
+    assert cfg_path.exists()
+    if os.name != "nt":
+        assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+    loaded = load_config_registry()
+    assert loaded.active_profile == "uat"
+    assert loaded.get("uat") == prof
+
+    # Secrets must be masked in repr and redacted dict
+    rendered = repr(prof)
+    assert "uat-secret-api" not in rendered
+    assert "uat-secret-sec" not in rendered
+    assert "********" in rendered
+    redacted = prof.to_redacted_dict(active=True)
+    assert redacted["api_key"] == "********"  # pragma: allowlist secret
+    assert redacted["security_key"] == "********"  # pragma: allowlist secret
+    assert redacted["oidc_token"] is None
+    assert redacted["active"] is True
+
+    # Switching and removing profiles updates active_profile cleanly
+    upsert_profile(ProfileConfig(name="prod", base_url="https://edc.prod.imednetapi.com"))
+    set_active_profile("prod")
+    assert load_config_registry().active_profile == "prod"
+
+    remove_profile("prod")
+    reg_after = load_config_registry()
+    assert reg_after.active_profile is None
+    assert reg_after.get("prod") is None
+
+
+def test_config_repr_masks_secrets_and_includes_profile_and_study() -> None:
+    """Config.__repr__ masks all secrets while showing profile and default_study_key."""
+    cfg = Config(
+        api_key="raw-api-value",  # pragma: allowlist secret
+        security_key="raw-sec-value",  # pragma: allowlist secret
+        oidc_token="raw-oidc-value",  # pragma: allowlist secret
+        profile="uat",
+        default_study_key="STUDY_001",
+    )
+    text = repr(cfg)
+    assert "raw-api-value" not in text
+    assert "raw-sec-value" not in text
+    assert "raw-oidc-value" not in text
+    assert "profile='uat'" in text
+    assert "default_study_key='STUDY_001'" in text
+
+
+def test_load_config_five_tier_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """load_config applies explicit > credential_source > env > TOML profile > defaults."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://profile.uat.example",
+            api_key="profile-api",  # pragma: allowlist secret
+            security_key="profile-sec",  # pragma: allowlist secret
+            study_key="PROFILE_STUDY",
+            timeout=60.0,
+            strict_mode=True,
+            simulation_mode=False,
+            result_resolution_policy="always",
+        ),
+        activate=True,
+    )
+
+    # Tier 4 (TOML active profile) beats Tier 5 (defaults)
+    cfg_profile = load_config()
+    assert cfg_profile.profile == "uat"
+    assert cfg_profile.api_key == "profile-api"  # pragma: allowlist secret
+    assert cfg_profile.security_key == "profile-sec"  # pragma: allowlist secret
+    assert cfg_profile.base_url == "https://profile.uat.example"
+    assert cfg_profile.default_study_key == "PROFILE_STUDY"
+    assert cfg_profile.timeout == 60.0
+    assert cfg_profile.strict_mode is True
+    assert cfg_profile.result_resolution_policy is ResultResolutionPolicy.ALWAYS
+
+    # Tier 3 (env vars) beats Tier 4 (TOML profile)
+    monkeypatch.setenv("IMEDNET_API_KEY", "env-api")
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "ENV_STUDY")
+    monkeypatch.setenv("IMEDNET_TIMEOUT", "15.5")
+    cfg_env = load_config()
+    assert cfg_env.api_key == "env-api"  # pragma: allowlist secret
+    assert cfg_env.security_key == "profile-sec"  # pragma: allowlist secret
+    assert cfg_env.default_study_key == "ENV_STUDY"
+    assert cfg_env.timeout == 15.5
+
+    # Tier 2 (credential_source) beats Tier 3 (env vars)
+    store = MemoryCredentialStore(
+        Credentials(
+            api_key="source-api",  # pragma: allowlist secret
+            security_key="source-sec",  # pragma: allowlist secret
+        )
+    )
+    cfg_source = load_config(credential_source=store)
+    assert cfg_source.api_key == "source-api"  # pragma: allowlist secret
+    assert cfg_source.security_key == "source-sec"  # pragma: allowlist secret
+
+    # Tier 1 (explicit args) beats Tier 2 (credential_source) and Tier 3 (env)
+    cfg_explicit = load_config(
+        api_key="arg-api",  # pragma: allowlist secret
+        security_key="arg-sec",  # pragma: allowlist secret
+        default_study_key="ARG_STUDY",
+        timeout=9.0,
+        credential_source=store,
+    )
+    assert cfg_explicit.api_key == "arg-api"  # pragma: allowlist secret
+    assert cfg_explicit.security_key == "arg-sec"  # pragma: allowlist secret
+    assert cfg_explicit.default_study_key == "ARG_STUDY"
+    assert cfg_explicit.timeout == 9.0
+
+
+def test_load_config_missing_requested_profile_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Requesting an undefined profile via argument or IMEDNET_PROFILE raises ConfigurationError."""
+    _clear_imednet_env(monkeypatch)
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(tmp_path / "config.toml"))
+
+    with pytest.raises(ConfigurationError, match="not defined"):
+        load_config(profile="does-not-exist")
+
+    monkeypatch.setenv(PROFILE_ENV, "also-missing")
+    with pytest.raises(ConfigurationError, match="not defined"):
+        load_config()
+
+
+def test_sdk_from_profile_isolation_and_default_study_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ImednetSDK.from_profile loads isolated settings and applies default_study_key."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    upsert_profile(
+        ProfileConfig(
+            name="sponsor-a",
+            base_url="https://a.imednet.example",
+            simulation_mode=True,
+            study_key="DEMO",
+        )
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="sponsor-b",
+            base_url="https://b.imednet.example",
+            simulation_mode=True,
+            study_key="STUDY-B",
+        )
+    )
+
+    with (
+        ImednetSDK.from_profile("sponsor-a", transport=create_simulation_transport()) as sdk_a,
+        ImednetSDK.from_profile("sponsor-b", transport=create_simulation_transport()) as sdk_b,
+    ):
+        assert sdk_a.profile == "sponsor-a"
+        assert sdk_a.default_study_key == "DEMO"
+        assert sdk_b.profile == "sponsor-b"
+        assert sdk_b.default_study_key == "STUDY-B"
+
+        # Endpoint calls omit study_key and resolve from each SDK's profile default_study_key
+        assert sdk_a.subjects._validate_study_key(None) == "DEMO"
+        assert sdk_b.subjects._validate_study_key(None) == "STUDY-B"
+
+        # study_context overrides SDK default_study_key
+        with sdk_a.study_context("CTX_OVERRIDE"):
+            assert sdk_a.subjects._validate_study_key(None) == "CTX_OVERRIDE"
+            # Explicit study_key overrides study_context
+            assert sdk_a.subjects._validate_study_key("EXPLICIT_STUDY") == "EXPLICIT_STUDY"
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_from_profile_and_env_study_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AsyncImednetSDK.from_profile and IMEDNET_STUDY_KEY work without study_context."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://uat.imednet.example",
+            simulation_mode=True,
+            study_key="DEMO",
+        )
+    )
+
+    async with AsyncImednetSDK.from_profile("uat") as async_sdk:
+        assert async_sdk.profile == "uat"
+        assert async_sdk.default_study_key == "DEMO"
+        assert async_sdk.subjects._validate_study_key(None) == "DEMO"
+        subjects = [item async for item in async_sdk.subjects.list()]
+        assert isinstance(subjects, list)
+
+    # Setting IMEDNET_STUDY_KEY works identically in SDK without study_context
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "DEMO")
+    monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(tmp_path / "empty.toml"))
+    with ImednetSDK() as env_sdk:
+        assert env_sdk.default_study_key == "DEMO"
+        assert env_sdk.subjects._validate_study_key(None) == "DEMO"
+        assert resolve_study_key(None) == "DEMO"
+        with study_context("CTX_STUDY"):
+            assert resolve_study_key(None) == "CTX_STUDY"
+
+
+def test_set_active_study_updates_profile_or_top_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """set_active_study updates active profile when present, or top-level active_study."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # Without an active profile, saves top-level active_study
+    reg, target = set_active_study("STUDY_TOP")
+    assert target is None
+    assert reg.active_study == "STUDY_TOP"
+    assert load_config_registry().resolve_study_key() == "STUDY_TOP"
+
+    # With an active profile, saves to that profile's study_key
+    upsert_profile(ProfileConfig(name="uat", simulation_mode=True), activate=True)
+    reg2, target2 = set_active_study("STUDY_UAT_2")
+    assert target2 == "uat"
+    assert reg2.profiles["uat"].study_key == "STUDY_UAT_2"
+    assert load_config().default_study_key == "STUDY_UAT_2"
+
+
+def test_airflow_hook_config_from_connection_overrides_local_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ImednetHook._config_from_connection overrides any local active profile on the worker host."""
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # Local worker host has an active profile using OIDC token
+    upsert_profile(
+        ProfileConfig(
+            name="local-dev",
+            base_url="https://local.imednet.example",
+            oidc_token="local-oidc-token",  # pragma: allowlist secret
+            study_key="LOCAL_STUDY",
+            timeout=99.0,
+        ),
+        activate=True,
+    )
+
+    conn = SimpleNamespace(
+        conn_id="imednet_prod",
+        host="https://airflow-conn.imednet.example",
+        schema=None,
+        port=None,
+        login="airflow-api-key",  # pragma: allowlist secret
+        password="airflow-sec-key",  # pragma: allowlist secret
+        extra_dejson={"timeout": 12.0},
+    )
+
+    # Default (env fallback disabled): isolated via merge_config_overrides
+    hook = ImednetHook(imednet_conn_id="imednet_prod")
+    cfg = hook._config_from_connection(conn)
+    assert cfg.api_key == "airflow-api-key"  # pragma: allowlist secret
+    assert cfg.security_key == "airflow-sec-key"  # pragma: allowlist secret
+    assert cfg.oidc_token is None
+    assert cfg.base_url == "https://airflow-conn.imednet.example"
+    assert cfg.timeout == 12.0
+    assert cfg.profile is None
+
+    # Even with allow_env_fallback=True, explicit Airflow connection credentials override local profile
+    hook_fallback = ImednetHook(imednet_conn_id="imednet_prod", allow_env_fallback=True)
+    cfg_fallback = hook_fallback._config_from_connection(conn)
+    assert cfg_fallback.api_key == "airflow-api-key"  # pragma: allowlist secret
+    assert cfg_fallback.security_key == "airflow-sec-key"  # pragma: allowlist secret
+    assert cfg_fallback.oidc_token is None
+    assert cfg_fallback.base_url == "https://airflow-conn.imednet.example"
+    assert cfg_fallback.timeout == 12.0
+
+    # Verify merge_config_overrides preserves profile and default_study_key when not overridden
+    base = Config(
+        api_key="k",  # pragma: allowlist secret
+        security_key="s",  # pragma: allowlist secret
+        profile="uat",
+        default_study_key="STUDY_1",
+    )
+    merged = merge_config_overrides(base, timeout=20.0)
+    assert merged.profile == "uat"
+    assert merged.default_study_key == "STUDY_1"
+    assert merged.timeout == 20.0

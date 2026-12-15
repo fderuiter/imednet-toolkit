@@ -1,0 +1,469 @@
+"""Unified TOML profile registry and persisted active study context.
+
+Stores named profiles and active selection in ``~/.imednet/config.toml`` by default,
+honoring ``IMEDNET_CONFIG_FILE`` and ``XDG_CONFIG_HOME/imednet/config.toml`` overrides.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import stat
+import tempfile
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from imednet.errors.validation import ConfigurationError
+from imednet.utils.validators import parse_bool
+
+__all__ = [
+    "CONFIG_FILE_ENV",
+    "PROFILE_ENV",
+    "ConfigRegistry",
+    "ProfileConfig",
+    "default_config_path",
+    "load_config_registry",
+    "remove_profile",
+    "save_config_registry",
+    "set_active_profile",
+    "set_active_study",
+    "upsert_profile",
+]
+
+CONFIG_FILE_ENV = "IMEDNET_CONFIG_FILE"
+PROFILE_ENV = "IMEDNET_PROFILE"
+
+_BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_MASKED_VALUE = "********"
+
+
+def _validate_study_key(value: str, *, name: str) -> None:
+    """Validate a study key path segment without eager heavy imports."""
+    from imednet.utils.url import validate_path_segment
+
+    validate_path_segment(value, name=name)
+
+
+def default_config_path() -> Path:
+    """Return the path to the unified TOML profile configuration file.
+
+    Precedence:
+    1. ``IMEDNET_CONFIG_FILE`` environment variable (if set and non-empty).
+    2. ``$XDG_CONFIG_HOME/imednet/config.toml`` (if ``XDG_CONFIG_HOME`` is set and non-empty).
+    3. ``~/.imednet/config.toml``.
+    """
+    override = os.environ.get(CONFIG_FILE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        return Path(xdg_config).expanduser() / "imednet" / "config.toml"
+    return Path.home() / ".imednet" / "config.toml"
+
+
+@dataclass(frozen=True)
+class ProfileConfig:
+    """Configuration settings for a named profile stored in ``config.toml``."""
+
+    name: str
+    base_url: str | None = None
+    api_key: str | None = None
+    security_key: str | None = None
+    oidc_token: str | None = None
+    study_key: str | None = None
+    timeout: float | None = None
+    strict_mode: bool | None = None
+    simulation_mode: bool | None = None
+    result_resolution_policy: str | None = None
+
+    def __repr__(self) -> str:
+        """Return a safe representation with all credential fields masked."""
+        api_key_repr = _MASKED_VALUE if self.api_key else None
+        sec_key_repr = _MASKED_VALUE if self.security_key else None
+        oidc_repr = _MASKED_VALUE if self.oidc_token else None
+        return (
+            f"ProfileConfig(name={self.name!r}, base_url={self.base_url!r}, "
+            f"api_key={api_key_repr!r}, security_key={sec_key_repr!r}, "
+            f"oidc_token={oidc_repr!r}, study_key={self.study_key!r}, "
+            f"timeout={self.timeout!r}, strict_mode={self.strict_mode!r}, "
+            f"simulation_mode={self.simulation_mode!r}, "
+            f"result_resolution_policy={self.result_resolution_policy!r})"
+        )
+
+    def to_redacted_dict(self, *, active: bool = False) -> dict[str, Any]:
+        """Return a display-safe dictionary with secret fields masked."""
+        return {
+            "name": self.name,
+            "active": active,
+            "base_url": self.base_url,
+            "api_key": _MASKED_VALUE if self.api_key else None,
+            "security_key": _MASKED_VALUE if self.security_key else None,
+            "oidc_token": _MASKED_VALUE if self.oidc_token else None,
+            "study_key": self.study_key,
+            "timeout": self.timeout,
+            "strict_mode": self.strict_mode,
+            "simulation_mode": self.simulation_mode,
+            "result_resolution_policy": self.result_resolution_policy,
+        }
+
+
+@dataclass
+class ConfigRegistry:
+    """In-memory representation of ``config.toml``."""
+
+    active_profile: str | None = None
+    active_study: str | None = None
+    profiles: dict[str, ProfileConfig] = field(default_factory=dict)
+    source_path: Path | None = None
+
+    def get(self, name: str) -> ProfileConfig | None:
+        """Return the profile matching *name*, or ``None`` if not defined."""
+        return self.profiles.get(name.strip())
+
+    def names(self) -> tuple[str, ...]:
+        """Return configured profile names in sorted order."""
+        return tuple(sorted(self.profiles))
+
+    def resolve_profile(
+        self, requested: str | None = None
+    ) -> tuple[str | None, ProfileConfig | None]:
+        """Resolve a profile by explicit name or ``active_profile``.
+
+        Raises:
+            ConfigurationError: If an explicitly requested profile (or configured
+                ``active_profile``) does not exist in this registry.
+        """
+        if requested is not None and requested.strip():
+            target_name = requested.strip()
+            spec = self.profiles.get(target_name)
+            if spec is None:
+                location = f" in '{self.source_path}'" if self.source_path else ""
+                raise ConfigurationError(f"Profile {target_name!r} is not defined{location}")
+            return target_name, spec
+
+        if self.active_profile:
+            spec = self.profiles.get(self.active_profile)
+            if spec is None:
+                location = f" in '{self.source_path}'" if self.source_path else ""
+                raise ConfigurationError(
+                    f"Active profile {self.active_profile!r} is not defined{location}"
+                )
+            return self.active_profile, spec
+
+        return None, None
+
+    def resolve_study_key(self, profile_name: str | None = None) -> str | None:
+        """Resolve the persisted study key for *profile_name* or top-level ``active_study``."""
+        target = (
+            profile_name.strip()
+            if isinstance(profile_name, str) and profile_name.strip()
+            else self.active_profile
+        )
+        if target and target in self.profiles:
+            prof_study = self.profiles[target].study_key
+            if prof_study:
+                return prof_study
+        return self.active_study
+
+
+def _clean_optional_str(
+    mapping: Mapping[str, Any],
+    key: str,
+    *,
+    context: str,
+) -> str | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ConfigurationError(f"{context} field {key!r} must be a string")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _clean_optional_float(
+    mapping: Mapping[str, Any],
+    key: str,
+    *,
+    context: str,
+) -> float | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigurationError(f"{context} field {key!r} must be a number")
+    val = float(raw)
+    if val <= 0:
+        raise ConfigurationError(f"{context} field {key!r} must be positive")
+    return val
+
+
+def _clean_optional_bool(
+    mapping: Mapping[str, Any],
+    key: str,
+    *,
+    context: str,
+) -> bool | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return parse_bool(raw, strict=True)
+    raise ConfigurationError(f"{context} field {key!r} must be a boolean")
+
+
+def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        raise ConfigurationError("Profile name must not be empty")
+    if not isinstance(entry, Mapping):
+        raise ConfigurationError(f"Profile {cleaned_name!r} must be a TOML table")
+    ctx = f"Profile {cleaned_name!r}"
+    study_key = _clean_optional_str(entry, "study_key", context=ctx)
+    if study_key is not None:
+        _validate_study_key(study_key, name="study_key")
+    return ProfileConfig(
+        name=cleaned_name,
+        base_url=_clean_optional_str(entry, "base_url", context=ctx),
+        api_key=_clean_optional_str(entry, "api_key", context=ctx),
+        security_key=_clean_optional_str(entry, "security_key", context=ctx),
+        oidc_token=_clean_optional_str(entry, "oidc_token", context=ctx),
+        study_key=study_key,
+        timeout=_clean_optional_float(entry, "timeout", context=ctx),
+        strict_mode=_clean_optional_bool(entry, "strict_mode", context=ctx),
+        simulation_mode=_clean_optional_bool(entry, "simulation_mode", context=ctx),
+        result_resolution_policy=_clean_optional_str(
+            entry, "result_resolution_policy", context=ctx
+        ),
+    )
+
+
+def load_config_registry(path: Path | str | None = None) -> ConfigRegistry:
+    """Load the unified TOML profile registry from *path* or :func:`default_config_path`.
+
+    Returns an empty :class:`ConfigRegistry` when the config file does not exist.
+    """
+    target = Path(path).expanduser() if path is not None else default_config_path()
+    if not target.exists():
+        return ConfigRegistry(source_path=target)
+
+    try:
+        raw_bytes = target.read_bytes()
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigurationError(
+            f"Failed to read config file at '{target}': {type(exc).__name__}"
+        ) from None
+
+    active_profile = _clean_optional_str(parsed, "active_profile", context="Config")
+    active_study = _clean_optional_str(parsed, "active_study", context="Config")
+    if active_study is not None:
+        _validate_study_key(active_study, name="active_study")
+
+    raw_profiles = parsed.get("profiles", {})
+    if not isinstance(raw_profiles, Mapping):
+        raise ConfigurationError("Config '[profiles]' section must be a TOML table")
+
+    profiles: dict[str, ProfileConfig] = {}
+    for prof_name, prof_entry in raw_profiles.items():
+        spec = _parse_profile_table(str(prof_name), prof_entry)
+        profiles[spec.name] = spec
+
+    return ConfigRegistry(
+        active_profile=active_profile,
+        active_study=active_study,
+        profiles=profiles,
+        source_path=target,
+    )
+
+
+def _format_toml_key(key: str) -> str:
+    if _BARE_TOML_KEY_RE.match(key):
+        return key
+    return json.dumps(key)
+
+
+def _format_toml_value(value: str | float | bool) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return repr(value)
+    return json.dumps(value)
+
+
+def _serialize_registry_toml(registry: ConfigRegistry) -> str:
+    lines: list[str] = []
+    if registry.active_profile:
+        lines.append(f"active_profile = {_format_toml_value(registry.active_profile)}")
+    if registry.active_study:
+        lines.append(f"active_study = {_format_toml_value(registry.active_study)}")
+
+    for name in sorted(registry.profiles):
+        profile = registry.profiles[name]
+        if lines:
+            lines.append("")
+        lines.append(f"[profiles.{_format_toml_key(name)}]")
+        fields: tuple[tuple[str, str | float | bool | None], ...] = (
+            ("base_url", profile.base_url),
+            ("api_key", profile.api_key),
+            ("security_key", profile.security_key),
+            ("oidc_token", profile.oidc_token),
+            ("study_key", profile.study_key),
+            ("timeout", profile.timeout),
+            ("strict_mode", profile.strict_mode),
+            ("simulation_mode", profile.simulation_mode),
+            ("result_resolution_policy", profile.result_resolution_policy),
+        )
+        for field_name, field_val in fields:
+            if field_val is not None:
+                lines.append(f"{field_name} = {_format_toml_value(field_val)}")
+
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
+def save_config_registry(
+    registry: ConfigRegistry,
+    path: Path | str | None = None,
+) -> Path:
+    """Atomically write *registry* to *path* (or ``default_config_path()``) with ``0600`` mode."""
+    target = (
+        Path(path).expanduser()
+        if path is not None
+        else (registry.source_path if registry.source_path is not None else default_config_path())
+    )
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(parent, stat.S_IRWXU)
+
+    serialized = _serialize_registry_toml(registry)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".config-",
+        suffix=".toml.tmp",
+        dir=str(parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        if os.name != "nt":
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    registry.source_path = target
+    return target
+
+
+def upsert_profile(
+    profile: ProfileConfig,
+    *,
+    activate: bool = False,
+    path: Path | str | None = None,
+) -> ConfigRegistry:
+    """Insert or update *profile* in ``config.toml`` and save atomically."""
+    cleaned_name = profile.name.strip()
+    if not cleaned_name:
+        raise ConfigurationError("Profile name must not be empty")
+    if profile.study_key is not None:
+        _validate_study_key(profile.study_key, name="study_key")
+    normalized = replace(profile, name=cleaned_name)
+    registry = load_config_registry(path)
+    registry.profiles[cleaned_name] = normalized
+    if activate:
+        registry.active_profile = cleaned_name
+    save_config_registry(registry, path)
+    return registry
+
+
+def set_active_profile(
+    name: str,
+    *,
+    path: Path | str | None = None,
+) -> ConfigRegistry:
+    """Set ``active_profile`` in ``config.toml`` to an existing profile *name*."""
+    cleaned = name.strip()
+    if not cleaned:
+        raise ConfigurationError("Profile name must not be empty")
+    registry = load_config_registry(path)
+    if cleaned not in registry.profiles:
+        raise ConfigurationError(f"Profile {cleaned!r} is not defined in '{registry.source_path}'")
+    registry.active_profile = cleaned
+    save_config_registry(registry, path)
+    return registry
+
+
+def remove_profile(
+    name: str,
+    *,
+    path: Path | str | None = None,
+) -> ConfigRegistry:
+    """Remove *name* from ``config.toml``, clearing ``active_profile`` if it matched."""
+    cleaned = name.strip()
+    if not cleaned:
+        raise ConfigurationError("Profile name must not be empty")
+    registry = load_config_registry(path)
+    if cleaned not in registry.profiles:
+        raise ConfigurationError(f"Profile {cleaned!r} is not defined in '{registry.source_path}'")
+    del registry.profiles[cleaned]
+    if registry.active_profile == cleaned:
+        registry.active_profile = None
+    save_config_registry(registry, path)
+    return registry
+
+
+def set_active_study(
+    study_key: str,
+    *,
+    profile: str | None = None,
+    path: Path | str | None = None,
+) -> tuple[ConfigRegistry, str | None]:
+    """Persist *study_key* on the active/selected profile, or top-level ``active_study``.
+
+    Returns:
+        Tuple of ``(updated_registry, target_profile_name)`` where ``target_profile_name``
+        is ``None`` when persisted to top-level ``active_study``.
+    """
+    cleaned_study = study_key.strip()
+    _validate_study_key(cleaned_study, name="study_key")
+    registry = load_config_registry(path)
+
+    requested_profile = (
+        profile.strip()
+        if isinstance(profile, str) and profile.strip()
+        else (os.environ.get(PROFILE_ENV, "").strip() or None)
+    )
+
+    target_profile: str | None = None
+    if requested_profile:
+        if requested_profile not in registry.profiles:
+            raise ConfigurationError(
+                f"Profile {requested_profile!r} is not defined in '{registry.source_path}'"
+            )
+        target_profile = requested_profile
+    elif registry.active_profile and registry.active_profile in registry.profiles:
+        target_profile = registry.active_profile
+
+    if target_profile is not None:
+        existing = registry.profiles[target_profile]
+        registry.profiles[target_profile] = replace(existing, study_key=cleaned_study)
+    else:
+        registry.active_study = cleaned_study
+
+    save_config_registry(registry, path)
+    return registry, target_profile

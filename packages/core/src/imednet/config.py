@@ -8,11 +8,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 
 from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.errors.base import DiagnosticContext
 from imednet.errors.hints import resolve_config_recovery_hint
 from imednet.errors.validation import ConfigurationError
+from imednet.profiles import PROFILE_ENV, ProfileConfig, load_config_registry
 from imednet.utils.validators import parse_bool
 
 __all__ = [
@@ -82,6 +84,8 @@ class Config:
         strict_mode: Toggle strict mode for data validation.
         simulation_mode: Toggle offline simulation mode.
         result_resolution_policy: Policy for resolving terminal job ``resultUrl`` payloads.
+        profile: Optional active profile name resolved from ``config.toml``.
+        default_study_key: Optional default study key for study-scoped endpoints.
     """
 
     api_key: str | None = None
@@ -92,6 +96,8 @@ class Config:
     strict_mode: bool = False
     simulation_mode: bool = False
     result_resolution_policy: ResultResolutionPolicy = ResultResolutionPolicy.IF_RESULT_URL
+    profile: str | None = None
+    default_study_key: str | None = None
 
     def __repr__(self) -> str:
         """Return a string representation of the configuration.
@@ -105,7 +111,8 @@ class Config:
             "Config(api_key='********', security_key='********', oidc_token='********', "
             f"base_url={self.base_url!r}, timeout={self.timeout!r}, "
             f"strict_mode={self.strict_mode!r}, simulation_mode={self.simulation_mode!r}, "
-            f"result_resolution_policy={self.result_resolution_policy!r})"
+            f"result_resolution_policy={self.result_resolution_policy!r}, "
+            f"profile={self.profile!r}, default_study_key={self.default_study_key!r})"
         )
 
 
@@ -165,6 +172,13 @@ def _finalize_credentials(
     return api_key, security_key, base_url, oidc_token
 
 
+def _normalize_optional_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 def merge_config_overrides(
     config: Config,
     *,
@@ -176,6 +190,8 @@ def merge_config_overrides(
     strict_mode: bool | None = None,
     simulation_mode: bool | None = None,
     result_resolution_policy: ResultResolutionPolicy | str | None = None,
+    profile: str | None = None,
+    default_study_key: str | None = None,
     credential_source: CredentialSource | None = None,
     require_credentials: bool = True,
     has_transport: bool = False,
@@ -212,6 +228,12 @@ def merge_config_overrides(
         if result_resolution_policy is not None
         else config.result_resolution_policy
     )
+    resolved_profile = _normalize_optional_str(profile) if profile is not None else config.profile
+    resolved_default_study = (
+        _normalize_optional_str(default_study_key)
+        if default_study_key is not None
+        else config.default_study_key
+    )
 
     resolved_api_key, resolved_security_key, resolved_base_url, resolved_oidc_token = (
         _finalize_credentials(
@@ -234,6 +256,8 @@ def merge_config_overrides(
         strict_mode=resolved_strict_mode,
         simulation_mode=resolved_simulation_mode,
         result_resolution_policy=resolved_result_policy,
+        profile=resolved_profile,
+        default_study_key=resolved_default_study,
     )
     return config if updated == config else updated
 
@@ -248,11 +272,21 @@ def load_config(
     simulation_mode: bool | None = None,
     *,
     result_resolution_policy: ResultResolutionPolicy | str | None = None,
+    profile: str | None = None,
+    default_study_key: str | None = None,
+    config_file: str | Path | None = None,
     credential_source: CredentialSource | None = None,
     require_credentials: bool = True,
     has_transport: bool = False,
 ) -> Config:
-    """Return configuration using arguments or environment variables.
+    """Return configuration using five-tier deterministic precedence.
+
+    Precedence order (highest to lowest):
+    1. Explicit arguments passed to :func:`load_config`.
+    2. Caller-owned ``credential_source`` (for credentials).
+    3. ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
+    4. Selected profile and active study from ``~/.imednet/config.toml``.
+    5. Built-in defaults.
 
     Args:
         api_key: The API key for authentication. Defaults to IMEDNET_API_KEY environment variable.
@@ -264,6 +298,9 @@ def load_config(
         simulation_mode: Toggle offline simulation mode. Defaults to IMEDNET_SIMULATION_MODE environment variable or False.
         result_resolution_policy: Policy governing automatic terminal ``resultUrl`` verification.
             Defaults to IMEDNET_RESULT_RESOLUTION_POLICY environment variable or ``if_result_url``.
+        profile: Optional named profile from ``config.toml`` (overrides ``IMEDNET_PROFILE`` and ``active_profile``).
+        default_study_key: Optional default study key (overrides ``IMEDNET_STUDY_KEY`` and profile ``study_key``).
+        config_file: Optional explicit path to ``config.toml``.
         credential_source: Optional caller-owned source, consulted before the environment.
         require_credentials: Validate default credential requirements. Custom authentication
             or an injected client owns authentication when this is False.
@@ -274,16 +311,63 @@ def load_config(
         The loaded SDK configuration.
 
     Raises:
-        ConfigurationError: If required authentication parameters are missing or credential loading fails.
+        ConfigurationError: If required authentication parameters are missing, a requested profile
+            is undefined, or credential loading fails.
     """
+    requested_profile = _normalize_optional_str(profile) or _normalize_optional_str(
+        os.getenv(PROFILE_ENV)
+    )
+    registry = load_config_registry(config_file)
+    resolved_profile_name: str | None = None
+    selected_profile: ProfileConfig | None = None
+    if requested_profile is not None or registry.active_profile is not None:
+        resolved_profile_name, selected_profile = registry.resolve_profile(requested_profile)
+
     credentials = _read_credential_source(credential_source)
-    api_key = api_key if api_key is not None else credentials.api_key
-    security_key = security_key if security_key is not None else credentials.security_key
-    oidc_token = oidc_token if oidc_token is not None else credentials.oidc_token
-    api_key = api_key if api_key is not None else os.getenv("IMEDNET_API_KEY")
-    security_key = security_key if security_key is not None else os.getenv("IMEDNET_SECURITY_KEY")
+
+    # Tiers 1-3: explicit arguments -> credential_source -> IMEDNET_* env vars
+    higher_api_key = api_key if api_key is not None else credentials.api_key
+    higher_security_key = security_key if security_key is not None else credentials.security_key
+    higher_oidc_token = oidc_token if oidc_token is not None else credentials.oidc_token
+    higher_api_key = higher_api_key if higher_api_key is not None else os.getenv("IMEDNET_API_KEY")
+    higher_security_key = (
+        higher_security_key
+        if higher_security_key is not None
+        else os.getenv("IMEDNET_SECURITY_KEY")
+    )
+    higher_oidc_token = (
+        higher_oidc_token if higher_oidc_token is not None else os.getenv("IMEDNET_OIDC_TOKEN")
+    )
+
+    # Tier 4: TOML profile credentials (isolated by auth mode so higher-tier API keys
+    # are never hijacked by a local profile's OIDC token and vice versa)
+    has_higher_keys = bool((higher_api_key or "").strip() or (higher_security_key or "").strip())
+    has_higher_oidc = bool((higher_oidc_token or "").strip())
+
+    if selected_profile is not None:
+        api_key = (
+            higher_api_key
+            if higher_api_key is not None or has_higher_oidc
+            else selected_profile.api_key
+        )
+        security_key = (
+            higher_security_key
+            if higher_security_key is not None or has_higher_oidc
+            else selected_profile.security_key
+        )
+        oidc_token = (
+            higher_oidc_token
+            if higher_oidc_token is not None or has_higher_keys
+            else selected_profile.oidc_token
+        )
+    else:
+        api_key = higher_api_key
+        security_key = higher_security_key
+        oidc_token = higher_oidc_token
+
     base_url = base_url if base_url is not None else os.getenv("IMEDNET_BASE_URL")
-    oidc_token = oidc_token if oidc_token is not None else os.getenv("IMEDNET_OIDC_TOKEN")
+    if base_url is None and selected_profile is not None:
+        base_url = selected_profile.base_url
 
     env_timeout_str = os.getenv("IMEDNET_TIMEOUT")
     if timeout is None and env_timeout_str is not None:
@@ -291,6 +375,8 @@ def load_config(
             timeout = float(env_timeout_str)
         except (ValueError, TypeError):
             timeout = 30.0
+    if timeout is None and selected_profile is not None and selected_profile.timeout is not None:
+        timeout = selected_profile.timeout
     if timeout is None:
         timeout = 30.0
 
@@ -298,6 +384,8 @@ def load_config(
         env_strict_mode = os.getenv("IMEDNET_STRICT_MODE")
         if env_strict_mode is not None:
             strict_mode = parse_bool(env_strict_mode, strict=False)
+        elif selected_profile is not None and selected_profile.strict_mode is not None:
+            strict_mode = selected_profile.strict_mode
         else:
             strict_mode = False
 
@@ -305,14 +393,23 @@ def load_config(
         env_simulation_mode = os.getenv("IMEDNET_SIMULATION_MODE")
         if env_simulation_mode is not None:
             simulation_mode = parse_bool(env_simulation_mode, strict=False)
+        elif selected_profile is not None and selected_profile.simulation_mode is not None:
+            simulation_mode = selected_profile.simulation_mode
         else:
             simulation_mode = False
 
-    resolved_result_policy = parse_result_resolution_policy(
-        result_resolution_policy
-        if result_resolution_policy is not None
-        else os.getenv("IMEDNET_RESULT_RESOLUTION_POLICY")
-    )
+    raw_policy: ResultResolutionPolicy | str | None = result_resolution_policy
+    if raw_policy is None:
+        raw_policy = os.getenv("IMEDNET_RESULT_RESOLUTION_POLICY")
+    if raw_policy is None and selected_profile is not None:
+        raw_policy = selected_profile.result_resolution_policy
+    resolved_result_policy = parse_result_resolution_policy(raw_policy)
+
+    resolved_study_key = _normalize_optional_str(default_study_key)
+    if resolved_study_key is None:
+        resolved_study_key = _normalize_optional_str(os.getenv("IMEDNET_STUDY_KEY"))
+    if resolved_study_key is None:
+        resolved_study_key = registry.resolve_study_key(resolved_profile_name)
 
     api_key, security_key, base_url, oidc_token = _finalize_credentials(
         api_key,
@@ -333,4 +430,6 @@ def load_config(
         strict_mode=strict_mode,
         simulation_mode=simulation_mode,
         result_resolution_policy=resolved_result_policy,
+        profile=resolved_profile_name,
+        default_study_key=resolved_study_key,
     )

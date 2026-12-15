@@ -250,6 +250,8 @@ class _BaseSDK:
         strict_mode: bool | None,
         simulation_mode: bool | None,
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
+        profile: str | None = None,
+        default_study_key: str | None = None,
         auth: AuthStrategy | None,
         credential_source: CredentialSource | None,
         injected_client: Client | AsyncClient | None = None,
@@ -272,6 +274,8 @@ class _BaseSDK:
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
                 result_resolution_policy=result_resolution_policy,
+                profile=profile,
+                default_study_key=default_study_key,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=has_injected_transport,
@@ -286,6 +290,8 @@ class _BaseSDK:
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
                 result_resolution_policy=result_resolution_policy,
+                profile=profile,
+                default_study_key=default_study_key,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=has_injected_transport,
@@ -457,6 +463,16 @@ class _BaseSDK:
         """Return the configured policy for terminal job ``resultUrl`` verification."""
         return self.config.result_resolution_policy
 
+    @property
+    def profile(self) -> str | None:
+        """Return the active profile name configured for this SDK instance, if any."""
+        return self.config.profile
+
+    @property
+    def default_study_key(self) -> str | None:
+        """Return the default study key configured for this SDK instance, if any."""
+        return self.config.default_study_key
+
     def study_context(self, study_key: str) -> _StudyContextManager[Self]:
         """Set a temporary default study key for the current thread/task context.
 
@@ -508,6 +524,8 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
         auth: AuthStrategy | None = None,
         credential_source: CredentialSource | None = None,
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
+        profile: str | None = None,
+        default_study_key: str | None = None,
     ) -> None:
         """Initialize the SDK with credentials and configuration.
 
@@ -530,6 +548,8 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             credential_source: Caller-owned credential source for client construction.
             result_resolution_policy: Optional policy governing automatic terminal ``resultUrl``
                 verification (defaults to ``ResultResolutionPolicy.IF_RESULT_URL``).
+            profile: Optional named profile from ``~/.imednet/config.toml``.
+            default_study_key: Optional default study key for study-scoped endpoints.
         """
         resolved_config = self._init_sdk_config(
             config=config,
@@ -541,6 +561,8 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            profile=profile,
+            default_study_key=default_study_key,
             auth=auth,
             credential_source=credential_source,
             injected_client=client,
@@ -568,6 +590,11 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
         self._init_endpoints()
         self.workflows = cast(SyncWorkflowsNamespaceProtocol, self._init_workflows())
         self.sinks = cast("SinksNamespaceProtocol | None", self._init_sinks())
+
+    @classmethod
+    def from_profile(cls, profile: str, **kwargs: Any) -> Self:
+        """Create a synchronous SDK instance configured from a named TOML profile."""
+        return cls(profile=profile, **kwargs)
 
     @property
     def auth(self) -> AuthStrategy | None:
@@ -606,6 +633,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             endpoint = endpoint_cls(self._client)
             endpoint._strict_mode = getattr(self, "_endpoint_strict_mode", None)
             endpoint._result_resolution_policy = self.config.result_resolution_policy
+            endpoint._default_study_key = self.config.default_study_key
             setattr(self, name, endpoint)
             return endpoint
 
@@ -698,6 +726,8 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
         auth: AuthStrategy | None = None,
         credential_source: CredentialSource | None = None,
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
+        profile: str | None = None,
+        default_study_key: str | None = None,
     ) -> None:
         """Initialize the asynchronous SDK."""
         resolved_config = self._init_sdk_config(
@@ -710,6 +740,8 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            profile=profile,
+            default_study_key=default_study_key,
             auth=auth,
             credential_source=credential_source,
             injected_client=async_client,
@@ -737,6 +769,11 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
         self._init_endpoints()
         self.workflows = cast(AsyncWorkflowsNamespaceProtocol, self._init_workflows())
         self.sinks = cast("AsyncSinksNamespaceProtocol | None", self._init_sinks())
+
+    @classmethod
+    def from_profile(cls, profile: str, **kwargs: Any) -> Self:
+        """Create an asynchronous SDK instance configured from a named TOML profile."""
+        return cls(profile=profile, **kwargs)
 
     @property
     def auth(self) -> AuthStrategy | None:
@@ -777,6 +814,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             endpoint = endpoint_cls(self._async_client)
             endpoint._strict_mode = getattr(self, "_endpoint_strict_mode", None)
             endpoint._result_resolution_policy = self.config.result_resolution_policy
+            endpoint._default_study_key = self.config.default_study_key
             setattr(self, name, endpoint)
             return endpoint
 

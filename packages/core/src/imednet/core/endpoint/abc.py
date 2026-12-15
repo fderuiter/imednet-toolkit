@@ -58,7 +58,11 @@ class EndpointABC(ABC, ClientProvider, Generic[T]):
         """Resolve and validate that a study key is provided if required and safe for URL paths."""
         from imednet.core.context import resolve_study_key
 
-        return resolve_study_key(study_key, requires_study_key=self.requires_study_key)
+        return resolve_study_key(
+            study_key,
+            requires_study_key=self.requires_study_key,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
 
     @staticmethod
     def _normalize_static_path(static_path: str) -> list[str]:

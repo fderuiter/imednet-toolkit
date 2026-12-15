@@ -1736,31 +1736,42 @@ def test_get_sdk_without_dotenv_reports_missing_credentials(
 def test_get_sdk_with_env_file_but_no_python_dotenv(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """When a user provides a .env file without python-dotenv, the CLI displays missing credentials error."""
+    """When a user provides a .env file without python-dotenv, the CLI loads it via stdlib fallback."""
     monkeypatch.setitem(sys.modules, "dotenv", None)
     monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(tmp_path / "missing-config.toml"))
 
     env_file = tmp_path / ".env"
-    env_file.write_text("IMEDNET_API_KEY=file_key\nIMEDNET_SECURITY_KEY=file_secret\n")
+    env_file.write_text(
+        "\n".join(
+            [
+                "IMEDNET_API_KEY=file_key",
+                "IMEDNET_SECURITY_KEY=file_secret",
+                "IMEDNET_SIMULATION_MODE=true",
+                "",
+            ]
+        )
+    )
     monkeypatch.chdir(tmp_path)
 
-    result = runner.invoke(cli.app, ["studies", "list"])
-    assert result.exit_code == 1
+    result = runner.invoke(cli.app, ["studies", "list", "--format", "json"])
+    assert result.exit_code == 0, result.stderr
     assert "Warning: python-dotenv not installed" not in result.stderr
-    assert (
-        "Error: IMEDNET_API_KEY and IMEDNET_SECURITY_KEY environment variables must be set."
-        in result.stderr
-    )
-    assert result.stdout == ""
+    assert "IMEDNET_API_KEY" not in os.environ
+    assert "IMEDNET_SECURITY_KEY" not in os.environ
+    assert "IMEDNET_SIMULATION_MODE" not in os.environ
 
 
-def test_get_sdk_lazily_loads_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
-    """get_sdk lazily loads credentials via dotenv when absent from the environment."""
+def test_get_sdk_does_not_reload_dotenv_directly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """get_sdk relies on app() preloading .env once and never calls untracked load_dotenv()."""
     monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(tmp_path / "missing-config.toml"))
 
     fake_dotenv = ModuleType("dotenv")
     called = False
@@ -1768,21 +1779,16 @@ def test_get_sdk_lazily_loads_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_load_dotenv() -> None:
         nonlocal called
         called = True
-        os.environ["IMEDNET_API_KEY"] = "lazy_key_from_dotenv"
-        os.environ["IMEDNET_SECURITY_KEY"] = "lazy_sec_from_dotenv"
 
     fake_dotenv.load_dotenv = fake_load_dotenv  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
 
     from imednet.cli.utils.context import get_sdk
 
-    sdk_instance = get_sdk()
-    try:
-        assert called is True
-        assert sdk_instance.config.api_key == "lazy_key_from_dotenv"
-        assert sdk_instance.config.security_key == "lazy_sec_from_dotenv"
-    finally:
-        sdk_instance.close()
+    with pytest.raises(SystemExit) as exc_info:
+        get_sdk()
+    assert exc_info.value.code == 1
+    assert called is False
 
 
 def test_get_sdk_skips_dotenv_when_credentials_present(monkeypatch: pytest.MonkeyPatch) -> None:

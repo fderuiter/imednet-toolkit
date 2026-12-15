@@ -1,9 +1,9 @@
 Configuration
 =============
 
-The SDK and CLI read settings from environment variables. They can be set in the
-shell or stored in a ``.env`` file that the CLI loads automatically via
-:func:`dotenv.load_dotenv`.
+The SDK and CLI read settings from explicit arguments, caller credential sources,
+environment variables (including ``.env`` files loaded automatically by the CLI),
+and named profiles stored in ``~/.imednet/config.toml``.
 
 Environment Variables
 ---------------------
@@ -75,6 +75,12 @@ Environment Variables
    * - IMEDNET_AUDIT_LAKEHOUSE_DB_PATH
      - Explicit DuckDB file path (or ``:memory:``) used by ``imednet workflows ingest-revisions`` when ``--db-path`` is omitted, bypassing dynamic origin directory scoping.
      - ``~/.imednet/<origin>/audit_lakehouse.duckdb`` (or ``~/.imednet/simulation/audit_lakehouse.duckdb`` in simulation mode)
+   * - IMEDNET_CONFIG_FILE
+     - Optional filesystem path to the unified TOML profile registry and active study configuration file.
+     - ``~/.imednet/config.toml`` (or ``$XDG_CONFIG_HOME/imednet/config.toml``)
+   * - IMEDNET_PROFILE
+     - Named profile from ``config.toml`` to activate for CLI and SDK configuration resolution.
+     - ``active_profile`` in ``config.toml``
    * - IMEDNET_PROFILES_FILE
      - Optional filesystem path to the opt-in TOML named profile metadata file used by ``imednet tui`` and profile-aware CLI helpers (plaintext secrets are rejected).
      - ``~/.config/imednet/profiles.toml`` (or ``$XDG_CONFIG_HOME/imednet/profiles.toml``)
@@ -103,7 +109,7 @@ Environment Variables
      - Optional filesystem path to a Postman collection JSON override loaded by ``ModelEngine``.
      - None
    * - IMEDNET_STUDY_KEY
-     - ``Study`` identifier used by CLI defaults, examples, and integration tests.
+     - Default ``Study`` identifier used by both the SDK and CLI when no explicit ``study_key`` or ``study_context(...)`` is active.
      - None
    * - IMEDNET_RUN_E2E
      - Set to ``1`` to enable end-to-end tests that hit a live environment.
@@ -117,6 +123,55 @@ Environment Variables
    * - IMEDNET_ALLOW_MUTATION
      - Set to ``1`` to allow workflow tests that submit data.
      - None
+
+Named Profiles (config.toml)
+----------------------------
+
+For multi-study and multi-environment workflows, store named profiles and active
+study selection in ``~/.imednet/config.toml`` (override with ``IMEDNET_CONFIG_FILE``
+or ``$XDG_CONFIG_HOME/imednet/config.toml``):
+
+.. code-block:: toml
+
+    active_profile = "uat"
+
+    [profiles.uat]
+    base_url = "https://edc.uat.imednetapi.com"
+    api_key = "<your-uat-api-key>"
+    security_key = "<your-uat-security-key>"
+    study_key = "STUDY_001"
+    timeout = 30.0
+    strict_mode = false
+    simulation_mode = false
+    result_resolution_policy = "if_result_url"
+
+Manage profiles and active studies from the CLI:
+
+.. code-block:: bash
+
+    imednet profile add uat --base-url https://edc.uat.imednetapi.com --study-key STUDY_001 --use
+    imednet profile list
+    imednet profile show uat
+    imednet studies use STUDY_002
+    imednet --profile prod studies list
+
+Or initialize isolated SDK clients in Python:
+
+.. code-block:: python
+
+    from imednet import AsyncImednetSDK, ImednetSDK
+
+    sdk = ImednetSDK.from_profile("uat")
+    async_sdk = AsyncImednetSDK.from_profile("prod")
+
+Configuration precedence (highest to lowest):
+
+1. Explicit arguments passed to ``load_config()``, ``ImednetSDK(...)``, or CLI flags.
+2. Caller-owned ``credential_source``.
+3. ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
+4. Selected TOML profile and active study in ``config.toml``.
+5. Built-in defaults.
+
 
 Using a .env File
 -----------------

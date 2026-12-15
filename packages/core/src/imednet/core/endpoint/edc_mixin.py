@@ -23,7 +23,11 @@ T = TypeVar("T", bound=ImednetBaseModel)
 _EDC_BASE_PATH = "/api/v1/edc/studies"
 
 
-def _inject_study_key(filters: dict[str, Any]) -> dict[str, Any]:
+def _inject_study_key(
+    filters: dict[str, Any],
+    *,
+    default_study_key: str | None = None,
+) -> dict[str, Any]:
     """Inject the default study key from context into filters if absent."""
     if "studyKey" not in filters:
         study_key = resolve_study_key(
@@ -31,6 +35,7 @@ def _inject_study_key(filters: dict[str, Any]) -> dict[str, Any]:
             requires_study_key=True,
             allow_missing=True,
             validate=False,
+            default_study_key=default_study_key,
         )
         if study_key:
             filters["studyKey"] = study_key
@@ -76,7 +81,10 @@ class _EdcEndpointBase:
         """
         if not getattr(self, "requires_study_key", True):
             return filters
-        return _inject_study_key(filters)
+        return _inject_study_key(
+            filters,
+            default_study_key=getattr(self, "_default_study_key", None),
+        )
 
 
 class EdcSyncListEndpoint(_EdcEndpointBase, SyncListEndpoint[T]):
@@ -114,6 +122,7 @@ class EdcSyncListEndpoint(_EdcEndpointBase, SyncListEndpoint[T]):
                 requires_study_key=getattr(self, "requires_study_key", True),
                 allow_missing=True,
                 validate=False,
+                default_study_key=getattr(self, "_default_study_key", None),
             )
             items = list(self.list(study_key=study_key, **filters))
             return _models_to_dataframe(
@@ -159,6 +168,7 @@ class EdcAsyncListEndpoint(_EdcEndpointBase, AsyncListEndpoint[T]):
                 requires_study_key=getattr(self, "requires_study_key", True),
                 allow_missing=True,
                 validate=False,
+                default_study_key=getattr(self, "_default_study_key", None),
             )
             items = [item async for item in self.list(study_key=study_key, **filters)]
             return _models_to_dataframe(
