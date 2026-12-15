@@ -302,3 +302,66 @@ OSTYPE=darwin21 PATH="{mock_bin}:$PATH" open_url "https://example.com/mac-test"
         assert "↗ opening https://example.com/mac-test" in res_mac.stdout
         time.sleep(0.1)
         assert "open: https://example.com/mac-test" in log_file.read_text(encoding="utf-8")
+
+
+def test_pypi_wizard_pure_oidc_stage7_and_live_preflight() -> None:
+    """Verify setup-pypi-oidc.sh queries live PyPI state and enforces pure OIDC in Stage 7."""
+    import http.server
+    import subprocess
+    import threading
+
+    repo_root = Path(__file__).resolve().parents[2]
+    wizard_path = repo_root / "scripts" / "wizards" / "setup-pypi-oidc.sh"
+    content = wizard_path.read_text(encoding="utf-8")
+
+    # Pure OIDC policy: no API token creation or secret setting
+    assert "ask_secret PYPI_API_TOKEN" not in content
+    assert "set_secret PYPI_API_TOKEN" not in content
+    assert "pypi.org/manage/account/token/" not in content
+    assert "Pending Trusted Publisher" in content
+
+    # Extract check_pypi_project_status() and verify live HTTP 200 vs HTTP 404 output
+    match = re.search(r"(check_pypi_project_status\(\)\s*\{[\s\S]*?\n\})", content)
+    assert match is not None, "check_pypi_project_status() not found in setup-pypi-oidc.sh"
+    check_func = match.group(1)
+
+    seen_paths: list[str] = []
+
+    class _PyPIStatusHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_paths.append(self.path)
+            code = 200 if self.path == "/pypi/imednet/json" else 404
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PyPIStatusHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        script = f"""
+say()  {{ printf 'SAY: %s\\n' "$1"; }}
+note() {{ printf 'NOTE: %s\\n' "$1"; }}
+warn() {{ printf 'WARN: %s\\n' "$1"; }}
+PYPI_BASE_URL="http://127.0.0.1:{port}"
+{check_func}
+check_pypi_project_status "imednet"
+check_pypi_project_status "imednet-workflows"
+"""
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True, check=True
+        )
+        assert "already exists on PyPI (HTTP 200)" in res.stdout
+        assert "NOT YET PUBLISHED on PyPI (HTTP 404)" in res.stdout
+        assert (
+            "Pending Trusted Publisher at https://pypi.org/manage/account/publishing/" in res.stdout
+        )
+        assert seen_paths == ["/pypi/imednet/json", "/pypi/imednet-workflows/json"]
+    finally:
+        server.shutdown()
+        server.server_close()

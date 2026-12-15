@@ -202,8 +202,8 @@ has an independent version and changelog:
 | `imednet-plugins-sinks` | `imednet-plugins-sinks-v<version>` | `imednet-plugins-sinks-v1.0.1` |
 | `imednet-tui` | `imednet-tui-v<version>` | `imednet-tui-v1.0.0` |
 
-**PyPI publishing:** the `Release` workflow in `.github/workflows/release.yml` contains publish jobs
-(`publish`).
+**PyPI publishing:** the `Release` workflow in `.github/workflows/release.yml` splits PyPI
+publishing into companion-first jobs (`publish-companions`) followed by `publish-core`.
 Automated publishing runs from the merged release commit pushed to `main`.
 If Release Please finds the GitHub Releases already created after an earlier attempt,
 `scripts/release_plan.py` finds the version bumps by comparing the manifests before
@@ -212,28 +212,54 @@ to the exact release commit before publishing. A push with no version bumps and 
 new GitHub Releases leaves publishing idle. Manual recovery is supported via `workflow_dispatch` on
 `main` (with an optional comma-separated `packages` input such as `plugins-tui` or
 `core,plugins-sinks`, defaulting to all configured workspace packages when omitted) or a release tag ref.
-Before signing SLSA build provenance attestations or uploading distributions, each `publish` job
-queries `https://pypi.org/pypi/<name>/<version>/json` and skips attestation, PyPI upload, and
-checksum artifact upload when that version is already published on PyPI. The post-publish
-`release-assets` job attaches `SHA256SUMS` to GitHub Releases without `--clobber` (skipping any
-release that already has a `SHA256SUMS` asset so published checksums remain immutable) and still
-attaches checksums for packages that succeeded if another package in the `publish` matrix fails. The
-post-publish parity check covers the selected release packages and runs the public
-quick start when the release includes the core SDK. The scheduled parity check covers
-the entire release manifest.
+Before signing SLSA build provenance attestations or uploading distributions, each publish job
+queries `https://pypi.org/pypi/<name>/<version>/json` and `https://pypi.org/pypi/<name>/json`
+(via `scripts/pypi_release_preflight.py --check-state`) to record `already_published` and
+`project_exists`, skipping attestation, PyPI upload, and checksum artifact upload when that version
+is already published on PyPI. Before uploading `imednet`, `publish-core` verifies that every
+companion distribution referenced by `packages/core/pyproject.toml` exists on PyPI so `core` never
+publishes ahead of missing companion dependencies. The post-publish `release-assets` job attaches
+`SHA256SUMS` to GitHub Releases without `--clobber` (skipping any release that already has a
+`SHA256SUMS` asset so published checksums remain immutable) and still attaches checksums for
+packages that succeeded if another publish job fails. The post-publish parity check covers the
+selected release packages, runs `pip install --dry-run` checks for documented `imednet[...]` extras,
+and runs the public quick start when the release includes the core SDK. The scheduled parity check
+covers the entire release manifest.
 
 ```
 chore: release main commit (or manual workflow_dispatch)
   → scripts/release_plan.py resolves bumped packages:
-      core               → publish (core)              → uploads imednet to PyPI
-      plugins-workflows  → publish (plugins-workflows) → uploads imednet-workflows to PyPI
-      providers-airflow  → publish (providers-airflow) → uploads apache-airflow-providers-imednet to PyPI
-      plugins-sinks      → publish (plugins-sinks)     → uploads imednet-plugins-sinks to PyPI
-      plugins-tui        → publish (plugins-tui)       → uploads imednet-tui to PyPI
+      Step 1 (publish-companions):
+        plugins-workflows  → uploads imednet-workflows to PyPI
+        providers-airflow  → uploads apache-airflow-providers-imednet to PyPI
+        plugins-sinks      → uploads imednet-plugins-sinks to PyPI
+        plugins-tui        → uploads imednet-tui to PyPI
+      Step 2 (publish-core, gated on companions existing on PyPI):
+        core               → uploads imednet to PyPI
 ```
 
-Publishing uses PyPI Trusted Publishers (OIDC) via `pypa/gh-action-pypi-publish`. No API token
-configuration is required when Trusted Publishers are configured on PyPI.
+Publishing uses pure PyPI Trusted Publishers (OIDC) via `pypa/gh-action-pypi-publish`. Zero
+long-lived PyPI API tokens are configured or used in GitHub Actions.
+
+**Pending Trusted Publisher recovery runbook:** PyPI rejects first-time OIDC uploads for brand-new
+projects with HTTP 400 (`Non-user identities cannot create new projects`). If `publish-companions`
+or `publish-core` fails on a new project (`project_exists=false`), the workflow prints the exact
+Pending Trusted Publisher fields. To recover:
+
+1. Open [PyPI Publishing Settings](https://pypi.org/manage/account/publishing/) (or run
+   `bash scripts/wizards/setup-pypi-oidc.sh` to inspect live PyPI status and walk through setup).
+2. Under **Add a new pending publisher**, register each unpublished distribution (`imednet-workflows`,
+   `imednet-plugins-sinks`, `imednet-tui`, `apache-airflow-providers-imednet`, or any newly added
+   workspace package) using:
+   - **PyPI Project Name:** `<distribution-name>`
+   - **Owner:** `fderuiter`
+   - **Repository name:** `imednet-toolkit`
+   - **Workflow name:** `release.yml`
+   - **Environment name:** `pypi`
+3. Trigger `.github/workflows/release.yml` manually via `workflow_dispatch` on `main`. Already
+   published versions (such as `imednet` `2.1.0`) skip cleanly via `Check PyPI Publication State`,
+   while all pending companion distributions publish, attach `SHA256SUMS` assets, and pass
+   `Verify PyPI Parity & Quick Start`.
 
 **Changelog:** each package has its own `CHANGELOG.md` (e.g., `packages/core/CHANGELOG.md`).
 Release-please writes per-package changelogs automatically.
@@ -263,8 +289,9 @@ Configuration requirements:
   ```bash
   bash scripts/wizards/setup-release-please-app.sh
   ```
-- Publishing requires PyPI Trusted Publishers (OIDC) configured for each package on PyPI, **or**
-  a `PYPI_API_TOKEN` repository secret as a fallback. An interactive wizard is available to guide this multi-package setup:
+- Publishing requires PyPI Trusted Publishers (OIDC) configured for each package on PyPI (using
+  Pending Trusted Publishers for brand-new projects; zero long-lived PyPI API tokens are used in CI).
+  An interactive wizard is available to inspect live PyPI state and guide this multi-package setup:
   ```bash
   bash scripts/wizards/setup-pypi-oidc.sh
   ```

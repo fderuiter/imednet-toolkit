@@ -111,6 +111,15 @@ DEMO-STUDY: 1 subjects, 3 records
 <details>
 <summary>Optional extras and companion PyPI packages</summary>
 
+> [!WARNING]
+> Temporary PyPI availability note: While initial PyPI Pending Trusted Publisher onboarding completes for `imednet-workflows`, `imednet-plugins-sinks`, `imednet-tui`, and `apache-airflow-providers-imednet`, unpinned `pip install "imednet[export]"`, `"imednet[mongodb]"`, `"imednet[neo4j]"`, `"imednet[snowflake]"`, or `"imednet[tui]"` commands can backtrack to `imednet` `0.5.0`. Until all five packages reach PyPI parity, install unpublished companions and companion-backed extras from a source checkout:
+>
+> ```bash
+> git clone https://github.com/fderuiter/imednet-toolkit.git
+> cd imednet-toolkit
+> pip install -e ./packages/core -e ./packages/plugins-workflows -e ./packages/plugins-sinks -e ./packages/providers-airflow -e ./packages/plugins-tui
+> ```
+
 Install optional core extras for CLI tooling, local analytics, or warehouse exports:
 
 ```bash
