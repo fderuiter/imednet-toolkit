@@ -59,6 +59,7 @@ from imednet.spi.cli import (
     infer_environment_tier,
     load_profile_registry,
     mask_cli_models,
+    redact_cli_secrets,
     resolve_cli_sensitivity_registry,
 )
 from imednet.spi.constants import DEFAULT_BASE_URL, MAX_PAGE_SIZE
@@ -5326,7 +5327,7 @@ class ImednetTuiApp(App[None]):
         except Exception as exc:
             dashboard = self._get_dashboard()
             reg = dashboard.active_phi_registry() if dashboard is not None else None
-            sanitized = _sanitize_text(exc, registry=reg)
+            sanitized = _sanitize_text(redact_cli_secrets(str(exc), sdk=self.sdk), registry=reg)
             logging.getLogger("imednet_tui").error(
                 "Failed to switch/reload SDK for profile '%s': %s",
                 target_profile.name,

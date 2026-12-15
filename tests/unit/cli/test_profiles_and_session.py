@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import os
 import stat
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from imednet.auth.credentials import Credentials, MemoryCredentialStore
+from imednet.cli.decorators import redact_cli_secrets
 from imednet.cli.utils.args import add_study_key_args, resolve_study_key
 from imednet.cli.utils.profiles import (
     AUTH_MODE_API_KEY,
@@ -20,12 +23,14 @@ from imednet.cli.utils.profiles import (
     ProfileSpec,
     SessionState,
     SessionStateStore,
+    _read_dotenv_file,
     build_profile_sdk,
     infer_auth_mode,
     infer_environment_tier,
     load_profile_registry,
     resolve_profile_config,
 )
+from imednet.config import Config
 from imednet.errors import ConfigurationError
 
 
@@ -110,7 +115,7 @@ def test_resolve_profile_config_uses_credential_source_env_and_dotenv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Profile resolver reads CredentialSource first, then env vars, then profile env_file."""
+    """Profile resolver reads CredentialSource first, then profile env_file, then os.environ."""
     env_file = tmp_path / "uat.env"
     env_file.write_text(
         "UAT_OIDC_TOKEN=from-dotenv-token\n",  # pragma: allowlist secret
@@ -136,19 +141,272 @@ def test_resolve_profile_config_uses_credential_source_env_and_dotenv(
     assert cfg_dotenv.base_url == "https://uat.imednetapi.com"
     assert "UAT_OIDC_TOKEN" not in os.environ
 
-    # 2. Environment variable overrides env_file
+    # 2. Profile env_file takes precedence over ambient os.environ
     monkeypatch.setenv("UAT_OIDC_TOKEN", "from-env-token")
-    cfg_env = resolve_profile_config(profile)
+    cfg_env_file_wins = resolve_profile_config(profile)
+    assert cfg_env_file_wins.oidc_token == "from-dotenv-token"  # noqa: S105
+
+    # 3. Profile without env_file falls back to os.environ
+    env_only_profile = ProfileSpec(
+        name="uat-env-only",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_OIDC,
+        oidc_token_env="UAT_OIDC_TOKEN",
+    )
+    cfg_env = resolve_profile_config(env_only_profile)
     assert cfg_env.oidc_token == "from-env-token"  # noqa: S105
 
-    # 3. CredentialSource overrides environment variable
+    # 4. CredentialSource overrides both env_file and environment variable
     store = MemoryCredentialStore(Credentials(oidc_token="from-source-token"))
     cfg_source = resolve_profile_config(profile, credential_source=store)
     assert cfg_source.oidc_token == "from-source-token"  # noqa: S105
 
-    # 4. build_profile_sdk constructs a working simulation SDK when simulation_override=True
+    # 5. build_profile_sdk constructs a working simulation SDK when simulation_override=True
     with build_profile_sdk(profile, simulation_override=True) as sim_sdk:
         assert sim_sdk.config.simulation_mode is True
+
+
+def test_resolve_profile_config_uat_api_key_isolates_ambient_prod_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UAT API-key profile with env_file ignores ambient prod credentials and clears oidc_token."""
+    uat_env = tmp_path / "uat.env"
+    uat_env.write_text(
+        "IMEDNET_API_KEY=uat-api-key-val\n"  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY=uat-sec-key-val\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IMEDNET_API_KEY", "prod-api-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "prod-sec-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "prod-oidc-token-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_BASE_URL", "https://prod.imednet.com")
+
+    profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_API_KEY,
+        env_file=str(uat_env),
+    )
+
+    cfg = resolve_profile_config(profile)
+    assert cfg.api_key == "uat-api-key-val"  # pragma: allowlist secret
+    assert cfg.security_key == "uat-sec-key-val"
+    assert cfg.oidc_token is None
+    assert cfg.base_url == "https://uat.imednetapi.com"
+    assert os.environ["IMEDNET_API_KEY"] == "prod-api-key-val"  # pragma: allowlist secret
+    assert os.environ["IMEDNET_SECURITY_KEY"] == "prod-sec-key-val"
+    assert os.environ["IMEDNET_OIDC_TOKEN"] == "prod-oidc-token-val"
+
+
+def test_resolve_profile_config_unset_custom_api_key_env_raises_under_ambient_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unset custom api_key_env raises ConfigurationError instead of falling back to IMEDNET_API_KEY."""
+    monkeypatch.setenv("IMEDNET_API_KEY", "prod-api-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "prod-sec-key-val")  # pragma: allowlist secret
+    monkeypatch.delenv("UAT_CUSTOM_API_KEY", raising=False)
+    monkeypatch.setenv("UAT_CUSTOM_SEC_KEY", "uat-custom-sec-val")  # pragma: allowlist secret
+
+    profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_API_KEY,
+        api_key_env="UAT_CUSTOM_API_KEY",  # pragma: allowlist secret
+        security_key_env="UAT_CUSTOM_SEC_KEY",
+    )
+
+    with pytest.raises(ConfigurationError, match="API key is required"):
+        resolve_profile_config(profile)
+
+
+def test_resolve_profile_config_oidc_mode_clears_ambient_api_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUTH_MODE_OIDC profile keeps api_key and security_key as None under ambient IMEDNET_* vars."""
+    monkeypatch.setenv("IMEDNET_API_KEY", "prod-api-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "prod-sec-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("UAT_OIDC_TOKEN", "uat-oidc-only-token")  # pragma: allowlist secret
+
+    profile = ProfileSpec(
+        name="uat-oidc",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_OIDC,
+        oidc_token_env="UAT_OIDC_TOKEN",
+    )
+
+    cfg = resolve_profile_config(profile)
+    assert cfg.oidc_token == "uat-oidc-only-token"  # noqa: S105
+    assert cfg.api_key is None
+    assert cfg.security_key is None
+
+
+def test_resolve_profile_config_explicit_env_file_ignores_cwd_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Profiles with an explicit env_file must not inherit keys from a CWD .env file."""
+    cwd_dotenv = tmp_path / ".env"
+    cwd_dotenv.write_text(
+        "IMEDNET_API_KEY=cwd-api-key\n"  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY=cwd-sec-key\n"  # pragma: allowlist secret
+        "IMEDNET_BASE_URL=https://cwd.imednet.com\n",
+        encoding="utf-8",
+    )
+    uat_env = tmp_path / "uat.env"
+    uat_env.write_text(
+        "IMEDNET_API_KEY=uat-only-api-key\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+
+    profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_API_KEY,
+        env_file=str(uat_env),
+    )
+
+    with pytest.raises(ConfigurationError, match="Security key is required"):
+        resolve_profile_config(profile)
+
+
+def test_resolve_profile_config_simulation_ignores_ambient_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulation profile resolution does not inherit ambient IMEDNET_* credentials or base URL."""
+    monkeypatch.setenv("IMEDNET_API_KEY", "prod-api-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "prod-sec-key-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "prod-oidc-token-val")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_BASE_URL", "https://prod.imednet.com")
+
+    profile = ProfileSpec(name="sim", simulation=True)
+    cfg = resolve_profile_config(profile)
+    assert cfg.simulation_mode is True
+    assert cfg.api_key == "simulated_api_key"  # pragma: allowlist secret
+    assert cfg.security_key == "simulated_security_key"
+    assert cfg.oidc_token is None
+    assert cfg.base_url is None
+
+
+def test_read_dotenv_file_explicit_path_raises_when_missing_dotenv_or_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit env_file raises ConfigurationError when python-dotenv is missing or parsing fails."""
+    env_file = tmp_path / "uat.env"
+    env_file.write_text("UAT_API_KEY=val\n", encoding="utf-8")
+
+    # 1. Missing python-dotenv raises ConfigurationError for explicit path, {} for None
+    monkeypatch.setitem(sys.modules, "dotenv", None)
+    with pytest.raises(ConfigurationError, match="python-dotenv is not available"):
+        _read_dotenv_file(env_file)
+    assert _read_dotenv_file(None) == {}
+
+    # 2. Unreadable/parse error raises ConfigurationError for explicit path, {} for None
+    monkeypatch.undo()
+    with patch("dotenv.dotenv_values", side_effect=PermissionError("denied")):
+        with pytest.raises(ConfigurationError, match="Failed to read profile env_file"):
+            _read_dotenv_file(env_file)
+        assert _read_dotenv_file(None) == {}
+
+
+def test_redact_cli_secrets_masks_custom_profile_env_vars_and_sdk_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """redact_cli_secrets dynamically masks custom *_env profile values and active sdk.config."""
+    profiles_file = tmp_path / "profiles.toml"
+    profiles_file.write_text(
+        """
+[profiles.uat]
+base_url = "https://uat.imednetapi.com"
+auth_mode = "api_key"
+api_key_env = "CUSTOM_UAT_API_KEY"  # pragma: allowlist secret
+security_key_env = "CUSTOM_UAT_SEC_KEY"
+
+[profiles.staging]
+base_url = "https://staging.imednetapi.com"
+auth_mode = "oidc"
+oidc_token_env = "CUSTOM_STAGING_OIDC"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(profiles_file))
+    monkeypatch.setenv("CUSTOM_UAT_API_KEY", "secret-uat-api-999")  # pragma: allowlist secret
+    monkeypatch.setenv("CUSTOM_UAT_SEC_KEY", "secret-uat-sec-888")  # pragma: allowlist secret
+    monkeypatch.setenv("CUSTOM_STAGING_OIDC", "secret-staging-oidc-777")  # pragma: allowlist secret
+
+    raw = (
+        "Failed auth with secret-uat-api-999 / secret-uat-sec-888 and oidc secret-staging-oidc-777"
+    )
+    redacted = redact_cli_secrets(raw)
+    assert "secret-uat-api-999" not in redacted
+    assert "secret-uat-sec-888" not in redacted
+    assert "secret-staging-oidc-777" not in redacted
+    assert redacted.count("********") >= 3
+
+    class _DummySDK:
+        config = Config(
+            api_key="sdk-config-api-secret",  # pragma: allowlist secret
+            security_key="sdk-config-sec-secret",  # pragma: allowlist secret
+            oidc_token="sdk-config-oidc-secret",  # pragma: allowlist secret
+            base_url="https://uat.imednetapi.com",
+        )
+
+    sdk_msg = redact_cli_secrets(
+        "SDK error sdk-config-api-secret sdk-config-sec-secret sdk-config-oidc-secret",
+        sdk=_DummySDK(),
+    )
+    assert "sdk-config-api-secret" not in sdk_msg
+    assert "sdk-config-sec-secret" not in sdk_msg
+    assert "sdk-config-oidc-secret" not in sdk_msg
+    assert sdk_msg.count("********") >= 3
+
+
+def test_build_profile_sdk_registers_env_file_secrets_for_error_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initialization errors in build_profile_sdk never expose env_file credentials via redact_cli_secrets."""
+    uat_env = tmp_path / "uat.env"
+    uat_env.write_text(
+        "UAT_FILE_API=envfile-secret-alpha\n"  # pragma: allowlist secret
+        "UAT_FILE_SEC=envfile-secret-beta\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("UAT_FILE_API", raising=False)
+    monkeypatch.delenv("UAT_FILE_SEC", raising=False)
+
+    profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_API_KEY,
+        env_file=str(uat_env),
+        api_key_env="UAT_FILE_API",  # pragma: allowlist secret
+        security_key_env="UAT_FILE_SEC",
+    )
+
+    with patch(
+        "imednet.sdk.ImednetSDK",
+        side_effect=RuntimeError("boom envfile-secret-alpha envfile-secret-beta"),
+    ):
+        with pytest.raises(RuntimeError) as exc_info:
+            build_profile_sdk(profile)
+        sanitized = redact_cli_secrets(str(exc_info.value))
+        assert "envfile-secret-alpha" not in sanitized
+        assert "envfile-secret-beta" not in sanitized
+        assert "********" in sanitized
 
 
 def test_infer_environment_tier_and_auth_mode() -> None:

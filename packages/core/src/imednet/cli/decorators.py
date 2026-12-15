@@ -6,7 +6,7 @@ import inspect
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
@@ -45,7 +45,33 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
 )
+_SIMULATION_PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
+    {"simulated_api_key", "simulated_security_key"}
+)
 _CLI_RUNTIME_SECRETS: ContextVar[tuple[str, ...]] = ContextVar("_CLI_RUNTIME_SECRETS", default=())
+_CLI_ACTIVE_PROFILE_SECRETS: ContextVar[tuple[str, ...]] = ContextVar(
+    "_CLI_ACTIVE_PROFILE_SECRETS", default=()
+)
+_CLI_DYNAMIC_SECRET_ENV_VARS: set[str] = set()
+
+
+def register_cli_secret_env_vars(*var_names: str | None) -> None:
+    """Register custom profile secret environment variable names for dynamic CLI redaction."""
+    for name in var_names:
+        if isinstance(name, str):
+            cleaned = name.strip()
+            if cleaned:
+                _CLI_DYNAMIC_SECRET_ENV_VARS.add(cleaned)
+
+
+def set_active_profile_secrets(*secrets: str | None) -> None:
+    """Record active resolved profile credential values for dynamic CLI/TUI error redaction."""
+    cleaned = tuple(
+        s
+        for s in secrets
+        if isinstance(s, str) and s.strip() and s.strip() not in _SIMULATION_PLACEHOLDER_SECRETS
+    )
+    _CLI_ACTIVE_PROFILE_SECRETS.set(cleaned)
 
 
 @contextmanager
@@ -63,16 +89,60 @@ def cli_secret_context(*secrets: str | None) -> Iterator[None]:
         _CLI_RUNTIME_SECRETS.reset(token)
 
 
-def _redact_env_and_runtime_secrets(msg: str) -> str:
-    """Replace active environment and runtime CLI secret literals with ``********``."""
+def _collect_profile_secret_env_vars() -> set[str]:
+    """Collect custom ``*_env`` secret variable names from registered and configured profiles."""
+    env_vars: set[str] = set(_CLI_DYNAMIC_SECRET_ENV_VARS)
+    with suppress(Exception):
+        from .utils.profiles import load_profile_registry
+
+        registry = load_profile_registry()
+        for profile in registry.profiles.values():
+            for var_name in (
+                profile.api_key_env,
+                profile.security_key_env,
+                profile.oidc_token_env,
+            ):
+                if isinstance(var_name, str) and var_name.strip():
+                    env_vars.add(var_name.strip())
+    return env_vars
+
+
+def _extract_sdk_config_secrets(sdk: Any) -> list[str]:
+    """Extract active non-placeholder credential strings from ``sdk.config`` if present."""
+    if sdk is None:
+        return []
+    cfg = getattr(sdk, "config", None)
+    if cfg is None:
+        return []
+    is_sim = getattr(cfg, "simulation_mode", False) is True
+    secrets: list[str] = []
+    for attr in ("api_key", "security_key", "oidc_token"):
+        val = getattr(cfg, attr, None)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        if is_sim and val.strip() in _SIMULATION_PLACEHOLDER_SECRETS:
+            continue
+        secrets.append(val)
+    return secrets
+
+
+def _redact_env_and_runtime_secrets(msg: str, *, sdk: Any = None) -> str:
+    """Replace active environment, profile, SDK config, and runtime CLI secrets with ``********``."""
     redacted = msg
     secret_values: list[str] = []
-    for env_var in _CLI_SECRET_ENV_VARS:
+    env_vars: list[str] = list(_CLI_SECRET_ENV_VARS)
+    for dynamic_var in sorted(_collect_profile_secret_env_vars()):
+        if dynamic_var not in env_vars:
+            env_vars.append(dynamic_var)
+    for env_var in env_vars:
         val = os.environ.get(env_var)
         if val:
             secret_values.append(val)
     secret_values.extend(_CLI_RUNTIME_SECRETS.get())
-    for val in secret_values:
+    secret_values.extend(_CLI_ACTIVE_PROFILE_SECRETS.get())
+    secret_values.extend(_extract_sdk_config_secrets(sdk))
+    unique_secrets = sorted(set(secret_values), key=len, reverse=True)
+    for val in unique_secrets:
         if val in redacted:
             redacted = redacted.replace(val, "********")
         stripped = val.strip()
@@ -85,7 +155,7 @@ def redact_cli_secrets(msg: str, *, sdk: Any = None) -> str:
     """Redact environment secrets, credentials, and inline clinical PHI from CLI messages."""
     from imednet.core.context import resolve_active_study_sensitivity_registry
 
-    redacted = _redact_env_and_runtime_secrets(msg)
+    redacted = _redact_env_and_runtime_secrets(msg, sdk=sdk)
     registry = resolve_active_study_sensitivity_registry(sdk=sdk)
     return sanitize_diagnostic_text(redacted, registry=registry)
 

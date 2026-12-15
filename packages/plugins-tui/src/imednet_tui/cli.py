@@ -156,13 +156,14 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
 
         sim_flag = bool(args and getattr(args, "simulation", False))
         sim_override: bool | None = True if sim_flag else None
+        sdk: Any = None
         try:
             sdk = build_profile_sdk(profile, simulation_override=sim_override)
         except ConfigurationError as exc:
-            print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
+            print_error(f"Configuration Error: {redact_cli_secrets(str(exc), sdk=sdk)}")
             raise SystemExit(1) from None
         except Exception as exc:
-            print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc))}")
+            print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc), sdk=sdk)}")
             raise SystemExit(1) from None
 
         try:
