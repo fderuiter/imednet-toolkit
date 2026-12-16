@@ -140,7 +140,12 @@ if not TYPE_CHECKING:
 
             mod_name, attr_name = _LAZY_ATTRS[name]
             mod = importlib.import_module(mod_name, __name__)  # nosem
-            val = getattr(mod, attr_name)
+            unpatched = getattr(mod, "_UNPATCHED_EXPORTS", None)
+            val = (
+                unpatched[attr_name]
+                if isinstance(unpatched, dict) and attr_name in unpatched
+                else getattr(mod, attr_name)
+            )
             globals()[name] = val
             return val
         if name == "grid":
