@@ -65,6 +65,13 @@ def build_commands(
     commands.extend(
         [
             (
+                "ruff-baseline-ratchet",
+                [
+                    python_executable,
+                    "scripts/check_ruff_baseline.py",
+                ],
+            ),
+            (
                 "audit-dependencies",
                 [
                     python_executable,

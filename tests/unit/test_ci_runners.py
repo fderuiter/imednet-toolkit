@@ -18,6 +18,7 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
     default_cmds = run_quality_gates.build_commands(pins, python_executable="/usr/bin/python3")
     labels = [label for label, _ in default_cmds]
     assert labels == [
+        "ruff-baseline-ratchet",
         "audit-dependencies",
         "semgrep",
         "zizmor",
@@ -28,6 +29,10 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         "model-stubs-typecheck",
     ]
     cmd_map = dict(default_cmds)
+    assert cmd_map["ruff-baseline-ratchet"] == [
+        "/usr/bin/python3",
+        "scripts/check_ruff_baseline.py",
+    ]
     assert cmd_map["audit-dependencies"] == [
         "/usr/bin/python3",
         "scripts/audit_dependencies.py",
@@ -731,3 +736,160 @@ def test_coverage_combine_and_report_remaps_wheel_site_packages_paths(tmp_path: 
     assert "No source for code" not in report_result.stdout
     assert "No source for code" not in report_result.stderr
     assert "packages/core/src/imednet/__init__.py" in report_result.stdout.replace("\\", "/")
+
+
+def test_ruff_baseline_ratchet_passes_for_repo_pyproject() -> None:
+    """The real repository pyproject.toml must pass the Ruff baseline ratchet check."""
+    from scripts import check_ruff_baseline
+
+    errors = check_ruff_baseline.check_ruff_baseline(
+        pyproject_path=ROOT / "pyproject.toml",
+        repo_root=ROOT,
+    )
+    assert errors == []
+    assert check_ruff_baseline.main(["--pyproject", str(ROOT / "pyproject.toml")]) == 0
+
+
+def test_ruff_baseline_ratchet_rejects_stale_new_global_and_wildcard_exemptions(
+    tmp_path: Path,
+) -> None:
+    """Ratchet must fail on stale exemptions, new baseline files, global ignores, and wildcards."""
+    from scripts import check_ruff_baseline
+
+    src_dir = tmp_path / "packages" / "core" / "src" / "imednet"
+    src_dir.mkdir(parents=True)
+    legacy_rel = "packages/core/src/imednet/legacy.py"
+    clean_rel = "packages/core/src/imednet/clean.py"
+    long_line = "x = '" + ("a" * 110) + "'\n"
+    (tmp_path / legacy_rel).write_text(long_line, encoding="utf-8")
+    (tmp_path / clean_rel).write_text("x = 1\n", encoding="utf-8")
+
+    allowed = {legacy_rel: frozenset({"E501"})}
+
+    def _write_pyproject(
+        *,
+        select: list[str] | None = None,
+        ignore: list[str] | None = None,
+        per_file: dict[str, list[str]] | None = None,
+    ) -> Path:
+        sel = select if select is not None else ["E", "PL", "C901"]
+        ign = ignore if ignore is not None else []
+        pfi = per_file if per_file is not None else {legacy_rel: ["E501"]}
+        pfi_lines = "\n".join(f'"{k}" = [{", ".join(f"{r!r}" for r in v)}]' for k, v in pfi.items())
+        content = (
+            "[tool.ruff]\n"
+            "line-length = 100\n\n"
+            "[tool.ruff.lint]\n"
+            f"select = [{', '.join(f'{r!r}' for r in sel)}]\n"
+            f"ignore = [{', '.join(f'{r!r}' for r in ign)}]\n\n"
+            "[tool.ruff.lint.per-file-ignores]\n"
+            f"{pfi_lines}\n"
+        )
+        cfg = tmp_path / "pyproject.toml"
+        cfg.write_text(content, encoding="utf-8")
+        return cfg
+
+    # Active legacy exemption passes.
+    cfg = _write_pyproject()
+    assert (
+        check_ruff_baseline.check_ruff_baseline(
+            pyproject_path=cfg, repo_root=tmp_path, allowed_baseline=allowed
+        )
+        == []
+    )
+
+    # Ratcheting down (removing exemption once file is clean) passes without editing allowed.
+    (tmp_path / legacy_rel).write_text("x = 1\n", encoding="utf-8")
+    cfg_clean = _write_pyproject(per_file={})
+    assert (
+        check_ruff_baseline.check_ruff_baseline(
+            pyproject_path=cfg_clean, repo_root=tmp_path, allowed_baseline=allowed
+        )
+        == []
+    )
+
+    # Stale per-file exemption fails once violations drop to zero.
+    cfg_stale = _write_pyproject(per_file={legacy_rel: ["E501"]})
+    stale_errors = check_ruff_baseline.check_ruff_baseline(
+        pyproject_path=cfg_stale, repo_root=tmp_path, allowed_baseline=allowed
+    )
+    assert any("Stale Ruff complexity/line-length exemption" in err for err in stale_errors)
+
+    # Restoring violation and adding a brand-new legacy file fails monotonic ratchet.
+    (tmp_path / legacy_rel).write_text(long_line, encoding="utf-8")
+    (tmp_path / clean_rel).write_text(long_line, encoding="utf-8")
+    cfg_new_file = _write_pyproject(per_file={legacy_rel: ["E501"], clean_rel: ["E501"]})
+    new_file_errors = check_ruff_baseline.check_ruff_baseline(
+        pyproject_path=cfg_new_file, repo_root=tmp_path, allowed_baseline=allowed
+    )
+    assert any(
+        "New legacy Ruff complexity/line-length exemption is forbidden" in err
+        for err in new_file_errors
+    )
+
+    # Reintroducing global ignores or dropping C901 fails.
+    cfg_global = _write_pyproject(select=["E", "PL"], ignore=["PLR0911", "E501", "PLR0917", "ANN"])
+    global_errors = check_ruff_baseline.check_ruff_baseline(
+        pyproject_path=cfg_global, repo_root=tmp_path, allowed_baseline=allowed
+    )
+    assert any("C901" in err for err in global_errors)
+    assert any("Forbidden complexity/line-length/dead rules" in err for err in global_errors)
+
+    # Wildcard package ignore fails.
+    cfg_wildcard = _write_pyproject(per_file={"packages/core/**/*.py": ["E501"]})
+    wildcard_errors = check_ruff_baseline.check_ruff_baseline(
+        pyproject_path=cfg_wildcard, repo_root=tmp_path, allowed_baseline=allowed
+    )
+    assert any("Wildcard package exemption" in err for err in wildcard_errors)
+
+
+def test_ruff_enforces_complexity_and_line_length_on_new_package_src_file() -> None:
+    """Root pyproject.toml must reject C901, PLR0911-0915, and E501 in new package src files."""
+    import json
+    import subprocess
+
+    from scripts.check_ruff_baseline import _resolve_ruff_executable
+
+    sample_code = (
+        '"""Synthetic module verifying complexity and line-length enforcement."""\n\n'
+        "def too_complex(a, b, c, d, e, f):\n"
+        '    """Trigger C901, PLR0911, PLR0912, PLR0913, PLR0915, and E501."""\n'
+        f"    long_text = '{'x' * 105}'\n"
+        "    if a == 1:\n        return 1\n"
+        "    if a == 2:\n        return 2\n"
+        "    if a == 3:\n        return 3\n"
+        "    if a == 4:\n        return 4\n"
+        "    if a == 5:\n        return 5\n"
+        "    if a == 6:\n        return 6\n"
+        "    if a == 7:\n        return 7\n"
+        "    if a == 8:\n        return 8\n"
+        "    if a == 9:\n        return 9\n"
+        "    if a == 10:\n        return 10\n"
+        "    if a == 11:\n        return 11\n"
+        "    if a == 12:\n        return 12\n"
+        "    if a == 13:\n        return 13\n"
+        + "".join(f"    v{i} = {i}\n" for i in range(52))
+        + "    return (long_text, b, c, d, e, f, v0)\n"
+    )
+    ruff_bin = _resolve_ruff_executable()
+    proc = subprocess.run(
+        [
+            ruff_bin,
+            "check",
+            "--config",
+            str(ROOT / "pyproject.toml"),
+            "--stdin-filename",
+            str(ROOT / "packages" / "core" / "src" / "imednet" / "_synthetic_new_module.py"),
+            "--output-format",
+            "json",
+            "-",
+        ],
+        input=sample_code,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    codes = {item["code"] for item in json.loads(proc.stdout)}
+    assert {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"} <= codes
