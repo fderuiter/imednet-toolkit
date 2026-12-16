@@ -2388,14 +2388,16 @@ def _replace_duckdb_with_empty_table(
     quoted_tbl = _quote_duckdb_identifier(table_name)
     if not contract_types and _duckdb_table_exists(conn, table_name):
         conn.execute(
-            f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_tbl} WHERE 1=0"
+            f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_tbl} WHERE 1=0"  # noqa: S608  # Quoted DuckDB identifier
         )
         return
     empty_df = _build_empty_contract_df(contract_types)
     quoted_alias = _quote_duckdb_identifier(_DUCKDB_DF_ALIAS)
     conn.register(_DUCKDB_DF_ALIAS, empty_df)
     try:
-        conn.execute(f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}")
+        conn.execute(
+            f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"  # noqa: S608  # Quoted DuckDB identifiers
+        )
     finally:
         conn.unregister(_DUCKDB_DF_ALIAS)
 
@@ -3409,12 +3411,12 @@ def _execute_chunked_sql_id_delete(
                 if quoted_study is not None:
                     params["study_key"] = study_key
                     stmt = sa_text(
-                        f"DELETE FROM {quoted_table} "
+                        f"DELETE FROM {quoted_table} "  # noqa: S608  # Quoted SQL identifiers; bound params
                         f"WHERE {quoted_study} = :study_key AND {quoted_col} IN ({placeholders})"
                     )
                 else:
                     stmt = sa_text(
-                        f"DELETE FROM {quoted_table} WHERE {quoted_col} IN ({placeholders})"
+                        f"DELETE FROM {quoted_table} WHERE {quoted_col} IN ({placeholders})"  # noqa: S608  # Quoted SQL identifiers; bound params
                     )
                 res = conn.execute(stmt, params)
                 rc = getattr(res, "rowcount", None)
@@ -3498,7 +3500,7 @@ class TabularSQLSink(ExportSink):
                         params["domain"] = dom_upper
                     where_sql = " AND ".join(where_clauses)
                     stmt = sa_text(
-                        f"SELECT {q_usub}, MAX({q_seq}) FROM {q_tbl} "
+                        f"SELECT {q_usub}, MAX({q_seq}) FROM {q_tbl} "  # noqa: S608  # Quoted SQL identifiers; bound params
                         f"WHERE {where_sql} GROUP BY {q_usub}"
                     )
                     rows = conn.execute(stmt, params).fetchall()
@@ -3569,7 +3571,7 @@ class TabularSQLSink(ExportSink):
                             params[key] = usubjid
                             placeholders.append(f":{key}")
                         stmt = sa_text(
-                            f"DELETE FROM {q_table} "
+                            f"DELETE FROM {q_table} "  # noqa: S608  # Quoted SQL identifiers; bound params
                             f"WHERE {q_study} = :study_id AND {q_domain} = :domain "
                             f"AND {q_usubjid} IN ({', '.join(placeholders)})"
                         )
@@ -3604,7 +3606,7 @@ class TabularSQLSink(ExportSink):
                                     f"({q_lhs} = :{l_key} AND {q_rhs} IN ({', '.join(r_placeholders)}))"
                                 )
                         stmt = sa_text(
-                            f"DELETE FROM {q_table} "
+                            f"DELETE FROM {q_table} "  # noqa: S608  # Quoted SQL identifiers; bound params
                             f"WHERE {q_study} = :study_id AND {q_domain} = :domain "
                             f"AND ({' OR '.join(clauses)})"
                         )
@@ -3680,7 +3682,7 @@ class TabularSQLSink(ExportSink):
                         quoted_seed = ", ".join(preparer.quote(k) for k in seed_keys)
                         conn.execute(
                             sa_text(
-                                f"CREATE TABLE {q_new_part} AS SELECT {quoted_seed} "
+                                f"CREATE TABLE {q_new_part} AS SELECT {quoted_seed} "  # noqa: S608  # Quoted SQL identifiers
                                 f"FROM {preparer.quote(first_part_name)}"
                             )
                         )
@@ -3795,7 +3797,10 @@ class TabularSQLSink(ExportSink):
                     ):
                         preparer = self.engine.dialect.identifier_preparer
                         q_tbl = preparer.quote(self.table)
-                        prev_df = pd.read_sql(sa_text(f"SELECT * FROM {q_tbl}"), self.engine)
+                        prev_df = pd.read_sql(
+                            sa_text(f"SELECT * FROM {q_tbl}"),  # noqa: S608  # Quoted SQL identifier
+                            self.engine,
+                        )
                         combined_df = (
                             _concat_tabular_frames([prev_df, df]) if not prev_df.empty else df
                         )
@@ -3996,7 +4001,7 @@ class TabularDuckDBSink(ExportSink):
                 params.append(dom_upper)
             where_sql = " AND ".join(where_clauses)
             rows = conn.execute(
-                f"SELECT {q_usub}, MAX({q_seq}) FROM {q_tbl} WHERE {where_sql} GROUP BY {q_usub}",
+                f"SELECT {q_usub}, MAX({q_seq}) FROM {q_tbl} WHERE {where_sql} GROUP BY {q_usub}",  # noqa: S608  # Quoted DuckDB identifiers; bound params
                 params,
             ).fetchall()
             seeded: dict[str, int] = {}
@@ -4045,12 +4050,12 @@ class TabularDuckDBSink(ExportSink):
         if study_col is not None and self._cfg.study_key:
             quoted_study = _quote_duckdb_column(study_col)
             res = conn.execute(
-                f"DELETE FROM {quoted_tbl} WHERE {quoted_study} = ? AND {quoted_col} IN ({placeholders})",
+                f"DELETE FROM {quoted_tbl} WHERE {quoted_study} = ? AND {quoted_col} IN ({placeholders})",  # noqa: S608  # Quoted DuckDB identifiers; bound params
                 [self._cfg.study_key, *record_ids],
             )
         else:
             res = conn.execute(
-                f"DELETE FROM {quoted_tbl} WHERE {quoted_col} IN ({placeholders})",
+                f"DELETE FROM {quoted_tbl} WHERE {quoted_col} IN ({placeholders})",  # noqa: S608  # Quoted DuckDB identifiers; bound params
                 list(record_ids),
             )
         fetched = res.fetchone() if hasattr(res, "fetchone") else None
@@ -4101,7 +4106,7 @@ class TabularDuckDBSink(ExportSink):
                 u_chunk = usubjids[start : start + unseq_chunk_size]
                 placeholders = ", ".join(["?"] * len(u_chunk))
                 res = conn.execute(
-                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
+                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '  # noqa: S608  # Quoted DuckDB identifier; bound params
                     f'AND "USUBJID" IN ({placeholders})',
                     [study_id, domain, *u_chunk],
                 )
@@ -4128,7 +4133,7 @@ class TabularDuckDBSink(ExportSink):
                         placeholders = ", ".join(["?"] * len(rhs_vals))
                         clauses.append(f"({q_lhs} = ? AND {q_rhs} IN ({placeholders}))")
                 res = conn.execute(
-                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '
+                    f'DELETE FROM {quoted_tbl} WHERE "STUDYID" = ? AND "DOMAIN" = ? '  # noqa: S608  # Quoted DuckDB identifiers; bound params
                     f"AND ({' OR '.join(clauses)})",
                     params,
                 )
@@ -4181,10 +4186,12 @@ class TabularDuckDBSink(ExportSink):
             try:
                 if replace_existing:
                     conn.execute(
-                        f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"
+                        f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"  # noqa: S608  # Quoted DuckDB identifiers
                     )
                 elif creating_table:
-                    conn.execute(f"CREATE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}")
+                    conn.execute(
+                        f"CREATE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"  # noqa: S608  # Quoted DuckDB identifiers
+                    )
                 else:
                     if self._is_incremental_sync and self._cfg.idempotent:
                         deleted_by_id = 0
@@ -4210,7 +4217,9 @@ class TabularDuckDBSink(ExportSink):
                                 dm_skeys = [k for k in skeys if k[1] == "DM"]
                                 if dm_skeys:
                                     self._delete_sdtm_keys(dm_skeys)
-                    conn.execute(f"INSERT INTO {quoted_tbl} BY NAME SELECT * FROM {quoted_alias}")
+                    conn.execute(
+                        f"INSERT INTO {quoted_tbl} BY NAME SELECT * FROM {quoted_alias}"  # noqa: S608  # Quoted DuckDB identifiers
+                    )
             finally:
                 conn.unregister(_DUCKDB_DF_ALIAS)
             return len(df)
@@ -7732,14 +7741,16 @@ def export_to_duckdb(
                 try:
                     if config.idempotent:
                         conn.execute(
-                            f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"
+                            f"CREATE OR REPLACE TABLE {quoted_tbl} AS SELECT * FROM {quoted_alias}"  # noqa: S608  # Quoted DuckDB identifiers
                         )
                     else:
                         conn.execute(
-                            f"CREATE TABLE IF NOT EXISTS {quoted_tbl} "
+                            f"CREATE TABLE IF NOT EXISTS {quoted_tbl} "  # noqa: S608  # Quoted DuckDB identifiers
                             f"AS SELECT * FROM {quoted_alias} WHERE 1=0"
                         )
-                        conn.execute(f"INSERT INTO {quoted_tbl} SELECT * FROM {quoted_alias}")
+                        conn.execute(
+                            f"INSERT INTO {quoted_tbl} SELECT * FROM {quoted_alias}"  # noqa: S608  # Quoted DuckDB identifiers
+                        )
                 finally:
                     conn.unregister(_DUCKDB_DF_ALIAS)
                 return len(df_legacy)
@@ -9572,7 +9583,7 @@ def export_to_duckdb_by_form(
                 conn.register(_DUCKDB_DF_ALIAS, df)
                 try:
                     conn.execute(
-                        f"CREATE OR REPLACE TABLE {_quote_duckdb_identifier(ctx.form_key)} "
+                        f"CREATE OR REPLACE TABLE {_quote_duckdb_identifier(ctx.form_key)} "  # noqa: S608  # Quoted DuckDB identifiers
                         f"AS SELECT * FROM {_quote_duckdb_identifier(_DUCKDB_DF_ALIAS)}"
                     )
                 finally:

@@ -526,17 +526,14 @@ def build_spi_export_resolver(
                                     if (
                                         isinstance(v, ast.Tuple)
                                         and len(v.elts) == 2
-                                        and all(
-                                            isinstance(e, ast.Constant) and isinstance(e.value, str)
-                                            for e in v.elts
-                                        )
+                                        and isinstance(v.elts[0], ast.Constant)
+                                        and isinstance(v.elts[0].value, str)
+                                        and isinstance(v.elts[1], ast.Constant)
+                                        and isinstance(v.elts[1].value, str)
                                     ):
-                                        t_mod_elt, t_sym_elt = v.elts
-                                        assert isinstance(t_mod_elt, ast.Constant)
-                                        assert isinstance(t_sym_elt, ast.Constant)
                                         lazy_map[k.value] = (
-                                            str(t_mod_elt.value),
-                                            str(t_sym_elt.value),
+                                            v.elts[0].value,
+                                            v.elts[1].value,
                                         )
                                     elif isinstance(v, ast.Constant) and isinstance(v.value, str):
                                         lazy_map[k.value] = (v.value, None)
@@ -656,13 +653,13 @@ def extract_spi_imports_from_source(
         elif (
             isinstance(node, ast.Tuple)
             and len(node.elts) == 2
-            and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts)
+            and isinstance(node.elts[0], ast.Constant)
+            and isinstance(node.elts[0].value, str)
+            and isinstance(node.elts[1], ast.Constant)
+            and isinstance(node.elts[1].value, str)
         ):
-            mod_elt, sym_elt = node.elts
-            assert isinstance(mod_elt, ast.Constant)
-            assert isinstance(sym_elt, ast.Constant)
-            mod_str = str(mod_elt.value)
-            sym_str = str(sym_elt.value)
+            mod_str = node.elts[0].value
+            sym_str = node.elts[1].value
             if (
                 mod_str == "imednet.spi" or mod_str.startswith("imednet.spi.")
             ) and sym_str.isidentifier():

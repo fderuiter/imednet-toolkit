@@ -1995,6 +1995,7 @@ def _evaluate_conf_pyodide_wheels(
         "imednet_version": core_expected,
     }
     try:
+        # nosemgrep: python.lang.security.audit.exec-detected.exec-detected  # Executes AST-filtered _resolve_pyodide_wheels from trusted repo docs/conf.py
         exec(compile(mod, str(conf_path), "exec"), namespace)  # noqa: S102
         resolved = namespace["_resolve_pyodide_wheels"]()
     except Exception as exc:
@@ -3138,7 +3139,7 @@ def _resolve_dotted_symbol(dotted: str) -> tuple[str, Any] | None:
         mod_candidate = ".".join(parts[:idx])
         try:
             mod = importlib.import_module(mod_candidate)
-        except Exception:
+        except Exception:  # noqa: S112  # Dotted HTML ids may reference non-module or optional-dependency prefixes
             continue
         cur: Any = mod
         found = True
