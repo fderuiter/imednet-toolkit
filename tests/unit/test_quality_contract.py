@@ -3502,3 +3502,51 @@ def test_dependabot_hardening_contract() -> None:
     ]
     with pytest.raises(AssertionError, match="major"):
         _validate_dependabot_hardening_contract(includes_major)
+
+
+COMPOSE_PINNED_IMAGE_RE = re.compile(r"^[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}$")
+
+
+def _validate_compose_image_digests(compose: dict[str, object]) -> None:
+    """Validate that every docker-compose.yml service image pins a 64-char SHA-256 digest."""
+    services = compose.get("services")
+    assert isinstance(services, dict) and services, (
+        "docker-compose.yml must define a non-empty services mapping"
+    )
+    for service_name, service_cfg in services.items():
+        assert isinstance(service_cfg, dict), (
+            f"docker-compose.yml service {service_name!r} must be a mapping"
+        )
+        image = service_cfg.get("image")
+        assert isinstance(image, str) and image.strip(), (
+            f"docker-compose.yml service {service_name!r} must define a non-empty image reference"
+        )
+        assert COMPOSE_PINNED_IMAGE_RE.match(image), (
+            f"docker-compose.yml service {service_name!r} image {image!r} must include "
+            "a release tag and a 64-character lowercase @sha256: digest"
+        )
+
+
+def test_docker_compose_images_are_pinned_with_sha256_digests() -> None:
+    """Guard docker-compose.yml against mutable unpinned container image tags."""
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert isinstance(compose, dict)
+    _validate_compose_image_digests(compose)
+
+    # Negative check: unpinned tag fails
+    unpinned = copy.deepcopy(compose)
+    unpinned["services"]["mongodb"]["image"] = "mongo:8.0"
+    with pytest.raises(AssertionError, match="@sha256:"):
+        _validate_compose_image_digests(unpinned)
+
+    # Negative check: malformed/truncated digest fails
+    bad_digest = copy.deepcopy(compose)
+    bad_digest["services"]["neo4j"]["image"] = "neo4j:5.26@sha256:deadbeef"
+    with pytest.raises(AssertionError, match="@sha256:"):
+        _validate_compose_image_digests(bad_digest)
+
+    # Negative check: missing image fails
+    missing_image = copy.deepcopy(compose)
+    missing_image["services"]["mongodb"].pop("image")
+    with pytest.raises(AssertionError, match="non-empty image"):
+        _validate_compose_image_digests(missing_image)
