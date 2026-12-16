@@ -158,7 +158,7 @@ or ``$XDG_CONFIG_HOME/imednet/config.toml``):
     auth_mode = "api_key"
     study_key = "STUDY_001"
     env_file = "~/.imednet/uat.env"
-    api_key_env = "UAT_API_KEY"
+    api_key_env = "UAT_API_KEY"  # pragma: allowlist secret
     security_key_env = "UAT_SECURITY_KEY"
     timeout = 30.0
     strict_mode = false
