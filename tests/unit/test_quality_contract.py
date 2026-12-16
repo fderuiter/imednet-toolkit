@@ -303,8 +303,29 @@ def _assert_guardrail_contract(
         f"{sorted(global_ignores & {'S106', 'PLE0704', 'F811'})}"
     )
     per_file_ignores = ruff_lint["per-file-ignores"]
-    testpaths = project["tool"]["pytest"]["ini_options"]["testpaths"]
-    assert set(testpaths) >= {"tests", "packages/plugins-sinks/tests", "packages/plugins-tui/tests"}
+    pytest_options = project["tool"]["pytest"]["ini_options"]
+    testpaths = pytest_options["testpaths"]
+    assert set(testpaths) >= {
+        "tests",
+        "packages/plugins-sinks/tests",
+        "packages/plugins-tui/tests",
+        "packages/providers-airflow/tests",
+    }
+    assert pytest_options.get("pythonpath") == ["."]
+    assert pytest_options.get("strict_markers") is True
+    assert pytest_options.get("strict_config") is True
+    banned_warning_ignores = {
+        "ignore::ResourceWarning",
+        "ignore:Exception ignored in",
+        "ignore::pytest.PytestUnraisableExceptionWarning",
+        "ignore::pytest.PytestUnknownMarkWarning",
+        "ignore::pytest.PytestDeprecationWarning",
+    }
+    configured_filters = set(pytest_options.get("filterwarnings", []))
+    assert configured_filters.isdisjoint(banned_warning_ignores), (
+        f"Blanket pytest warning ignores must not be configured: "
+        f"{sorted(configured_filters & banned_warning_ignores)}"
+    )
     for testpath in testpaths:
         assert per_file_ignores.get(f"{testpath}/**/*.py") == EXPECTED_TEST_IGNORES
     assert per_file_ignores.get("packages/providers-airflow/tests/**/*.py") == EXPECTED_TEST_IGNORES
@@ -315,16 +336,19 @@ def _assert_guardrail_contract(
             assert "S307" not in ignored_rules, f"S307 must not be ignored for {path_glob}"
 
     locked_uv_prefix = "uv run --locked --all-packages --all-extras "
+    locked_uv_docs_prefix = "uv run --locked --all-packages --all-extras --group docs "
     expected_quality_runner = (
         f"{locked_uv_prefix}python scripts/run_quality_gates.py --with-pre-commit"
     )
-    expected_package_tests_runner = f"{locked_uv_prefix}python scripts/run_package_tests.py --all"
+    expected_package_tests_runner = (
+        f"{locked_uv_docs_prefix}python scripts/run_package_tests.py --all"
+    )
 
     default_scripts = default_env["scripts"]
     assert default_scripts["verify-static"] == expected_quality_runner
     assert default_scripts["verify-tests"] == expected_package_tests_runner
     assert default_scripts["verify"] == ["verify-static", "verify-tests"]
-    assert default_scripts["test"] == f"{locked_uv_prefix}pytest --ignore=tests/live/ {{args}}"
+    assert default_scripts["test"] == f"{locked_uv_docs_prefix}pytest --ignore=tests/live/ {{args}}"
     for docs_script in (
         "docs",
         "build-docs",
@@ -722,11 +746,11 @@ def test_ci_uses_canonical_full_verification():
     )
     assert (
         scripts["verify-tests"]
-        == "uv run --locked --all-packages --all-extras python scripts/run_package_tests.py --all"
+        == "uv run --locked --all-packages --all-extras --group docs python scripts/run_package_tests.py --all"
     )
     assert (
         scripts["test"]
-        == "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args}"
+        == "uv run --locked --all-packages --all-extras --group docs pytest --ignore=tests/live/ {args}"
     )
 
     _assert_guardrail_contract(project, hooks, typos_cfg, pipeline)
@@ -1846,7 +1870,7 @@ def _mutate_hardcoded_hatch_test_path(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["default"]["scripts"]["test"] = (
-        "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args:tests/}"
+        "uv run --locked --all-packages --all-extras --group docs pytest --ignore=tests/live/ {args:tests/}"
     )
 
 
@@ -1981,6 +2005,55 @@ def _mutate_plan_missing_renamed_files(
     set_matrix_step["env"].pop("ALL_OLD_NEW_RENAMED_FILES", None)
 
 
+def _mutate_missing_airflow_testpath(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    testpaths = project["tool"]["pytest"]["ini_options"]["testpaths"]
+    project["tool"]["pytest"]["ini_options"]["testpaths"] = [
+        p for p in testpaths if p != "packages/providers-airflow/tests"
+    ]
+
+
+def _mutate_missing_pytest_pythonpath(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["pytest"]["ini_options"].pop("pythonpath", None)
+
+
+def _mutate_pytest_strict_markers_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["pytest"]["ini_options"]["strict_markers"] = False
+
+
+def _mutate_pytest_strict_config_disabled(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["pytest"]["ini_options"]["strict_config"] = False
+
+
+def _mutate_reintroduced_blanket_warning_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["pytest"]["ini_options"]["filterwarnings"] = ["ignore::ResourceWarning"]
+
+
+def _mutate_verify_tests_missing_docs_group(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-tests"] = (
+        "uv run --locked --all-packages --all-extras python scripts/run_package_tests.py --all"
+    )
+
+
+def _mutate_hatch_test_missing_docs_group(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["test"] = (
+        "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args}"
+    )
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -2068,6 +2141,13 @@ def _mutate_plan_missing_renamed_files(
         _mutate_duplication_pylint_version_drift,
         _mutate_plan_all_changed_files,
         _mutate_plan_missing_renamed_files,
+        _mutate_missing_airflow_testpath,
+        _mutate_missing_pytest_pythonpath,
+        _mutate_pytest_strict_markers_disabled,
+        _mutate_pytest_strict_config_disabled,
+        _mutate_reintroduced_blanket_warning_ignore,
+        _mutate_verify_tests_missing_docs_group,
+        _mutate_hatch_test_missing_docs_group,
     ],
 )
 def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
