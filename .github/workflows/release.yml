@@ -326,6 +326,27 @@ jobs:
             --releasing-packages "$RELEASING_PACKAGES" \
             --wheel-dir "packages/$PACKAGE/dist"
 
+      - name: Generate and Validate CycloneDX SBOM
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          python scripts/generate_sbom.py \
+            --package "$PACKAGE" \
+            --dist-dir "packages/$PACKAGE/dist" \
+            --lockfile uv.lock
+          (
+            cd "packages/$PACKAGE/dist"
+            shopt -s nullglob
+            sboms=(./*.cdx.json)
+            if (( ${#sboms[@]} != 1 )); then
+              echo "Expected exactly one CycloneDX SBOM (*.cdx.json) in packages/$PACKAGE/dist" >&2
+              exit 1
+            fi
+            sha256sum ./*.whl ./*.tar.gz ./*.cdx.json | sed 's| \./| |' > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+            cat SHA256SUMS
+          )
+
       - name: Upload Package Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -770,11 +791,23 @@ jobs:
           path: raw-dist
 
       - name: Verify SHA-256 Checksum Manifest and Stage Distributions
+        id: stage-artifacts
         run: |
           (cd raw-dist && sha256sum --check --strict SHA256SUMS)
+          shopt -s nullglob
+          sboms=(raw-dist/*.cdx.json)
+          if (( ${#sboms[@]} != 1 )); then
+            echo "Expected exactly one CycloneDX SBOM (*.cdx.json) in raw-dist/" >&2
+            exit 1
+          fi
+          sbom_file=$(basename "${sboms[0]}")
           mkdir -p dist checksums
           cp raw-dist/*.whl raw-dist/*.tar.gz dist/
           cp raw-dist/SHA256SUMS checksums/SHA256SUMS
+          cp "${sboms[0]}" "checksums/${sbom_file}"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            echo "sbom_path=checksums/${sbom_file}" >> "$GITHUB_OUTPUT"
+          fi
           cat checksums/SHA256SUMS
 
       - name: Check PyPI Publication State
@@ -788,6 +821,13 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/*'
+
+      - name: Attest SBOM
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: 'dist/*'
+          sbom-path: ${{ steps.stage-artifacts.outputs.sbom_path }}
 
       - name: Publish to PyPI
         id: pypi-publish
@@ -823,7 +863,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums-${{ matrix.package }}
-          path: checksums/SHA256SUMS
+          path: |
+            checksums/SHA256SUMS
+            checksums/*.cdx.json
           retention-days: 90
           if-no-files-found: error
 
@@ -862,11 +904,23 @@ jobs:
           path: raw-dist
 
       - name: Verify SHA-256 Checksum Manifest and Stage Distributions
+        id: stage-artifacts
         run: |
           (cd raw-dist && sha256sum --check --strict SHA256SUMS)
+          shopt -s nullglob
+          sboms=(raw-dist/*.cdx.json)
+          if (( ${#sboms[@]} != 1 )); then
+            echo "Expected exactly one CycloneDX SBOM (*.cdx.json) in raw-dist/" >&2
+            exit 1
+          fi
+          sbom_file=$(basename "${sboms[0]}")
           mkdir -p dist checksums
           cp raw-dist/*.whl raw-dist/*.tar.gz dist/
           cp raw-dist/SHA256SUMS checksums/SHA256SUMS
+          cp "${sboms[0]}" "checksums/${sbom_file}"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            echo "sbom_path=checksums/${sbom_file}" >> "$GITHUB_OUTPUT"
+          fi
           cat checksums/SHA256SUMS
 
       - name: Check PyPI Publication State
@@ -884,6 +938,13 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/*'
+
+      - name: Attest SBOM
+        if: steps.pypi-check.outputs.already_published != 'true'
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: 'dist/*'
+          sbom-path: ${{ steps.stage-artifacts.outputs.sbom_path }}
 
       - name: Publish to PyPI
         id: pypi-publish
@@ -919,7 +980,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums-core
-          path: checksums/SHA256SUMS
+          path: |
+            checksums/SHA256SUMS
+            checksums/*.cdx.json
           retention-days: 90
           if-no-files-found: error
 
@@ -997,6 +1060,22 @@ jobs:
               gh release upload "$release_tag" "${sum_file}#SHA256SUMS" --repo "$GITHUB_REPOSITORY"
               echo "Attached SHA256SUMS to GitHub Release $release_tag"
             fi
+            shopt -s nullglob
+            sbom_files=("checksums/checksums-$pkg/"*.cdx.json)
+            if (( ${#sbom_files[@]} > 1 )); then
+              echo "Expected at most one CycloneDX SBOM for $pkg, found ${#sbom_files[@]}." >&2
+              exit 1
+            elif (( ${#sbom_files[@]} == 1 )) && [[ -s "${sbom_files[0]}" ]]; then
+              sbom_file="${sbom_files[0]}"
+              sbom_name=$(basename "$sbom_file")
+              has_sbom=$(jq -r --arg name "$sbom_name" 'any(.assets[]?; .name == $name)' <<< "$release_json")
+              if [[ "$has_sbom" == "true" ]]; then
+                echo "GitHub Release $release_tag already has ${sbom_name}; skipping upload."
+              else
+                gh release upload "$release_tag" "${sbom_file}#${sbom_name}" --repo "$GITHUB_REPOSITORY"
+                echo "Attached ${sbom_name} to GitHub Release $release_tag"
+              fi
+            fi
           done
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -1021,6 +1100,21 @@ jobs:
                   echo "No checksum artifacts available for combined GitHub Release $ref_tag; skipping upload."
                 fi
               fi
+              shopt -s nullglob
+              for pkg in "${RELEASE_PACKAGES[@]}"; do
+                pkg_sboms=("checksums/checksums-$pkg/"*.cdx.json)
+                if (( ${#pkg_sboms[@]} == 1 )) && [[ -s "${pkg_sboms[0]}" ]]; then
+                  sbom_file="${pkg_sboms[0]}"
+                  sbom_name=$(basename "$sbom_file")
+                  has_ref_sbom=$(jq -r --arg name "$sbom_name" 'any(.assets[]?; .name == $name)' <<< "$ref_release_json")
+                  if [[ "$has_ref_sbom" == "true" ]]; then
+                    echo "GitHub Release $ref_tag already has ${sbom_name}; skipping combined upload."
+                  else
+                    gh release upload "$ref_tag" "${sbom_file}#${sbom_name}" --repo "$GITHUB_REPOSITORY"
+                    echo "Attached ${sbom_name} to GitHub Release $ref_tag"
+                  fi
+                fi
+              done
             fi
           fi
 
