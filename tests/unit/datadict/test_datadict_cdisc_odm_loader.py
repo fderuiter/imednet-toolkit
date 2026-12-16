@@ -944,3 +944,151 @@ def test_load_odm_archive_strict_catches_dangling_oids_with_empty_containers_and
 """
     with pytest.raises(ValueError, match="IsNull='Yes'"):
         load_odm_archive(value_and_isnull_xml, strict=True)
+
+
+def test_load_odm_archive_typed_item_data_edge_cases_and_warnings() -> None:
+    """Typed ItemData* loader handles IsNull conflicts, inline children, units, and unknown tags."""
+    from imednet.datadict.loaders.cdisc_odm import TYPED_ITEM_DATA_TAGS, load_odm_archive
+
+    assert len(TYPED_ITEM_DATA_TAGS) == 22
+
+    # 1. Conflict: typed element with IsNull="Yes" and non-empty text triggers warning & strict error
+    conflict_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="OID.TCONF" CreationDateTime="2026-03-15T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>S1</StudyName>
+      <StudyDescription>D</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <BasicDefinitions>
+      <MeasurementUnit OID="MU.KG" Name="kg"/>
+    </BasicDefinitions>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <StudyEventDef OID="SE.1" Name="Visit 1" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.1" Mandatory="No"/>
+      </StudyEventDef>
+      <FormDef OID="F.1" Name="Form 1" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.1" Mandatory="No"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.1" Name="Group 1" Repeating="No">
+        <ItemRef ItemOID="IT.STR" Mandatory="No"/>
+        <ItemRef ItemOID="IT.FLT" Mandatory="No"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.STR" Name="STR" DataType="string"/>
+      <ItemDef OID="IT.FLT" Name="FLT" DataType="float"/>
+    </MetaDataVersion>
+  </Study>
+  <ClinicalData StudyOID="S1" MetaDataVersionOID="MDV.1">
+    <SubjectData SubjectKey="SUBJ-1">
+      <StudyEventData StudyEventOID="SE.1">
+        <FormData FormOID="F.1">
+          <ItemGroupData ItemGroupOID="IG.1">
+            <ItemDataString ItemOID="IT.STR" IsNull="Yes">conflict-val</ItemDataString>
+            <ItemDataFloat ItemOID="IT.FLT" MeasurementUnitOID="MU.MISSING" AuditRecordID="AR.BAD" SignatureID="SIG.BAD" AnnotationID="ANN.BAD">12.3</ItemDataFloat>
+            <ItemDataUnknown ItemOID="IT.STR">dropped</ItemDataUnknown>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+  </ClinicalData>
+</ODM>
+"""
+    non_strict = load_odm_archive(conflict_xml, strict=False)
+    warnings_text = "\n".join(non_strict.validation_warnings)
+    assert "IsNull='Yes'" in warnings_text
+    assert "MU.MISSING" in warnings_text
+    assert "AR.BAD" in warnings_text
+    assert "SIG.BAD" in warnings_text
+    assert "ANN.BAD" in warnings_text
+    assert "Unknown child element '<ItemDataUnknown>' inside <ItemGroupData>." in warnings_text
+
+    items = non_strict.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups[0].items
+    assert len(items) == 2
+    assert items[0].item_oid == "IT.STR"
+    assert items[0].is_null is True
+    assert items[0].value is None
+    assert items[1].item_oid == "IT.FLT"
+    assert items[1].value == "12.3"
+    assert items[1].measurement_unit_oid == "MU.MISSING"
+
+    with pytest.raises(ValueError, match="Strict loading error"):
+        load_odm_archive(conflict_xml, strict=True)
+
+    # 2. Inline AuditRecord, Signature, Annotation, and MeasurementUnitRef child precedence
+    inline_children_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileType="Snapshot" FileOID="OID.TINLINE" CreationDateTime="2026-03-15T00:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>S1</StudyName>
+      <StudyDescription>D</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <BasicDefinitions>
+      <MeasurementUnit OID="MU.KG" Name="kg"/>
+      <MeasurementUnit OID="MU.LB" Name="lb"/>
+    </BasicDefinitions>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <StudyEventDef OID="SE.1" Name="Visit 1" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.1" Mandatory="No"/>
+      </StudyEventDef>
+      <FormDef OID="F.1" Name="Form 1" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.1" Mandatory="No"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.1" Name="Group 1" Repeating="No">
+        <ItemRef ItemOID="IT.FLT" Mandatory="No"/>
+        <ItemRef ItemOID="IT.STR" Mandatory="No"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.FLT" Name="FLT" DataType="float"/>
+      <ItemDef OID="IT.STR" Name="STR" DataType="string"/>
+    </MetaDataVersion>
+  </Study>
+  <AdminData StudyOID="S1">
+    <User OID="USR.1"><LoginName>pi</LoginName></User>
+    <Location OID="LOC.1" Name="Site 1" LocationType="Site"/>
+    <SignatureDef OID="SIGDEF.1" Methodology="Electronic">
+      <Meaning>Signed</Meaning>
+      <LegalReason>Verified</LegalReason>
+    </SignatureDef>
+  </AdminData>
+  <ClinicalData StudyOID="S1" MetaDataVersionOID="MDV.1">
+    <SubjectData SubjectKey="SUBJ-1">
+      <StudyEventData StudyEventOID="SE.1">
+        <FormData FormOID="F.1">
+          <ItemGroupData ItemGroupOID="IG.1">
+            <ItemDataFloat ItemOID="IT.FLT" MeasurementUnitOID="MU.LB">80.5<MeasurementUnitRef MeasurementUnitOID="MU.KG"/><AuditRecord><UserRef UserOID="USR.1"/><LocationRef LocationOID="LOC.1"/><DateTimeStamp>2026-03-15T00:00:00Z</DateTimeStamp></AuditRecord><Signature><UserRef UserOID="USR.1"/><LocationRef LocationOID="LOC.1"/><SignatureRef SignatureOID="SIGDEF.1"/><DateTimeStamp>2026-03-15T00:01:00Z</DateTimeStamp></Signature><Annotation SeqNum="1"><Comment>inline note</Comment></Annotation></ItemDataFloat>
+            <ItemDataString ItemOID="IT.STR" IsNull="No">
+              <Annotation SeqNum="2"><Comment>empty string with child</Comment></Annotation>
+            </ItemDataString>
+            <ItemDataString ItemOID="IT.STR">
+              <Annotation SeqNum="3"><Comment>null with indentation child</Comment></Annotation>
+            </ItemDataString>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+  </ClinicalData>
+</ODM>
+"""
+    inline_archive = load_odm_archive(inline_children_xml, strict=True)
+    assert inline_archive.validation_warnings == ()
+    inline_items = (
+        inline_archive.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups[0].items
+    )
+    assert len(inline_items) == 3
+    assert inline_items[0].value == "80.5"
+    assert inline_items[0].measurement_unit_oid == "MU.KG"
+    assert inline_items[0].audit_record is not None
+    assert inline_items[0].audit_record.user_oid == "USR.1"
+    assert inline_items[0].signature is not None
+    assert inline_items[0].signature.signature_oid == "SIGDEF.1"
+    assert len(inline_items[0].annotations) == 1
+    assert inline_items[0].annotations[0].comment == "inline note"
+
+    assert inline_items[1].is_null is False
+    assert inline_items[1].value == ""
+    assert len(inline_items[1].annotations) == 1
+
+    assert inline_items[2].is_null is True
+    assert inline_items[2].value is None
+    assert len(inline_items[2].annotations) == 1

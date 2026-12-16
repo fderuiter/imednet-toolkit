@@ -5110,3 +5110,251 @@ def test_snapshot_odm_omits_empty_unscheduled_event_and_empty_annotations_wrappe
     tx_root = ET.fromstring(tx_xml)
     assert tx_root.find(".//odm:StudyEventData[@StudyEventOID='SE.UNSCHEDULED']", ns) is not None
     assert len(tx_root.findall(".//odm:Annotations", ns)) == 2
+
+
+def test_typed_item_data_clinical_reference_validate_and_round_trip() -> None:
+    """All 22 CDISC ODM 1.3.2 typed ItemData* elements validate, parse, and round-trip."""
+    typed_specs: list[tuple[str, str, str, str]] = [
+        ("ItemDataAny", "IT.ANY", "string", "any-val"),
+        ("ItemDataBoolean", "IT.BOOL", "boolean", "true"),
+        ("ItemDataInteger", "IT.INT", "integer", "42"),
+        ("ItemDataFloat", "IT.FLT", "float", "72.5"),
+        ("ItemDataDouble", "IT.DBL", "double", "3.14159"),
+        ("ItemDataString", "IT.STR", "string", "Jane"),
+        ("ItemDataDate", "IT.DATE", "date", "2026-03-15"),
+        ("ItemDataTime", "IT.TIME", "time", "09:30:00"),
+        ("ItemDataDatetime", "IT.DT", "datetime", "2026-03-15T09:30:00Z"),
+        ("ItemDataPartialDate", "IT.PDATE", "partialDate", "2026-03"),
+        ("ItemDataPartialTime", "IT.PTIME", "partialTime", "09:30"),
+        ("ItemDataPartialDatetime", "IT.PDT", "partialDatetime", "2026-03-15T09"),
+        ("ItemDataDurationDatetime", "IT.DUR", "durationDatetime", "P1DT2H"),
+        ("ItemDataIntervalDatetime", "IT.INTV", "intervalDatetime", "2026-03-01/2026-03-15"),
+        ("ItemDataIncompleteDatetime", "IT.IDT", "incompleteDatetime", "2026---15T09:30:00"),
+        ("ItemDataIncompleteDate", "IT.IDATE", "incompleteDate", "2026---15"),
+        ("ItemDataIncompleteTime", "IT.ITIME", "incompleteTime", "09:-:00"),
+        ("ItemDataHexBinary", "IT.HBIN", "string", "4A616E65"),
+        ("ItemDataBase64Binary", "IT.B64BIN", "string", "SmFuZQ=="),
+        ("ItemDataHexFloat", "IT.HFLT", "float", "42910000"),
+        ("ItemDataBase64Float", "IT.B64FLT", "float", "QpEAAA=="),
+        ("ItemDataURI", "IT.URI", "URI", "https://example.org/crf/1"),
+    ]
+    assert len(typed_specs) == 22
+
+    item_refs_xml = "\n".join(
+        f'        <ItemRef ItemOID="{oid}" OrderNumber="{idx}" Mandatory="No"/>'
+        for idx, (_, oid, _, _) in enumerate(typed_specs, 1)
+    )
+    item_defs_xml = "\n".join(
+        f'      <ItemDef OID="{oid}" Name="{oid}" DataType="{dtype}"/>'
+        for _, oid, dtype, _ in typed_specs
+    )
+
+    clinical_elements: list[str] = []
+    for tag, oid, _, val in typed_specs:
+        attrs = f'ItemOID="{oid}"'
+        if tag == "ItemDataFloat":
+            attrs += ' MeasurementUnitOID="MU.KG" AuditRecordID="AR.1"'
+        elif tag == "ItemDataString":
+            attrs += ' SignatureID="SIG.1" AnnotationID="ANN.1"'
+        clinical_elements.append(f"            <{tag} {attrs}>{val}</{tag}>")
+
+    # Also include null / empty-string edge cases in document order
+    clinical_elements.extend(
+        [
+            '            <ItemDataString ItemOID="IT.STR" IsNull="Yes"/>',
+            '            <ItemDataString ItemOID="IT.STR" IsNull="Yes">\n              </ItemDataString>',
+            '            <ItemDataString ItemOID="IT.STR" IsNull="No"/>',
+            '            <ItemDataString ItemOID="IT.STR" IsNull="No">explicit-non-null</ItemDataString>',
+            '            <ItemDataInteger ItemOID="IT.INT"/>',
+        ]
+    )
+    clinical_items_xml = "\n".join(clinical_elements)
+
+    odm_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3"
+     ODMVersion="1.3.2"
+     FileType="Snapshot"
+     FileOID="FILE.TYPED.001"
+     CreationDateTime="2026-03-15T10:00:00Z">
+  <Study OID="STUDY.TYPED">
+    <GlobalVariables>
+      <StudyName>Typed ODM Study</StudyName>
+      <StudyDescription>Typed ItemData test study</StudyDescription>
+      <ProtocolName>PROTO-TYPED</ProtocolName>
+    </GlobalVariables>
+    <BasicDefinitions>
+      <MeasurementUnit OID="MU.KG" Name="Kilograms">
+        <Symbol><TranslatedText xml:lang="en">kg</TranslatedText></Symbol>
+      </MeasurementUnit>
+    </BasicDefinitions>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <Protocol>
+        <StudyEventRef StudyEventOID="SE.1" OrderNumber="1" Mandatory="Yes"/>
+      </Protocol>
+      <StudyEventDef OID="SE.1" Name="Baseline" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.1" OrderNumber="1" Mandatory="Yes"/>
+      </StudyEventDef>
+      <FormDef OID="F.1" Name="Typed Form" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.CLIN" OrderNumber="1" Mandatory="Yes"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.CLIN" Name="Clinical Typed Group" Repeating="No">
+{item_refs_xml}
+      </ItemGroupDef>
+      <ItemGroupDef OID="IG.REF" Name="Reference Typed Group" Repeating="No" IsReferenceData="Yes">
+        <ItemRef ItemOID="IT.STR" OrderNumber="1" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.FLT" OrderNumber="2" Mandatory="No"/>
+        <ItemRef ItemOID="IT.INT" OrderNumber="3" Mandatory="No"/>
+      </ItemGroupDef>
+{item_defs_xml}
+    </MetaDataVersion>
+  </Study>
+  <AdminData StudyOID="STUDY.TYPED">
+    <User OID="USR.1">
+      <LoginName>jinvestigator</LoginName>
+    </User>
+    <Location OID="LOC.1" Name="Site 01" LocationType="Site">
+      <MetaDataVersionRef StudyOID="STUDY.TYPED" MetaDataVersionOID="MDV.1" EffectiveDate="2026-01-01"/>
+    </Location>
+    <SignatureDef OID="SIGDEF.1" Methodology="Electronic">
+      <Meaning>Approved</Meaning>
+      <LegalReason>Electronic signature</LegalReason>
+    </SignatureDef>
+  </AdminData>
+  <ReferenceData StudyOID="STUDY.TYPED" MetaDataVersionOID="MDV.1">
+    <ItemGroupData ItemGroupOID="IG.REF" ItemGroupRepeatKey="1">
+      <ItemDataString ItemOID="IT.STR">REF-LAB-1</ItemDataString>
+      <ItemDataFloat ItemOID="IT.FLT" MeasurementUnitOID="MU.KG">55.0</ItemDataFloat>
+      <ItemDataInteger ItemOID="IT.INT" IsNull="Yes"/>
+    </ItemGroupData>
+  </ReferenceData>
+  <ClinicalData StudyOID="STUDY.TYPED" MetaDataVersionOID="MDV.1">
+    <SubjectData SubjectKey="SUBJ-001">
+      <StudyEventData StudyEventOID="SE.1">
+        <FormData FormOID="F.1">
+          <ItemGroupData ItemGroupOID="IG.CLIN">
+{clinical_items_xml}
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+    <AuditRecords>
+      <AuditRecord ID="AR.1">
+        <UserRef UserOID="USR.1"/>
+        <LocationRef LocationOID="LOC.1"/>
+        <DateTimeStamp>2026-03-15T10:00:00Z</DateTimeStamp>
+      </AuditRecord>
+    </AuditRecords>
+    <Signatures>
+      <Signature ID="SIG.1">
+        <UserRef UserOID="USR.1"/>
+        <LocationRef LocationOID="LOC.1"/>
+        <SignatureRef SignatureOID="SIGDEF.1"/>
+        <DateTimeStamp>2026-03-15T10:05:00Z</DateTimeStamp>
+      </Signature>
+    </Signatures>
+    <Annotations>
+      <Annotation SeqNum="1" ID="ANN.1">
+        <Comment>Verified typed item</Comment>
+      </Annotation>
+    </Annotations>
+  </ClinicalData>
+</ODM>
+"""
+
+    assert validate_odm_xml(odm_xml) == []
+
+    archive_non_strict = load_odm_archive(odm_xml, strict=False)
+    assert archive_non_strict.validation_warnings == ()
+
+    archive = load_odm_archive(odm_xml, strict=True)
+    assert archive == archive_non_strict
+
+    clin_items = archive.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups[0].items
+    assert len(clin_items) == 27
+    for idx, (_, oid, _, expected_val) in enumerate(typed_specs):
+        assert clin_items[idx].item_oid == oid
+        assert clin_items[idx].value == expected_val
+        assert clin_items[idx].is_null is False
+
+    float_item = clin_items[3]
+    assert float_item.measurement_unit_oid == "MU.KG"
+    assert float_item.audit_record_id == "AR.1"
+
+    str_item = clin_items[5]
+    assert str_item.signature_id == "SIG.1"
+    assert str_item.annotation_id == "ANN.1"
+
+    # Edge-case items at indices 22..26
+    assert clin_items[22].is_null is True
+    assert clin_items[22].value is None
+    assert clin_items[23].is_null is True
+    assert clin_items[23].value is None
+    assert clin_items[24].is_null is False
+    assert clin_items[24].value == ""
+    assert clin_items[25].is_null is False
+    assert clin_items[25].value == "explicit-non-null"
+    assert clin_items[26].is_null is True
+    assert clin_items[26].value is None
+
+    ref_items = archive.reference_data[0].item_groups[0].items
+    assert len(ref_items) == 3
+    assert ref_items[0].item_oid == "IT.STR"
+    assert ref_items[0].value == "REF-LAB-1"
+    assert ref_items[1].item_oid == "IT.FLT"
+    assert ref_items[1].value == "55.0"
+    assert ref_items[1].measurement_unit_oid == "MU.KG"
+    assert ref_items[2].item_oid == "IT.INT"
+    assert ref_items[2].is_null is True
+    assert ref_items[2].value is None
+
+    # Round-trip through to_odm_xml emits valid untyped <ItemData> and reloads identically
+    re_emitted = to_odm_xml(archive, mask_phi=False, validate_xsd=True)
+    assert validate_odm_xml(re_emitted) == []
+    reloaded = load_odm_archive(re_emitted, strict=True)
+    assert reloaded.clinical_data == archive.clinical_data
+    assert reloaded.reference_data == archive.reference_data
+
+
+def test_validate_odm_xml_rejects_unknown_typed_item_data_tag() -> None:
+    """validate_odm_xml rejects unknown ItemData* tags outside the 22 ODM 1.3.2 typed elements."""
+    bad_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3"
+     ODMVersion="1.3.2"
+     FileType="Snapshot"
+     FileOID="FILE.BAD.TYPED"
+     CreationDateTime="2026-03-15T10:00:00Z">
+  <Study OID="S1">
+    <GlobalVariables>
+      <StudyName>S1</StudyName>
+      <StudyDescription>D1</StudyDescription>
+      <ProtocolName>P1</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.1" Name="v1">
+      <StudyEventDef OID="SE.1" Name="V1" Repeating="No" Type="Scheduled">
+        <FormRef FormOID="F.1" Mandatory="No"/>
+      </StudyEventDef>
+      <FormDef OID="F.1" Name="F1" Repeating="No">
+        <ItemGroupRef ItemGroupOID="IG.1" Mandatory="No"/>
+      </FormDef>
+      <ItemGroupDef OID="IG.1" Name="IG1" Repeating="No">
+        <ItemRef ItemOID="IT.1" Mandatory="No"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.1" Name="IT1" DataType="string"/>
+    </MetaDataVersion>
+  </Study>
+  <ClinicalData StudyOID="S1" MetaDataVersionOID="MDV.1">
+    <SubjectData SubjectKey="SUBJ-1">
+      <StudyEventData StudyEventOID="SE.1">
+        <FormData FormOID="F.1">
+          <ItemGroupData ItemGroupOID="IG.1">
+            <ItemDataBogus ItemOID="IT.1">oops</ItemDataBogus>
+          </ItemGroupData>
+        </FormData>
+      </StudyEventData>
+    </SubjectData>
+  </ClinicalData>
+</ODM>
+"""
+    errors = validate_odm_xml(bad_xml)
+    assert errors
+    assert any("ItemDataBogus" in err for err in errors)

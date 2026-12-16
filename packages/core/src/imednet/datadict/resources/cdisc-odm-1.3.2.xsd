@@ -232,12 +232,51 @@
     <xs:anyAttribute namespace="##other" processContents="lax"/>
   </xs:complexType>
 
+  <xs:complexType name="typedItemDataType">
+    <xs:simpleContent>
+      <xs:extension base="xs:string">
+        <xs:attribute name="ItemOID" type="odm:oidType" use="required"/>
+        <xs:attribute name="TransactionType" type="odm:transactionType" use="optional"/>
+        <xs:attribute name="IsNull" type="odm:yesOrNo" use="optional"/>
+        <xs:attribute name="AuditRecordID" type="xs:IDREF" use="optional"/>
+        <xs:attribute name="SignatureID" type="xs:IDREF" use="optional"/>
+        <xs:attribute name="AnnotationID" type="xs:IDREF" use="optional"/>
+        <xs:attribute name="MeasurementUnitOID" type="odm:oidType" use="optional"/>
+        <xs:anyAttribute namespace="##other" processContents="lax"/>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
   <xs:complexType name="itemGroupDataType">
     <xs:sequence>
       <xs:element name="AuditRecord" type="odm:auditRecordType" minOccurs="0"/>
       <xs:element name="Signature" type="odm:signatureType" minOccurs="0"/>
       <xs:element name="Annotation" type="odm:annotationType" minOccurs="0" maxOccurs="unbounded"/>
-      <xs:element name="ItemData" type="odm:itemDataType" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:choice minOccurs="0" maxOccurs="unbounded">
+        <xs:element name="ItemData" type="odm:itemDataType"/>
+        <xs:element name="ItemDataAny" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataBoolean" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataInteger" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataFloat" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataDouble" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataString" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataDate" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataTime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataDatetime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataPartialDate" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataPartialTime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataPartialDatetime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataDurationDatetime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataIntervalDatetime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataIncompleteDatetime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataIncompleteDate" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataIncompleteTime" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataHexBinary" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataBase64Binary" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataHexFloat" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataBase64Float" type="odm:typedItemDataType"/>
+        <xs:element name="ItemDataURI" type="odm:typedItemDataType"/>
+      </xs:choice>
     </xs:sequence>
     <xs:attribute name="ItemGroupOID" type="odm:oidType" use="required"/>
     <xs:attribute name="ItemGroupRepeatKey" type="xs:string" use="optional"/>
