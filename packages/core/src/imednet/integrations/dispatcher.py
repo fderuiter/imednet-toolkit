@@ -7,6 +7,7 @@ streaming sink classes.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import inspect
@@ -404,6 +405,12 @@ def _extract_form_id_and_key(form: Any) -> tuple[Any, str | None]:
     return fid, fkey if isinstance(fkey, str) and fkey else None
 
 
+def _normalize_tabular_target(target: str, tabular_func: Callable[..., Any]) -> str:
+    """Normalize a tabular target identifier using the function name when known."""
+    func_name = getattr(tabular_func, "__name__", "")
+    return _FUNC_TO_TABULAR_TARGET.get(func_name) or target.replace("-", "_")
+
+
 def _resolve_tabular_stream_names(
     target: str,
     tabular_func: Callable[..., Any],
@@ -419,8 +426,7 @@ def _resolve_tabular_stream_names(
     used by the synchronous tabular exporters in ``export.py``, ``parquet.py``,
     and ``cdisc_export.py``.
     """
-    func_name = getattr(tabular_func, "__name__", "")
-    normalized_target = _FUNC_TO_TABULAR_TARGET.get(func_name) or target.replace("-", "_")
+    normalized_target = _normalize_tabular_target(target, tabular_func)
     raw_stream = _resolve_option(config, kwargs, "stream_name")
     custom_stream = raw_stream if isinstance(raw_stream, str) else None
 
@@ -494,6 +500,80 @@ def _read_provider_watermark(
     return fallback
 
 
+async def _try_prefetch_variables(sdk: Any, study_key: str) -> list[Any]:
+    """Best-effort async fetch for study variables."""
+    with contextlib.suppress(Exception):
+        raw_vars = await call_async_facade_method(sdk, "get_variables", study_key=study_key)
+        if not isinstance(raw_vars, NonCallableMock):
+            return list(raw_vars)
+    return []
+
+
+async def _prefetch_filtered_records(
+    sdk: AsyncImednetFacade,
+    study_key: str,
+    *,
+    watermark: datetime | None,
+    record_filter: Any,
+    record_data_filter: Any,
+    exclude_deleted_upstream: bool,
+) -> list[Any]:
+    """Stream filtered records asynchronously into a list."""
+    return [
+        rec
+        async for rec in async_iter_filtered_sdk_records(
+            sdk,
+            study_key,
+            watermark=watermark,
+            record_filter=record_filter,
+            record_data_filter=record_data_filter,
+            exclude_deleted_upstream=exclude_deleted_upstream,
+        )
+    ]
+
+
+def _build_secondary_prefetch_specs(
+    func_name: str,
+    kwargs: dict[str, Any],
+) -> list[tuple[str, str]]:
+    """Return conditional ``(ep_attr, method_name)`` pairs to prefetch for a tabular target."""
+    specs: list[tuple[str, str]] = []
+    if func_name in ("export_to_odm", "export_to_dataset_json"):
+        specs.append(("visits", "get_visits"))
+    if func_name == "export_to_odm":
+        specs.extend(
+            (
+                ("intervals", "get_intervals"),
+                ("sites", "get_sites"),
+                ("users", "get_users"),
+                ("subjects", "get_subjects"),
+            )
+        )
+        if kwargs.get("include_audit_trail", True):
+            specs.append(("record_revisions", "get_record_revisions"))
+        if kwargs.get("include_annotations", True):
+            specs.append(("queries", "get_queries"))
+    return specs
+
+
+def _resolve_multi_form_watermark(
+    provider: StateProviderProtocol | None,
+    study_key: str,
+    stream_names: list[str],
+    fallback_watermark: datetime | None,
+) -> datetime | None:
+    """Resolve the minimum persisted watermark across all eligible multi-form streams."""
+    if not stream_names:
+        return fallback_watermark
+    form_watermarks = [
+        _read_provider_watermark(provider, study_key, sname, fallback_watermark)
+        for sname in stream_names
+    ]
+    if all(wm is not None for wm in form_watermarks):
+        return min(cast(datetime, wm) for wm in form_watermarks)
+    return None
+
+
 async def _run_tabular_via_async_prefetch(
     tabular_func: Callable[..., Any],
     sdk: AsyncImednetFacade,
@@ -504,13 +584,6 @@ async def _run_tabular_via_async_prefetch(
     target: str = "",
 ) -> Any:
     """Fetch study metadata and records asynchronously, then serialize locally off-loop."""
-    forms = await _async_try_fetch_study_forms(sdk, study_key)
-    variables: list[Any] = []
-    with contextlib.suppress(Exception):
-        raw_vars = await call_async_facade_method(sdk, "get_variables", study_key=study_key)
-        if not isinstance(raw_vars, NonCallableMock):
-            variables = list(raw_vars)
-
     raw_modified_since = _resolve_option(config, kwargs, "modified_since")
     fallback_watermark = (
         normalize_watermark_datetime(raw_modified_since)
@@ -533,6 +606,7 @@ async def _run_tabular_via_async_prefetch(
 
     use_checkpoint = bool(incremental or explicit_provider is not None)
     is_inc = bool(incremental or raw_modified_since is not None or explicit_provider is not None)
+    exclude_deleted_upstream = not (include_deleted or is_inc)
 
     provider: StateProviderProtocol | None = None
     if use_checkpoint:
@@ -542,70 +616,87 @@ async def _run_tabular_via_async_prefetch(
             else get_state_provider(ledger_path=ledger_path)
         )
 
-    stream_names, is_multi_form = _resolve_tabular_stream_names(
-        target,
-        tabular_func,
-        study_key=study_key,
-        config=config,
-        kwargs=kwargs,
-        forms=forms,
-    )
-    if is_multi_form:
-        if stream_names:
-            form_watermarks = [
-                _read_provider_watermark(provider, study_key, sname, fallback_watermark)
-                for sname in stream_names
-            ]
-            watermark: datetime | None = (
-                min(cast(datetime, wm) for wm in form_watermarks)
-                if all(wm is not None for wm in form_watermarks)
-                else None
+    func_name = getattr(tabular_func, "__name__", "")
+    normalized_target = _normalize_tabular_target(target, tabular_func)
+    is_multi_form_target = normalized_target in _MULTI_FORM_STREAM_PREFIXES
+    secondary_specs = _build_secondary_prefetch_specs(func_name, kwargs)
+
+    if is_multi_form_target:
+
+        async def _fetch_forms_then_records() -> tuple[list[Any], list[Any]]:
+            fetched_forms = await _async_try_fetch_study_forms(sdk, study_key)
+            stream_names, _ = _resolve_tabular_stream_names(
+                target,
+                tabular_func,
+                study_key=study_key,
+                config=config,
+                kwargs=kwargs,
+                forms=fetched_forms,
             )
-        else:
-            watermark = fallback_watermark
+            watermark = _resolve_multi_form_watermark(
+                provider, study_key, stream_names, fallback_watermark
+            )
+            fetched_records = await _prefetch_filtered_records(
+                sdk,
+                study_key,
+                watermark=watermark,
+                record_filter=record_filter,
+                record_data_filter=record_data_filter,
+                exclude_deleted_upstream=exclude_deleted_upstream,
+            )
+            return fetched_forms, fetched_records
+
+        gathered = await asyncio.gather(
+            _fetch_forms_then_records(),
+            _try_prefetch_variables(sdk, study_key),
+            *(
+                _try_prefetch_endpoint_items(sdk, study_key, ep_attr, method_name)
+                for ep_attr, method_name in secondary_specs
+            ),
+        )
+        forms, records = cast(tuple[list[Any], list[Any]], gathered[0])
+        variables = cast(list[Any], gathered[1])
+        secondary_results = cast(list[list[Any]], list(gathered[2:]))
     else:
+        stream_names, _ = _resolve_tabular_stream_names(
+            target,
+            tabular_func,
+            study_key=study_key,
+            config=config,
+            kwargs=kwargs,
+            forms=[],
+        )
         watermark = _read_provider_watermark(
             provider,
             study_key,
             stream_names[0],
             fallback_watermark,
         )
+        gathered = await asyncio.gather(
+            _async_try_fetch_study_forms(sdk, study_key),
+            _try_prefetch_variables(sdk, study_key),
+            _prefetch_filtered_records(
+                sdk,
+                study_key,
+                watermark=watermark,
+                record_filter=record_filter,
+                record_data_filter=record_data_filter,
+                exclude_deleted_upstream=exclude_deleted_upstream,
+            ),
+            *(
+                _try_prefetch_endpoint_items(sdk, study_key, ep_attr, method_name)
+                for ep_attr, method_name in secondary_specs
+            ),
+        )
+        forms = cast(list[Any], gathered[0])
+        variables = cast(list[Any], gathered[1])
+        records = cast(list[Any], gathered[2])
+        secondary_results = cast(list[list[Any]], list(gathered[3:]))
 
-    records = [
-        rec
-        async for rec in async_iter_filtered_sdk_records(
-            sdk,
-            study_key,
-            watermark=watermark,
-            record_filter=record_filter,
-            record_data_filter=record_data_filter,
-            exclude_deleted_upstream=not (include_deleted or is_inc),
-        )
-    ]
-    extra_prefetched: dict[str, list[Any]] = {}
-    func_name = getattr(tabular_func, "__name__", "")
-    if func_name in ("export_to_odm", "export_to_dataset_json"):
-        extra_prefetched["visits"] = await _try_prefetch_endpoint_items(
-            sdk, study_key, "visits", "get_visits"
-        )
-    if func_name == "export_to_odm":
-        for ep_attr, method_name in (
-            ("intervals", "get_intervals"),
-            ("sites", "get_sites"),
-            ("users", "get_users"),
-            ("subjects", "get_subjects"),
-        ):
-            extra_prefetched[ep_attr] = await _try_prefetch_endpoint_items(
-                sdk, study_key, ep_attr, method_name
-            )
-        if kwargs.get("include_audit_trail", True):
-            extra_prefetched["record_revisions"] = await _try_prefetch_endpoint_items(
-                sdk, study_key, "record_revisions", "get_record_revisions"
-            )
-        if kwargs.get("include_annotations", True):
-            extra_prefetched["queries"] = await _try_prefetch_endpoint_items(
-                sdk, study_key, "queries", "get_queries"
-            )
+    extra_prefetched: dict[str, list[Any]] = {
+        ep_attr: items
+        for (ep_attr, _), items in zip(secondary_specs, secondary_results, strict=True)
+    }
 
     prefetched_sdk = _PrefetchedSyncFacade(
         sdk,
