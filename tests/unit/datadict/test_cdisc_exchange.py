@@ -4574,3 +4574,539 @@ def test_build_odm_archive_preindexed_queried_vars_many_records() -> None:
         if idx % 5 == 0:
             assert by_oid["TEMP"].is_null is True
             assert by_oid["TEMP"].annotation_id == f"ANN_{10_000 + idx * 2 + 1}_1"
+
+
+def test_snapshot_odm_omits_removed_nodes_across_all_levels_and_apis(tmp_path: Path) -> None:
+    """Snapshot ODM emission omits Remove nodes across all 6 ODM types, pools, and metadata scans."""
+    import xml.etree.ElementTree as ET
+
+    from imednet.datadict.emit import ODM_NS
+    from imednet.datadict.exchange import (
+        OdmAnnotation,
+        OdmClinicalData,
+        OdmFlag,
+        OdmFormData,
+        OdmStudyEventData,
+        OdmSubjectData,
+    )
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="SNAP_TEST"),
+        forms=[
+            DictForm(
+                formKey="AE",
+                formName="Adverse Events",
+                variables=[
+                    DictVar(variableName="AETERM", label="AE Term", variableType="text"),
+                    DictVar(variableName="AESEV", label="AE Severity", variableType="text"),
+                ],
+            ),
+            DictForm(
+                formKey="DM",
+                formName="Demographics",
+                variables=[
+                    DictVar(variableName="SEX", label="Sex", variableType="text"),
+                ],
+            ),
+        ],
+    )
+
+    subjects = (
+        OdmSubjectData(
+            subjectKey="SUBJ-REMOVED",
+            transactionType="Remove",
+            annotations=(
+                OdmAnnotation(
+                    seqNum=1,
+                    id="ANN_REMOVED_SUBJ",
+                    comment="Removed subject note",
+                    flags=(
+                        OdmFlag(
+                            flagValue="DEL",
+                            flagValueCodeListOID="CL.FLAG.REMOVED_SUBJ",
+                        ),
+                    ),
+                ),
+            ),
+            studyEvents=(
+                OdmStudyEventData(
+                    studyEventOID="SE.REMOVED_SUBJ",
+                    forms=(
+                        OdmFormData(
+                            formOID="DM",
+                            itemGroups=(
+                                OdmItemGroupData(
+                                    itemGroupOID="IG.DM",
+                                    items=(OdmItemData(itemOID="SEX", value="F"),),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        OdmSubjectData(
+            subjectKey="SUBJ-ACTIVE",
+            transactionType="Upsert",
+            annotations=(
+                OdmAnnotation(
+                    seqNum=1,
+                    id="ANN_SUBJ_REM",
+                    transactionType="Remove",
+                    comment="Removed subject annotation",
+                    flags=(
+                        OdmFlag(
+                            flagValue="REM",
+                            flagValueCodeListOID="CL.FLAG.SUBJ_REM",
+                        ),
+                    ),
+                ),
+                OdmAnnotation(
+                    seqNum=2,
+                    id="ANN_SUBJ_LIVE",
+                    transactionType="Insert",
+                    comment="Active subject annotation",
+                ),
+            ),
+            studyEvents=(
+                OdmStudyEventData(
+                    studyEventOID="SE.REMOVED_VISIT",
+                    transactionType="Remove",
+                    forms=(
+                        OdmFormData(
+                            formOID="DM",
+                            itemGroups=(
+                                OdmItemGroupData(
+                                    itemGroupOID="IG.DM",
+                                    items=(OdmItemData(itemOID="SEX", value="M"),),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                OdmStudyEventData(
+                    studyEventOID="SE.BASELINE",
+                    transactionType="Update",
+                    forms=(
+                        OdmFormData(
+                            formOID="DM",
+                            transactionType="Remove",
+                            itemGroups=(
+                                OdmItemGroupData(
+                                    itemGroupOID="IG.DM",
+                                    items=(OdmItemData(itemOID="SEX", value="X"),),
+                                ),
+                            ),
+                        ),
+                        OdmFormData(
+                            formOID="AE",
+                            transactionType="Context",
+                            itemGroups=(
+                                OdmItemGroupData(
+                                    itemGroupOID="IG.AE",
+                                    itemGroupRepeatKey="2",
+                                    transactionType="Remove",
+                                    items=(OdmItemData(itemOID="AETERM", value="Voided IG"),),
+                                ),
+                                OdmItemGroupData(
+                                    itemGroupOID="IG.AE",
+                                    itemGroupRepeatKey="1",
+                                    items=(
+                                        OdmItemData(
+                                            itemOID="AETERM",
+                                            value="Headache (VOIDED)",
+                                            transactionType="Remove",
+                                        ),
+                                        OdmItemData(
+                                            itemOID="AETERM",
+                                            value="Fatigue",
+                                            annotationID="ANN_POOL_CLIN_LIVE",
+                                        ),
+                                        OdmItemData(
+                                            itemOID="AESEV",
+                                            value="Moderate",
+                                            annotationID="ANN_POOL_CLIN_REM",
+                                            annotations=(
+                                                OdmAnnotation(
+                                                    seqNum=1,
+                                                    id="ANN_INLINE_REM",
+                                                    transactionType="Remove",
+                                                    comment="Removed inline annotation",
+                                                ),
+                                                OdmAnnotation(
+                                                    seqNum=2,
+                                                    id="ANN_INLINE_LIVE",
+                                                    comment="Active inline annotation",
+                                                ),
+                                            ),
+                                        ),
+                                        OdmItemData(
+                                            itemOID="AESEV",
+                                            value="Mild",
+                                            annotationID="ANN_INLINE_REM_SELF",
+                                            annotations=(
+                                                OdmAnnotation(
+                                                    seqNum=1,
+                                                    id="ANN_INLINE_REM_SELF",
+                                                    transactionType="Remove",
+                                                    comment="Removed self-referenced inline note",
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    archive = OdmArchive(
+        fileOID="ODM_SNAP_REMOVE",
+        fileType="Transactional",
+        creationDateTime="2026-01-01T00:00:00Z",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="SNAP_TEST",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF_REMOVED",
+                        transactionType="Remove",
+                        items=(OdmItemData(itemOID="IT.REF_REMOVED", value="OLD"),),
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF_LIVE",
+                        items=(
+                            OdmItemData(
+                                itemOID="IT.REF_LIVE",
+                                value="ACTIVE_REF",
+                                annotationID="ANN_POOL_REF_REM",
+                            ),
+                            OdmItemData(
+                                itemOID="IT.REF_ITEM_REM",
+                                value="REMOVED_REF_ITEM",
+                                transactionType="Remove",
+                            ),
+                        ),
+                    ),
+                ),
+                annotations=(
+                    OdmAnnotation(
+                        seqNum=1,
+                        id="ANN_POOL_REF_REM",
+                        transactionType="Remove",
+                        comment="Removed reference pool note",
+                        flags=(
+                            OdmFlag(
+                                flagValue="REF_REM",
+                                flagValueCodeListOID="CL.FLAG.POOL_REF_REM",
+                            ),
+                        ),
+                    ),
+                    OdmAnnotation(
+                        seqNum=2,
+                        id="ANN_POOL_REF_LIVE",
+                        comment="Active reference pool note",
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="SNAP_TEST",
+                metaDataVersionOID="MDV.001",
+                subjects=subjects,
+                annotations=(
+                    OdmAnnotation(
+                        seqNum=1,
+                        id="ANN_POOL_CLIN_REM",
+                        transactionType="Remove",
+                        comment="Removed clinical pool note",
+                        flags=(
+                            OdmFlag(
+                                flagValue="CLIN_REM",
+                                flagValueCodeListOID="CL.FLAG.POOL_CLIN_REM",
+                            ),
+                        ),
+                    ),
+                    OdmAnnotation(
+                        seqNum=2,
+                        id="ANN_POOL_CLIN_LIVE",
+                        comment="Active clinical pool note",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    snap_xml = to_odm_xml(archive, file_type="Snapshot", mask_phi=False, validate_xsd=True)
+    snap_file = tmp_path / "snapshot_omitted.odm.xml"
+    to_odm_file(archive, snap_file, file_type="Snapshot", mask_phi=False, validate_xsd=True)
+    assert snap_file.read_text(encoding="utf-8") == snap_xml
+
+    stream_archive = archive.model_copy(
+        update={
+            "clinical_data": (archive.clinical_data[0].model_copy(update={"subjects": ()}),),
+        }
+    )
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(
+        stream_archive,
+        stream_buf,
+        file_type="Snapshot",
+        subject_stream=iter(subjects),
+        mask_phi=False,
+        validate_xsd=True,
+    )
+    stream_snap_xml = stream_buf.getvalue()
+    assert stream_snap_xml == snap_xml
+
+    for xml_text in (snap_xml, stream_snap_xml):
+        assert validate_odm_xml(xml_text) == []
+        assert 'TransactionType="Remove"' not in xml_text
+        for forbidden in (
+            "SUBJ-REMOVED",
+            "SE.REMOVED_SUBJ",
+            "SE.REMOVED_VISIT",
+            "Headache (VOIDED)",
+            "Voided IG",
+            "ANN_REMOVED_SUBJ",
+            "ANN_SUBJ_REM",
+            "ANN_INLINE_REM",
+            "ANN_INLINE_REM_SELF",
+            "ANN_POOL_CLIN_REM",
+            "ANN_POOL_REF_REM",
+            "IG.REF_REMOVED",
+            "IT.REF_REMOVED",
+            "IT.REF_ITEM_REM",
+            "CL.FLAG.REMOVED_SUBJ",
+            "CL.FLAG.SUBJ_REM",
+            "CL.FLAG.POOL_CLIN_REM",
+            "CL.FLAG.POOL_REF_REM",
+        ):
+            assert forbidden not in xml_text
+
+        root = ET.fromstring(xml_text)
+        ns = {"odm": ODM_NS}
+        # Non-Remove TransactionTypes are preserved
+        subj_el = root.find(".//odm:SubjectData[@SubjectKey='SUBJ-ACTIVE']", ns)
+        assert subj_el is not None
+        assert subj_el.attrib.get("TransactionType") == "Upsert"
+        se_el = subj_el.find("odm:StudyEventData[@StudyEventOID='SE.BASELINE']", ns)
+        assert se_el is not None
+        assert se_el.attrib.get("TransactionType") == "Update"
+        form_el = se_el.find("odm:FormData[@FormOID='AE']", ns)
+        assert form_el is not None
+        assert form_el.attrib.get("TransactionType") == "Context"
+        subj_ann = subj_el.find("odm:Annotation[@ID='ANN_SUBJ_LIVE']", ns)
+        assert subj_ann is not None
+        assert subj_ann.attrib.get("TransactionType") == "Insert"
+        # Active pooled reference works; removed pooled and inline references are not dangling
+        fatigue_el = form_el.find(".//odm:ItemData[@Value='Fatigue']", ns)
+        assert fatigue_el is not None
+        assert fatigue_el.attrib.get("AnnotationID") == "ANN_POOL_CLIN_LIVE"
+        mod_el = form_el.find(".//odm:ItemData[@Value='Moderate']", ns)
+        assert mod_el is not None
+        assert "AnnotationID" not in mod_el.attrib
+        assert mod_el.find("odm:Annotation[@ID='ANN_INLINE_LIVE']", ns) is not None
+        mild_el = form_el.find(".//odm:ItemData[@Value='Mild']", ns)
+        assert mild_el is not None
+        assert "AnnotationID" not in mild_el.attrib
+        ref_live = root.find(".//odm:ReferenceData//odm:ItemData[@ItemOID='IT.REF_LIVE']", ns)
+        assert ref_live is not None
+        assert "AnnotationID" not in ref_live.attrib
+        assert (
+            root.find(
+                ".//odm:ReferenceData/odm:Annotations/odm:Annotation[@ID='ANN_POOL_REF_LIVE']", ns
+            )
+            is not None
+        )
+
+    # Transactional parity: all Remove nodes, TransactionType="Remove", and metadata defs remain
+    tx_xml = to_odm_xml(archive, file_type="Transactional", mask_phi=False, validate_xsd=True)
+    tx_stream_buf = io.StringIO()
+    write_odm_xml_stream(
+        stream_archive,
+        tx_stream_buf,
+        file_type="Transactional",
+        subject_stream=iter(subjects),
+        mask_phi=False,
+        validate_xsd=True,
+    )
+    assert tx_stream_buf.getvalue() == tx_xml
+    assert validate_odm_xml(tx_xml) == []
+    for expected in (
+        'TransactionType="Remove"',
+        "SUBJ-REMOVED",
+        "SE.REMOVED_SUBJ",
+        "SE.REMOVED_VISIT",
+        "Headache (VOIDED)",
+        "Voided IG",
+        "ANN_SUBJ_REM",
+        "ANN_INLINE_REM",
+        "ANN_INLINE_REM_SELF",
+        "ANN_POOL_CLIN_REM",
+        "ANN_POOL_REF_REM",
+        'AnnotationID="ANN_POOL_CLIN_REM"',
+        'AnnotationID="ANN_POOL_REF_REM"',
+        'AnnotationID="ANN_INLINE_REM_SELF"',
+        "IG.REF_REMOVED",
+        "IT.REF_REMOVED",
+        "IT.REF_ITEM_REM",
+        "CL.FLAG.REMOVED_SUBJ",
+        "CL.FLAG.SUBJ_REM",
+        "CL.FLAG.POOL_CLIN_REM",
+        "CL.FLAG.POOL_REF_REM",
+    ):
+        assert expected in tx_xml
+
+
+def test_snapshot_odm_omits_empty_unscheduled_event_and_empty_annotations_wrappers() -> None:
+    """Snapshot mode omits empty SE.UNSCHEDULED and empty <Annotations> wrappers."""
+    import xml.etree.ElementTree as ET
+
+    from imednet.datadict.emit import ODM_NS
+    from imednet.datadict.exchange import (
+        OdmAnnotation,
+        OdmClinicalData,
+        OdmFormData,
+        OdmSubjectData,
+    )
+
+    dd = DataDictionary(
+        metadata=Metadata(studyKey="SNAP_EMPTY"),
+        forms=[
+            DictForm(
+                formKey="DM",
+                formName="Demographics",
+                variables=[DictVar(variableName="SEX", label="Sex", variableType="text")],
+            ),
+        ],
+    )
+
+    unscheduled_subj = OdmSubjectData(
+        subjectKey="SUBJ-UNSCHED",
+        forms=(
+            OdmFormData(
+                formOID="DM",
+                transactionType="Remove",
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.DM",
+                        items=(OdmItemData(itemOID="SEX", value="M"),),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    archive = OdmArchive(
+        fileOID="ODM_SNAP_EMPTY",
+        fileType="Transactional",
+        creationDateTime="2026-01-01T00:00:00Z",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="SNAP_EMPTY",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(
+                        seqNum=1,
+                        id="ANN_REF_ONLY_REM",
+                        transactionType="Remove",
+                        comment="Only ref annotation is removed",
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="SNAP_EMPTY",
+                metaDataVersionOID="MDV.001",
+                subjects=(unscheduled_subj,),
+                annotations=(
+                    OdmAnnotation(
+                        seqNum=1,
+                        id="ANN_CLIN_ONLY_REM",
+                        transactionType="Remove",
+                        comment="Only clinical annotation is removed",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    snap_xml = to_odm_xml(archive, file_type="Snapshot", mask_phi=False, validate_xsd=True)
+    stream_archive = archive.model_copy(
+        update={
+            "clinical_data": (archive.clinical_data[0].model_copy(update={"subjects": ()}),),
+        }
+    )
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(
+        stream_archive,
+        stream_buf,
+        file_type="Snapshot",
+        subject_stream=iter((unscheduled_subj,)),
+        mask_phi=False,
+        validate_xsd=True,
+    )
+    assert stream_buf.getvalue() == snap_xml
+    assert validate_odm_xml(snap_xml) == []
+    assert "SE.UNSCHEDULED" not in snap_xml
+    root = ET.fromstring(snap_xml)
+    ns = {"odm": ODM_NS}
+    assert root.find(".//odm:StudyEventData", ns) is None
+    assert root.find(".//odm:Annotations", ns) is None
+
+    # All-removed subjects in buffered and streamed Snapshot mode emit empty ClinicalData cleanly
+    all_removed_subj = OdmSubjectData(subjectKey="SUBJ-ONLY-REM", transactionType="Remove")
+    all_removed_archive = archive.model_copy(
+        update={
+            "reference_data": (),
+            "clinical_data": (
+                OdmClinicalData(
+                    studyOID="SNAP_EMPTY",
+                    metaDataVersionOID="MDV.001",
+                    subjects=(all_removed_subj,),
+                    annotations=(
+                        OdmAnnotation(seqNum=1, id="ANN_ONLY_REM", transactionType="Remove"),
+                    ),
+                ),
+            ),
+        }
+    )
+    empty_clin_xml = to_odm_xml(
+        all_removed_archive, file_type="Snapshot", mask_phi=False, validate_xsd=True
+    )
+    empty_clin_stream = io.StringIO()
+    write_odm_xml_stream(
+        all_removed_archive.model_copy(
+            update={
+                "clinical_data": (
+                    all_removed_archive.clinical_data[0].model_copy(update={"subjects": ()}),
+                ),
+            }
+        ),
+        empty_clin_stream,
+        file_type="Snapshot",
+        subject_stream=iter((all_removed_subj,)),
+        mask_phi=False,
+        validate_xsd=True,
+    )
+    assert empty_clin_stream.getvalue() == empty_clin_xml
+    assert validate_odm_xml(empty_clin_xml) == []
+    assert "SUBJ-ONLY-REM" not in empty_clin_xml
+    assert "<Annotations" not in empty_clin_xml
+    assert '<ClinicalData StudyOID="SNAP_EMPTY" MetaDataVersionOID="MDV.001" />' in empty_clin_xml
+
+    # Transactional mode retains SE.UNSCHEDULED and <Annotations> wrappers
+    tx_xml = to_odm_xml(archive, file_type="Transactional", mask_phi=False, validate_xsd=True)
+    assert validate_odm_xml(tx_xml) == []
+    tx_root = ET.fromstring(tx_xml)
+    assert tx_root.find(".//odm:StudyEventData[@StudyEventOID='SE.UNSCHEDULED']", ns) is not None
+    assert len(tx_root.findall(".//odm:Annotations", ns)) == 2
