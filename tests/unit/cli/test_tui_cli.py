@@ -483,6 +483,7 @@ simulation = true
         patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
         patch("imednet_tui.app.run_tui") as mock_run_tui,
         patch("imednet_tui.cli.build_profile_sdk") as mock_build_sdk,
+        pytest.warns(DeprecationWarning, match="deprecated"),
     ):
         mock_sdk = MagicMock()
         mock_build_sdk.return_value = mock_sdk
@@ -498,6 +499,7 @@ simulation = true
         patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
         patch("imednet_tui.app.run_tui") as mock_run_tui,
         patch("imednet_tui.cli.build_profile_sdk") as mock_build_sdk,
+        pytest.warns(DeprecationWarning, match="deprecated"),
     ):
         mock_build_sdk.return_value = MagicMock()
         args2.func(args2)
@@ -509,6 +511,7 @@ simulation = true
         patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
         patch("imednet_tui.app.run_tui") as mock_run_tui,
         patch("imednet_tui.cli.build_profile_sdk") as mock_build_sdk,
+        pytest.warns(DeprecationWarning, match="deprecated"),
     ):
         mock_build_sdk.return_value = MagicMock()
         args3.func(args3)
@@ -597,6 +600,7 @@ security_key_env = "UAT_TUI_SEC_KEY"
             "imednet.sdk.ImednetSDK",
             side_effect=RuntimeError("init failed: tui-envfile-api-secret tui-envfile-sec-secret"),
         ),
+        pytest.warns(DeprecationWarning, match="deprecated"),
         pytest.raises(SystemExit) as exc_info,
     ):
         args.func(args)
