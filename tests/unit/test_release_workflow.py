@@ -1375,28 +1375,52 @@ def test_release_checksum_persistence_retentions_and_github_release_upload(
     raw_dist.mkdir(parents=True)
     whl = raw_dist / "imednet-1.2.0-py3-none-any.whl"
     sdist = raw_dist / "imednet-1.2.0.tar.gz"
+    sbom = raw_dist / "imednet-1.2.0.cdx.json"
     whl.write_bytes(b"wheel-bytes")
     sdist.write_bytes(b"sdist-bytes")
+    sbom.write_text('{"bomFormat":"CycloneDX","specVersion":"1.5"}\n', encoding="utf-8")
     subprocess.run(
         [
             "bash",
             "-euo",
             "pipefail",
             "-c",
-            "cd raw-dist && sha256sum ./*.whl ./*.tar.gz | sed 's| \\./| |' > SHA256SUMS",
+            "cd raw-dist && sha256sum ./*.whl ./*.tar.gz ./*.cdx.json | sed 's| \\./| |' > SHA256SUMS",
         ],
         cwd=work_dir,
         check=True,
     )
 
+    stage_out = tmp_path / "stage_github_output"
+    stage_out.write_text("", encoding="utf-8")
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", publish_verify_step["run"]],
         cwd=work_dir,
+        env={**os.environ, "GITHUB_OUTPUT": str(stage_out)},
         check=True,
     )
     staged_dist_files = {p.name for p in (work_dir / "dist").iterdir()}
     assert staged_dist_files == {"imednet-1.2.0-py3-none-any.whl", "imednet-1.2.0.tar.gz"}
     assert (work_dir / "checksums" / "SHA256SUMS").is_file()
+    assert (work_dir / "checksums" / "imednet-1.2.0.cdx.json").is_file()
+    assert (
+        "sbom_path=checksums/imednet-1.2.0.cdx.json"
+        in stage_out.read_text(encoding="utf-8").splitlines()
+    )
+
+    # Tampered SBOM fails downstream digest verification before PyPI publish
+    sbom.write_text(
+        '{"bomFormat":"CycloneDX","specVersion":"1.5","tampered":true}\n', encoding="utf-8"
+    )
+    tampered_sbom = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", publish_verify_step["run"]],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tampered_sbom.returncode != 0
+    sbom.write_text('{"bomFormat":"CycloneDX","specVersion":"1.5"}\n', encoding="utf-8")
 
     # Tampered wheel fails downstream digest verification before PyPI publish
     whl.write_bytes(b"tampered-wheel-bytes")
@@ -3198,3 +3222,307 @@ def test_release_notes_validation_rejects_fffd_and_broken_compare_links() -> Non
     )
     assert len(bad_head_errors) == 1
     assert "imednet-v2.1.0" in bad_head_errors[0]
+
+
+def test_generate_sbom_is_deterministic_and_validates_cyclonedx_structure(tmp_path: Path) -> None:
+    """Verify scripts/generate_sbom.py emits deterministic CycloneDX 1.5 JSON and fails on invalid SBOMs."""
+    import hashlib
+    import io
+    import tarfile
+    import zipfile
+
+    import generate_sbom as gsbom
+
+    tui_data = tomllib.loads(
+        (ROOT / "packages" / "plugins-tui" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    pkg_name = tui_data["project"]["name"]
+    pkg_version = tui_data["project"]["version"]
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    wheel_name = f"{pkg_name.replace('-', '_')}-{pkg_version}-py3-none-any.whl"
+    sdist_name = f"{pkg_name.replace('-', '_')}-{pkg_version}.tar.gz"
+    wheel_path = dist_dir / wheel_name
+    sdist_path = dist_dir / sdist_name
+
+    metadata_text = (
+        f"Metadata-Version: 2.3\n"
+        f"Name: {pkg_name}\n"
+        f"Version: {pkg_version}\n"
+        f"Summary: Synthetic TUI test distribution\n"
+        f"Requires-Python: >=3.12,<3.15\n"
+    )
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        zf.writestr(f"{pkg_name.replace('-', '_')}-{pkg_version}.dist-info/METADATA", metadata_text)
+
+    with tarfile.open(sdist_path, "w:gz") as tf:
+        payload = metadata_text.encode("utf-8")
+        info = tarfile.TarInfo(name=f"{pkg_name.replace('-', '_')}-{pkg_version}/PKG-INFO")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+
+    out_a = tmp_path / "first.cdx.json"
+    out_b = tmp_path / "second.cdx.json"
+    assert (
+        gsbom.main(
+            [
+                "--package",
+                "plugins-tui",
+                "--dist-dir",
+                str(dist_dir),
+                "--lockfile",
+                str(ROOT / "uv.lock"),
+                "--output",
+                str(out_a),
+            ]
+        )
+        == 0
+    )
+    assert (
+        gsbom.main(
+            [
+                "--package",
+                "plugins-tui",
+                "--dist-dir",
+                str(dist_dir),
+                "--lockfile",
+                str(ROOT / "uv.lock"),
+                "--output",
+                str(out_b),
+            ]
+        )
+        == 0
+    )
+
+    raw_a = out_a.read_text(encoding="utf-8")
+    raw_b = out_b.read_text(encoding="utf-8")
+    assert raw_a == raw_b
+
+    sbom = json.loads(raw_a)
+    assert sbom["bomFormat"] == "CycloneDX"
+    assert sbom["specVersion"] == "1.5"
+    assert sbom["version"] == 1
+    assert sbom["serialNumber"].startswith("urn:uuid:")
+    assert sbom["metadata"]["component"]["name"] == pkg_name
+    assert sbom["metadata"]["component"]["version"] == pkg_version
+    assert sbom["metadata"]["component"]["purl"] == f"pkg:pypi/{pkg_name}@{pkg_version}"
+
+    ext_hashes = {
+        ref["url"]: ref["hashes"][0]["content"]
+        for ref in sbom["metadata"]["component"]["externalReferences"]
+    }
+    assert ext_hashes[wheel_name] == hashlib.sha256(wheel_path.read_bytes()).hexdigest()
+    assert ext_hashes[sdist_name] == hashlib.sha256(sdist_path.read_bytes()).hexdigest()
+
+    comp_names = {c["name"] for c in sbom["components"]}
+    assert "imednet" in comp_names
+    assert "textual" in comp_names
+    assert sbom["dependencies"]
+
+    # Negative validation checks
+    broken_empty = {**sbom, "components": []}
+    with pytest.raises(gsbom.SbomError, match="non-empty"):
+        gsbom.validate_sbom(broken_empty)
+
+    broken_format = {**sbom, "bomFormat": "SPDX"}
+    with pytest.raises(gsbom.SbomError, match="bomFormat"):
+        gsbom.validate_sbom(broken_format)
+
+    with pytest.raises(gsbom.SbomError, match="hash mismatch"):
+        gsbom.validate_sbom(sbom, expected_dist_hashes={wheel_name: "0" * 64})
+
+
+def test_release_workflow_sbom_generation_attestation_and_permissions(
+    release_workflow: dict,
+) -> None:
+    """Verify release.yml generates CycloneDX SBOMs, SHA-pins actions/attest-sbom, and preserves least-privilege."""
+    assert release_workflow.get("permissions") == {}
+    jobs = release_workflow["jobs"]
+
+    # Build job generates & validates SBOM without unpinned pip install and covers *.cdx.json in SHA256SUMS
+    build_steps = jobs["build"]["steps"]
+    build_names = [s.get("name") for s in build_steps]
+    verify_idx = build_names.index("Verify Wheel Bounds and SPI Compatibility")
+    sbom_idx = build_names.index("Generate and Validate CycloneDX SBOM")
+    upload_idx = build_names.index("Upload Package Artifact")
+    assert verify_idx < sbom_idx < upload_idx
+
+    sbom_step = build_steps[sbom_idx]
+    assert sbom_step.get("env") == {"PACKAGE": "${{ matrix.package }}"}
+    assert "${{" not in sbom_step["run"]
+    assert "pip install" not in sbom_step["run"]
+    assert "python scripts/generate_sbom.py" in sbom_step["run"]
+    assert "sha256sum ./*.whl ./*.tar.gz ./*.cdx.json" in sbom_step["run"]
+    assert "sha256sum --check --strict SHA256SUMS" in sbom_step["run"]
+
+    # verify-consumption keeps dist/ clean of non-distribution files
+    consumption_stage = next(
+        s
+        for s in jobs["verify-consumption"]["steps"]
+        if s.get("name") == "Verify Artifact Checksums and Stage Distributions"
+    )
+    assert 'cp "$dir"/*.whl "$dir"/*.tar.gz dist/' in consumption_stage["run"]
+    assert ".cdx.json" not in consumption_stage["run"]
+
+    # Both publish jobs preserve exact permissions, SHA-pin actions/attest-sbom behind already_published gate,
+    # keep dist/ clean for PyPI, and upload SBOM alongside SHA256SUMS with 90-day retention
+    expected_gate = "steps.pypi-check.outputs.already_published != 'true'"
+    for job_id in ("publish-companions", "publish-core"):
+        job = jobs[job_id]
+        assert job["permissions"] == {
+            "id-token": "write",
+            "attestations": "write",
+            "contents": "read",
+        }
+        steps = job["steps"]
+        names = [s.get("name") for s in steps]
+        stage_idx = names.index("Verify SHA-256 Checksum Manifest and Stage Distributions")
+        prov_idx = names.index("Attest Build Provenance")
+        attest_sbom_idx = names.index("Attest SBOM")
+        pypi_idx = names.index("Publish to PyPI")
+        upload_csum_idx = names.index("Upload Checksum Artifact")
+        assert stage_idx < prov_idx < attest_sbom_idx < pypi_idx < upload_csum_idx
+
+        stage_step = steps[stage_idx]
+        assert stage_step.get("id") == "stage-artifacts"
+        assert "cp raw-dist/*.whl raw-dist/*.tar.gz dist/" in stage_step["run"]
+        assert "raw-dist/*.cdx.json" in stage_step["run"]
+
+        attest_sbom_step = steps[attest_sbom_idx]
+        assert attest_sbom_step.get("if") == expected_gate
+        assert attest_sbom_step["uses"].startswith("actions/attest-sbom@")
+        assert SHA_PINNED_ACTION_RE.match(attest_sbom_step["uses"]), (
+            f"{job_id}: actions/attest-sbom must be pinned to a 40-char commit SHA"
+        )
+        assert attest_sbom_step["with"] == {
+            "subject-path": "dist/*",
+            "sbom-path": "${{ steps.stage-artifacts.outputs.sbom_path }}",
+        }
+
+        upload_step = steps[upload_csum_idx]
+        assert upload_step.get("if") == expected_gate
+        assert upload_step["with"]["retention-days"] == "90"
+        upload_paths = [
+            line.strip() for line in str(upload_step["with"]["path"]).splitlines() if line.strip()
+        ]
+        assert upload_paths == ["checksums/SHA256SUMS", "checksums/*.cdx.json"]
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are required for release-assets SBOM verification",
+)
+def test_release_assets_attaches_sboms_without_clobber_and_recovers_partial_failures(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify release-assets attaches CycloneDX SBOMs idempotently, skips existing assets, and handles partial failures."""
+    raw_workflow = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "--clobber" not in raw_workflow
+
+    attach_step = next(
+        s
+        for s in release_workflow["jobs"]["release-assets"]["steps"]
+        if "gh release upload" in s.get("run", "")
+    )
+
+    asset_dir = tmp_path / "sbom_assets_run"
+    pkg_meta: dict[str, tuple[str, str]] = {}
+    for pkg_dir in ("core", "plugins-sinks", "plugins-workflows", "plugins-tui"):
+        target = asset_dir / "packages" / pkg_dir / "pyproject.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", target)
+        parsed = tomllib.loads(target.read_text(encoding="utf-8"))
+        pkg_meta[pkg_dir] = (parsed["project"]["name"], parsed["project"]["version"])
+
+    # core, plugins-sinks, and plugins-workflows published; plugins-tui failed or was already_published
+    for pkg_dir in ("core", "plugins-sinks", "plugins-workflows"):
+        pkg_name, pkg_ver = pkg_meta[pkg_dir]
+        csum_dir = asset_dir / "checksums" / f"checksums-{pkg_dir}"
+        csum_dir.mkdir(parents=True, exist_ok=True)
+        (csum_dir / "SHA256SUMS").write_text(f"deadbeef  {pkg_dir}.whl\n", encoding="utf-8")
+        (csum_dir / f"{pkg_name}-{pkg_ver}.cdx.json").write_text(
+            '{"bomFormat":"CycloneDX","specVersion":"1.5"}\n', encoding="utf-8"
+        )
+
+    core_name, core_ver = pkg_meta["core"]
+    sinks_name, sinks_ver = pkg_meta["plugins-sinks"]
+    wf_name, wf_ver = pkg_meta["plugins-workflows"]
+    core_tag = f"{core_name}-v{core_ver}"
+    sinks_tag = f"{sinks_name}-v{sinks_ver}"
+    wf_tag = f"{wf_name}-v{wf_ver}"
+    core_sbom = f"{core_name}-{core_ver}.cdx.json"
+    sinks_sbom = f"{sinks_name}-{sinks_ver}.cdx.json"
+    wf_sbom = f"{wf_name}-{wf_ver}.cdx.json"
+
+    bin_dir = tmp_path / "stub_gh_sbom"
+    bin_dir.mkdir()
+    uploads_log = tmp_path / "sbom_uploads.jsonl"
+    stub_gh = bin_dir / "gh"
+    stub_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    if tag == {core_tag!r}:
+        print(json.dumps({{"assets": [{{"name": "SHA256SUMS"}}]}}))
+        sys.exit(0)
+    if tag == {sinks_tag!r}:
+        print(json.dumps({{"assets": [{{"name": "SHA256SUMS"}}, {{"name": {sinks_sbom!r}}}]}}))
+        sys.exit(0)
+    if tag == {wf_tag!r}:
+        print(json.dumps({{"assets": []}}))
+        sys.exit(0)
+    if tag == "v9.9.9":
+        print(json.dumps({{"assets": [{{"name": {core_sbom!r}}}]}}))
+        sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["release", "upload"]:
+    with open({str(uploads_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    stub_gh.chmod(0o755)
+
+    runner_temp = tmp_path / "runner_temp_sbom"
+    runner_temp.mkdir()
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", attach_step["run"]],
+        cwd=asset_dir,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "GH_TOKEN": "ephemeral-token",
+            "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+            "GITHUB_REF": "refs/tags/v9.9.9",
+            "RUNNER_TEMP": str(runner_temp),
+            "PACKAGES_JSON": '["core", "plugins-sinks", "plugins-workflows", "plugins-tui"]',
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "Skipping plugins-tui" in res.stdout
+    assert f"GitHub Release {core_tag} already has SHA256SUMS; skipping upload." in res.stdout
+    assert f"GitHub Release {sinks_tag} already has {sinks_sbom}; skipping upload." in res.stdout
+    assert f"GitHub Release v9.9.9 already has {core_sbom}; skipping combined upload." in res.stdout
+
+    logged_calls = [
+        json.loads(line) for line in uploads_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert all("--clobber" not in call for call in logged_calls)
+    uploaded_pairs = [(call[2], call[3].split("#", 1)[1]) for call in logged_calls]
+    assert uploaded_pairs == [
+        (core_tag, core_sbom),
+        (wf_tag, "SHA256SUMS"),
+        (wf_tag, wf_sbom),
+        ("v9.9.9", "SHA256SUMS"),
+        ("v9.9.9", sinks_sbom),
+        ("v9.9.9", wf_sbom),
+    ]
