@@ -561,3 +561,102 @@ async def test_rebind_sdk_prefers_config_toml_study_over_session_state(tmp_path:
 
         assert dashboard.selected_study_key == "DEMO-STUDY"
         assert dashboard.query_one(JobMonitor).tracked_job_ids == ["BATCH-99"]
+
+
+@pytest.mark.asyncio
+async def test_command_palette_blocked_over_profile_switcher_modal_and_prod_confirmation() -> None:
+    """`ctrl+p` never stacks over ProfileSwitcherModal and preserves PROD y/n confirmation."""
+    uat_profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        environment="UAT",
+        auth_mode=AUTH_MODE_OIDC,
+    )
+    prod_profile = ProfileSpec(
+        name="prod",
+        base_url="https://api.imednet.com",
+        environment="PROD",
+        auth_mode=AUTH_MODE_API_KEY,
+    )
+
+    uat_sdk = _make_mock_sdk(
+        base_url="https://uat.imednetapi.com",
+        oidc_token="uat-tok",  # noqa: S106
+        studies=[Study(study_key="UAT-1", study_name="UAT Study")],
+    )
+    prod_sdk = _make_mock_sdk(
+        base_url="https://api.imednet.com",
+        api_key="prod-key",  # pragma: allowlist secret
+        security_key="prod-sec",  # pragma: allowlist secret
+        studies=[Study(study_key="PROD-1", study_name="Prod Study")],
+    )
+
+    def _builder(
+        profile: ProfileSpec,
+        *,
+        credential_source: Any = None,
+        simulation_override: bool | None = None,
+    ) -> MagicMock:
+        del credential_source, simulation_override
+        return prod_sdk if profile.name == "prod" else uat_sdk
+
+    app = ImednetTuiApp(
+        uat_sdk,
+        profile=uat_profile,
+        available_profiles=[uat_profile, prod_profile],
+        sdk_builder=_builder,
+    )
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        modal = app.screen
+
+        # ctrl+p is blocked while ProfileSwitcherModal is open
+        assert app.check_action("command_palette", ()) is False
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert app.screen is modal
+
+        # Trigger PROD confirmation prompt and verify ctrl+p remains blocked
+        list_view = modal.query_one("#profile-list", ListView)
+        list_view.index = 1
+        await pilot.press("enter")
+        await pilot.pause()
+        assert modal.awaiting_prod_confirmation is True
+
+        assert app.check_action("command_palette", ()) is False
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert app.screen is modal
+        assert modal.awaiting_prod_confirmation is True
+
+        # Direct invocation is also guarded
+        app.action_command_palette()
+        await pilot.pause()
+        assert app.screen is modal
+        assert modal.awaiting_prod_confirmation is True
+
+        # 'n' still cancels confirmation cleanly
+        await pilot.press("n")
+        await pilot.pause()
+        assert app.screen is modal
+        assert modal.awaiting_prod_confirmation is False
+        assert app.sdk is uat_sdk
+
+        # Re-enter PROD confirmation, press ctrl+p, then confirm with 'y'
+        list_view.index = 1
+        await pilot.press("enter")
+        await pilot.pause()
+        assert modal.awaiting_prod_confirmation is True
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert app.screen is modal
+        assert modal.awaiting_prod_confirmation is True
+
+        await pilot.press("y")
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        assert app.sdk is prod_sdk

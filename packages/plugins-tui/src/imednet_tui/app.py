@@ -26,7 +26,7 @@ from textual.command import CommandPalette, Provider
 from textual.containers import Container, VerticalScroll
 from textual.events import Resize
 from textual.message import Message
-from textual.screen import Screen
+from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import (
     DataTable,
@@ -88,6 +88,7 @@ from imednet.spi.utils import (
 )
 
 from .palette import (
+    _SCOPE_LABELS,
     SERVER_SEARCH_RESULT_LIMIT,
     HelpModalScreen,
     ImednetCommandPalette,
@@ -5047,6 +5048,10 @@ class ImednetTuiApp(App[None]):
         """Return True when Textual's CommandPalette screen is currently open."""
         return CommandPalette.is_open(cast(App[object], self))
 
+    def _is_modal_open(self) -> bool:
+        """Return True when any Textual ModalScreen is currently active."""
+        return isinstance(self.screen, ModalScreen)
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Gate single-key shortcuts while typing and hide inactive Load All / Escape bindings."""
         del parameters
@@ -5054,9 +5059,8 @@ class ImednetTuiApp(App[None]):
             isinstance(self.focused, Input) or self._is_palette_open()
         ):
             return False
-        current_screen: object = self.screen
-        if isinstance(current_screen, (HelpModalScreen, ProfileSwitcherModal)) and (
-            action in self._SINGLE_KEY_ACTIONS
+        if self._is_modal_open() and (
+            action == "command_palette" or action in self._SINGLE_KEY_ACTIONS
         ):
             return False
         if action == "toggle_dark" and self.high_contrast_enabled:
@@ -5531,7 +5535,7 @@ class ImednetTuiApp(App[None]):
 
     def action_command_palette(self) -> None:
         """Open the global cross-pane command palette (``ctrl+p``)."""
-        if not self.use_command_palette or self._is_palette_open():
+        if not self.use_command_palette or self._is_palette_open() or self._is_modal_open():
             return
         dashboard = self._get_dashboard()
         if dashboard is not None:
@@ -5546,16 +5550,17 @@ class ImednetTuiApp(App[None]):
 
     def action_open_scoped_search(self) -> None:
         """Open the command palette scoped to the active dashboard pane (``/``)."""
-        if not self.use_command_palette or self._is_palette_open():
+        if not self.use_command_palette or self._is_palette_open() or self._is_modal_open():
             return
         dashboard = self._get_dashboard()
         if dashboard is None:
             return
         scope = dashboard.active_search_scope()
         dashboard.pending_search_scope = scope
+        scope_label = _SCOPE_LABELS[scope].lower()
         palette = ImednetCommandPalette(
             providers=[ImednetScopedSearchProvider],
-            placeholder=f"Search {scope}s (or prefix study:/site:/subject:/job:/log:)...",
+            placeholder=f"Search {scope_label} (or prefix study:/site:/subject:/job:/log:)...",
             id="--command-palette",
         )
         if self.high_contrast_enabled:
