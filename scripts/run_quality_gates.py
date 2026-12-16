@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REQUIRED_TOOL_PINS = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint")
+REQUIRED_TOOL_PINS = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor")
 
 CommandRunner = Callable[[Sequence[str], Path], int]
 
@@ -87,6 +87,22 @@ def build_commands(
                     "off",
                     "--error",
                     "packages",
+                ],
+            ),
+            (
+                "zizmor",
+                [
+                    "uvx",
+                    "--from",
+                    f"zizmor=={pins['zizmor']}",
+                    "zizmor",
+                    "--offline",
+                    "--no-progress",
+                    "--collect",
+                    "workflows",
+                    "actions",
+                    "--",
+                    ".",
                 ],
             ),
             (

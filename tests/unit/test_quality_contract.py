@@ -182,7 +182,7 @@ def _assert_guardrail_contract(
 ) -> None:
     dev_deps = project["dependency-groups"]["dev"]
     quality_pins = project["tool"]["imednet"]["quality-pins"]
-    required_pins = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint")
+    required_pins = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor")
     assert set(required_pins) <= set(quality_pins)
     for pin_name in required_pins:
         pin_val = quality_pins[pin_name]
@@ -194,6 +194,7 @@ def _assert_guardrail_contract(
     semgrep_version = quality_pins["semgrep"]
     vulture_version = quality_pins["vulture"]
     pylint_version = quality_pins["pylint"]
+    zizmor_version = quality_pins["zizmor"]
     pylint_pin = f"pylint=={pylint_version}"
 
     default_env = project["tool"]["hatch"]["envs"]["default"]
@@ -255,7 +256,7 @@ def _assert_guardrail_contract(
 
     local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
     local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
-    assert {"check-root-sanitization", "check-model-stubs"} <= set(local_hooks_by_id)
+    assert {"check-root-sanitization", "check-model-stubs", "zizmor"} <= set(local_hooks_by_id)
     root_hook = local_hooks_by_id["check-root-sanitization"]
     assert (
         root_hook["entry"]
@@ -276,6 +277,22 @@ def _assert_guardrail_contract(
     )
     assert not hook_files_re.search("packages/core/src/imednet/sdk.py")
     assert not hook_files_re.search("README.md")
+
+    zizmor_hook = local_hooks_by_id["zizmor"]
+    assert f"zizmor=={zizmor_version}" in zizmor_hook["entry"]
+    assert "--offline" in zizmor_hook["entry"]
+    assert "--collect workflows actions" in zizmor_hook["entry"]
+    assert zizmor_hook.get("pass_filenames") is False
+    assert zizmor_hook.get("always_run") is not True
+    zizmor_files_re = re.compile(str(zizmor_hook["files"]))
+    assert zizmor_files_re.search(".github/workflows/ci.yml")
+    assert zizmor_files_re.search(".github/actions/setup-workspace/action.yml")
+    assert zizmor_files_re.search(".github/zizmor.yml")
+    assert not zizmor_files_re.search(".github/dependabot.yml")
+    assert not zizmor_files_re.search("packages/core/src/imednet/sdk.py")
+    assert not zizmor_files_re.search("README.md")
+    assert (ROOT / ".github/zizmor.yml").is_file()
+    assert not (ROOT / "zizmor.yml").exists()
 
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
@@ -523,7 +540,7 @@ def _assert_guardrail_contract(
     assert "UV_NO_CONFIG" not in quality_joined
     assert "ModelEngine.generate_stubs" not in quality_joined
     assert "git diff --exit-code packages/core/src/imednet/models/" not in quality_joined
-    for duplicated_pin in ('"pip-audit==', '"semgrep==', '"vulture==', '"pylint=='):
+    for duplicated_pin in ('"pip-audit==', '"semgrep==', '"vulture==', '"pylint==', '"zizmor=='):
         assert duplicated_pin not in quality_joined
 
     for job_id, job in jobs.items():
@@ -1159,6 +1176,10 @@ def test_ci_quality_job_verifies_model_type_stubs():
     rendered = [" ".join(cmd) for _, cmd in commands]
     assert sum("imednet.models.engine --check" in cmd for cmd in rendered) == 1
     assert sum("imednet.models.engine --typecheck" in cmd for cmd in rendered) == 1
+    assert (
+        sum("zizmor --offline --no-progress --collect workflows actions" in cmd for cmd in rendered)
+        == 1
+    )
 
 
 def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
@@ -2495,7 +2516,13 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         ("main-assurance.yml:quality", assurance_quality_runs),
         ("release.yml:verify-quality", release_quality_runs),
     ):
-        for duplicated_pin in ('"pip-audit==', '"semgrep==', '"vulture==', '"pylint=='):
+        for duplicated_pin in (
+            '"pip-audit==',
+            '"semgrep==',
+            '"vulture==',
+            '"pylint==',
+            '"zizmor==',
+        ):
             assert duplicated_pin not in run_script, (
                 f"Duplicated tool pin {duplicated_pin} in {job_label}"
             )
