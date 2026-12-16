@@ -14,7 +14,7 @@ services:
       start_period: 5s
 
   neo4j:
-    image: neo4j:5.20.0
+    image: neo4j:5.26.35
     ports:
       - "7687:7687"
       - "7474:7474"
