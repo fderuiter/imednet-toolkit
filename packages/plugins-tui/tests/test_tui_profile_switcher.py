@@ -456,3 +456,108 @@ async def test_header_updates_study_key_truncates_hostname_at_80_cols_and_persis
         await pilot.pause()
         assert isinstance(app.screen, ProfileSwitcherModal)
         assert app.screen.query_one("#profile-modal-title", Static) is not None
+
+
+@pytest.mark.asyncio
+async def test_profile_switcher_modal_lists_config_toml_profiles_and_empty_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ProfileSwitcherModal lists config.toml profiles and prompts imednet profile add when empty."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # 1. Empty modal instructs user to run `imednet profile add` (config.toml)
+    empty_modal = ProfileSwitcherModal(
+        [],
+        active_profile_name="default",
+        active_tier="SIM",
+        simulation_active=True,
+    )
+    sim_sdk = _make_mock_sdk(
+        base_url="https://simulation.local",
+        simulation_mode=True,
+        studies=[Study(study_key="DEMO-STUDY", study_name="Demo Study")],
+    )
+    empty_app = ImednetTuiApp(sim_sdk)
+    async with empty_app.run_test(size=(100, 28)) as pilot:
+        await _settle(pilot)
+        empty_app.push_screen(empty_modal)
+        await pilot.pause()
+        notice = str(empty_modal.query_one("#profile-empty-notice", Static).render())
+        assert "imednet profile add" in notice
+        assert "config.toml" in notice
+
+    # 2. Switcher collects profiles written to config.toml
+    upsert_profile(
+        ProfileConfig(
+            name="demo",
+            simulation_mode=True,
+            study_key="DEMO-STUDY",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            environment="PROD",
+            auth_mode="api_key",
+            study_key="PROD-STUDY",
+        ),
+        path=cfg_path,
+    )
+
+    app = ImednetTuiApp(sim_sdk)
+    async with app.run_test(size=(100, 28)) as pilot:
+        await _settle(pilot)
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        modal = app.screen
+        names = [prof.name for prof in modal._item_profiles.values()]
+        assert "demo" in names
+        assert "prod" in names
+        tiers = {prof.name: prof.resolved_tier for prof in modal._item_profiles.values()}
+        assert tiers["demo"] == "SIM"
+        assert tiers["prod"] == "PROD"
+
+
+@pytest.mark.asyncio
+async def test_rebind_sdk_prefers_config_toml_study_over_session_state(tmp_path: Path) -> None:
+    """Switching to a config.toml profile prefers its study_key over stale session.json study."""
+    session_store = SessionStateStore(tmp_path / "session.json")
+    session_store.record_active_study("demo", "STALE-STUDY")
+    session_store.record_batches("demo", "DEMO-STUDY", ["BATCH-99"])
+
+    cfg_path = tmp_path / "config.toml"
+    demo_profile = ProfileSpec(
+        name="demo",
+        simulation=True,
+        default_study="DEMO-STUDY",
+        config_source_path=cfg_path,
+    )
+    initial_sdk = _make_mock_sdk(
+        base_url="https://uat.imednetapi.com",
+        studies=[Study(study_key="UAT-1", study_name="UAT Study")],
+    )
+    demo_sdk = _make_mock_sdk(
+        base_url="https://simulation.local",
+        simulation_mode=True,
+        studies=[Study(study_key="DEMO-STUDY", study_name="Demo Study")],
+    )
+
+    app = ImednetTuiApp(initial_sdk, session_store=session_store)
+    async with app.run_test(size=(100, 28)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+
+        app.rebind_sdk(demo_sdk, profile=demo_profile, preserve_state=False)
+        await _settle(pilot)
+
+        assert dashboard.selected_study_key == "DEMO-STUDY"
+        assert dashboard.query_one(JobMonitor).tracked_job_ids == ["BATCH-99"]

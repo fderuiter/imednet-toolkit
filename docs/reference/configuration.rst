@@ -92,16 +92,16 @@ Environment Variables
      - Explicit DuckDB file path (or ``:memory:``) used by ``imednet workflows ingest-revisions`` when ``--db-path`` is omitted, bypassing dynamic origin directory scoping.
      - ``~/.imednet/<origin>/audit_lakehouse.duckdb`` (or ``~/.imednet/simulation/audit_lakehouse.duckdb`` in simulation mode)
    * - IMEDNET_CONFIG_FILE
-     - Optional filesystem path to the unified TOML profile registry and active study configuration file.
+     - Optional filesystem path to the canonical unified TOML profile registry and active study configuration file shared by the SDK, core CLI, and ``imednet tui``.
      - ``~/.imednet/config.toml`` (or ``$XDG_CONFIG_HOME/imednet/config.toml``)
    * - IMEDNET_PROFILE
-     - Named profile from ``config.toml`` to activate for CLI and SDK configuration resolution.
+     - Named profile from ``config.toml`` to activate for CLI, SDK, and ``imednet tui`` configuration resolution.
      - ``active_profile`` in ``config.toml``
    * - IMEDNET_PROFILES_FILE
-     - Optional filesystem path to the opt-in TOML named profile metadata file used by ``imednet tui`` and profile-aware CLI helpers (plaintext secrets are rejected).
+     - **Deprecated.** Optional filesystem path to a legacy read-only ``profiles.toml`` fallback file (plaintext secrets are rejected). Migrate profiles to ``config.toml`` with ``imednet profile add``.
      - ``~/.config/imednet/profiles.toml`` (or ``$XDG_CONFIG_HOME/imednet/profiles.toml``)
    * - IMEDNET_SESSION_FILE
-     - Optional filesystem path to the owner-only (``0600``) JSON session state file shared between the CLI and ``imednet-tui`` for active profile, per-profile ``Study`` key, and non-PHI batch IDs.
+     - Optional filesystem path to the owner-only (``0600``) JSON session state file used for transient ``imednet-tui`` runtime continuity (such as recent non-PHI batch IDs); active profile and ``Study`` selection are read from ``config.toml`` first.
      - ``~/.local/state/imednet/session.json`` (or ``$XDG_STATE_HOME/imednet/session.json``)
    * - IMEDNET_CLI_OUTPUT_FORMAT
      - Default output format (``table``, ``json``, or ``csv``) for ``imednet`` CLI commands when ``--format`` is omitted.
@@ -143,8 +143,9 @@ Environment Variables
 Named Profiles (config.toml)
 ----------------------------
 
-For multi-study and multi-environment workflows, store named profiles and active
-study selection in ``~/.imednet/config.toml`` (override with ``IMEDNET_CONFIG_FILE``
+For multi-study and multi-environment workflows across the SDK, core CLI, and
+``imednet tui``, store named profiles and active study selection in the single
+canonical registry ``~/.imednet/config.toml`` (override with ``IMEDNET_CONFIG_FILE``
 or ``$XDG_CONFIG_HOME/imednet/config.toml``):
 
 .. code-block:: toml
@@ -153,23 +154,51 @@ or ``$XDG_CONFIG_HOME/imednet/config.toml``):
 
     [profiles.uat]
     base_url = "https://edc.uat.imednetapi.com"
-    api_key = "<your-uat-api-key>"
-    security_key = "<your-uat-security-key>"
+    environment = "UAT"
+    auth_mode = "api_key"
     study_key = "STUDY_001"
+    env_file = "~/.imednet/uat.env"
+    api_key_env = "UAT_API_KEY"
+    security_key_env = "UAT_SECURITY_KEY"
     timeout = 30.0
     strict_mode = false
     simulation_mode = false
     result_resolution_policy = "if_result_url"
 
-Manage profiles and active studies from the CLI:
+    [profiles.demo]
+    simulation_mode = true
+    study_key = "DEMO-STUDY"
+
+In addition to core SDK settings (``base_url``, ``api_key``, ``security_key``,
+``oidc_token``, ``study_key``, ``timeout``, ``strict_mode``, ``simulation_mode``,
+and ``result_resolution_policy``), ``config.toml`` supports TUI and environment
+metadata fields: ``environment`` (``PROD``, ``UAT``, ``STAGING``, or ``SIM``),
+``auth_mode`` (``api_key``, ``oidc``, or ``sim``), ``env_file``, custom
+``api_key_env`` / ``security_key_env`` / ``oidc_token_env`` / ``oidc_public_key_env``
+variable names, and OIDC verification fields (``oidc_issuer``, ``oidc_audience``,
+``oidc_jwks_url``, and ``oidc_algorithms``).
+
+.. note::
+
+   Legacy ``~/.config/imednet/profiles.toml`` files (and ``IMEDNET_PROFILES_FILE``)
+   are **deprecated**. ``imednet tui`` reads ``config.toml`` first and falls back
+   read-only to ``profiles.toml`` with a deprecation warning while enforcing strict
+   plaintext-secret rejection on legacy ``profiles.toml`` files.
+
+Manage profiles, credentials, and active studies from the CLI, then launch the TUI
+directly against the same profile:
 
 .. code-block:: bash
 
-    imednet profile add uat --base-url https://edc.uat.imednetapi.com --study-key STUDY_001 --use
+    imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
+    imednet profile add uat --base-url https://edc.uat.imednetapi.com --study-key STUDY_001
     imednet profile list
-    imednet profile show uat
+    imednet profile show demo
+    imednet auth login
     imednet studies use STUDY_002
     imednet --profile prod studies list
+    imednet tui --profile demo
+    imednet tui  # uses active_profile and study_key from config.toml
 
 Or initialize isolated SDK clients in Python:
 

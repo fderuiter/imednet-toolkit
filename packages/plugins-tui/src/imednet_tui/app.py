@@ -5266,6 +5266,12 @@ class ImednetTuiApp(App[None]):
         resolved_study = study_key
         resolved_batches: list[str] = _normalize_batch_ids(batch_ids)
         if not preserve_state:
+            if (
+                resolved_study is None
+                and getattr(next_profile, "config_source_path", None) is not None
+                and next_profile.default_study
+            ):
+                resolved_study = next_profile.default_study
             if resolved_study is None and self._session_store is not None:
                 resolved_study = self._session_store.resolve_study_key(next_profile.name)
             if resolved_study is None:
@@ -5301,7 +5307,7 @@ class ImednetTuiApp(App[None]):
                 self._session_store.record_active_profile(next_profile.name)
 
     def _collect_switcher_profiles(self) -> list[ProfileSpec]:
-        """Collect configured profiles from memory and opt-in profiles.toml."""
+        """Collect configured profiles from memory and config.toml (with legacy profiles.toml fallback)."""
         merged: dict[str, ProfileSpec] = dict(self._available_profiles)
         with contextlib.suppress(Exception):
             registry = load_profile_registry()

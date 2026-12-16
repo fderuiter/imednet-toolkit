@@ -605,3 +605,130 @@ security_key_env = "UAT_TUI_SEC_KEY"
     assert "tui-envfile-api-secret" not in stderr
     assert "tui-envfile-sec-secret" not in stderr
     assert "********" in stderr
+
+
+def test_tui_launches_from_cli_managed_config_toml_profile_and_active_profile(
+    tmp_path, monkeypatch, capsys
+):
+    """imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use launches imednet tui."""
+    from imednet import cli
+    from imednet.profiles import CONFIG_FILE_ENV, PROFILE_ENV
+    from imednet.spi.cli import PROFILES_FILE_ENV, SESSION_FILE_ENV, SessionStateStore
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+    # Create profile via core CLI
+    cli.app(["profile", "add", "demo", "--simulation-mode", "--study-key", "DEMO-STUDY", "--use"])
+    capsys.readouterr()
+
+    # Seed session.json with a stale study and recent batches: config.toml study_key must win,
+    # while session.json continues providing recent batch continuity.
+    store = SessionStateStore(session_path)
+    store.record_active_study("demo", "STALE-SESSION-STUDY")
+    store.record_batches("demo", "DEMO-STUDY", ["BATCH-77"])
+
+    parser = get_parser()
+
+    # Verify --profile help text references config.toml and imednet profile add
+    tui_help = " ".join(
+        parser._subparsers._group_actions[0].choices["tui"].format_help().split()  # type: ignore[union-attr]
+    )
+    assert "config.toml" in tui_help
+    assert "imednet profile add" in tui_help
+
+    # 1. Explicit `imednet tui --profile demo --force`
+    args_explicit = parser.parse_args(["tui", "--profile", "demo", "--force"])
+    with patch("imednet_tui.app.run_tui") as mock_run_tui:
+        args_explicit.func(args_explicit)
+        mock_run_tui.assert_called_once()
+        sdk_arg = mock_run_tui.call_args.args[0]
+        assert sdk_arg.config.simulation_mode is True
+        assert mock_run_tui.call_args.kwargs["profile_name"] == "demo"
+        assert mock_run_tui.call_args.kwargs["study_key"] == "DEMO-STUDY"
+        assert mock_run_tui.call_args.kwargs["batch_ids"] == ["BATCH-77"]
+
+    # 2. Implicit `imednet tui --force` honors active_profile from config.toml
+    args_active = parser.parse_args(["tui", "--force"])
+    with patch("imednet_tui.app.run_tui") as mock_run_tui:
+        args_active.func(args_active)
+        mock_run_tui.assert_called_once()
+        assert mock_run_tui.call_args.kwargs["profile_name"] == "demo"
+        assert mock_run_tui.call_args.kwargs["study_key"] == "DEMO-STUDY"
+
+    # 3. Root-level `imednet --profile demo tui --force` also preserves profile selection
+    args_root = parser.parse_args(["--profile", "demo", "tui", "--force"])
+    with patch("imednet_tui.app.run_tui") as mock_run_tui:
+        args_root.func(args_root)
+        mock_run_tui.assert_called_once()
+        assert mock_run_tui.call_args.kwargs["profile_name"] == "demo"
+        assert mock_run_tui.call_args.kwargs["study_key"] == "DEMO-STUDY"
+
+    _, err = capsys.readouterr()
+    assert err == ""
+
+
+def test_tui_legacy_profiles_toml_fallback_emits_deprecation_notice(tmp_path, monkeypatch, capsys):
+    """Legacy IMEDNET_PROFILES_FILE continues to resolve profiles with a deprecation notice."""
+    from imednet.profiles import CONFIG_FILE_ENV
+    from imednet.spi.cli import PROFILES_FILE_ENV
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    legacy_path = tmp_path / "profiles.toml"
+    legacy_path.write_text(
+        """
+[profiles.legacy_sim]
+simulation = true
+default_study = "LEGACY-STUDY"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(tmp_path / "missing-config.toml"))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(legacy_path))
+
+    parser = get_parser()
+    args = parser.parse_args(["tui", "--profile", "legacy_sim", "--force"])
+    with (
+        pytest.warns(DeprecationWarning, match="deprecated"),
+        patch("imednet_tui.app.run_tui") as mock_run_tui,
+    ):
+        args.func(args)
+        mock_run_tui.assert_called_once()
+        assert mock_run_tui.call_args.kwargs["profile_name"] == "legacy_sim"
+        assert mock_run_tui.call_args.kwargs["study_key"] == "LEGACY-STUDY"
+
+    _, err = capsys.readouterr()
+    assert "deprecated" in err.lower()
+    assert "imednet profile add" in err

@@ -15,6 +15,7 @@ def reset_high_contrast_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.delenv("IMEDNET_HIGH_CONTRAST", raising=False)
     monkeypatch.setenv("IMEDNET_SESSION_FILE", str(tmp_path / "imednet-session.json"))
     monkeypatch.setenv("IMEDNET_PROFILES_FILE", str(tmp_path / "imednet-profiles.toml"))
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(tmp_path / "imednet-config.toml"))
 
 
 async def _settle(pilot: Any) -> None:

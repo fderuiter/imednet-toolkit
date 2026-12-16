@@ -167,6 +167,17 @@ def _handle_add(args: argparse.Namespace) -> None:
                     if policy_str is not None
                     else (existing.result_resolution_policy if existing else None)
                 ),
+                environment=existing.environment if existing else None,
+                auth_mode=existing.auth_mode if existing else None,
+                env_file=existing.env_file if existing else None,
+                api_key_env=existing.api_key_env if existing else None,
+                security_key_env=existing.security_key_env if existing else None,
+                oidc_token_env=existing.oidc_token_env if existing else None,
+                oidc_issuer=existing.oidc_issuer if existing else None,
+                oidc_audience=existing.oidc_audience if existing else None,
+                oidc_jwks_url=existing.oidc_jwks_url if existing else None,
+                oidc_algorithms=existing.oidc_algorithms if existing else None,
+                oidc_public_key_env=existing.oidc_public_key_env if existing else None,
             )
             updated = upsert_profile(profile, activate=bool(getattr(args, "use", False)))
         except ConfigurationError as exc:
