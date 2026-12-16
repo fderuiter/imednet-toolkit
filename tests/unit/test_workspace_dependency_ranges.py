@@ -137,6 +137,44 @@ def test_snowflake_extras_declare_connector_and_pyarrow():
         assert {"snowflake-connector-python", "pyarrow"} <= locked_names
 
 
+def test_external_dependencies_declare_version_specifiers():
+    """Reject unpinned external dependencies across workspace package and root manifests."""
+    package_manifests = sorted((ROOT / "packages").glob("*/pyproject.toml"))
+    root_manifest = ROOT / "pyproject.toml"
+    internal_packages = {
+        canonicalize_name(tomllib.loads(path.read_text())["project"]["name"])
+        for path in package_manifests
+    }
+    root_data = tomllib.loads(root_manifest.read_text())
+    if "name" in root_data.get("project", {}):
+        internal_packages.add(canonicalize_name(root_data["project"]["name"]))
+
+    unpinned: list[str] = []
+
+    def _check_entries(manifest_path: Path, section: str, entries: list[object]) -> None:
+        rel_path = manifest_path.relative_to(ROOT).as_posix()
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            requirement = Requirement(entry)
+            if canonicalize_name(requirement.name) in internal_packages:
+                continue
+            if not requirement.specifier:
+                unpinned.append(f"{rel_path} [{section}]: {entry}")
+
+    for path in [*package_manifests, root_manifest]:
+        data = tomllib.loads(path.read_text())
+        project = data.get("project", {})
+        _check_entries(path, "project.dependencies", project.get("dependencies", []))
+        for extra, entries in project.get("optional-dependencies", {}).items():
+            _check_entries(path, f"project.optional-dependencies.{extra}", entries)
+        if path == root_manifest:
+            for group, entries in data.get("dependency-groups", {}).items():
+                _check_entries(path, f"dependency-groups.{group}", entries)
+
+    assert not unpinned, "Unpinned external dependencies found:\n" + "\n".join(unpinned)
+
+
 def core_project_deps(project_table: dict) -> list[str]:
     """Return base dependencies declared on a project table."""
     return list(project_table.get("dependencies", []))
