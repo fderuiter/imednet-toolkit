@@ -2161,6 +2161,31 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                             assert prev_step.get("if") == step.get("if"), (
                                 f"{step_label} prune step must share the same if guard as save"
                             )
+                if uses.startswith("actions/upload-artifact@"):
+                    cond = " ".join(str(step.get("if", "")).split())
+                    if_no_files_found = str(
+                        step.get("with", {}).get("if-no-files-found", "")
+                    ).strip()
+                    if "always()" in cond and if_no_files_found == "error":
+                        prior_step_ids = {
+                            s.get("id")
+                            for s in steps[:step_idx]
+                            if isinstance(s.get("id"), str) and s.get("id")
+                        }
+                        outcome_ids = set(re.findall(r"steps\.([A-Za-z0-9_-]+)\.outcome\b", cond))
+                        has_outcome_guard = (
+                            "!cancelled()" in cond
+                            and bool(outcome_ids)
+                            and outcome_ids.issubset(prior_step_ids)
+                        )
+                        has_hashfiles_guard = bool(
+                            re.search(r"hashFiles\([^)]+\)\s*!=\s*(?:''|\"\")", cond)
+                        )
+                        assert has_outcome_guard or has_hashfiles_guard, (
+                            f"{step_label} combines always() with if-no-files-found: error "
+                            "without guarding on !cancelled() + prior steps.<id>.outcome or "
+                            "hashFiles(...) != ''"
+                        )
                 if uses.startswith("actions/cache/save@"):
                     cond = str(step.get("if", ""))
                     if wf_name == "main-assurance.yml" and job_id == "deep-fuzzing":
@@ -2458,6 +2483,27 @@ def test_workflow_contract_rejects_invalid_job_timeouts_across_workflows(bad_tim
             wf["jobs"][first_job_id]["timeout-minutes"] = bad_timeout
         with pytest.raises(AssertionError):
             _assert_workflow_security_and_timeouts(wf_path.name, wf)
+
+
+@pytest.mark.parametrize(
+    "bad_if",
+    [
+        "always()",
+        "always() && !cancelled()",
+        "always() && (steps.live_tests.outcome == 'success' || steps.live_tests.outcome == 'failure')",
+        "always() && !cancelled() && (steps.unknown_step.outcome == 'success' || steps.unknown_step.outcome == 'failure')",
+    ],
+)
+def test_workflow_contract_rejects_unguarded_always_upload_artifact(bad_if: str) -> None:
+    wf = yaml.safe_load((ROOT / ".github/workflows/live-tests.yml").read_text(encoding="utf-8"))
+    upload_step = next(
+        s
+        for s in wf["jobs"]["live-validation"]["steps"]
+        if s.get("name") == "Save Verification Artifact"
+    )
+    upload_step["if"] = bad_if
+    with pytest.raises(AssertionError, match="if-no-files-found: error"):
+        _assert_workflow_security_and_timeouts("live-tests.yml", wf)
 
 
 @pytest.mark.skipif(
