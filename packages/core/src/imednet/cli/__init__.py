@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import __version__
+from .utils import _resolve_lazy_attr
 from .utils.args import add_high_contrast, add_no_interactive, add_profile_arg, add_simulation_arg
 from .utils.terminal import NON_INTERACTIVE_ENV, OUTPUT_FORMAT_ENV, SIMULATION_MODE_ENV
 
@@ -115,16 +116,7 @@ if not TYPE_CHECKING:
     def __getattr__(name: str) -> Any:
         """Lazily resolve heavy export and sink helpers on attribute access (PEP 562)."""
         if name in _LAZY_ATTRS:
-            mod_name, attr_name = _LAZY_ATTRS[name]
-            mod = import_module(mod_name)  # nosem
-            unpatched = getattr(mod, "_UNPATCHED_EXPORTS", None)
-            val = (
-                unpatched[attr_name]
-                if isinstance(unpatched, dict) and attr_name in unpatched
-                else getattr(mod, attr_name)
-            )
-            globals()[name] = val
-            return val
+            return _resolve_lazy_attr(name, _LAZY_ATTRS, __name__, globals())
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

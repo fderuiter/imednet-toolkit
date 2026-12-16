@@ -150,3 +150,10 @@ def fetching_status(name: str, study_key: str | None = None) -> Iterator[Status]
         msg = f"Fetching {name}..."
     with console.status(msg) as status:
         yield status
+
+
+_UNPATCHED_EXPORTS: dict[str, Any] = {
+    "fetching_status": fetching_status,
+    "get_sdk": get_sdk,
+    "simulation_mode_context": simulation_mode_context,
+}
