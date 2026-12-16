@@ -79,6 +79,7 @@ EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "ci.yml": {
         "semantic-pr-title": 5,
+        "dependency-review": 10,
         "plan": 5,
         "fast-checks": 15,
         "quality": 15,
@@ -607,6 +608,7 @@ def _assert_guardrail_contract(
     assert ci_gate_if == "always() && !cancelled()"
     assert {
         "semantic-pr-title",
+        "dependency-review",
         "plan",
         "fast-checks",
         "quality",
@@ -623,6 +625,35 @@ def _assert_guardrail_contract(
     } <= set(_job_needs("ci-gate"))
     ci_gate_runs = "\n".join(s.get("run", "") for s in ci_gate["steps"] if "run" in s)
     assert "failure" in ci_gate_runs and "cancelled" in ci_gate_runs
+    assert "require_success dependency-review" in ci_gate_runs
+
+    dep_review = jobs["dependency-review"]
+    assert dep_review["name"] == "Dependency Review"
+    assert " ".join(str(dep_review.get("if", "")).split()) == "github.event_name == 'pull_request'"
+    assert dep_review["permissions"] == {"contents": "read"}
+    assert "pull-requests" not in dep_review["permissions"]
+    dep_review_steps = dep_review["steps"]
+    checkout_step = next(
+        s for s in dep_review_steps if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert checkout_step.get("with", {}).get("persist-credentials") is False
+    dep_review_step = next(
+        s
+        for s in dep_review_steps
+        if str(s.get("uses", "")).startswith("actions/dependency-review-action@")
+    )
+    assert (
+        dep_review_step["uses"]
+        == "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec"
+    )
+    dep_review_with = dep_review_step.get("with", {})
+    assert dep_review_with.get("fail-on-severity") == "moderate"
+    assert dep_review_with.get("license-check") is True
+    denied_licenses = {
+        lic.strip() for lic in str(dep_review_with.get("deny-licenses", "")).split(",")
+    }
+    assert {"GPL-2.0", "GPL-3.0", "AGPL-3.0", "LGPL-2.1", "LGPL-3.0"} <= denied_licenses
+    assert dep_review_with.get("comment-summary-in-pr") == "never"
 
     build_steps = jobs["build"]["steps"]
     build_step = next(s for s in build_steps if s.get("name") == "Build Workspace Packages")
@@ -2127,6 +2158,13 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                     ), f"{step_label} must execute actions/checkout before calling {uses}"
                     continue
                 assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
+                assert not uses.startswith(
+                    ("github/codeql-action/init@", "github/codeql-action/analyze@")
+                ), (
+                    f"{step_label} invokes {uses}, which conflicts with active GitHub CodeQL "
+                    "Default Setup; disable Default Setup in repository settings before adding "
+                    "a custom CodeQL workflow"
+                )
                 assert not uses.startswith("actions/cache@"), (
                     f"{step_label} uses combined actions/cache instead of explicit restore/save"
                 )
@@ -2262,7 +2300,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 49
+    assert total_jobs == 50
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2567,6 +2605,22 @@ def test_workflow_contract_rejects_unguarded_always_upload_artifact(bad_if: str)
         _assert_workflow_security_and_timeouts("live-tests.yml", wf)
 
 
+@pytest.mark.parametrize(
+    "forbidden_action",
+    [
+        "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
+        "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
+    ],
+)
+def test_workflow_contract_rejects_codeql_advanced_setup_actions(forbidden_action: str) -> None:
+    wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    wf["jobs"]["dependency-review"]["steps"].append(
+        {"name": "Conflicting CodeQL step", "uses": forbidden_action}
+    )
+    with pytest.raises(AssertionError, match="GitHub CodeQL Default Setup"):
+        _assert_workflow_security_and_timeouts("ci.yml", wf)
+
+
 @pytest.mark.skipif(
     shutil.which("bash") is None or shutil.which("jq") is None,
     reason="Bash and jq are needed to verify plan and ci-gate scripts",
@@ -2732,7 +2786,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "true",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
@@ -2742,6 +2797,60 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
             '"validate-package-consumption":{"result":"skipped"},'
             '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
             0,
+        ),
+        # Docs-only PR: dependency-review skipped -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_CONTRACTS": "false",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
+            '"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
+        ),
+        # Docs-only PR: dependency-review failure -> blocks
+        (
+            {
+                "EVENT_NAME": "pull_request",
+                "TEST_MATRIX": "[]",
+                "CORE_IMPACTED": "false",
+                "PLUGIN_MATRIX": "[]",
+                "BUILD_MATRIX": "[]",
+                "RUN_QUALITY": "false",
+                "RUN_CONTRACTS": "false",
+                "RUN_SUPPORTED_PYTHON": "false",
+                "RUN_PACKAGING": "false",
+                "RUN_INTEGRATION": "false",
+                "RUN_DOCS": "true",
+            },
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"failure"},"plan":{"result":"success"},'
+            '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
+            '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
+            '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
+            '"build":{"result":"skipped"},'
+            '"test-core-supported-python":{"result":"skipped"},'
+            '"test-supported-python":{"result":"skipped"},'
+            '"validate-package-consumption":{"result":"skipped"},'
+            '"integration-sandbox":{"result":"skipped"},"docs":{"result":"success"}}',
+            1,
         ),
         # Docs-impacting PR: docs unexpectedly skipped -> blocks
         (
@@ -2758,7 +2867,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "true",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
@@ -2784,7 +2894,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
@@ -2810,7 +2921,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
@@ -2836,7 +2948,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
@@ -2862,7 +2975,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"skipped"},'
             '"build":{"result":"success"},"test-supported-python":{"result":"success"}}',
@@ -2882,7 +2996,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"},'
             '"test-supported-python":{"result":"failure"}}',
@@ -2902,7 +3017,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"},'
             '"test-supported-python":{"result":"skipped"}}',
@@ -2922,12 +3038,13 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"success"},'
+            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"}}',
             1,
         ),
-        # Merge-group run: semantic-pr-title skipped is allowed; supported-python succeeds -> passes
+        # Merge-group run: semantic-pr-title and dependency-review skipped are allowed; supported-python succeeds -> passes
         (
             {
                 "EVENT_NAME": "merge_group",
@@ -2942,7 +3059,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"skipped"},'
+            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
@@ -2967,7 +3085,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"skipped"},'
+            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-core-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
@@ -2990,7 +3109,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"skipped"},'
+            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
@@ -3018,7 +3138,8 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"semantic-pr-title":{"result":"skipped"},'
+            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
