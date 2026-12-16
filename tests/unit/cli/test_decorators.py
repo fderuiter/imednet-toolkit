@@ -441,3 +441,22 @@ def test_with_sdk_handles_import_error_as_dependency_error(
     assert vault_passphrase not in err
     assert "********" in err
     fake_sdk.close.assert_called_once()
+
+
+def test_cli_utils_lazy_get_sdk_does_not_cache_temporary_context_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lazy re-export of get_sdk on imednet.cli.utils never caches a temporary context patch."""
+    import imednet.cli.utils as cli_utils
+    import imednet.cli.utils.context as cli_context
+
+    original_get_sdk = cli_context._UNPATCHED_EXPORTS["get_sdk"]
+    monkeypatch.delitem(cli_utils.__dict__, "get_sdk", raising=False)
+    temporary_mock = MagicMock(name="temp_get_sdk")
+    monkeypatch.setattr(cli_context, "get_sdk", temporary_mock)
+
+    resolved = cli_utils.get_sdk
+
+    assert resolved is original_get_sdk
+    assert resolved is not temporary_mock
+    assert cli_utils.__dict__["get_sdk"] is original_get_sdk
