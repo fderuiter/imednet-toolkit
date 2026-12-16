@@ -37,6 +37,7 @@ from ._store_paths import (
     expand_store_path,
     harden_posix_files,
     is_ephemeral_memory_db,
+    is_within_imednet_store_dir,
 )
 from ._workflow_helpers import ensure_sync_workflow_mode
 from .data_extraction import AsyncDataExtractionWorkflow, DataExtractionWorkflow
@@ -151,7 +152,7 @@ class _DuckDBCentralizerBase:
                 file_path = expand_store_path(raw_db_path)
                 ensure_secure_directory(
                     file_path.parent,
-                    harden_existing_leaf=file_path.parent.parent.name == ".imednet",
+                    harden_existing_leaf=is_within_imednet_store_dir(file_path.parent),
                 )
                 self._db_file_path = file_path
                 resolved_db_path = str(file_path)

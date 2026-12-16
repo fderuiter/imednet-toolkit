@@ -267,7 +267,7 @@ class CachedRecordsLoader:
             lock: Optional FileLock instance for synchronizing write transactions.
         """
         self._sdk = sdk
-        effective_profile = resolve_effective_profile(profile)
+        effective_profile = resolve_effective_profile(profile, sdk=sdk)
         self._profile = effective_profile
         is_simulation = is_simulation_mode_active(sdk)
         self._base_url = SIMULATION_ORIGIN_SEGMENT if is_simulation else resolve_sdk_base_url(sdk)
