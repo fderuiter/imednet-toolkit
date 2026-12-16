@@ -26,6 +26,7 @@ from imednet.integrations import (
     async_export_to_csv,
     async_export_to_duckdb_by_form,
     async_export_to_hive_parquet,
+    async_export_to_json,
     async_export_to_sql_by_form,
     export,
     register_tabular_target,
@@ -1400,3 +1401,249 @@ async def test_async_by_form_mid_stream_refresh_error_fallback(
     assert len(df) == 2
     assert df["AGE"].tolist() == [42, 43]
     assert "NEW_BIOMARKER" not in df.columns
+
+
+# ---------------------------------------------------------------------------
+# 9. Unified Async Preflight Coordinator (Single-Wave Concurrency)
+# ---------------------------------------------------------------------------
+
+
+class _WaveRecordingAsyncFacade(_StrictAsyncFacade):
+    """Strict async facade that deterministically groups concurrent metadata calls into waves."""
+
+    def __init__(self, data: dict[str, list[Any]]) -> None:
+        super().__init__(data)
+        self.waves: list[list[str]] = []
+        self._in_flight = 0
+        self._current_wave: list[str] = []
+
+    async def _enter_metadata_wave(self, method_name: str) -> None:
+        if self._in_flight == 0:
+            self._current_wave = []
+            self.waves.append(self._current_wave)
+        self._in_flight += 1
+        self._current_wave.append(method_name)
+        await asyncio.sleep(0)
+        self._in_flight -= 1
+
+    async def get_forms(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        await self._enter_metadata_wave("get_forms")
+        return await super().get_forms(study_key=study_key, **kwargs)
+
+    async def get_variables(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        await self._enter_metadata_wave("get_variables")
+        return await super().get_variables(study_key=study_key, **kwargs)
+
+    async def get_sites(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        await self._enter_metadata_wave("get_sites")
+        return await super().get_sites(study_key=study_key, **kwargs)
+
+    async def get_intervals(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        await self._enter_metadata_wave("get_intervals")
+        return await super().get_intervals(study_key=study_key, **kwargs)
+
+    async def get_visits(self, study_key: str | None = None, **kwargs: Any) -> list[Any]:
+        await self._enter_metadata_wave("get_visits")
+        return await super().get_visits(study_key=study_key, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_async_tabular_export_preflight_single_wave_without_and_with_standards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_async_tabular_export executes all independent metadata fetches in one concurrent wave."""
+    from imednet.integrations import export as export_mod
+
+    data = _sample_study_fixtures()
+    real_async_stream = export_mod.async_run_streaming_export
+    captured_preflight_waves: list[list[list[str]]] = []
+    active_facade: list[_WaveRecordingAsyncFacade] = []
+
+    async def _spy_async_run_streaming_export(*args: Any, **kwargs: Any) -> int:
+        captured_preflight_waves.append([list(w) for w in active_facade[-1].waves])
+        return await real_async_stream(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "async_run_streaming_export", _spy_async_run_streaming_export)
+
+    # 1. Non-SDTM without standards_profile: variables + lookup caches in one wave
+    facade_plain = _WaveRecordingAsyncFacade(data)
+    active_facade.append(facade_plain)
+    csv_plain = tmp_path / "plain.csv"
+    await async_export_to_csv(facade_plain, "STUDY1", str(csv_plain))  # type: ignore[arg-type]
+    assert len(captured_preflight_waves[-1]) == 1
+    assert set(captured_preflight_waves[-1][0]) == {
+        "get_variables",
+        "get_sites",
+        "get_intervals",
+        "get_visits",
+    }
+    df_plain = pd.read_csv(csv_plain)
+    assert df_plain["siteName"].tolist() == ["Boston General", "Boston General"]
+    assert df_plain["intervalName"].tolist() == ["Screening", "Screening"]
+
+    # 2. Non-SDTM with standards_profile: forms + variables + lookup caches in one wave
+    facade_std = _WaveRecordingAsyncFacade(data)
+    active_facade.append(facade_std)
+    csv_std = tmp_path / "standards.csv"
+    await async_export_to_csv(
+        facade_std,  # type: ignore[arg-type]
+        "STUDY1",
+        str(csv_std),
+        standards_profile="drug",
+    )
+    assert len(captured_preflight_waves[-1]) == 1
+    assert set(captured_preflight_waves[-1][0]) == {
+        "get_forms",
+        "get_variables",
+        "get_sites",
+        "get_intervals",
+        "get_visits",
+    }
+
+    # 3. SDTM with mask_phi=True and no sdtm_domain: forms + variables in one wave, no lookups
+    facade_sdtm = _WaveRecordingAsyncFacade(data)
+    active_facade.append(facade_sdtm)
+    csv_sdtm = tmp_path / "sdtm.csv"
+    await async_export_to_csv(
+        facade_sdtm,  # type: ignore[arg-type]
+        "STUDY1",
+        str(csv_sdtm),
+        as_sdtm=True,
+        mask_phi=True,
+    )
+    assert len(captured_preflight_waves[-1]) == 1
+    assert set(captured_preflight_waves[-1][0]) == {"get_forms", "get_variables"}
+
+
+@pytest.mark.asyncio
+async def test_async_hierarchical_json_preflight_single_wave_and_single_intervals_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hierarchical async JSON fetches all metadata in one wave and calls get_intervals once."""
+    from imednet.integrations import export as export_mod
+
+    facade = _WaveRecordingAsyncFacade(_sample_study_fixtures())
+    real_async_stream = export_mod.async_run_streaming_export
+    preflight_waves: list[list[str]] = []
+
+    async def _spy_async_run_streaming_export(*args: Any, **kwargs: Any) -> int:
+        preflight_waves.extend(list(w) for w in facade.waves)
+        return await real_async_stream(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod, "async_run_streaming_export", _spy_async_run_streaming_export)
+
+    out_path = tmp_path / "hierarchical.json"
+    written = await async_export_to_json(
+        facade,  # type: ignore[arg-type]
+        "STUDY1",
+        str(out_path),
+        hierarchical=True,
+    )
+    assert written == 2
+    assert len(preflight_waves) == 1
+    assert set(preflight_waves[0]) == {
+        "get_forms",
+        "get_variables",
+        "get_sites",
+        "get_intervals",
+        "get_visits",
+    }
+    interval_calls = [c for c in facade.calls if c[0] == "get_intervals"]
+    assert len(interval_calls) == 1
+
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload
+    serialized = json.dumps(payload)
+    assert "Boston General" in serialized
+    assert "Screening" in serialized
+
+
+@pytest.mark.asyncio
+async def test_async_multi_form_exporters_preflight_single_wave(tmp_path: Path) -> None:
+    """DuckDB-by-form, SQL-by-form, and Hive Parquet each preflight metadata in one wave."""
+    data = _sample_study_fixtures()
+    expected_wave = {"get_forms", "get_variables", "get_sites", "get_intervals", "get_visits"}
+
+    # 1. DuckDB by form
+    facade_ddb = _WaveRecordingAsyncFacade(data)
+    ddb_path = tmp_path / "wave_forms.duckdb"
+    await async_export_to_duckdb_by_form(facade_ddb, "STUDY1", str(ddb_path))  # type: ignore[arg-type]
+    assert len(facade_ddb.waves) == 1
+    assert set(facade_ddb.waves[0]) == expected_wave
+
+    # 2. SQL by form
+    facade_sql = _WaveRecordingAsyncFacade(data)
+    sql_path = tmp_path / "wave_forms.db"
+    await async_export_to_sql_by_form(
+        facade_sql,  # type: ignore[arg-type]
+        "STUDY1",
+        f"sqlite:///{sql_path}",
+    )
+    assert len(facade_sql.waves) == 1
+    assert set(facade_sql.waves[0]) == expected_wave
+
+    # 3. Hive Parquet
+    facade_hive = _WaveRecordingAsyncFacade(data)
+    hive_dir = tmp_path / "wave_hive"
+    await async_export_to_hive_parquet(facade_hive, "STUDY1", str(hive_dir))  # type: ignore[arg-type]
+    assert len(facade_hive.waves) == 1
+    assert set(facade_hive.waves[0]) == expected_wave
+
+
+@pytest.mark.asyncio
+async def test_async_preflight_skips_lookups_for_empty_whitelists_sdtm_and_warm_caches(
+    tmp_path: Path,
+) -> None:
+    """Lookup caches are skipped for empty whitelists, SDTM mode, and pre-populated mappers."""
+    from imednet.integrations.export import (
+        _async_prime_mapper_lookup_caches,
+        _create_record_mapper,
+    )
+
+    data = _sample_study_fixtures()
+
+    # 1. Empty variable_whitelist skips variables and lookup caches
+    facade_empty_var = _WaveRecordingAsyncFacade(data)
+    await async_export_to_csv(
+        facade_empty_var,  # type: ignore[arg-type]
+        "STUDY1",
+        str(tmp_path / "empty_var.csv"),
+        variable_whitelist=[],
+    )
+    assert facade_empty_var.calls == []
+
+    # 2. Empty form_whitelist in SQL-by-form skips variables and lookup caches
+    facade_empty_form = _WaveRecordingAsyncFacade(data)
+    await async_export_to_sql_by_form(
+        facade_empty_form,  # type: ignore[arg-type]
+        "STUDY1",
+        f"sqlite:///{tmp_path / 'empty_form.db'}",
+        form_whitelist=[],
+    )
+    called_methods = {c[0] for c in facade_empty_form.calls}
+    assert called_methods == {"get_forms"}
+
+    # 3. Invalid SQL connection string fails before metadata preflight
+    facade_bad_sql = _WaveRecordingAsyncFacade(data)
+    with pytest.raises(Exception):
+        await async_export_to_sql_by_form(
+            facade_bad_sql,  # type: ignore[arg-type]
+            "STUDY1",
+            "not-a-valid-sqlalchemy-url",
+        )
+    assert facade_bad_sql.calls == []
+
+    # 4. _async_prime_mapper_lookup_caches hydrates cold mapper once and skips warm mapper
+    facade_prime = _WaveRecordingAsyncFacade(data)
+    mapper = _create_record_mapper(facade_prime)
+    await _async_prime_mapper_lookup_caches(mapper, facade_prime, "STUDY1")
+    assert len(facade_prime.waves) == 1
+    assert set(facade_prime.waves[0]) == {"get_sites", "get_intervals", "get_visits"}
+    assert mapper._site_map_cache["STUDY1"] == {data["sites"][0].site_id: "Boston General"}
+    assert mapper._interval_map_cache["STUDY1"] == {data["intervals"][0].interval_id: "Screening"}
+
+    # Calling again with warm caches issues zero network calls
+    await _async_prime_mapper_lookup_caches(mapper, facade_prime, "STUDY1")
+    assert len(facade_prime.waves) == 1

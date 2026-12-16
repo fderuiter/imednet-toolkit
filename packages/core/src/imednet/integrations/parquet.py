@@ -40,7 +40,6 @@ from .export import (
     _append_jsonl_manifest,
     _apply_naming_convention_to_df,
     _async_build_form_export_contexts,
-    _async_prime_mapper_lookup_caches,
     _async_stream_records_across_forms,
     _build_form_export_contexts,
     _build_tabular_sink_config,
@@ -1463,9 +1462,6 @@ async def async_export_to_hive_parquet(
                 on_active_batch=lambda _ctx, _batch, _idx: 0,
             )
         return
-
-    if not config.as_sdtm:
-        await _async_prime_mapper_lookup_caches(mapper, sdk, study_key)
 
     preexisting_files: dict[str, list[Path]] = (
         await maybe_to_thread(

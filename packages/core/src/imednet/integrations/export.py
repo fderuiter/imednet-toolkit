@@ -19,6 +19,7 @@ import uuid
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
+    Awaitable,
     Callable,
     Iterable,
     Iterator,
@@ -63,6 +64,7 @@ from imednet.integrations.sink_base import (
     _evict_uncommitted_dm_from_target,
     _extract_safe_config_options,
     _filter_concrete_variables,
+    _filter_valid_study_forms,
     _get_or_create_sdtm_lineage_session,
     _has_prior_ledger_checkpoint,
     _is_bound_real_async_records_endpoint,
@@ -5058,30 +5060,29 @@ def _resolve_study_forms_and_sdtm_filter(
     return _filter_study_forms_for_sdtm(study_forms, study_key, config, needs_forms=needs_forms)
 
 
-async def _async_resolve_study_forms_and_sdtm_filter(
-    sdk: Any,
-    study_key: str,
-    config: TabularSinkConfig,
-) -> tuple[list[Any], dict[Any, str], list[int] | None, set[str] | None, bool]:
-    """Async counterpart to :func:`_resolve_study_forms_and_sdtm_filter`."""
-    needs_forms = bool(
-        config.as_sdtm
-        or config.standards_profile is not None
-        or config.min_standards_score is not None
-    )
-    study_forms = await _async_try_fetch_study_forms(sdk, study_key) if needs_forms else []
-    return _filter_study_forms_for_sdtm(study_forms, study_key, config, needs_forms=needs_forms)
+def _build_variable_metadata_filters(
+    *,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+) -> dict[str, Any]:
+    """Build single-value SDK query filters for variable metadata fetches."""
+    filters: dict[str, Any] = {}
+    if form_whitelist and len(form_whitelist) == 1:
+        filters["formId"] = form_whitelist[0]
+    if variable_whitelist and len(variable_whitelist) == 1:
+        filters["variableName"] = variable_whitelist[0]
+    return filters
 
 
-async def _async_fetch_variable_metadata(
-    sdk: Any,
+def _finalize_variable_metadata(
+    raw_variables: Sequence[Any],
     study_key: str,
     mapper: Any,
     *,
     variable_whitelist: list[str] | None = None,
     form_whitelist: list[int] | None = None,
 ) -> tuple[list[str], dict[str, str], list[Any]]:
-    """Asynchronously fetch variable metadata matching ``RecordMapper._fetch_variable_metadata``."""
+    """Filter fetched variable metadata and update ``mapper._last_variables``."""
     with contextlib.suppress(Exception):
         mapper._active_study_key = study_key
         mapper._last_variables = []
@@ -5090,19 +5091,7 @@ async def _async_fetch_variable_metadata(
     if form_whitelist is not None and len(form_whitelist) == 0:
         return [], {}, []
 
-    filters: dict[str, Any] = {}
-    if form_whitelist and len(form_whitelist) == 1:
-        filters["formId"] = form_whitelist[0]
-    if variable_whitelist and len(variable_whitelist) == 1:
-        filters["variableName"] = variable_whitelist[0]
-
-    variables = await _async_safe_fetch_sdk_items(
-        sdk,
-        study_key,
-        "variables",
-        "get_variables",
-        extra_kwargs=filters or None,
-    )
+    variables = list(raw_variables)
     if form_whitelist is not None:
         allowed_forms = set(form_whitelist)
         variables = [
@@ -5120,6 +5109,46 @@ async def _async_fetch_variable_metadata(
     variable_keys = [v.variable_name for v in variables]
     label_map = {v.variable_name: v.label for v in variables}
     return variable_keys, label_map, variables
+
+
+async def _async_fetch_variable_metadata(
+    sdk: Any,
+    study_key: str,
+    mapper: Any,
+    *,
+    variable_whitelist: list[str] | None = None,
+    form_whitelist: list[int] | None = None,
+) -> tuple[list[str], dict[str, str], list[Any]]:
+    """Asynchronously fetch variable metadata matching ``RecordMapper._fetch_variable_metadata``."""
+    if (variable_whitelist is not None and len(variable_whitelist) == 0) or (
+        form_whitelist is not None and len(form_whitelist) == 0
+    ):
+        return _finalize_variable_metadata(
+            (),
+            study_key,
+            mapper,
+            variable_whitelist=variable_whitelist,
+            form_whitelist=form_whitelist,
+        )
+
+    filters = _build_variable_metadata_filters(
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+    )
+    variables = await _async_safe_fetch_sdk_items(
+        sdk,
+        study_key,
+        "variables",
+        "get_variables",
+        extra_kwargs=filters or None,
+    )
+    return _finalize_variable_metadata(
+        variables,
+        study_key,
+        mapper,
+        variable_whitelist=variable_whitelist,
+        form_whitelist=form_whitelist,
+    )
 
 
 def _make_async_records_source(
@@ -5397,36 +5426,92 @@ def _tabular_export_impl(
     return written
 
 
-async def _async_prime_mapper_lookup_caches(
+@dataclass(frozen=True)
+class _AsyncPreflightMetadata:
+    """Prefetched study metadata collected in a single concurrent async wave."""
+
+    forms: list[Any] = field(default_factory=list)
+    variables: list[Any] = field(default_factory=list)
+    sites: list[Any] = field(default_factory=list)
+    intervals: list[Any] = field(default_factory=list)
+    visits: list[Any] = field(default_factory=list)
+
+
+def _mapper_missing_lookup_caches(
     mapper: Any,
-    sdk: Any,
     study_key: str,
-) -> None:
-    """Concurrently hydrate RecordMapper site/interval/visit lookup caches via async SDK."""
+) -> tuple[bool, bool, bool]:
+    """Return ``(need_sites, need_intervals, need_visits)`` for ``mapper`` and ``study_key``."""
     site_cache = getattr(mapper, "_site_map_cache", None)
     interval_cache = getattr(mapper, "_interval_map_cache", None)
     visit_cache = getattr(mapper, "_visit_interval_map_cache", None)
     need_sites = isinstance(site_cache, dict) and study_key not in site_cache
     need_intervals = isinstance(interval_cache, dict) and study_key not in interval_cache
     need_visits = isinstance(visit_cache, dict) and study_key not in visit_cache
-    if not (need_sites or need_intervals or need_visits):
-        return
+    return need_sites, need_intervals, need_visits
 
-    async def _empty() -> list[Any]:
-        return []
 
-    sites, intervals, visits = await asyncio.gather(
-        _async_safe_fetch_sdk_items(sdk, study_key, "sites", "get_sites")
-        if need_sites
-        else _empty(),
-        _async_safe_fetch_sdk_items(sdk, study_key, "intervals", "get_intervals")
-        if need_intervals
-        else _empty(),
-        _async_safe_fetch_sdk_items(sdk, study_key, "visits", "get_visits")
-        if need_visits
-        else _empty(),
+async def _async_prefetch_export_metadata(
+    sdk: Any,
+    study_key: str,
+    *,
+    fetch_forms: bool = False,
+    fetch_variables: bool = False,
+    variable_filters: Mapping[str, Any] | None = None,
+    fetch_sites: bool = False,
+    fetch_intervals: bool = False,
+    fetch_visits: bool = False,
+) -> _AsyncPreflightMetadata:
+    """Fetch requested study metadata endpoints in one concurrent ``asyncio.gather`` wave."""
+    tasks: dict[str, Awaitable[list[Any]]] = {}
+    if fetch_forms:
+        tasks["forms"] = _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms")
+    if fetch_variables:
+        tasks["variables"] = _async_safe_fetch_sdk_items(
+            sdk,
+            study_key,
+            "variables",
+            "get_variables",
+            extra_kwargs=variable_filters or None,
+        )
+    if fetch_sites:
+        tasks["sites"] = _async_safe_fetch_sdk_items(sdk, study_key, "sites", "get_sites")
+    if fetch_intervals:
+        tasks["intervals"] = _async_safe_fetch_sdk_items(
+            sdk, study_key, "intervals", "get_intervals"
+        )
+    if fetch_visits:
+        tasks["visits"] = _async_safe_fetch_sdk_items(sdk, study_key, "visits", "get_visits")
+
+    if not tasks:
+        return _AsyncPreflightMetadata()
+
+    keys = list(tasks.keys())
+    results = await asyncio.gather(*(tasks[key] for key in keys))
+    by_key = dict(zip(keys, results, strict=True))
+    return _AsyncPreflightMetadata(
+        forms=by_key.get("forms", []),
+        variables=by_key.get("variables", []),
+        sites=by_key.get("sites", []),
+        intervals=by_key.get("intervals", []),
+        visits=by_key.get("visits", []),
     )
-    if need_sites and isinstance(site_cache, dict):
+
+
+def _seed_mapper_lookup_caches(
+    mapper: Any,
+    study_key: str,
+    *,
+    sites: Sequence[Any] | None = None,
+    intervals: Sequence[Any] | None = None,
+    visits: Sequence[Any] | None = None,
+) -> None:
+    """Seed ``RecordMapper`` site/interval/visit lookup caches directly from pre-fetched sequences."""
+    site_cache = getattr(mapper, "_site_map_cache", None)
+    interval_cache = getattr(mapper, "_interval_map_cache", None)
+    visit_cache = getattr(mapper, "_visit_interval_map_cache", None)
+
+    if sites is not None and isinstance(site_cache, dict) and study_key not in site_cache:
         s_map: dict[int, str] = {}
         for site in sites:
             sid = (
@@ -5440,7 +5525,12 @@ async def _async_prime_mapper_lookup_caches(
             if sid is not None and isinstance(sname, str) and sname:
                 s_map[int(sid)] = sname
         site_cache[study_key] = s_map
-    if need_intervals and isinstance(interval_cache, dict):
+
+    if (
+        intervals is not None
+        and isinstance(interval_cache, dict)
+        and study_key not in interval_cache
+    ):
         i_map: dict[int, str] = {}
         for interval in intervals:
             iid = (
@@ -5456,7 +5546,8 @@ async def _async_prime_mapper_lookup_caches(
             if iid is not None and isinstance(iname, str) and iname:
                 i_map[int(iid)] = iname
         interval_cache[study_key] = i_map
-    if need_visits and isinstance(visit_cache, dict):
+
+    if visits is not None and isinstance(visit_cache, dict) and study_key not in visit_cache:
         v_map: dict[int, tuple[int | None, str | None]] = {}
         i_map_ref = (
             interval_cache.setdefault(study_key, {}) if isinstance(interval_cache, dict) else {}
@@ -5486,6 +5577,31 @@ async def _async_prime_mapper_lookup_caches(
         visit_cache[study_key] = v_map
 
 
+async def _async_prime_mapper_lookup_caches(
+    mapper: Any,
+    sdk: Any,
+    study_key: str,
+) -> None:
+    """Concurrently hydrate RecordMapper site/interval/visit lookup caches via async SDK."""
+    need_sites, need_intervals, need_visits = _mapper_missing_lookup_caches(mapper, study_key)
+    if not (need_sites or need_intervals or need_visits):
+        return
+    preflight = await _async_prefetch_export_metadata(
+        sdk,
+        study_key,
+        fetch_sites=need_sites,
+        fetch_intervals=need_intervals,
+        fetch_visits=need_visits,
+    )
+    _seed_mapper_lookup_caches(
+        mapper,
+        study_key,
+        sites=preflight.sites if need_sites else None,
+        intervals=preflight.intervals if need_intervals else None,
+        visits=preflight.visits if need_visits else None,
+    )
+
+
 async def _async_tabular_export(
     sdk: Any,
     study_key: str,
@@ -5501,16 +5617,62 @@ async def _async_tabular_export(
         empty_whitelist = (
             config.variable_whitelist is not None and len(config.variable_whitelist) == 0
         ) or (config.form_whitelist is not None and len(config.form_whitelist) == 0)
+        check_standards = bool(
+            config.standards_profile is not None or config.min_standards_score is not None
+        )
+        needs_forms = bool(config.as_sdtm or check_standards)
+
+        prefetch_sdtm_vars = bool(
+            config.as_sdtm
+            and config.mask_phi
+            and not empty_whitelist
+            and config.sdtm_domain is None
+        )
+        prefetch_non_sdtm_vars = bool(not config.as_sdtm and not empty_whitelist)
+        if not config.as_sdtm and not empty_whitelist:
+            need_sites, need_intervals, need_visits = _mapper_missing_lookup_caches(
+                mapper, study_key
+            )
+        else:
+            need_sites = need_intervals = need_visits = False
+
+        var_filters: dict[str, Any] | None = None
+        if prefetch_non_sdtm_vars:
+            var_filters = (
+                _build_variable_metadata_filters(
+                    variable_whitelist=config.variable_whitelist,
+                    form_whitelist=config.form_whitelist,
+                )
+                or None
+            )
+        elif prefetch_sdtm_vars and config.form_whitelist:
+            var_filters = {"formId": config.form_whitelist}
+
+        preflight = await _async_prefetch_export_metadata(
+            sdk,
+            study_key,
+            fetch_forms=needs_forms,
+            fetch_variables=prefetch_non_sdtm_vars or prefetch_sdtm_vars,
+            variable_filters=var_filters,
+            fetch_sites=need_sites,
+            fetch_intervals=need_intervals,
+            fetch_visits=need_visits,
+        )
+        raw_study_forms = (
+            _filter_valid_study_forms(preflight.forms, is_mock_sdk=isinstance(sdk, NonCallableMock))
+            if needs_forms
+            else []
+        )
         (
             study_forms,
             form_domain_map,
             effective_form_whitelist,
             allowed_form_keys,
             no_matching_domain,
-        ) = await _async_resolve_study_forms_and_sdtm_filter(sdk, study_key, config)
-        check_standards = bool(
-            config.standards_profile is not None or config.min_standards_score is not None
+        ) = _filter_study_forms_for_sdtm(
+            raw_study_forms, study_key, config, needs_forms=needs_forms
         )
+
         force_empty_records = False
         if config.as_sdtm:
             if empty_whitelist:
@@ -5536,16 +5698,20 @@ async def _async_tabular_export(
             pipeline = resolve_sink_enrichment_pipeline(study_key, config=config)
             _seed_mapper_enrichment(mapper, study_key, pipeline, config=config)
             record_model: Any = None
-            variable_label_index: VariableLabelIndex | None = (
-                await _async_try_build_sdtm_variable_label_index(
-                    sdk,
-                    study_key,
-                    study_forms,
-                    form_whitelist=effective_form_whitelist,
-                )
-                if config.mask_phi and not force_empty_records
-                else None
-            )
+            if config.mask_phi and not force_empty_records:
+                if prefetch_sdtm_vars:
+                    variable_label_index: VariableLabelIndex | None = (
+                        _build_sdtm_variable_label_index_from_raw(preflight.variables, study_forms)
+                    )
+                else:
+                    variable_label_index = await _async_try_build_sdtm_variable_label_index(
+                        sdk,
+                        study_key,
+                        study_forms,
+                        form_whitelist=effective_form_whitelist,
+                    )
+            else:
+                variable_label_index = None
         else:
             if no_matching_domain:
                 if not check_standards:
@@ -5557,8 +5723,8 @@ async def _async_tabular_export(
                 raw_variables: list[Any] = []
                 force_empty_records = True
             else:
-                variable_keys, label_map, raw_variables = await _async_fetch_variable_metadata(
-                    sdk,
+                variable_keys, label_map, raw_variables = _finalize_variable_metadata(
+                    preflight.variables,
                     study_key,
                     mapper,
                     variable_whitelist=config.variable_whitelist,
@@ -5600,7 +5766,13 @@ async def _async_tabular_export(
                 else None
             )
             if not force_empty_records:
-                await _async_prime_mapper_lookup_caches(mapper, sdk, study_key)
+                _seed_mapper_lookup_caches(
+                    mapper,
+                    study_key,
+                    sites=preflight.sites if need_sites else None,
+                    intervals=preflight.intervals if need_intervals else None,
+                    visits=preflight.visits if need_visits else None,
+                )
 
         if isinstance(sink, (TabularParquetSink, TabularDuckDBSink, TabularSQLSink)):
             sink.set_contract_types(contract_types)
@@ -7462,19 +7634,32 @@ async def async_export_to_json(
                 "Hierarchical JSON export cannot be combined with SDTM domain transformation "
                 "(as_sdtm=True)."
             )
-        forms, variables, intervals = await asyncio.gather(
-            _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms"),
-            _async_safe_fetch_sdk_items(sdk, study_key, "variables", "get_variables"),
-            _async_safe_fetch_sdk_items(sdk, study_key, "intervals", "get_intervals"),
+        empty_whitelist = (
+            config.variable_whitelist is not None and len(config.variable_whitelist) == 0
+        ) or (config.form_whitelist is not None and len(config.form_whitelist) == 0)
+        preflight = await _async_prefetch_export_metadata(
+            sdk,
+            study_key,
+            fetch_forms=True,
+            fetch_variables=True,
+            fetch_sites=not empty_whitelist,
+            fetch_intervals=True,
+            fetch_visits=not empty_whitelist,
         )
         meta_facade = _HierarchyMetadataFacade(
-            forms=forms,
-            variables=variables,
-            intervals=intervals,
+            forms=preflight.forms,
+            variables=preflight.variables,
+            intervals=preflight.intervals,
         )
         canonical_hier_conv = normalize_naming_convention(config.naming_convention)
         mapper = _create_record_mapper(meta_facade, mask_phi=config.mask_phi)
-        await _async_prime_mapper_lookup_caches(mapper, sdk, study_key)
+        _seed_mapper_lookup_caches(
+            mapper,
+            study_key,
+            sites=preflight.sites if not empty_whitelist else None,
+            intervals=preflight.intervals,
+            visits=preflight.visits if not empty_whitelist else None,
+        )
         is_mock_hier_mapper = _is_mock_mapper(mapper) or not callable(
             getattr(mapper, "_get_enrichment_pipeline", None)
         )
@@ -7904,6 +8089,18 @@ def _try_build_sdtm_variable_label_index(
     return index if index else None
 
 
+def _build_sdtm_variable_label_index_from_raw(
+    raw_vars: Sequence[Any],
+    forms: Sequence[Any],
+) -> VariableLabelIndex | None:
+    """Build a :class:`VariableLabelIndex` from already-fetched raw variable objects."""
+    concrete = _filter_concrete_variables(raw_vars)
+    if not concrete:
+        return None
+    index = VariableLabelIndex.from_metadata(concrete, forms)
+    return index if index else None
+
+
 async def _async_try_build_sdtm_variable_label_index(
     sdk: Any,
     study_key: str,
@@ -7923,11 +8120,7 @@ async def _async_try_build_sdtm_variable_label_index(
         )
     except Exception:
         return None
-    concrete = _filter_concrete_variables(raw_vars)
-    if not concrete:
-        return None
-    index = VariableLabelIndex.from_metadata(concrete, forms)
-    return index if index else None
+    return _build_sdtm_variable_label_index_from_raw(raw_vars, forms)
 
 
 def _assemble_form_export_contexts(
@@ -8119,27 +8312,54 @@ async def _async_build_form_export_contexts(
     """Asynchronously fetch study forms and variables and build per-form export contexts."""
     form_filter: dict[str, Any] = {"formId": form_whitelist} if form_whitelist else {}
     skip_vars_initially = form_whitelist is not None and len(form_whitelist) == 0
+    empty_var_whitelist = variable_whitelist is not None and len(variable_whitelist) == 0
+    should_prime_lookups = not as_sdtm and not skip_vars_initially and not empty_var_whitelist
+    if should_prime_lookups:
+        need_sites, need_intervals, need_visits = _mapper_missing_lookup_caches(mapper, study_key)
+    else:
+        need_sites = need_intervals = need_visits = False
+
     if as_sdtm and sdtm_domain is not None:
-        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms")
+        forms_preflight = await _async_prefetch_export_metadata(sdk, study_key, fetch_forms=True)
+        forms = forms_preflight.forms
         if forms:
             forms = filter_forms_by_sdtm_domain(forms, sdtm_domain, study_key=study_key)
         all_variables = (
             []
             if skip_vars_initially or not forms
-            else await _async_safe_fetch_sdk_items(
-                sdk, study_key, "variables", "get_variables", extra_kwargs=form_filter
-            )
+            else (
+                await _async_prefetch_export_metadata(
+                    sdk,
+                    study_key,
+                    fetch_variables=True,
+                    variable_filters=form_filter or None,
+                )
+            ).variables
         )
     elif skip_vars_initially:
-        forms = await _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms")
+        forms = (await _async_prefetch_export_metadata(sdk, study_key, fetch_forms=True)).forms
         all_variables = []
     else:
-        forms, all_variables = await asyncio.gather(
-            _async_safe_fetch_sdk_items(sdk, study_key, "forms", "get_forms"),
-            _async_safe_fetch_sdk_items(
-                sdk, study_key, "variables", "get_variables", extra_kwargs=form_filter
-            ),
+        preflight = await _async_prefetch_export_metadata(
+            sdk,
+            study_key,
+            fetch_forms=True,
+            fetch_variables=True,
+            variable_filters=form_filter or None,
+            fetch_sites=need_sites,
+            fetch_intervals=need_intervals,
+            fetch_visits=need_visits,
         )
+        forms = preflight.forms
+        all_variables = preflight.variables
+        if should_prime_lookups:
+            _seed_mapper_lookup_caches(
+                mapper,
+                study_key,
+                sites=preflight.sites if need_sites else None,
+                intervals=preflight.intervals if need_intervals else None,
+                visits=preflight.visits if need_visits else None,
+            )
     return _assemble_form_export_contexts(
         forms,
         all_variables,
@@ -9748,8 +9968,6 @@ async def async_export_to_duckdb_by_form(
         sink_stack.close()
 
     try:
-        if contexts and not config.as_sdtm:
-            await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
         await maybe_to_thread(_setup_ddb_sinks)
         on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
         return await _async_stream_records_across_forms(
@@ -10059,8 +10277,6 @@ async def async_export_to_sql_by_form(
             sink_stack.close()
 
         try:
-            if contexts and not config.as_sdtm:
-                await _async_prime_mapper_lookup_caches(state.mapper, sdk, study_key)
             await maybe_to_thread(_setup_sql_sinks)
             on_active_batch, on_voided_batch = _make_form_stream_callbacks(study_key)
             return await _async_stream_records_across_forms(
