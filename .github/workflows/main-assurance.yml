@@ -258,14 +258,14 @@ jobs:
 
       - name: Prune uvx Tools Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-workspace.outputs.uvx-tools-cache-hit != 'true'
-        run: UV_CACHE_DIR="$HOME/.cache/uvx-tools" uv cache prune --ci
+        run: UV_CACHE_DIR="$HOME/.cache/uvx-tools" uv cache prune
 
       - name: Save uvx Tools Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-workspace.outputs.uvx-tools-cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/uvx-tools
-          key: uvx-tools-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml') }}
+          key: uvx-tools-v2-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml') }}
 
       - name: Save Mypy Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-mypy.outputs.cache-hit != 'true'

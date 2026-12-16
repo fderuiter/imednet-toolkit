@@ -49,9 +49,9 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/uv
-        key: uv-cache-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock') }}
+        key: uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock') }}
         restore-keys: |
-          uv-cache-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-
+          uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-
 
     - name: Restore uvx Tools Cache
       id: cache-uvx-tools
@@ -59,9 +59,9 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/uvx-tools
-        key: uvx-tools-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles('pyproject.toml') }}
+        key: uvx-tools-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles('pyproject.toml') }}
         restore-keys: |
-          uvx-tools-${{ runner.os }}-py${{ inputs.python-version }}-
+          uvx-tools-v2-${{ runner.os }}-py${{ inputs.python-version }}-
 
     - name: Set up uv
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -93,7 +93,7 @@ runs:
         github.ref == 'refs/heads/main' &&
         github.event_name != 'pull_request'
       shell: bash
-      run: uv cache prune --ci
+      run: uv cache prune
 
     - name: Save Workspace Dependencies
       if: >-
@@ -105,4 +105,4 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/uv
-        key: uv-cache-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock') }}
+        key: uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock') }}

@@ -2121,19 +2121,21 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                     if cache_path == "~/.cache/uvx-tools":
                         key = str(step["with"]["key"])
                         assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
-                        assert key.startswith("uvx-tools-${{ runner.os }}-py"), (
+                        assert key.startswith("uvx-tools-v2-${{ runner.os }}-py"), (
                             f"{step_label} unexpected uvx-tools cache key prefix: {key}"
                         )
                         assert key.endswith("-${{ hashFiles('pyproject.toml') }}"), (
                             f"{step_label} unexpected uvx-tools cache key suffix: {key}"
                         )
                         if uses.startswith("actions/cache/save@"):
-                            assert step_idx > 0, (
-                                f"{step_label} must be preceded by uv cache prune --ci"
-                            )
+                            assert step_idx > 0, f"{step_label} must be preceded by uv cache prune"
                             prev_step = steps[step_idx - 1]
-                            assert "uv cache prune --ci" in str(prev_step.get("run", "")), (
-                                f"{step_label} must run uv cache prune --ci immediately before save"
+                            prev_run = str(prev_step.get("run", ""))
+                            assert "uv cache prune" in prev_run, (
+                                f"{step_label} must run uv cache prune immediately before save"
+                            )
+                            assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", prev_run), (
+                                f"{step_label} must not pass --ci to uv cache prune"
                             )
                             assert prev_step.get("if") == step.get("if"), (
                                 f"{step_label} prune step must share the same if guard as save"
@@ -2144,19 +2146,21 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                         )
                         key = str(step["with"]["key"])
                         assert '"' not in key, f"{step_label} cache key contains quotes: {key}"
-                        assert key.startswith("uv-cache-${{ runner.os }}-py"), (
+                        assert key.startswith("uv-cache-v2-${{ runner.os }}-py"), (
                             f"{step_label} unexpected uv cache key prefix: {key}"
                         )
                         assert key.endswith("-${{ hashFiles('uv.lock') }}"), (
                             f"{step_label} unexpected uv cache key suffix: {key}"
                         )
                         if uses.startswith("actions/cache/save@"):
-                            assert step_idx > 0, (
-                                f"{step_label} must be preceded by uv cache prune --ci"
-                            )
+                            assert step_idx > 0, f"{step_label} must be preceded by uv cache prune"
                             prev_step = steps[step_idx - 1]
-                            assert "uv cache prune --ci" in str(prev_step.get("run", "")), (
-                                f"{step_label} must run uv cache prune --ci immediately before save"
+                            prev_run = str(prev_step.get("run", ""))
+                            assert "uv cache prune" in prev_run, (
+                                f"{step_label} must run uv cache prune immediately before save"
+                            )
+                            assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", prev_run), (
+                                f"{step_label} must not pass --ci to uv cache prune"
                             )
                             assert prev_step.get("if") == step.get("if"), (
                                 f"{step_label} prune step must share the same if guard as save"
@@ -2206,6 +2210,9 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                 assert not re.search(r"(?<!uv )pip install", script), (
                     f"{step_label} uses unpinned pip install instead of uv/uvx"
                 )
+                assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", script), (
+                    f"{step_label} must not pass --ci to uv cache prune"
+                )
                 if "GITHUB_PATH" in script:
                     assert '"$GITHUB_PATH"' in script, f"{step_label} must quote $GITHUB_PATH"
 
@@ -2241,6 +2248,16 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
     )
 
+    for action_path in sorted((ROOT / ".github/actions").glob("*/action.yml")):
+        composite = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+        for step in composite.get("runs", {}).get("steps", []):
+            if "run" in step:
+                script = str(step["run"])
+                assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", script), (
+                    f"{action_path.relative_to(ROOT)}:{step.get('name', 'unnamed')} "
+                    "must not pass --ci to uv cache prune"
+                )
+
     assert SETUP_WORKSPACE_ACTION_PATH.is_file()
     action = yaml.safe_load(SETUP_WORKSPACE_ACTION_PATH.read_text(encoding="utf-8"))
     assert action["runs"]["using"] == "composite"
@@ -2252,10 +2269,26 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
             assert sha_action_re.match(uses), f"setup-workspace action step not SHA-pinned: {uses}"
             if uses.startswith("astral-sh/setup-uv@"):
                 assert step.get("with", {}).get("enable-cache") == "false"
+            if uses.startswith(("actions/cache/restore@", "actions/cache/save@")):
+                cache_path = str(step.get("with", {}).get("path", "")).strip()
+                key = str(step.get("with", {}).get("key", ""))
+                restore_keys = str(step.get("with", {}).get("restore-keys", ""))
+                if cache_path == "~/.cache/uv":
+                    assert key.startswith("uv-cache-v2-${{ runner.os }}-py")
+                    assert key.endswith("-${{ hashFiles('uv.lock') }}")
+                    if uses.startswith("actions/cache/restore@"):
+                        assert "uv-cache-v2-${{ runner.os }}-py" in restore_keys
+                elif cache_path == "~/.cache/uvx-tools":
+                    assert key.startswith("uvx-tools-v2-${{ runner.os }}-py")
+                    assert key.endswith("-${{ hashFiles('pyproject.toml') }}")
+                    if uses.startswith("actions/cache/restore@"):
+                        assert "uvx-tools-v2-${{ runner.os }}-py" in restore_keys
             if uses.startswith("actions/cache/save@"):
                 assert idx > 0
                 prev_step = action_steps[idx - 1]
-                assert "uv cache prune --ci" in str(prev_step.get("run", ""))
+                prev_run = str(prev_step.get("run", ""))
+                assert "uv cache prune" in prev_run
+                assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", prev_run)
                 assert prev_step.get("if") == step.get("if")
                 save_cond = " ".join(str(step.get("if", "")).split())
                 assert "inputs.use-cache == 'true'" in save_cond
@@ -2265,6 +2298,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         if "run" in step:
             script = str(step["run"])
             assert "${{" not in script
+            assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", script)
             if "GITHUB_PATH" in script:
                 assert '"$GITHUB_PATH"' in script
 
