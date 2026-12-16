@@ -300,19 +300,28 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
 
     for wf_label, wf in (("ci.yml", ci_wf), ("main-assurance.yml", assurance_wf)):
         fast_steps = wf["jobs"]["fast-checks"]["steps"]
+        perf_run = next(
+            s
+            for s in fast_steps
+            if "pytest tests/core/test_performance.py -m performance" in s.get("run", "")
+        )
+        assert perf_run.get("id") == "run-performance", wf_label
+        expected_perf_guard = (
+            "always() && !cancelled() && "
+            "(steps.run-performance.outcome == 'success' || "
+            "steps.run-performance.outcome == 'failure')"
+        )
         perf_agg = next(
             s
             for s in fast_steps
             if "aggregate_verification.py --report-dir reports/verification --expect-track performance"
             in s.get("run", "")
         )
-        assert "!cancelled()" in str(perf_agg["if"]), wf_label
-        assert "steps.run-performance.outcome" in str(perf_agg["if"]), wf_label
+        assert " ".join(str(perf_agg["if"]).split()) == expected_perf_guard, wf_label
         perf_upload = next(
             s for s in fast_steps if s.get("name") == "Save Performance Verification Artifact"
         )
-        assert "!cancelled()" in str(perf_upload["if"]), wf_label
-        assert "steps.run-performance.outcome" in str(perf_upload["if"]), wf_label
+        assert " ".join(str(perf_upload["if"]).split()) == expected_perf_guard, wf_label
         assert perf_upload["with"]["path"] == "reports/verification/performance_report.json"
         assert perf_upload["with"]["if-no-files-found"] == "error"
 
@@ -364,14 +373,24 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
     assert action_setup_uv["with"]["enable-cache"] == "false"
 
     assurance_fast_steps = assurance_wf["jobs"]["fast-checks"]["steps"]
-    for steps, expect_save in (
-        (ci_fast_steps, False),
-        (assurance_fast_steps, True),
-        (deep_steps, True),
+    for steps, expect_save, expected_fuzz_id in (
+        (ci_fast_steps, False, "run-fuzzing"),
+        (assurance_fast_steps, True, "run-fuzzing"),
+        (deep_steps, True, "run-deep-fuzzing"),
     ):
         for step in steps:
             if "uses" in step and not str(step["uses"]).startswith("./.github/actions/"):
                 assert len(step["uses"].split("@", 1)[1]) == 40
+
+        fuzz_run = next(
+            s for s in steps if "pytest tests/core/test_fuzz.py -m fuzzing" in s.get("run", "")
+        )
+        assert fuzz_run.get("id") == expected_fuzz_id
+        expected_fuzz_guard = (
+            "always() && !cancelled() && "
+            f"(steps.{expected_fuzz_id}.outcome == 'success' || "
+            f"steps.{expected_fuzz_id}.outcome == 'failure')"
+        )
 
         aggregate_step = next(
             s
@@ -379,14 +398,14 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
             if "aggregate_verification.py --report-dir reports/verification --expect-track fuzzing"
             in s.get("run", "")
         )
-        assert "always()" in str(aggregate_step["if"])
+        assert " ".join(str(aggregate_step["if"]).split()) == expected_fuzz_guard
 
         upload_step = next(
             s
             for s in steps
             if s.get("with", {}).get("path") == "reports/verification/fuzzing_report.json"
         )
-        assert "always()" in str(upload_step["if"])
+        assert " ".join(str(upload_step["if"]).split()) == expected_fuzz_guard
         assert upload_step["with"]["if-no-files-found"] == "error"
 
         crash_upload = next(s for s in steps if s.get("name") == "Upload Fuzzing Crash Artifacts")
@@ -457,6 +476,18 @@ def test_verification_workflows_enforce_reports_caching_and_deep_fuzzing() -> No
         s for s in deep_steps if s.get("name") == "Upload Fuzzing Crash Artifacts"
     )
     assert deep_crash_upload["with"]["name"] == "deep-fuzzing-crash-artifacts"
+
+    live_wf = yaml.safe_load((WORKFLOWS / "live-tests.yml").read_text(encoding="utf-8"))
+    live_steps = live_wf["jobs"]["live-validation"]["steps"]
+    live_run = next(s for s in live_steps if s.get("id") == "live_tests")
+    assert live_run.get("continue-on-error") is True
+    live_upload = next(s for s in live_steps if s.get("name") == "Save Verification Artifact")
+    assert (
+        " ".join(str(live_upload["if"]).split()) == "always() && !cancelled() && "
+        "(steps.live_tests.outcome == 'success' || steps.live_tests.outcome == 'failure')"
+    )
+    assert live_upload["with"]["path"] == "reports/verification/drift_report.json"
+    assert live_upload["with"]["if-no-files-found"] == "error"
 
 
 def test_verification_reporter_flushes_on_sigint_and_sigterm_and_skips_only_skipped(
