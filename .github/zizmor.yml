@@ -1,0 +1,13 @@
+# Repository audit policy for zizmor (https://docs.zizmor.sh/configuration/).
+# Placed under .github/ so scripts/check_root_files.py stays clean without new root exceptions.
+rules:
+  self-repository:
+    # Workflows and tests/unit/test_quality_contract.py standardize on standard
+    # `./.github/...` relative paths for local composite actions and reusable workflows.
+    disable: true
+  github-env:
+    # Baseline low-confidence finding: setup-workspace appends the fixed workspace
+    # `.venv/bin` path to GITHUB_PATH. Scoped to this exact location so any new
+    # GITHUB_ENV/GITHUB_PATH writes elsewhere continue to fail.
+    ignore:
+      - action.yml:76:7

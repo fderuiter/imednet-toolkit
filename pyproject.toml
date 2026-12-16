@@ -216,6 +216,7 @@ pip-audit = "2.10.1"
 semgrep = "1.185.0"
 vulture = "2.16"
 pylint = "4.1.4"
+zizmor = "1.33.1"
 
 [tool.hatch.envs.default]
 detached = true

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
     pins = run_quality_gates.load_tool_pins(ROOT / "pyproject.toml")
-    assert set(pins) == {"pre-commit", "pip-audit", "semgrep", "vulture", "pylint"}
+    assert set(pins) == {"pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor"}
     assert all(pins.values())
 
     default_cmds = run_quality_gates.build_commands(pins, python_executable="/usr/bin/python3")
@@ -20,6 +20,7 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
     assert labels == [
         "audit-dependencies",
         "semgrep",
+        "zizmor",
         "vulture",
         "pylint-duplicate-code",
         "mypy",
@@ -34,6 +35,19 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         f"pip-audit=={pins['pip-audit']}",
     ]
     assert f"semgrep=={pins['semgrep']}" in cmd_map["semgrep"]
+    assert cmd_map["zizmor"] == [
+        "uvx",
+        "--from",
+        f"zizmor=={pins['zizmor']}",
+        "zizmor",
+        "--offline",
+        "--no-progress",
+        "--collect",
+        "workflows",
+        "actions",
+        "--",
+        ".",
+    ]
     assert f"vulture=={pins['vulture']}" in cmd_map["vulture"]
     assert f"pylint=={pins['pylint']}" in cmd_map["pylint-duplicate-code"]
     assert cmd_map["mypy"] == [
@@ -94,7 +108,8 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
         'pip-audit = "2.11.0"\n'
         'semgrep = "1.190.0"\n'
         'vulture = "2.17"\n'
-        'pylint = "4.2.0"\n',
+        'pylint = "4.2.0"\n'
+        'zizmor = "1.34.0"\n',
         encoding="utf-8",
     )
     assert run_quality_gates.load_tool_pins(custom_toml) == {
@@ -103,6 +118,7 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
         "semgrep": "1.190.0",
         "vulture": "2.17",
         "pylint": "4.2.0",
+        "zizmor": "1.34.0",
     }
 
 

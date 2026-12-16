@@ -58,3 +58,9 @@ repos:
         language: system
         pass_filenames: false
         files: ^(packages/core/src/imednet/models/.*\.pyi?|(packages/core/src/imednet/resources/)?imednet\.postman_collection\.json)$
+      - id: zizmor
+        name: Audit GitHub Actions Workflows and Actions (zizmor)
+        entry: uvx --from zizmor==1.33.1 zizmor --offline --no-progress --collect workflows actions -- .
+        language: system
+        pass_filenames: false
+        files: ^\.github/(workflows/.*\.ya?ml|actions/.*/action\.ya?ml|zizmor\.ya?ml)$
