@@ -1,5 +1,6 @@
 """JSON logging configuration utility."""
 
+import importlib
 import json
 import logging
 import sys
@@ -35,10 +36,10 @@ def configure_json_logging(level: int = logging.INFO) -> None:
         formatter = JsonFormatter()
     except ModuleNotFoundError:  # pragma: no cover - fallback for older versions
         try:
-            from pythonjsonlogger.jsonlogger import JsonFormatter
-
-            formatter = JsonFormatter()
-        except ModuleNotFoundError:
+            legacy_module = importlib.import_module("pythonjsonlogger.jsonlogger")
+            legacy_formatter_cls: type[logging.Formatter] = vars(legacy_module)["JsonFormatter"]
+            formatter = legacy_formatter_cls()
+        except (ModuleNotFoundError, KeyError):
             formatter = _StdlibJsonFormatter()
 
     handler.setFormatter(formatter)
