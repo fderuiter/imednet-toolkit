@@ -3395,3 +3395,110 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
     ):
         workflow_text = (ROOT / workflow_rel).read_text(encoding="utf-8")
         assert "--build-constraints ../../build-constraints.txt" in workflow_text
+
+
+def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
+    """Validate Dependabot v2 cooldown, update separation, and ecosystem coverage."""
+    assert config.get("version") == 2, "Dependabot config must use schema version 2"
+    updates = config.get("updates")
+    assert isinstance(updates, list) and updates, "Dependabot updates list must be non-empty"
+
+    required_ecosystems = ("uv", "github-actions", "docker-compose")
+    entries_by_ecosystem: dict[str, list[dict[str, object]]] = {
+        ecosystem: [] for ecosystem in required_ecosystems
+    }
+    for entry in updates:
+        assert isinstance(entry, dict), "Each Dependabot update entry must be a mapping"
+        ecosystem = entry.get("package-ecosystem")
+        if isinstance(ecosystem, str) and ecosystem in entries_by_ecosystem:
+            entries_by_ecosystem[ecosystem].append(entry)
+
+    for ecosystem in required_ecosystems:
+        matches = entries_by_ecosystem[ecosystem]
+        assert len(matches) == 1, (
+            f"Dependabot must define a single {ecosystem!r} ecosystem entry, found {len(matches)}"
+        )
+        entry = matches[0]
+        assert entry.get("directory") == "/", f"{ecosystem!r} entry must target directory '/'"
+
+        schedule = entry.get("schedule")
+        assert isinstance(schedule, dict) and schedule.get("interval") == "weekly", (
+            f"{ecosystem!r} entry must use a weekly schedule"
+        )
+
+        cooldown = entry.get("cooldown")
+        assert isinstance(cooldown, dict), f"{ecosystem!r} entry must define a cooldown block"
+        default_days = cooldown.get("default-days")
+        assert (
+            isinstance(default_days, int)
+            and not isinstance(default_days, bool)
+            and default_days > 0
+        ), f"{ecosystem!r} cooldown.default-days must be a positive integer, got {default_days!r}"
+
+        groups = entry.get("groups")
+        assert isinstance(groups, dict) and groups, (
+            f"{ecosystem!r} entry must define routine update groups"
+        )
+        for group_name, group_cfg in groups.items():
+            assert isinstance(group_cfg, dict), (
+                f"{ecosystem!r} group {group_name!r} must be a mapping"
+            )
+            assert group_cfg.get("applies-to") == "version-updates", (
+                f"{ecosystem!r} group {group_name!r} must set applies-to: 'version-updates' "
+                "so security updates stay unbundled on a fast lane"
+            )
+            update_types = group_cfg.get("update-types")
+            assert isinstance(update_types, list), (
+                f"{ecosystem!r} group {group_name!r} must define update-types"
+            )
+            assert "major" not in update_types, (
+                f"{ecosystem!r} group {group_name!r} must exclude 'major' from routine groups"
+            )
+            assert set(update_types) == {"minor", "patch"} and len(update_types) == 2, (
+                f"{ecosystem!r} group {group_name!r} must restrict update-types to "
+                f"['minor', 'patch'], got {update_types!r}"
+            )
+
+
+def test_dependabot_hardening_contract() -> None:
+    """Guard .github/dependabot.yml cooldown, update separation, and docker-compose coverage."""
+    config = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
+    assert isinstance(config, dict)
+    _validate_dependabot_hardening_contract(config)
+
+    # Negative check: removing a required ecosystem fails
+    missing_compose = copy.deepcopy(config)
+    missing_compose["updates"] = [
+        entry
+        for entry in missing_compose["updates"]
+        if entry.get("package-ecosystem") != "docker-compose"
+    ]
+    with pytest.raises(AssertionError, match="docker-compose"):
+        _validate_dependabot_hardening_contract(missing_compose)
+
+    # Negative check: removing cooldown or using a non-positive value fails
+    missing_cooldown = copy.deepcopy(config)
+    missing_cooldown["updates"][0].pop("cooldown")
+    with pytest.raises(AssertionError, match="cooldown"):
+        _validate_dependabot_hardening_contract(missing_cooldown)
+
+    zero_cooldown = copy.deepcopy(config)
+    zero_cooldown["updates"][0]["cooldown"]["default-days"] = 0
+    with pytest.raises(AssertionError, match="default-days"):
+        _validate_dependabot_hardening_contract(zero_cooldown)
+
+    # Negative check: omitting applies-to: version-updates fails
+    missing_applies_to = copy.deepcopy(config)
+    missing_applies_to["updates"][0]["groups"]["dependencies"].pop("applies-to")
+    with pytest.raises(AssertionError, match="applies-to"):
+        _validate_dependabot_hardening_contract(missing_applies_to)
+
+    # Negative check: bundling major updates in routine groups fails
+    includes_major = copy.deepcopy(config)
+    includes_major["updates"][1]["groups"]["actions"]["update-types"] = [
+        "major",
+        "minor",
+        "patch",
+    ]
+    with pytest.raises(AssertionError, match="major"):
+        _validate_dependabot_hardening_contract(includes_major)
