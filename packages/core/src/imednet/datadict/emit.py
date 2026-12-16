@@ -970,9 +970,13 @@ def _emit_formal_rules(
 def _scan_annotations_into_flag_codelists(
     anns: Sequence[OdmAnnotation],
     flag_codelists: dict[str, list[str]],
+    *,
+    allow_remove: bool = True,
 ) -> None:
     """Record referenced ``<Flag>`` CodeList OIDs and coded values from *anns*."""
     for ann in anns:
+        if _should_skip_removed_node(ann.transaction_type, allow_remove=allow_remove):
+            continue
         for flg in ann.flags:
             bucket = flag_codelists.setdefault(flg.flag_value_codelist_oid, [])
             if flg.flag_value and flg.flag_value not in bucket:
@@ -987,14 +991,24 @@ def _scan_item_groups_into_archive_defs(
     igs: Sequence[OdmItemGroupData],
     flag_codelists: dict[str, list[str]],
     ref_ig_items: dict[str, set[str]] | None = None,
+    *,
+    allow_remove: bool = True,
 ) -> None:
     """Scan ``OdmItemGroupData`` entries for flag codelists and reference item OIDs."""
     for ig in igs:
-        _scan_annotations_into_flag_codelists(ig.annotations, flag_codelists)
+        if _should_skip_removed_node(ig.transaction_type, allow_remove=allow_remove):
+            continue
+        _scan_annotations_into_flag_codelists(
+            ig.annotations, flag_codelists, allow_remove=allow_remove
+        )
         if ref_ig_items is not None:
             ref_ig_items.setdefault(ig.item_group_oid, set())
         for item in ig.items:
-            _scan_annotations_into_flag_codelists(item.annotations, flag_codelists)
+            if _should_skip_removed_node(item.transaction_type, allow_remove=allow_remove):
+                continue
+            _scan_annotations_into_flag_codelists(
+                item.annotations, flag_codelists, allow_remove=allow_remove
+            )
             if ref_ig_items is not None:
                 ref_ig_items[ig.item_group_oid].add(item.item_oid)
 
@@ -1003,24 +1017,48 @@ def _scan_subject_into_archive_defs(
     subj: OdmSubjectData,
     event_oids: set[str],
     flag_codelists: dict[str, list[str]],
+    *,
+    allow_remove: bool = True,
 ) -> None:
     """Scan a single ``OdmSubjectData`` record for referenced StudyEventOIDs and Flag CodeLists."""
-    _scan_annotations_into_flag_codelists(subj.annotations, flag_codelists)
+    if _should_skip_removed_node(subj.transaction_type, allow_remove=allow_remove):
+        return
+    _scan_annotations_into_flag_codelists(
+        subj.annotations, flag_codelists, allow_remove=allow_remove
+    )
     for se in subj.study_events:
+        if _should_skip_removed_node(se.transaction_type, allow_remove=allow_remove):
+            continue
         event_oids.add(se.study_event_oid)
-        _scan_annotations_into_flag_codelists(se.annotations, flag_codelists)
+        _scan_annotations_into_flag_codelists(
+            se.annotations, flag_codelists, allow_remove=allow_remove
+        )
         for fd in se.forms:
-            _scan_annotations_into_flag_codelists(fd.annotations, flag_codelists)
-            _scan_item_groups_into_archive_defs(fd.item_groups, flag_codelists)
+            if _should_skip_removed_node(fd.transaction_type, allow_remove=allow_remove):
+                continue
+            _scan_annotations_into_flag_codelists(
+                fd.annotations, flag_codelists, allow_remove=allow_remove
+            )
+            _scan_item_groups_into_archive_defs(
+                fd.item_groups, flag_codelists, allow_remove=allow_remove
+            )
     for fd in subj.forms:
+        if _should_skip_removed_node(fd.transaction_type, allow_remove=allow_remove):
+            continue
         event_oids.add("SE.UNSCHEDULED")
-        _scan_annotations_into_flag_codelists(fd.annotations, flag_codelists)
-        _scan_item_groups_into_archive_defs(fd.item_groups, flag_codelists)
+        _scan_annotations_into_flag_codelists(
+            fd.annotations, flag_codelists, allow_remove=allow_remove
+        )
+        _scan_item_groups_into_archive_defs(
+            fd.item_groups, flag_codelists, allow_remove=allow_remove
+        )
 
 
 def _collect_referenced_archive_defs(
     clinical_data: Sequence[OdmClinicalData],
     reference_data: Sequence[OdmReferenceData],
+    *,
+    allow_remove: bool = True,
 ) -> tuple[set[str], dict[str, list[str]], dict[str, set[str]]]:
     """Collect StudyEventOIDs, Flag CodeLists, and ReferenceData ItemGroup ItemOIDs."""
     event_oids: set[str] = set()
@@ -1028,13 +1066,21 @@ def _collect_referenced_archive_defs(
     ref_ig_items: dict[str, set[str]] = {}
 
     for ref in reference_data:
-        _scan_annotations_into_flag_codelists(ref.annotations, flag_codelists)
-        _scan_item_groups_into_archive_defs(ref.item_groups, flag_codelists, ref_ig_items)
+        _scan_annotations_into_flag_codelists(
+            ref.annotations, flag_codelists, allow_remove=allow_remove
+        )
+        _scan_item_groups_into_archive_defs(
+            ref.item_groups, flag_codelists, ref_ig_items, allow_remove=allow_remove
+        )
 
     for clin in clinical_data:
-        _scan_annotations_into_flag_codelists(clin.annotations, flag_codelists)
+        _scan_annotations_into_flag_codelists(
+            clin.annotations, flag_codelists, allow_remove=allow_remove
+        )
         for subj in clin.subjects:
-            _scan_subject_into_archive_defs(subj, event_oids, flag_codelists)
+            _scan_subject_into_archive_defs(
+                subj, event_oids, flag_codelists, allow_remove=allow_remove
+            )
 
     return event_oids, flag_codelists, ref_ig_items
 
@@ -1227,6 +1273,10 @@ def _scrub_clinical_free_text(text: str, *, registry: SensitivityRegistry) -> st
     return sanitized
 
 
+def _should_skip_removed_node(tx_type: str | None, *, allow_remove: bool) -> bool:
+    return not allow_remove and tx_type == "Remove"
+
+
 def _should_emit_transaction_type(tx_type: str | None, *, allow_remove: bool) -> bool:
     return bool(tx_type) and (tx_type != "Remove" or allow_remove)
 
@@ -1393,7 +1443,9 @@ def _build_annotation_elem(
     mask_phi: bool,
     mask_comment: bool = False,
     registry: SensitivityRegistry,
-) -> ET.Element:
+) -> ET.Element | None:
+    if _should_skip_removed_node(ann.transaction_type, allow_remove=allow_remove):
+        return None
     attribs: dict[str, str] = {"SeqNum": str(ann.seq_num)}
     if (
         _should_emit_transaction_type(ann.transaction_type, allow_remove=allow_remove)
@@ -1452,7 +1504,9 @@ def _build_item_data_elem(
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
-) -> ET.Element:
+) -> ET.Element | None:
+    if _should_skip_removed_node(item.transaction_type, allow_remove=allow_remove):
+        return None
     attribs: dict[str, str] = {"ItemOID": item.item_oid}
     if (
         _should_emit_transaction_type(item.transaction_type, allow_remove=allow_remove)
@@ -1495,9 +1549,14 @@ def _build_item_data_elem(
         id_scope=id_scope,
     )
 
+    active_inline_anns = [
+        ann
+        for ann in item.annotations
+        if not _should_skip_removed_node(ann.transaction_type, allow_remove=allow_remove)
+    ]
     inline_ann_ids: list[str | None] = []
     local_ann_map: dict[str, str] = {}
-    for ann in item.annotations:
+    for ann in active_inline_anns:
         if ann.id:
             res_ann_id = _allocate_unique_xml_id(ann.id, used_xml_ids)
             inline_ann_ids.append(res_ann_id)
@@ -1527,7 +1586,7 @@ def _build_item_data_elem(
         attribs["SignatureID"] = resolved_sig_ref
 
     if is_sensitive_item and id_scope is not None:
-        for ann, pre_ann_id in zip(item.annotations, inline_ann_ids, strict=True):
+        for ann, pre_ann_id in zip(active_inline_anns, inline_ann_ids, strict=True):
             id_scope.sensitive_ann_fingerprints.add(_annotation_fingerprint(ann))
             if pre_ann_id:
                 id_scope.sensitive_ann_ids.add(pre_ann_id)
@@ -1573,7 +1632,7 @@ def _build_item_data_elem(
             f"{{{ODM_NS}}}MeasurementUnitRef",
             {"MeasurementUnitOID": item.measurement_unit_oid},
         )
-    for ann, pre_ann_id in zip(item.annotations, inline_ann_ids, strict=True):
+    for ann, pre_ann_id in zip(active_inline_anns, inline_ann_ids, strict=True):
         _build_annotation_elem(
             id_elem,
             ann,
@@ -1599,7 +1658,9 @@ def _build_item_group_data_elem(
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
-) -> ET.Element:
+) -> ET.Element | None:
+    if _should_skip_removed_node(ig.transaction_type, allow_remove=allow_remove):
+        return None
     attribs: dict[str, str] = {"ItemGroupOID": ig.item_group_oid}
     if ig.item_group_repeat_key is not None:
         attribs["ItemGroupRepeatKey"] = ig.item_group_repeat_key
@@ -1670,7 +1731,9 @@ def _build_form_data_elem(
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
-) -> ET.Element:
+) -> ET.Element | None:
+    if _should_skip_removed_node(fd.transaction_type, allow_remove=allow_remove):
+        return None
     attribs: dict[str, str] = {"FormOID": fd.form_oid}
     if fd.form_repeat_key is not None:
         attribs["FormRepeatKey"] = fd.form_repeat_key
@@ -1740,7 +1803,9 @@ def _build_subject_data_elem(
     allow_remove: bool = True,
     mask_phi: bool,
     registry: SensitivityRegistry,
-) -> ET.Element:
+) -> ET.Element | None:
+    if _should_skip_removed_node(subj.transaction_type, allow_remove=allow_remove):
+        return None
     attribs: dict[str, str] = {"SubjectKey": subj.subject_key}
     if (
         _should_emit_transaction_type(subj.transaction_type, allow_remove=allow_remove)
@@ -1797,6 +1862,8 @@ def _build_subject_data_elem(
         )
     unscheduled_se_elem: ET.Element | None = None
     for se in subj.study_events:
+        if _should_skip_removed_node(se.transaction_type, allow_remove=allow_remove):
+            continue
         se_attribs: dict[str, str] = {"StudyEventOID": se.study_event_oid}
         if se.study_event_repeat_key is not None:
             se_attribs["StudyEventRepeatKey"] = se.study_event_repeat_key
@@ -1859,14 +1926,19 @@ def _build_subject_data_elem(
                 mask_phi=mask_phi,
                 registry=registry,
             )
-    if subj.forms:
+    active_unscheduled_forms = [
+        fd
+        for fd in subj.forms
+        if not _should_skip_removed_node(fd.transaction_type, allow_remove=allow_remove)
+    ]
+    if active_unscheduled_forms:
         if unscheduled_se_elem is None:
             unscheduled_se_elem = ET.SubElement(
                 subj_elem,
                 f"{{{ODM_NS}}}StudyEventData",
                 {"StudyEventOID": "SE.UNSCHEDULED"},
             )
-        for fd in subj.forms:
+        for fd in active_unscheduled_forms:
             _build_form_data_elem(
                 unscheduled_se_elem,
                 fd,
@@ -2033,13 +2105,18 @@ def _build_reference_data_elem(
                 used_xml_ids=used_xml_ids,
                 preallocated_id=pre_sig_id,
             )
-    if ref.annotations:
-        anns_elem = ET.SubElement(ref_elem, f"{{{ODM_NS}}}Annotations")
+    active_ref_anns = [
+        (ann, pre_ann_id)
         for ann, pre_ann_id in zip(
             ref.annotations,
             preallocated_ann_ids or [None] * len(ref.annotations),
             strict=True,
-        ):
+        )
+        if not _should_skip_removed_node(ann.transaction_type, allow_remove=allow_remove)
+    ]
+    if active_ref_anns:
+        anns_elem = ET.SubElement(ref_elem, f"{{{ODM_NS}}}Annotations")
+        for ann, pre_ann_id in active_ref_anns:
             ann_lookup_id = pre_ann_id if pre_ann_id is not None else ann.id
             _build_annotation_elem(
                 anns_elem,
@@ -3241,7 +3318,9 @@ def write_odm_xml_stream(
 
         ref_ann_resolved: list[str | None] = []
         for ann_pre in ref_pre.annotations:
-            if ann_pre.id:
+            if _should_skip_removed_node(ann_pre.transaction_type, allow_remove=allow_remove):
+                ref_ann_resolved.append(None)
+            elif ann_pre.id:
                 res_id = _allocate_unique_xml_id(ann_pre.id, used_xml_ids)
                 ref_ann_resolved.append(res_id)
                 ref_scope.ann_id_remap[ann_pre.id] = res_id
@@ -3278,7 +3357,9 @@ def write_odm_xml_stream(
 
         clin_ann_resolved: list[str | None] = []
         for ann_pre in clin_pre.annotations:
-            if ann_pre.id:
+            if _should_skip_removed_node(ann_pre.transaction_type, allow_remove=allow_remove):
+                clin_ann_resolved.append(None)
+            elif ann_pre.id:
                 res_id = _allocate_unique_xml_id(ann_pre.id, used_xml_ids)
                 clin_ann_resolved.append(res_id)
                 clin_scope.ann_id_remap[ann_pre.id] = res_id
@@ -3305,7 +3386,9 @@ def write_odm_xml_stream(
             if ref_item.metadata_version_oid in known_mdv_oids_set
             else primary_mdv_oid
         )
-        _, r_flags, r_igs = _collect_referenced_archive_defs((), (ref_item,))
+        _, r_flags, r_igs = _collect_referenced_archive_defs(
+            (), (ref_item,), allow_remove=allow_remove
+        )
         mdv_flags = extra_flags_by_mdv[target_mdv]
         for cl_k, vals in r_flags.items():
             bkt = mdv_flags.setdefault(cl_k, [])
@@ -3322,7 +3405,9 @@ def write_odm_xml_stream(
             if clin_item.metadata_version_oid in known_mdv_oids_set
             else primary_mdv_oid
         )
-        c_events, c_flags, _ = _collect_referenced_archive_defs((clin_item,), ())
+        c_events, c_flags, _ = _collect_referenced_archive_defs(
+            (clin_item,), (), allow_remove=allow_remove
+        )
         extra_events_by_mdv[target_mdv].update(c_events)
         mdv_flags = extra_flags_by_mdv[target_mdv]
         for cl_k, vals in c_flags.items():
@@ -3388,10 +3473,13 @@ def write_odm_xml_stream(
                     else primary_mdv_oid
                 )
                 for subj in subject_stream:
+                    if _should_skip_removed_node(subj.transaction_type, allow_remove=allow_remove):
+                        continue
                     _scan_subject_into_archive_defs(
                         subj,
                         extra_events_by_mdv[stream_target_mdv],
                         extra_flags_by_mdv[stream_target_mdv],
+                        allow_remove=allow_remove,
                     )
                     subj_elem = _build_subject_data_elem(
                         subj,
@@ -3403,6 +3491,8 @@ def write_odm_xml_stream(
                         mask_phi=mask_phi,
                         registry=registry,
                     )
+                    if subj_elem is None:
+                        continue
                     ET.indent(subj_elem, space=indent, level=2)
                     subj_xml = ET.tostring(subj_elem, encoding="unicode")
                     if f"{{{IMEDNET_NS}}}" in subj_xml or "imednet:" in subj_xml:
@@ -3517,7 +3607,10 @@ def write_odm_xml_stream(
                             _write_chunk(handle, chunk, is_binary)
                 else:
                     for subj in clin.subjects:
-                        _ensure_clin_open()
+                        if _should_skip_removed_node(
+                            subj.transaction_type, allow_remove=allow_remove
+                        ):
+                            continue
                         subj_elem = _build_subject_data_elem(
                             subj,
                             item_meta_by_oid=item_meta_by_oid,
@@ -3528,6 +3621,9 @@ def write_odm_xml_stream(
                             mask_phi=mask_phi,
                             registry=registry,
                         )
+                        if subj_elem is None:
+                            continue
+                        _ensure_clin_open()
                         ET.indent(subj_elem, space=indent, level=2)
                         _write_chunk(
                             handle,
@@ -3583,14 +3679,21 @@ def write_odm_xml_stream(
                         is_binary,
                     )
 
-                if clin.annotations:
-                    _ensure_clin_open()
-                    anns_elem = ET.Element(f"{{{ODM_NS}}}Annotations")
+                active_clin_anns = [
+                    (ann, pre_ann_id)
                     for ann, pre_ann_id in zip(
                         clin.annotations,
                         pool_ann_ids_by_clin[c_idx],
                         strict=True,
-                    ):
+                    )
+                    if not _should_skip_removed_node(
+                        ann.transaction_type, allow_remove=allow_remove
+                    )
+                ]
+                if active_clin_anns:
+                    _ensure_clin_open()
+                    anns_elem = ET.Element(f"{{{ODM_NS}}}Annotations")
+                    for ann, pre_ann_id in active_clin_anns:
                         ann_lookup_id = pre_ann_id if pre_ann_id is not None else ann.id
                         _build_annotation_elem(
                             anns_elem,
