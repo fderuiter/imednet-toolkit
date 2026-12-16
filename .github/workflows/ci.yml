@@ -42,6 +42,30 @@ jobs:
             revert
 
   # ------------------------------------------------------------------
+  # JOB 0b: PR DEPENDENCY REVIEW (Pull requests only)
+  # ------------------------------------------------------------------
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependency Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          license-check: true
+          deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0, LGPL-2.1, LGPL-3.0
+          comment-summary-in-pr: never
+
+  # ------------------------------------------------------------------
   # JOB 1: DETECT CHANGES & PLAN
   # ------------------------------------------------------------------
   plan:
@@ -853,6 +877,7 @@ jobs:
     name: CI Gate
     needs:
       - semantic-pr-title
+      - dependency-review
       - plan
       - fast-checks
       - quality
@@ -906,6 +931,7 @@ jobs:
           require_success fast-checks
           if [ "${EVENT_NAME:-}" = "pull_request" ]; then
             require_success semantic-pr-title
+            require_success dependency-review
           fi
           if [ "${RUN_QUALITY:-false}" = "true" ]; then
             require_success quality
