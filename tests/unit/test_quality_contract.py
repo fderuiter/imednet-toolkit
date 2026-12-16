@@ -298,9 +298,9 @@ def _assert_guardrail_contract(
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
     global_ignores = set(ruff_lint.get("ignore", []))
-    assert global_ignores.isdisjoint({"S106", "PLE0704", "F811"}), (
+    assert global_ignores.isdisjoint({"S101", "S106", "PLE0704", "F811"}), (
         f"Masked bug/security Ruff rules must not be globally ignored: "
-        f"{sorted(global_ignores & {'S106', 'PLE0704', 'F811'})}"
+        f"{sorted(global_ignores & {'S101', 'S106', 'PLE0704', 'F811'})}"
     )
     per_file_ignores = ruff_lint["per-file-ignores"]
     pytest_options = project["tool"]["pytest"]["ini_options"]
@@ -334,6 +334,17 @@ def _assert_guardrail_contract(
             assert "F821" not in ignored_rules, f"F821 must not be ignored for {path_glob}"
         if path_glob.startswith("packages/") and "/src/" in path_glob:
             assert "S307" not in ignored_rules, f"S307 must not be ignored for {path_glob}"
+            assert "S608" not in ignored_rules, (
+                f"File-wide S608 must not be ignored for {path_glob}"
+            )
+        if path_glob.startswith("packages/") and "/tests/" not in path_glob and "*" in path_glob:
+            assert "SLF001" not in ignored_rules, (
+                f"Package-wide SLF001 glob must not be configured: {path_glob}"
+            )
+        if path_glob.startswith("scripts/"):
+            assert "S" not in ignored_rules, (
+                f"Blanket Bandit 'S' ignore must not be configured for {path_glob}"
+            )
 
     locked_uv_prefix = "uv run --locked --all-packages --all-extras "
     locked_uv_docs_prefix = "uv run --locked --all-packages --all-extras --group docs "
@@ -383,7 +394,7 @@ def _assert_guardrail_contract(
     assert "--ignore-vuln" not in lint_scripts["audit"]
     assert (
         lint_scripts["semgrep-check"]
-        == f'uvx --from "semgrep=={semgrep_version}" semgrep scan --config p/security-audit --metrics off --error {{args:packages}}'
+        == f'uvx --from "semgrep=={semgrep_version}" semgrep scan --config p/security-audit --metrics off --error {{args:packages scripts}}'
     )
     assert (
         lint_scripts["vulture-check"]
@@ -399,7 +410,8 @@ def _assert_guardrail_contract(
     assert mypy_cfg.get("strict") is True
     assert mypy_cfg.get("warn_unused_ignores") is not False
     assert mypy_cfg.get("warn_redundant_casts") is not False
-    for pkg_scoped_task in ("semgrep-check", "vulture-check", "pylint-sim", "symilar-check"):
+    assert "{args:packages scripts}" in lint_scripts["semgrep-check"]
+    for pkg_scoped_task in ("vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
     expected_pylint_cmd = (
@@ -1773,7 +1785,7 @@ def _mutate_unisolated_semgrep_check(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
-        "semgrep scan --config p/security-audit --metrics off --error {args:packages}"
+        "semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}"
     )
 
 
@@ -1781,8 +1793,47 @@ def _mutate_semgrep_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
-        "uvx semgrep scan --config p/security-audit --metrics off --error {args:packages}"
+        "uvx semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}"
     )
+
+
+def _mutate_semgrep_excludes_scripts(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    semgrep_version = project["tool"]["imednet"]["quality-pins"]["semgrep"]
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
+        f'uvx --from "semgrep=={semgrep_version}" semgrep scan --config p/security-audit --metrics off --error {{args:packages}}'
+    )
+
+
+def _mutate_global_s101_ignore(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("S101")
+
+
+def _mutate_file_wide_s608_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["per-file-ignores"][
+        "packages/core/src/imednet/integrations/parquet.py"
+    ] = ["S608"]
+
+
+def _mutate_package_wide_slf001_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["per-file-ignores"]["packages/core/**/*.py"] = ["SLF001"]
+
+
+def _mutate_blanket_scripts_s_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["per-file-ignores"]["scripts/**/*.py"] = [
+        "SLF001",
+        "S",
+        "D",
+        "RUF",
+        "RET",
+    ]
 
 
 def _mutate_unpinned_lint_pip_audit(
@@ -2073,6 +2124,11 @@ def _mutate_hatch_test_missing_docs_group(
         _mutate_default_unlocked_dependencies,
         _mutate_unisolated_semgrep_check,
         _mutate_semgrep_version_drift,
+        _mutate_semgrep_excludes_scripts,
+        _mutate_global_s101_ignore,
+        _mutate_file_wide_s608_ignore,
+        _mutate_package_wide_slf001_ignore,
+        _mutate_blanket_scripts_s_ignore,
         _mutate_unpinned_lint_pip_audit,
         _mutate_ci_quality_duplicated_tool_pin,
         _mutate_lint_audit_ignore_vuln,

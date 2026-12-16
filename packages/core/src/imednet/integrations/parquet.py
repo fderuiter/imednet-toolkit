@@ -1521,7 +1521,7 @@ def hive_parquet_query(base_dir: str) -> str:
         clean_base_dir = "/"
     escaped_base_dir = clean_base_dir.replace("'", "''")
     return (
-        f"SELECT * FROM read_parquet('{escaped_base_dir}/**/*.parquet', "
+        f"SELECT * FROM read_parquet('{escaped_base_dir}/**/*.parquet', "  # noqa: S608  # Validated and single-quote escaped path for DuckDB read_parquet
         "hive_partitioning = true, union_by_name = true)"
     )
 

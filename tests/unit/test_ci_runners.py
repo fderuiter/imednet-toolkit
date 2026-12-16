@@ -35,6 +35,7 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         f"pip-audit=={pins['pip-audit']}",
     ]
     assert f"semgrep=={pins['semgrep']}" in cmd_map["semgrep"]
+    assert cmd_map["semgrep"][-2:] == ["packages", "scripts"]
     assert cmd_map["zizmor"] == [
         "uvx",
         "--from",

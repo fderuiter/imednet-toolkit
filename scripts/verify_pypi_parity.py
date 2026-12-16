@@ -115,12 +115,16 @@ def _fetch_pypi_release_json(
         f"{urllib.parse.quote(package_name, safe='')}/"
         f"{urllib.parse.quote(version, safe='')}/json"
     )
-    req = urllib.request.Request(
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"PyPI release URL must be an http(s) URL, got: {url!r}")
+    req = urllib.request.Request(  # noqa: S310  # Scheme validated as http(s) above
         url,
         headers={"Accept": "application/json", "User-Agent": USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected  # Scheme validated as http(s) above
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310  # Scheme validated as http(s) above
             payload = json.loads(resp.read().decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError(f"Unexpected non-object JSON payload from {url}")

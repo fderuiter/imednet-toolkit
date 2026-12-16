@@ -87,6 +87,7 @@ def build_commands(
                     "off",
                     "--error",
                     "packages",
+                    "scripts",
                 ],
             ),
             (

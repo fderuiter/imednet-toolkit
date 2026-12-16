@@ -212,7 +212,7 @@ def _get_workspace_deprecated_attributes() -> dict[str, tuple[str, str]]:
     for mod_name, cls_name in _WORKSPACE_INSPECT_CLASSES:
         try:
             mod = importlib.import_module(mod_name)
-        except Exception:
+        except Exception:  # noqa: S112  # Optional workspace packages may be absent in isolated environments
             continue
         cls = inspect.getattr_static(mod, cls_name, None)
         if not isinstance(cls, type):
@@ -2729,6 +2729,7 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
         stdout_buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(stdout_buf):
+                # nosemgrep: python.lang.security.audit.exec-detected.exec-detected  # Executes AST-validated repo showcase snippets in isolated simulation namespace
                 exec(compile(tree, filename=snippet_label, mode="exec"), namespace)  # noqa: S102
         except Exception as exc:
             errors.append(

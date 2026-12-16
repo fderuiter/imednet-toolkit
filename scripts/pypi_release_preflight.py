@@ -28,12 +28,16 @@ def _normalize_dist_name(name: str) -> str:
 
 def _query_http_status(url: str, *, timeout: float = 30.0) -> int:
     """Return the HTTP status code for a PyPI JSON metadata endpoint."""
-    req = urllib.request.Request(
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"PyPI metadata URL must be an http(s) URL, got: {url!r}")
+    req = urllib.request.Request(  # noqa: S310  # Scheme validated as http(s) above
         url,
         headers={"Accept": "application/json", "User-Agent": USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected  # Scheme validated as http(s) above
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310  # Scheme validated as http(s) above
             return int(resp.status)
     except urllib.error.HTTPError as exc:
         return int(exc.code)

@@ -244,7 +244,7 @@ class _DuckDBCentralizerBase:
                         data_revision ASC NULLS LAST,
                         date_created ASC NULLS LAST,
                         record_revision_id ASC NULLS LAST
-                    """
+                    """  # noqa: S608  # Static SQL identity expression; study_key bound via ?
                 query_params: list[Any] = [sk]
             else:
                 merged_query = f"""
@@ -296,7 +296,7 @@ class _DuckDBCentralizerBase:
                         b.data_revision ASC NULLS LAST,
                         b.date_created ASC NULLS LAST,
                         b.record_revision_id ASC NULLS LAST
-                    """
+                    """  # noqa: S608  # Internal quoted temp view and static SQL expression; study_key bound via ?
                 query_params = [sk, sk]
             merged_rows = self._connection.execute(merged_query, query_params).fetchall()  # nosem
             if not merged_rows:
@@ -411,7 +411,7 @@ class _DuckDBCentralizerBase:
                                     staged.record_revision_id AS BIGINT
                                 )
                           )
-                        """
+                        """  # noqa: S608  # Internal quoted temp staging view identifier
                     overlap_row = self._connection.execute(overlap_query).fetchone()  # nosem
                     existing_overlap_count = int(overlap_row[0]) if overlap_row is not None else 0
 
@@ -427,7 +427,7 @@ class _DuckDBCentralizerBase:
                                     staged.record_revision_id AS BIGINT
                                 )
                           )
-                        """
+                        """  # noqa: S608  # Internal quoted temp staging view identifier
                     self._connection.execute(delete_query)  # nosem
 
                 insert_query = f"""
@@ -469,7 +469,7 @@ class _DuckDBCentralizerBase:
                         CAST(CAST(date_created AS VARCHAR) AS TIMESTAMP),
                         CAST(CAST(last_updated AS VARCHAR) AS TIMESTAMP)
                     FROM "{view_name}"
-                    """
+                    """  # noqa: S608  # Internal quoted temp staging view identifier
                 self._connection.execute(insert_query)  # nosem
                 if validate_chain:
                     validate_record_revision_chain(
@@ -522,7 +522,8 @@ class _DuckDBCentralizerBase:
             }
         )
         return "\n            UNION ALL\n            ".join(
-            f'SELECT * FROM "{prefix}{key}"' for key in built_study_keys
+            f'SELECT * FROM "{prefix}{key}"'  # noqa: S608  # Internal prefix and regex-validated study key identifier
+            for key in built_study_keys
         )
 
     def _build_silver_view_sync(self, study_key: str, *, include_deleted: bool = False) -> None:
@@ -585,7 +586,7 @@ class _DuckDBCentralizerBase:
                         record_revision_id DESC NULLS LAST
                 ) = 1
             ) AS latest_revisions{deleted_clause}
-            """
+            """  # noqa: S608  # Regex-validated study key, static SQL fragment, and escaped literal
         self._connection.execute(per_study_query)  # nosem
         current_union_sql = self._build_combined_silver_union_sql(
             "silver_current_state_", study_key
@@ -681,7 +682,7 @@ class _DuckDBCentralizerBase:
                         record_revision_id ASC NULLS FIRST
                 )
             ) AS history_projection
-            """
+            """  # noqa: S608  # Regex-validated study key, static SQL fragment, and escaped literal
         self._connection.execute(per_study_history_query)  # nosem
         history_union_sql = self._build_combined_silver_union_sql(
             "silver_records_history_", study_key

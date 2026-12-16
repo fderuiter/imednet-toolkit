@@ -26,7 +26,7 @@ def get_code_symbols(search_dirs):
                                             symbols.add(f"{node.name}.{child.name}")
                                 elif isinstance(node, ast.FunctionDef):
                                     symbols.add(node.name)
-                        except Exception:
+                        except (SyntaxError, ValueError, UnicodeDecodeError):
                             pass
     return symbols
 

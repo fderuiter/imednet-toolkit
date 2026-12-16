@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -276,8 +277,12 @@ def _fetch_upstream_with_retry(
     if cached is not None:
         return cached
 
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Upstream URL must be an http(s) URL, got: {url!r}")
+
     for attempt in range(max_attempts):
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310  # Scheme validated as http(s) above
             url,
             headers={
                 "User-Agent": "imednet-toolkit-pyodide-verify/1.2",
@@ -285,7 +290,8 @@ def _fetch_upstream_with_retry(
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected  # Scheme validated as http(s) above
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310  # Scheme validated as http(s) above
                 status = int(getattr(resp, "status", 200))
                 content_type = resp.headers.get("Content-Type") or "application/octet-stream"
                 body = resp.read()
