@@ -808,3 +808,72 @@ async def test_global_palette_in_memory_study_and_site_selection() -> None:
         await pilot.press("enter")
         await _settle(pilot)
         assert dashboard.selected_study_key == "STUDY-B"
+
+
+@pytest.mark.asyncio
+async def test_command_palette_blocked_over_help_modal_and_restored_after_escape() -> None:
+    """`ctrl+p` is blocked while HelpModalScreen is active and resumes working after Escape."""
+    sdk = _build_basic_sdk()
+    app = ImednetTuiApp(sdk, study_key="STUDY-A")
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpModalScreen)
+        help_modal = app.screen
+        assert app.check_action("command_palette", ()) is False
+
+        # Pressing ctrl+p or calling palette actions directly must not stack over HelpModalScreen
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert app.screen is help_modal
+
+        app.action_command_palette()
+        app.action_open_scoped_search()
+        await pilot.pause()
+        assert app.screen is help_modal
+
+        # Dismissing HelpModalScreen with Escape restores ctrl+p command palette behavior
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, DashboardScreen)
+        assert app.check_action("command_palette", ()) is True
+
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert isinstance(app.screen, ImednetCommandPalette)
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_placeholder_uses_plural_labels_for_all_five_panes() -> None:
+    """Scoped `/` search displays grammatically correct plural placeholders on all five panes."""
+    sdk = _build_basic_sdk()
+    app = ImednetTuiApp(sdk, study_key="STUDY-A", batch_ids=["BATCH-001"])
+
+    expected_by_pane: tuple[tuple[str, str], ...] = (
+        ("1", "studies"),
+        ("2", "sites"),
+        ("3", "subjects"),
+        ("4", "jobs"),
+        ("5", "logs"),
+    )
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+        for pane_key, plural_label in expected_by_pane:
+            await pilot.press(pane_key)
+            await pilot.pause()
+            await pilot.press("slash")
+            await pilot.pause()
+            assert isinstance(app.screen, ImednetCommandPalette)
+            cmd_input = app.screen.query_one(CommandInput)
+            assert (
+                cmd_input.placeholder
+                == f"Search {plural_label} (or prefix study:/site:/subject:/job:/log:)..."
+            )
+            await pilot.press("escape")
+            await pilot.pause()
+            assert isinstance(app.screen, DashboardScreen)
