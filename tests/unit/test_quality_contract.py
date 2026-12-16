@@ -69,13 +69,30 @@ EXPECTED_RUFF_SELECT = {
     "S",
     "B",
     "C4",
+    "C901",
     "SIM",
     "UP",
     "PT",
     "RET",
     "RUF",
 }
-EXPECTED_TEST_IGNORES = ["SLF001", "S", "D", "PT", "SIM", "RUF", "B", "RET", "UP", "C"]
+EXPECTED_TEST_IGNORES = [
+    "SLF001",
+    "S",
+    "D",
+    "PT",
+    "SIM",
+    "RUF",
+    "B",
+    "RET",
+    "UP",
+    "C",
+    "E501",
+    "PLR0911",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+]
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "ci.yml": {
         "semantic-pr-title": 5,
@@ -302,6 +319,23 @@ def _assert_guardrail_contract(
         f"Masked bug/security Ruff rules must not be globally ignored: "
         f"{sorted(global_ignores & {'S101', 'S106', 'PLE0704', 'F811'})}"
     )
+    forbidden_complexity_and_dead = {
+        "C901",
+        "PLR0911",
+        "PLR0912",
+        "PLR0913",
+        "PLR0915",
+        "PLR0917",
+        "E501",
+        "E701",
+        "E713",
+        "F405",
+        "ANN",
+    }
+    assert global_ignores.isdisjoint(forbidden_complexity_and_dead), (
+        f"Complexity, line-length, and dead Ruff rules must not be globally ignored: "
+        f"{sorted(global_ignores & forbidden_complexity_and_dead)}"
+    )
     per_file_ignores = ruff_lint["per-file-ignores"]
     pytest_options = project["tool"]["pytest"]["ini_options"]
     testpaths = pytest_options["testpaths"]
@@ -340,6 +374,18 @@ def _assert_guardrail_contract(
         if path_glob.startswith("packages/") and "/tests/" not in path_glob and "*" in path_glob:
             assert "SLF001" not in ignored_rules, (
                 f"Package-wide SLF001 glob must not be configured: {path_glob}"
+            )
+            ratcheted_overlap = set(ignored_rules) & {
+                "C901",
+                "E501",
+                "PLR0911",
+                "PLR0912",
+                "PLR0913",
+                "PLR0915",
+            }
+            assert not ratcheted_overlap, (
+                f"Package-wide complexity/line-length glob must not be configured: "
+                f"{path_glob} ({sorted(ratcheted_overlap)})"
             )
         if path_glob.startswith("scripts/"):
             assert "S" not in ignored_rules, (
@@ -1810,6 +1856,28 @@ def _mutate_global_s101_ignore(project: dict, hooks: dict, typos_cfg: dict, pipe
     project["tool"]["ruff"]["lint"]["ignore"].append("S101")
 
 
+def _mutate_global_complexity_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("PLR0911")
+
+
+def _mutate_global_e501_ignore(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("E501")
+
+
+def _mutate_global_dead_ruff_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["ignore"].append("PLR0917")
+
+
+def _mutate_package_wide_complexity_ignore(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["ruff"]["lint"]["per-file-ignores"]["packages/core/**/*.py"] = ["C901"]
+
+
 def _mutate_file_wide_s608_ignore(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -2126,8 +2194,12 @@ def _mutate_hatch_test_missing_docs_group(
         _mutate_semgrep_version_drift,
         _mutate_semgrep_excludes_scripts,
         _mutate_global_s101_ignore,
+        _mutate_global_complexity_ignore,
+        _mutate_global_e501_ignore,
+        _mutate_global_dead_ruff_ignore,
         _mutate_file_wide_s608_ignore,
         _mutate_package_wide_slf001_ignore,
+        _mutate_package_wide_complexity_ignore,
         _mutate_blanket_scripts_s_ignore,
         _mutate_unpinned_lint_pip_audit,
         _mutate_ci_quality_duplicated_tool_pin,
