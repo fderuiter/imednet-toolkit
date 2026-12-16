@@ -131,18 +131,33 @@ __all__ = [
 ]
 
 
+def _resolve_lazy_attr(
+    name: str,
+    lazy_attrs: dict[str, tuple[str, str]],
+    package: str,
+    namespace: dict[str, Any],
+) -> Any:
+    """Resolve and cache a PEP 562 lazy attribute, preferring unpatched module exports."""
+    import importlib
+
+    mod_name, attr_name = lazy_attrs[name]
+    mod = importlib.import_module(mod_name, package)  # nosem
+    unpatched = getattr(mod, "_UNPATCHED_EXPORTS", None)
+    val = (
+        unpatched[attr_name]
+        if isinstance(unpatched, dict) and attr_name in unpatched
+        else getattr(mod, attr_name)
+    )
+    namespace[name] = val
+    return val
+
+
 if not TYPE_CHECKING:
 
     def __getattr__(name: str) -> Any:
         """Lazily load heavy CLI utility helpers so startup avoids importing SDK/curses/pandas."""
         if name in _LAZY_ATTRS:
-            import importlib
-
-            mod_name, attr_name = _LAZY_ATTRS[name]
-            mod = importlib.import_module(mod_name, __name__)  # nosem
-            val = getattr(mod, attr_name)
-            globals()[name] = val
-            return val
+            return _resolve_lazy_attr(name, _LAZY_ATTRS, __name__, globals())
         if name == "grid":
             import importlib
             import sys
