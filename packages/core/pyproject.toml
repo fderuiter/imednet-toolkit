@@ -48,13 +48,13 @@ cli = [
     "pygments>=2.19.2,<3.0.0"
 ]
 crypto = ["cryptography>=44.0.0"]
-duckdb = ["duckdb>=1.1.0,<2.0.0"]
+duckdb = ["duckdb>=1.1.0,<3.0.0"]
 export = [
     "pandas>=2.2.3,<3.0.0",
     "sqlalchemy>=2.0,<3.0",
     "pyarrow>=14.0.1",
     "openpyxl>=3.1,<4.0",
-    "duckdb>=1.1.0,<2.0.0",
+    "duckdb>=1.1.0,<3.0.0",
     "imednet-workflows"
 ]
 keyring = ["keyring>=25.0.0"]
