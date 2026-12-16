@@ -169,19 +169,20 @@ addopts = "--junitxml=reports/junit.xml -ra --ignore=tests/live"
 asyncio_mode = "auto"
 log_cli = true
 log_cli_level = "INFO"
-testpaths = ["tests", "packages/plugins-sinks/tests", "packages/plugins-tui/tests"]
+pythonpath = ["."]
+strict_markers = true
+strict_config = true
+testpaths = [
+    "tests",
+    "packages/plugins-sinks/tests",
+    "packages/plugins-tui/tests",
+    "packages/providers-airflow/tests",
+]
 markers = [
     "unit: marks unit tests",
     "live: marks tests as requiring a live external connection (deselect with '-m \"not live\"')",
     "fuzzing: marks fuzzing tests",
     "performance: marks performance tests",
-]
-filterwarnings = [
-    "ignore::ResourceWarning",
-    "ignore:Exception ignored in",
-    "ignore::pytest.PytestUnraisableExceptionWarning",
-    "ignore::pytest.PytestUnknownMarkWarning",
-    "ignore::pytest.PytestDeprecationWarning",
 ]
 
 [tool.coverage.paths]
@@ -223,9 +224,9 @@ detached = true
 
 [tool.hatch.envs.default.scripts]
 verify-static = "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py --with-pre-commit"
-verify-tests = "uv run --locked --all-packages --all-extras python scripts/run_package_tests.py --all"
+verify-tests = "uv run --locked --all-packages --all-extras --group docs python scripts/run_package_tests.py --all"
 verify = ["verify-static", "verify-tests"]
-test = "uv run --locked --all-packages --all-extras pytest --ignore=tests/live/ {args}"
+test = "uv run --locked --all-packages --all-extras --group docs pytest --ignore=tests/live/ {args}"
 docs = "uv run --locked --group docs python scripts/build_docs.py"
 build-docs = "uv run --locked --group docs python scripts/build_docs.py"
 audit-dependencies = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py {args}"
