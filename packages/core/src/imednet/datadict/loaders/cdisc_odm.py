@@ -250,6 +250,38 @@ NON_METADATA_ODM_CONTAINERS = {
     "association",
 }
 
+TYPED_ITEM_DATA_TAGS: frozenset[str] = frozenset(
+    {
+        "ItemDataAny",
+        "ItemDataBoolean",
+        "ItemDataInteger",
+        "ItemDataFloat",
+        "ItemDataDouble",
+        "ItemDataString",
+        "ItemDataDate",
+        "ItemDataTime",
+        "ItemDataDatetime",
+        "ItemDataPartialDate",
+        "ItemDataPartialTime",
+        "ItemDataPartialDatetime",
+        "ItemDataDurationDatetime",
+        "ItemDataIntervalDatetime",
+        "ItemDataIncompleteDatetime",
+        "ItemDataIncompleteDate",
+        "ItemDataIncompleteTime",
+        "ItemDataHexBinary",
+        "ItemDataBase64Binary",
+        "ItemDataHexFloat",
+        "ItemDataBase64Float",
+        "ItemDataURI",
+    }
+)
+_TYPED_ITEM_DATA_TAGS_LOWER: frozenset[str] = frozenset(tag.lower() for tag in TYPED_ITEM_DATA_TAGS)
+_ITEM_DATA_TAGS_LOWER: frozenset[str] = frozenset({"itemdata"}) | _TYPED_ITEM_DATA_TAGS_LOWER
+_ITEM_GROUP_DATA_ALLOWED_CHILDREN: frozenset[str] = (
+    frozenset({"auditrecord", "signature", "annotation"}) | _ITEM_DATA_TAGS_LOWER
+)
+
 NON_METADATA_ODM_DESCENDANTS = {
     "subjectdata",
     "studyeventdata",
@@ -265,7 +297,7 @@ NON_METADATA_ODM_DESCENDANTS = {
     "user",
     "location",
     "signaturedef",
-}
+} | _TYPED_ITEM_DATA_TAGS_LOWER
 
 KNOWN_STUDY_CHILD_TAGS = {
     "globalvariables",
@@ -2260,6 +2292,33 @@ def _parse_signature_elem(
     )
 
 
+def _extract_typed_item_data_value(
+    elem: ET.Element,
+    *,
+    tag_name: str,
+    item_oid: str,
+    is_null_attr: str,
+    record_warning: Any,
+) -> tuple[str | None, bool]:
+    """Extract (raw_val, is_null) from a CDISC ODM 1.3.2 typed ``<ItemData*>`` element."""
+    text_val = elem.text
+    has_non_whitespace_text = text_val is not None and text_val.strip() != ""
+    if is_null_attr == "yes":
+        if has_non_whitespace_text:
+            record_warning(
+                f"{tag_name} for '{item_oid or 'UNKNOWN'}' cannot specify both "
+                "value text and IsNull='Yes'."
+            )
+        return None, True
+    if is_null_attr == "no":
+        if text_val is None or (len(elem) > 0 and not has_non_whitespace_text):
+            return "", False
+        return text_val, False
+    if text_val is None or text_val == "" or (len(elem) > 0 and not has_non_whitespace_text):
+        return None, True
+    return text_val, False
+
+
 def _parse_item_data_elem(
     elem: ET.Element,
     *,
@@ -2274,24 +2333,36 @@ def _parse_item_data_elem(
     known_ann_xml_ids: set[str],
     record_warning: Any,
 ) -> OdmItemData:
+    tag_name = _local_tag(elem)
+    is_typed = tag_name.lower() in _TYPED_ITEM_DATA_TAGS_LOWER
+
     for child in elem:
         ctag = _local_tag(child)
         if ctag.lower() not in {"auditrecord", "signature", "measurementunitref", "annotation"}:
-            record_warning(f"Unknown child element '<{ctag}>' inside <ItemData>.")
+            record_warning(f"Unknown child element '<{ctag}>' inside <{tag_name}>.")
 
     item_oid = (_get_attr(elem, "ItemOID") or "").strip()
     if not item_oid:
-        record_warning("<ItemData> is missing required ItemOID attribute.")
+        record_warning(f"<{tag_name}> is missing required ItemOID attribute.")
     elif item_oid not in known_item_oids:
-        record_warning(f"ItemData ItemOID '{item_oid}' was not found in MetaDataVersion.")
+        record_warning(f"{tag_name} ItemOID '{item_oid}' was not found in MetaDataVersion.")
 
-    raw_val = _get_attr(elem, "Value")
     is_null_attr = (_get_attr(elem, "IsNull") or "").strip().lower()
-    if raw_val is not None and is_null_attr == "yes":
-        record_warning(
-            f"ItemData for '{item_oid or 'UNKNOWN'}' cannot specify both Value and IsNull='Yes'."
+    if is_typed:
+        raw_val, is_null = _extract_typed_item_data_value(
+            elem,
+            tag_name=tag_name,
+            item_oid=item_oid,
+            is_null_attr=is_null_attr,
+            record_warning=record_warning,
         )
-    is_null = is_null_attr == "yes" or (raw_val is None and is_null_attr != "no")
+    else:
+        raw_val = _get_attr(elem, "Value")
+        if raw_val is not None and is_null_attr == "yes":
+            record_warning(
+                f"ItemData for '{item_oid or 'UNKNOWN'}' cannot specify both Value and IsNull='Yes'."
+            )
+        is_null = is_null_attr == "yes" or (raw_val is None and is_null_attr != "no")
 
     ar_elem = _find_first_child(elem, "AuditRecord")
     ar_obj = _parse_audit_record_elem(ar_elem, record_warning) if ar_elem is not None else None
@@ -2320,8 +2391,12 @@ def _parse_item_data_elem(
     mu_oid = (
         (_get_attr(mu_elem, "MeasurementUnitOID") or "").strip() if mu_elem is not None else None
     )
+    if not mu_oid and is_typed:
+        mu_oid = (_get_attr(elem, "MeasurementUnitOID") or "").strip() or None
     if mu_oid and mu_oid not in known_mu_oids:
-        record_warning(f"ItemData MeasurementUnitOID '{mu_oid}' was not found in BasicDefinitions.")
+        record_warning(
+            f"{tag_name} MeasurementUnitOID '{mu_oid}' was not found in BasicDefinitions."
+        )
 
     ar_id_ref = (_get_attr(elem, "AuditRecordID") or "").strip() or None
     if ar_id_ref and ar_id_ref not in known_audit_xml_ids:
@@ -2370,7 +2445,7 @@ def _parse_item_group_data_elem(
 ) -> OdmItemGroupData:
     for child in elem:
         ctag = _local_tag(child)
-        if ctag.lower() not in {"auditrecord", "signature", "annotation", "itemdata"}:
+        if ctag.lower() not in _ITEM_GROUP_DATA_ALLOWED_CHILDREN:
             record_warning(f"Unknown child element '<{ctag}>' inside <ItemGroupData>.")
 
     ig_oid = (_get_attr(elem, "ItemGroupOID") or "").strip()
@@ -2425,7 +2500,8 @@ def _parse_item_group_data_elem(
             known_ann_xml_ids=known_ann_xml_ids,
             record_warning=record_warning,
         )
-        for it_el in _find_children(elem, "ItemData")
+        for it_el in elem
+        if _local_tag(it_el).lower() in _ITEM_DATA_TAGS_LOWER
     )
 
     return OdmItemGroupData(
