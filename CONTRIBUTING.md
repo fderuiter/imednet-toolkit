@@ -300,8 +300,10 @@ Configuration requirements:
   ```bash
   bash scripts/wizards/setup-ci-live-testing.sh
   ```
-- Configure branch protection on `main` to require pull request reviews and required status checks,
-  including `Semantic PR Title`.
+- Configure branch protection (ruleset `Protect main`) on `main` to require pull request reviews
+  and the canonical required status checks declared in `.github/required-status-checks.json`:
+  `CI Gate` and `Semantic PR Title`. Run `python3 scripts/verify_branch_protection.py` to verify
+  that live branch protection on `main` has not drifted from the canonical check list.
 
 ## Conventions
 - DRY + SOLID. Line length 100.

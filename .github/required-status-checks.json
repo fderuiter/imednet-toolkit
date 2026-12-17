@@ -1,0 +1,17 @@
+{
+  "branch": "main",
+  "ruleset_id": 5921443,
+  "ruleset_name": "Protect main",
+  "required_status_checks": [
+    {
+      "context": "CI Gate",
+      "workflow": ".github/workflows/ci.yml",
+      "job_id": "ci-gate"
+    },
+    {
+      "context": "Semantic PR Title",
+      "workflow": ".github/workflows/semantic-pr-title.yml",
+      "job_id": "semantic-pr-title"
+    }
+  ]
+}
