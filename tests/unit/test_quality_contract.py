@@ -3933,6 +3933,7 @@ DEPENDABOT_MAX_OPEN_PRS: dict[str, int] = {
     "github-actions": 2,
     "docker-compose": 2,
 }
+DEPENDABOT_UV_IGNORED_TOOLS: frozenset[str] = frozenset({"ruff", "typos"})
 DEPENDABOT_VALID_DAYS: frozenset[str] = frozenset(
     {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
 )
@@ -4031,6 +4032,33 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
         ), f"{ecosystem!r} cooldown.default-days must be a positive integer, got {default_days!r}"
 
         _validate_dependabot_groups(ecosystem, entry.get("groups"))
+        if ecosystem == "uv":
+            _validate_dependabot_uv_ignores(entry.get("ignore"))
+
+
+def _validate_dependabot_uv_ignores(ignores: object) -> None:
+    """Validate that the uv Dependabot entry ignores pre-commit-pinned lint tools."""
+    assert isinstance(ignores, list) and ignores, (
+        "'uv' entry must define a non-empty ignore list for pre-commit-pinned tools"
+    )
+    ignored_tools: set[str] = set()
+    for rule in ignores:
+        assert isinstance(rule, dict), "'uv' ignore rules must be mappings"
+        dep_name = rule.get("dependency-name")
+        assert isinstance(dep_name, str) and dep_name.strip(), (
+            f"'uv' ignore rule must define a non-empty dependency-name, got {dep_name!r}"
+        )
+        if dep_name in DEPENDABOT_UV_IGNORED_TOOLS:
+            assert "versions" not in rule and "update-types" not in rule, (
+                f"'uv' ignore rule for {dep_name!r} must ignore all updates without "
+                "restricting versions or update-types"
+            )
+            ignored_tools.add(dep_name)
+
+    missing = sorted(DEPENDABOT_UV_IGNORED_TOOLS - ignored_tools)
+    assert not missing, (
+        f"'uv' entry must ignore pre-commit-pinned tools {missing!r} to prevent pin drift"
+    )
 
 
 def test_dependabot_hardening_contract() -> None:
@@ -4123,6 +4151,40 @@ def test_dependabot_hardening_contract() -> None:
     ]
     with pytest.raises(AssertionError, match="major"):
         _validate_dependabot_hardening_contract(includes_major)
+
+    # Negative check: removing ignore block from uv entry fails
+    missing_uv_ignore = copy.deepcopy(config)
+    missing_uv_ignore["updates"][0].pop("ignore")
+    with pytest.raises(AssertionError, match="ignore"):
+        _validate_dependabot_hardening_contract(missing_uv_ignore)
+
+    # Negative check: removing ruff from uv ignore list fails
+    missing_ruff_ignore = copy.deepcopy(config)
+    missing_ruff_ignore["updates"][0]["ignore"] = [
+        rule
+        for rule in missing_ruff_ignore["updates"][0]["ignore"]
+        if rule.get("dependency-name") != "ruff"
+    ]
+    with pytest.raises(AssertionError, match="ruff"):
+        _validate_dependabot_hardening_contract(missing_ruff_ignore)
+
+    # Negative check: removing typos from uv ignore list fails
+    missing_typos_ignore = copy.deepcopy(config)
+    missing_typos_ignore["updates"][0]["ignore"] = [
+        rule
+        for rule in missing_typos_ignore["updates"][0]["ignore"]
+        if rule.get("dependency-name") != "typos"
+    ]
+    with pytest.raises(AssertionError, match="typos"):
+        _validate_dependabot_hardening_contract(missing_typos_ignore)
+
+    # Negative check: narrowing an ignored tool rule to specific update-types fails
+    narrowed_ruff_ignore = copy.deepcopy(config)
+    for rule in narrowed_ruff_ignore["updates"][0]["ignore"]:
+        if rule.get("dependency-name") == "ruff":
+            rule["update-types"] = ["version-update:semver-patch"]
+    with pytest.raises(AssertionError, match="ruff"):
+        _validate_dependabot_hardening_contract(narrowed_ruff_ignore)
 
 
 COMPOSE_PINNED_IMAGE_RE = re.compile(r"^[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}$")
