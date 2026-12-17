@@ -424,6 +424,9 @@ jobs:
           mkdir -p dist
           shopt -s nullglob
           artifact_dirs=(release-artifacts/dist-*)
+          if (( ${#artifact_dirs[@]} == 0 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+            artifact_dirs=(release-artifacts)
+          fi
           if (( ${#artifact_dirs[@]} == 0 )); then
             echo "No built release artifacts found under release-artifacts/" >&2
             exit 1
@@ -548,6 +551,9 @@ jobs:
           mkdir -p dist
           shopt -s nullglob
           artifact_dirs=(release-artifacts/dist-*)
+          if (( ${#artifact_dirs[@]} == 0 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+            artifact_dirs=(release-artifacts)
+          fi
           if (( ${#artifact_dirs[@]} == 0 )); then
             echo "No built release artifacts found under release-artifacts/" >&2
             exit 1
@@ -612,6 +618,9 @@ jobs:
           mkdir -p dist
           shopt -s nullglob
           artifact_dirs=(release-artifacts/dist-*)
+          if (( ${#artifact_dirs[@]} == 0 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+            artifact_dirs=(release-artifacts)
+          fi
           if (( ${#artifact_dirs[@]} == 0 )); then
             echo "No built release artifacts found under release-artifacts/" >&2
             exit 1
@@ -684,8 +693,12 @@ jobs:
           for pkg in "${RELEASE_PACKAGES[@]}"; do
             dir="release-artifacts/dist-$pkg"
             if [[ ! -d "$dir" ]]; then
-              echo "Missing artifact directory for planned package '$pkg': $dir" >&2
-              exit 1
+              if (( ${#RELEASE_PACKAGES[@]} == 1 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+                dir="release-artifacts"
+              else
+                echo "Missing artifact directory for planned package '$pkg': $dir" >&2
+                exit 1
+              fi
             fi
             (cd "$dir" && sha256sum --check --strict SHA256SUMS)
             cp "$dir"/*.whl "$dir"/*.tar.gz dist/
@@ -1031,24 +1044,47 @@ jobs:
             echo "No release packages resolved from plan output." >&2
             exit 1
           fi
+          resolve_checksum_dir() {
+            local pkg="$1"
+            local pkg_name="$2"
+            local pkg_version="$3"
+            if [[ -d "checksums/checksums-$pkg" ]]; then
+              printf '%s\n' "checksums/checksums-$pkg"
+              return 0
+            fi
+            if [[ -s "checksums/SHA256SUMS" ]]; then
+              if (( ${#RELEASE_PACKAGES[@]} == 1 )) || [[ -f "checksums/${pkg_name}-${pkg_version}.cdx.json" ]]; then
+                printf '%s\n' "checksums"
+                return 0
+              fi
+            fi
+            return 1
+          }
+          declare -A PKG_NAME=()
+          declare -A PKG_VERSION=()
           for pkg in "${RELEASE_PACKAGES[@]}"; do
             if [[ ! "$pkg" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ || ! -f "packages/$pkg/pyproject.toml" ]]; then
               echo "Unexpected release package: $pkg" >&2
               exit 1
             fi
-                        sum_file="checksums/checksums-$pkg/SHA256SUMS"
-            if [[ ! -s "$sum_file" ]]; then
-              echo "Skipping $pkg: no checksum artifact was uploaded (already published or publish failed)."
-              continue
-            fi
-            release_tag=$(python3 - "$pkg" <<'PY'
+            pkg_meta=$(python3 - "$pkg" <<'PY'
           import sys, tomllib
           from pathlib import Path
           pkg = sys.argv[1]
           data = tomllib.loads(Path("packages", pkg, "pyproject.toml").read_text(encoding="utf-8"))
-          print(f"{data['project']['name']}-v{data['project']['version']}")
+          print(f"{data['project']['name']}\t{data['project']['version']}")
           PY
             )
+            IFS=$'\t' read -r pkg_name pkg_version <<< "$pkg_meta"
+            PKG_NAME["$pkg"]="$pkg_name"
+            PKG_VERSION["$pkg"]="$pkg_version"
+            csum_dir=$(resolve_checksum_dir "$pkg" "$pkg_name" "$pkg_version" || true)
+            sum_file="${csum_dir:+$csum_dir/SHA256SUMS}"
+            if [[ -z "$csum_dir" || ! -s "$sum_file" ]]; then
+              echo "Skipping $pkg: no checksum artifact was uploaded (already published or publish failed)."
+              continue
+            fi
+            release_tag="${pkg_name}-v${pkg_version}"
             if ! release_json=$(gh release view "$release_tag" --json assets --repo "$GITHUB_REPOSITORY"); then
               echo "Expected GitHub Release $release_tag to exist." >&2
               exit 1
@@ -1061,7 +1097,7 @@ jobs:
               echo "Attached SHA256SUMS to GitHub Release $release_tag"
             fi
             shopt -s nullglob
-            sbom_files=("checksums/checksums-$pkg/"*.cdx.json)
+            sbom_files=("$csum_dir/"*.cdx.json)
             if (( ${#sbom_files[@]} > 1 )); then
               echo "Expected at most one CycloneDX SBOM for $pkg, found ${#sbom_files[@]}." >&2
               exit 1
@@ -1088,8 +1124,9 @@ jobs:
                 combined="$RUNNER_TEMP/SHA256SUMS"
                 : > "$combined"
                 for pkg in "${RELEASE_PACKAGES[@]}"; do
-                  sum_file="checksums/checksums-$pkg/SHA256SUMS"
-                  if [[ -s "$sum_file" ]]; then
+                  csum_dir=$(resolve_checksum_dir "$pkg" "${PKG_NAME[$pkg]}" "${PKG_VERSION[$pkg]}" || true)
+                  sum_file="${csum_dir:+$csum_dir/SHA256SUMS}"
+                  if [[ -n "$csum_dir" && -s "$sum_file" ]]; then
                     cat "$sum_file" >> "$combined"
                   fi
                 done
@@ -1102,7 +1139,11 @@ jobs:
               fi
               shopt -s nullglob
               for pkg in "${RELEASE_PACKAGES[@]}"; do
-                pkg_sboms=("checksums/checksums-$pkg/"*.cdx.json)
+                csum_dir=$(resolve_checksum_dir "$pkg" "${PKG_NAME[$pkg]}" "${PKG_VERSION[$pkg]}" || true)
+                if [[ -z "$csum_dir" ]]; then
+                  continue
+                fi
+                pkg_sboms=("$csum_dir/"*.cdx.json)
                 if (( ${#pkg_sboms[@]} == 1 )) && [[ -s "${pkg_sboms[0]}" ]]; then
                   sbom_file="${pkg_sboms[0]}"
                   sbom_name=$(basename "$sbom_file")
