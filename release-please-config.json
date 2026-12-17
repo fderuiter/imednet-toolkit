@@ -16,23 +16,51 @@
     "packages/providers-airflow": {
       "release-type": "python",
       "package-name": "apache-airflow-providers-imednet",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name=='apache-airflow-providers-imednet' || @.name.value=='apache-airflow-providers-imednet')].version"
+        }
+      ]
     },
     "packages/plugins-workflows": {
       "release-type": "python",
       "package-name": "imednet-workflows",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name=='imednet-workflows' || @.name.value=='imednet-workflows')].version"
+        }
+      ]
     },
     "packages/plugins-sinks": {
       "release-type": "python",
       "package-name": "imednet-plugins-sinks",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name=='imednet-plugins-sinks' || @.name.value=='imednet-plugins-sinks')].version"
+        }
+      ]
     },
     "packages/plugins-tui": {
       "release-type": "python",
       "package-name": "imednet-tui",
       "changelog-path": "CHANGELOG.md",
-      "initial-version": "1.0.0"
+      "initial-version": "1.0.0",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name=='imednet-tui' || @.name.value=='imednet-tui')].version"
+        }
+      ]
     },
     "packages/core": {
       "release-type": "python",
@@ -42,6 +70,11 @@
         {
           "type": "generic",
           "path": "/packages/core/src/imednet/__init__.py"
+        },
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name=='imednet' || @.name.value=='imednet')].version"
         }
       ]
     }

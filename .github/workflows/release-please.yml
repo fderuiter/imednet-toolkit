@@ -238,6 +238,8 @@ jobs:
               GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
               git push --force-with-lease origin release-please--branches--main
+          else
+            echo "uv.lock is already up to date; skipping commit and push."
           fi
 
   release:
