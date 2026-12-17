@@ -1514,6 +1514,173 @@ def test_imednet_hook_study_key_and_result_resolution_policy_extras(monkeypatch)
     assert ImednetHook("imednet_blank").get_default_study_key() is None
 
 
+@pytest.mark.parametrize("allow_env_fallback", [False, True])
+def test_imednet_hook_config_wires_study_key_for_sync_and_async_conn(
+    monkeypatch, allow_env_fallback
+):
+    """get_conn and get_async_conn wire connection study_key into Config.default_study_key."""
+    import asyncio
+    from types import SimpleNamespace
+
+    _setup_airflow(monkeypatch)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "STUDY-ENV")
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    for extras, expected_key in (
+        ({"study_key": "  STUDY-CONN  "}, "STUDY-CONN"),
+        ({"extra__imednet__study_key": "STUDY-PREFIXED"}, "STUDY-PREFIXED"),
+    ):
+        conn = SimpleNamespace(
+            login="KEY",
+            password="SEC",  # pragma: allowlist secret
+            extra_dejson=extras,
+        )
+        monkeypatch.setattr(
+            hooks_base.BaseHook,
+            "get_connection",
+            classmethod(lambda cls, cid, _c=conn: _c),
+        )
+        hook = ImednetHook("imednet_study_cfg", allow_env_fallback=allow_env_fallback)
+
+        sdk = hook.get_conn()
+        try:
+            assert sdk.config.default_study_key == expected_key
+            assert sdk.default_study_key == expected_key
+            assert sdk.sites._validate_study_key(None) == expected_key
+            assert sdk.sites._get_endpoint_path(None) == f"/api/v1/edc/studies/{expected_key}/sites"
+            assert sdk.sites._validate_study_key("STUDY-EXPLICIT") == "STUDY-EXPLICIT"
+            assert (
+                sdk.sites._get_endpoint_path("STUDY-EXPLICIT")
+                == "/api/v1/edc/studies/STUDY-EXPLICIT/sites"
+            )
+            with sdk.study_context("STUDY-CTX"):
+                assert sdk.sites._validate_study_key(None) == "STUDY-CTX"
+        finally:
+            sdk.close()
+
+        async def _check_async(_hook: ImednetHook = hook, _expected: str = expected_key) -> None:
+            async with await _hook.get_async_conn() as async_sdk:
+                assert async_sdk.config.default_study_key == _expected
+                assert async_sdk.default_study_key == _expected
+                assert async_sdk.sites._validate_study_key(None) == _expected
+                assert (
+                    async_sdk.sites._get_endpoint_path(None)
+                    == f"/api/v1/edc/studies/{_expected}/sites"
+                )
+                assert async_sdk.sites._validate_study_key("STUDY-EXPLICIT") == "STUDY-EXPLICIT"
+                assert (
+                    async_sdk.sites._get_endpoint_path("STUDY-EXPLICIT")
+                    == "/api/v1/edc/studies/STUDY-EXPLICIT/sites"
+                )
+
+        asyncio.run(_check_async())
+
+
+def test_imednet_hook_config_blank_study_key_normalization(monkeypatch):
+    """Blank study_key normalizes to None and only falls back to IMEDNET_STUDY_KEY when allowed."""
+    import asyncio
+    from types import SimpleNamespace
+
+    _setup_airflow(monkeypatch)
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "STUDY-ENV")
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    conn = SimpleNamespace(
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra_dejson={"study_key": "   "},
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    isolated_hook = ImednetHook("imednet_blank_study", allow_env_fallback=False)
+    isolated_sdk = isolated_hook.get_conn()
+    try:
+        assert isolated_sdk.config.default_study_key is None
+    finally:
+        isolated_sdk.close()
+
+    fallback_hook = ImednetHook("imednet_blank_study", allow_env_fallback=True)
+    fallback_sdk = fallback_hook.get_conn()
+    try:
+        assert fallback_sdk.config.default_study_key == "STUDY-ENV"
+    finally:
+        fallback_sdk.close()
+
+    async def _check_async() -> None:
+        async with await isolated_hook.get_async_conn() as async_isolated:
+            assert async_isolated.config.default_study_key is None
+        async with await fallback_hook.get_async_conn() as async_fallback:
+            assert async_fallback.config.default_study_key == "STUDY-ENV"
+
+    asyncio.run(_check_async())
+
+
+def test_imednet_hook_study_key_only_connection_sets_has_connection_values(monkeypatch):
+    """A study_key-only imednet_default connection blocks silent env credential fallback."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from imednet.errors import ConfigurationError
+
+    _setup_airflow(monkeypatch)
+    monkeypatch.setenv("IMEDNET_API_KEY", "ENV_KEY")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "ENV_SEC")
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "STUDY-ENV")
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+
+    conn = SimpleNamespace(
+        login=None,
+        password=None,
+        extra_dejson={"study_key": "STUDY-ONLY"},
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    isolated_hook = ImednetHook()
+    with pytest.raises(ConfigurationError):
+        isolated_hook.get_conn()
+
+    fallback_hook = ImednetHook(allow_env_fallback=True)
+    fallback_sdk = fallback_hook.get_conn()
+    try:
+        assert fallback_sdk.config.default_study_key == "STUDY-ONLY"
+        assert fallback_sdk.auth.get_headers() == {
+            "x-api-key": "ENV_KEY",
+            "x-imn-security-key": "ENV_SEC",
+        }
+    finally:
+        fallback_sdk.close()
+
+    async def _check_async() -> None:
+        with pytest.raises(ConfigurationError):
+            await isolated_hook.get_async_conn()
+
+        async with await fallback_hook.get_async_conn() as async_fallback:
+            assert async_fallback.config.default_study_key == "STUDY-ONLY"
+            assert async_fallback.auth.get_headers() == {
+                "x-api-key": "ENV_KEY",
+                "x-imn-security-key": "ENV_SEC",
+            }
+
+    asyncio.run(_check_async())
+
+
 def test_export_operator_jinja_renders_connection_ids(monkeypatch):
     """ImednetExportOperator renders Jinja templates for imednet_conn_id and destination_conn_id."""
     import jinja2

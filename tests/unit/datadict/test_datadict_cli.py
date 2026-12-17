@@ -1627,3 +1627,27 @@ def test_cli_from_redcap_prints_non_fatal_warnings_to_stderr_with_clean_stdout_j
     assert json.loads(out_json.read_text(encoding="utf-8"))["forms"][0]["formKey"] == "default_form"
     assert "ExtraCustomCol" in cap_file.err
     assert "Successfully wrote data dictionary" in cap_file.err
+
+
+def test_datadict_get_sdk_delegates_dynamically_to_context_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """imednet.cli.datadict.get_sdk resolves imednet.cli.utils.context.get_sdk dynamically."""
+    import imednet.cli.datadict as datadict_cli
+    import imednet.cli.utils.context as context_mod
+
+    sdk_a = Mock(name="sdk_a")
+    sdk_b = Mock(name="sdk_b")
+    sdk_direct = Mock(name="sdk_direct")
+
+    monkeypatch.setattr(context_mod, "get_sdk", lambda: sdk_a)
+    assert datadict_cli.get_sdk() is sdk_a
+
+    # Subsequent patches to imednet.cli.utils.context.get_sdk are observed immediately
+    # without capturing a stale import-time binding.
+    monkeypatch.setattr(context_mod, "get_sdk", lambda: sdk_b)
+    assert datadict_cli.get_sdk() is sdk_b
+
+    # Direct patching of imednet.cli.datadict.get_sdk continues to take precedence.
+    monkeypatch.setattr(datadict_cli, "get_sdk", lambda: sdk_direct)
+    assert datadict_cli.get_sdk() is sdk_direct
