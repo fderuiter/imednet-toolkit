@@ -10,6 +10,9 @@ updates:
       timezone: "UTC"
     cooldown:
       default-days: 7
+    ignore:
+      - dependency-name: "ruff"
+      - dependency-name: "typos"
     groups:
       dependencies:
         applies-to: "version-updates"
