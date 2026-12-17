@@ -21,5 +21,5 @@ We acknowledge reports within 48 hours and coordinate a fix and disclosure timel
 
 ## Automated Security Scanning
 
-- **GitHub CodeQL Default Setup:** Code scanning for Python, JavaScript/TypeScript, and GitHub Actions is actively managed by GitHub CodeQL Default Setup (`dynamic/github-code-scanning/codeql`) on `main` and pull requests. Do not add a custom `.github/workflows/codeql.yml` workflow or invoke `github/codeql-action/init` or `github/codeql-action/analyze` while Default Setup is enabled; disable CodeQL Default Setup in repository settings before migrating to a custom CodeQL workflow.
+- **GitHub CodeQL Advanced Setup:** Code scanning for Python, JavaScript/TypeScript, and GitHub Actions is managed by `.github/workflows/codeql.yml` on `main` pushes, pull requests (with PR-number concurrency cancellation and zero-runner closed-PR cancellation), and a weekly schedule. Keep GitHub CodeQL Default Setup disabled in repository Code Security settings so SARIF uploads do not collide.
 - **Pull Request Dependency Review:** Pull requests run the `Dependency Review` job (`actions/dependency-review-action`) in `.github/workflows/ci.yml` to block moderate-or-higher dependency vulnerabilities and denied copyleft licenses (`GPL-2.0`, `GPL-3.0`, `AGPL-3.0`, `LGPL-2.1`, `LGPL-3.0`) before merge.

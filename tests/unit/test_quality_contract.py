@@ -160,6 +160,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "pre-commit-autoupdate.yml": {
         "autoupdate": 10,
     },
+    "codeql.yml": {
+        "analyze": 30,
+    },
     "cancel-closed-pr-ci.yml": {
         "cancel-ci": 5,
     },
@@ -2369,13 +2372,11 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                     ), f"{step_label} must execute actions/checkout before calling {uses}"
                     continue
                 assert sha_action_re.match(uses), f"{step_label} not SHA-pinned: {uses}"
-                assert not uses.startswith(
-                    ("github/codeql-action/init@", "github/codeql-action/analyze@")
-                ), (
-                    f"{step_label} invokes {uses}, which conflicts with active GitHub CodeQL "
-                    "Default Setup; disable Default Setup in repository settings before adding "
-                    "a custom CodeQL workflow"
-                )
+                if uses.startswith(("github/codeql-action/init@", "github/codeql-action/analyze@")):
+                    assert wf_name == "codeql.yml", (
+                        f"{step_label} invokes {uses} outside codeql.yml; keep CodeQL "
+                        "Advanced Setup centralized in .github/workflows/codeql.yml"
+                    )
                 assert not uses.startswith("actions/cache@"), (
                     f"{step_label} uses combined actions/cache instead of explicit restore/save"
                 )
@@ -2489,7 +2490,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
 
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 9
+    assert len(workflow_paths) == 10
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -2511,7 +2512,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 51
+    assert total_jobs == 52
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2845,6 +2846,63 @@ def test_workflow_contract_rejects_unguarded_always_upload_artifact(bad_if: str)
         _assert_workflow_security_and_timeouts("live-tests.yml", wf)
 
 
+def test_codeql_workflow_enforces_advanced_setup_pr_concurrency_and_security() -> None:
+    wf = yaml.safe_load((ROOT / ".github/workflows/codeql.yml").read_text(encoding="utf-8"))
+    _assert_workflow_security_and_timeouts("codeql.yml", wf)
+
+    triggers = wf.get("on") or wf.get(True)
+    assert triggers["push"]["branches"] == ["main"]
+    assert triggers["pull_request"]["branches"] == ["main"]
+    assert set(triggers["pull_request"]["types"]) == {
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+    }
+    assert isinstance(triggers.get("schedule"), list) and len(triggers["schedule"]) == 1
+    assert "cron" in triggers["schedule"][0]
+
+    assert wf["concurrency"] == {
+        "group": "codeql-${{ github.event.pull_request.number || github.ref }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    assert wf["permissions"] == {}
+
+    analyze = wf["jobs"]["analyze"]
+    assert " ".join(str(analyze.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
+    )
+    assert analyze["timeout-minutes"] == EXPECTED_WORKFLOW_JOB_TIMEOUTS["codeql.yml"]["analyze"]
+    assert analyze["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+        "security-events": "write",
+    }
+    assert analyze["strategy"]["fail-fast"] is False
+    assert set(analyze["strategy"]["matrix"]["language"]) == {
+        "actions",
+        "javascript-typescript",
+        "python",
+    }
+
+    sha_action_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+    steps = analyze["steps"]
+    checkout_step = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert sha_action_re.match(checkout_step["uses"])
+    assert checkout_step.get("with", {}).get("persist-credentials") is False
+
+    init_step = next(
+        s for s in steps if str(s.get("uses", "")).startswith("github/codeql-action/init@")
+    )
+    assert sha_action_re.match(init_step["uses"])
+    assert init_step.get("with", {}).get("languages") == "${{ matrix.language }}"
+
+    analyze_step = next(
+        s for s in steps if str(s.get("uses", "")).startswith("github/codeql-action/analyze@")
+    )
+    assert sha_action_re.match(analyze_step["uses"])
+
+
 @pytest.mark.parametrize(
     "forbidden_action",
     [
@@ -2852,12 +2910,14 @@ def test_workflow_contract_rejects_unguarded_always_upload_artifact(bad_if: str)
         "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
     ],
 )
-def test_workflow_contract_rejects_codeql_advanced_setup_actions(forbidden_action: str) -> None:
+def test_workflow_contract_rejects_codeql_actions_outside_codeql_workflow(
+    forbidden_action: str,
+) -> None:
     wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     wf["jobs"]["dependency-review"]["steps"].append(
         {"name": "Conflicting CodeQL step", "uses": forbidden_action}
     )
-    with pytest.raises(AssertionError, match="GitHub CodeQL Default Setup"):
+    with pytest.raises(AssertionError, match="outside codeql.yml"):
         _assert_workflow_security_and_timeouts("ci.yml", wf)
 
 
