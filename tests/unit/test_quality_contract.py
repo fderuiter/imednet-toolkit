@@ -1157,7 +1157,7 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
         _assert_all_plan_run_outputs_consumed("main-assurance.yml", mutated)
 
     concurrency = assurance["concurrency"]
-    assert concurrency["cancel-in-progress"] is False
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'push' }}"
     concurrency_group = " ".join(str(concurrency["group"]).split())
     assert re.search(r"\$\{\{\s*github\.event_name\s*\}\}", concurrency_group), (
         "main-assurance.yml concurrency.group must include ${{ github.event_name }} "
@@ -2347,9 +2347,10 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
     assert "concurrency" in wf, f"{wf_name} missing workflow concurrency"
     assert "group" in wf["concurrency"], f"{wf_name} missing concurrency.group"
     cancel_cfg = wf["concurrency"].get("cancel-in-progress")
-    assert isinstance(cancel_cfg, bool) or (
-        cancel_cfg == "${{ github.event_name == 'pull_request' }}"
-    ), f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
+    assert isinstance(cancel_cfg, bool) or cancel_cfg in {
+        "${{ github.event_name == 'pull_request' }}",
+        "${{ github.event_name == 'push' }}",
+    }, f"{wf_name} invalid concurrency.cancel-in-progress: {cancel_cfg!r}"
 
     assert "permissions" in wf, f"{wf_name} missing top-level permissions"
     assert wf["permissions"] == {}, (
