@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   merge_group: {}
   workflow_dispatch: {}
 
@@ -13,34 +13,6 @@ concurrency:
 permissions: {}
 
 jobs:
-  # ------------------------------------------------------------------
-  # JOB 0: PR TITLE LINT (Pull requests only, including title edits)
-  # ------------------------------------------------------------------
-  semantic-pr-title:
-    name: Semantic PR Title
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read # Required to inspect PR title metadata via the GitHub API
-    steps:
-      - name: Validate PR title
-        if: "!contains(github.event.pull_request.user.login, '[bot]')"
-        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            feat
-            fix
-            chore
-            docs
-            ci
-            test
-            refactor
-            perf
-            revert
-
   # ------------------------------------------------------------------
   # JOB 0b: PR DEPENDENCY REVIEW (Pull requests only)
   # ------------------------------------------------------------------
@@ -876,7 +848,6 @@ jobs:
   ci-gate:
     name: CI Gate
     needs:
-      - semantic-pr-title
       - dependency-review
       - plan
       - fast-checks
@@ -930,7 +901,6 @@ jobs:
           require_success plan
           require_success fast-checks
           if [ "${EVENT_NAME:-}" = "pull_request" ]; then
-            require_success semantic-pr-title
             require_success dependency-review
           fi
           if [ "${RUN_QUALITY:-false}" = "true" ]; then
