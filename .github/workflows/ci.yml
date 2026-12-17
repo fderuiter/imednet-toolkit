@@ -160,34 +160,7 @@ jobs:
         run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
 
       - name: Run README & Root Hygiene Checks
-        run: |
-          python scripts/lint_readme.py
-          python scripts/check_root_files.py
-          python scripts/validate_release_notes.py
-          python -c "
-          import sys
-          import scripts.validate_docs as vd
-          checks = [
-              vd.check_documented_extras,
-              vd.check_packages_registered,
-              vd.check_readme_github_pages_routes,
-              vd.check_pypi_install_tags,
-              vd.check_cli_snippets,
-          ]
-          failed = any(fn() for fn in checks)
-          sys.exit(1 if failed else 0)
-          "
-          python -c "
-          import re
-          from pathlib import Path
-
-          text = Path('README.md').read_text(encoding='utf-8')
-          match = re.search(r'\x60\x60\x60python\n(.*?)\n\x60\x60\x60', text, re.DOTALL)
-          assert match is not None, 'Quick Start python snippet not found in README.md'
-          snippet = match.group(1)
-          assert 'simulation_mode=True' in snippet, 'Quick Start snippet must use simulation_mode=True'
-          exec(compile(snippet, 'README.md', 'exec'), {})
-          "
+        run: python scripts/run_fast_hygiene_checks.py
 
       - name: Restore Fuzzing Corpus Cache
         id: restore-fuzz-corpus

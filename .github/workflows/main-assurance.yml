@@ -138,10 +138,7 @@ jobs:
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
       - name: Run README & Root Hygiene Checks
-        run: |
-          python scripts/lint_readme.py
-          python scripts/check_root_files.py
-          python scripts/validate_release_notes.py
+        run: python scripts/run_fast_hygiene_checks.py
 
       - name: Restore Fuzzing Corpus Cache
         id: restore-fuzz-corpus

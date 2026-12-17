@@ -893,3 +893,182 @@ def test_ruff_enforces_complexity_and_line_length_on_new_package_src_file() -> N
     assert proc.returncode == 1
     codes = {item["code"] for item in json.loads(proc.stdout)}
     assert {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"} <= codes
+
+
+def test_fast_hygiene_checks_builds_ordered_commands_and_runs_in_sequence(
+    tmp_path: Path,
+) -> None:
+    """Fast hygiene runner must execute hygiene scripts, validate_docs checks, and Quick Start in order."""
+    from scripts import run_fast_hygiene_checks
+
+    commands = run_fast_hygiene_checks.build_script_commands(python_executable="/usr/bin/python3")
+    assert commands == [
+        ("lint-readme", ["/usr/bin/python3", "scripts/lint_readme.py"]),
+        ("check-root-files", ["/usr/bin/python3", "scripts/check_root_files.py"]),
+        ("validate-release-notes", ["/usr/bin/python3", "scripts/validate_release_notes.py"]),
+    ]
+    assert run_fast_hygiene_checks.VALIDATE_DOCS_CHECKS == (
+        "check_documented_extras",
+        "check_packages_registered",
+        "check_readme_github_pages_routes",
+        "check_pypi_install_tags",
+        "check_cli_snippets",
+    )
+
+    events: list[str] = []
+
+    def _runner(cmd, _cwd):
+        events.append(f"script:{cmd[-1]}")
+        return 0
+
+    docs_checks = [
+        (name, lambda n=name: events.append(f"docs:{n}") or False)
+        for name in run_fast_hygiene_checks.VALIDATE_DOCS_CHECKS
+    ]
+
+    def _quickstart(readme_path: Path) -> int:
+        events.append(f"quickstart:{readme_path.name}")
+        return 0
+
+    rc = run_fast_hygiene_checks.main(
+        [],
+        runner=_runner,
+        docs_checks=docs_checks,
+        quickstart_runner=_quickstart,
+        cwd=tmp_path,
+    )
+    assert rc == 0
+    assert events == [
+        "script:scripts/lint_readme.py",
+        "script:scripts/check_root_files.py",
+        "script:scripts/validate_release_notes.py",
+        "docs:check_documented_extras",
+        "docs:check_packages_registered",
+        "docs:check_readme_github_pages_routes",
+        "docs:check_pypi_install_tags",
+        "docs:check_cli_snippets",
+        "quickstart:README.md",
+    ]
+
+
+def test_fast_hygiene_checks_propagates_failures_fail_fast(tmp_path: Path) -> None:
+    """Any failing script, validate_docs check, or Quick Start step must stop execution and return non-zero."""
+    from scripts import run_fast_hygiene_checks
+
+    # 1. Script failure stops before remaining scripts, docs checks, and Quick Start.
+    script_events: list[str] = []
+
+    def _fail_second_script(cmd, _cwd):
+        script_events.append(cmd[-1])
+        return 2 if len(script_events) == 2 else 0
+
+    docs_called = False
+    quickstart_called = False
+
+    def _should_not_run_docs() -> bool:
+        nonlocal docs_called
+        docs_called = True
+        return False
+
+    def _should_not_run_quickstart(_readme: Path) -> int:
+        nonlocal quickstart_called
+        quickstart_called = True
+        return 0
+
+    rc = run_fast_hygiene_checks.main(
+        [],
+        runner=_fail_second_script,
+        docs_checks=[("check_documented_extras", _should_not_run_docs)],
+        quickstart_runner=_should_not_run_quickstart,
+        cwd=tmp_path,
+    )
+    assert rc == 2
+    assert script_events == ["scripts/lint_readme.py", "scripts/check_root_files.py"]
+    assert not docs_called
+    assert not quickstart_called
+
+    # 2. validate_docs failure stops before remaining docs checks and Quick Start.
+    docs_events: list[str] = []
+
+    def _ok_script(_cmd, _cwd):
+        return 0
+
+    def _docs_pass() -> bool:
+        docs_events.append("first")
+        return False
+
+    def _docs_fail() -> bool:
+        docs_events.append("second")
+        return True
+
+    def _docs_never() -> bool:
+        docs_events.append("third")
+        return False
+
+    rc_docs = run_fast_hygiene_checks.main(
+        [],
+        runner=_ok_script,
+        docs_checks=[("first", _docs_pass), ("second", _docs_fail), ("third", _docs_never)],
+        quickstart_runner=_should_not_run_quickstart,
+        cwd=tmp_path,
+    )
+    assert rc_docs == 1
+    assert docs_events == ["first", "second"]
+    assert not quickstart_called
+
+    # 3. Quick Start failure propagates non-zero exit code.
+    rc_qs = run_fast_hygiene_checks.main(
+        [],
+        runner=_ok_script,
+        docs_checks=[("first", lambda: False)],
+        quickstart_runner=lambda _readme: 3,
+        cwd=tmp_path,
+    )
+    assert rc_qs == 3
+
+
+def test_fast_hygiene_checks_enforces_quickstart_simulation_mode(tmp_path: Path) -> None:
+    """Quick Start check must reject missing snippets, missing simulation_mode=True, and runtime errors."""
+    from scripts import run_fast_hygiene_checks
+
+    # Missing python code fence
+    missing_readme = tmp_path / "README_missing.md"
+    missing_readme.write_text("# Demo\nNo python snippet here.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Quick Start python snippet not found"):
+        run_fast_hygiene_checks.extract_readme_quickstart_snippet(missing_readme)
+    assert run_fast_hygiene_checks.run_readme_quickstart(missing_readme) == 1
+
+    # Missing simulation_mode=True must fail BEFORE executing the snippet
+    side_effect_marker = tmp_path / "should_not_exist.txt"
+    unsafe_readme = tmp_path / "README_unsafe.md"
+    unsafe_readme.write_text(
+        "# Demo\n```python\n"
+        f"from pathlib import Path\nPath({str(side_effect_marker)!r}).write_text('ran')\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="simulation_mode=True"):
+        run_fast_hygiene_checks.extract_readme_quickstart_snippet(unsafe_readme)
+    assert run_fast_hygiene_checks.run_readme_quickstart(unsafe_readme) == 1
+    assert not side_effect_marker.exists()
+
+    # Runtime exception inside Quick Start snippet returns non-zero
+    failing_readme = tmp_path / "README_failing.md"
+    failing_readme.write_text(
+        "# Demo\n```python\nsimulation_mode=True\nraise RuntimeError('boom')\n```\n",
+        encoding="utf-8",
+    )
+    assert run_fast_hygiene_checks.run_readme_quickstart(failing_readme) == 1
+
+    # Valid snippet with simulation_mode=True executes cleanly and returns 0
+    valid_marker = tmp_path / "executed.txt"
+    valid_readme = tmp_path / "README.md"
+    valid_readme.write_text(
+        "# Demo\n```python\n"
+        "cfg = dict(simulation_mode=True)\n"
+        f"from pathlib import Path\nPath({str(valid_marker)!r}).write_text(str(cfg['simulation_mode']))\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    assert run_fast_hygiene_checks.run_readme_quickstart(valid_readme) == 0
+    assert valid_marker.read_text(encoding="utf-8") == "True"

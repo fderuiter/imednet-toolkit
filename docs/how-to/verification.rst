@@ -80,7 +80,12 @@ package-scoped ``uvx``-isolated ``semgrep``, ``vulture`` dead-code, and
 ``.github/workflows/main-assurance.yml`` for ``main`` pushes and nightly runs),
 ``fast-checks`` executes ``pre-commit`` (``ruff-check``, ``ruff-format``,
 non-mutating ``typos --force-exclude``, ``detect-secrets``, scoped
-``imednet.models.engine --check``, and workflow/action ``zizmor``), README/root hygiene checks, and conditional
+``imednet.models.engine --check``, and workflow/action ``zizmor``), README/root
+hygiene checks via ``uv run python scripts/run_fast_hygiene_checks.py``
+(``scripts/lint_readme.py``, ``scripts/check_root_files.py``,
+``scripts/validate_release_notes.py``, the five fast ``scripts.validate_docs``
+checks, and the ``README.md`` Quick Start snippet with ``simulation_mode=True``),
+and conditional
 smoke fuzzing/performance checks; after ``plan``, ``quality``
 (``scripts/check_ruff_baseline.py``, ``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
 ``semgrep``, ``zizmor``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
