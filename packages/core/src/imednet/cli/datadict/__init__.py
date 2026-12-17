@@ -43,7 +43,6 @@ from ..utils import (
     add_simulation_arg,
     add_study_key_args,
     flush_stdout,
-    get_sdk,
     load_offline_schema,
     print_error,
     resolve_output_format,
@@ -54,6 +53,13 @@ from ..utils import (
 from ..utils.export import mask_odm_archive
 
 __all__ = ["get_sdk", "setup_parser"]
+
+
+def get_sdk() -> ImednetSDK:
+    """Resolve the active CLI SDK instance via ``imednet.cli.utils.context.get_sdk``."""
+    from ..utils import context as _context_mod
+
+    return _context_mod.get_sdk()
 
 
 def _is_odm_archive_or_multi_mdv_xml(file_path: Path) -> bool:
