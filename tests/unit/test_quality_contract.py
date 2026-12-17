@@ -160,6 +160,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "pre-commit-autoupdate.yml": {
         "autoupdate": 10,
     },
+    "cancel-closed-pr-ci.yml": {
+        "cancel-ci": 5,
+    },
 }
 
 
@@ -2486,7 +2489,7 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
 
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 8
+    assert len(workflow_paths) == 9
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -2508,7 +2511,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 50
+    assert total_jobs == 51
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2790,6 +2793,35 @@ def test_workflow_contract_rejects_invalid_job_timeouts_across_workflows(bad_tim
             wf["jobs"][first_job_id]["timeout-minutes"] = bad_timeout
         with pytest.raises(AssertionError):
             _assert_workflow_security_and_timeouts(wf_path.name, wf)
+
+
+def test_cancel_closed_pr_ci_workflow_matches_ci_pr_concurrency_contract() -> None:
+    ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    cancel_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/cancel-closed-pr-ci.yml").read_text(encoding="utf-8")
+    )
+
+    triggers = cancel_wf.get("on") or cancel_wf.get(True)
+    assert triggers == {"pull_request": {"types": ["closed"]}}
+    assert cancel_wf["permissions"] == {}
+
+    assert ci_wf["name"] == "CI"
+    assert (
+        ci_wf["concurrency"]["group"]
+        == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+    )
+    assert cancel_wf["concurrency"] == {
+        "group": f"{ci_wf['name']}-${{{{ github.event.pull_request.number }}}}",
+        "cancel-in-progress": True,
+    }
+
+    jobs = cancel_wf["jobs"]
+    assert list(jobs) == ["cancel-ci"]
+    job = jobs["cancel-ci"]
+    assert job["if"] is False
+    assert job["permissions"] == {}
+    assert job["timeout-minutes"] == 5
+    assert job["steps"] and all("uses" not in step for step in job["steps"])
 
 
 @pytest.mark.parametrize(
