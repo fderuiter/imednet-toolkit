@@ -3753,15 +3753,67 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
         assert "--build-constraints ../../build-constraints.txt" in workflow_text
 
 
+DEPENDABOT_MAX_OPEN_PRS: dict[str, int] = {
+    "uv": 5,
+    "github-actions": 2,
+    "docker-compose": 2,
+}
+DEPENDABOT_VALID_DAYS: frozenset[str] = frozenset(
+    {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+)
+DEPENDABOT_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_dependabot_schedule(ecosystem: str, schedule: object) -> tuple[str, str]:
+    """Validate a Dependabot weekly UTC schedule block and return its (day, time) slot."""
+    assert isinstance(schedule, dict) and schedule.get("interval") == "weekly", (
+        f"{ecosystem!r} entry must use a weekly schedule"
+    )
+    day = schedule.get("day")
+    assert isinstance(day, str) and day in DEPENDABOT_VALID_DAYS, (
+        f"{ecosystem!r} schedule.day must be a lowercase weekday, got {day!r}"
+    )
+    time_value = schedule.get("time")
+    assert isinstance(time_value, str) and DEPENDABOT_TIME_RE.fullmatch(time_value), (
+        f"{ecosystem!r} schedule.time must be in HH:MM 24-hour format, got {time_value!r}"
+    )
+    timezone = schedule.get("timezone")
+    assert timezone == "UTC", f"{ecosystem!r} schedule.timezone must be 'UTC', got {timezone!r}"
+    return (day, time_value)
+
+
+def _validate_dependabot_groups(ecosystem: str, groups: object) -> None:
+    """Validate Dependabot routine update groups exclude major and security updates."""
+    assert isinstance(groups, dict) and groups, (
+        f"{ecosystem!r} entry must define routine update groups"
+    )
+    for group_name, group_cfg in groups.items():
+        assert isinstance(group_cfg, dict), f"{ecosystem!r} group {group_name!r} must be a mapping"
+        assert group_cfg.get("applies-to") == "version-updates", (
+            f"{ecosystem!r} group {group_name!r} must set applies-to: 'version-updates' "
+            "so security updates stay unbundled on a fast lane"
+        )
+        update_types = group_cfg.get("update-types")
+        assert isinstance(update_types, list), (
+            f"{ecosystem!r} group {group_name!r} must define update-types"
+        )
+        assert "major" not in update_types, (
+            f"{ecosystem!r} group {group_name!r} must exclude 'major' from routine groups"
+        )
+        assert set(update_types) == {"minor", "patch"} and len(update_types) == 2, (
+            f"{ecosystem!r} group {group_name!r} must restrict update-types to "
+            f"['minor', 'patch'], got {update_types!r}"
+        )
+
+
 def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
-    """Validate Dependabot v2 cooldown, update separation, and ecosystem coverage."""
+    """Validate Dependabot v2 PR caps, staggered UTC schedules, cooldowns, and grouping."""
     assert config.get("version") == 2, "Dependabot config must use schema version 2"
     updates = config.get("updates")
     assert isinstance(updates, list) and updates, "Dependabot updates list must be non-empty"
 
-    required_ecosystems = ("uv", "github-actions", "docker-compose")
     entries_by_ecosystem: dict[str, list[dict[str, object]]] = {
-        ecosystem: [] for ecosystem in required_ecosystems
+        ecosystem: [] for ecosystem in DEPENDABOT_MAX_OPEN_PRS
     }
     for entry in updates:
         assert isinstance(entry, dict), "Each Dependabot update entry must be a mapping"
@@ -3769,7 +3821,8 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
         if isinstance(ecosystem, str) and ecosystem in entries_by_ecosystem:
             entries_by_ecosystem[ecosystem].append(entry)
 
-    for ecosystem in required_ecosystems:
+    seen_slots: dict[tuple[str, str], str] = {}
+    for ecosystem, max_open_prs in DEPENDABOT_MAX_OPEN_PRS.items():
         matches = entries_by_ecosystem[ecosystem]
         assert len(matches) == 1, (
             f"Dependabot must define a single {ecosystem!r} ecosystem entry, found {len(matches)}"
@@ -3777,10 +3830,21 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
         entry = matches[0]
         assert entry.get("directory") == "/", f"{ecosystem!r} entry must target directory '/'"
 
-        schedule = entry.get("schedule")
-        assert isinstance(schedule, dict) and schedule.get("interval") == "weekly", (
-            f"{ecosystem!r} entry must use a weekly schedule"
+        open_pr_limit = entry.get("open-pull-requests-limit")
+        assert (
+            isinstance(open_pr_limit, int)
+            and not isinstance(open_pr_limit, bool)
+            and 0 < open_pr_limit <= max_open_prs
+        ), (
+            f"{ecosystem!r} open-pull-requests-limit must be an integer in 1..{max_open_prs}, "
+            f"got {open_pr_limit!r}"
         )
+
+        slot = _validate_dependabot_schedule(ecosystem, entry.get("schedule"))
+        assert slot not in seen_slots, (
+            f"{ecosystem!r} schedule slot {slot!r} collides with {seen_slots[slot]!r}"
+        )
+        seen_slots[slot] = ecosystem
 
         cooldown = entry.get("cooldown")
         assert isinstance(cooldown, dict), f"{ecosystem!r} entry must define a cooldown block"
@@ -3791,33 +3855,11 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
             and default_days > 0
         ), f"{ecosystem!r} cooldown.default-days must be a positive integer, got {default_days!r}"
 
-        groups = entry.get("groups")
-        assert isinstance(groups, dict) and groups, (
-            f"{ecosystem!r} entry must define routine update groups"
-        )
-        for group_name, group_cfg in groups.items():
-            assert isinstance(group_cfg, dict), (
-                f"{ecosystem!r} group {group_name!r} must be a mapping"
-            )
-            assert group_cfg.get("applies-to") == "version-updates", (
-                f"{ecosystem!r} group {group_name!r} must set applies-to: 'version-updates' "
-                "so security updates stay unbundled on a fast lane"
-            )
-            update_types = group_cfg.get("update-types")
-            assert isinstance(update_types, list), (
-                f"{ecosystem!r} group {group_name!r} must define update-types"
-            )
-            assert "major" not in update_types, (
-                f"{ecosystem!r} group {group_name!r} must exclude 'major' from routine groups"
-            )
-            assert set(update_types) == {"minor", "patch"} and len(update_types) == 2, (
-                f"{ecosystem!r} group {group_name!r} must restrict update-types to "
-                f"['minor', 'patch'], got {update_types!r}"
-            )
+        _validate_dependabot_groups(ecosystem, entry.get("groups"))
 
 
 def test_dependabot_hardening_contract() -> None:
-    """Guard .github/dependabot.yml cooldown, update separation, and docker-compose coverage."""
+    """Guard .github/dependabot.yml PR caps, staggered schedules, cooldowns, and grouping."""
     config = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
     assert isinstance(config, dict)
     _validate_dependabot_hardening_contract(config)
@@ -3831,6 +3873,54 @@ def test_dependabot_hardening_contract() -> None:
     ]
     with pytest.raises(AssertionError, match="docker-compose"):
         _validate_dependabot_hardening_contract(missing_compose)
+
+    # Negative check: missing, zero, boolean, or over-cap open-pull-requests-limit fails
+    missing_pr_limit = copy.deepcopy(config)
+    missing_pr_limit["updates"][0].pop("open-pull-requests-limit")
+    with pytest.raises(AssertionError, match="open-pull-requests-limit"):
+        _validate_dependabot_hardening_contract(missing_pr_limit)
+
+    zero_pr_limit = copy.deepcopy(config)
+    zero_pr_limit["updates"][0]["open-pull-requests-limit"] = 0
+    with pytest.raises(AssertionError, match="open-pull-requests-limit"):
+        _validate_dependabot_hardening_contract(zero_pr_limit)
+
+    bool_pr_limit = copy.deepcopy(config)
+    bool_pr_limit["updates"][0]["open-pull-requests-limit"] = True
+    with pytest.raises(AssertionError, match="open-pull-requests-limit"):
+        _validate_dependabot_hardening_contract(bool_pr_limit)
+
+    over_cap_pr_limit = copy.deepcopy(config)
+    over_cap_pr_limit["updates"][1]["open-pull-requests-limit"] = 3
+    with pytest.raises(AssertionError, match="open-pull-requests-limit"):
+        _validate_dependabot_hardening_contract(over_cap_pr_limit)
+
+    # Negative check: missing schedule day, time, or timezone fails
+    missing_day = copy.deepcopy(config)
+    missing_day["updates"][0]["schedule"].pop("day")
+    with pytest.raises(AssertionError, match=r"schedule\.day"):
+        _validate_dependabot_hardening_contract(missing_day)
+
+    missing_time = copy.deepcopy(config)
+    missing_time["updates"][0]["schedule"].pop("time")
+    with pytest.raises(AssertionError, match=r"schedule\.time"):
+        _validate_dependabot_hardening_contract(missing_time)
+
+    missing_timezone = copy.deepcopy(config)
+    missing_timezone["updates"][0]["schedule"].pop("timezone")
+    with pytest.raises(AssertionError, match=r"schedule\.timezone"):
+        _validate_dependabot_hardening_contract(missing_timezone)
+
+    # Negative check: colliding ecosystem schedule slots fail
+    colliding_schedule = copy.deepcopy(config)
+    colliding_schedule["updates"][1]["schedule"]["day"] = colliding_schedule["updates"][0][
+        "schedule"
+    ]["day"]
+    colliding_schedule["updates"][1]["schedule"]["time"] = colliding_schedule["updates"][0][
+        "schedule"
+    ]["time"]
+    with pytest.raises(AssertionError, match="collides"):
+        _validate_dependabot_hardening_contract(colliding_schedule)
 
     # Negative check: removing cooldown or using a non-positive value fails
     missing_cooldown = copy.deepcopy(config)
