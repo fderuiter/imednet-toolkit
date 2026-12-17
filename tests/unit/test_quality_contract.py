@@ -3,6 +3,7 @@
 import copy
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -2657,6 +2658,9 @@ def test_branch_protection_drift_workflow_is_read_only_and_scheduled() -> None:
     verify_step = next(
         s for s in steps if "scripts/verify_branch_protection.py" in str(s.get("run", ""))
     )
+    run_tokens = shlex.split(str(verify_step["run"]), comments=True)
+    script_index = run_tokens.index("scripts/verify_branch_protection.py")
+    assert "--exact" in run_tokens[script_index + 1 :]
     assert verify_step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
     assert verify_step["env"]["GITHUB_REPOSITORY"] == "${{ github.repository }}"
 
