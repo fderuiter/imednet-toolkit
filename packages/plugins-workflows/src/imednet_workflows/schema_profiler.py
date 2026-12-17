@@ -14,6 +14,7 @@ from imednet.spi.models import Record, Variable
 from imednet.spi.utils import is_boolean_token
 from imednet.spi.validation import SchemaCache
 
+from ._store_paths import resolve_effective_profile
 from .cached_loader import CachedRecordsLoader
 
 if TYPE_CHECKING:
@@ -56,15 +57,29 @@ class FormProfile(BaseModel):
 class SchemaProfiler:
     """Profile form and record-data population across cached records."""
 
-    def __init__(self, sdk: ImednetFacade, loader: CachedRecordsLoader | None = None) -> None:
+    def __init__(
+        self,
+        sdk: ImednetFacade,
+        loader: CachedRecordsLoader | None = None,
+        *,
+        profile: str | None = None,
+    ) -> None:
         """Initialize the schema profiler.
 
         Args:
             sdk: An instance of the iMednet SDK facade.
             loader: Optional cached records loader. If not provided, one will be created.
+            profile: Optional profile name for cache directory isolation. When omitted,
+                falls back to ``sdk.profile`` and then the ambient profile context.
         """
         self._sdk = sdk
         self._loader = loader
+        self._profile: str | None = resolve_effective_profile(profile, sdk=sdk)
+
+    @property
+    def profile(self) -> str | None:
+        """Return the effective profile name resolved for this profiler."""
+        return self._profile
 
     def profile_records(
         self,
@@ -119,7 +134,7 @@ class SchemaProfiler:
     def _iter_records(self, study_key: str) -> Iterable[Record]:
         """Internal helper to iterate over records for profiling."""
         if self._loader is None:
-            self._loader = CachedRecordsLoader(self._sdk)
+            self._loader = CachedRecordsLoader(self._sdk, profile=self._profile)
         sync_method = getattr(self._loader, "sync_records", None)
         # Check class-level iterator presence to avoid dynamic mock attributes
         # being treated as real chunked iterators.

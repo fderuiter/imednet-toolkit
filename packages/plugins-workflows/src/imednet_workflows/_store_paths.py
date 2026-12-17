@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from imednet.spi.utils import (
     PathTraversalValidationError,
+    extract_sdk_profile,
     get_base_url_context,
     get_profile_context,
     get_study_context,
@@ -107,9 +108,17 @@ def validate_profile_name(profile: str | None) -> str | None:
     return profile
 
 
-def resolve_effective_profile(profile: str | None) -> str | None:
-    """Resolve explicit or ambient profile name and validate it against path traversal."""
-    candidate = profile if profile is not None else get_profile_context()
+def resolve_effective_profile(
+    profile: str | None,
+    *,
+    sdk: Any = None,
+) -> str | None:
+    """Resolve explicit, SDK-bound, or ambient profile name and validate it against path traversal."""
+    if profile is not None:
+        candidate: str | None = profile
+    else:
+        sdk_profile = extract_sdk_profile(sdk) if sdk is not None else None
+        candidate = sdk_profile if sdk_profile is not None else get_profile_context()
     return validate_profile_name(candidate)
 
 
@@ -184,6 +193,11 @@ def compute_scoped_db_path(
     return (host_dir / base_db_path.name, True)
 
 
+def is_within_imednet_store_dir(path: Path) -> bool:
+    """Return True when *path* is ``.imednet`` or nested inside an ``.imednet`` directory."""
+    return ".imednet" in path.parts
+
+
 def ensure_secure_directory(target_dir: Path, *, harden_existing_leaf: bool) -> None:
     """Create ``target_dir`` and enforce ``0700`` permissions on created/store directories on POSIX."""
     missing_ancestors: list[Path] = []
@@ -225,8 +239,9 @@ def resolve_audit_lakehouse_db_path(
     db_path: str | Path | None = None,
     *,
     sdk: Any = None,
+    profile: str | None = None,
 ) -> str:
-    """Resolve the DuckDB lakehouse path from CLI arg, env override, or origin-isolated home."""
+    """Resolve the DuckDB lakehouse path from CLI arg, env override, or origin/profile-isolated home."""
     if db_path is not None:
         raw_str = os.fspath(db_path).strip()
         if raw_str:
@@ -241,11 +256,17 @@ def resolve_audit_lakehouse_db_path(
             return env_str
         return str(expand_store_path(env_str))
 
+    effective_profile = resolve_effective_profile(profile, sdk=sdk)
     base_db_path = resolve_dynamic_home() / ".imednet" / "audit_lakehouse.duckdb"
     origin_url = resolve_store_origin(
         explicit_db_path=False,
         base_url=None,
         sdk=sdk,
+        profile=effective_profile,
     )
-    resolved_db_path, _ = compute_scoped_db_path(base_db_path, origin_url)
+    resolved_db_path, _ = compute_scoped_db_path(
+        base_db_path,
+        origin_url,
+        profile=effective_profile,
+    )
     return str(resolved_db_path)

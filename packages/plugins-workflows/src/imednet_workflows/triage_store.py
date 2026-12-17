@@ -105,7 +105,7 @@ class TriageStore:
             timeout: Maximum time to wait for a database connection.
             retry_attempts: Number of write retry attempts.
         """
-        effective_profile = resolve_effective_profile(profile)
+        effective_profile = resolve_effective_profile(profile, sdk=sdk)
         raw_base_path = _resolve_raw_triage_db_path(db_path)
         origin_url = resolve_store_origin(
             explicit_db_path=db_path is not None,

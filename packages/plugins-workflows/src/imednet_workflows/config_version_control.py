@@ -691,7 +691,7 @@ class ConfigVersionStore:
             profile: Optional profile name for directory isolation under
                 ``~/.imednet/profiles/<profile>/<host>/config_versions.sqlite3``.
         """
-        self._profile: str | None = resolve_effective_profile(profile)
+        self._profile: str | None = resolve_effective_profile(profile, sdk=sdk)
         self._original_db_path = _get_raw_db_path(db_path)
         self._lock = RLock()
         self._sdk_security_key: str | None = (
