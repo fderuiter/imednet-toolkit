@@ -808,6 +808,121 @@ sys.exit(subprocess.call([{real_git!r}, *sys.argv[1:]]))
     assert captured["git_config_value_0"] == f"AUTHORIZATION: basic {expected_b64}"
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
+def test_release_please_lockfile_skips_commit_and_push_when_no_diff(
+    release_please_workflow: dict, tmp_path: Path
+) -> None:
+    """Verify Update uv lockfile logs and skips commit/push when uv.lock is already up to date."""
+    steps = release_please_workflow["jobs"]["release-please"]["steps"]
+    lock_step = next(s for s in steps if s.get("name") == "Update uv lockfile")
+    script = lock_step["run"]
+
+    repo_dir = tmp_path / "repo_nodiff"
+    repo_dir.mkdir()
+    real_git = shutil.which("git") or "/usr/bin/git"
+    for git_args in (
+        ("init", "-b", "main"),
+        ("config", "user.email", "nodiff@example.com"),
+        ("config", "user.name", "nodiff"),
+    ):
+        subprocess.run([real_git, *git_args], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    subprocess.run([real_git, "add", "uv.lock"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [real_git, "commit", "-m", "chore: release main"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    bin_dir = tmp_path / "bin_nodiff"
+    bin_dir.mkdir()
+    push_marker = tmp_path / "unexpected_push.txt"
+    (bin_dir / "uv").write_text(
+        '#!/bin/sh\n[ "$1" = "lock" ] && exit 0\nexit 1\n', encoding="utf-8"
+    )
+    (bin_dir / "uv").chmod(0o755)
+    (bin_dir / "git").write_text(
+        f"""#!/usr/bin/env python3
+import subprocess, sys
+if len(sys.argv) > 1 and sys.argv[1] == "push":
+    open({str(push_marker)!r}, "w", encoding="utf-8").write("pushed")
+    sys.exit(99)
+sys.exit(subprocess.call([{real_git!r}, *sys.argv[1:]]))
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+
+    placeholder_tok = "ghs_unit_test_nodiff_tok"  # pragma: allowlist secret
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=repo_dir,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "RELEASE_TOKEN": placeholder_tok,
+            "GITHUB_SERVER_URL": "https://github.com",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert not push_marker.exists(), "git push must not run when uv.lock has no diff"
+    commit_count = subprocess.run(
+        [real_git, "rev-list", "--count", "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert commit_count == "1", "No fallback commit should be created when uv.lock has no diff"
+    assert "uv.lock is already up to date" in res.stdout
+    assert placeholder_tok not in res.stdout
+    assert placeholder_tok not in res.stderr
+
+
+def test_release_please_config_declares_uv_lock_toml_updaters() -> None:
+    """Verify every release-please package updates its workspace version in /uv.lock via TOML jsonpath."""
+    config = json.loads(RELEASE_PLEASE_CONFIG_PATH.read_text(encoding="utf-8"))
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    lock_packages = uv_lock.get("package", [])
+
+    packages_cfg = config["packages"]
+    assert packages_cfg, "Expected packages in release-please-config.json"
+
+    for pkg_path, pkg_cfg in packages_cfg.items():
+        pkg_name = pkg_cfg["package-name"]
+        expected_entry = {
+            "type": "toml",
+            "path": "/uv.lock",
+            "jsonpath": (
+                f"$.package[?(@.name=='{pkg_name}' || @.name.value=='{pkg_name}')].version"
+            ),
+        }
+        extra_files = pkg_cfg.get("extra-files", [])
+        assert expected_entry in extra_files, (
+            f"{pkg_path} is missing expected /uv.lock TOML extra-files entry: {expected_entry}"
+        )
+
+        matching_lock_entries = [p for p in lock_packages if p.get("name") == pkg_name]
+        assert len(matching_lock_entries) == 1, (
+            f"Expected exactly one [[package]] entry for {pkg_name!r} in uv.lock, "
+            f"found {len(matching_lock_entries)}"
+        )
+        assert matching_lock_entries[0].get("version") == manifest[pkg_path], (
+            f"uv.lock version for {pkg_name!r} does not match .release-please-manifest.json"
+        )
+
+    core_extra_files = packages_cfg["packages/core"].get("extra-files", [])
+    assert {
+        "type": "generic",
+        "path": "/packages/core/src/imednet/__init__.py",
+    } in core_extra_files
+
+
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
