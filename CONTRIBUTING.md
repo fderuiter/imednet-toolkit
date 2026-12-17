@@ -302,8 +302,9 @@ Configuration requirements:
   ```
 - Configure branch protection (ruleset `Protect main`) on `main` to require pull request reviews
   and the canonical required status checks declared in `.github/required-status-checks.json`:
-  `CI Gate` and `Semantic PR Title`. Run `python3 scripts/verify_branch_protection.py` to verify
-  that live branch protection on `main` has not drifted from the canonical check list.
+  `CI Gate` and `Semantic PR Title`. Run `python3 scripts/verify_branch_protection.py --exact` to
+  verify that live branch protection on `main` matches the canonical check list with no stale or
+  extra required checks (omit `--exact` only during an active cutover transition).
 
 ## Conventions
 - DRY + SOLID. Line length 100.
