@@ -300,7 +300,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         shard: [1, 2, 3, 4]
     steps:
@@ -382,7 +382,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         package: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
     steps:
@@ -542,7 +542,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         python-version: ["3.13", "3.14"]
         shard: [1, 2, 3, 4]
@@ -612,7 +612,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         package: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
         python-version: ["3.13", "3.14"]
