@@ -12,11 +12,11 @@ Verification Loop
 Before proposing any code change, execute and pass all CI quality gates locally.
 
 1. Read ``.github/workflows/ci.yml`` and ``.github/workflows/main-assurance.yml`` (the ``fast-checks``, ``quality``, and test jobs) to identify the authoritative lint, format, type-check, and test commands.
-2. Run the full gate in order (contributors must execute ``uvx pre-commit run --all-files`` before opening pull requests):
+2. Run the full gate in order (contributors must execute ``uvx --from "pre-commit==4.7.0" pre-commit run --all-files`` before opening pull requests):
 
    .. code-block:: bash
 
-      uvx pre-commit run --all-files
+      uvx --from "pre-commit==4.7.0" pre-commit run --all-files
       hatch run lint:fmt
       hatch run lint:ruff-check
       hatch run lint:typos-check
@@ -69,23 +69,26 @@ no real credentials or live EDC access are required. Run pre-commit first and
 ``uvx hatch run quality:all`` as well (supported across Python 3.12, 3.13, and
 3.14 using the active interpreter without requiring a separate Python 3.12 binary)
 for the full-workspace formatting, Ruff, non-mutating ``typos --force-exclude``,
-``detect-secrets``, ``imednet.models.engine`` ``--check`` and ``--typecheck``, and
+``detect-secrets``, ``zizmor``, ``scripts/check_ruff_baseline.py``,
+``imednet.models.engine`` ``--check`` and ``--typecheck``, strict ``mypy``, and
 universal ``uv.lock`` dependency audit (``scripts/audit_dependencies.py``, which
 exports PEP 751 ``pylock.toml`` and runs
 ``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv`` across every external
 package and platform/Python marker with zero ignored advisories) alongside the
-package-scoped ``uvx``-isolated ``semgrep``, dead-code, and similarity gates. In CI (``.github/workflows/ci.yml`` for pull requests and ``merge_group``, and
+package-scoped ``uvx``-isolated ``semgrep``, ``vulture`` dead-code, and
+``pylint`` similarity gates. In CI (``.github/workflows/ci.yml`` for pull requests and ``merge_group``, and
 ``.github/workflows/main-assurance.yml`` for ``main`` pushes and nightly runs),
 ``fast-checks`` executes ``pre-commit`` (``ruff-check``, ``ruff-format``,
-non-mutating ``typos --force-exclude``, ``detect-secrets``, and scoped
-``imednet.models.engine --check``), README/root hygiene checks via
-``uv run python scripts/run_fast_hygiene_checks.py`` (``scripts/lint_readme.py``,
-``scripts/check_root_files.py``, ``scripts/validate_release_notes.py``, the five
-fast ``scripts.validate_docs`` checks, and the ``README.md`` Quick Start snippet
-with ``simulation_mode=True``), and conditional
+non-mutating ``typos --force-exclude``, ``detect-secrets``, scoped
+``imednet.models.engine --check``, and workflow/action ``zizmor``), README/root
+hygiene checks via ``uv run python scripts/run_fast_hygiene_checks.py``
+(``scripts/lint_readme.py``, ``scripts/check_root_files.py``,
+``scripts/validate_release_notes.py``, the five fast ``scripts.validate_docs``
+checks, and the ``README.md`` Quick Start snippet with ``simulation_mode=True``),
+and conditional
 smoke fuzzing/performance checks; after ``plan``, ``quality``
-(``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
-``semgrep``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
+(``scripts/check_ruff_baseline.py``, ``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
+``semgrep``, ``zizmor``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
 strict ``mypy``, and non-mutating ``imednet.models.engine --check`` plus
 ``--typecheck``; skipped only on ``docs/``, ``.agents/``, or non-packaged
 ``*.md`` diffs), the fast Python 3.12 path (4 sharded ``test-core`` jobs +

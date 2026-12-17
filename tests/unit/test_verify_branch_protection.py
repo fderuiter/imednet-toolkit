@@ -238,3 +238,16 @@ def test_cli_main_with_rules_json_snapshot(
     )
     assert vbp.main(["--rules-json", str(drifted_snapshot)]) == 1
     assert "Missing required checks:  CI Gate" in capsys.readouterr().err
+
+    transition_snapshot = tmp_path / "transition.json"
+    transition_snapshot.write_text(
+        json.dumps(_branch_rules_payload(["CI Gate", *LEGACY_SEVEN_CHECKS])),
+        encoding="utf-8",
+    )
+    assert vbp.main(["--rules-json", str(transition_snapshot)]) == 0
+    transition_non_exact = capsys.readouterr()
+    assert "Extra active checks:" in transition_non_exact.out
+    assert transition_non_exact.err == ""
+
+    assert vbp.main(["--rules-json", str(transition_snapshot), "--exact"]) == 1
+    assert "Unexpected extra required status checks configured:" in capsys.readouterr().err

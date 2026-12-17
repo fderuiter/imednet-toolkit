@@ -3,6 +3,7 @@
 import copy
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -2353,6 +2354,7 @@ def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
 
 def test_verification_docs_and_skills_specify_workspace_quality_all() -> None:
     checked_paths = [
+        ROOT / "AGENTS.md",
         ROOT / "docs/how-to/verification.rst",
         ROOT / ".agents/skills/README.md",
         ROOT / ".agents/skills/verification-before-completion/SKILL.md",
@@ -2367,6 +2369,339 @@ def test_verification_docs_and_skills_specify_workspace_quality_all() -> None:
         text = skill_doc.read_text(encoding="utf-8")
         assert "quality:all packages" not in text, (
             f"Stale package-scoped quality:all in {skill_doc}"
+        )
+
+
+def _extract_markdown_bullet(text: str, heading: str) -> str:
+    prefix = f"- **{heading}:**"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped
+    raise AssertionError(f"Missing markdown bullet {prefix!r}")
+
+
+def _extract_mypy_targets(project: dict) -> list[str]:
+    mypy_script = str(project["tool"]["hatch"]["envs"]["lint"]["scripts"]["mypy-check"])
+    match = re.search(r"\{args:([^}]+)\}", mypy_script)
+    assert match is not None, f"Could not parse mypy-check targets from {mypy_script!r}"
+    return [token for token in match.group(1).split() if token]
+
+
+def _extract_quality_gate_tokens(
+    commands: list[tuple[str, list[str]]],
+) -> list[tuple[str, tuple[str, ...]]]:
+    gate_tokens: list[tuple[str, tuple[str, ...]]] = []
+    for label, argv in commands:
+        script_tokens = [arg for arg in argv if arg.startswith("scripts/") and arg.endswith(".py")]
+        if script_tokens:
+            gate_tokens.append((label, (script_tokens[0],)))
+            continue
+        if argv[:2] == ["uvx", "--from"] and len(argv) >= 4:
+            gate_tokens.append((label, (argv[3],)))
+            continue
+        if "-m" in argv:
+            mod_idx = argv.index("-m")
+            module_name = argv[mod_idx + 1]
+            flags = tuple(arg for arg in argv[mod_idx + 2 :] if arg.startswith("--"))
+            gate_tokens.append((label, (module_name, *flags)))
+            continue
+        gate_tokens.append((label, (label,)))
+    return gate_tokens
+
+
+def _assert_verification_guides_parity(
+    agents_text: str,
+    verification_rst_text: str,
+    project: dict,
+    hooks: dict,
+    pipeline: dict,
+    quality_gate_commands: list[tuple[str, list[str]]],
+) -> None:
+    pre_commit_version = project["tool"]["imednet"]["quality-pins"]["pre-commit"]
+    pinned_pre_commit_cmd = (
+        f'uvx --from "pre-commit=={pre_commit_version}" pre-commit run --all-files'
+    )
+
+    for doc_name, text in (
+        ("AGENTS.md", agents_text),
+        ("docs/how-to/verification.rst", verification_rst_text),
+    ):
+        assert pinned_pre_commit_cmd in text, (
+            f"{doc_name} must specify pinned pre-commit command {pinned_pre_commit_cmd!r}"
+        )
+        assert re.search(r"\buvx\s+pre-commit\b", text) is None, (
+            f"{doc_name} must not specify unpinned 'uvx pre-commit'"
+        )
+
+    hook_ids = {
+        hook["id"]
+        for repo in hooks.get("repos", [])
+        for hook in repo.get("hooks", [])
+        if isinstance(hook, dict) and "id" in hook
+    }
+
+    pre_commit_bullet = _extract_markdown_bullet(agents_text, "Pre-commit")
+    fast_hygiene_bullet = _extract_markdown_bullet(agents_text, "Fast Hygiene Checks")
+    strict_typing_bullet = _extract_markdown_bullet(agents_text, "Strict Typing")
+    ci_graph_bullet = _extract_markdown_bullet(agents_text, "CI Pipeline Graph")
+    quality_bullet = _extract_markdown_bullet(agents_text, "Quality & Security Audits")
+
+    fast_checks_match = re.search(
+        r"``fast-checks``\s+executes\s+``pre-commit``\s*\(([^)]+)\)",
+        verification_rst_text,
+        re.DOTALL,
+    )
+    assert fast_checks_match is not None, (
+        "docs/how-to/verification.rst must document the fast-checks pre-commit hook list"
+    )
+    fast_checks_hooks_text = fast_checks_match.group(1)
+
+    if "zizmor" in hook_ids:
+        assert "zizmor" in pre_commit_bullet, (
+            "AGENTS.md Pre-commit bullet must document the local zizmor hook"
+        )
+        assert "zizmor" in fast_checks_hooks_text, (
+            "docs/how-to/verification.rst fast-checks pre-commit hook list must document zizmor"
+        )
+
+    assert "scripts/run_fast_hygiene_checks.py" in fast_hygiene_bullet, (
+        "AGENTS.md Fast Hygiene Checks bullet must reference scripts/run_fast_hygiene_checks.py"
+    )
+    assert "scripts/run_fast_hygiene_checks.py" in verification_rst_text, (
+        "docs/how-to/verification.rst must reference scripts/run_fast_hygiene_checks.py"
+    )
+
+    quality_job_match = re.search(
+        r"after\s+``plan``,\s+``quality``\s*\(([^)]+)\)",
+        verification_rst_text,
+        re.DOTALL,
+    )
+    assert quality_job_match is not None, (
+        "docs/how-to/verification.rst must document the CI quality job gates"
+    )
+    quality_job_text = quality_job_match.group(1)
+
+    for label, tokens in _extract_quality_gate_tokens(quality_gate_commands):
+        for token in tokens:
+            assert token in quality_bullet, (
+                f"AGENTS.md Quality & Security Audits bullet missing gate {label!r} token {token!r}"
+            )
+            assert token in verification_rst_text, (
+                f"docs/how-to/verification.rst missing gate {label!r} token {token!r}"
+            )
+            assert token in quality_job_text, (
+                f"docs/how-to/verification.rst CI quality job summary missing gate {label!r} token {token!r}"
+            )
+
+    mypy_targets = _extract_mypy_targets(project)
+    for target in mypy_targets:
+        assert target in strict_typing_bullet, (
+            f"AGENTS.md Strict Typing bullet missing mypy target {target!r}"
+        )
+    assert re.search(r"\b\d+\s+CI-checked\s+files\b", strict_typing_bullet) is None, (
+        "AGENTS.md Strict Typing bullet must not hardcode a mypy file count"
+    )
+    assert re.search(r"\ball\s+\d+\b", strict_typing_bullet) is None, (
+        "AGENTS.md Strict Typing bullet must not hardcode a file count"
+    )
+
+    ci_jobs = pipeline["jobs"]
+    ci_gate_needs = ci_jobs["ci-gate"]["needs"]
+    for job_id in (*ci_gate_needs, "ci-gate"):
+        assert f"`{job_id}`" in ci_graph_bullet, (
+            f"AGENTS.md CI Pipeline Graph bullet missing CI job `{job_id}`"
+        )
+    if "fuzzing" not in ci_jobs:
+        assert "`fuzzing`" not in ci_graph_bullet, (
+            "AGENTS.md CI Pipeline Graph bullet must not list obsolete standalone `fuzzing` job"
+        )
+    assert "scripts/install_and_verify_wheels.py" in ci_graph_bullet, (
+        "AGENTS.md CI Pipeline Graph bullet must reference scripts/install_and_verify_wheels.py"
+    )
+    assert "source-mode" in ci_graph_bullet or "source mode" in ci_graph_bullet, (
+        "AGENTS.md CI Pipeline Graph bullet must distinguish editable source mode"
+    )
+    assert "wheel mode" in ci_graph_bullet or "wheel-mode" in ci_graph_bullet, (
+        "AGENTS.md CI Pipeline Graph bullet must distinguish wheel mode"
+    )
+
+
+def test_verification_guides_match_ci_and_quality_manifests() -> None:
+    from scripts.run_quality_gates import build_commands, load_tool_pins
+
+    project, hooks, _typos_cfg, pipeline = _load_guardrail_manifests()
+    pins = load_tool_pins(ROOT / "pyproject.toml")
+    quality_gate_commands = build_commands(pins, with_pre_commit=False)
+    agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    verification_rst_text = (ROOT / "docs/how-to/verification.rst").read_text(encoding="utf-8")
+
+    _assert_verification_guides_parity(
+        agents_text,
+        verification_rst_text,
+        project,
+        hooks,
+        pipeline,
+        quality_gate_commands,
+    )
+
+
+def _mutate_agents_unpinned_pre_commit(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    return (
+        re.sub(
+            r'uvx --from "pre-commit==[^"]+" pre-commit run --all-files',
+            "uvx pre-commit run --all-files",
+            agents_text,
+        ),
+        verification_rst_text,
+    )
+
+
+def _mutate_verification_rst_unpinned_pre_commit(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    return (
+        agents_text,
+        re.sub(
+            r'uvx --from "pre-commit==[^"]+" pre-commit run --all-files',
+            "uvx pre-commit run --all-files",
+            verification_rst_text,
+        ),
+    )
+
+
+def _mutate_agents_missing_zizmor_pre_commit_hook(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    lines = [
+        line.replace("zizmor", "action-check")
+        if line.strip().startswith("- **Pre-commit:**")
+        else line
+        for line in agents_text.splitlines()
+    ]
+    return "\n".join(lines), verification_rst_text
+
+
+def _mutate_verification_rst_missing_zizmor_pre_commit_hook(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    mutated = re.sub(
+        r"(``fast-checks``\s+executes\s+``pre-commit``\s*\([^)]*)zizmor([^)]*\))",
+        r"\1action-check\2",
+        verification_rst_text,
+        flags=re.DOTALL,
+    )
+    return agents_text, mutated
+
+
+def _mutate_agents_missing_ruff_baseline_gate(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    return agents_text.replace("scripts/check_ruff_baseline.py", "ruff"), verification_rst_text
+
+
+def _mutate_verification_rst_missing_zizmor_quality_gate(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    mutated = re.sub(
+        r"(after\s+``plan``,\s+``quality``\s*\([^)]*)zizmor([^)]*\))",
+        r"\1workflow-audit\2",
+        verification_rst_text,
+        flags=re.DOTALL,
+    )
+    return agents_text, mutated
+
+
+def _mutate_agents_missing_vulture_gate(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    return agents_text.replace("vulture", "dead-code"), verification_rst_text
+
+
+def _mutate_agents_hardcoded_mypy_count(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    lines = [
+        f"{line} (all 299 CI-checked files)"
+        if line.strip().startswith("- **Strict Typing:**")
+        else line
+        for line in agents_text.splitlines()
+    ]
+    return "\n".join(lines), verification_rst_text
+
+
+def _mutate_agents_missing_mypy_target(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    lines = [
+        line.replace("tests/typing/endpoint_contracts.py", "tests/typing/")
+        if line.strip().startswith("- **Strict Typing:**")
+        else line
+        for line in agents_text.splitlines()
+    ]
+    return "\n".join(lines), verification_rst_text
+
+
+def _mutate_agents_missing_ci_job(agents_text: str, verification_rst_text: str) -> tuple[str, str]:
+    return agents_text.replace("`workspace-contracts`", "workspace checks"), verification_rst_text
+
+
+def _mutate_agents_reintroduced_standalone_fuzzing_job(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    lines = [
+        f"{line} `fuzzing`" if line.strip().startswith("- **CI Pipeline Graph:**") else line
+        for line in agents_text.splitlines()
+    ]
+    return "\n".join(lines), verification_rst_text
+
+
+def _mutate_agents_missing_wheel_verifier_script(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    return (
+        agents_text.replace("scripts/install_and_verify_wheels.py", "IMEDNET_TEST_WHEELS=1"),
+        verification_rst_text,
+    )
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        _mutate_agents_unpinned_pre_commit,
+        _mutate_verification_rst_unpinned_pre_commit,
+        _mutate_agents_missing_zizmor_pre_commit_hook,
+        _mutate_verification_rst_missing_zizmor_pre_commit_hook,
+        _mutate_agents_missing_ruff_baseline_gate,
+        _mutate_verification_rst_missing_zizmor_quality_gate,
+        _mutate_agents_missing_vulture_gate,
+        _mutate_agents_hardcoded_mypy_count,
+        _mutate_agents_missing_mypy_target,
+        _mutate_agents_missing_ci_job,
+        _mutate_agents_reintroduced_standalone_fuzzing_job,
+        _mutate_agents_missing_wheel_verifier_script,
+    ],
+)
+def test_verification_guides_parity_rejects_simulated_drift(mutator) -> None:
+    from scripts.run_quality_gates import build_commands, load_tool_pins
+
+    project, hooks, _typos_cfg, pipeline = _load_guardrail_manifests()
+    pins = load_tool_pins(ROOT / "pyproject.toml")
+    quality_gate_commands = build_commands(pins, with_pre_commit=False)
+    agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    verification_rst_text = (ROOT / "docs/how-to/verification.rst").read_text(encoding="utf-8")
+
+    mutated_agents, mutated_verification = mutator(agents_text, verification_rst_text)
+    with pytest.raises(AssertionError):
+        _assert_verification_guides_parity(
+            mutated_agents,
+            mutated_verification,
+            project,
+            hooks,
+            pipeline,
+            quality_gate_commands,
         )
 
 
@@ -2675,6 +3010,9 @@ def test_branch_protection_drift_workflow_is_read_only_and_scheduled() -> None:
     verify_step = next(
         s for s in steps if "scripts/verify_branch_protection.py" in str(s.get("run", ""))
     )
+    run_tokens = shlex.split(str(verify_step["run"]), comments=True)
+    script_index = run_tokens.index("scripts/verify_branch_protection.py")
+    assert "--exact" in run_tokens[script_index + 1 :]
     assert verify_step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
     assert verify_step["env"]["GITHUB_REPOSITORY"] == "${{ github.repository }}"
 
