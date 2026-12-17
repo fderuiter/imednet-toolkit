@@ -147,6 +147,7 @@ _PREFIX_PATTERN = re.compile(r"^[A-Za-z0-9_./-]+$")
 _BATCH_UNSAFE_PATTERN = re.compile(r"[^A-Za-z0-9_]+")
 _FIRST_CAP_RE = re.compile(r"(.)([A-Z][a-z]+)")
 _ALL_CAP_RE = re.compile(r"([a-z0-9])([A-Z])")
+_WATERMARK_SEED_DOMAIN_CHUNK_SIZE = 100
 _WAREHOUSE_RECORD_COLUMNS: tuple[str, ...] = (
     "study_key",
     "interval_id",
@@ -2312,6 +2313,132 @@ class _SnowflakeSinkCoreMixin:
                 domains.append(dom_upper)
         return domains
 
+    @staticmethod
+    def _parse_positive_seq(raw_val: Any) -> int | None:
+        if raw_val is None or isinstance(raw_val, (bool, NonCallableMock)):
+            return None
+        try:
+            seq_int = int(raw_val)
+        except (TypeError, ValueError):
+            return None
+        return seq_int if seq_int > 0 else None
+
+    @classmethod
+    def _extract_snowflake_watermark_rows(
+        cls,
+        rows: Any,
+        chunk: Sequence[tuple[str, str]],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if isinstance(rows, NonCallableMock) or not hasattr(rows, "__iter__"):
+            return
+        if len(chunk) == 1:
+            dom = chunk[0][0]
+            for row in rows:
+                if isinstance(row, Mapping):
+                    raw_u = row.get("USUBJID") or row.get("usubjid")
+                    raw_s = next(
+                        (v for k, v in row.items() if str(k).upper() != "USUBJID"),
+                        None,
+                    )
+                elif isinstance(row, (tuple, list)) and len(row) >= 2:
+                    raw_u, raw_s = row[0], row[1]
+                else:
+                    continue
+                if raw_u is None or isinstance(raw_u, NonCallableMock):
+                    continue
+                usubj = str(raw_u).strip()
+                seq_int = cls._parse_positive_seq(raw_s)
+                if usubj and seq_int is not None:
+                    dom_map = seeded_by_domain.setdefault(dom, {})
+                    dom_map[usubj] = max(dom_map.get(usubj, 0), seq_int)
+            return
+
+        for row in rows:
+            if isinstance(row, Mapping):
+                row_upper = {str(k).upper(): v for k, v in row.items()}
+                raw_u = row_upper.get("USUBJID")
+                if raw_u is None or isinstance(raw_u, NonCallableMock):
+                    continue
+                usubj = str(raw_u).strip()
+                if not usubj:
+                    continue
+                for dom, seq_col in chunk:
+                    seq_int = cls._parse_positive_seq(row_upper.get(seq_col.upper()))
+                    if seq_int is not None:
+                        dom_map = seeded_by_domain.setdefault(dom, {})
+                        dom_map[usubj] = max(dom_map.get(usubj, 0), seq_int)
+            elif isinstance(row, (tuple, list)) and len(row) >= 2:
+                raw_u = row[0]
+                if raw_u is None or isinstance(raw_u, NonCallableMock):
+                    continue
+                usubj = str(raw_u).strip()
+                if not usubj:
+                    continue
+                for idx, (dom, _seq_col) in enumerate(chunk, start=1):
+                    if idx >= len(row):
+                        break
+                    seq_int = cls._parse_positive_seq(row[idx])
+                    if seq_int is not None:
+                        dom_map = seeded_by_domain.setdefault(dom, {})
+                        dom_map[usubj] = max(dom_map.get(usubj, 0), seq_int)
+
+    def _build_snowflake_watermark_query(
+        self,
+        target_table: str,
+        chunk: Sequence[tuple[str, str]],
+        *,
+        has_study_col: bool,
+        has_domain_col: bool,
+    ) -> tuple[str, list[Any]]:
+        cfg = self._cfg
+        if len(chunk) == 1:
+            dom, seq_col = chunk[0]
+            q_seq = _quote_identifier(seq_col)
+            where_parts: list[str] = [f"{q_seq} IS NOT NULL", '"USUBJID" IS NOT NULL']
+            params: list[Any] = []
+            if has_study_col:
+                where_parts.append('"STUDYID" = %s')
+                params.append(cfg.study_key)
+            if has_domain_col:
+                where_parts.append('"DOMAIN" = %s')
+                params.append(dom)
+            sql = (
+                f'SELECT "USUBJID", MAX({q_seq}) FROM {target_table} '  # noqa: S608
+                f"WHERE {' AND '.join(where_parts)} GROUP BY \"USUBJID\""
+            )
+            return sql, params
+
+        select_parts: list[str] = ['"USUBJID"']
+        params = []
+        for dom, seq_col in chunk:
+            q_seq = _quote_identifier(seq_col)
+            if has_domain_col:
+                select_parts.append(f'MAX(CASE WHEN "DOMAIN" = %s THEN {q_seq} END) AS {q_seq}')
+                params.append(dom)
+            else:
+                select_parts.append(f"MAX({q_seq}) AS {q_seq}")
+
+        where_parts = ['"USUBJID" IS NOT NULL']
+        if has_study_col:
+            where_parts.append('"STUDYID" = %s')
+            params.append(cfg.study_key)
+        if has_domain_col:
+            placeholders = ", ".join(["%s"] * len(chunk))
+            where_parts.append(f'"DOMAIN" IN ({placeholders})')
+            params.extend(dom for dom, _ in chunk)
+        else:
+            non_null_seq = " OR ".join(
+                f"{_quote_identifier(seq_col)} IS NOT NULL" for _, seq_col in chunk
+            )
+            where_parts.append(f"({non_null_seq})")
+
+        sql = (
+            f"SELECT {', '.join(select_parts)} FROM {target_table} "  # noqa: S608
+            f"WHERE {' AND '.join(where_parts)} GROUP BY \"USUBJID\""
+        )
+        return sql, params
+
     def _seed_target_watermarks_sync(self, records: Sequence[Any]) -> None:
         """Seed missing domain sequence watermarks from existing Snowflake rows."""
         cfg = self._cfg
@@ -2339,57 +2466,28 @@ class _SnowflakeSinkCoreMixin:
             cols_upper = self._inspect_existing_table_columns(cur, target_table)
             if not cols_upper or "USUBJID" not in cols_upper:
                 return
+            queryable_domains = [
+                (dom, f"{dom}SEQ")
+                for dom in domains_to_query
+                if f"{dom}SEQ" in cols_upper and _IDENTIFIER_PATTERN.match(f"{dom}SEQ")
+            ]
+            if not queryable_domains:
+                return
             has_domain_col = "DOMAIN" in cols_upper
             has_study_col = "STUDYID" in cols_upper
-            for dom in domains_to_query:
-                seq_col = f"{dom}SEQ"
-                if seq_col not in cols_upper:
-                    continue
-                q_seq = _quote_identifier(seq_col)
-                where_parts: list[str] = [f"{q_seq} IS NOT NULL", '"USUBJID" IS NOT NULL']
-                params: list[Any] = []
-                if has_study_col:
-                    where_parts.append('"STUDYID" = %s')
-                    params.append(cfg.study_key)
-                if has_domain_col:
-                    where_parts.append('"DOMAIN" = %s')
-                    params.append(dom)
-                cur.execute(
-                    f'SELECT "USUBJID", MAX({q_seq}) FROM {target_table} '  # noqa: S608
-                    f"WHERE {' AND '.join(where_parts)} GROUP BY \"USUBJID\"",
-                    params,
-                )  # nosem
-                rows = cur.fetchall()
-                if isinstance(rows, NonCallableMock) or not hasattr(rows, "__iter__"):
-                    continue
-                seeded: dict[str, int] = {}
-                for row in rows:
-                    if isinstance(row, Mapping):
-                        raw_u = row.get("USUBJID") or row.get("usubjid")
-                        raw_s = next(
-                            (v for k, v in row.items() if str(k).upper() != "USUBJID"),
-                            None,
-                        )
-                    elif isinstance(row, (tuple, list)) and len(row) >= 2:
-                        raw_u, raw_s = row[0], row[1]
-                    else:
-                        continue
-                    if (
-                        raw_u is None
-                        or raw_s is None
-                        or isinstance(raw_u, NonCallableMock)
-                        or isinstance(raw_s, (bool, NonCallableMock))
-                    ):
-                        continue
-                    usubj = str(raw_u).strip()
-                    if not usubj:
-                        continue
-                    try:
-                        seq_int = int(raw_s)
-                    except (TypeError, ValueError):
-                        continue
-                    if seq_int > 0:
-                        seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+            seeded_by_domain: dict[str, dict[str, int]] = {}
+            chunk_size = max(1, _WATERMARK_SEED_DOMAIN_CHUNK_SIZE)
+            for idx in range(0, len(queryable_domains), chunk_size):
+                chunk = queryable_domains[idx : idx + chunk_size]
+                sql, params = self._build_snowflake_watermark_query(
+                    target_table,
+                    chunk,
+                    has_study_col=has_study_col,
+                    has_domain_col=has_domain_col,
+                )
+                cur.execute(sql, params)  # nosem
+                self._extract_snowflake_watermark_rows(cur.fetchall(), chunk, seeded_by_domain)
+            for dom, seeded in seeded_by_domain.items():
                 if seeded:
                     session_obj.seed_watermarks(dom, seeded)
         finally:

@@ -124,6 +124,7 @@ _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_$]+$")
 _CYPHER_PROP_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SDTM_DOMAIN_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SDTM_SEQ_PROP_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*SEQ$")
+_WATERMARK_SEED_DOMAIN_CHUNK_SIZE = 100
 
 
 @dataclass
@@ -574,15 +575,18 @@ class _Neo4jSinkCoreMixin:
     def _extract_seeded_seq_from_neo4j_record(rec: Any, seeded: dict[str, int]) -> None:
         if isinstance(rec, NonCallableMock):
             return
-        try:
-            raw_usubj = rec["usubjid"] if not isinstance(rec, Mapping) else rec.get("usubjid")
-            raw_seq = rec["max_seq"] if not isinstance(rec, Mapping) else rec.get("max_seq")
-        except Exception:
-            if isinstance(rec, Mapping):
-                raw_usubj = rec.get("usubjid")
-                raw_seq = rec.get("max_seq")
-            else:
-                return
+        if isinstance(rec, (tuple, list)) and len(rec) >= 2:
+            raw_usubj, raw_seq = rec[0], rec[1]
+        else:
+            try:
+                raw_usubj = rec["usubjid"] if not isinstance(rec, Mapping) else rec.get("usubjid")
+                raw_seq = rec["max_seq"] if not isinstance(rec, Mapping) else rec.get("max_seq")
+            except Exception:
+                if isinstance(rec, Mapping):
+                    raw_usubj = rec.get("usubjid")
+                    raw_seq = rec.get("max_seq")
+                else:
+                    return
         if (
             raw_usubj is None
             or raw_seq is None
@@ -600,6 +604,117 @@ class _Neo4jSinkCoreMixin:
         if seq_int > 0:
             seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
 
+    @staticmethod
+    def _extract_seeded_seq_from_multi_neo4j_record(
+        rec: Any,
+        valid_domains: set[str],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if isinstance(rec, NonCallableMock):
+            return
+        if isinstance(rec, (tuple, list)) and len(rec) >= 3:
+            raw_dom, raw_usubj, raw_seq = rec[0], rec[1], rec[2]
+        elif isinstance(rec, Mapping):
+            raw_dom = rec.get("domain") or rec.get("DOMAIN")
+            raw_usubj = rec.get("usubjid") or rec.get("USUBJID")
+            raw_seq = rec.get("max_seq")
+        else:
+            try:
+                raw_dom = rec["domain"]
+                raw_usubj = rec["usubjid"]
+                raw_seq = rec["max_seq"]
+            except Exception:
+                return
+        if (
+            raw_dom is None
+            or raw_usubj is None
+            or raw_seq is None
+            or isinstance(raw_dom, NonCallableMock)
+            or isinstance(raw_usubj, NonCallableMock)
+            or isinstance(raw_seq, (bool, NonCallableMock))
+        ):
+            return
+        dom = str(raw_dom).strip().upper()
+        usubj = str(raw_usubj).strip()
+        if not dom or dom not in valid_domains or not usubj:
+            return
+        try:
+            seq_int = int(raw_seq)
+        except (TypeError, ValueError):
+            return
+        if seq_int > 0:
+            dom_map = seeded_by_domain.setdefault(dom, {})
+            dom_map[usubj] = max(dom_map.get(usubj, 0), seq_int)
+
+    def _collect_unseeded_watermark_domains(
+        self,
+        records: Sequence[Any],
+        session_obj: Any,
+    ) -> list[str]:
+        domains_to_query: list[str] = []
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            seq_prop = f"{dom}SEQ"
+            if (
+                not session_obj.has_domain_watermarks(dom)
+                and _SDTM_DOMAIN_PATTERN.fullmatch(dom) is not None
+                and _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is not None
+            ):
+                domains_to_query.append(dom)
+        return domains_to_query
+
+    def _build_watermark_seed_query(self, domains: Sequence[str]) -> tuple[str, dict[str, Any]]:
+        if len(domains) == 1:
+            dom = domains[0]
+            seq_prop = f"{dom}SEQ"
+            if _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is None:
+                return "", {}
+            seed_cypher = (
+                "MATCH (r:Record {STUDYID: $study_key, DOMAIN: $domain})\n"
+                f"WHERE r.USUBJID IS NOT NULL AND r.{seq_prop} IS NOT NULL\n"
+                f"RETURN r.USUBJID AS usubjid, max(r.{seq_prop}) AS max_seq\n"
+            )
+            return seed_cypher, {"study_key": self._study_key, "domain": dom}
+
+        when_clauses: list[str] = []
+        validated_domains: list[str] = []
+        for dom in domains:
+            seq_prop = f"{dom}SEQ"
+            if (
+                _SDTM_DOMAIN_PATTERN.fullmatch(dom) is None
+                or _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is None
+            ):
+                continue
+            validated_domains.append(dom)
+            when_clauses.append(f"WHEN '{dom}' THEN r.{seq_prop}")
+        if not validated_domains:
+            return "", {}
+        case_expr = "CASE r.DOMAIN " + " ".join(when_clauses) + " END"
+        seed_cypher = (
+            "MATCH (r:Record {STUDYID: $study_key})\n"
+            "WHERE r.DOMAIN IN $domains AND r.USUBJID IS NOT NULL\n"
+            f"WITH r.DOMAIN AS domain, r.USUBJID AS usubjid, {case_expr} AS seq_val\n"
+            "WHERE seq_val IS NOT NULL\n"
+            "RETURN domain, usubjid, max(seq_val) AS max_seq\n"
+        )
+        return seed_cypher, {"study_key": self._study_key, "domains": validated_domains}
+
+    def _apply_neo4j_watermark_record(
+        self,
+        rec: Any,
+        chunk: Sequence[str],
+        chunk_set: set[str],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if len(chunk) == 1:
+            self._extract_seeded_seq_from_neo4j_record(
+                rec, seeded_by_domain.setdefault(chunk[0], {})
+            )
+        else:
+            self._extract_seeded_seq_from_multi_neo4j_record(rec, chunk_set, seeded_by_domain)
+
     def _seed_target_watermarks_sync(self, records: Sequence[Any], driver: Any) -> None:
         """Seed missing domain sequence watermarks from existing Neo4j Record nodes."""
         if not self.config.as_sdtm or not (
@@ -607,34 +722,27 @@ class _Neo4jSinkCoreMixin:
         ):
             return
         session_obj = get_or_create_sdtm_lineage_session(self)
-        domains_to_query: list[str] = []
-        for dom in self._resolve_batch_non_dm_domains(records):
-            if dom in self._seeded_target_domains:
-                continue
-            self._seeded_target_domains.add(dom)
-            if not session_obj.has_domain_watermarks(dom):
-                domains_to_query.append(dom)
+        domains_to_query = self._collect_unseeded_watermark_domains(records, session_obj)
         if not domains_to_query:
             return
         database = str(getattr(self.config, "database", "neo4j"))
+        seeded_by_domain: dict[str, dict[str, int]] = {}
+        chunk_size = max(1, _WATERMARK_SEED_DOMAIN_CHUNK_SIZE)
         with driver.session(database=database) as neo_session:
-            for dom in domains_to_query:
-                seq_prop = f"{dom}SEQ"
-                if _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is None:
+            for idx in range(0, len(domains_to_query), chunk_size):
+                chunk = domains_to_query[idx : idx + chunk_size]
+                seed_cypher, params = self._build_watermark_seed_query(chunk)
+                if not seed_cypher:
                     continue
-                seed_cypher = (
-                    "MATCH (r:Record {STUDYID: $study_key, DOMAIN: $domain})\n"
-                    f"WHERE r.USUBJID IS NOT NULL AND r.{seq_prop} IS NOT NULL\n"
-                    f"RETURN r.USUBJID AS usubjid, max(r.{seq_prop}) AS max_seq\n"
-                )
-                res = neo_session.run(seed_cypher, study_key=self._study_key, domain=dom)
+                res = neo_session.run(seed_cypher, **params)
                 if isinstance(res, NonCallableMock) or not hasattr(res, "__iter__"):
                     continue
-                seeded: dict[str, int] = {}
+                chunk_set = set(chunk)
                 for rec in res:
-                    self._extract_seeded_seq_from_neo4j_record(rec, seeded)
-                if seeded:
-                    session_obj.seed_watermarks(dom, seeded)
+                    self._apply_neo4j_watermark_record(rec, chunk, chunk_set, seeded_by_domain)
+        for dom, seeded in seeded_by_domain.items():
+            if seeded:
+                session_obj.seed_watermarks(dom, seeded)
 
     async def _seed_target_watermarks_async(self, records: Sequence[Any], driver: Any) -> None:
         """Asynchronously seed missing domain sequence watermarks from existing Neo4j Record nodes."""
@@ -643,38 +751,31 @@ class _Neo4jSinkCoreMixin:
         ):
             return
         session_obj = get_or_create_sdtm_lineage_session(self)
-        domains_to_query: list[str] = []
-        for dom in self._resolve_batch_non_dm_domains(records):
-            if dom in self._seeded_target_domains:
-                continue
-            self._seeded_target_domains.add(dom)
-            if not session_obj.has_domain_watermarks(dom):
-                domains_to_query.append(dom)
+        domains_to_query = self._collect_unseeded_watermark_domains(records, session_obj)
         if not domains_to_query:
             return
         database = str(getattr(self.config, "database", "neo4j"))
+        seeded_by_domain: dict[str, dict[str, int]] = {}
+        chunk_size = max(1, _WATERMARK_SEED_DOMAIN_CHUNK_SIZE)
         async with driver.session(database=database) as neo_session:
-            for dom in domains_to_query:
-                seq_prop = f"{dom}SEQ"
-                if _SDTM_SEQ_PROP_PATTERN.fullmatch(seq_prop) is None:
+            for idx in range(0, len(domains_to_query), chunk_size):
+                chunk = domains_to_query[idx : idx + chunk_size]
+                seed_cypher, params = self._build_watermark_seed_query(chunk)
+                if not seed_cypher:
                     continue
-                seed_cypher = (
-                    "MATCH (r:Record {STUDYID: $study_key, DOMAIN: $domain})\n"
-                    f"WHERE r.USUBJID IS NOT NULL AND r.{seq_prop} IS NOT NULL\n"
-                    f"RETURN r.USUBJID AS usubjid, max(r.{seq_prop}) AS max_seq\n"
-                )
-                res = await neo_session.run(seed_cypher, study_key=self._study_key, domain=dom)
+                res = await neo_session.run(seed_cypher, **params)
                 if isinstance(res, NonCallableMock):
                     continue
-                seeded: dict[str, int] = {}
+                chunk_set = set(chunk)
                 if hasattr(res, "__aiter__"):
                     async for rec in res:
-                        self._extract_seeded_seq_from_neo4j_record(rec, seeded)
+                        self._apply_neo4j_watermark_record(rec, chunk, chunk_set, seeded_by_domain)
                 elif hasattr(res, "__iter__"):
                     for rec in res:
-                        self._extract_seeded_seq_from_neo4j_record(rec, seeded)
-                if seeded:
-                    session_obj.seed_watermarks(dom, seeded)
+                        self._apply_neo4j_watermark_record(rec, chunk, chunk_set, seeded_by_domain)
+        for dom, seeded in seeded_by_domain.items():
+            if seeded:
+                session_obj.seed_watermarks(dom, seeded)
 
     def _prepare_cypher_batches(
         self,
