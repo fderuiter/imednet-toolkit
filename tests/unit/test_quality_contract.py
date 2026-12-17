@@ -1322,11 +1322,21 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     assert copilot_triggers["push"]["branches"] == ["main"]
     assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["push"]["paths"]
     assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["pull_request"]["paths"]
-    assert (
-        copilot["concurrency"]["group"]
-        == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+    assert set(copilot_triggers["pull_request"]["types"]) == {
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+    }
+    assert copilot["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    copilot_job = copilot["jobs"]["copilot-setup-steps"]
+    assert " ".join(str(copilot_job.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
     )
-    copilot_steps = copilot["jobs"]["copilot-setup-steps"]["steps"]
+    copilot_steps = copilot_job["steps"]
     assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in copilot_steps)
 
     pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
@@ -2523,6 +2533,7 @@ def test_semantic_pr_title_workflow_contract() -> None:
         "edited",
         "synchronize",
         "reopened",
+        "closed",
     ]
     assert wf["concurrency"]["cancel-in-progress"] is True
     assert "github.event.pull_request.number" in wf["concurrency"]["group"]
@@ -2532,6 +2543,9 @@ def test_semantic_pr_title_workflow_contract() -> None:
     assert list(jobs) == ["semantic-pr-title"]
     job = jobs["semantic-pr-title"]
     assert job["name"] == "Semantic PR Title"
+    assert " ".join(str(job.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
+    )
     assert job["runs-on"] == "ubuntu-latest"
     assert job["timeout-minutes"] == 5
     assert job["permissions"] == {"pull-requests": "read"}
@@ -2935,10 +2949,19 @@ def test_codeql_workflow_enforces_advanced_setup_pr_concurrency_and_security() -
     assert isinstance(triggers.get("schedule"), list) and len(triggers["schedule"]) == 1
     assert "cron" in triggers["schedule"][0]
 
+    expected_concurrency_group = (
+        "codeql-${{ github.event.pull_request.number || "
+        "format('{0}-{1}', github.ref, github.event_name) }}"
+    )
     assert wf["concurrency"] == {
-        "group": "codeql-${{ github.event.pull_request.number || github.ref }}",
+        "group": expected_concurrency_group,
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
+    fallback_expr = wf["concurrency"]["group"].split("||", 1)[1]
+    assert "github.event_name" in fallback_expr, (
+        "codeql.yml concurrency.group must include github.event_name in the non-PR "
+        "fallback branch so push, schedule, and workflow_dispatch cannot share a group"
+    )
     assert wf["permissions"] == {}
 
     analyze = wf["jobs"]["analyze"]
