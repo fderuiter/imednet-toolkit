@@ -51,7 +51,12 @@ def test_sphinx_seo_hooks_emit_meta_tags_sitemap_robots_and_404(tmp_path: Path) 
     static_dir = src_dir / "_static"
     static_dir.mkdir(parents=True)
 
-    shutil.copy2(REPO_ROOT / "docs" / "_static" / "logo.png", static_dir / "logo.png")
+    logo_src = REPO_ROOT / "docs" / "_static" / "logo.png"
+    social_src = REPO_ROOT / "docs" / "_static" / "social-preview.png"
+    assert logo_src.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert social_src.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    shutil.copy2(logo_src, static_dir / "logo.png")
+    shutil.copy2(social_src, static_dir / "social-preview.png")
     (static_dir / "custom.css").write_text("body {}\n", encoding="utf-8")
     (static_dir / "code_blocks.js").write_text("", encoding="utf-8")
     (static_dir / "showcase.js").write_text("", encoding="utf-8")
@@ -138,11 +143,12 @@ def test_sphinx_seo_hooks_emit_meta_tags_sitemap_robots_and_404(tmp_path: Path) 
         '<meta property="og:url" content="https://fderuiter.github.io/imednet-toolkit/" />'
         in index_html
     )
-    assert (
-        '<meta property="og:image" content="https://fderuiter.github.io/imednet-toolkit/_static/logo.png" />'
-        in index_html
-    )
-    assert '<meta name="twitter:card" content="summary" />' in index_html
+    expected_social_img = "https://fderuiter.github.io/imednet-toolkit/_static/social-preview.png"
+    assert f'<meta property="og:image" content="{expected_social_img}" />' in index_html
+    assert '<meta property="og:image:width" content="1280" />' in index_html
+    assert '<meta property="og:image:height" content="640" />' in index_html
+    assert '<meta name="twitter:card" content="summary_large_image" />' in index_html
+    assert f'<meta name="twitter:image" content="{expected_social_img}" />' in index_html
 
     # Verify guide.html extracts body paragraph description (skipping .. note:: admonition)
     guide_html = (out_dir / "guide.html").read_text(encoding="utf-8")
@@ -162,9 +168,9 @@ def test_sphinx_seo_hooks_emit_meta_tags_sitemap_robots_and_404(tmp_path: Path) 
     assert 'src="_static/' not in not_found_html
     assert 'href="/imednet-toolkit/index.html"' in not_found_html
     assert 'href="/imednet-toolkit/guide.html"' in not_found_html
-    assert (
-        'content="https://fderuiter.github.io/imednet-toolkit/_static/logo.png"' in not_found_html
-    )
+    assert f'<meta property="og:image" content="{expected_social_img}" />' in not_found_html
+    assert f'<meta name="twitter:image" content="{expected_social_img}" />' in not_found_html
+    assert '<meta name="twitter:card" content="summary_large_image" />' in not_found_html
 
     assert not (out_dir / "_includes" / "install_extensions.html").exists()
 
@@ -212,7 +218,13 @@ def test_sphinx_seo_hooks_emit_meta_tags_sitemap_robots_and_404(tmp_path: Path) 
 def test_check_built_html_seo_rejects_no_title_escaped_og_and_includes(tmp_path: Path) -> None:
     """Verify check_built_html_seo rejects <no title>, escaped OG tags, and _includes/ URLs."""
     html_dir = tmp_path / "html"
-    html_dir.mkdir(parents=True)
+    static_dir = html_dir / "_static"
+    static_dir.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "docs" / "_static" / "logo.png", static_dir / "logo.png")
+    shutil.copy2(
+        REPO_ROOT / "docs" / "_static" / "social-preview.png",
+        static_dir / "social-preview.png",
+    )
     base = "https://fderuiter.github.io/imednet-toolkit/"
 
     valid_head = (
@@ -220,8 +232,11 @@ def test_check_built_html_seo_rejects_no_title_escaped_og_and_includes(tmp_path:
         '<meta property="og:title" content="Valid Title" />\n'
         '<meta property="og:description" content="Valid description." />\n'
         f'<meta property="og:url" content="{base}" />\n'
-        f'<meta property="og:image" content="{base}_static/logo.png" />\n'
-        '<meta name="twitter:card" content="summary" />\n'
+        f'<meta property="og:image" content="{base}_static/social-preview.png" />\n'
+        '<meta property="og:image:width" content="1280" />\n'
+        '<meta property="og:image:height" content="640" />\n'
+        '<meta name="twitter:card" content="summary_large_image" />\n'
+        f'<meta name="twitter:image" content="{base}_static/social-preview.png" />\n'
     )
     (html_dir / "index.html").write_text(
         f"<html><head><title>Valid Title</title>\n{valid_head}</head><body></body></html>",
@@ -259,15 +274,23 @@ def test_check_built_html_seo_rejects_no_title_escaped_og_and_includes(tmp_path:
         '&lt;meta property="og:title" content="Escaped" /&gt;\n'
         '<meta property="og:description" content="Valid" />\n'
         f'<meta property="og:url" content="{base}escaped.html" />\n'
-        f'<meta property="og:image" content="{base}_static/logo.png" />\n'
-        '<meta name="twitter:card" content="summary" />\n'
+        f'<meta property="og:image" content="{base}_static/social-preview.png" />\n'
+        '<meta property="og:image:width" content="1280" />\n'
+        '<meta property="og:image:height" content="640" />\n'
+        '<meta name="twitter:card" content="summary_large_image" />\n'
+        f'<meta name="twitter:image" content="{base}_static/social-preview.png" />\n'
         "</head><body></body></html>",
         encoding="utf-8",
     )
     assert check_built_html_seo(html_dir, require_exists=True) is True
     (html_dir / "escaped.html").unlink()
 
-    # 3. _includes/ URL in sitemap.xml must fail
+    # 3. Non-PNG static asset (e.g., SVG text saved as .png) must fail
+    (static_dir / "logo.png").write_text("<svg>placeholder</svg>", encoding="utf-8")
+    assert check_built_html_seo(html_dir, require_exists=True) is True
+    shutil.copy2(REPO_ROOT / "docs" / "_static" / "logo.png", static_dir / "logo.png")
+
+    # 4. _includes/ URL in sitemap.xml must fail
     (html_dir / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'

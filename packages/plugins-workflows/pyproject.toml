@@ -8,8 +8,20 @@ authors = [
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.15"
+keywords = [
+    "imednet",
+    "clinical-trials",
+    "edc",
+    "cdisc",
+    "sdtm",
+    "odm",
+    "duckdb",
+    "workflows",
+    "etl",
+    "data-extraction",
+]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -76,6 +88,8 @@ airflow = "imednet_workflows.state_ledger:AirflowStateProvider"
 [project.urls]
 repository = "https://github.com/fderuiter/imednet-toolkit"
 documentation = "https://fderuiter.github.io/imednet-toolkit/"
+Issues = "https://github.com/fderuiter/imednet-toolkit/issues"
+Changelog = "https://github.com/fderuiter/imednet-toolkit/blob/main/packages/plugins-workflows/CHANGELOG.md"
 
 [build-system]
 requires = ["hatchling>=1.27.0,<2.0.0"]

@@ -12,6 +12,7 @@ def main():
         "AGENTS.md",
         "CLAUDE.md",  # Optional local gitignored bridge created by scripts/setup_agent_harnesses.py.
         "CHANGELOG.md",
+        "CITATION.cff",
         "CODE_OF_CONDUCT.md",
         "CONTRIBUTING.md",
         ".pre-commit-config.yaml",
