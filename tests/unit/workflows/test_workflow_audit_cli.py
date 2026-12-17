@@ -1170,3 +1170,92 @@ def test_workflow_cli_training_base_url_redacts_mixed_case_and_non_string_phi(
             assert secret not in bronze_row[3]
     finally:
         conn.close()
+
+
+def test_ingest_revisions_profile_scoping_and_preexisting_profile_dir_hardening(
+    runner: _CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CLI ingest-revisions isolates profiled lakehouses and hardens pre-existing profile dirs to 0700."""
+    duckdb = pytest.importorskip("duckdb")
+    from imednet_workflows.duckdb_centralizer import DuckDBIngestionWorkflow
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    # Pre-create profile-nested leaf directory with loose 0755 permissions to verify hardening
+    preexisting_dir = home_dir / ".imednet" / "profiles" / "sponsor_a" / "shared.edc.example.test"
+    preexisting_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(preexisting_dir, 0o755)
+        assert stat.S_IMODE(preexisting_dir.stat().st_mode) == 0o755
+
+    sdk_a = MagicMock()
+    sdk_a.profile = "sponsor_a"
+    sdk_a.base_url = "https://shared.edc.example.test/api/v1/edc"
+    sdk_a.get_record_revisions.return_value = [
+        _make_rev(revision_id=4001, record_id=4, record_revision=1, data_revision=1)
+    ]
+
+    sdk_b = MagicMock()
+    sdk_b.profile = "sponsor_b"
+    sdk_b.base_url = "https://shared.edc.example.test/api/v1/edc"
+    sdk_b.get_record_revisions.return_value = [
+        _make_rev(revision_id=5001, record_id=5, record_revision=1, data_revision=1)
+    ]
+
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_a)
+    res_a = runner.invoke(
+        cli.app,
+        ["--profile", "sponsor_a", "workflows", "ingest-revisions", "STUDY", "--format", "json"],
+    )
+    assert res_a.exit_code == 0, res_a.stderr
+    db_a = preexisting_dir / "audit_lakehouse.duckdb"
+    assert json.loads(res_a.stdout)["items"][0]["db_path"] == str(db_a)
+    assert db_a.is_file()
+
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda **_kw: sdk_b)
+    res_b = runner.invoke(
+        cli.app,
+        ["--profile", "sponsor_b", "workflows", "ingest-revisions", "STUDY", "--format", "json"],
+    )
+    assert res_b.exit_code == 0, res_b.stderr
+    db_b = (
+        home_dir
+        / ".imednet"
+        / "profiles"
+        / "sponsor_b"
+        / "shared.edc.example.test"
+        / "audit_lakehouse.duckdb"
+    )
+    assert json.loads(res_b.stdout)["items"][0]["db_path"] == str(db_b)
+    assert db_b.is_file()
+
+    for db_file, expected_rev_id in ((db_a, 4001), (db_b, 5001)):
+        if os.name == "posix":
+            assert stat.S_IMODE(db_file.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
+        conn = duckdb.connect(str(db_file), read_only=True)
+        try:
+            rev_ids = [
+                r[0]
+                for r in conn.execute("SELECT record_revision_id FROM bronze_revisions").fetchall()
+            ]
+            assert rev_ids == [expected_rev_id]
+        finally:
+            conn.close()
+
+    # Pre-existing directory outside .imednet is NOT forcibly chmod'd to 0700
+    external_dir = tmp_path / "external_dir"
+    external_dir.mkdir(mode=0o755)
+    if os.name == "posix":
+        os.chmod(external_dir, 0o755)
+    external_db = external_dir / "custom.duckdb"
+    with DuckDBIngestionWorkflow(sdk_a, db_path=str(external_db)):
+        pass
+    if os.name == "posix":
+        assert stat.S_IMODE(external_dir.stat().st_mode) == 0o755

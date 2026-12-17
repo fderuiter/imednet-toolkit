@@ -188,3 +188,55 @@ def test_schema_profiler_streams_chunked_loader_records() -> None:
     loader._iter_mock.assert_called_once_with("STUDY")
     assert profile.record_count == 2
     assert profile.fields["RESULT"].population_rate == 100.0
+
+
+def test_schema_profiler_forwards_sdk_and_explicit_profile_to_cached_loader(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """SchemaProfiler resolves sdk.profile and forwards explicit profile to CachedRecordsLoader."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    sdk_a = MagicMock()
+    sdk_a.profile = "sponsor_a"
+    sdk_a.base_url = "https://edc.prod.imednetapi.com"
+    sdk_a.config = MagicMock(simulation_mode=False)
+    sdk_a.get_forms.return_value = [Form(form_key="LAB", form_name="Labs", form_id=10)]
+    sdk_a.get_variables.return_value = [
+        Variable(
+            form_id=10,
+            form_key="LAB",
+            variable_name="RESULT",
+            label="Result",
+            variable_type="float",
+        )
+    ]
+    sdk_a.get_records.return_value = [
+        Record(
+            study_key="STUDY",
+            form_id=10,
+            form_key="LAB",
+            record_id=1,
+            subject_key="S1",
+            date_modified=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            record_data={"RESULT": "7.2"},
+        )
+    ]
+
+    profiler_sdk = SchemaProfiler(sdk_a)
+    assert profiler_sdk.profile == "sponsor_a"
+    profiles_sdk = profiler_sdk.profile_records("STUDY")
+    assert profiles_sdk["LAB"].record_count == 1
+    expected_sdk_db = (
+        tmp_path / ".imednet" / "profiles" / "sponsor_a" / "cache" / "records_cache.sqlite3"
+    )
+    assert expected_sdk_db.is_file()
+
+    profiler_explicit = SchemaProfiler(sdk_a, profile="override_sponsor")
+    assert profiler_explicit.profile == "override_sponsor"
+    profiles_explicit = profiler_explicit.profile_records("STUDY")
+    assert profiles_explicit["LAB"].record_count == 1
+    expected_explicit_db = (
+        tmp_path / ".imednet" / "profiles" / "override_sponsor" / "cache" / "records_cache.sqlite3"
+    )
+    assert expected_explicit_db.is_file()

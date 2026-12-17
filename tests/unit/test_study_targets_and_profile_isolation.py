@@ -646,3 +646,261 @@ def test_config_version_store_profile_isolation_and_no_cross_origin_fallback(
 
     with pytest.raises(PathTraversalValidationError):
         ConfigVersionStore(profile="../escape")
+
+
+def test_spi_extract_sdk_profile_export_and_precedence_rules() -> None:
+    """imednet.spi.utils exports extract_sdk_profile and resolve_effective_profile enforces precedence."""
+    from imednet.core.context import extract_sdk_profile as core_extract_sdk_profile
+    from imednet.spi.utils import extract_sdk_profile as spi_extract_sdk_profile
+    from imednet_workflows._store_paths import (
+        is_within_imednet_store_dir,
+        resolve_effective_profile,
+    )
+
+    assert spi_extract_sdk_profile is core_extract_sdk_profile
+
+    sdk_direct = types.SimpleNamespace(profile="sponsor_sdk")
+    sdk_nested = types.SimpleNamespace(config=types.SimpleNamespace(profile="sponsor_cfg"))
+    sdk_wrapped = types.SimpleNamespace(_sync_sdk=types.SimpleNamespace(profile="sponsor_sync"))
+    sdk_none = _make_sync_sdk(studies=["STUDY-001"])
+
+    assert spi_extract_sdk_profile(sdk_direct) == "sponsor_sdk"
+    assert spi_extract_sdk_profile(sdk_nested) == "sponsor_cfg"
+    assert spi_extract_sdk_profile(sdk_wrapped) == "sponsor_sync"
+    assert spi_extract_sdk_profile(sdk_none) is None
+    assert spi_extract_sdk_profile(None) is None
+
+    # Precedence: explicit profile > sdk.profile > ambient profile_context
+    assert get_profile_context() is None
+    assert resolve_effective_profile(None, sdk=sdk_direct) == "sponsor_sdk"
+    assert get_profile_context() is None
+
+    with profile_context("sponsor_ctx"):
+        assert resolve_effective_profile(None, sdk=sdk_none) == "sponsor_ctx"
+        assert resolve_effective_profile(None, sdk=sdk_direct) == "sponsor_sdk"
+        assert resolve_effective_profile("sponsor_explicit", sdk=sdk_direct) == "sponsor_explicit"
+        # Resolving from sdk or explicit argument must never mutate ambient ContextVar
+        assert get_profile_context() == "sponsor_ctx"
+    assert get_profile_context() is None
+
+    # Traversal and empty profile validation
+    bad_sdk = types.SimpleNamespace(profile="../escape")
+    with pytest.raises(PathTraversalValidationError):
+        resolve_effective_profile(None, sdk=bad_sdk)
+    for bad in ("../escape", "..", ".", "a/b"):
+        with pytest.raises(PathTraversalValidationError):
+            resolve_effective_profile(bad, sdk=sdk_direct)
+    with pytest.raises(ValueError, match="non-empty"):
+        resolve_effective_profile("   ", sdk=sdk_direct)
+
+    # Managed .imednet store directory detection
+    assert is_within_imednet_store_dir(Path("/tmp/home/.imednet")) is True
+    assert is_within_imednet_store_dir(Path("/tmp/home/.imednet/edc.prod.imednetapi.com")) is True
+    assert (
+        is_within_imednet_store_dir(
+            Path("/tmp/home/.imednet/profiles/sponsor_a/edc.prod.imednetapi.com")
+        )
+        is True
+    )
+    assert is_within_imednet_store_dir(Path("/tmp/home/custom/nested")) is False
+
+
+def test_workflow_stores_propagate_sdk_profile_side_by_side_without_context_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workflow stores resolve sdk.profile outside @with_sdk and honor explicit profile overrides."""
+    from imednet_workflows.schema_profiler import SchemaProfiler
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("IMEDNET_TRIAGE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_CONFIG_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "test-multi-profile-key")  # pragma: allowlist secret
+
+    sdk_a = _make_sync_sdk(
+        studies=["STUDY-001"],
+        base_url=DEFAULT_BASE_URL,
+        security_key="sponsor-a-key",  # pragma: allowlist secret
+    )
+    sdk_a.profile = "sponsor_a"
+    sdk_b = _make_sync_sdk(
+        studies=["STUDY-001"],
+        base_url=DEFAULT_BASE_URL,
+        security_key="sponsor-b-key",  # pragma: allowlist secret
+    )
+    sdk_b.profile = "sponsor_b"
+
+    assert get_profile_context() is None
+
+    # 1. CachedRecordsLoader
+    with (
+        CachedRecordsLoader(sdk_a) as loader_a,
+        CachedRecordsLoader(sdk_b) as loader_b,
+        CachedRecordsLoader(sdk_a, profile="override_p") as loader_override,
+    ):
+        assert loader_a.db_path == (
+            tmp_path / ".imednet" / "profiles" / "sponsor_a" / "cache" / "records_cache.sqlite3"
+        )
+        assert loader_b.db_path == (
+            tmp_path / ".imednet" / "profiles" / "sponsor_b" / "cache" / "records_cache.sqlite3"
+        )
+        assert loader_override.db_path == (
+            tmp_path / ".imednet" / "profiles" / "override_p" / "cache" / "records_cache.sqlite3"
+        )
+    assert get_profile_context() is None
+
+    # 2. TriageStore
+    triage_a = TriageStore(sdk=sdk_a)
+    triage_b = TriageStore(sdk=sdk_b)
+    with profile_context("ambient_p"):
+        triage_override = TriageStore(sdk=sdk_a, profile="override_p")
+        triage_sdk_over_ctx = TriageStore(sdk=sdk_b)
+        assert get_profile_context() == "ambient_p"
+
+    assert triage_a.profile == "sponsor_a"
+    assert triage_a.db_path == (
+        tmp_path
+        / ".imednet"
+        / "profiles"
+        / "sponsor_a"
+        / "edc.prod.imednetapi.com"
+        / "triage.sqlite3"
+    )
+    assert triage_b.profile == "sponsor_b"
+    assert triage_b.db_path == (
+        tmp_path
+        / ".imednet"
+        / "profiles"
+        / "sponsor_b"
+        / "edc.prod.imednetapi.com"
+        / "triage.sqlite3"
+    )
+    assert triage_override.profile == "override_p"
+    assert triage_override.db_path == (
+        tmp_path
+        / ".imednet"
+        / "profiles"
+        / "override_p"
+        / "edc.prod.imednetapi.com"
+        / "triage.sqlite3"
+    )
+    assert triage_sdk_over_ctx.profile == "sponsor_b"
+    assert get_profile_context() is None
+
+    # 3. ConfigVersionStore
+    cfg_a = ConfigVersionStore(sdk=sdk_a)
+    cfg_b = ConfigVersionStore(sdk=sdk_b)
+    with profile_context("ambient_p"):
+        cfg_override = ConfigVersionStore(sdk=sdk_a, profile="override_p")
+        cfg_sdk_over_ctx = ConfigVersionStore(sdk=sdk_b)
+        assert get_profile_context() == "ambient_p"
+
+    assert cfg_a.profile == "sponsor_a"
+    assert cfg_a.db_path == (
+        tmp_path
+        / ".imednet"
+        / "profiles"
+        / "sponsor_a"
+        / "edc.prod.imednetapi.com"
+        / "config_versions.sqlite3"
+    )
+    assert cfg_b.profile == "sponsor_b"
+    assert cfg_b.db_path == (
+        tmp_path
+        / ".imednet"
+        / "profiles"
+        / "sponsor_b"
+        / "edc.prod.imednetapi.com"
+        / "config_versions.sqlite3"
+    )
+    assert cfg_override.profile == "override_p"
+    assert cfg_sdk_over_ctx.profile == "sponsor_b"
+    assert get_profile_context() is None
+
+    # 4. SchemaProfiler
+    profiler_a = SchemaProfiler(sdk_a)
+    profiler_b = SchemaProfiler(sdk_b)
+    with profile_context("ambient_p"):
+        profiler_override = SchemaProfiler(sdk_a, profile="override_p")
+        assert get_profile_context() == "ambient_p"
+
+    assert profiler_a.profile == "sponsor_a"
+    assert profiler_b.profile == "sponsor_b"
+    assert profiler_override.profile == "override_p"
+    assert get_profile_context() is None
+
+    with pytest.raises(PathTraversalValidationError):
+        SchemaProfiler(sdk_a, profile="../escape")
+
+
+def test_resolve_audit_lakehouse_db_path_profile_scoping_and_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_audit_lakehouse_db_path scopes default paths by profile while preserving overrides."""
+    from imednet_workflows._store_paths import resolve_audit_lakehouse_db_path
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    sdk_a = _make_sync_sdk(studies=["STUDY-001"], base_url="https://alpha.edc.example.test/api/v1")
+    sdk_a.profile = "sponsor_a"
+    sdk_unprofiled = _make_sync_sdk(
+        studies=["STUDY-001"], base_url="https://alpha.edc.example.test/api/v1"
+    )
+
+    # Profiled SDK outside @with_sdk
+    expected_a = (
+        tmp_path
+        / ".imednet"
+        / "profiles"
+        / "sponsor_a"
+        / "alpha.edc.example.test"
+        / "audit_lakehouse.duckdb"
+    )
+    assert resolve_audit_lakehouse_db_path(sdk=sdk_a) == str(expected_a)
+
+    # Ambient profile_context for unprofiled SDK, and precedence checks
+    with profile_context("ambient_p"):
+        assert resolve_audit_lakehouse_db_path(sdk=sdk_unprofiled) == str(
+            tmp_path
+            / ".imednet"
+            / "profiles"
+            / "ambient_p"
+            / "alpha.edc.example.test"
+            / "audit_lakehouse.duckdb"
+        )
+        assert resolve_audit_lakehouse_db_path(sdk=sdk_a) == str(expected_a)
+        assert resolve_audit_lakehouse_db_path(sdk=sdk_a, profile="override_p") == str(
+            tmp_path
+            / ".imednet"
+            / "profiles"
+            / "override_p"
+            / "alpha.edc.example.test"
+            / "audit_lakehouse.duckdb"
+        )
+
+    # Explicit db_path, :memory:, and env override are not rewritten
+    explicit_file = tmp_path / "explicit" / "lake.duckdb"
+    assert resolve_audit_lakehouse_db_path(explicit_file, sdk=sdk_a, profile="override_p") == str(
+        explicit_file
+    )
+    assert (
+        resolve_audit_lakehouse_db_path(":memory:", sdk=sdk_a, profile="override_p") == ":memory:"
+    )
+
+    env_file = tmp_path / "env" / "lake.duckdb"
+    monkeypatch.setenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", str(env_file))
+    assert resolve_audit_lakehouse_db_path(sdk=sdk_a, profile="override_p") == str(env_file)
+    monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
+
+    # Path traversal rejected
+    with pytest.raises(PathTraversalValidationError):
+        resolve_audit_lakehouse_db_path(sdk=sdk_a, profile="../escape")
+    bad_sdk = _make_sync_sdk(studies=["STUDY-001"], base_url="https://alpha.edc.example.test")
+    bad_sdk.profile = "../escape"
+    with pytest.raises(PathTraversalValidationError):
+        resolve_audit_lakehouse_db_path(sdk=bad_sdk)

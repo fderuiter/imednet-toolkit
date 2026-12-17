@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from imednet.cli.utils.export import resolve_cli_phi_fields
     from imednet.core.context import (
         extract_sdk_base_url,
+        extract_sdk_profile,
         extract_sdk_security_key,
         get_base_url_context,
         get_profile_context,
@@ -260,6 +261,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "extract_post_filter_slice": ("imednet.utils.post_filter", "extract_post_filter_slice"),
     "extract_record_errors": ("imednet.utils.job_poller", "extract_record_errors"),
     "extract_sdk_base_url": ("imednet.core.context", "extract_sdk_base_url"),
+    "extract_sdk_profile": ("imednet.core.context", "extract_sdk_profile"),
     "extract_sdk_security_key": ("imednet.core.context", "extract_sdk_security_key"),
     "extract_single_submitted_job": (
         "imednet.utils.batch_coordinator",
@@ -473,6 +475,7 @@ __all__ = [
     "extract_post_filter_slice",
     "extract_record_errors",
     "extract_sdk_base_url",
+    "extract_sdk_profile",
     "extract_sdk_security_key",
     "extract_single_submitted_job",
     "fetch_terminal_job_result",
