@@ -95,7 +95,6 @@ EXPECTED_TEST_IGNORES = [
 ]
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "ci.yml": {
-        "semantic-pr-title": 5,
         "dependency-review": 10,
         "plan": 5,
         "fast-checks": 15,
@@ -162,6 +161,12 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     },
     "codeql.yml": {
         "analyze": 30,
+    },
+    "semantic-pr-title.yml": {
+        "semantic-pr-title": 5,
+    },
+    "cancel-closed-pr-ci.yml": {
+        "cancel-ci": 5,
     },
 }
 
@@ -482,17 +487,18 @@ def _assert_guardrail_contract(
 
     triggers = _workflow_triggers(pipeline)
     assert "pull_request" in triggers
-    assert set(triggers["pull_request"].get("types", [])) >= {
+    assert set(triggers["pull_request"].get("types", [])) == {
         "opened",
         "synchronize",
         "reopened",
-        "edited",
     }
+    assert "edited" not in triggers["pull_request"].get("types", [])
     assert "merge_group" in triggers
     assert "workflow_dispatch" in triggers
 
     jobs = pipeline["jobs"]
     assert "global-lint" not in jobs
+    assert "semantic-pr-title" not in jobs
     assert "ci-gate" in jobs
     assert jobs["fast-checks"]["name"] == "Fast Checks"
     assert jobs["quality"]["name"] == "Workspace Quality & Security"
@@ -692,7 +698,6 @@ def _assert_guardrail_contract(
     ci_gate_if = " ".join(str(ci_gate.get("if", "")).split())
     assert ci_gate_if == "always() && !cancelled()"
     assert {
-        "semantic-pr-title",
         "dependency-review",
         "plan",
         "fast-checks",
@@ -708,9 +713,11 @@ def _assert_guardrail_contract(
         "integration-sandbox",
         "docs",
     } <= set(_job_needs("ci-gate"))
+    assert "semantic-pr-title" not in _job_needs("ci-gate")
     ci_gate_runs = "\n".join(s.get("run", "") for s in ci_gate["steps"] if "run" in s)
     assert "failure" in ci_gate_runs and "cancelled" in ci_gate_runs
     assert "require_success dependency-review" in ci_gate_runs
+    assert "require_success semantic-pr-title" not in ci_gate_runs
 
     dep_review = jobs["dependency-review"]
     assert dep_review["name"] == "Dependency Review"
@@ -1315,11 +1322,21 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     assert copilot_triggers["push"]["branches"] == ["main"]
     assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["push"]["paths"]
     assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["pull_request"]["paths"]
-    assert (
-        copilot["concurrency"]["group"]
-        == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+    assert set(copilot_triggers["pull_request"]["types"]) == {
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+    }
+    assert copilot["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    copilot_job = copilot["jobs"]["copilot-setup-steps"]
+    assert " ".join(str(copilot_job.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
     )
-    copilot_steps = copilot["jobs"]["copilot-setup-steps"]["steps"]
+    copilot_steps = copilot_job["steps"]
     assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in copilot_steps)
 
     pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
@@ -2502,9 +2519,65 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                     assert '"$GITHUB_PATH"' in script, f"{step_label} must quote $GITHUB_PATH"
 
 
+def test_semantic_pr_title_workflow_contract() -> None:
+    wf_path = ROOT / ".github/workflows/semantic-pr-title.yml"
+    assert wf_path.is_file()
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    _assert_workflow_security_and_timeouts("semantic-pr-title.yml", wf)
+
+    triggers = _workflow_triggers(wf)
+    assert set(triggers) == {"pull_request"}
+    assert "pull_request_target" not in triggers
+    assert triggers["pull_request"].get("types") == [
+        "opened",
+        "edited",
+        "synchronize",
+        "reopened",
+        "closed",
+    ]
+    assert wf["concurrency"]["cancel-in-progress"] is True
+    assert "github.event.pull_request.number" in wf["concurrency"]["group"]
+    assert wf["permissions"] == {}
+
+    jobs = wf["jobs"]
+    assert list(jobs) == ["semantic-pr-title"]
+    job = jobs["semantic-pr-title"]
+    assert job["name"] == "Semantic PR Title"
+    assert " ".join(str(job.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
+    )
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 5
+    assert job["permissions"] == {"pull-requests": "read"}
+
+    steps = job["steps"]
+    assert len(steps) == 1
+    step = steps[0]
+    assert step["if"] == "!contains(github.event.pull_request.user.login, '[bot]')"
+    assert (
+        step["uses"]
+        == "amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5"
+    )
+    assert step["env"] == {"GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}"}
+    configured_types = [
+        line.strip() for line in str(step["with"]["types"]).splitlines() if line.strip()
+    ]
+    assert configured_types == [
+        "feat",
+        "fix",
+        "chore",
+        "docs",
+        "ci",
+        "test",
+        "refactor",
+        "perf",
+        "revert",
+    ]
+
+
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 9
+    assert len(workflow_paths) == 11
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -2526,7 +2599,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 51
+    assert total_jobs == 52
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -2810,6 +2883,35 @@ def test_workflow_contract_rejects_invalid_job_timeouts_across_workflows(bad_tim
             _assert_workflow_security_and_timeouts(wf_path.name, wf)
 
 
+def test_cancel_closed_pr_ci_workflow_matches_ci_pr_concurrency_contract() -> None:
+    ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    cancel_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/cancel-closed-pr-ci.yml").read_text(encoding="utf-8")
+    )
+
+    triggers = cancel_wf.get("on") or cancel_wf.get(True)
+    assert triggers == {"pull_request": {"types": ["closed"]}}
+    assert cancel_wf["permissions"] == {}
+
+    assert ci_wf["name"] == "CI"
+    assert (
+        ci_wf["concurrency"]["group"]
+        == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+    )
+    assert cancel_wf["concurrency"] == {
+        "group": f"{ci_wf['name']}-${{{{ github.event.pull_request.number }}}}",
+        "cancel-in-progress": True,
+    }
+
+    jobs = cancel_wf["jobs"]
+    assert list(jobs) == ["cancel-ci"]
+    job = jobs["cancel-ci"]
+    assert job["if"] is False
+    assert job["permissions"] == {}
+    assert job["timeout-minutes"] == 5
+    assert job["steps"] and all("uses" not in step for step in job["steps"])
+
+
 @pytest.mark.parametrize(
     "bad_if",
     [
@@ -2847,10 +2949,19 @@ def test_codeql_workflow_enforces_advanced_setup_pr_concurrency_and_security() -
     assert isinstance(triggers.get("schedule"), list) and len(triggers["schedule"]) == 1
     assert "cron" in triggers["schedule"][0]
 
+    expected_concurrency_group = (
+        "codeql-${{ github.event.pull_request.number || "
+        "format('{0}-{1}', github.ref, github.event_name) }}"
+    )
     assert wf["concurrency"] == {
-        "group": "codeql-${{ github.event.pull_request.number || github.ref }}",
+        "group": expected_concurrency_group,
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
+    fallback_expr = wf["concurrency"]["group"].split("||", 1)[1]
+    assert "github.event_name" in fallback_expr, (
+        "codeql.yml concurrency.group must include github.event_name in the non-PR "
+        "fallback branch so push, schedule, and workflow_dispatch cannot share a group"
+    )
     assert wf["permissions"] == {}
 
     analyze = wf["jobs"]["analyze"]
@@ -3071,8 +3182,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "true",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
@@ -3098,8 +3208,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "true",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
@@ -3125,8 +3234,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "true",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"failure"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"failure"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
@@ -3152,8 +3260,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "true",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"skipped"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"skipped"},'
@@ -3179,8 +3286,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
@@ -3206,8 +3312,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
@@ -3233,8 +3338,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"skipped"},"core-coverage":{"result":"skipped"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
@@ -3260,8 +3364,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"skipped"},'
             '"build":{"result":"success"},"test-supported-python":{"result":"success"}}',
@@ -3281,8 +3384,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"},'
             '"test-supported-python":{"result":"failure"}}',
@@ -3302,8 +3404,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"},'
             '"test-supported-python":{"result":"skipped"}}',
@@ -3323,13 +3424,12 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"success"},'
-            '"dependency-review":{"result":"success"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"success"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-plugins":{"result":"success"},"build":{"result":"success"}}',
             1,
         ),
-        # Merge-group run: semantic-pr-title and dependency-review skipped are allowed; supported-python succeeds -> passes
+        # Merge-group run: dependency-review skipped is allowed; supported-python succeeds -> passes
         (
             {
                 "EVENT_NAME": "merge_group",
@@ -3344,8 +3444,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},'
-            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"skipped"},"workspace-contracts":{"result":"success"},'
@@ -3370,8 +3469,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},'
-            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-core-supported-python":{"result":"skipped"},"docs":{"result":"success"}}',
@@ -3394,8 +3492,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},'
-            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'
@@ -3423,8 +3520,7 @@ def test_ci_plan_outputs_and_ci_gate_evaluate_upstream_results(tmp_path: Path) -
                 "RUN_INTEGRATION": "false",
                 "RUN_DOCS": "false",
             },
-            '{"semantic-pr-title":{"result":"skipped"},'
-            '"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
+            '{"dependency-review":{"result":"skipped"},"plan":{"result":"success"},'
             '"fast-checks":{"result":"success"},"quality":{"result":"success"},'
             '"test-core":{"result":"success"},"core-coverage":{"result":"success"},'
             '"test-plugins":{"result":"success"},"workspace-contracts":{"result":"success"},'

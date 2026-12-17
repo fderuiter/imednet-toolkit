@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/copilot-setup-steps.yml
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - .github/workflows/copilot-setup-steps.yml
 
@@ -21,6 +22,7 @@ jobs:
   # CRITICAL: This exact job key name is required by GitHub Copilot
   copilot-setup-steps:
     name: Copilot Setup Steps
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
