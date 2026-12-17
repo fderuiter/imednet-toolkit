@@ -784,3 +784,436 @@ async def test_async_extract_records_by_criteria_runs_subject_and_visit_lookups_
         == []
     )
     assert any("No visits matched" in msg for msg in empty_visit_progress)
+
+
+async def test_async_iter_records_by_criteria_lazy_streaming_cursor_slicing_and_aclose() -> None:
+    """AsyncDataExtractionWorkflow.iter_records_by_criteria streams lazily with cursor, has_more, slicing, and aclose."""
+    import httpx
+    import respx
+
+    from imednet.sdk import AsyncImednetSDK
+    from imednet.spi.utils import AsyncPostFilterSliceIterator
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    page0_records = [
+        {"recordId": 1, "subjectKey": "S1", "visitId": 10, "deleted": True},
+        {"recordId": 2, "subjectKey": "S_OTHER", "visitId": 10, "deleted": False},
+        {"recordId": 3, "subjectKey": "S1", "visitId": 99, "deleted": False},
+        {"recordId": 4, "subjectKey": "S1", "visitId": 10, "deleted": False},
+        {"recordId": 5, "subjectKey": "S2", "visitId": 20, "deleted": False},
+        {"recordId": 6, "subjectKey": "S1", "visitId": 10, "deleted": False},
+        {"recordId": 7, "subjectKey": "S2", "visitId": 20, "deleted": False},
+    ]
+    page1_records = [
+        {"recordId": 8, "subjectKey": "S1", "visitId": 10, "deleted": False},
+    ]
+
+    with respx.mock:
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"subjectId": 1, "subjectKey": "S1"},
+                        {"subjectId": 2, "subjectKey": "S2"},
+                    ],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/visits").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"visitId": 10, "subjectKey": "S1"},
+                        {"visitId": 20, "subjectKey": "S2"},
+                    ],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+
+        def _respond_records(request: httpx.Request) -> httpx.Response:
+            page_num = int(request.url.params.get("page", "0"))
+            rows = page0_records if page_num == 0 else page1_records
+            return httpx.Response(
+                200,
+                json={
+                    "data": rows,
+                    "pagination": {
+                        "currentPage": page_num,
+                        "size": 100,
+                        "totalPages": 2,
+                        "totalElements": 8,
+                    },
+                },
+            )
+
+        rec_route = respx.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(
+            side_effect=_respond_records
+        )
+
+        async with AsyncImednetSDK(
+            api_key="k",
+            security_key="s",
+            base_url="https://api.test",
+        ) as async_sdk:
+            async_wf = AsyncDataExtractionWorkflow(async_sdk)
+
+            # 1. Lazy limit=2 streaming with cursor and has_more; Page 1 never fetched
+            rec_route.calls.clear()
+            progress: list[str] = []
+            stream = await async_wf.iter_records_by_criteria(
+                "STUDY",
+                subject_filter={"site_name": "North"},
+                visit_filter={"interval_name": "Screening"},
+                on_progress=progress.append,
+                limit=2,
+            )
+            assert isinstance(stream, AsyncPostFilterSliceIterator)
+            assert stream.cursor is None
+            assert stream.has_more is True
+
+            first = await stream.__anext__()
+            assert first.record_id == 4
+            assert stream.cursor is not None
+            assert stream.has_more is True
+
+            second = await stream.__anext__()
+            assert second.record_id == 5
+            assert stream.has_more is False
+            assert stream.cursor is None
+            assert [r async for r in stream] == []
+            assert rec_route.call_count == 1
+            assert any("Extraction complete: found 2 matching records." in msg for msg in progress)
+
+            # 2. page=1, size=2 slicing returns [6, 7] lazily
+            rec_route.calls.clear()
+            paged_stream = await async_wf.iter_records_by_criteria(
+                "STUDY",
+                subject_filter={"site_name": "North"},
+                visit_filter={"interval_name": "Screening"},
+                page=1,
+                size=2,
+            )
+            paged_records = [r async for r in paged_stream]
+            assert [r.record_id for r in paged_records] == [6, 7]
+            assert paged_stream.cursor is None
+            assert paged_stream.has_more is False
+            assert rec_route.call_count == 1
+
+            # 3. Early stop + aclose() marks iterator exhausted without firing on_complete
+            rec_route.calls.clear()
+            early_progress: list[str] = []
+            early_stream = await async_wf.iter_records_by_criteria(
+                "STUDY",
+                subject_filter={"site_name": "North"},
+                visit_filter={"interval_name": "Screening"},
+                on_progress=early_progress.append,
+            )
+            first_early = await early_stream.__anext__()
+            assert first_early.record_id == 4
+            await early_stream.aclose()
+            assert early_stream.has_more is False
+            assert early_stream.cursor is None
+            assert [r async for r in early_stream] == []
+            assert not any("Extraction complete" in msg for msg in early_progress)
+            assert rec_route.call_count == 1
+
+
+async def test_async_iter_records_by_criteria_concurrent_lookups_empty_short_circuit_and_adapter() -> (
+    None
+):
+    """Test concurrent lookups, empty-match exhausted iterators, and SyncToAsyncFacadeAdapter sequential behavior."""
+    import asyncio
+
+    from imednet.spi.utils import AsyncPostFilterSliceIterator, SyncToAsyncFacadeAdapter
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    subjects_started = asyncio.Event()
+    visits_started = asyncio.Event()
+
+    class _ConcurrentAsyncSDK:
+        async def get_subjects(self, study_key: str, **_kwargs: object) -> list[Subject]:
+            subjects_started.set()
+            await asyncio.wait_for(visits_started.wait(), timeout=2.0)
+            return [Subject(subject_key="S1")]
+
+        async def get_visits(self, study_key: str, **_kwargs: object) -> list[Visit]:
+            visits_started.set()
+            await asyncio.wait_for(subjects_started.wait(), timeout=2.0)
+            return [Visit(visit_id=10, subject_key="S1")]
+
+        async def get_records(self, **_kwargs: object) -> list[Record]:
+            return [Record(record_id=1, subject_key="S1", visit_id=10)]
+
+    wf = AsyncDataExtractionWorkflow(_ConcurrentAsyncSDK())  # type: ignore[arg-type]
+    stream = await wf.iter_records_by_criteria(
+        "STUDY",
+        subject_filter={"site_name": "North"},
+        visit_filter={"interval_name": "V1"},
+    )
+    assert [r.record_id async for r in stream] == [1]
+
+    # Empty subjects and empty visits return exhausted iterator without calling records or on_complete
+    class _EmptyAsyncSDK:
+        def __init__(self, subjects: list[Subject], visits: list[Visit]) -> None:
+            self._subjects = subjects
+            self._visits = visits
+
+        async def get_subjects(self, study_key: str, **_kwargs: object) -> list[Subject]:
+            return self._subjects
+
+        async def get_visits(self, study_key: str, **_kwargs: object) -> list[Visit]:
+            return self._visits
+
+        async def get_records(self, **_kwargs: object) -> list[Record]:
+            raise AssertionError("get_records must not be called on empty match")
+
+    for subjects, visits, expected_msg in [
+        ([], [Visit(visit_id=10, subject_key="S1")], "No subjects matched"),
+        ([Subject(subject_key="S1")], [], "No visits matched"),
+        ([Subject(subject_key="S1")], [Visit(visit_id=10, subject_key="S99")], "No visits matched"),
+    ]:
+        progress: list[str] = []
+        empty_wf = AsyncDataExtractionWorkflow(_EmptyAsyncSDK(subjects, visits))  # type: ignore[arg-type]
+        empty_stream = await empty_wf.iter_records_by_criteria(
+            "STUDY",
+            subject_filter={"site_name": "North"},
+            visit_filter={"interval_name": "V1"},
+            on_progress=progress.append,
+        )
+        assert isinstance(empty_stream, AsyncPostFilterSliceIterator)
+        assert empty_stream.cursor is None
+        assert empty_stream.has_more is False
+        assert [r async for r in empty_stream] == []
+        await empty_stream.aclose()
+        assert any(expected_msg in msg for msg in progress)
+        assert not any("Extraction complete" in msg for msg in progress)
+
+    # SyncToAsyncFacadeAdapter must remain sequential (skipping get_visits when get_subjects is empty)
+    sync_sdk = MagicMock()
+    sync_sdk.get_subjects.return_value = []
+    adapter_wf = AsyncDataExtractionWorkflow(SyncToAsyncFacadeAdapter(sync_sdk))  # type: ignore[arg-type]
+    adapter_stream = await adapter_wf.iter_records_by_criteria(
+        "STUDY",
+        subject_filter={"site_name": "Empty"},
+        visit_filter={"interval_name": "V1"},
+    )
+    assert adapter_stream.has_more is False
+    assert adapter_stream.cursor is None
+    assert [r async for r in adapter_stream] == []
+    sync_sdk.get_subjects.assert_called_once_with("STUDY", site_name="Empty")
+    sync_sdk.get_visits.assert_not_called()
+    sync_sdk.get_records.assert_not_called()
+
+
+async def test_async_iter_records_by_criteria_awaitable_and_fallback_sources_and_aclose_on_error() -> (
+    None
+):
+    """Test awaitable records.list mocks, fallback get_records mocks, and aclose() on extraction error."""
+    import pytest
+
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    # 1. Awaitable records.list mock returning a list[Record]
+    class _AwaitableListEndpoint:
+        async def list(self, **_kwargs: object) -> list[Record]:
+            return [
+                Record(record_id=1, subject_key="S1", visit_id=10, deleted=False),
+                Record(record_id=2, subject_key="S1", visit_id=10, deleted=True),
+            ]
+
+    class _AwaitableListSDK:
+        records = _AwaitableListEndpoint()
+
+    wf_list = AsyncDataExtractionWorkflow(_AwaitableListSDK())  # type: ignore[arg-type]
+    stream = await wf_list.iter_records_by_criteria("STUDY")
+    assert [r.record_id async for r in stream] == [1]
+
+    # 2. Fallback get_records mock (no records endpoint)
+    class _FallbackSDK:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def get_records(
+            self,
+            *,
+            study_key: str,
+            record_data_filter: str | None = None,
+            **kwargs: object,
+        ) -> list[Record]:
+            self.calls.append(
+                {
+                    "study_key": study_key,
+                    "record_data_filter": record_data_filter,
+                    **kwargs,
+                }
+            )
+            return [
+                Record(record_id=10, subject_key="S1", visit_id=1, deleted=False),
+                Record(record_id=11, subject_key="S1", visit_id=1, deleted=True),
+            ]
+
+    fallback_sdk = _FallbackSDK()
+    wf_fallback = AsyncDataExtractionWorkflow(fallback_sdk)  # type: ignore[arg-type]
+    fallback_stream = await wf_fallback.iter_records_by_criteria(
+        "STUDY",
+        record_data_filter="A==1",
+        include_deleted=True,
+    )
+    assert [r.record_id async for r in fallback_stream] == [10, 11]
+    assert fallback_sdk.calls == [{"study_key": "STUDY", "record_data_filter": "A==1"}]
+
+    # 3. extract_records_by_criteria calls aclose() in finally even when iteration raises
+    closed = False
+
+    class _FailingAsyncSource:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        def __aiter__(self) -> "_FailingAsyncSource":
+            return self
+
+        async def __anext__(self) -> Record:
+            if not self._emitted:
+                self._emitted = True
+                return Record(record_id=1, subject_key="S1", visit_id=1, deleted=False)
+            raise RuntimeError("boom mid-stream")
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    class _FailingListEndpoint:
+        def list(self, **_kwargs: object) -> _FailingAsyncSource:
+            return _FailingAsyncSource()
+
+    class _FailingSDK:
+        records = _FailingListEndpoint()
+
+    wf_fail = AsyncDataExtractionWorkflow(_FailingSDK())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="boom mid-stream"):
+        await wf_fail.extract_records_by_criteria("STUDY")
+    assert closed is True
+
+
+async def test_sync_and_async_iter_records_by_criteria_progress_and_redirect_parity() -> None:
+    """Sync and async iter_records_by_criteria emit aligned on_progress callbacks and sync redirects async SDKs."""
+    import httpx
+    import pytest
+    import respx
+
+    from imednet.sdk import AsyncImednetSDK, ImednetSDK
+    from imednet_workflows.data_extraction import AsyncDataExtractionWorkflow
+
+    with respx.mock:
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/subjects").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [{"subjectId": 1, "subjectKey": "S1"}],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/visits").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [{"visitId": 10, "subjectKey": "S1"}],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+        respx.get("https://api.test/api/v1/edc/studies/STUDY/records").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"recordId": 1, "subjectKey": "S1", "visitId": 10, "deleted": False},
+                        {"recordId": 2, "subjectKey": "S2", "visitId": 20, "deleted": False},
+                    ],
+                    "pagination": {"currentPage": 0, "size": 100, "totalPages": 1},
+                },
+            )
+        )
+
+        sync_progress: list[str] = []
+        with ImednetSDK(api_key="k", security_key="s", base_url="https://api.test") as sync_sdk:
+            sync_wf = DataExtractionWorkflow(sync_sdk)
+            sync_records = list(
+                sync_wf.iter_records_by_criteria(
+                    "STUDY",
+                    subject_filter={"site_name": "North"},
+                    visit_filter={"interval_name": "V1"},
+                    on_progress=sync_progress.append,
+                )
+            )
+
+        async_progress: list[str] = []
+        async with AsyncImednetSDK(
+            api_key="k",
+            security_key="s",
+            base_url="https://api.test",
+        ) as async_sdk:
+            async_wf = AsyncDataExtractionWorkflow(async_sdk)
+            async_stream = await async_wf.iter_records_by_criteria(
+                "STUDY",
+                subject_filter={"site_name": "North"},
+                visit_filter={"interval_name": "V1"},
+                on_progress=async_progress.append,
+            )
+            async_records = [r async for r in async_stream]
+
+            # Sync wrapper rejects async SDK and redirects to iter_records_by_criteria
+            wrong_wf = DataExtractionWorkflow(async_sdk)  # type: ignore[arg-type]
+            with pytest.raises(
+                TypeError,
+                match=r"sdk\.workflows\.data_extraction\.iter_records_by_criteria",
+            ):
+                wrong_wf.iter_records_by_criteria("STUDY")
+
+        assert [r.record_id for r in sync_records] == [1]
+        assert [r.record_id for r in async_records] == [1]
+        assert "Filtering records by matched subject keys..." in sync_progress
+        assert "Filtering records by matched visit IDs..." in sync_progress
+        assert "Extraction complete: found 1 matching records." in sync_progress
+        assert set(sync_progress) == set(async_progress)
+
+
+def test_sync_extract_records_by_criteria_closes_stream_on_error() -> None:
+    """DataExtractionWorkflow.extract_records_by_criteria closes the sync stream on mid-stream failure."""
+    import pytest
+
+    closed = False
+
+    class _FailingSyncSource:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        def __iter__(self) -> "_FailingSyncSource":
+            return self
+
+        def __next__(self) -> Record:
+            if not self._emitted:
+                self._emitted = True
+                return Record(record_id=1, subject_key="S1", visit_id=1, deleted=False)
+            raise RuntimeError("boom sync mid-stream")
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    class _FailingSyncEndpoint:
+        def list(self, **_kwargs: object) -> _FailingSyncSource:
+            return _FailingSyncSource()
+
+    class _FailingSyncSDK:
+        records = _FailingSyncEndpoint()
+
+    wf = DataExtractionWorkflow(_FailingSyncSDK())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="boom sync mid-stream"):
+        wf.extract_records_by_criteria("STUDY")
+    assert closed is True
