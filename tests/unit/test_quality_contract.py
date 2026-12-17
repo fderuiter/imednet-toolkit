@@ -1299,6 +1299,15 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     copilot = yaml.safe_load(
         (ROOT / ".github/workflows/copilot-setup-steps.yml").read_text(encoding="utf-8")
     )
+    copilot_triggers = _workflow_triggers(copilot)
+    assert "workflow_dispatch" in copilot_triggers
+    assert copilot_triggers["push"]["branches"] == ["main"]
+    assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["push"]["paths"]
+    assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["pull_request"]["paths"]
+    assert (
+        copilot["concurrency"]["group"]
+        == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+    )
     copilot_steps = copilot["jobs"]["copilot-setup-steps"]["steps"]
     assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in copilot_steps)
 
