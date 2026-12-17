@@ -124,11 +124,14 @@ from imednet.spi.sinks import (
     rehydrate_sdtm_lineage,
     resolve_form_sdtm_domain,
     resolve_sdtm_domain,
+    resolve_sink_phi_keys,
     resolve_voided_sdtm_keys,
     run_streaming_export,
     should_preserve_sdtm_record_id,
 )
 from imednet.spi.utils import (
+    SensitivityRegistry,
+    build_study_sensitivity_registry,
     flatten,
     global_sensitivity_registry,
     is_async_facade,
@@ -459,13 +462,10 @@ def _omit_empty_structs(row: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _has_sensitive_record_metadata() -> bool:
+def _has_sensitive_record_metadata(registry: SensitivityRegistry | None = None) -> bool:
     """Return True if any canonical ``Record`` metadata key is marked sensitive."""
-    return any(
-        global_sensitivity_registry.is_sensitive(k)
-        for k in _RECORD_METADATA_KEYS
-        if k != "record_data"
-    )
+    active_registry = global_sensitivity_registry if registry is None else registry
+    return any(active_registry.is_sensitive(k) for k in _RECORD_METADATA_KEYS if k != "record_data")
 
 
 _DEFAULT_VAR_COL_CACHE: dict[str, str] = {}
@@ -482,6 +482,9 @@ def _post_process_warehouse(
     _keys_already_formatted: bool = False,
     naming_convention: str | None = None,
     sdtm_domain: str | None = None,
+    study_key: str | None = None,
+    config: SinkConfig | None = None,
+    registry: SensitivityRegistry | None = None,
 ) -> dict[str, Any]:
     """Apply PHI masking, flatten ``record_data`` variables, and protect metadata columns."""
     if naming_convention is None and "record_data" not in row:
@@ -550,18 +553,26 @@ def _post_process_warehouse(
         else [k for k in row if k not in base_meta and isinstance(k, str)]
     )
 
+    active_registry: SensitivityRegistry | None = None
     need_row_mask = False
     if mask_phi:
+        active_registry = (
+            registry
+            if registry is not None
+            else build_study_sensitivity_registry(
+                resolve_sink_phi_keys(study_key, config=config, records=[row])
+            )
+        )
         if not _record_data_masked:
             need_row_mask = True
         else:
             sensitive_meta = (
-                _has_sensitive_record_metadata()
+                _has_sensitive_record_metadata(active_registry)
                 if _sensitive_metadata is None
                 else _sensitive_metadata
             )
             need_row_mask = sensitive_meta or bool(
-                extra_meta and any(global_sensitivity_registry.is_sensitive(k) for k in extra_meta)
+                extra_meta and any(active_registry.is_sensitive(k) for k in extra_meta)
             )
 
     rd_normalized = False
@@ -574,7 +585,7 @@ def _post_process_warehouse(
         ):
             row[rd_key] = _normalize_warehouse_value(rd_raw)
         rd_normalized = True
-        masked_row: dict[str, Any] = mask_clinical_phi(row)
+        masked_row: dict[str, Any] = mask_clinical_phi(row, registry=active_registry)
     else:
         masked_row = row
 
@@ -592,9 +603,11 @@ def _post_process_warehouse(
         except ValueError:
             parsed_payload = None
         if isinstance(parsed_payload, Mapping) and parsed_payload:
-            masked_parsed = (
-                mask_clinical_phi(dict(parsed_payload)) if mask_phi else dict(parsed_payload)
-            )
+            if mask_phi:
+                masked_parsed = mask_clinical_phi(dict(parsed_payload), registry=active_registry)
+                masked_row[rd_key] = json.dumps(masked_parsed, default=str)
+            else:
+                masked_parsed = dict(parsed_payload)
             _validate_nested_variable_keys(masked_parsed)
             has_nested_flat_vars = True
             flat_vars = flatten(masked_parsed)
@@ -1743,6 +1756,7 @@ def _records_to_arrow_table(
     as_sdtm: bool = False,
     sdtm_domain: str | None = None,
     naming_convention: str | None = None,
+    config: SinkConfig | None = None,
 ) -> Any:
     """Convert *records* to a flattened tabular ``pyarrow.Table``."""
     pa = _require_optional_dep("pyarrow", "snowflake")
@@ -1930,10 +1944,17 @@ def _records_to_arrow_table(
                 centralized_masked_meta = (
                     isinstance(mapper, CentralizedMapper) and mapper.mask_phi is True
                 )
+                batch_registry = (
+                    build_study_sensitivity_registry(
+                        resolve_sink_phi_keys(study_key, config=config, records=mapped_rows)
+                    )
+                    if effective_mask
+                    else None
+                )
                 batch_sensitive = (
                     False
                     if (not effective_mask or centralized_masked_meta)
-                    else _has_sensitive_record_metadata()
+                    else _has_sensitive_record_metadata(batch_registry)
                 )
                 raw_rows = [
                     _post_process_warehouse(
@@ -1945,6 +1966,9 @@ def _records_to_arrow_table(
                         _keys_already_formatted=is_tabular_centralized,
                         naming_convention=mapper_convention,
                         sdtm_domain=mapper_dom,
+                        study_key=study_key,
+                        config=config,
+                        registry=batch_registry,
                     )
                     for row in mapped_rows
                 ]
@@ -2493,6 +2517,7 @@ class _SnowflakeSinkCoreMixin:
                 as_sdtm=cfg.as_sdtm,
                 sdtm_domain=cfg.sdtm_domain,
                 naming_convention=cfg.naming_convention,
+                config=self.config,
             )
         merge_columns = _resolve_merge_columns(arrow_table)
         return arrow_table, merge_columns, lineage_out
