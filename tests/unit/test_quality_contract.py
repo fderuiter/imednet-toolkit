@@ -356,6 +356,7 @@ def _assert_guardrail_contract(
     assert pytest_options.get("pythonpath") == ["."]
     assert pytest_options.get("strict_markers") is True
     assert pytest_options.get("strict_config") is True
+    assert pytest_options.get("asyncio_default_fixture_loop_scope") == "function"
     banned_warning_ignores = {
         "ignore::ResourceWarning",
         "ignore:Exception ignored in",
@@ -2188,6 +2189,12 @@ def _mutate_pytest_strict_config_disabled(
     project["tool"]["pytest"]["ini_options"]["strict_config"] = False
 
 
+def _mutate_missing_pytest_asyncio_default_fixture_loop_scope(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["pytest"]["ini_options"].pop("asyncio_default_fixture_loop_scope", None)
+
+
 def _mutate_reintroduced_blanket_warning_ignore(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
@@ -2310,6 +2317,7 @@ def _mutate_hatch_test_missing_docs_group(
         _mutate_missing_pytest_pythonpath,
         _mutate_pytest_strict_markers_disabled,
         _mutate_pytest_strict_config_disabled,
+        _mutate_missing_pytest_asyncio_default_fixture_loop_scope,
         _mutate_reintroduced_blanket_warning_ignore,
         _mutate_verify_tests_missing_docs_group,
         _mutate_hatch_test_missing_docs_group,
