@@ -20,7 +20,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' && (inputs.capture_assets == true || inputs.run_deep_fuzzing == true)) && 'tools' || 'assurance' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions: {}
 
