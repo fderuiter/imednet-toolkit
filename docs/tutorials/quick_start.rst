@@ -38,6 +38,28 @@ Export your credentials to your shell environment (or enable offline simulation 
    # Or run offline without live API keys:
    # export IMEDNET_SIMULATION_MODE="true"
 
+CLI Profiles, Authentication, and TUI
+-------------------------------------
+
+You can also manage named profiles in ``~/.imednet/config.toml``, store credentials
+securely with ``imednet auth``, and set a default ``Study`` for both the CLI and TUI:
+
+.. code-block:: bash
+
+   # Create and activate an offline simulation profile with a default study
+   imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
+
+   # Or store live credentials in the OS keyring / encrypted local vault
+   imednet auth login
+   imednet auth status
+
+   # Persist an active study key for subsequent CLI and TUI commands
+   imednet studies use DEMO-STUDY
+   imednet subjects list --format json
+
+   # Open the interactive TUI with the same config.toml profile
+   imednet tui --profile demo
+
 
 Synchronous Example
 -------------------

@@ -95,6 +95,17 @@ class ProfileConfig:
     strict_mode: bool | None = None
     simulation_mode: bool | None = None
     result_resolution_policy: str | None = None
+    environment: str | None = None
+    auth_mode: str | None = None
+    env_file: str | None = None
+    api_key_env: str | None = None
+    security_key_env: str | None = None
+    oidc_token_env: str | None = None
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_algorithms: tuple[str, ...] | None = None
+    oidc_public_key_env: str | None = None
 
     def __repr__(self) -> str:
         """Return a safe representation with all credential fields masked."""
@@ -107,12 +118,20 @@ class ProfileConfig:
             f"oidc_token={oidc_repr!r}, study_key={self.study_key!r}, "
             f"timeout={self.timeout!r}, strict_mode={self.strict_mode!r}, "
             f"simulation_mode={self.simulation_mode!r}, "
-            f"result_resolution_policy={self.result_resolution_policy!r})"
+            f"result_resolution_policy={self.result_resolution_policy!r}, "
+            f"environment={self.environment!r}, auth_mode={self.auth_mode!r}, "
+            f"env_file={self.env_file!r}, api_key_env={self.api_key_env!r}, "
+            f"security_key_env={self.security_key_env!r}, "
+            f"oidc_token_env={self.oidc_token_env!r}, "
+            f"oidc_issuer={self.oidc_issuer!r}, oidc_audience={self.oidc_audience!r}, "
+            f"oidc_jwks_url={self.oidc_jwks_url!r}, "
+            f"oidc_algorithms={self.oidc_algorithms!r}, "
+            f"oidc_public_key_env={self.oidc_public_key_env!r})"
         )
 
     def to_redacted_dict(self, *, active: bool = False) -> dict[str, Any]:
         """Return a display-safe dictionary with secret fields masked."""
-        return {
+        result: dict[str, Any] = {
             "name": self.name,
             "active": active,
             "base_url": self.base_url,
@@ -125,6 +144,26 @@ class ProfileConfig:
             "simulation_mode": self.simulation_mode,
             "result_resolution_policy": self.result_resolution_policy,
         }
+        optional_meta: tuple[tuple[str, Any], ...] = (
+            ("environment", self.environment),
+            ("auth_mode", self.auth_mode),
+            ("env_file", self.env_file),
+            ("api_key_env", self.api_key_env),
+            ("security_key_env", self.security_key_env),
+            ("oidc_token_env", self.oidc_token_env),
+            ("oidc_issuer", self.oidc_issuer),
+            ("oidc_audience", self.oidc_audience),
+            ("oidc_jwks_url", self.oidc_jwks_url),
+            (
+                "oidc_algorithms",
+                list(self.oidc_algorithms) if self.oidc_algorithms is not None else None,
+            ),
+            ("oidc_public_key_env", self.oidc_public_key_env),
+        )
+        for key, value in optional_meta:
+            if value is not None:
+                result[key] = value
+        return result
 
 
 @dataclass
@@ -234,14 +273,40 @@ def _clean_optional_bool(
     raise ConfigurationError(f"{context} field {key!r} must be a boolean")
 
 
+def _clean_optional_str_tuple(
+    mapping: Mapping[str, Any],
+    key: str,
+    *,
+    context: str,
+) -> tuple[str, ...] | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parsed = tuple(item.strip() for item in raw.split(",") if item.strip())
+        return parsed or None
+    if isinstance(raw, (list, tuple)) and all(isinstance(item, str) for item in raw):
+        parsed = tuple(item.strip() for item in raw if item.strip())
+        return parsed or None
+    raise ConfigurationError(f"{context} field {key!r} must be a string or list of strings")
+
+
 def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
     cleaned_name = _validate_profile_name(name)
     if not isinstance(entry, Mapping):
         raise ConfigurationError(f"Profile {cleaned_name!r} must be a TOML table")
     ctx = f"Profile {cleaned_name!r}"
-    study_key = _clean_optional_str(entry, "study_key", context=ctx)
+    study_key = _clean_optional_str(entry, "study_key", context=ctx) or _clean_optional_str(
+        entry, "default_study", context=ctx
+    )
     if study_key is not None:
         _validate_study_key(study_key, name="study_key")
+    simulation_mode = _clean_optional_bool(entry, "simulation_mode", context=ctx)
+    if simulation_mode is None:
+        simulation_mode = _clean_optional_bool(entry, "simulation", context=ctx)
+    environment = _clean_optional_str(entry, "environment", context=ctx) or _clean_optional_str(
+        entry, "tier", context=ctx
+    )
     return ProfileConfig(
         name=cleaned_name,
         base_url=_clean_optional_str(entry, "base_url", context=ctx),
@@ -251,10 +316,21 @@ def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
         study_key=study_key,
         timeout=_clean_optional_float(entry, "timeout", context=ctx),
         strict_mode=_clean_optional_bool(entry, "strict_mode", context=ctx),
-        simulation_mode=_clean_optional_bool(entry, "simulation_mode", context=ctx),
+        simulation_mode=simulation_mode,
         result_resolution_policy=_clean_optional_str(
             entry, "result_resolution_policy", context=ctx
         ),
+        environment=environment,
+        auth_mode=_clean_optional_str(entry, "auth_mode", context=ctx),
+        env_file=_clean_optional_str(entry, "env_file", context=ctx),
+        api_key_env=_clean_optional_str(entry, "api_key_env", context=ctx),
+        security_key_env=_clean_optional_str(entry, "security_key_env", context=ctx),
+        oidc_token_env=_clean_optional_str(entry, "oidc_token_env", context=ctx),
+        oidc_issuer=_clean_optional_str(entry, "oidc_issuer", context=ctx),
+        oidc_audience=_clean_optional_str(entry, "oidc_audience", context=ctx),
+        oidc_jwks_url=_clean_optional_str(entry, "oidc_jwks_url", context=ctx),
+        oidc_algorithms=_clean_optional_str_tuple(entry, "oidc_algorithms", context=ctx),
+        oidc_public_key_env=_clean_optional_str(entry, "oidc_public_key_env", context=ctx),
     )
 
 
@@ -305,11 +381,13 @@ def _format_toml_key(key: str) -> str:
     return json.dumps(key)
 
 
-def _format_toml_value(value: str | float | bool) -> str:
+def _format_toml_value(value: str | float | bool | tuple[str, ...]) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
         return repr(value)
+    if isinstance(value, tuple):
+        return "[" + ", ".join(json.dumps(item) for item in value) + "]"
     return json.dumps(value)
 
 
@@ -325,7 +403,7 @@ def _serialize_registry_toml(registry: ConfigRegistry) -> str:
         if lines:
             lines.append("")
         lines.append(f"[profiles.{_format_toml_key(name)}]")
-        fields: tuple[tuple[str, str | float | bool | None], ...] = (
+        fields: tuple[tuple[str, str | float | bool | tuple[str, ...] | None], ...] = (
             ("base_url", profile.base_url),
             ("api_key", profile.api_key),
             ("security_key", profile.security_key),
@@ -335,6 +413,17 @@ def _serialize_registry_toml(registry: ConfigRegistry) -> str:
             ("strict_mode", profile.strict_mode),
             ("simulation_mode", profile.simulation_mode),
             ("result_resolution_policy", profile.result_resolution_policy),
+            ("environment", profile.environment),
+            ("auth_mode", profile.auth_mode),
+            ("env_file", profile.env_file),
+            ("api_key_env", profile.api_key_env),
+            ("security_key_env", profile.security_key_env),
+            ("oidc_token_env", profile.oidc_token_env),
+            ("oidc_issuer", profile.oidc_issuer),
+            ("oidc_audience", profile.oidc_audience),
+            ("oidc_jwks_url", profile.oidc_jwks_url),
+            ("oidc_algorithms", profile.oidc_algorithms),
+            ("oidc_public_key_env", profile.oidc_public_key_env),
         )
         for field_name, field_val in fields:
             if field_val is not None:

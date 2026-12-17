@@ -110,8 +110,8 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         "--profile",
         dest="profile",
         metavar="NAME",
-        default=None,
-        help="Named profile from profiles.toml (base URL, environment tier, auth mode, default study).",
+        default=argparse.SUPPRESS,
+        help="Named profile from config.toml (manage with 'imednet profile add').",
     )
     tui_parser.add_argument(
         "-b",
@@ -229,8 +229,14 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 selected_profile = registry.get(registry.default_profile)
 
             if selected_profile is not None and resolved_study is None:
-                session_study = SessionStateStore().resolve_study_key(selected_profile.name)
-                resolved_study = session_study or selected_profile.default_study
+                if (
+                    getattr(selected_profile, "config_source_path", None) is not None
+                    and selected_profile.default_study
+                ):
+                    resolved_study = selected_profile.default_study
+                else:
+                    session_study = SessionStateStore().resolve_study_key(selected_profile.name)
+                    resolved_study = session_study or selected_profile.default_study
                 if resolved_study is not None and args is not None:
                     args.study_key = resolved_study
 

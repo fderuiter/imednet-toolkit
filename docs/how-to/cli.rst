@@ -12,7 +12,38 @@ list of environment variables and details on using an ``.env`` file.
 
 .. container:: cli-reference-callout
 
-   Need full option syntax for all 18 commands? Open :doc:`/reference/cli_reference` in Reference →
+   Need full option syntax for all 20 commands? Open :doc:`/reference/cli_reference` in Reference →
+
+Profiles, authentication, and active studies
+--------------------------------------------
+
+Manage named environment profiles in ``~/.imednet/config.toml``, store persistent
+credentials in your OS keyring or encrypted local vault, and persist your active
+``Study`` key once so subsequent CLI and TUI commands inherit the same context:
+
+.. code-block:: bash
+
+   # Create an offline simulation profile and set it active
+   imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
+   imednet profile list
+   imednet profile show demo
+
+   # Persist live credentials (OS keyring or encrypted vault) and check status
+   imednet auth login
+   imednet auth status
+
+   # Persist an active study key for the active profile (or override with --profile)
+   imednet studies use DEMO-STUDY
+   imednet subjects list --format json
+
+   # Launch the TUI directly against the same config.toml profile
+   imednet tui --profile demo
+   imednet tui  # uses active_profile and study_key from config.toml
+
+Switch or remove profiles at any time with ``imednet profile use <name>`` and
+``imednet profile remove <name>``, or clear stored credentials with
+``imednet auth logout``. See :doc:`/reference/configuration` for the full
+``config.toml`` schema and precedence rules.
 
 Interactive terminal interface and data grid
 --------------------------------------------
@@ -27,6 +58,7 @@ browsing studies, sites, subjects, and background jobs:
    cd imednet-toolkit
    pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
    imednet tui
+   imednet tui --profile demo
    imednet tui --study DEMO-STUDY --batch BATCH --batch JOB-1002
    imednet tui DEMO-STUDY --simulation
    imednet tui --high-contrast

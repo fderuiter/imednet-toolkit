@@ -214,14 +214,24 @@ with ImednetSDK(simulation_mode=True) as sdk:
     export_to_dataset_json(sdk, "DEMO-STUDY", Path("dataset_json"))
 ```
 
-### Offline CLI Exploration
+### Offline CLI Exploration & Profiles
 
-Inspect simulated studies, subjects, and records from the terminal without API credentials (`requires imednet[cli]`):
+Configure a named profile in `~/.imednet/config.toml`, set an active study, and explore simulated studies, subjects, and records from the terminal (or launch `imednet tui` against the same profile):
 
 ```bash
-imednet --simulation --no-interactive studies list
-imednet --simulation --no-interactive subjects list --study-key DEMO-STUDY
-imednet --simulation --no-interactive records list --study-key DEMO-STUDY
+imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
+imednet studies use DEMO-STUDY
+imednet --no-interactive studies list
+imednet --no-interactive subjects list
+imednet --no-interactive records list
+imednet tui --profile demo
+```
+
+For live environments, store credentials securely in the OS keyring or encrypted local vault with `imednet auth`:
+
+```bash
+imednet auth login
+imednet auth status
 ```
 
 ## Interactive Explorer

@@ -72,10 +72,29 @@ def _collect_profile_secret_env_vars() -> set[str]:
     with suppress(Exception):
         from .utils.profiles import load_profile_registry
 
-        registry = load_profile_registry()
+        registry = load_profile_registry(emit_deprecation_warning=False)
         for profile in registry.profiles.values():
             env_vars.update(profile.secret_env_vars)
     return env_vars
+
+
+def _collect_config_profile_secrets() -> list[str]:
+    """Collect non-placeholder credential values stored in ``config.toml`` profiles."""
+    secrets: list[str] = []
+    with suppress(Exception):
+        from imednet.profiles import load_config_registry
+
+        registry = load_config_registry()
+        for profile in registry.profiles.values():
+            for attr in ("api_key", "security_key", "oidc_token"):
+                val = getattr(profile, attr, None)
+                if (
+                    isinstance(val, str)
+                    and val.strip()
+                    and val.strip() not in _SIMULATION_PLACEHOLDER_SECRETS
+                ):
+                    secrets.append(val)
+    return secrets
 
 
 def _extract_config_secrets(cfg: Any) -> list[str]:
@@ -121,6 +140,7 @@ def _collect_cli_secret_values(*, sdk: Any = None) -> list[str]:
             secret_values.append(val)
     secret_values.extend(_CLI_RUNTIME_SECRETS.get())
     secret_values.extend(_CLI_ACTIVE_PROFILE_SECRETS.get())
+    secret_values.extend(_collect_config_profile_secrets())
     secret_values.extend(_extract_sdk_config_secrets(sdk))
     return sorted(set(secret_values), key=len, reverse=True)
 

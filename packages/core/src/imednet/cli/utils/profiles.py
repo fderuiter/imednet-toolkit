@@ -8,6 +8,7 @@ import os
 import stat
 import tempfile
 import tomllib
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.config import Config, OIDCVerificationConfig, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.validation import ConfigurationError
+from imednet.profiles import ProfileConfig, default_config_path, load_config_registry
 from imednet.utils.url import validate_path_segment
 from imednet.utils.validators import parse_bool
 
@@ -191,6 +193,7 @@ class ProfileSpec:
     oidc_jwks_url: str | None = None
     oidc_algorithms: tuple[str, ...] | None = None
     oidc_public_key_env: str | None = None
+    config_source_path: Path | None = None
 
     @property
     def resolved_tier(self) -> EnvironmentTier:
@@ -337,12 +340,52 @@ def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
     )
 
 
-def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
-    """Load opt-in named profile metadata from *path* (or the default user config path).
+def _adapt_profile_config(
+    cfg: ProfileConfig,
+    *,
+    config_path: Path | None,
+) -> ProfileSpec:
+    """Adapt a canonical ``config.toml`` :class:`ProfileConfig` into a :class:`ProfileSpec`."""
+    simulation = bool(cfg.simulation_mode)
+    environment = infer_environment_tier(
+        cfg.base_url,
+        simulation=simulation,
+        explicit=cfg.environment,
+    )
+    auth_mode: AuthMode | None
+    if simulation:
+        auth_mode = AUTH_MODE_SIM
+    elif cfg.auth_mode is not None:
+        auth_mode = infer_auth_mode(simulation=False, explicit=cfg.auth_mode)
+    elif cfg.oidc_token:
+        auth_mode = AUTH_MODE_OIDC
+    elif cfg.api_key or cfg.security_key:
+        auth_mode = AUTH_MODE_API_KEY
+    else:
+        auth_mode = None
 
-    Returns an empty :class:`ProfileRegistry` when the config file does not exist.
-    """
-    target = path if path is not None else default_profiles_path()
+    return ProfileSpec(
+        name=cfg.name,
+        base_url=cfg.base_url,
+        environment=environment,
+        auth_mode=auth_mode,
+        default_study=cfg.study_key,
+        simulation=simulation,
+        env_file=cfg.env_file,
+        api_key_env=cfg.api_key_env,
+        security_key_env=cfg.security_key_env,
+        oidc_token_env=cfg.oidc_token_env,
+        oidc_issuer=cfg.oidc_issuer,
+        oidc_audience=cfg.oidc_audience,
+        oidc_jwks_url=cfg.oidc_jwks_url,
+        oidc_algorithms=cfg.oidc_algorithms,
+        oidc_public_key_env=cfg.oidc_public_key_env,
+        config_source_path=config_path,
+    )
+
+
+def _load_legacy_profiles_file(target: Path) -> ProfileRegistry:
+    """Load legacy ``profiles.toml`` metadata with strict plaintext secret rejection."""
     if not target.exists():
         return ProfileRegistry(profiles={}, default_profile=None, source_path=target)
 
@@ -385,6 +428,72 @@ def load_profile_registry(path: Path | None = None) -> ProfileRegistry:
         profiles=profiles,
         default_profile=default_profile,
         source_path=target,
+    )
+
+
+def _emit_legacy_profiles_deprecation(legacy_path: Path, config_path: Path) -> None:
+    """Warn users that ``profiles.toml`` / ``IMEDNET_PROFILES_FILE`` is deprecated."""
+    message = (
+        f"Legacy profiles file '{legacy_path}' (and {PROFILES_FILE_ENV}) is deprecated; "
+        f"migrate profiles to '{config_path}' using 'imednet profile add'."
+    )
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+    from imednet.cli.utils.output import print_error
+
+    print_error(f"Warning: {message}")
+
+
+def load_profile_registry(
+    path: Path | None = None,
+    *,
+    emit_deprecation_warning: bool = True,
+) -> ProfileRegistry:
+    """Load named profiles from canonical ``config.toml`` with legacy ``profiles.toml`` fallback.
+
+    When *path* is explicitly provided, reads that legacy ``profiles.toml`` file directly with
+    strict plaintext secret rejection. When *path* is ``None``, loads ``config.toml`` first and
+    falls back to ``profiles.toml`` (or ``IMEDNET_PROFILES_FILE``) when present, emitting a
+    deprecation notice.
+    """
+    if path is not None:
+        return _load_legacy_profiles_file(path)
+
+    config_path = default_config_path()
+    config_registry = load_config_registry(config_path)
+
+    profiles: dict[str, ProfileSpec] = {}
+    custom_secret_env_vars: list[str] = []
+    for name in config_registry.names():
+        spec = _adapt_profile_config(config_registry.profiles[name], config_path=config_path)
+        profiles[spec.name] = spec
+        custom_secret_env_vars.extend(spec.secret_env_vars)
+
+    legacy_path = default_profiles_path()
+    legacy_registry: ProfileRegistry | None = None
+    if legacy_path.exists():
+        legacy_registry = _load_legacy_profiles_file(legacy_path)
+        for name, spec in legacy_registry.profiles.items():
+            if name not in profiles:
+                profiles[name] = spec
+                custom_secret_env_vars.extend(spec.secret_env_vars)
+        if emit_deprecation_warning:
+            _emit_legacy_profiles_deprecation(legacy_path, config_path)
+
+    if custom_secret_env_vars:
+        from imednet.cli._redaction import register_cli_secret_env_vars
+
+        register_cli_secret_env_vars(*custom_secret_env_vars)
+
+    default_profile = config_registry.active_profile
+    if default_profile is None and legacy_registry is not None:
+        default_profile = legacy_registry.default_profile
+
+    source_path = config_path if config_path.exists() or not legacy_path.exists() else legacy_path
+
+    return ProfileRegistry(
+        profiles=profiles,
+        default_profile=default_profile,
+        source_path=source_path,
     )
 
 
@@ -451,78 +560,13 @@ def _lookup_profile_raw_value(
     return None
 
 
-def resolve_profile_config(
+def _resolve_oidc_verification(
     profile: ProfileSpec,
     *,
-    credential_source: CredentialSource | None = None,
-    simulation_override: bool | None = None,
-) -> Config:
-    """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
-    from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
-
-    register_cli_secret_env_vars(*profile.secret_env_vars)
-
-    effective_sim = (
-        bool(simulation_override) if simulation_override is not None else profile.simulation
-    )
-
-    if effective_sim:
-        sim_config = merge_config_overrides(
-            Config(),
-            base_url=profile.base_url,
-            simulation_mode=True,
-            credential_source=credential_source,
-        )
-        set_active_profile_secrets(
-            sim_config.api_key,
-            sim_config.security_key,
-            sim_config.oidc_token,
-        )
-        return sim_config
-
-    env_file_values: dict[str, str] = {}
-    fallback_dotenv: dict[str, str] = {}
-    if profile.env_file:
-        env_path = Path(profile.env_file).expanduser()
-        if not env_path.exists():
-            raise ConfigurationError(
-                f"Profile {profile.name!r} env_file does not exist: '{env_path}'"
-            )
-        env_file_values = _read_dotenv_file(env_path)
-    else:
-        fallback_dotenv = _read_dotenv_file(None)
-
-    snapshot = Credentials()
-    if credential_source is not None:
-        raw_snap = credential_source.get_credentials()
-        if raw_snap is not None:
-            snapshot = raw_snap
-
-    api_key_var = profile.api_key_env or "IMEDNET_API_KEY"
-    security_key_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
-    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
-
-    api_key = snapshot.api_key or _lookup_env_value(
-        api_key_var,
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
-    )
-    security_key = snapshot.security_key or _lookup_env_value(
-        security_key_var,
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
-    )
-    oidc_token = snapshot.oidc_token or _lookup_env_value(
-        oidc_var,
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
-    )
-    base_url = profile.base_url or _lookup_env_value(
-        "IMEDNET_BASE_URL",
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
-    )
-
+    env_file_values: Mapping[str, str],
+    fallback_dotenv: Mapping[str, str],
+) -> OIDCVerificationConfig | None:
+    """Resolve optional OIDC verification metadata for *profile*."""
     oidc_issuer = (
         profile.oidc_issuer or (env_file_values.get("IMEDNET_OIDC_ISSUER") or "").strip() or None
     )
@@ -557,18 +601,123 @@ def resolve_profile_config(
             allow_ambient_env=False,
         )
 
-    oidc_verification: OIDCVerificationConfig | None = None
     if any(
         value is not None
         for value in (oidc_issuer, oidc_audience, oidc_jwks_url, oidc_public_key, oidc_algorithms)
     ):
-        oidc_verification = OIDCVerificationConfig(
+        return OIDCVerificationConfig(
             issuer=oidc_issuer,
             audience=oidc_audience,
             jwks_url=oidc_jwks_url,
             public_key=oidc_public_key,
             algorithms=oidc_algorithms,
         )
+    return None
+
+
+def resolve_profile_config(
+    profile: ProfileSpec,
+    *,
+    credential_source: CredentialSource | None = None,
+    simulation_override: bool | None = None,
+) -> Config:
+    """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
+    from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
+
+    register_cli_secret_env_vars(*profile.secret_env_vars)
+
+    config_profile: ProfileConfig | None = None
+    if profile.config_source_path is not None:
+        config_profile = load_config_registry(profile.config_source_path).get(profile.name)
+
+    effective_sim = (
+        bool(simulation_override) if simulation_override is not None else profile.simulation
+    )
+
+    if effective_sim:
+        sim_config = merge_config_overrides(
+            Config(),
+            base_url=profile.base_url,
+            timeout=config_profile.timeout if config_profile is not None else None,
+            strict_mode=config_profile.strict_mode if config_profile is not None else None,
+            simulation_mode=True,
+            result_resolution_policy=(
+                config_profile.result_resolution_policy if config_profile is not None else None
+            ),
+            profile=profile.name if config_profile is not None else None,
+            default_study_key=profile.default_study,
+            credential_source=credential_source,
+        )
+        set_active_profile_secrets(
+            sim_config.api_key,
+            sim_config.security_key,
+            sim_config.oidc_token,
+            config_profile.api_key if config_profile is not None else None,
+            config_profile.security_key if config_profile is not None else None,
+            config_profile.oidc_token if config_profile is not None else None,
+        )
+        return sim_config
+
+    env_file_values: dict[str, str] = {}
+    fallback_dotenv: dict[str, str] = {}
+    if profile.env_file:
+        env_path = Path(profile.env_file).expanduser()
+        if not env_path.exists():
+            raise ConfigurationError(
+                f"Profile {profile.name!r} env_file does not exist: '{env_path}'"
+            )
+        env_file_values = _read_dotenv_file(env_path)
+    else:
+        fallback_dotenv = _read_dotenv_file(None)
+
+    snapshot = Credentials()
+    if credential_source is not None:
+        raw_snap = credential_source.get_credentials()
+        if raw_snap is not None:
+            snapshot = raw_snap
+
+    api_key_var = profile.api_key_env or "IMEDNET_API_KEY"
+    security_key_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
+    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
+
+    api_key = (
+        snapshot.api_key
+        or _lookup_env_value(
+            api_key_var,
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+        )
+        or (config_profile.api_key if config_profile is not None else None)
+    )
+    security_key = (
+        snapshot.security_key
+        or _lookup_env_value(
+            security_key_var,
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+        )
+        or (config_profile.security_key if config_profile is not None else None)
+    )
+    oidc_token = (
+        snapshot.oidc_token
+        or _lookup_env_value(
+            oidc_var,
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+        )
+        or (config_profile.oidc_token if config_profile is not None else None)
+    )
+    base_url = profile.base_url or _lookup_env_value(
+        "IMEDNET_BASE_URL",
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+    )
+
+    oidc_verification = _resolve_oidc_verification(
+        profile,
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+    )
 
     if profile.auth_mode == AUTH_MODE_OIDC:
         api_key = None
@@ -581,6 +730,9 @@ def resolve_profile_config(
         api_key,
         security_key,
         oidc_token,
+        config_profile.api_key if config_profile is not None else None,
+        config_profile.security_key if config_profile is not None else None,
+        config_profile.oidc_token if config_profile is not None else None,
         oidc_verification.public_key
         if oidc_verification is not None and isinstance(oidc_verification.public_key, str)
         else None,
@@ -592,7 +744,14 @@ def resolve_profile_config(
         security_key=security_key,
         base_url=base_url,
         oidc_token=oidc_token,
+        timeout=config_profile.timeout if config_profile is not None else None,
+        strict_mode=config_profile.strict_mode if config_profile is not None else None,
         oidc_verification=oidc_verification,
+        result_resolution_policy=(
+            config_profile.result_resolution_policy if config_profile is not None else None
+        ),
+        profile=profile.name if config_profile is not None else None,
+        default_study_key=profile.default_study,
         simulation_mode=False,
     )
 
