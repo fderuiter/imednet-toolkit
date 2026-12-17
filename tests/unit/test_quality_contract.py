@@ -4064,3 +4064,62 @@ def test_docker_compose_images_are_pinned_with_sha256_digests() -> None:
     missing_image["services"]["mongodb"].pop("image")
     with pytest.raises(AssertionError, match="non-empty image"):
         _validate_compose_image_digests(missing_image)
+
+
+def test_workflow_matrix_fail_fast_policy() -> None:
+    """PR CI matrices fail fast on pull_request only; non-PR workflows keep fail-fast: false."""
+    pr_only_expr = "${{ github.event_name == 'pull_request' }}"
+
+    expected_policies: dict[str, tuple[set[str], str | bool]] = {
+        "ci.yml": (
+            {
+                "test-core",
+                "test-plugins",
+                "test-core-supported-python",
+                "test-supported-python",
+            },
+            pr_only_expr,
+        ),
+        "main-assurance.yml": (
+            {
+                "test-core",
+                "test-plugins",
+            },
+            False,
+        ),
+        "release.yml": (
+            {
+                "build",
+                "verify-test-core",
+                "verify-test-plugins",
+                "publish-companions",
+            },
+            False,
+        ),
+    }
+
+    for wf_name, (expected_jobs, expected_fail_fast) in expected_policies.items():
+        wf = yaml.safe_load((ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8"))
+        matrix_jobs = {
+            job_id: job
+            for job_id, job in wf["jobs"].items()
+            if isinstance(job, dict)
+            and isinstance(job.get("strategy"), dict)
+            and "matrix" in job["strategy"]
+        }
+        assert set(matrix_jobs) == expected_jobs, (
+            f"{wf_name} matrix jobs mismatch: expected {sorted(expected_jobs)}, "
+            f"got {sorted(matrix_jobs)}"
+        )
+        for job_id, job in matrix_jobs.items():
+            actual_fail_fast = job["strategy"].get("fail-fast")
+            if expected_fail_fast is False:
+                assert actual_fail_fast is False, (
+                    f"{wf_name}:{job_id} must keep strategy.fail-fast: false, "
+                    f"got {actual_fail_fast!r}"
+                )
+            else:
+                assert actual_fail_fast == expected_fail_fast, (
+                    f"{wf_name}:{job_id} must set strategy.fail-fast to {expected_fail_fast!r}, "
+                    f"got {actual_fail_fast!r}"
+                )
