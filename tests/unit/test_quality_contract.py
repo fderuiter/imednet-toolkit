@@ -2935,10 +2935,19 @@ def test_codeql_workflow_enforces_advanced_setup_pr_concurrency_and_security() -
     assert isinstance(triggers.get("schedule"), list) and len(triggers["schedule"]) == 1
     assert "cron" in triggers["schedule"][0]
 
+    expected_concurrency_group = (
+        "codeql-${{ github.event.pull_request.number || "
+        "format('{0}-{1}', github.ref, github.event_name) }}"
+    )
     assert wf["concurrency"] == {
-        "group": "codeql-${{ github.event.pull_request.number || github.ref }}",
+        "group": expected_concurrency_group,
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
+    fallback_expr = wf["concurrency"]["group"].split("||", 1)[1]
+    assert "github.event_name" in fallback_expr, (
+        "codeql.yml concurrency.group must include github.event_name in the non-PR "
+        "fallback branch so push, schedule, and workflow_dispatch cannot share a group"
+    )
     assert wf["permissions"] == {}
 
     analyze = wf["jobs"]["analyze"]
