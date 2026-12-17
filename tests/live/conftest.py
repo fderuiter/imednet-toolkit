@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from typing import Any
 
 import pytest
+import pytest_asyncio
 
 from imednet.discovery import (
     NoLiveDataError,
@@ -79,7 +80,7 @@ def sdk() -> Iterator[ImednetSDK]:
         yield client
 
 
-@pytest.fixture(scope="session")
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def async_sdk(event_loop: asyncio.AbstractEventLoop) -> AsyncIterator[AsyncImednetSDK]:
     """Provides a session-scoped asynchronous ImednetSDK client.
 
