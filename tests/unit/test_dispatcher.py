@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, NonCallableMock, patch
 
 import pytest
 
+from imednet.integrations import dispatcher as export_dispatcher
 from imednet.integrations.dispatcher import (
     _build_sink_config_for_target,
     _run_tabular_via_async_prefetch,
@@ -18,6 +19,32 @@ from imednet.integrations.dispatcher import (
     register_tabular_target,
 )
 from imednet.integrations.sink_base import AsyncExportSink, ExportSink, SinkConfig
+
+
+@pytest.fixture(autouse=True)
+def _restore_export_registry():
+    """Snapshot and restore the global ExportRegistry so tests never leak custom targets."""
+    registry = export_dispatcher._registry
+    with registry._lock:
+        tabular = dict(registry._tabular_targets)
+        async_tabular = dict(registry._async_tabular_targets)
+        sinks = dict(registry._sink_targets)
+        async_sinks = dict(registry._async_sink_targets)
+        configs = dict(registry._config_targets)
+    try:
+        yield
+    finally:
+        with registry._lock:
+            registry._tabular_targets.clear()
+            registry._tabular_targets.update(tabular)
+            registry._async_tabular_targets.clear()
+            registry._async_tabular_targets.update(async_tabular)
+            registry._sink_targets.clear()
+            registry._sink_targets.update(sinks)
+            registry._async_sink_targets.clear()
+            registry._async_sink_targets.update(async_sinks)
+            registry._config_targets.clear()
+            registry._config_targets.update(configs)
 
 
 class DummySink(ExportSink):
