@@ -640,6 +640,7 @@ class ImednetHook(BaseHook):
         result_resolution_policy = self._string_or_none(
             self._extra_field(extras_dict, "result_resolution_policy")
         )
+        default_study_key = self._string_or_none(self._extra_field(extras_dict, "study_key"))
         oidc_issuer = self._string_or_none(self._extra_field(extras_dict, "oidc_issuer"))
         oidc_audience = self._string_or_str_tuple(self._extra_field(extras_dict, "oidc_audience"))
         oidc_jwks_url = self._string_or_none(self._extra_field(extras_dict, "oidc_jwks_url"))
@@ -686,6 +687,7 @@ class ImednetHook(BaseHook):
                 strict_mode,
                 simulation_mode,
                 result_resolution_policy,
+                default_study_key,
                 oidc_verification,
             )
         )
@@ -701,6 +703,7 @@ class ImednetHook(BaseHook):
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
                 result_resolution_policy=result_resolution_policy,
+                default_study_key=default_study_key,
                 oidc_verification=oidc_verification,
             )
 
@@ -714,6 +717,7 @@ class ImednetHook(BaseHook):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            default_study_key=default_study_key,
             oidc_verification=oidc_verification,
         )
 
