@@ -1322,11 +1322,21 @@ def test_copilot_and_consumption_workflows_use_canonical_uv_sync():
     assert copilot_triggers["push"]["branches"] == ["main"]
     assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["push"]["paths"]
     assert ".github/workflows/copilot-setup-steps.yml" in copilot_triggers["pull_request"]["paths"]
-    assert (
-        copilot["concurrency"]["group"]
-        == "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+    assert set(copilot_triggers["pull_request"]["types"]) == {
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+    }
+    assert copilot["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+    copilot_job = copilot["jobs"]["copilot-setup-steps"]
+    assert " ".join(str(copilot_job.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
     )
-    copilot_steps = copilot["jobs"]["copilot-setup-steps"]["steps"]
+    copilot_steps = copilot_job["steps"]
     assert any(s.get("uses") == SETUP_WORKSPACE_USES for s in copilot_steps)
 
     pipeline = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
@@ -2523,6 +2533,7 @@ def test_semantic_pr_title_workflow_contract() -> None:
         "edited",
         "synchronize",
         "reopened",
+        "closed",
     ]
     assert wf["concurrency"]["cancel-in-progress"] is True
     assert "github.event.pull_request.number" in wf["concurrency"]["group"]
@@ -2532,6 +2543,9 @@ def test_semantic_pr_title_workflow_contract() -> None:
     assert list(jobs) == ["semantic-pr-title"]
     job = jobs["semantic-pr-title"]
     assert job["name"] == "Semantic PR Title"
+    assert " ".join(str(job.get("if", "")).split()) == (
+        "github.event_name != 'pull_request' || github.event.action != 'closed'"
+    )
     assert job["runs-on"] == "ubuntu-latest"
     assert job["timeout-minutes"] == 5
     assert job["permissions"] == {"pull-requests": "read"}
