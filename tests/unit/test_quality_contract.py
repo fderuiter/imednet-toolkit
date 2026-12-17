@@ -2544,7 +2544,8 @@ def test_semantic_pr_title_workflow_contract() -> None:
     job = jobs["semantic-pr-title"]
     assert job["name"] == "Semantic PR Title"
     assert " ".join(str(job.get("if", "")).split()) == (
-        "github.event_name != 'pull_request' || github.event.action != 'closed'"
+        "(github.event_name != 'pull_request' || github.event.action != 'closed')"
+        " && !contains(github.event.pull_request.user.login, '[bot]')"
     )
     assert job["runs-on"] == "ubuntu-latest"
     assert job["timeout-minutes"] == 5
@@ -2553,7 +2554,7 @@ def test_semantic_pr_title_workflow_contract() -> None:
     steps = job["steps"]
     assert len(steps) == 1
     step = steps[0]
-    assert step["if"] == "!contains(github.event.pull_request.user.login, '[bot]')"
+    assert "if" not in step
     assert (
         step["uses"]
         == "amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5"
