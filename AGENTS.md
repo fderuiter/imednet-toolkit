@@ -5,6 +5,7 @@
 1. **Stack & Rules:** Follow dependencies, credential redaction, testing boundaries, and PR rules in `docs/reference/agent_rules.rst`.
 2. **Verification:** Bootstrap with `uv sync --locked --all-packages --all-extras`, then run local CI gates per `docs/how-to/verification.rst` before opening PRs:
    - **Pre-commit:** `uvx pre-commit run --all-files` (single CI runner for formatting, Ruff linting, non-mutating `typos --force-exclude`, `detect-secrets`, root hygiene, and model-scoped `python -m imednet.models.engine --check`).
+   - **Fast Hygiene Checks:** `uv run python scripts/run_fast_hygiene_checks.py` (runs `scripts/lint_readme.py`, `scripts/check_root_files.py`, `scripts/validate_release_notes.py`, the five fast `scripts.validate_docs` checks, and the `README.md` Quick Start snippet with `simulation_mode=True` in parity with both CI `fast-checks` jobs).
    - **Static & Coverage Gate:** `hatch run verify` (`verify-static` including `python -m imednet.models.engine --check`, `python -m imednet.models.engine --typecheck`, and `mypy`, plus `>=90%` coverage across all five packages).
    - **Strict Typing:** `uv run mypy packages examples tests/typing/endpoint_contracts.py` and `hatch run lint:mypy-check` enforce strict Python 3.12 typing across all 299 CI-checked files.
    - **CI Pipeline Graph:** In CI, `plan` schedules `quality`, `build`, `docs`, `fuzzing`, and `integration-sandbox` in parallel, then `test` shards with `IMEDNET_TEST_WHEELS=1` and `.venv/bin/pytest` when wheels are built, summarized by `ci-gate`.

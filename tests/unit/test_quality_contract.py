@@ -522,8 +522,20 @@ def _assert_guardrail_contract(
         f'uvx --from "pre-commit=={pre_commit_version}" '
         "pre-commit run --all-files --show-diff-on-failure"
     ) in fast_checks_runs
-    assert "scripts/lint_readme.py" in fast_checks_runs
-    assert "scripts/check_root_files.py" in fast_checks_runs
+    assert "python scripts/run_fast_hygiene_checks.py" in fast_checks_runs
+    from scripts import run_fast_hygiene_checks
+
+    hygiene_cmds = dict(run_fast_hygiene_checks.build_script_commands())
+    assert hygiene_cmds["lint-readme"][-1] == "scripts/lint_readme.py"
+    assert hygiene_cmds["check-root-files"][-1] == "scripts/check_root_files.py"
+    assert hygiene_cmds["validate-release-notes"][-1] == "scripts/validate_release_notes.py"
+    assert run_fast_hygiene_checks.VALIDATE_DOCS_CHECKS == (
+        "check_documented_extras",
+        "check_packages_registered",
+        "check_readme_github_pages_routes",
+        "check_pypi_install_tags",
+        "check_cli_snippets",
+    )
     assert "tests/core/test_fuzz.py" in fast_checks_runs
     assert "tests/core/test_performance.py" in fast_checks_runs
 
@@ -1401,6 +1413,12 @@ def test_ci_export_filter_includes_sinks_and_schedules_integration_sandbox():
 
         fast_checks_job = pipeline["jobs"]["fast-checks"]
         assert fast_checks_job["needs"] == ["plan"]
+        hygiene_step = next(
+            s
+            for s in fast_checks_job["steps"]
+            if s.get("name") == "Run README & Root Hygiene Checks"
+        )
+        assert hygiene_step["run"].strip() == "python scripts/run_fast_hygiene_checks.py", wf_name
         fuzz_step = next(
             s for s in fast_checks_job["steps"] if "25,000 iterations" in s.get("name", "")
         )

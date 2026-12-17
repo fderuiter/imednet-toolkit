@@ -3247,8 +3247,10 @@ sys.exit(1)
 def test_release_notes_validation_rejects_fffd_and_broken_compare_links() -> None:
     """Verify CI runs release-notes validation, core changelog is remediated, and invalid notes fail."""
     import validate_release_notes as vrn
+    from scripts import run_fast_hygiene_checks
 
-    # CI and main-assurance fast-checks fetch full history (including tags) and run validate_release_notes.py
+    # CI and main-assurance fast-checks fetch full history (including tags) and run
+    # run_fast_hygiene_checks.py, which invokes validate_release_notes.py
     for wf_path in (CI_WORKFLOW_PATH, MAIN_ASSURANCE_WORKFLOW_PATH):
         wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         fast_steps = wf["jobs"]["fast-checks"]["steps"]
@@ -3257,7 +3259,10 @@ def test_release_notes_validation_rejects_fffd_and_broken_compare_links() -> Non
         )
         assert checkout_step.get("with", {}).get("fetch-depth") == "0", wf_path.name
         fast_runs = "\n".join(s.get("run", "") for s in fast_steps if "run" in s)
-        assert "python scripts/validate_release_notes.py" in fast_runs, wf_path.name
+        assert "python scripts/run_fast_hygiene_checks.py" in fast_runs, wf_path.name
+
+    hygiene_scripts = [cmd[-1] for _, cmd in run_fast_hygiene_checks.build_script_commands()]
+    assert "scripts/validate_release_notes.py" in hygiene_scripts
 
     # Repository changelogs and checked-in release notes pass cleanly.
     # Shallow CI test checkouts (fetch-depth: 1) do not fetch git tags; run full tag-backed
