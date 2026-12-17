@@ -168,6 +168,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "cancel-closed-pr-ci.yml": {
         "cancel-ci": 5,
     },
+    "branch-protection-drift.yml": {
+        "verify-branch-protection": 5,
+    },
 }
 
 
@@ -2575,9 +2578,82 @@ def test_semantic_pr_title_workflow_contract() -> None:
     ]
 
 
+def test_canonical_required_status_checks_match_workflows_and_contributing() -> None:
+    import json
+
+    config_path = ROOT / ".github/required-status-checks.json"
+    assert config_path.is_file()
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+
+    assert config["branch"] == "main"
+    assert config["ruleset_id"] == 5921443
+    assert config["ruleset_name"] == "Protect main"
+
+    declared_checks = config["required_status_checks"]
+    assert isinstance(declared_checks, list)
+    declared_contexts = [entry["context"] for entry in declared_checks]
+    assert declared_contexts == ["CI Gate", "Semantic PR Title"]
+
+    for entry in declared_checks:
+        workflow_rel = entry["workflow"]
+        job_id = entry["job_id"]
+        context = entry["context"]
+        workflow_path = ROOT / workflow_rel
+        assert workflow_path.is_file(), f"Missing workflow declared for {context!r}: {workflow_rel}"
+        wf = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        jobs = wf.get("jobs", {})
+        assert job_id in jobs, f"Job {job_id!r} missing in {workflow_rel}"
+        assert jobs[job_id].get("name") == context, (
+            f"Required status check {context!r} diverged from "
+            f"{workflow_rel} jobs.{job_id}.name={jobs[job_id].get('name')!r}"
+        )
+
+    assert {
+        (entry["workflow"], entry["job_id"], entry["context"]) for entry in declared_checks
+    } == {
+        (".github/workflows/ci.yml", "ci-gate", "CI Gate"),
+        (".github/workflows/semantic-pr-title.yml", "semantic-pr-title", "Semantic PR Title"),
+    }
+
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert "`CI Gate`" in contributing
+    assert "`Semantic PR Title`" in contributing
+    assert ".github/required-status-checks.json" in contributing
+    assert "scripts/verify_branch_protection.py" in contributing
+
+
+def test_branch_protection_drift_workflow_is_read_only_and_scheduled() -> None:
+    wf_path = ROOT / ".github/workflows/branch-protection-drift.yml"
+    assert wf_path.is_file()
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+
+    triggers = wf.get("on", wf.get(True, {}))
+    assert "schedule" in triggers
+    assert "workflow_dispatch" in triggers
+    assert "pull_request" not in triggers
+    assert "pull_request_target" not in triggers
+    assert wf["permissions"] == {}
+    assert wf["concurrency"]["cancel-in-progress"] is False
+
+    jobs = wf["jobs"]
+    assert list(jobs) == ["verify-branch-protection"]
+    job = jobs["verify-branch-protection"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 5
+    assert job["permissions"] == {"contents": "read"}
+    assert "administration" not in job["permissions"]
+
+    steps = job["steps"]
+    verify_step = next(
+        s for s in steps if "scripts/verify_branch_protection.py" in str(s.get("run", ""))
+    )
+    assert verify_step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert verify_step["env"]["GITHUB_REPOSITORY"] == "${{ github.repository }}"
+
+
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 11
+    assert len(workflow_paths) == 12
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -2599,7 +2675,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 52
+    assert total_jobs == 53
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
