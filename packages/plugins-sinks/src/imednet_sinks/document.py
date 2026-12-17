@@ -126,6 +126,7 @@ from imednet.spi.sinks import (
 from imednet.spi.utils import is_async_facade
 
 logger = logging.getLogger(__name__)
+_WATERMARK_SEED_DOMAIN_CHUNK_SIZE = 100
 
 
 @dataclass
@@ -495,7 +496,12 @@ class _MongoDbSinkCoreMixin:
                 raw_usubj = v
             elif k_up == seq_upper and raw_seq is None:
                 raw_seq = v
-        if raw_usubj is None or raw_seq is None or isinstance(raw_seq, bool):
+        if (
+            raw_usubj is None
+            or raw_seq is None
+            or isinstance(raw_usubj, NonCallableMock)
+            or isinstance(raw_seq, (bool, NonCallableMock))
+        ):
             return
         usubj = str(raw_usubj).strip()
         if not usubj:
@@ -506,6 +512,29 @@ class _MongoDbSinkCoreMixin:
             return
         if seq_int > 0:
             seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+
+    @classmethod
+    def _extract_seeded_seq_from_multi_mongo_doc(
+        cls,
+        doc: Any,
+        valid_domains: set[str],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if not isinstance(doc, Mapping):
+            return
+        raw_dom: Any = None
+        for k, v in doc.items():
+            if str(k).strip().upper() == "DOMAIN":
+                raw_dom = v
+                break
+        if raw_dom is None or isinstance(raw_dom, NonCallableMock):
+            return
+        dom = str(raw_dom).strip().upper()
+        if not dom or dom not in valid_domains:
+            return
+        cls._extract_seeded_seq_from_mongo_doc(
+            doc, f"{dom}SEQ", seeded_by_domain.setdefault(dom, {})
+        )
 
     def _build_watermark_aggregation_pipeline(self, dom: str, seq_col: str) -> list[dict[str, Any]]:
         """Build a server-side MongoDB aggregation pipeline computing max sequence per USUBJID."""
@@ -514,14 +543,51 @@ class _MongoDbSinkCoreMixin:
             {"$group": {"_id": "$USUBJID", "max_seq": {"$max": f"${seq_col}"}}},
         ]
 
+    def _build_multi_domain_watermark_aggregation_pipeline(
+        self, domains: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Build a multi-domain MongoDB aggregation pipeline using $switch for per-domain SEQ."""
+        return [
+            {"$match": {"STUDYID": self._study_key, "DOMAIN": {"$in": list(domains)}}},
+            {
+                "$group": {
+                    "_id": {"domain": "$DOMAIN", "usubjid": "$USUBJID"},
+                    "max_seq": {
+                        "$max": {
+                            "$switch": {
+                                "branches": [
+                                    {
+                                        "case": {"$eq": ["$DOMAIN", dom]},
+                                        "then": f"${dom}SEQ",
+                                    }
+                                    for dom in domains
+                                ],
+                                "default": None,
+                            }
+                        }
+                    },
+                }
+            },
+        ]
+
     @staticmethod
     def _extract_seeded_seq_from_agg_doc(
-        doc: Mapping[str, Any],
+        doc: Any,
         seeded: dict[str, int],
     ) -> None:
-        raw_usubj = doc.get("_id")
-        raw_seq = doc.get("max_seq")
-        if raw_usubj is None or raw_seq is None or isinstance(raw_seq, bool):
+        if isinstance(doc, Mapping):
+            raw_usubj = doc.get("_id")
+            raw_seq = doc.get("max_seq")
+        elif isinstance(doc, (tuple, list)) and len(doc) >= 2:
+            raw_usubj, raw_seq = doc[0], doc[1]
+        else:
+            return
+        if (
+            raw_usubj is None
+            or raw_seq is None
+            or isinstance(raw_usubj, NonCallableMock)
+            or isinstance(raw_seq, (bool, NonCallableMock))
+        ):
             return
         usubj = str(raw_usubj).strip()
         if not usubj:
@@ -532,6 +598,110 @@ class _MongoDbSinkCoreMixin:
             return
         if seq_int > 0:
             seeded[usubj] = max(seeded.get(usubj, 0), seq_int)
+
+    @staticmethod
+    def _extract_seeded_seq_from_multi_agg_doc(
+        doc: Any,
+        valid_domains: set[str],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if isinstance(doc, Mapping):
+            raw_id = doc.get("_id")
+            if isinstance(raw_id, Mapping):
+                raw_dom = raw_id.get("domain") or raw_id.get("DOMAIN")
+                raw_usubj = raw_id.get("usubjid") or raw_id.get("USUBJID")
+            else:
+                raw_dom = doc.get("domain") or doc.get("DOMAIN")
+                raw_usubj = doc.get("usubjid") or doc.get("USUBJID")
+            raw_seq = doc.get("max_seq")
+        elif isinstance(doc, (tuple, list)) and len(doc) >= 3:
+            raw_dom, raw_usubj, raw_seq = doc[0], doc[1], doc[2]
+        else:
+            return
+        if (
+            raw_dom is None
+            or raw_usubj is None
+            or raw_seq is None
+            or isinstance(raw_dom, NonCallableMock)
+            or isinstance(raw_usubj, NonCallableMock)
+            or isinstance(raw_seq, (bool, NonCallableMock))
+        ):
+            return
+        dom = str(raw_dom).strip().upper()
+        usubj = str(raw_usubj).strip()
+        if not dom or dom not in valid_domains or not usubj:
+            return
+        try:
+            seq_int = int(raw_seq)
+        except (TypeError, ValueError):
+            return
+        if seq_int > 0:
+            dom_map = seeded_by_domain.setdefault(dom, {})
+            dom_map[usubj] = max(dom_map.get(usubj, 0), seq_int)
+
+    def _collect_unseeded_watermark_domains(
+        self,
+        records: Sequence[Any],
+        session: Any,
+    ) -> list[str]:
+        domains_to_query: list[str] = []
+        for dom in self._resolve_batch_non_dm_domains(records):
+            if dom in self._seeded_target_domains:
+                continue
+            self._seeded_target_domains.add(dom)
+            if not session.has_domain_watermarks(dom):
+                domains_to_query.append(dom)
+        return domains_to_query
+
+    def _build_watermark_query_specs(
+        self,
+        chunk: Sequence[str],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, int]]:
+        if len(chunk) == 1:
+            dom = chunk[0]
+            seq_col = f"{dom}SEQ"
+            return (
+                self._build_watermark_aggregation_pipeline(dom, seq_col),
+                {"STUDYID": self._study_key, "DOMAIN": dom},
+                {"USUBJID": 1, seq_col: 1},
+            )
+        projection: dict[str, int] = {"DOMAIN": 1, "USUBJID": 1}
+        for dom in chunk:
+            projection[f"{dom}SEQ"] = 1
+        return (
+            self._build_multi_domain_watermark_aggregation_pipeline(chunk),
+            {"STUDYID": self._study_key, "DOMAIN": {"$in": list(chunk)}},
+            projection,
+        )
+
+    def _apply_mongo_agg_doc(
+        self,
+        doc: Any,
+        chunk: Sequence[str],
+        chunk_set: set[str],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if len(chunk) == 1:
+            self._extract_seeded_seq_from_agg_doc(doc, seeded_by_domain.setdefault(chunk[0], {}))
+        else:
+            self._extract_seeded_seq_from_multi_agg_doc(doc, chunk_set, seeded_by_domain)
+
+    def _apply_mongo_find_doc(
+        self,
+        doc: Any,
+        chunk: Sequence[str],
+        chunk_set: set[str],
+        seeded_by_domain: dict[str, dict[str, int]],
+    ) -> None:
+        if not isinstance(doc, Mapping):
+            return
+        if len(chunk) == 1:
+            dom = chunk[0]
+            self._extract_seeded_seq_from_mongo_doc(
+                doc, f"{dom}SEQ", seeded_by_domain.setdefault(dom, {})
+            )
+        else:
+            self._extract_seeded_seq_from_multi_mongo_doc(doc, chunk_set, seeded_by_domain)
 
     def _seed_target_watermarks_sync(self, records: Sequence[Any], collection: Any) -> None:
         """Seed missing domain sequence watermarks from existing MongoDB documents."""
@@ -544,42 +714,38 @@ class _MongoDbSinkCoreMixin:
         if not callable(aggregate_fn) and not callable(find_fn):
             return
         session = get_or_create_sdtm_lineage_session(self)
-        for dom in self._resolve_batch_non_dm_domains(records):
-            if dom in self._seeded_target_domains:
-                continue
-            self._seeded_target_domains.add(dom)
-            if session.has_domain_watermarks(dom):
-                continue
-            seq_col = f"{dom}SEQ"
-            seeded: dict[str, int] = {}
+        domains_to_query = self._collect_unseeded_watermark_domains(records, session)
+        if not domains_to_query:
+            return
+        seeded_by_domain: dict[str, dict[str, int]] = {}
+        chunk_size = max(1, _WATERMARK_SEED_DOMAIN_CHUNK_SIZE)
+        for idx in range(0, len(domains_to_query), chunk_size):
+            chunk = domains_to_query[idx : idx + chunk_size]
+            chunk_set = set(chunk)
+            pipeline, find_filter, find_projection = self._build_watermark_query_specs(chunk)
             used_aggregate = False
             if callable(aggregate_fn):
-                pipeline = self._build_watermark_aggregation_pipeline(dom, seq_col)
                 try:
                     agg_cursor = aggregate_fn(pipeline)
                     if not isinstance(agg_cursor, NonCallableMock) and hasattr(
                         agg_cursor, "__iter__"
                     ):
                         for doc in agg_cursor:
-                            if isinstance(doc, Mapping):
-                                self._extract_seeded_seq_from_agg_doc(doc, seeded)
+                            self._apply_mongo_agg_doc(doc, chunk, chunk_set, seeded_by_domain)
                         used_aggregate = True
                 except Exception as exc:
                     logger.debug(
-                        "MongoDB watermark aggregation failed for domain %s (%s); "
+                        "MongoDB watermark aggregation failed for domains %s (%s); "
                         "falling back to find()",
-                        dom,
+                        chunk,
                         type(exc).__name__,
                     )
             if not used_aggregate and callable(find_fn):
-                cursor = find_fn(
-                    {"STUDYID": self._study_key, "DOMAIN": dom},
-                    {"USUBJID": 1, seq_col: 1},
-                )
+                cursor = find_fn(find_filter, find_projection)
                 if not isinstance(cursor, NonCallableMock) and hasattr(cursor, "__iter__"):
                     for doc in cursor:
-                        if isinstance(doc, Mapping):
-                            self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+                        self._apply_mongo_find_doc(doc, chunk, chunk_set, seeded_by_domain)
+        for dom, seeded in seeded_by_domain.items():
             if seeded:
                 session.seed_watermarks(dom, seeded)
 
@@ -594,17 +760,17 @@ class _MongoDbSinkCoreMixin:
         if not callable(aggregate_fn) and not callable(find_fn):
             return
         session = get_or_create_sdtm_lineage_session(self)
-        for dom in self._resolve_batch_non_dm_domains(records):
-            if dom in self._seeded_target_domains:
-                continue
-            self._seeded_target_domains.add(dom)
-            if session.has_domain_watermarks(dom):
-                continue
-            seq_col = f"{dom}SEQ"
-            seeded: dict[str, int] = {}
+        domains_to_query = self._collect_unseeded_watermark_domains(records, session)
+        if not domains_to_query:
+            return
+        seeded_by_domain: dict[str, dict[str, int]] = {}
+        chunk_size = max(1, _WATERMARK_SEED_DOMAIN_CHUNK_SIZE)
+        for idx in range(0, len(domains_to_query), chunk_size):
+            chunk = domains_to_query[idx : idx + chunk_size]
+            chunk_set = set(chunk)
+            pipeline, find_filter, find_projection = self._build_watermark_query_specs(chunk)
             used_aggregate = False
             if callable(aggregate_fn):
-                pipeline = self._build_watermark_aggregation_pipeline(dom, seq_col)
                 try:
                     agg_cursor = aggregate_fn(pipeline)
                     if inspect.isawaitable(agg_cursor):
@@ -612,35 +778,29 @@ class _MongoDbSinkCoreMixin:
                     if not isinstance(agg_cursor, NonCallableMock):
                         if hasattr(agg_cursor, "__aiter__"):
                             async for doc in agg_cursor:
-                                if isinstance(doc, Mapping):
-                                    self._extract_seeded_seq_from_agg_doc(doc, seeded)
+                                self._apply_mongo_agg_doc(doc, chunk, chunk_set, seeded_by_domain)
                             used_aggregate = True
                         elif hasattr(agg_cursor, "__iter__"):
                             for doc in agg_cursor:
-                                if isinstance(doc, Mapping):
-                                    self._extract_seeded_seq_from_agg_doc(doc, seeded)
+                                self._apply_mongo_agg_doc(doc, chunk, chunk_set, seeded_by_domain)
                             used_aggregate = True
                 except Exception as exc:
                     logger.debug(
-                        "Async MongoDB watermark aggregation failed for domain %s (%s); "
+                        "Async MongoDB watermark aggregation failed for domains %s (%s); "
                         "falling back to find()",
-                        dom,
+                        chunk,
                         type(exc).__name__,
                     )
             if not used_aggregate and callable(find_fn):
-                cursor = find_fn(
-                    {"STUDYID": self._study_key, "DOMAIN": dom},
-                    {"USUBJID": 1, seq_col: 1},
-                )
+                cursor = find_fn(find_filter, find_projection)
                 if not isinstance(cursor, NonCallableMock):
                     if hasattr(cursor, "__aiter__"):
                         async for doc in cursor:
-                            if isinstance(doc, Mapping):
-                                self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+                            self._apply_mongo_find_doc(doc, chunk, chunk_set, seeded_by_domain)
                     elif hasattr(cursor, "__iter__"):
                         for doc in cursor:
-                            if isinstance(doc, Mapping):
-                                self._extract_seeded_seq_from_mongo_doc(doc, seq_col, seeded)
+                            self._apply_mongo_find_doc(doc, chunk, chunk_set, seeded_by_domain)
+        for dom, seeded in seeded_by_domain.items():
             if seeded:
                 session.seed_watermarks(dom, seeded)
 

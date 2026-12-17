@@ -254,6 +254,31 @@ class _InMemoryNeo4jStore:
         if q_norm.startswith("CREATE CONSTRAINT"):
             return []
 
+        if (
+            " AS max_seq" in q_norm
+            and "CASE r.DOMAIN" in q_norm
+            and "r.DOMAIN IN $domains" in q_norm
+        ):
+            study_id = params.get("study_key") or params.get("study_id")
+            domains = set(params.get("domains") or [])
+            when_map = dict(re.findall(r"WHEN '([A-Z0-9_]+)' THEN r\.([A-Z0-9_]+)", q_norm))
+            grouped_multi: dict[tuple[str, str], int] = {}
+            for _labels, props in self.nodes:
+                dom = props.get("DOMAIN")
+                if props.get("STUDYID") != study_id or dom not in domains:
+                    continue
+                seq_col = when_map.get(str(dom), "")
+                usub = props.get("USUBJID")
+                raw_val = props.get(seq_col)
+                if usub is None or raw_val is None:
+                    continue
+                key = (str(dom), str(usub))
+                grouped_multi[key] = max(grouped_multi.get(key, 0), int(raw_val))
+            out_multi = [
+                {"domain": d, "usubjid": u, "max_seq": s} for (d, u), s in grouped_multi.items()
+            ]
+            return [_Neo4jRecordRow(r) for r in out_multi] if self._non_mapping_rows else out_multi
+
         if " AS max_seq" in q_norm and "max(" in q_norm:
             m_seq = re.search(r"max\((?:toInteger\()?r\.`?([A-Za-z0-9_]+)`?\)?\)", q_norm)
             seq_col = m_seq.group(1) if m_seq else ""
