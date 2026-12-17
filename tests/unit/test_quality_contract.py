@@ -1149,6 +1149,10 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     concurrency = assurance["concurrency"]
     assert concurrency["cancel-in-progress"] is False
     concurrency_group = " ".join(str(concurrency["group"]).split())
+    assert re.search(r"\$\{\{\s*github\.event_name\s*\}\}", concurrency_group), (
+        "main-assurance.yml concurrency.group must include ${{ github.event_name }} "
+        "outside the workflow_dispatch tools ternary so push and schedule cannot share a group"
+    )
     assert (
         "github.event_name == 'workflow_dispatch' && "
         "(inputs.capture_assets == true || inputs.run_deep_fuzzing == true)"
@@ -1201,6 +1205,10 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     assert gate_needs.isdisjoint({"scorecard", "deep-fuzzing", "capture-assets", "deploy-docs"})
 
     deploy = assurance["jobs"]["deploy-docs"]
+    assert deploy["concurrency"] == {
+        "group": "pages",
+        "cancel-in-progress": False,
+    }
     needs = set(deploy["needs"])
     assert "global-lint" not in needs
     assert "test" not in needs
