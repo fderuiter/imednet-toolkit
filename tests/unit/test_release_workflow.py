@@ -3641,3 +3641,319 @@ sys.exit(1)
         ("v9.9.9", sinks_sbom),
         ("v9.9.9", wf_sbom),
     ]
+
+
+def _write_artifact_bundle(target_dir: Path, dist_stem: str) -> None:
+    """Create a synthetic wheel, sdist, CycloneDX SBOM, and valid SHA256SUMS manifest."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / f"{dist_stem}-py3-none-any.whl").write_bytes(f"whl-{dist_stem}".encode())
+    (target_dir / f"{dist_stem}.tar.gz").write_bytes(f"sdist-{dist_stem}".encode())
+    (target_dir / f"{dist_stem}.cdx.json").write_text(
+        '{"bomFormat":"CycloneDX","specVersion":"1.5"}\n',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            "sha256sum ./*.whl ./*.tar.gz ./*.cdx.json | sed 's| \\./| |' > SHA256SUMS",
+        ],
+        cwd=target_dir,
+        check=True,
+    )
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("sha256sum") is None,
+    reason="Bash and sha256sum are required for wheel staging script verification",
+)
+@pytest.mark.parametrize(
+    "job_id",
+    ["verify-test-core", "verify-test-plugins", "verify-contracts"],
+)
+def test_wheel_verification_staging_supports_nested_and_flat_layouts(
+    release_workflow: dict,
+    tmp_path: Path,
+    job_id: str,
+) -> None:
+    """Verify wheel verification jobs handle nested multi-package and flat single-package layouts."""
+    stage_step = next(
+        s
+        for s in release_workflow["jobs"][job_id]["steps"]
+        if s.get("name") == "Verify Artifact Checksums and Stage Wheels"
+    )
+    script = stage_step["run"]
+
+    # Nested multi-package layout
+    nested_dir = tmp_path / f"{job_id}_nested"
+    _write_artifact_bundle(nested_dir / "release-artifacts" / "dist-core", "imednet-1.0.0")
+    _write_artifact_bundle(
+        nested_dir / "release-artifacts" / "dist-plugins-workflows",
+        "imednet_workflows-0.4.0",
+    )
+    subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=nested_dir, check=True)
+    assert {p.name for p in (nested_dir / "dist").iterdir()} == {
+        "imednet-1.0.0-py3-none-any.whl",
+        "imednet_workflows-0.4.0-py3-none-any.whl",
+    }
+
+    # Flat single-package layout (actions/download-artifact v8 single-match behavior)
+    flat_dir = tmp_path / f"{job_id}_flat"
+    _write_artifact_bundle(flat_dir / "release-artifacts", "imednet_workflows-0.4.0")
+    subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=flat_dir, check=True)
+    assert {p.name for p in (flat_dir / "dist").iterdir()} == {
+        "imednet_workflows-0.4.0-py3-none-any.whl",
+    }
+
+    # Negative: tampered wheel in flat layout fails checksum verification
+    (flat_dir / "release-artifacts" / "imednet_workflows-0.4.0-py3-none-any.whl").write_bytes(
+        b"tampered"
+    )
+    tampered = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=flat_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tampered.returncode != 0
+
+    # Negative: flat layout without SHA256SUMS fails closed
+    missing_dir = tmp_path / f"{job_id}_missing_sums"
+    (missing_dir / "release-artifacts").mkdir(parents=True)
+    (missing_dir / "release-artifacts" / "imednet_workflows-0.4.0-py3-none-any.whl").write_bytes(
+        b"whl"
+    )
+    missing = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=missing_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode != 0
+    assert "No built release artifacts found under release-artifacts/" in missing.stderr
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None or shutil.which("sha256sum") is None,
+    reason="Bash, jq, and sha256sum are required for verify-consumption staging verification",
+)
+def test_verify_consumption_staging_supports_nested_and_single_flat_layouts(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify verify-consumption stages nested multi-package and flat single-package layouts while failing closed."""
+    stage_step = next(
+        s
+        for s in release_workflow["jobs"]["verify-consumption"]["steps"]
+        if s.get("name") == "Verify Artifact Checksums and Stage Distributions"
+    )
+    script = stage_step["run"]
+
+    # Nested multi-package layout
+    nested_dir = tmp_path / "consumption_nested"
+    _write_artifact_bundle(nested_dir / "release-artifacts" / "dist-core", "imednet-1.0.0")
+    _write_artifact_bundle(
+        nested_dir / "release-artifacts" / "dist-plugins-workflows",
+        "imednet_workflows-0.4.0",
+    )
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=nested_dir,
+        env={**os.environ, "PACKAGES_JSON": '["core", "plugins-workflows"]'},
+        check=True,
+    )
+    assert {p.name for p in (nested_dir / "dist").iterdir()} == {
+        "imednet-1.0.0-py3-none-any.whl",
+        "imednet-1.0.0.tar.gz",
+        "imednet_workflows-0.4.0-py3-none-any.whl",
+        "imednet_workflows-0.4.0.tar.gz",
+    }
+
+    # Flat single-package layout
+    flat_dir = tmp_path / "consumption_flat"
+    _write_artifact_bundle(flat_dir / "release-artifacts", "imednet_workflows-0.4.0")
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=flat_dir,
+        env={**os.environ, "PACKAGES_JSON": '["plugins-workflows"]'},
+        check=True,
+    )
+    assert {p.name for p in (flat_dir / "dist").iterdir()} == {
+        "imednet_workflows-0.4.0-py3-none-any.whl",
+        "imednet_workflows-0.4.0.tar.gz",
+    }
+
+    # Negative: single-package flat layout without SHA256SUMS fails closed
+    missing_sums_dir = tmp_path / "consumption_missing_sums"
+    (missing_sums_dir / "release-artifacts").mkdir(parents=True)
+    (
+        missing_sums_dir / "release-artifacts" / "imednet_workflows-0.4.0-py3-none-any.whl"
+    ).write_bytes(b"whl")
+    missing_sums = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=missing_sums_dir,
+        env={**os.environ, "PACKAGES_JSON": '["plugins-workflows"]'},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_sums.returncode != 0
+    assert (
+        "Missing artifact directory for planned package 'plugins-workflows'" in missing_sums.stderr
+    )
+
+    # Negative: multi-package run with missing planned package fails closed even if flat SHA256SUMS exists
+    partial_dir = tmp_path / "consumption_partial_multi"
+    _write_artifact_bundle(partial_dir / "release-artifacts", "imednet_workflows-0.4.0")
+    partial_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=partial_dir,
+        env={**os.environ, "PACKAGES_JSON": '["core", "plugins-workflows"]'},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert partial_res.returncode != 0
+    assert "Missing artifact directory for planned package 'core'" in partial_res.stderr
+
+
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are required for release-assets flat layout verification",
+)
+def test_release_assets_supports_flat_single_and_partial_publish_checksums(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify release-assets resolves flat checksum directories for single-package and partial-publish runs."""
+    attach_step = next(
+        s
+        for s in release_workflow["jobs"]["release-assets"]["steps"]
+        if "gh release upload" in s.get("run", "")
+    )
+    script = attach_step["run"]
+
+    pkg_meta: dict[str, tuple[str, str]] = {}
+    for pkg_dir in ("core", "plugins-workflows"):
+        parsed = tomllib.loads(
+            (ROOT / "packages" / pkg_dir / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        pkg_meta[pkg_dir] = (parsed["project"]["name"], parsed["project"]["version"])
+
+    core_name, core_ver = pkg_meta["core"]
+    wf_name, wf_ver = pkg_meta["plugins-workflows"]
+    core_tag = f"{core_name}-v{core_ver}"
+    wf_tag = f"{wf_name}-v{wf_ver}"
+    wf_sbom = f"{wf_name}-{wf_ver}.cdx.json"
+
+    def _run_release_assets(
+        case_name: str,
+        packages_json: str,
+        *,
+        include_sbom: bool,
+    ) -> tuple[subprocess.CompletedProcess[str], list[tuple[str, str]]]:
+        work_dir = tmp_path / case_name
+        for pkg_dir in ("core", "plugins-workflows"):
+            target = work_dir / "packages" / pkg_dir / "pyproject.toml"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "packages" / pkg_dir / "pyproject.toml", target)
+
+        csum_dir = work_dir / "checksums"
+        csum_dir.mkdir(parents=True, exist_ok=True)
+        (csum_dir / "SHA256SUMS").write_text("deadbeef  imednet_workflows.whl\n", encoding="utf-8")
+        if include_sbom:
+            (csum_dir / wf_sbom).write_text(
+                '{"bomFormat":"CycloneDX","specVersion":"1.5"}\n',
+                encoding="utf-8",
+            )
+
+        bin_dir = work_dir / "stub_bin"
+        bin_dir.mkdir()
+        uploads_log = work_dir / "uploads.jsonl"
+        stub_gh = bin_dir / "gh"
+        stub_gh.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["release", "view"]:
+    tag = args[2]
+    if tag in {{{core_tag!r}, {wf_tag!r}, "v9.9.9"}}:
+        print(json.dumps({{"assets": []}}))
+        sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["release", "upload"]:
+    with open({str(uploads_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        stub_gh.chmod(0o755)
+
+        runner_temp = work_dir / "runner_temp"
+        runner_temp.mkdir()
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            cwd=work_dir,
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "ephemeral-token",
+                "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+                "GITHUB_REF": "refs/tags/v9.9.9",
+                "RUNNER_TEMP": str(runner_temp),
+                "PACKAGES_JSON": packages_json,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if not uploads_log.exists():
+            return res, []
+        logged_calls = [
+            json.loads(line) for line in uploads_log.read_text(encoding="utf-8").splitlines()
+        ]
+        uploaded_pairs = [(call[2], call[3].split("#", 1)[1]) for call in logged_calls]
+        return res, uploaded_pairs
+
+    # 1. Single-package flat layout attaches SHA256SUMS and SBOM to per-package and combined releases
+    _, single_uploads = _run_release_assets(
+        "flat_single",
+        '["plugins-workflows"]',
+        include_sbom=True,
+    )
+    assert single_uploads == [
+        (wf_tag, "SHA256SUMS"),
+        (wf_tag, wf_sbom),
+        ("v9.9.9", "SHA256SUMS"),
+        ("v9.9.9", wf_sbom),
+    ]
+
+    # 2. Multi-package partial-publish with single surviving flat artifact attaches ONLY to matching package
+    partial_res, partial_uploads = _run_release_assets(
+        "flat_partial_matched",
+        '["core", "plugins-workflows"]',
+        include_sbom=True,
+    )
+    assert "Skipping core" in partial_res.stdout
+    assert partial_uploads == [
+        (wf_tag, "SHA256SUMS"),
+        (wf_tag, wf_sbom),
+        ("v9.9.9", "SHA256SUMS"),
+        ("v9.9.9", wf_sbom),
+    ]
+
+    # 3. Negative: multi-package partial-publish with flat SHA256SUMS but no matching SBOM attaches nothing
+    unmatched_res, unmatched_uploads = _run_release_assets(
+        "flat_partial_unmatched",
+        '["core", "plugins-workflows"]',
+        include_sbom=False,
+    )
+    assert "Skipping core" in unmatched_res.stdout
+    assert "Skipping plugins-workflows" in unmatched_res.stdout
+    assert unmatched_uploads == []
