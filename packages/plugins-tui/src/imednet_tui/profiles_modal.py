@@ -222,7 +222,7 @@ class ProfileSwitcherModal(ModalScreen[ProfileSwitchAction | None]):
                 yield ListView(*items, id="profile-list")
             else:
                 yield Static(
-                    "No named profiles configured. Create profiles.toml or use Reload / Simulation below.",
+                    "No named profiles configured. Run 'imednet profile add' (config.toml) or use Reload / Simulation below.",
                     id="profile-empty-notice",
                     markup=False,
                 )

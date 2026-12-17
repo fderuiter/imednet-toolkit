@@ -505,3 +505,56 @@ def test_sdk_study_context_propagates_profile_context_for_workflow_isolation(
     with sdk.study_context("STUDY_UAT"):
         assert get_profile_context() == "uat-isolated"
     assert get_profile_context() is None
+
+
+def test_profile_config_tui_metadata_round_trip_and_aliases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ProfileConfig persists TUI metadata fields in config.toml and accepts legacy aliases."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    prof = ProfileConfig(
+        name="uat-oidc",
+        base_url="https://edc.uat.imednetapi.com",
+        study_key="STUDY_UAT",
+        environment="UAT",
+        auth_mode="oidc",
+        env_file="~/.imednet/uat.env",
+        api_key_env="UAT_API_KEY",  # pragma: allowlist secret
+        security_key_env="UAT_SECURITY_KEY",
+        oidc_token_env="UAT_OIDC_TOKEN",
+        oidc_issuer="https://idp.example.org",
+        oidc_audience="imednet-api",
+        oidc_jwks_url="https://idp.example.org/.well-known/jwks.json",
+        oidc_algorithms=("RS256", "ES256"),
+        oidc_public_key_env="UAT_OIDC_PUBKEY",
+    )
+    upsert_profile(prof, activate=True, path=cfg_path)
+
+    loaded = load_config_registry(cfg_path)
+    assert loaded.get("uat-oidc") == prof
+    redacted = prof.to_redacted_dict(active=True)
+    assert redacted["environment"] == "UAT"
+    assert redacted["auth_mode"] == "oidc"
+    assert redacted["oidc_algorithms"] == ["RS256", "ES256"]
+
+    alias_path = tmp_path / "alias_config.toml"
+    alias_path.write_text(
+        """
+[profiles.sim_alias]
+tier = "SIM"
+simulation = true
+default_study = "ALIAS-STUDY"
+oidc_algorithms = "RS256, PS256"
+""",
+        encoding="utf-8",
+    )
+    alias_reg = load_config_registry(alias_path)
+    alias_prof = alias_reg.get("sim_alias")
+    assert alias_prof is not None
+    assert alias_prof.environment == "SIM"
+    assert alias_prof.simulation_mode is True
+    assert alias_prof.study_key == "ALIAS-STUDY"
+    assert alias_prof.oidc_algorithms == ("RS256", "PS256")

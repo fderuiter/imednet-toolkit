@@ -560,3 +560,165 @@ def test_extract_config_secrets_skips_simulation_placeholders() -> None:
         simulation_mode=False,
     )
     assert _extract_config_secrets(live_cfg) == ["live-api-secret", "live-sec-secret"]
+
+
+def test_load_profile_registry_reads_canonical_config_toml_and_adapts_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """load_profile_registry() reads config.toml canonically with zero deprecation warnings."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+
+    upsert_profile(
+        ProfileConfig(
+            name="demo",
+            simulation_mode=True,
+            study_key="DEMO-STUDY",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://edc.uat.imednetapi.com",
+            environment="UAT",
+            auth_mode="oidc",
+            study_key="UAT-STUDY",
+            oidc_token_env="UAT_OIDC_TOKEN",
+            oidc_issuer="https://idp.example.org",
+            oidc_algorithms=("RS256",),
+        ),
+        path=cfg_path,
+    )
+
+    reg = load_profile_registry()
+    _, err = capsys.readouterr()
+    assert err == ""
+    assert reg.source_path == cfg_path
+    assert reg.default_profile == "demo"
+    assert set(reg.names()) == {"demo", "uat"}
+
+    demo = reg.get("demo")
+    assert demo is not None
+    assert demo.simulation is True
+    assert demo.resolved_tier == "SIM"
+    assert demo.resolved_auth_mode == AUTH_MODE_SIM
+    assert demo.default_study == "DEMO-STUDY"
+    assert demo.config_source_path == cfg_path
+
+    uat = reg.get("uat")
+    assert uat is not None
+    assert uat.resolved_tier == "UAT"
+    assert uat.resolved_auth_mode == AUTH_MODE_OIDC
+    assert uat.oidc_token_env == "UAT_OIDC_TOKEN"  # noqa: S105
+    assert uat.oidc_issuer == "https://idp.example.org"
+    assert uat.oidc_algorithms == ("RS256",)
+
+
+def test_load_profile_registry_legacy_fallback_warns_and_config_toml_takes_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Legacy profiles.toml falls back with deprecation notice while config.toml takes precedence."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    legacy_path = tmp_path / "profiles.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(legacy_path))
+
+    upsert_profile(
+        ProfileConfig(
+            name="shared",
+            base_url="https://canonical.uat.imednetapi.com",
+            study_key="CANONICAL-STUDY",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+    legacy_path.write_text(
+        """
+default_profile = "legacy-only"
+
+[profiles.shared]
+base_url = "https://legacy.uat.imednetapi.com"
+default_study = "LEGACY-STUDY"
+
+[profiles.legacy-only]
+base_url = "https://staging.imednetapi.com"
+environment = "STAGING"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        reg = load_profile_registry()
+    _, err = capsys.readouterr()
+    assert "deprecated" in err.lower()
+    assert "imednet profile add" in err
+
+    assert reg.default_profile == "shared"
+    shared = reg.get("shared")
+    assert shared is not None
+    assert shared.base_url == "https://canonical.uat.imednetapi.com"
+    assert shared.default_study == "CANONICAL-STUDY"
+
+    legacy_only = reg.get("legacy-only")
+    assert legacy_only is not None
+    assert legacy_only.resolved_tier == "STAGING"
+    assert legacy_only.config_source_path is None
+
+
+def test_resolve_profile_config_uses_config_toml_credentials_and_redacts_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """config.toml credentials resolve via resolve_profile_config and are masked by redact_cli_secrets."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat-keys",
+            base_url="https://edc.uat.imednetapi.com",
+            api_key="cfg-secret-api-111",  # pragma: allowlist secret
+            security_key="cfg-secret-sec-222",  # pragma: allowlist secret
+            study_key="UAT-STUDY",
+            timeout=45.0,
+            strict_mode=True,
+            result_resolution_policy="always",
+        ),
+        path=cfg_path,
+    )
+
+    reg = load_profile_registry()
+    spec = reg.get("uat-keys")
+    assert spec is not None
+    assert "cfg-secret-api-111" not in repr(spec)
+    assert "cfg-secret-sec-222" not in repr(spec)
+
+    cfg = resolve_profile_config(spec)
+    assert cfg.api_key == "cfg-secret-api-111"  # pragma: allowlist secret
+    assert cfg.security_key == "cfg-secret-sec-222"  # pragma: allowlist secret
+    assert cfg.timeout == 45.0
+    assert cfg.strict_mode is True
+    assert cfg.result_resolution_policy.value == "always"
+    assert cfg.default_study_key == "UAT-STUDY"
+
+    redacted = redact_cli_secrets("Error with cfg-secret-api-111 and cfg-secret-sec-222")
+    assert "cfg-secret-api-111" not in redacted
+    assert "cfg-secret-sec-222" not in redacted
+    assert redacted.count("********") >= 2
