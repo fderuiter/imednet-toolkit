@@ -1382,8 +1382,8 @@ def _inject_seo_metadata(
 
     full_title = _resolve_page_title(pagename, context, site_title)
     canonical_url = _canonical_page_url(normalized_base, pagename)
-    logo_rel = (getattr(app.config, "html_logo", None) or "_static/logo.png").lstrip("/")
-    image_url = f"{normalized_base}{logo_rel}"
+    social_image_rel = "_static/social-preview.png"
+    image_url = f"{normalized_base}{social_image_rel}"
 
     esc_title = html.escape(full_title, quote=True)
     esc_desc = html.escape(description, quote=True)
@@ -1401,8 +1401,10 @@ def _inject_seo_metadata(
             '<meta property="og:type" content="website" />',
             f'<meta property="og:url" content="{esc_url}" />',
             f'<meta property="og:image" content="{esc_image}" />',
+            '<meta property="og:image:width" content="1280" />',
+            '<meta property="og:image:height" content="640" />',
             f'<meta property="og:site_name" content="{esc_site}" />',
-            '<meta name="twitter:card" content="summary" />',
+            '<meta name="twitter:card" content="summary_large_image" />',
             f'<meta name="twitter:title" content="{esc_title}" />',
             f'<meta name="twitter:description" content="{esc_desc}" />',
             f'<meta name="twitter:image" content="{esc_image}" />',

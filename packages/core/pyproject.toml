@@ -7,9 +7,21 @@ authors = [
 ]
 readme = "README.md"
 license = "MIT"
-keywords = ["imednet", "clinical trials", "sdk", "api"]
+keywords = [
+    "imednet",
+    "clinical-trials",
+    "edc",
+    "cdisc",
+    "sdtm",
+    "odm",
+    "dataset-json",
+    "21-cfr-part-11",
+    "duckdb",
+    "sdk",
+    "api",
+]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -37,6 +49,8 @@ dependencies = [
 repository = "https://github.com/fderuiter/imednet-toolkit"
 homepage = "https://github.com/fderuiter/imednet-toolkit"
 documentation = "https://fderuiter.github.io/imednet-toolkit/"
+Issues = "https://github.com/fderuiter/imednet-toolkit/issues"
+Changelog = "https://github.com/fderuiter/imednet-toolkit/blob/main/packages/core/CHANGELOG.md"
 
 [project.scripts]
 imednet = "imednet.cli:app"

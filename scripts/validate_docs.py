@@ -3956,6 +3956,17 @@ def check_rendered_api_reference(html_dir: Path | None = None) -> bool:
     return has_errors
 
 
+_PNG_MAGIC_BYTES = b"\x89PNG\r\n\x1a\n"
+
+
+def _is_valid_png(path: Path) -> bool:
+    """Return True if *path* exists and starts with the 8-byte PNG signature."""
+    if not path.is_file():
+        return False
+    with path.open("rb") as fh:
+        return fh.read(len(_PNG_MAGIC_BYTES)) == _PNG_MAGIC_BYTES
+
+
 def check_sphinx_seo_configuration(repo_root: Path | None = None) -> bool:
     """Validate Sphinx templates_path, SEO hooks, index meta description, and orphan 404.rst."""
     print("Checking Sphinx SEO and 404 configuration...")
@@ -4066,6 +4077,12 @@ def check_sphinx_seo_configuration(repo_root: Path | None = None) -> bool:
             print("Error: docs/404.rst must begin with ':orphan:'.")
             has_errors = True
 
+    for static_png in ("logo.png", "social-preview.png"):
+        asset_path = root / "docs" / "_static" / static_png
+        if not _is_valid_png(asset_path):
+            print(f"Error: {asset_path} is missing or does not have valid PNG magic bytes.")
+            has_errors = True
+
     if not has_errors:
         print("Sphinx SEO and 404 configuration is valid.")
     return has_errors
@@ -4157,13 +4174,41 @@ def check_built_html_seo(
         print(f"Error: No .html files found in {target_dir}.")
         has_errors = True
 
+    for static_png in ("logo.png", "social-preview.png"):
+        built_asset = target_dir / "_static" / static_png
+        if not _is_valid_png(built_asset):
+            print(
+                f"Error: Built static asset {built_asset} is missing or does not have valid PNG magic bytes."
+            )
+            has_errors = True
+
+    expected_social_image = f"{normalized_base}_static/social-preview.png"
+    escaped_social_image = re.escape(expected_social_image)
     required_meta_patterns = (
         ('<meta name="description"', r'<meta\s+[^>]*name="description"[^>]*>'),
         ('property="og:title"', r'<meta\s+[^>]*property="og:title"[^>]*>'),
         ('property="og:description"', r'<meta\s+[^>]*property="og:description"[^>]*>'),
         ('property="og:url"', r'<meta\s+[^>]*property="og:url"[^>]*>'),
-        ('property="og:image"', r'<meta\s+[^>]*property="og:image"[^>]*>'),
-        ('name="twitter:card"', r'<meta\s+[^>]*name="twitter:card"[^>]*>'),
+        (
+            f'property="og:image" ({expected_social_image})',
+            rf'<meta\s+[^>]*property="og:image"[^>]*content="{escaped_social_image}"[^>]*>',
+        ),
+        (
+            'property="og:image:width" (1280)',
+            r'<meta\s+[^>]*property="og:image:width"[^>]*content="1280"[^>]*>',
+        ),
+        (
+            'property="og:image:height" (640)',
+            r'<meta\s+[^>]*property="og:image:height"[^>]*content="640"[^>]*>',
+        ),
+        (
+            'name="twitter:card" (summary_large_image)',
+            r'<meta\s+[^>]*name="twitter:card"[^>]*content="summary_large_image"[^>]*>',
+        ),
+        (
+            f'name="twitter:image" ({expected_social_image})',
+            rf'<meta\s+[^>]*name="twitter:image"[^>]*content="{escaped_social_image}"[^>]*>',
+        ),
     )
     title_tag_re = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
     social_title_re = re.compile(

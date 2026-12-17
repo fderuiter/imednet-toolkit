@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: imednet-toolkit
+message: >-
+  If you use this software in clinical research or data engineering workflows,
+  please cite it using the metadata from this file.
+type: software
+authors:
+  - given-names: Frederick
+    family-names: de Ruiter
+    alias: fderuiter
+repository-code: "https://github.com/fderuiter/imednet-toolkit"
+url: "https://fderuiter.github.io/imednet-toolkit/"
+abstract: >-
+  Unofficial Python SDK, CLI, clinical workflows, warehouse sinks, TUI, and
+  Apache Airflow provider for the iMednet clinical trials EDC API, supporting
+  CDISC ODM, SDTM, Dataset-JSON, 21 CFR Part 11 audit trails, DuckDB, and
+  offline simulation mode.
+keywords:
+  - imednet
+  - clinical-trials
+  - edc
+  - cdisc
+  - sdtm
+  - odm
+  - 21-cfr-part-11
+  - duckdb
+  - apache-airflow
+  - python
+license: MIT
+version: "2.1.0"
