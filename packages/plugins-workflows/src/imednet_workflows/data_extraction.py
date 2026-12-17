@@ -492,18 +492,22 @@ class DataExtractionWorkflow:
             "extract_records_by_criteria",
             "extract_records_by_criteria",
         )
-        return run_sync_over_async(
-            lambda: self._async_core.extract_records_by_criteria(
-                study_key,
-                record_filter=record_filter,
-                subject_filter=subject_filter,
-                visit_filter=visit_filter,
-                on_progress=on_progress,
-                include_deleted=include_deleted,
-                record_data_filter=record_data_filter,
-                **other_filters,
-            )
+        stream = self.iter_records_by_criteria(
+            study_key,
+            record_filter=record_filter,
+            subject_filter=subject_filter,
+            visit_filter=visit_filter,
+            on_progress=on_progress,
+            include_deleted=include_deleted,
+            record_data_filter=record_data_filter,
+            **other_filters,
         )
+        try:
+            return list(stream)
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def _resolve_criteria_matches(
         self,

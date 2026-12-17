@@ -1181,3 +1181,39 @@ async def test_sync_and_async_iter_records_by_criteria_progress_and_redirect_par
         assert "Filtering records by matched visit IDs..." in sync_progress
         assert "Extraction complete: found 1 matching records." in sync_progress
         assert set(sync_progress) == set(async_progress)
+
+
+def test_sync_extract_records_by_criteria_closes_stream_on_error() -> None:
+    """DataExtractionWorkflow.extract_records_by_criteria closes the sync stream on mid-stream failure."""
+    import pytest
+
+    closed = False
+
+    class _FailingSyncSource:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        def __iter__(self) -> "_FailingSyncSource":
+            return self
+
+        def __next__(self) -> Record:
+            if not self._emitted:
+                self._emitted = True
+                return Record(record_id=1, subject_key="S1", visit_id=1, deleted=False)
+            raise RuntimeError("boom sync mid-stream")
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    class _FailingSyncEndpoint:
+        def list(self, **_kwargs: object) -> _FailingSyncSource:
+            return _FailingSyncSource()
+
+    class _FailingSyncSDK:
+        records = _FailingSyncEndpoint()
+
+    wf = DataExtractionWorkflow(_FailingSyncSDK())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="boom sync mid-stream"):
+        wf.extract_records_by_criteria("STUDY")
+    assert closed is True
