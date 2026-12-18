@@ -16,6 +16,7 @@
    - **Performance Track:** When touching verification tracks, run `pytest tests/core/test_performance.py -m performance` (`--update-perf-baseline` to refresh `tests/core/baselines/performance_baseline.json`).
    - **Fuzzing Track:** When touching verification tracks, run `pytest tests/core/test_fuzz.py -m fuzzing` (`IMEDNET_FUZZ_RUNS=25000`, `IMEDNET_FUZZ_MAX_TOTAL_TIME=0`, and `IMEDNET_FUZZ_UNIT_TIMEOUT=10` defaults; set `IMEDNET_FUZZ_REPRODUCER=<path>` to replay a crash/timeout artifact locally).
    - **Verification Aggregation:** `python scripts/aggregate_verification.py --report-dir reports/verification --expect-track <track>` (exits `1` on missing tracks or `status == "failed"`).
+   - **Branch Protection Verification & Reconciliation:** Run read-only `python3 scripts/verify_branch_protection.py --exact` to verify `main` ruleset parity against `.github/required-status-checks.json`. Maintainers reconciling live ruleset `5921443` locally (with a `GITHUB_TOKEN`/`GH_TOKEN` having repository administration write access) can preview diffs with `python3 scripts/verify_branch_protection.py --dry-run`, add missing checks first with `python3 scripts/verify_branch_protection.py --cutover-additive`, and apply exact parity with `python3 scripts/verify_branch_protection.py --apply`.
 3. **Architecture:** Adhere to package layering in `docs/explanation/architecture.rst` and `tests/unit/architecture/import_rules.py`.
 
 ## Cross-Harness Agent Skills Workflow
