@@ -660,3 +660,173 @@ async def test_command_palette_blocked_over_profile_switcher_modal_and_prod_conf
         await _settle(pilot)
         assert isinstance(app.screen, DashboardScreen)
         assert app.sdk is prod_sdk
+
+
+@pytest.mark.asyncio
+async def test_tui_initializes_active_profile_and_default_study_from_sdk() -> None:
+    """ImednetTuiApp initializes active_profile from sdk.profile when no explicit profile is given."""
+    sdk = _make_mock_sdk(
+        base_url="https://uat.imednetapi.com",
+        oidc_token="uat-tok",  # noqa: S106
+        studies=[Study(study_key="STUDY-UAT-1", study_name="UAT Study")],
+    )
+    sdk.profile = "uat"
+    sdk.default_study_key = "STUDY-UAT-1"
+
+    app = ImednetTuiApp(sdk)
+    assert app.active_profile.name == "uat"
+    assert app.active_profile_name == "uat"
+    assert app.active_profile.default_study == "STUDY-UAT-1"
+
+
+@pytest.mark.asyncio
+async def test_tui_reload_simulation_toggle_and_profile_switch_with_credential_store_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload, simulation toggle, and profile switching succeed when creds exist only in v2 vault."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    from imednet.spi.cli import PROFILES_FILE_ENV, build_profile_sdk, load_profile_registry
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "tui_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    for var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    uat_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+    uat_store.set_credentials(
+        Credentials(
+            api_key="tui-uat-api-v1",  # pragma: allowlist secret
+            security_key="tui-uat-sec-v1",  # pragma: allowlist secret
+        )
+    )
+    staging_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="staging")
+    staging_store.set_credentials(
+        Credentials(oidc_token="tui-staging-oidc-v1")  # pragma: allowlist secret
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://uat.imednetapi.com",
+            environment="UAT",
+            study_key="UAT-STUDY-01",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="staging",
+            base_url="https://staging.imednetapi.com",
+            environment="STAGING",
+            auth_mode="oidc",
+            study_key="STAGING-STUDY-02",
+        ),
+        path=cfg_path,
+    )
+
+    registry = load_profile_registry()
+    uat_profile = registry.get("uat")
+    staging_profile = registry.get("staging")
+    assert uat_profile is not None and staging_profile is not None
+
+    def _real_config_builder(
+        profile: ProfileSpec,
+        *,
+        credential_source: Any = None,
+        simulation_override: bool | None = None,
+    ) -> MagicMock:
+        # Exercise the real build_profile_sdk + resolve_profile_config + CredentialStore pipeline
+        with build_profile_sdk(
+            profile,
+            credential_source=credential_source,
+            simulation_override=simulation_override,
+        ) as real_sdk:
+            cfg = real_sdk.config
+        mock_sdk = _make_mock_sdk(
+            base_url=cfg.base_url or "https://simulation.local",
+            api_key=cfg.api_key,
+            security_key=cfg.security_key,
+            oidc_token=cfg.oidc_token,
+            simulation_mode=cfg.simulation_mode,
+            studies=[
+                Study(
+                    study_key=cfg.default_study_key or "SIM-STUDY",
+                    study_name="Test Study",
+                )
+            ],
+        )
+        mock_sdk.config = cfg
+        mock_sdk.profile = cfg.profile
+        mock_sdk.default_study_key = cfg.default_study_key
+        return mock_sdk
+
+    initial_sdk = _real_config_builder(uat_profile)
+    assert initial_sdk.config.api_key == "tui-uat-api-v1"  # pragma: allowlist secret
+    assert initial_sdk.config.profile == "uat"
+    assert initial_sdk.config.default_study_key == "UAT-STUDY-01"
+
+    app = ImednetTuiApp(
+        initial_sdk,
+        profile=uat_profile,
+        available_profiles=[uat_profile, staging_profile],
+        study_key="UAT-STUDY-01",
+        batch_ids=["BATCH-VAULT-1"],
+        sdk_builder=_real_config_builder,
+        owns_sdk=True,
+    )
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+        dashboard = app.screen
+        assert isinstance(dashboard, DashboardScreen)
+
+        # 1. Rotate credentials in v2 vault and invoke action_reload_credentials()
+        uat_store.set_credentials(
+            Credentials(
+                api_key="tui-uat-api-v2",  # pragma: allowlist secret
+                security_key="tui-uat-sec-v2",  # pragma: allowlist secret
+            )
+        )
+        app.action_reload_credentials()
+        await _settle(pilot)
+
+        assert app.sdk.config.api_key == "tui-uat-api-v2"  # pragma: allowlist secret
+        assert app.sdk.config.security_key == "tui-uat-sec-v2"  # pragma: allowlist secret
+        assert app.sdk.config.profile == "uat"
+        assert app.sdk.config.default_study_key == "UAT-STUDY-01"
+        assert dashboard.query_one(JobMonitor).tracked_job_ids == ["BATCH-VAULT-1"]
+
+        # 2. Toggle simulation ON and back OFF -> resolves uat from v2 vault with metadata intact
+        app.action_toggle_simulation()
+        await _settle(pilot)
+        assert app.sdk.config.simulation_mode is True
+        assert app.sdk.config.profile == "simulation"
+
+        app.action_toggle_simulation()
+        await _settle(pilot)
+        assert app.sdk.config.simulation_mode is False
+        assert app.sdk.config.api_key == "tui-uat-api-v2"  # pragma: allowlist secret
+        assert app.sdk.config.profile == "uat"
+        assert app.sdk.config.default_study_key == "UAT-STUDY-01"
+        assert app.active_profile.config_source_path == cfg_path
+
+        # 3. Switch to 'staging' profile -> resolves staging OIDC token from v2 vault
+        app._apply_profile_switch(staging_profile, preserve_state=False)
+        await _settle(pilot)
+        assert app.sdk.config.oidc_token == "tui-staging-oidc-v1"  # noqa: S105
+        assert app.sdk.config.api_key is None
+        assert app.sdk.config.profile == "staging"
+        assert app.sdk.config.default_study_key == "STAGING-STUDY-02"
+        assert dashboard.selected_study_key == "STAGING-STUDY-02"

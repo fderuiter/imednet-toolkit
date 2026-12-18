@@ -12,7 +12,7 @@ import re
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
 from typing import Any, ClassVar, Self, cast
@@ -319,6 +319,30 @@ def _resolve_sdk_endpoint(sdk: object) -> tuple[bool, str]:
             return False, _sanitize_text(client_url.strip())
 
     return False, DEFAULT_BASE_URL
+
+
+def _resolve_sdk_profile_name(sdk: object) -> str | None:
+    """Resolve an optional profile name from ``sdk.profile`` or ``sdk.config.profile``."""
+    config = _get_configured_attr(sdk, "config")
+    for candidate in (
+        _get_configured_attr(sdk, "profile"),
+        _get_configured_attr(config, "profile"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _resolve_sdk_default_study(sdk: object) -> str | None:
+    """Resolve an optional default study key from ``sdk.default_study_key`` or ``sdk.config.default_study_key``."""
+    config = _get_configured_attr(sdk, "config")
+    for candidate in (
+        _get_configured_attr(sdk, "default_study_key"),
+        _get_configured_attr(config, "default_study_key"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
 
 
 def _resolve_sdk_auth_mode(
@@ -5007,32 +5031,38 @@ class ImednetTuiApp(App[None]):
             else (SessionStateStore() if os.environ.get(SESSION_FILE_ENV, "").strip() else None)
         )
         is_sim, base_url = _resolve_sdk_endpoint(sdk)
+        sdk_profile_name = _resolve_sdk_profile_name(sdk)
+        sdk_default_study = _resolve_sdk_default_study(sdk)
         resolved_profile_name = (
             profile_name.strip()
             if profile_name and profile_name.strip()
             else (
                 profile.name
                 if profile is not None
-                else ("simulation" if is_sim else DEFAULT_PROFILE_NAME)
+                else (sdk_profile_name or ("simulation" if is_sim else DEFAULT_PROFILE_NAME))
             )
         )
+        self._available_profiles: dict[str, ProfileSpec] = {}
+        if available_profiles is not None:
+            for spec in available_profiles:
+                self._available_profiles[spec.name] = spec
         self.active_profile: ProfileSpec = (
             profile
             if profile is not None
-            else ProfileSpec(
-                name=resolved_profile_name,
-                base_url=None if is_sim else base_url,
-                simulation=is_sim,
+            else self._available_profiles.get(
+                resolved_profile_name,
+                ProfileSpec(
+                    name=resolved_profile_name,
+                    base_url=None if is_sim else base_url,
+                    default_study=sdk_default_study,
+                    simulation=is_sim,
+                ),
             )
         )
         self.active_profile_name: str = self.active_profile.name
         self._last_live_profile: ProfileSpec | None = (
             None if self.active_profile.simulation else self.active_profile
         )
-        self._available_profiles: dict[str, ProfileSpec] = {}
-        if available_profiles is not None:
-            for spec in available_profiles:
-                self._available_profiles[spec.name] = spec
         self._available_profiles.setdefault(self.active_profile.name, self.active_profile)
 
         self.initial_study_key = study_key.strip() if study_key and study_key.strip() else None
@@ -5348,17 +5378,13 @@ class ImednetTuiApp(App[None]):
 
         effective_profile = target_profile
         if simulation_override is not None and target_profile.simulation != simulation_override:
-            effective_profile = ProfileSpec(
+            effective_profile = replace(
+                target_profile,
                 name="simulation" if simulation_override else target_profile.name,
                 base_url=None if simulation_override else target_profile.base_url,
                 environment="SIM" if simulation_override else target_profile.environment,
                 auth_mode=AUTH_MODE_SIM if simulation_override else target_profile.auth_mode,
-                default_study=target_profile.default_study,
                 simulation=simulation_override,
-                env_file=target_profile.env_file,
-                api_key_env=target_profile.api_key_env,
-                security_key_env=target_profile.security_key_env,
-                oidc_token_env=target_profile.oidc_token_env,
             )
 
         self.rebind_sdk(
