@@ -263,7 +263,9 @@ _MERMAID_INIT_CONFIG: dict[str, Any] = {
 }
 
 mermaid_version = _resolve_mermaid_version()
-mermaid_init_config = _MERMAID_INIT_CONFIG
+mermaid_init_config = {**_MERMAID_INIT_CONFIG, "startOnLoad": False}
+mermaid_light_theme = "base"
+mermaid_dark_theme = "base"
 mermaid_init_js = "mermaid.initialize(" + json.dumps(_MERMAID_INIT_CONFIG) + ");"
 
 _PYODIDE_WHEEL_SPECS: tuple[tuple[str, str], ...] = (

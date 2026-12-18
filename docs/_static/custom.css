@@ -1777,14 +1777,19 @@ img.toggler:focus-visible,
     outline-offset: 2px;
 }
 
-.mermaid svg {
+.mermaid svg,
+pre.mermaid > svg,
+.mermaid-container > pre.mermaid > svg {
     display: block;
+    width: auto !important;
     max-width: none !important;
     height: auto;
 }
 
 /* Width floor fallback if an SVG ever renders with percentage width */
-.mermaid svg[width="100%"] {
+.mermaid svg[width="100%"],
+pre.mermaid > svg[width="100%"],
+.mermaid-container > pre.mermaid > svg[width="100%"] {
     min-width: 720px;
 }
 

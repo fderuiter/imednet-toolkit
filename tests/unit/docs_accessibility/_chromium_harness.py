@@ -248,6 +248,12 @@ def load_offline_mermaid_js() -> bytes:
     return lzma.decompress(mermaid_xz.read_bytes())
 
 
+def load_offline_mermaid_esm_js(mermaid_js_bytes: bytes | None = None) -> bytes:
+    """Return an ES-module wrapper around the vendored offline Mermaid UMD bundle."""
+    base_bytes = load_offline_mermaid_js() if mermaid_js_bytes is None else mermaid_js_bytes
+    return base_bytes + b"\nexport default globalThis.mermaid;\n"
+
+
 def load_offline_axe_js() -> str:
     """Decompress and return the vendored offline axe-core JS source."""
     axe_xz = REPO_ROOT / "tests" / "fixtures" / "axe-4.14.1.min.js.xz"
@@ -498,6 +504,7 @@ class ChromiumA11yHarness:
         self.contrast_helper_js = CONTRAST_HELPER_JS
         self.outline_helper_js = OUTLINE_HELPER_JS
         self._mermaid_js_bytes = load_offline_mermaid_js()
+        self._mermaid_esm_bytes = load_offline_mermaid_esm_js(self._mermaid_js_bytes)
         self.axe_js_source = load_offline_axe_js()
 
         require_pw = os.environ.get("IMEDNET_REQUIRE_PLAYWRIGHT") == "1"
@@ -556,11 +563,13 @@ class ChromiumA11yHarness:
 
     def _route_handler(self, route: object) -> None:
         req_url = route.request.url  # type: ignore[attr-defined]
-        if "mermaid" in req_url and req_url.endswith(".js"):
+        req_path = urlsplit(req_url).path
+        if "mermaid" in req_url and req_path.endswith((".js", ".mjs")):
+            body = self._mermaid_esm_bytes if req_path.endswith(".mjs") else self._mermaid_js_bytes
             route.fulfill(  # type: ignore[attr-defined]
                 status=200,
                 content_type="application/javascript; charset=utf-8",
-                body=self._mermaid_js_bytes,
+                body=body,
             )
         elif req_url.startswith(self._local_origin_prefix):
             local_asset = self._resolve_local_asset(req_url)
