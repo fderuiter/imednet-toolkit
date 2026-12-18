@@ -2352,24 +2352,15 @@ def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
         _assert_guardrail_contract(project, hooks, typos_cfg, pipeline)
 
 
-def test_verification_docs_and_skills_specify_workspace_quality_all() -> None:
+def test_verification_docs_specify_workspace_quality_all() -> None:
     checked_paths = [
         ROOT / "AGENTS.md",
         ROOT / "docs/how-to/verification.rst",
-        ROOT / ".agents/skills/README.md",
-        ROOT / ".agents/skills/verification-before-completion/SKILL.md",
-        ROOT / ".agents/skills/workflow-guide/SKILL.md",
     ]
     for path in checked_paths:
         text = path.read_text(encoding="utf-8")
         assert "uvx hatch run quality:all" in text, f"Missing workspace quality:all in {path}"
         assert "quality:all packages" not in text, f"Stale package-scoped quality:all in {path}"
-
-    for skill_doc in sorted((ROOT / ".agents/skills").rglob("*.md")):
-        text = skill_doc.read_text(encoding="utf-8")
-        assert "quality:all packages" not in text, (
-            f"Stale package-scoped quality:all in {skill_doc}"
-        )
 
 
 def _extract_markdown_bullet(text: str, heading: str) -> str:

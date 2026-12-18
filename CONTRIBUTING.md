@@ -386,7 +386,7 @@ Our CI pipeline (`scripts/ci_plan.py` + `.github/workflows/ci.yml` for PRs and `
 - A change to a "leaf" package (e.g., the Airflow provider) builds and tests exclusively that package across Python 3.12 (fast path) and Python 3.13-3.14 (`test-supported-python` with built wheels) pre-merge and on `main`.
 - A change to the core `imednet` package, dependencies (`pyproject.toml`, `uv.lock`, `build-constraints.txt`), Python configuration, or CI workflows triggers the full validation matrix across Python 3.12, 3.13, and 3.14 for all dependent packages in the monorepo.
 - **Changes allowed to skip the Python 3.13/3.14 pre-merge tier on PRs** (all still validated on `merge_group` when tests are impacted and on `main-assurance.yml` after merge):
-  - Documentation, `.agents/`, or non-packaged Markdown-only diffs (`docs/**`, `.agents/**`, root `*.md`, `packages/*/CHANGELOG.md`), which skip `quality`, `build`, `test-*`, and `validate-package-consumption`.
+  - Documentation or non-packaged Markdown-only diffs (`docs/**`, root `*.md`, `packages/*/CHANGELOG.md`), which skip `quality`, `build`, `test-*`, and `validate-package-consumption`.
   - `examples/**`-only diffs, which run `fast-checks`, `quality` (`mypy`), and `docs` while skipping `build` and `test-*`.
   - `tests/live/**`-only diffs, which are excluded from offline CI runs.
   - Pure test-only PRs (`tests/**` or `packages/*/tests/**` with no package source, manifest, dependency, Python configuration, or CI edits), which run the fast Python 3.12 test shards, `core-coverage`, `test-plugins`, and `quality` on PRs and run Python 3.13/3.14 on `merge_group` and `main-assurance.yml`.

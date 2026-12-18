@@ -10,7 +10,7 @@ def main():
         ".git",  # Linked worktrees store Git metadata as a file.
         "README.md",
         "AGENTS.md",
-        "CLAUDE.md",  # Optional local gitignored bridge created by scripts/setup_agent_harnesses.py.
+        "CLAUDE.md",  # Optional local gitignored Claude Code instructions.
         "CHANGELOG.md",
         "CITATION.cff",
         "CODE_OF_CONDUCT.md",
