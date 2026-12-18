@@ -368,11 +368,11 @@ def merge_config_overrides(
     return config if updated == config else updated
 
 
-def _resolve_persistent_store() -> CredentialSource | None:
-    """Resolve the default persistent credential store if configured or available."""
+def _resolve_persistent_store(profile: str | None = None) -> CredentialSource | None:
+    """Resolve the persistent credential store scoped to *profile* if configured or available."""
     from imednet.auth.stores import resolve_credential_store
 
-    return resolve_credential_store()
+    return resolve_credential_store(profile=profile)
 
 
 def load_config(
@@ -456,27 +456,18 @@ def load_config(
         higher_oidc_token if higher_oidc_token is not None else os.getenv("IMEDNET_OIDC_TOKEN")
     )
 
-    # Tier 4: TOML profile credentials (isolated by auth mode so higher-tier API keys
-    # are never hijacked by a local profile's OIDC token and vice versa)
-    has_higher_keys = bool((higher_api_key or "").strip() or (higher_security_key or "").strip())
-    has_higher_oidc = bool((higher_oidc_token or "").strip())
+    # Tier 4: legacy TOML profile credentials (isolated so any higher-tier credential
+    # input suppresses fallback to profile credentials without mixing partial keys)
+    has_higher_credentials = (
+        higher_api_key is not None
+        or higher_security_key is not None
+        or higher_oidc_token is not None
+    )
 
-    if selected_profile is not None:
-        api_key = (
-            higher_api_key
-            if higher_api_key is not None or has_higher_oidc
-            else selected_profile.api_key
-        )
-        security_key = (
-            higher_security_key
-            if higher_security_key is not None or has_higher_oidc
-            else selected_profile.security_key
-        )
-        oidc_token = (
-            higher_oidc_token
-            if higher_oidc_token is not None or has_higher_keys
-            else selected_profile.oidc_token
-        )
+    if selected_profile is not None and not has_higher_credentials:
+        api_key = selected_profile.api_key
+        security_key = selected_profile.security_key
+        oidc_token = selected_profile.oidc_token
     else:
         api_key = higher_api_key
         security_key = higher_security_key
@@ -520,18 +511,15 @@ def load_config(
         and not simulation_mode
         and not has_transport
         and oidc_token is None
-        and (api_key is None or security_key is None)
+        and api_key is None
+        and security_key is None
     ):
-        persistent_store = _resolve_persistent_store()
+        persistent_store = _resolve_persistent_store(profile=resolved_profile_name)
         if persistent_store is not None:
             stored = _read_credential_source(persistent_store)
-            has_higher_api_pair_input = api_key is not None or security_key is not None
-            if api_key is None:
-                api_key = stored.api_key
-            if security_key is None:
-                security_key = stored.security_key
-            if not has_higher_api_pair_input and oidc_token is None:
-                oidc_token = stored.oidc_token
+            api_key = stored.api_key
+            security_key = stored.security_key
+            oidc_token = stored.oidc_token
 
     raw_policy: ResultResolutionPolicy | str | None = result_resolution_policy
     if raw_policy is None:

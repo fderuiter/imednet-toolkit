@@ -19,6 +19,12 @@ from imednet.auth.stores import (
     resolve_credential_store,
 )
 from imednet.errors.validation import ConfigurationError
+from imednet.profiles import (
+    PROFILE_ENV,
+    ProfileConfig,
+    _validate_profile_name,
+    load_config_registry,
+)
 from imednet.utils.validators import parse_bool
 
 from ..decorators import cli_secret_context, redact_cli_secrets
@@ -37,20 +43,53 @@ def _prompt_secret(prompt: str) -> str:
     return getpass.getpass(prompt).strip()
 
 
-def _resolve_store_for_command(
+def _resolve_target_profile(
+    args: argparse.Namespace,
     *,
-    backend: str | None,
-    vault_path: str | None,
-    vault_key: str | None = None,
-    vault_passphrase: str | None = None,
+    ignore_registry_errors: bool = False,
+) -> tuple[str | None, ProfileConfig | None]:
+    """Resolve target profile from ``--profile``, ``IMEDNET_PROFILE``, or ``active_profile``."""
+    raw_profile = getattr(args, "profile", None)
+    requested_profile = raw_profile.strip() or None if isinstance(raw_profile, str) else None
+    if requested_profile is None:
+        env_profile = os.getenv(PROFILE_ENV, "").strip()
+        requested_profile = env_profile or None
+
+    if requested_profile is not None:
+        validated = _validate_profile_name(requested_profile)
+        selected: ProfileConfig | None = None
+        try:
+            registry = load_config_registry()
+            selected = registry.get(validated)
+        except ConfigurationError:
+            if not ignore_registry_errors:
+                raise
+        return validated, selected
+
+    try:
+        registry = load_config_registry()
+    except ConfigurationError:
+        if ignore_registry_errors:
+            return None, None
+        raise
+    if registry.active_profile is not None:
+        return registry.active_profile, registry.get(registry.active_profile)
+    return None, None
+
+
+def _resolve_store_for_command(
+    args: argparse.Namespace,
+    *,
+    profile: str | None = None,
     for_write: bool = False,
 ) -> CredentialStore | None:
     """Resolve a persistent credential store from CLI flags and environment."""
     return resolve_credential_store(
-        backend=backend,
-        vault_path=vault_path,
-        vault_key=vault_key,
-        vault_passphrase=vault_passphrase,
+        backend=getattr(args, "backend", None),
+        vault_path=getattr(args, "vault_path", None),
+        vault_key=getattr(args, "vault_key", None),
+        vault_passphrase=getattr(args, "vault_passphrase", None),
+        profile=profile,
         for_write=for_write,
     )
 
@@ -72,17 +111,16 @@ def _describe_store_backend(store: CredentialStore | None) -> str:
 def _cmd_login(args: argparse.Namespace) -> None:
     """Persist API key/security key or OIDC token into the active credential store."""
     resolved_format = resolve_output_format(getattr(args, "output_format", None))
-    backend_arg: str | None = getattr(args, "backend", None)
     auth_mode: str | None = getattr(args, "auth_mode", None)
     api_key: str | None = getattr(args, "api_key", None)
     security_key: str | None = getattr(args, "security_key", None)
     oidc_token: str | None = getattr(args, "oidc_token", None)
-    vault_path: str | None = getattr(args, "vault_path", None)
     vault_key: str | None = getattr(args, "vault_key", None)
     vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
 
     with cli_secret_context(api_key, security_key, oidc_token, vault_key, vault_passphrase):
         try:
+            target_profile, _ = _resolve_target_profile(args)
             if auth_mode is None:
                 auth_mode = "oidc" if oidc_token is not None else "api-key"
 
@@ -103,10 +141,8 @@ def _cmd_login(args: argparse.Namespace) -> None:
 
             with cli_secret_context(creds.api_key, creds.security_key, creds.oidc_token):
                 store = _resolve_store_for_command(
-                    backend=backend_arg,
-                    vault_path=vault_path,
-                    vault_key=vault_key,
-                    vault_passphrase=vault_passphrase,
+                    args,
+                    profile=target_profile,
                     for_write=True,
                 )
                 if store is None:
@@ -135,6 +171,7 @@ def _cmd_login(args: argparse.Namespace) -> None:
                         store = EncryptedFileCredentialStore(
                             path=store.path,
                             passphrase=passphrase,
+                            profile=target_profile,
                         )
                         store.set_credentials(creds)
                 else:
@@ -145,6 +182,7 @@ def _cmd_login(args: argparse.Namespace) -> None:
                     "action": "login",
                     "backend": backend_name,
                     "auth_mode": auth_mode,
+                    "profile": target_profile,
                     "stored": True,
                 }
                 if isinstance(store, EncryptedFileCredentialStore):
@@ -155,12 +193,14 @@ def _cmd_login(args: argparse.Namespace) -> None:
                     emit_json([item], "auth")
                     return
 
+                profile_suffix = f" for profile '{target_profile}'" if target_profile else ""
                 if isinstance(store, EncryptedFileCredentialStore):
                     write_stdout(
-                        f"Credentials saved to encrypted vault ({store.path}, mode {item['permissions']})."
+                        f"Credentials saved{profile_suffix} to encrypted vault "
+                        f"({store.path}, mode {item['permissions']})."
                     )
                 else:
-                    write_stdout(f"Credentials saved to {backend_name} backend.")
+                    write_stdout(f"Credentials saved{profile_suffix} to {backend_name} backend.")
         except ConfigurationError as exc:
             print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
@@ -172,13 +212,12 @@ def _cmd_login(args: argparse.Namespace) -> None:
 def _cmd_logout(args: argparse.Namespace) -> None:
     """Remove persisted credentials from the active credential store."""
     resolved_format = resolve_output_format(getattr(args, "output_format", None))
-    backend_arg: str | None = getattr(args, "backend", None)
-    vault_path: str | None = getattr(args, "vault_path", None)
 
     try:
+        target_profile, _ = _resolve_target_profile(args)
         store = _resolve_store_for_command(
-            backend=backend_arg,
-            vault_path=vault_path,
+            args,
+            profile=target_profile,
             for_write=False,
         )
         backend_name = _describe_store_backend(store)
@@ -187,6 +226,7 @@ def _cmd_logout(args: argparse.Namespace) -> None:
         item: dict[str, Any] = {
             "action": "logout",
             "backend": backend_name,
+            "profile": target_profile,
             "cleared": store is not None,
         }
         if isinstance(store, EncryptedFileCredentialStore):
@@ -199,7 +239,8 @@ def _cmd_logout(args: argparse.Namespace) -> None:
         if store is None:
             write_stdout("No active persistent credential store configured; nothing to clear.")
         else:
-            write_stdout(f"Cleared stored credentials from {backend_name} backend.")
+            profile_suffix = f" for profile '{target_profile}'" if target_profile else ""
+            write_stdout(f"Cleared stored credentials{profile_suffix} from {backend_name} backend.")
     except ConfigurationError as exc:
         print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
@@ -228,9 +269,13 @@ def _cmd_status(args: argparse.Namespace) -> None:
     )
 
     try:
+        active_profile_name, selected_profile = _resolve_target_profile(
+            args,
+            ignore_registry_errors=True,
+        )
         store = _resolve_store_for_command(
-            backend=backend_arg,
-            vault_path=vault_path_arg,
+            args,
+            profile=active_profile_name,
             for_write=False,
         )
     except ConfigurationError as exc:
@@ -278,29 +323,14 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 elif snapshot.api_key and snapshot.security_key:
                     store_auth_mode = "api-key"
 
-    from imednet.profiles import PROFILE_ENV, load_config_registry
-
-    requested_profile = getattr(args, "profile", None) or os.getenv(PROFILE_ENV)
-    if isinstance(requested_profile, str):
-        requested_profile = requested_profile.strip() or None
-    else:
-        requested_profile = None
-
-    active_profile_name: str | None = None
     profile_simulation = False
     profile_auth_mode: str | None = None
-    try:
-        registry = load_config_registry()
-        if requested_profile is not None or registry.active_profile is not None:
-            active_profile_name, selected_profile = registry.resolve_profile(requested_profile)
-            if selected_profile is not None:
-                profile_simulation = bool(selected_profile.simulation_mode)
-                if selected_profile.oidc_token:
-                    profile_auth_mode = "oidc"
-                elif selected_profile.api_key and selected_profile.security_key:
-                    profile_auth_mode = "api-key"
-    except ConfigurationError:
-        active_profile_name = None
+    if selected_profile is not None:
+        profile_simulation = bool(selected_profile.simulation_mode)
+        if selected_profile.oidc_token:
+            profile_auth_mode = "oidc"
+        elif selected_profile.api_key and selected_profile.security_key:
+            profile_auth_mode = "api-key"
 
     effective_simulation = (
         env_simulation if os.getenv(SIMULATION_MODE_ENV) is not None else profile_simulation
@@ -328,6 +358,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
     status_record: dict[str, Any] = {
         "active_source": active_source,
         "auth_mode": active_auth_mode,
+        "profile": active_profile_name,
         "active_profile": active_profile_name,
         "backend": backend_name,
         "configured_backend": backend_arg or os.getenv(CREDENTIAL_BACKEND_ENV, "auto"),

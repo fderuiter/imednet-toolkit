@@ -352,3 +352,231 @@ def test_secret_redaction_covers_encryption_signing_oidc_and_vault_keys(
         ):
             assert token not in sanitized_arg
             assert token not in sanitized_cli
+
+
+def test_keyring_profile_scoping_and_validation() -> None:
+    """KeyringCredentialStore isolates default, named profiles, and rejects invalid names."""
+    backend = FakeKeyringBackend()
+    default_store = KeyringCredentialStore(backend=backend)
+    uat_store = KeyringCredentialStore(profile="uat", backend=backend)
+    prod_store = KeyringCredentialStore(profile="prod", backend=backend)
+    named_default_store = KeyringCredentialStore(profile="default", backend=backend)
+
+    assert default_store.account == "default"
+    assert default_store.profile is None
+    assert uat_store.account == "profile:uat"
+    assert uat_store.profile == "uat"
+    assert prod_store.account == "profile:prod"
+    assert named_default_store.account == "profile:default"
+
+    default_creds = Credentials(
+        api_key="default-api",  # pragma: allowlist secret
+        security_key="default-sec",  # pragma: allowlist secret
+    )
+    uat_creds = Credentials(
+        api_key="uat-api",  # pragma: allowlist secret
+        security_key="uat-sec",  # pragma: allowlist secret
+    )
+    prod_creds = Credentials(oidc_token="prod-oidc-token")  # pragma: allowlist secret
+    named_default_creds = Credentials(oidc_token="named-default-oidc")  # pragma: allowlist secret
+
+    default_store.set_credentials(default_creds)
+    uat_store.set_credentials(uat_creds)
+    prod_store.set_credentials(prod_creds)
+    named_default_store.set_credentials(named_default_creds)
+
+    assert default_store.get_credentials() == default_creds
+    assert uat_store.get_credentials() == uat_creds
+    assert prod_store.get_credentials() == prod_creds
+    assert named_default_store.get_credentials() == named_default_creds
+
+    # Clearing uat leaves default, prod, and named "default" untouched
+    uat_store.clear()
+    assert uat_store.get_credentials() is None
+    assert default_store.get_credentials() == default_creds
+    assert prod_store.get_credentials() == prod_creds
+    assert named_default_store.get_credentials() == named_default_creds
+
+    for bad_profile in ("", "   ", "../escape", "a/b", "a\\b"):
+        with pytest.raises(ConfigurationError):
+            KeyringCredentialStore(profile=bad_profile, backend=backend)
+        with pytest.raises(ConfigurationError):
+            resolve_credential_store("none", profile=bad_profile)
+
+
+def test_encrypted_vault_v2_profile_isolation_clear_and_permissions(tmp_path: Path) -> None:
+    """Version 2 vault isolates profiles, preserves 0600/0700, and deletes file only when empty."""
+    vault_path = tmp_path / "vault_dir" / "credentials.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    default_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    uat_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+    prod_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod")
+    named_default = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="default")
+
+    assert "profile='uat'" in repr(uat_store)
+    assert fernet_key not in repr(uat_store)
+
+    default_creds = Credentials(
+        api_key="vault-def-api",  # pragma: allowlist secret
+        security_key="vault-def-sec",  # pragma: allowlist secret
+    )
+    uat_creds = Credentials(
+        api_key="vault-uat-api",  # pragma: allowlist secret
+        security_key="vault-uat-sec",  # pragma: allowlist secret
+    )
+    prod_creds = Credentials(oidc_token="vault-prod-oidc")  # pragma: allowlist secret
+    named_def_creds = Credentials(oidc_token="vault-named-def-oidc")  # pragma: allowlist secret
+
+    default_store.set_credentials(default_creds)
+    uat_store.set_credentials(uat_creds)
+    prod_store.set_credentials(prod_creds)
+    named_default.set_credentials(named_def_creds)
+
+    assert default_store.get_credentials() == default_creds
+    assert uat_store.get_credentials() == uat_creds
+    assert prod_store.get_credentials() == prod_creds
+    assert named_default.get_credentials() == named_def_creds
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="staging"
+        ).get_credentials()
+        is None
+    )
+
+    # Clear single profile: file stays intact with 0600/0700 and other slots preserved
+    uat_store.clear()
+    assert vault_path.exists()
+    assert uat_store.get_credentials() is None
+    assert default_store.get_credentials() == default_creds
+    assert prod_store.get_credentials() == prod_creds
+    assert named_default.get_credentials() == named_def_creds
+    if os.name == "posix":
+        assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(vault_path.parent.stat().st_mode) == 0o700
+
+    # Clear named profile without unlock material fails closed
+    with pytest.raises(ConfigurationError):
+        EncryptedFileCredentialStore(path=vault_path, profile="prod").clear()
+    assert prod_store.get_credentials() == prod_creds
+
+    # Removing remaining profiles deletes the vault file only when empty
+    prod_store.clear()
+    named_default.clear()
+    assert vault_path.exists()
+    assert default_store.get_credentials() == default_creds
+
+    default_store.clear()
+    assert not vault_path.exists()
+
+    for bad_profile in ("", "../bad", "a/b"):
+        with pytest.raises(ConfigurationError):
+            EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile=bad_profile)
+
+
+def test_encrypted_vault_v1_compatibility_non_leakage_and_migration(tmp_path: Path) -> None:
+    """Legacy v1 flat payload reads only as default, never leaks to named profiles, and migrates to v2."""
+    vault_path = tmp_path / "legacy_v1.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    # Write a legacy version 1 flat payload directly
+    v1_plaintext = json.dumps(
+        {
+            "api_key": "v1-default-api",  # pragma: allowlist secret
+            "security_key": "v1-default-sec",  # pragma: allowlist secret
+        }
+    ).encode("utf-8")
+    v1_envelope = {
+        "version": 1,
+        "kdf": "fernet",
+        "ciphertext": Fernet(fernet_key.encode("ascii")).encrypt(v1_plaintext).decode("ascii"),
+    }
+    vault_path.write_text(json.dumps(v1_envelope) + "\n", encoding="utf-8")
+
+    default_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    uat_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+    named_default = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="default")
+
+    # Legacy v1 reads strictly as default (profile=None) and never leaks into named profiles
+    assert default_store.get_credentials() == Credentials(
+        api_key="v1-default-api",  # pragma: allowlist secret
+        security_key="v1-default-sec",  # pragma: allowlist secret
+    )
+    assert uat_store.get_credentials() is None
+    assert named_default.get_credentials() is None
+
+    # Writing a named profile migrates vault to v2 without losing default credentials
+    uat_creds = Credentials(
+        api_key="v2-uat-api",  # pragma: allowlist secret
+        security_key="v2-uat-sec",  # pragma: allowlist secret
+    )
+    uat_store.set_credentials(uat_creds)
+
+    migrated_envelope = json.loads(vault_path.read_text(encoding="utf-8"))
+    assert migrated_envelope["version"] == 2
+    assert default_store.get_credentials() == Credentials(
+        api_key="v1-default-api",  # pragma: allowlist secret
+        security_key="v1-default-sec",  # pragma: allowlist secret
+    )
+    assert uat_store.get_credentials() == uat_creds
+
+
+def test_load_config_strict_profile_isolation_and_no_partial_key_mixing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Named profiles never fall back to default slot and partial keys never mix across tiers."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "isolated_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    # Store valid default and prod credentials, but nothing for staging
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key).set_credentials(
+        Credentials(
+            api_key="default-api",  # pragma: allowlist secret
+            security_key="default-sec",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        Credentials(
+            api_key="prod-api",  # pragma: allowlist secret
+            security_key="prod-sec",  # pragma: allowlist secret
+        )
+    )
+    upsert_profile(ProfileConfig(name="prod", base_url="https://edc.prod.example"))
+    upsert_profile(ProfileConfig(name="staging", base_url="https://edc.staging.example"))
+
+    # Named profile 'prod' loads its own slot
+    cfg_prod = load_config(profile="prod")
+    assert cfg_prod.api_key == "prod-api"  # pragma: allowlist secret
+    assert cfg_prod.security_key == "prod-sec"  # pragma: allowlist secret
+
+    # Named profile 'staging' with no stored credentials raises instead of falling back to default
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        load_config(profile="staging")
+
+    # Partial key in env never mixes with persistent store security_key
+    monkeypatch.setenv("IMEDNET_API_KEY", "partial-env-api")
+    with pytest.raises(ConfigurationError, match="Security key is required"):
+        load_config(profile="prod")
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+
+    # Legacy profile defining only api_key never combines with security_key from persistent store
+    partial_cfg_path = tmp_path / "partial_config.toml"
+    partial_cfg_path.write_text(
+        '[profiles.prod]\nbase_url = "https://edc.prod.example"\n'
+        'api_key = "partial-profile-api"\n',  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(partial_cfg_path))
+    with (
+        pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"),
+        pytest.raises(ConfigurationError, match="Security key is required"),
+    ):
+        load_config(profile="prod")

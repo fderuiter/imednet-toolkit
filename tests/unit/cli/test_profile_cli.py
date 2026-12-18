@@ -62,12 +62,22 @@ def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_profile_cli_crud_and_secret_masking(
     runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """profile add/list/show/use/remove manage config.toml cleanly and redact secrets."""
+    """profile add/list/show/use/remove store secrets in CredentialStore and never in config.toml."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
     _clear_env(monkeypatch)
     cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "profile_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
     monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
 
-    # Add profile 'uat' with secrets
+    # Add profile 'uat' with secrets -> stored in profile-scoped vault, never in config.toml
     res_add = runner.invoke(
         cli.app,
         [
@@ -90,7 +100,20 @@ def test_profile_cli_crud_and_secret_masking(
     assert "super-secret-uat-api" not in res_add.stdout
     assert "super-secret-uat-sec" not in res_add.stdout
 
-    # Add second profile 'prod'
+    raw_toml = cfg_path.read_text(encoding="utf-8")
+    assert "super-secret-uat-api" not in raw_toml
+    assert "super-secret-uat-sec" not in raw_toml
+    assert "api_key" not in raw_toml
+    assert "security_key" not in raw_toml
+
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="uat"
+    ).get_credentials() == Credentials(
+        api_key="super-secret-uat-api",  # pragma: allowlist secret
+        security_key="super-secret-uat-sec",  # pragma: allowlist secret
+    )
+
+    # Add second profile 'prod' with OIDC token
     res_add_prod = runner.invoke(
         cli.app,
         [
@@ -105,6 +128,12 @@ def test_profile_cli_crud_and_secret_masking(
     )
     assert res_add_prod.exit_code == 0, res_add_prod.stderr
     assert "super-secret-prod-oidc" not in res_add_prod.stdout
+    assert "super-secret-prod-oidc" not in cfg_path.read_text(encoding="utf-8")
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="prod"
+    ).get_credentials() == Credentials(
+        oidc_token="super-secret-prod-oidc"  # pragma: allowlist secret
+    )
 
     # List profiles in JSON
     res_list = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
@@ -115,13 +144,13 @@ def test_profile_cli_crud_and_secret_masking(
     assert uat_row["active"] == "*"
     assert uat_row["study_key"] == "DEMO"
 
-    # Show profile 'uat' masks secrets in both JSON and table output
+    # Show profile 'uat' never leaks secrets
     res_show = runner.invoke(cli.app, ["profile", "show", "--format", "json"])
     assert res_show.exit_code == 0, res_show.stderr
     shown = json.loads(res_show.stdout)
     assert shown["name"] == "uat"
-    assert shown["api_key"] == "********"  # pragma: allowlist secret
-    assert shown["security_key"] == "********"  # pragma: allowlist secret
+    assert shown["api_key"] is None
+    assert shown["security_key"] is None
     assert "super-secret-uat-api" not in res_show.stdout
     assert "super-secret-uat-sec" not in res_show.stdout
 
@@ -130,10 +159,10 @@ def test_profile_cli_crud_and_secret_masking(
     assert res_use.exit_code == 0, res_use.stderr
     assert load_config_registry().active_profile == "prod"
 
-    # Show 'prod' masks oidc_token
+    # Show 'prod' never leaks oidc_token
     res_show_prod = runner.invoke(cli.app, ["profile", "show", "prod", "--format", "json"])
     assert res_show_prod.exit_code == 0, res_show_prod.stderr
-    assert json.loads(res_show_prod.stdout)["oidc_token"] == "********"
+    assert json.loads(res_show_prod.stdout)["oidc_token"] is None
     assert "super-secret-prod-oidc" not in res_show_prod.stdout
 
     # Remove 'prod' clears active_profile
@@ -141,6 +170,36 @@ def test_profile_cli_crud_and_secret_masking(
     assert res_rm.exit_code == 0, res_rm.stderr
     assert load_config_registry().active_profile is None
     assert load_config_registry().get("prod") is None
+
+
+def test_profile_add_secret_flags_without_unlocked_store_errors_cleanly(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile add with secrets and no unlocked store fails with auth login guidance and writes no secrets."""
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    res = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "staging",
+            "--base-url",
+            "https://edc.staging.imednetapi.com",
+            "--api-key",
+            "staging-secret-api",
+            "--security-key",
+            "staging-secret-sec",
+        ],
+    )
+    assert res.exit_code == 1
+    assert "imednet auth login --profile staging" in res.stderr
+    assert "staging-secret-api" not in res.stderr
+    assert "staging-secret-sec" not in res.stderr
+    assert not cfg_path.exists()
 
 
 def test_studies_use_persists_and_applies_to_subsequent_commands(

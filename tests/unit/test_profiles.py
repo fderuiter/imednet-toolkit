@@ -85,9 +85,26 @@ def test_profile_registry_round_trip_permissions_and_redaction(
     if os.name != "nt":
         assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
 
+    # Plaintext secrets are never serialized to config.toml
+    raw_toml = cfg_path.read_text(encoding="utf-8")
+    assert "uat-secret-api" not in raw_toml
+    assert "uat-secret-sec" not in raw_toml
+    assert "api_key" not in raw_toml
+    assert "security_key" not in raw_toml
+
     loaded = load_config_registry()
     assert loaded.active_profile == "uat"
-    assert loaded.get("uat") == prof
+    loaded_uat = loaded.get("uat")
+    assert loaded_uat is not None
+    assert loaded_uat.base_url == prof.base_url
+    assert loaded_uat.study_key == prof.study_key
+    assert loaded_uat.timeout == prof.timeout
+    assert loaded_uat.strict_mode is True
+    assert loaded_uat.simulation_mode is False
+    assert loaded_uat.result_resolution_policy == "always"
+    assert loaded_uat.api_key is None
+    assert loaded_uat.security_key is None
+    assert loaded_uat.oidc_token is None
 
     # Secrets must be masked in repr and redacted dict
     rendered = repr(prof)
@@ -134,23 +151,29 @@ def test_load_config_five_tier_precedence(monkeypatch: pytest.MonkeyPatch, tmp_p
     cfg_path = tmp_path / "config.toml"
     monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
 
-    upsert_profile(
-        ProfileConfig(
-            name="uat",
-            base_url="https://profile.uat.example",
-            api_key="profile-api",  # pragma: allowlist secret
-            security_key="profile-sec",  # pragma: allowlist secret
-            study_key="PROFILE_STUDY",
-            timeout=60.0,
-            strict_mode=True,
-            simulation_mode=False,
-            result_resolution_policy="always",
-        ),
-        activate=True,
+    # Write a legacy config.toml with plaintext credentials to verify read-only precedence + warning
+    cfg_path.write_text(
+        """
+active_profile = "uat"
+
+[profiles.uat]
+base_url = "https://profile.uat.example"
+api_key = "profile-api"  # pragma: allowlist secret
+security_key = "profile-sec"
+study_key = "PROFILE_STUDY"
+timeout = 60.0
+strict_mode = true
+simulation_mode = false
+result_resolution_policy = "always"
+""",
+        encoding="utf-8",
     )
 
-    # Tier 4 (TOML active profile) beats Tier 5 (defaults)
-    cfg_profile = load_config()
+    # Tier 4 (legacy TOML active profile) beats Tier 5 (defaults) and emits deprecation warning
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials") as warn_info:
+        cfg_profile = load_config()
+    assert all("profile-api" not in str(w.message) for w in warn_info)
+    assert all("profile-sec" not in str(w.message) for w in warn_info)
     assert cfg_profile.profile == "uat"
     assert cfg_profile.api_key == "profile-api"  # pragma: allowlist secret
     assert cfg_profile.security_key == "profile-sec"  # pragma: allowlist secret
@@ -160,13 +183,15 @@ def test_load_config_five_tier_precedence(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert cfg_profile.strict_mode is True
     assert cfg_profile.result_resolution_policy is ResultResolutionPolicy.ALWAYS
 
-    # Tier 3 (env vars) beats Tier 4 (TOML profile)
+    # Tier 3 (env vars) beats Tier 4 (TOML profile) without mixing partial keys
     monkeypatch.setenv("IMEDNET_API_KEY", "env-api")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "env-sec")
     monkeypatch.setenv("IMEDNET_STUDY_KEY", "ENV_STUDY")
     monkeypatch.setenv("IMEDNET_TIMEOUT", "15.5")
-    cfg_env = load_config()
+    with pytest.warns(DeprecationWarning):
+        cfg_env = load_config()
     assert cfg_env.api_key == "env-api"  # pragma: allowlist secret
-    assert cfg_env.security_key == "profile-sec"  # pragma: allowlist secret
+    assert cfg_env.security_key == "env-sec"  # pragma: allowlist secret
     assert cfg_env.default_study_key == "ENV_STUDY"
     assert cfg_env.timeout == 15.5
 
@@ -177,18 +202,20 @@ def test_load_config_five_tier_precedence(monkeypatch: pytest.MonkeyPatch, tmp_p
             security_key="source-sec",  # pragma: allowlist secret
         )
     )
-    cfg_source = load_config(credential_source=store)
+    with pytest.warns(DeprecationWarning):
+        cfg_source = load_config(credential_source=store)
     assert cfg_source.api_key == "source-api"  # pragma: allowlist secret
     assert cfg_source.security_key == "source-sec"  # pragma: allowlist secret
 
     # Tier 1 (explicit args) beats Tier 2 (credential_source) and Tier 3 (env)
-    cfg_explicit = load_config(
-        api_key="arg-api",  # pragma: allowlist secret
-        security_key="arg-sec",  # pragma: allowlist secret
-        default_study_key="ARG_STUDY",
-        timeout=9.0,
-        credential_source=store,
-    )
+    with pytest.warns(DeprecationWarning):
+        cfg_explicit = load_config(
+            api_key="arg-api",  # pragma: allowlist secret
+            security_key="arg-sec",  # pragma: allowlist secret
+            default_study_key="ARG_STUDY",
+            timeout=9.0,
+            credential_source=store,
+        )
     assert cfg_explicit.api_key == "arg-api"  # pragma: allowlist secret
     assert cfg_explicit.security_key == "arg-sec"  # pragma: allowlist secret
     assert cfg_explicit.default_study_key == "ARG_STUDY"
@@ -396,15 +423,16 @@ def test_toml_profile_and_persistent_credential_store_precedence(
     monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
     monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
 
-    vault = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
-    vault.set_credentials(
+    # Store profile-scoped credentials for uat-meta in the encrypted vault
+    vault_meta = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat-meta")
+    vault_meta.set_credentials(
         Credentials(
             api_key="vault-api-key",  # pragma: allowlist secret
             security_key="vault-sec-key",  # pragma: allowlist secret
         )
     )
 
-    # Metadata-only profile composes with Tier 5 persistent vault credentials
+    # Metadata-only profile composes with Tier 5 profile-scoped persistent vault credentials
     upsert_profile(
         ProfileConfig(
             name="uat-meta",
@@ -420,31 +448,39 @@ def test_toml_profile_and_persistent_credential_store_precedence(
     assert cfg_composed.api_key == "vault-api-key"  # pragma: allowlist secret
     assert cfg_composed.security_key == "vault-sec-key"  # pragma: allowlist secret
 
-    # Profile with explicit credentials (Tier 4) overrides Tier 5 persistent vault
-    upsert_profile(
-        ProfileConfig(
-            name="uat-creds",
-            base_url="https://edc.uat.imednetapi.com",
-            api_key="profile-api-key",  # pragma: allowlist secret
-            security_key="profile-sec-key",  # pragma: allowlist secret
-            study_key="STUDY_UAT",
-        ),
-        activate=True,
+    # Legacy profile with explicit credentials (Tier 4) overrides Tier 5 persistent vault
+    EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="uat-creds"
+    ).set_credentials(
+        Credentials(
+            api_key="vault-other-api",  # pragma: allowlist secret
+            security_key="vault-other-sec",  # pragma: allowlist secret
+        )
     )
-    cfg_profile = load_config()
+    cfg_path.write_text(
+        """
+active_profile = "uat-creds"
+
+[profiles.uat-creds]
+base_url = "https://edc.uat.imednetapi.com"
+api_key = "profile-api-key"  # pragma: allowlist secret
+security_key = "profile-sec-key"
+study_key = "STUDY_UAT"
+
+[profiles.uat-oidc]
+oidc_token = "profile-oidc-token"
+""",
+        encoding="utf-8",
+    )
+    with pytest.warns(DeprecationWarning):
+        cfg_profile = load_config()
     assert cfg_profile.profile == "uat-creds"
     assert cfg_profile.api_key == "profile-api-key"  # pragma: allowlist secret
     assert cfg_profile.security_key == "profile-sec-key"  # pragma: allowlist secret
 
-    # Profile with OIDC token (Tier 4) does not pull API keys from Tier 5 vault
-    upsert_profile(
-        ProfileConfig(
-            name="uat-oidc",
-            oidc_token="profile-oidc-token",  # pragma: allowlist secret
-        ),
-        activate=True,
-    )
-    cfg_oidc = load_config()
+    # Legacy profile with OIDC token (Tier 4) does not pull API keys from Tier 5 vault
+    with pytest.warns(DeprecationWarning):
+        cfg_oidc = load_config(profile="uat-oidc")
     assert cfg_oidc.profile == "uat-oidc"
     assert cfg_oidc.oidc_token == "profile-oidc-token"  # pragma: allowlist secret
     assert cfg_oidc.api_key is None

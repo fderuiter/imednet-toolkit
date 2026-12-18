@@ -6,6 +6,8 @@ import argparse
 import json
 import sys
 
+from imednet.auth.credentials import Credentials
+from imednet.auth.stores import EncryptedFileCredentialStore, resolve_credential_store
 from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
@@ -87,6 +89,40 @@ def _handle_show(args: argparse.Namespace) -> None:
     )
 
 
+def _store_profile_credentials(
+    profile_name: str,
+    *,
+    api_key: str | None,
+    security_key: str | None,
+    oidc_token: str | None,
+) -> None:
+    """Persist secret flags in the profile-scoped CredentialStore instead of config.toml."""
+    cleaned_api = api_key.strip() if isinstance(api_key, str) else ""
+    cleaned_sec = security_key.strip() if isinstance(security_key, str) else ""
+    cleaned_oidc = oidc_token.strip() if isinstance(oidc_token, str) else ""
+    if not cleaned_api and not cleaned_sec and not cleaned_oidc:
+        return
+    if not cleaned_oidc and (bool(cleaned_api) != bool(cleaned_sec)):
+        raise ConfigurationError(
+            "Both --api-key and --security-key are required to store API key credentials. "
+            f"Run 'imednet auth login --profile {profile_name}' to configure credentials."
+        )
+    store = resolve_credential_store(profile=profile_name, for_write=True)
+    if store is None or (
+        isinstance(store, EncryptedFileCredentialStore) and not store.has_unlock_material()
+    ):
+        raise ConfigurationError(
+            "Plaintext secrets are not written to config.toml and no unlocked credential "
+            f"store is available. Run 'imednet auth login --profile {profile_name}' instead."
+        )
+    creds = (
+        Credentials(oidc_token=cleaned_oidc)
+        if cleaned_oidc
+        else Credentials(api_key=cleaned_api, security_key=cleaned_sec)
+    )
+    store.set_credentials(creds)
+
+
 def _handle_add(args: argparse.Namespace) -> None:
     """Add or update a named profile in config.toml."""
     name = str(args.name).strip()
@@ -129,21 +165,6 @@ def _handle_add(args: argparse.Namespace) -> None:
                     if args.base_url is not None
                     else (existing.base_url if existing else None)
                 ),
-                api_key=(
-                    api_key.strip() or None
-                    if api_key is not None
-                    else (existing.api_key if existing else None)
-                ),
-                security_key=(
-                    security_key.strip() or None
-                    if security_key is not None
-                    else (existing.security_key if existing else None)
-                ),
-                oidc_token=(
-                    oidc_token.strip() or None
-                    if oidc_token is not None
-                    else (existing.oidc_token if existing else None)
-                ),
                 study_key=(
                     study_key
                     if args.study_key is not None
@@ -178,6 +199,12 @@ def _handle_add(args: argparse.Namespace) -> None:
                 oidc_jwks_url=existing.oidc_jwks_url if existing else None,
                 oidc_algorithms=existing.oidc_algorithms if existing else None,
                 oidc_public_key_env=existing.oidc_public_key_env if existing else None,
+            )
+            _store_profile_credentials(
+                name,
+                api_key=api_key,
+                security_key=security_key,
+                oidc_token=oidc_token,
             )
             updated = upsert_profile(profile, activate=bool(getattr(args, "use", False)))
         except ConfigurationError as exc:

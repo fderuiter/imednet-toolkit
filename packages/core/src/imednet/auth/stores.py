@@ -14,6 +14,7 @@ from typing import Any
 
 from imednet.auth.credentials import Credentials, CredentialStore
 from imednet.errors.validation import ConfigurationError
+from imednet.profiles import _validate_profile_name
 
 CREDENTIAL_BACKEND_ENV = "IMEDNET_CREDENTIAL_BACKEND"
 VAULT_PATH_ENV = "IMEDNET_VAULT_PATH"
@@ -22,6 +23,8 @@ VAULT_PASSPHRASE_ENV = "IMEDNET_VAULT_PASSPHRASE"  # noqa: S105
 
 DEFAULT_KEYRING_SERVICE = "imednet-toolkit"
 DEFAULT_KEYRING_ACCOUNT = "default"
+_PROFILE_KEYRING_PREFIX = "profile:"
+_VAULT_PAYLOAD_VERSION = 2
 _PBKDF2_ITERATIONS = 600_000
 _MIN_PBKDF2_ITERATIONS = 100_000
 _VALID_BACKENDS = ("auto", "keyring", "vault", "none")
@@ -55,8 +58,15 @@ def default_vault_path() -> Path:
     return Path.home() / ".config" / "imednet" / "credentials.enc"
 
 
-def _serialize_credentials(credentials: Credentials) -> str:
-    """Serialize a :class:`Credentials` snapshot to a compact JSON string."""
+def _normalize_store_profile(profile: str | None) -> str | None:
+    """Validate and normalize an optional profile name for credential store scoping."""
+    if profile is None:
+        return None
+    return _validate_profile_name(profile)
+
+
+def _credentials_to_dict(credentials: Credentials) -> dict[str, str]:
+    """Convert a :class:`Credentials` snapshot into a JSON-serializable dict."""
     payload: dict[str, str] = {}
     if credentials.api_key is not None:
         payload["api_key"] = credentials.api_key
@@ -64,12 +74,11 @@ def _serialize_credentials(credentials: Credentials) -> str:
         payload["security_key"] = credentials.security_key
     if credentials.oidc_token is not None:
         payload["oidc_token"] = credentials.oidc_token
-    return json.dumps(payload, separators=(",", ":"))
+    return payload
 
 
-def _deserialize_credentials(raw: str) -> Credentials:
-    """Deserialize a JSON string into an immutable :class:`Credentials` snapshot."""
-    data = json.loads(raw)
+def _credentials_from_dict(data: Any) -> Credentials:
+    """Validate and convert a raw mapping into an immutable :class:`Credentials` snapshot."""
     if not isinstance(data, dict):
         raise ValueError("Stored credential payload must be a JSON object")
     api_key = data.get("api_key")
@@ -86,6 +95,55 @@ def _deserialize_credentials(raw: str) -> Credentials:
         security_key=security_key,
         oidc_token=oidc_token,
     )
+
+
+def _serialize_credentials(credentials: Credentials) -> str:
+    """Serialize a :class:`Credentials` snapshot to a compact JSON string."""
+    return json.dumps(_credentials_to_dict(credentials), separators=(",", ":"))
+
+
+def _deserialize_credentials(raw: str) -> Credentials:
+    """Deserialize a JSON string into an immutable :class:`Credentials` snapshot."""
+    return _credentials_from_dict(json.loads(raw))
+
+
+def _serialize_vault_payload(
+    default_creds: Credentials | None,
+    profiles: dict[str, Credentials],
+) -> str:
+    """Serialize a version 2 multi-profile vault payload to compact JSON."""
+    payload: dict[str, Any] = {
+        "version": _VAULT_PAYLOAD_VERSION,
+        "profiles": {name: _credentials_to_dict(creds) for name, creds in sorted(profiles.items())},
+    }
+    if default_creds is not None:
+        payload["default"] = _credentials_to_dict(default_creds)
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _parse_vault_payload(raw: str) -> tuple[Credentials | None, dict[str, Credentials]]:
+    """Parse a decrypted v1 flat or v2 multi-profile vault JSON payload."""
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Stored credential payload must be a JSON object")
+    version = data.get("version")
+    if version == _VAULT_PAYLOAD_VERSION:
+        raw_default = data.get("default")
+        default_creds = _credentials_from_dict(raw_default) if raw_default is not None else None
+        raw_profiles = data.get("profiles", {})
+        if not isinstance(raw_profiles, dict):
+            raise ValueError("Vault profiles section must be a JSON object")
+        profiles: dict[str, Credentials] = {}
+        for prof_name, prof_data in raw_profiles.items():
+            if not isinstance(prof_name, str):
+                raise ValueError("Vault profile name must be a string")
+            cleaned = _validate_profile_name(prof_name)
+            profiles[cleaned] = _credentials_from_dict(prof_data)
+        return default_creds, profiles
+    if version is not None:
+        raise ValueError(f"Unsupported vault payload version: {version!r}")
+    # Legacy v1 flat payload maps strictly to the unscoped default slot.
+    return _credentials_from_dict(data), {}
 
 
 def _is_usable_keyring_backend(kr: Any) -> bool:
@@ -115,17 +173,25 @@ class KeyringCredentialStore:
         *,
         service_name: str = DEFAULT_KEYRING_SERVICE,
         account: str = DEFAULT_KEYRING_ACCOUNT,
+        profile: str | None = None,
         backend: Any | None = None,
     ) -> None:
         """Initialize a keyring credential store.
 
         Args:
             service_name: Keyring service identifier.
-            account: Keyring account or profile identifier.
+            account: Keyring account identifier used when *profile* is ``None``.
+            profile: Optional named profile; maps to ``profile:<name>`` in the keyring.
             backend: Optional keyring-compatible backend object (for testing or custom injection).
         """
+        normalized_profile = _normalize_store_profile(profile)
         self._service_name = service_name
-        self._account = account
+        self._profile = normalized_profile
+        self._account = (
+            f"{_PROFILE_KEYRING_PREFIX}{normalized_profile}"
+            if normalized_profile is not None
+            else account
+        )
         self._backend = backend
 
     @property
@@ -137,6 +203,11 @@ class KeyringCredentialStore:
     def account(self) -> str:
         """Return the configured keyring account name."""
         return self._account
+
+    @property
+    def profile(self) -> str | None:
+        """Return the optional profile name scoping this keyring store."""
+        return self._profile
 
     @classmethod
     def is_available(cls, *, backend: Any | None = None) -> bool:
@@ -236,6 +307,7 @@ class EncryptedFileCredentialStore:
         *,
         key: str | bytes | None = None,
         passphrase: str | None = None,
+        profile: str | None = None,
     ) -> None:
         """Initialize an encrypted file credential store.
 
@@ -243,15 +315,22 @@ class EncryptedFileCredentialStore:
             path: Path to the encrypted vault file. Defaults to :func:`default_vault_path`.
             key: Optional Fernet key (or ``IMEDNET_VAULT_KEY`` env var).
             passphrase: Optional passphrase for PBKDF2 key derivation (or ``IMEDNET_VAULT_PASSPHRASE``).
+            profile: Optional named profile scoping reads, writes, and clears inside the vault.
         """
         self._path = Path(path).expanduser() if path is not None else default_vault_path()
         self._key = key
         self._passphrase = passphrase
+        self._profile = _normalize_store_profile(profile)
 
     @property
     def path(self) -> Path:
         """Return the vault file path."""
         return self._path
+
+    @property
+    def profile(self) -> str | None:
+        """Return the optional profile name scoping this encrypted vault store."""
+        return self._profile
 
     @classmethod
     def is_available(cls) -> bool:
@@ -281,7 +360,7 @@ class EncryptedFileCredentialStore:
     def _resolve_write_material(self) -> tuple[bytes, dict[str, Any]]:
         key_bytes = self._effective_key()
         if key_bytes is not None:
-            return key_bytes, {"version": 1, "kdf": "fernet"}
+            return key_bytes, {"version": _VAULT_PAYLOAD_VERSION, "kdf": "fernet"}
         passphrase = self._effective_passphrase()
         if passphrase is not None:
             salt = secrets.token_bytes(16)
@@ -291,7 +370,7 @@ class EncryptedFileCredentialStore:
                 iterations=_PBKDF2_ITERATIONS,
             )
             return derived, {
-                "version": 1,
+                "version": _VAULT_PAYLOAD_VERSION,
                 "kdf": "pbkdf2-sha256",
                 "iterations": _PBKDF2_ITERATIONS,
                 "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
@@ -332,10 +411,7 @@ class EncryptedFileCredentialStore:
             )
         raise ValueError(f"Unsupported vault KDF: {kdf_name!r}")
 
-    def get_credentials(self) -> Credentials | None:
-        """Decrypt and return stored credentials, or ``None`` if the vault does not exist."""
-        if not self._path.exists():
-            return None
+    def _decrypt_vault_payload(self) -> tuple[Credentials | None, dict[str, Credentials]]:
         raw_envelope = self._path.read_text(encoding="utf-8")
         envelope = json.loads(raw_envelope)
         if not isinstance(envelope, dict) or not isinstance(envelope.get("ciphertext"), str):
@@ -351,10 +427,13 @@ class EncryptedFileCredentialStore:
         plaintext = (
             Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
         )
-        return _deserialize_credentials(plaintext)
+        return _parse_vault_payload(plaintext)
 
-    def set_credentials(self, credentials: Credentials) -> None:
-        """Encrypt *credentials* and atomically write the ``0600`` vault file."""
+    def _write_vault_payload(
+        self,
+        default_creds: Credentials | None,
+        profiles: dict[str, Credentials],
+    ) -> None:
         try:
             from cryptography.fernet import Fernet
         except ImportError:
@@ -363,7 +442,7 @@ class EncryptedFileCredentialStore:
                 "Install it with: pip install 'imednet[crypto]'"
             ) from None
         key_bytes, header = self._resolve_write_material()
-        plaintext = _serialize_credentials(credentials).encode("utf-8")
+        plaintext = _serialize_vault_payload(default_creds, profiles).encode("utf-8")
         ciphertext = Fernet(key_bytes).encrypt(plaintext).decode("ascii")
         envelope = {**header, "ciphertext": ciphertext}
         serialized = json.dumps(envelope, separators=(",", ":")) + "\n"
@@ -392,9 +471,43 @@ class EncryptedFileCredentialStore:
             tmp_path.unlink(missing_ok=True)
             raise
 
+    def get_credentials(self) -> Credentials | None:
+        """Decrypt and return stored credentials for this profile, or ``None`` if absent."""
+        if not self._path.exists():
+            return None
+        default_creds, profiles = self._decrypt_vault_payload()
+        if self._profile is None:
+            return default_creds
+        return profiles.get(self._profile)
+
+    def set_credentials(self, credentials: Credentials) -> None:
+        """Encrypt *credentials* for this profile and atomically write the ``0600`` vault file."""
+        if self._path.exists():
+            default_creds, profiles = self._decrypt_vault_payload()
+        else:
+            default_creds, profiles = None, {}
+        if self._profile is None:
+            default_creds = credentials
+        else:
+            profiles[self._profile] = credentials
+        self._write_vault_payload(default_creds, profiles)
+
     def clear(self) -> None:
-        """Delete the encrypted vault file if it exists."""
-        self._path.unlink(missing_ok=True)
+        """Remove this profile's credentials and delete the vault file only when empty."""
+        if not self._path.exists():
+            return
+        if self._profile is None and not self.has_unlock_material():
+            self._path.unlink(missing_ok=True)
+            return
+        default_creds, profiles = self._decrypt_vault_payload()
+        if self._profile is None:
+            default_creds = None
+        else:
+            profiles.pop(self._profile, None)
+        if default_creds is None and not profiles:
+            self._path.unlink(missing_ok=True)
+            return
+        self._write_vault_payload(default_creds, profiles)
 
     def file_mode_octal(self) -> str | None:
         """Return POSIX permission bits (e.g. ``'0600'``) if the vault file exists."""
@@ -405,6 +518,11 @@ class EncryptedFileCredentialStore:
 
     def __repr__(self) -> str:
         """Return a redacted description without exposing keys or secret values."""
+        if self._profile is not None:
+            return (
+                f"EncryptedFileCredentialStore(path={str(self._path)!r}, "
+                f"profile={self._profile!r}, credentials=<redacted>)"
+            )
         return f"EncryptedFileCredentialStore(path={str(self._path)!r}, credentials=<redacted>)"
 
 
@@ -416,6 +534,7 @@ def resolve_credential_store(
     vault_passphrase: str | None = None,
     service_name: str = DEFAULT_KEYRING_SERVICE,
     account: str = DEFAULT_KEYRING_ACCOUNT,
+    profile: str | None = None,
     for_write: bool = False,
 ) -> CredentialStore | None:
     """Resolve the active persistent :class:`CredentialStore` backend.
@@ -430,7 +549,8 @@ def resolve_credential_store(
         vault_key: Optional Fernet key for the encrypted vault.
         vault_passphrase: Optional passphrase for the encrypted vault.
         service_name: Keyring service name.
-        account: Keyring account name.
+        account: Keyring account name used when *profile* is ``None``.
+        profile: Optional named profile to scope the credential store.
         for_write: When True in ``auto`` mode, allow selecting the encrypted vault
             even if the vault file does not yet exist.
 
@@ -438,9 +558,10 @@ def resolve_credential_store(
         A configured :class:`CredentialStore`, or ``None`` when disabled or unavailable.
 
     Raises:
-        ConfigurationError: If an unknown backend name is supplied or an explicitly
-            requested backend is unavailable.
+        ConfigurationError: If an unknown backend name is supplied, *profile* is invalid,
+            or an explicitly requested backend is unavailable.
     """
+    normalized_profile = _normalize_store_profile(profile)
     raw_backend = backend if backend is not None else os.getenv(CREDENTIAL_BACKEND_ENV, "auto")
     normalized = (raw_backend or "auto").strip().lower().replace("-", "_")
     if normalized in {"encrypted_file", "file"}:
@@ -458,7 +579,11 @@ def resolve_credential_store(
         return None
 
     if normalized == "keyring":
-        store = KeyringCredentialStore(service_name=service_name, account=account)
+        store = KeyringCredentialStore(
+            service_name=service_name,
+            account=account,
+            profile=normalized_profile,
+        )
         if not store.is_available():
             raise ConfigurationError(
                 "OS keyring backend was explicitly requested but is not available. "
@@ -472,6 +597,7 @@ def resolve_credential_store(
             path=vault_path,
             key=vault_key,
             passphrase=vault_passphrase,
+            profile=normalized_profile,
         )
         if not vault_store.is_available():
             raise ConfigurationError(
@@ -482,12 +608,17 @@ def resolve_credential_store(
 
     # Auto mode: prefer OS keyring when available, then encrypted vault if present/configured.
     if KeyringCredentialStore.is_available():
-        return KeyringCredentialStore(service_name=service_name, account=account)
+        return KeyringCredentialStore(
+            service_name=service_name,
+            account=account,
+            profile=normalized_profile,
+        )
 
     vault_store = EncryptedFileCredentialStore(
         path=vault_path,
         key=vault_key,
         passphrase=vault_passphrase,
+        profile=normalized_profile,
     )
     if vault_store.is_available() and (
         for_write
