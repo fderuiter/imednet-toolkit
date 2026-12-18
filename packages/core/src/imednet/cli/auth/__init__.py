@@ -6,6 +6,7 @@ import argparse
 import getpass
 import os
 import sys
+from collections.abc import Mapping
 from typing import Any
 
 from imednet.auth.credentials import Credentials, CredentialStore
@@ -18,6 +19,7 @@ from imednet.auth.stores import (
     default_vault_path,
     resolve_credential_store,
 )
+from imednet.config import get_dotenv_context
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
     PROFILE_ENV,
@@ -74,6 +76,11 @@ def _resolve_target_profile(
         raise
     if registry.active_profile is not None:
         return registry.active_profile, registry.get(registry.active_profile)
+
+    dotenv_profile = get_dotenv_context().get(PROFILE_ENV, "").strip()
+    if dotenv_profile:
+        validated = _validate_profile_name(dotenv_profile)
+        return validated, registry.get(validated)
     return None, None
 
 
@@ -94,9 +101,14 @@ def _resolve_store_for_command(
     )
 
 
+def _is_mapping_configured(mapping: Mapping[str, str], var_name: str) -> bool:
+    """Return True when *var_name* is set to a non-empty value in *mapping*."""
+    return bool(mapping.get(var_name, "").strip())
+
+
 def _is_env_configured(var_name: str) -> bool:
     """Return True when *var_name* is set to a non-empty value in the environment."""
-    return bool(os.environ.get(var_name, "").strip())
+    return _is_mapping_configured(os.environ, var_name)
 
 
 def _describe_store_backend(store: CredentialStore | None) -> str:
@@ -255,10 +267,17 @@ def _cmd_status(args: argparse.Namespace) -> None:
     backend_arg: str | None = getattr(args, "backend", None)
     vault_path_arg: str | None = getattr(args, "vault_path", None)
 
+    dotenv_values = get_dotenv_context()
     has_env_oidc = _is_env_configured("IMEDNET_OIDC_TOKEN")
     has_env_api = _is_env_configured("IMEDNET_API_KEY")
     has_env_security = _is_env_configured("IMEDNET_SECURITY_KEY")
-    env_simulation = parse_bool(os.getenv(SIMULATION_MODE_ENV, "false"), strict=False)
+    env_simulation_raw = os.getenv(SIMULATION_MODE_ENV)
+    env_simulation = parse_bool(env_simulation_raw or "false", strict=False)
+
+    has_dotenv_oidc = _is_mapping_configured(dotenv_values, "IMEDNET_OIDC_TOKEN")
+    has_dotenv_api = _is_mapping_configured(dotenv_values, "IMEDNET_API_KEY")
+    has_dotenv_security = _is_mapping_configured(dotenv_values, "IMEDNET_SECURITY_KEY")
+    dotenv_simulation_raw = dotenv_values.get(SIMULATION_MODE_ENV)
 
     keyring_available = KeyringCredentialStore.is_available()
     vault_available = EncryptedFileCredentialStore.is_available()
@@ -323,18 +342,32 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 elif snapshot.api_key and snapshot.security_key:
                     store_auth_mode = "api-key"
 
-    profile_simulation = False
+    profile_simulation: bool | None = None
     profile_auth_mode: str | None = None
     if selected_profile is not None:
-        profile_simulation = bool(selected_profile.simulation_mode)
+        profile_simulation = selected_profile.simulation_mode
         if selected_profile.oidc_token:
             profile_auth_mode = "oidc"
         elif selected_profile.api_key and selected_profile.security_key:
             profile_auth_mode = "api-key"
 
-    effective_simulation = (
-        env_simulation if os.getenv(SIMULATION_MODE_ENV) is not None else profile_simulation
-    )
+    has_shell_credentials = has_env_oidc or (has_env_api and has_env_security)
+    has_store_credentials = store_state == "configured" and store_auth_mode is not None
+    allow_dotenv_fallback = active_profile_name is None
+
+    if env_simulation_raw is not None:
+        effective_simulation = env_simulation
+    elif profile_simulation is not None:
+        effective_simulation = profile_simulation
+    elif (
+        allow_dotenv_fallback
+        and not has_shell_credentials
+        and not has_store_credentials
+        and dotenv_simulation_raw is not None
+    ):
+        effective_simulation = parse_bool(dotenv_simulation_raw, strict=False)
+    else:
+        effective_simulation = False
 
     if effective_simulation:
         active_source = "simulation"
@@ -348,9 +381,15 @@ def _cmd_status(args: argparse.Namespace) -> None:
     elif profile_auth_mode is not None:
         active_source = "profile"
         active_auth_mode = profile_auth_mode
-    elif store_state == "configured" and store_auth_mode is not None:
+    elif has_store_credentials and store_auth_mode is not None:
         active_source = backend_name
         active_auth_mode = store_auth_mode
+    elif allow_dotenv_fallback and has_dotenv_oidc:
+        active_source = "dotenv"
+        active_auth_mode = "oidc"
+    elif allow_dotenv_fallback and has_dotenv_api and has_dotenv_security:
+        active_source = "dotenv"
+        active_auth_mode = "api-key"
     else:
         active_source = "none"
         active_auth_mode = "unconfigured"

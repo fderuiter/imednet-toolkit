@@ -234,3 +234,208 @@ def test_configuration_error_attaches_recovery_hint_and_includes_in_str(
         assert sdk_exc.value.hint is not None
         assert "IMEDNET_OIDC_TOKEN" in str(sdk_exc.value)
         assert "simulation_mode=True" in str(sdk_exc.value)
+
+
+def test_dotenv_fallback_context_scoping_and_no_env_mutation(monkeypatch):
+    """dotenv_fallback_context binds values without mutating os.environ and resets cleanly."""
+    import os
+
+    from imednet.config import dotenv_fallback_context, get_dotenv_context
+
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    assert dict(get_dotenv_context()) == {}
+
+    with dotenv_fallback_context({"IMEDNET_API_KEY": "outer-key"}):  # pragma: allowlist secret
+        assert get_dotenv_context()["IMEDNET_API_KEY"] == "outer-key"  # pragma: allowlist secret
+        assert "IMEDNET_API_KEY" not in os.environ
+        with dotenv_fallback_context({"IMEDNET_API_KEY": "inner-key"}):  # pragma: allowlist secret
+            assert (
+                get_dotenv_context()["IMEDNET_API_KEY"] == "inner-key"  # pragma: allowlist secret
+            )
+        assert get_dotenv_context()["IMEDNET_API_KEY"] == "outer-key"  # pragma: allowlist secret
+        with dotenv_fallback_context(None):
+            assert dict(get_dotenv_context()) == {}
+
+    assert dict(get_dotenv_context()) == {}
+    assert "IMEDNET_API_KEY" not in os.environ
+
+
+def test_load_config_seven_tier_precedence_and_profile_isolation(monkeypatch, tmp_path):
+    """load_config enforces 7-tier precedence and isolates named profiles from ambient .env."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials, MemoryCredentialStore
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.config import (
+        OIDCVerificationConfig,
+        ResultResolutionPolicy,
+        dotenv_fallback_context,
+    )
+    from imednet.errors import ConfigurationError
+    from imednet.profiles import CONFIG_FILE_ENV, PROFILE_ENV, ProfileConfig, upsert_profile
+
+    for key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_STUDY_KEY",
+        "IMEDNET_TIMEOUT",
+        "IMEDNET_STRICT_MODE",
+        "IMEDNET_SIMULATION_MODE",
+        "IMEDNET_RESULT_RESOLUTION_POLICY",
+        "IMEDNET_OIDC_ISSUER",
+        "IMEDNET_OIDC_AUDIENCE",
+        "IMEDNET_OIDC_JWKS_URL",
+        "IMEDNET_OIDC_PUBLIC_KEY",
+        "IMEDNET_OIDC_ALGORITHMS",
+        "IMEDNET_CREDENTIAL_BACKEND",
+        PROFILE_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="UAT_STUDY",
+            timeout=15.0,
+            strict_mode=True,
+            simulation_mode=False,
+            result_resolution_policy="never",
+        ),
+        activate=False,
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="isolated-empty",
+            study_key="ISO_STUDY",
+        ),
+        activate=False,
+        path=cfg_path,
+    )
+
+    # Store credentials in profile-scoped vault for uat and unprofiled default slot
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(
+            api_key="uat-vault-api",  # pragma: allowlist secret
+            security_key="uat-vault-sec",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key).set_credentials(
+        Credentials(
+            api_key="default-vault-api",  # pragma: allowlist secret
+            security_key="default-vault-sec",  # pragma: allowlist secret
+        )
+    )
+
+    prod_dotenv = {
+        "IMEDNET_API_KEY": "prod-dotenv-api",  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY": "prod-dotenv-sec",  # pragma: allowlist secret
+        "IMEDNET_BASE_URL": "https://edc.prod.imednetapi.com",
+        "IMEDNET_STUDY_KEY": "PROD_STUDY",
+        "IMEDNET_TIMEOUT": "99",
+        "IMEDNET_STRICT_MODE": "false",
+        "IMEDNET_SIMULATION_MODE": "true",
+        "IMEDNET_RESULT_RESOLUTION_POLICY": "always",
+        "IMEDNET_OIDC_ISSUER": "https://prod.idp.example",
+        "IMEDNET_OIDC_AUDIENCE": "imednet-prod",
+    }
+
+    with dotenv_fallback_context(prod_dotenv):
+        # Tier 4 (named profile) + Tier 5 (profile vault) beat Tier 6 (.env)
+        uat_cfg = load_config(profile="uat")
+        assert uat_cfg.profile == "uat"
+        assert uat_cfg.api_key == "uat-vault-api"  # pragma: allowlist secret
+        assert uat_cfg.security_key == "uat-vault-sec"  # pragma: allowlist secret
+        assert uat_cfg.base_url == "https://edc.uat.imednetapi.com"
+        assert uat_cfg.default_study_key == "UAT_STUDY"
+        assert uat_cfg.timeout == 15.0
+        assert uat_cfg.strict_mode is True
+        assert uat_cfg.simulation_mode is False
+        assert uat_cfg.result_resolution_policy is ResultResolutionPolicy.NEVER
+        assert uat_cfg.oidc_verification is None
+
+        # Named profile with no credentials/base_url NEVER inherits .env credentials, base_url, or OIDC
+        with pytest.raises(ConfigurationError, match="API key and security key are required"):
+            load_config(profile="isolated-empty")
+        iso_no_creds = load_config(profile="isolated-empty", require_credentials=False)
+        assert iso_no_creds.profile == "isolated-empty"
+        assert iso_no_creds.api_key is None
+        assert iso_no_creds.security_key is None
+        assert iso_no_creds.base_url is None
+        assert iso_no_creds.simulation_mode is False
+        assert iso_no_creds.oidc_verification is None
+
+        # Tier 3 (shell env) beats Tier 4 (profile)
+        monkeypatch.setenv("IMEDNET_TIMEOUT", "60")
+        uat_shell_timeout = load_config(profile="uat")
+        assert uat_shell_timeout.timeout == 60.0
+        monkeypatch.delenv("IMEDNET_TIMEOUT", raising=False)
+
+        # Tier 2 (credential_source) beats Tier 3 (shell env) and Tier 4 (profile)
+        monkeypatch.setenv("IMEDNET_API_KEY", "shell-api")
+        monkeypatch.setenv("IMEDNET_SECURITY_KEY", "shell-sec")
+        source_cfg = load_config(
+            profile="uat",
+            credential_source=MemoryCredentialStore(
+                Credentials(
+                    api_key="source-api",  # pragma: allowlist secret
+                    security_key="source-sec",  # pragma: allowlist secret
+                )
+            ),
+        )
+        assert source_cfg.api_key == "source-api"  # pragma: allowlist secret
+        assert source_cfg.security_key == "source-sec"  # pragma: allowlist secret
+
+        # Tier 1 (explicit args) beats Tier 2 (credential_source)
+        arg_cfg = load_config(
+            api_key="arg-api",  # pragma: allowlist secret
+            security_key="arg-sec",  # pragma: allowlist secret
+            credential_source=MemoryCredentialStore(
+                Credentials(
+                    api_key="source-api",  # pragma: allowlist secret
+                    security_key="source-sec",  # pragma: allowlist secret
+                )
+            ),
+        )
+        assert arg_cfg.api_key == "arg-api"  # pragma: allowlist secret
+        assert arg_cfg.security_key == "arg-sec"  # pragma: allowlist secret
+        monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+        monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+        # Tier 5 (unprofiled persistent CredentialStore) beats Tier 6 (.env)
+        store_cfg = load_config()
+        assert store_cfg.api_key == "default-vault-api"  # pragma: allowlist secret
+        assert store_cfg.security_key == "default-vault-sec"  # pragma: allowlist secret
+        assert store_cfg.simulation_mode is False
+
+        # Tier 6 (.env) applies when no profile, shell env, or persistent store is configured
+        monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+        dotenv_cfg = load_config()
+        assert dotenv_cfg.api_key == "prod-dotenv-api"  # pragma: allowlist secret
+        assert dotenv_cfg.security_key == "prod-dotenv-sec"  # pragma: allowlist secret
+        assert dotenv_cfg.base_url == "https://edc.prod.imednetapi.com"
+        assert dotenv_cfg.default_study_key == "PROD_STUDY"
+        assert dotenv_cfg.timeout == 99.0
+        assert dotenv_cfg.simulation_mode is True
+        assert dotenv_cfg.result_resolution_policy is ResultResolutionPolicy.ALWAYS
+        assert dotenv_cfg.oidc_verification == OIDCVerificationConfig(
+            issuer="https://prod.idp.example",
+            audience="imednet-prod",
+        )
+
+        # Shell OIDC setting takes precedence over .env OIDC without mixing fields
+        monkeypatch.setenv("IMEDNET_OIDC_ISSUER", "https://shell.idp.example")
+        shell_oidc = OIDCVerificationConfig.from_env()
+        assert shell_oidc == OIDCVerificationConfig(issuer="https://shell.idp.example")
+        assert shell_oidc.audience is None

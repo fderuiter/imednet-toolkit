@@ -381,7 +381,8 @@ def _get_env_study_key() -> str | None:
 
 
 def _resolve_fallback_study_key(args: argparse.Namespace) -> str | None:
-    """Resolve fallback study key: _active_study -> IMEDNET_STUDY_KEY -> config.toml -> SessionStateStore."""
+    """Resolve fallback study key: _active_study -> shell IMEDNET_STUDY_KEY -> config.toml -> SessionStateStore -> .env."""
+    from imednet.config import get_dotenv_context
     from imednet.core.context import get_study_context
     from imednet.profiles import PROFILE_ENV as CORE_PROFILE_ENV
     from imednet.profiles import load_config_registry
@@ -406,7 +407,12 @@ def _resolve_fallback_study_key(args: argparse.Namespace) -> str | None:
 
     from .profiles import SessionStateStore
 
-    return SessionStateStore().resolve_study_key(profile_name)
+    session_study = SessionStateStore().resolve_study_key(profile_name)
+    if session_study is not None:
+        return session_study
+
+    dotenv_study = get_dotenv_context().get(STUDY_KEY_ENV, "").strip()
+    return dotenv_study or None
 
 
 def add_study_key_args(

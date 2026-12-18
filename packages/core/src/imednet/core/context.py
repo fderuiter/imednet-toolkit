@@ -422,6 +422,12 @@ def resolve_study_key(
             if isinstance(env_study, str) and env_study.strip():
                 candidate = env_study.strip()
         if candidate is None:
+            from imednet.config import get_dotenv_context
+
+            dotenv_study = get_dotenv_context().get("IMEDNET_STUDY_KEY")
+            if isinstance(dotenv_study, str) and dotenv_study.strip():
+                candidate = dotenv_study.strip()
+        if candidate is None:
             if allow_missing:
                 return None
             raise ConfigurationError(

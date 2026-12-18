@@ -1900,6 +1900,68 @@ def test_get_sdk_handles_dotenv_parse_error_gracefully(
     )
 
 
+def test_cli_parses_args_before_reading_dotenv_and_keeps_os_environ_clean(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """app() parses CLI flags before reading .env and never injects .env secrets into os.environ."""
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(tmp_path / "missing-config.toml"))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "IMEDNET_API_KEY=dotenv_only_key",
+                "IMEDNET_SECURITY_KEY=dotenv_only_sec",
+                "IMEDNET_SIMULATION_MODE=true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    # --help exits during parse_args without reading .env
+    read_calls = 0
+    original_read = cli._read_dotenv_values
+
+    def _counting_read() -> dict[str, str]:
+        nonlocal read_calls
+        read_calls += 1
+        return original_read()
+
+    monkeypatch.setattr(cli, "_read_dotenv_values", _counting_read)
+    help_result = runner.invoke(cli.app, ["--help"])
+    assert help_result.exit_code == 0
+    assert read_calls == 0
+
+    # During command execution, credentials are read from scoped context, not os.environ
+    env_snapshot: dict[str, str | None] = {}
+    original_get_sdk = cli.utils.context.get_sdk
+
+    def _inspecting_get_sdk() -> Any:
+        env_snapshot["api_key"] = os.environ.get("IMEDNET_API_KEY")
+        env_snapshot["security_key"] = os.environ.get("IMEDNET_SECURITY_KEY")
+        env_snapshot["simulation_mode"] = os.environ.get("IMEDNET_SIMULATION_MODE")
+        return original_get_sdk()
+
+    monkeypatch.setattr("imednet.cli.utils.context.get_sdk", _inspecting_get_sdk)
+    cmd_result = runner.invoke(cli.app, ["studies", "list", "--format", "json"])
+    assert cmd_result.exit_code == 0, cmd_result.stderr
+    assert read_calls == 1
+    assert env_snapshot == {
+        "api_key": None,
+        "security_key": None,
+        "simulation_mode": None,
+    }
+    assert "IMEDNET_API_KEY" not in os.environ
+    assert "IMEDNET_SECURITY_KEY" not in os.environ
+    assert "IMEDNET_SIMULATION_MODE" not in os.environ
+
+
 def test_get_sdk_forwards_resolved_config_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """get_sdk resolves load_config once and preserves oidc_token, timeout, strict_mode, and simulation_mode."""
     from unittest.mock import patch
