@@ -692,9 +692,12 @@ def test_mermaid_diagrams_in_chromium(
             )
             diag_page.add_script_tag(content=chromium_a11y_harness.contrast_helper_js)
 
-            # Switch to dark mode dynamically (zero JS re-render) and inspect contrast & titles
+            # Switch to dark mode dynamically and wait for diagrams to remain rendered
             diag_page.evaluate("document.body.setAttribute('data-theme', 'dark')")
             diag_page.wait_for_timeout(50)
+            diag_page.wait_for_function(
+                "() => Array.from(document.querySelectorAll('.mermaid')).every(m => m.querySelector('svg'))"
+            )
 
             dark_audit = diag_page.evaluate(
                 """() => {

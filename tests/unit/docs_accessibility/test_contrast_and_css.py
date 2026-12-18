@@ -248,6 +248,16 @@ def test_high_contrast_and_mermaid_conf_tokens() -> None:
     assert payload["flowchart"]["useMaxWidth"] is False
     assert payload["sequence"]["useMaxWidth"] is False
 
+    assert docs_conf.mermaid_init_config["startOnLoad"] is False
+    assert docs_conf.mermaid_init_config["theme"] == "base"
+    assert docs_conf.mermaid_light_theme == "base"
+    assert docs_conf.mermaid_dark_theme == "base"
+
+    from tests.unit.docs_accessibility._chromium_harness import load_offline_mermaid_esm_js
+
+    esm_bytes = load_offline_mermaid_esm_js(b"globalThis.mermaid = {};")
+    assert esm_bytes.endswith(b"\nexport default globalThis.mermaid;\n")
+
     for key, val in payload["themeVariables"].items():
         assert isinstance(val, str) and val.startswith("#"), (
             f"Mermaid themeVariables[{key!r}] must be a hex color for khroma compatibility, got {val!r}"
