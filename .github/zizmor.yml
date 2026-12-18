@@ -10,4 +10,4 @@ rules:
     # `.venv/bin` path to GITHUB_PATH. Scoped to this exact location so any new
     # GITHUB_ENV/GITHUB_PATH writes elsewhere continue to fail.
     ignore:
-      - action.yml:76:7
+      - action.yml:77:7
