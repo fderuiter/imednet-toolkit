@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 
 from imednet.auth.credentials import Credentials
@@ -123,6 +124,68 @@ def _store_profile_credentials(
     store.set_credentials(creds)
 
 
+def _parse_oidc_algorithms_arg(raw: str) -> tuple[str, ...] | None:
+    parsed = tuple(item.strip() for item in raw.split(",") if item.strip())
+    return parsed or None
+
+
+def _resolve_oidc_add_fields(
+    args: argparse.Namespace,
+    existing: ProfileConfig | None,
+) -> tuple[str | None, str | None, str | None, tuple[str, ...] | None, str | None, float | None]:
+    """Parse OIDC verification CLI flags while preserving existing profile values when omitted."""
+    raw_leeway: float | None = getattr(args, "oidc_leeway", None)
+    if raw_leeway is not None and (
+        isinstance(raw_leeway, bool) or not math.isfinite(raw_leeway) or raw_leeway < 0
+    ):
+        raise ConfigurationError("--oidc-leeway must be a non-negative finite number.")
+
+    raw_issuer: str | None = getattr(args, "oidc_issuer", None)
+    raw_audience: str | None = getattr(args, "oidc_audience", None)
+    raw_jwks_url: str | None = getattr(args, "oidc_jwks_url", None)
+    raw_algorithms: str | None = getattr(args, "oidc_algorithms", None)
+    raw_public_key_env: str | None = getattr(args, "oidc_public_key_env", None)
+
+    oidc_issuer = (
+        raw_issuer.strip() or None
+        if raw_issuer is not None
+        else (existing.oidc_issuer if existing else None)
+    )
+    oidc_audience = (
+        raw_audience.strip() or None
+        if raw_audience is not None
+        else (existing.oidc_audience if existing else None)
+    )
+    oidc_jwks_url = (
+        raw_jwks_url.strip() or None
+        if raw_jwks_url is not None
+        else (existing.oidc_jwks_url if existing else None)
+    )
+    oidc_algorithms = (
+        _parse_oidc_algorithms_arg(raw_algorithms)
+        if raw_algorithms is not None
+        else (existing.oidc_algorithms if existing else None)
+    )
+    oidc_public_key_env = (
+        raw_public_key_env.strip() or None
+        if raw_public_key_env is not None
+        else (existing.oidc_public_key_env if existing else None)
+    )
+    oidc_leeway = (
+        float(raw_leeway)
+        if raw_leeway is not None
+        else (existing.oidc_leeway if existing else None)
+    )
+    return (
+        oidc_issuer,
+        oidc_audience,
+        oidc_jwks_url,
+        oidc_algorithms,
+        oidc_public_key_env,
+        oidc_leeway,
+    )
+
+
 def _handle_add(args: argparse.Namespace) -> None:
     """Add or update a named profile in config.toml."""
     name = str(args.name).strip()
@@ -158,6 +221,14 @@ def _handle_add(args: argparse.Namespace) -> None:
         try:
             registry = load_config_registry()
             existing = registry.get(name)
+            (
+                oidc_issuer,
+                oidc_audience,
+                oidc_jwks_url,
+                oidc_algorithms,
+                oidc_public_key_env,
+                oidc_leeway,
+            ) = _resolve_oidc_add_fields(args, existing)
             profile = ProfileConfig(
                 name=name,
                 base_url=(
@@ -194,11 +265,12 @@ def _handle_add(args: argparse.Namespace) -> None:
                 api_key_env=existing.api_key_env if existing else None,
                 security_key_env=existing.security_key_env if existing else None,
                 oidc_token_env=existing.oidc_token_env if existing else None,
-                oidc_issuer=existing.oidc_issuer if existing else None,
-                oidc_audience=existing.oidc_audience if existing else None,
-                oidc_jwks_url=existing.oidc_jwks_url if existing else None,
-                oidc_algorithms=existing.oidc_algorithms if existing else None,
-                oidc_public_key_env=existing.oidc_public_key_env if existing else None,
+                oidc_issuer=oidc_issuer,
+                oidc_audience=oidc_audience,
+                oidc_jwks_url=oidc_jwks_url,
+                oidc_algorithms=oidc_algorithms,
+                oidc_public_key_env=oidc_public_key_env,
+                oidc_leeway=oidc_leeway,
             )
             _store_profile_credentials(
                 name,
@@ -268,6 +340,43 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     )
     add_parser.add_argument(
         "--oidc-token", dest="oidc_token", default=None, help="OIDC bearer token."
+    )
+    add_parser.add_argument(
+        "--oidc-issuer",
+        dest="oidc_issuer",
+        default=None,
+        help="Expected OIDC JWT issuer (iss) claim.",
+    )
+    add_parser.add_argument(
+        "--oidc-audience",
+        dest="oidc_audience",
+        default=None,
+        help="Expected OIDC JWT audience (aud) claim.",
+    )
+    add_parser.add_argument(
+        "--oidc-jwks-url",
+        dest="oidc_jwks_url",
+        default=None,
+        help="HTTPS JWKS URL for OIDC token verification.",
+    )
+    add_parser.add_argument(
+        "--oidc-algorithms",
+        dest="oidc_algorithms",
+        default=None,
+        help="Comma-separated allowed OIDC JWS signing algorithms (e.g. RS256,ES256).",
+    )
+    add_parser.add_argument(
+        "--oidc-public-key-env",
+        dest="oidc_public_key_env",
+        default=None,
+        help="Environment variable name holding the OIDC verification public key.",
+    )
+    add_parser.add_argument(
+        "--oidc-leeway",
+        dest="oidc_leeway",
+        type=float,
+        default=None,
+        help="Clock skew leeway in seconds for OIDC token verification (non-negative).",
     )
     add_parser.add_argument(
         "--study-key", dest="study_key", default=None, help="Default study key for this profile."

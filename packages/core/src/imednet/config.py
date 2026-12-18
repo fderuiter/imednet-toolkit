@@ -375,6 +375,34 @@ def _resolve_persistent_store(profile: str | None = None) -> CredentialSource | 
     return resolve_credential_store(profile=profile)
 
 
+def _resolve_profile_oidc_verification(profile: ProfileConfig) -> OIDCVerificationConfig | None:
+    """Build ``OIDCVerificationConfig`` strictly from *profile* without ambient env fallback."""
+    issuer = _normalize_optional_str(profile.oidc_issuer)
+    audience = _normalize_optional_str(profile.oidc_audience)
+    jwks_url = _normalize_optional_str(profile.oidc_jwks_url)
+    algorithms = _normalize_algorithms(profile.oidc_algorithms)
+    leeway = profile.oidc_leeway
+
+    public_key: str | None = None
+    if profile.oidc_public_key_env:
+        raw_public_key = os.getenv(profile.oidc_public_key_env)
+        public_key = (
+            raw_public_key if isinstance(raw_public_key, str) and raw_public_key.strip() else None
+        )
+
+    if all(value is None for value in (issuer, audience, jwks_url, public_key, algorithms, leeway)):
+        return None
+
+    return OIDCVerificationConfig(
+        issuer=issuer,
+        audience=audience,
+        jwks_url=jwks_url,
+        public_key=public_key,
+        algorithms=algorithms,
+        leeway=leeway if leeway is not None else 0.0,
+    )
+
+
 def load_config(
     api_key: str | None = None,
     security_key: str | None = None,
@@ -413,8 +441,10 @@ def load_config(
         simulation_mode: Toggle offline simulation mode. Defaults to IMEDNET_SIMULATION_MODE environment variable or False.
         result_resolution_policy: Policy governing automatic terminal ``resultUrl`` verification.
             Defaults to IMEDNET_RESULT_RESOLUTION_POLICY environment variable or ``if_result_url``.
-        oidc_verification: Optional immutable OIDC token verification configuration. Defaults to
-            values parsed from ``IMEDNET_OIDC_*`` environment variables.
+        oidc_verification: Optional immutable OIDC token verification configuration. When omitted,
+            named profiles resolve OIDC verification strictly from the selected profile (and its
+            ``oidc_public_key_env`` variable) without falling back to ambient ``IMEDNET_OIDC_*``
+            environment variables; unprofiled loads fall back to ``OIDCVerificationConfig.from_env()``.
         profile: Optional named profile from ``config.toml`` (overrides ``IMEDNET_PROFILE`` and ``active_profile``).
         default_study_key: Optional default study key (overrides ``IMEDNET_STUDY_KEY`` and profile ``study_key``).
         config_file: Optional explicit path to ``config.toml``.
@@ -544,9 +574,12 @@ def load_config(
         has_transport=has_transport,
     )
 
-    resolved_oidc_verification = (
-        oidc_verification if oidc_verification is not None else OIDCVerificationConfig.from_env()
-    )
+    if oidc_verification is not None:
+        resolved_oidc_verification: OIDCVerificationConfig | None = oidc_verification
+    elif selected_profile is not None:
+        resolved_oidc_verification = _resolve_profile_oidc_verification(selected_profile)
+    else:
+        resolved_oidc_verification = OIDCVerificationConfig.from_env()
 
     return Config(
         api_key=api_key,

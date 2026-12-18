@@ -503,3 +503,265 @@ def test_profile_oidc_public_key_dynamic_cli_redaction(
         assert "********" in redacted_file
     finally:
         set_active_profile_secrets()
+
+
+def test_load_config_named_profile_oidc_isolation_and_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_config isolates named-profile OIDC verification from ambient IMEDNET_OIDC_* env vars."""
+    from imednet.profiles import CONFIG_FILE_ENV, PROFILE_ENV, ProfileConfig, upsert_profile
+
+    for key in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_OIDC_ISSUER",
+        "IMEDNET_OIDC_AUDIENCE",
+        "IMEDNET_OIDC_JWKS_URL",
+        "IMEDNET_OIDC_ALGORITHMS",
+        "IMEDNET_OIDC_PUBLIC_KEY",
+        "PROD_OIDC_PUBKEY",
+        PROFILE_ENV,
+        CONFIG_FILE_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Ambient staging OIDC variables that must NOT leak into named profiles
+    monkeypatch.setenv("IMEDNET_OIDC_ISSUER", "https://staging.idp.example")
+    monkeypatch.setenv("IMEDNET_OIDC_AUDIENCE", "staging-aud")
+    monkeypatch.setenv("IMEDNET_OIDC_JWKS_URL", "https://staging.idp.example/jwks.json")
+    monkeypatch.setenv("IMEDNET_OIDC_ALGORITHMS", "RS256")
+    monkeypatch.setenv(
+        "IMEDNET_OIDC_PUBLIC_KEY",
+        "ambient-staging-key",  # pragma: allowlist secret
+    )
+
+    prod_key = "prod-profile-hmac-key"  # pragma: allowlist secret
+    monkeypatch.setenv("PROD_OIDC_PUBKEY", prod_key)
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            oidc_issuer="https://prod.idp.example",
+            oidc_audience="prod-aud",
+            oidc_jwks_url="https://prod.idp.example/jwks.json",
+            oidc_algorithms=("HS256", "HS384"),
+            oidc_public_key_env="PROD_OIDC_PUBKEY",
+            oidc_leeway=25.5,
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="minimal",
+            base_url="https://edc.minimal.imednetapi.com",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="partial",
+            base_url="https://edc.partial.imednetapi.com",
+            oidc_issuer="https://partial.idp.example",
+        ),
+        path=cfg_path,
+    )
+
+    # 1. Named profile builds OIDCVerificationConfig strictly from profile fields + oidc_public_key_env
+    prod_cfg = load_config(
+        profile="prod",
+        oidc_token="prod-token",  # noqa: S106
+        config_file=cfg_path,
+    )
+    assert prod_cfg.oidc_verification == OIDCVerificationConfig(
+        issuer="https://prod.idp.example",
+        audience="prod-aud",
+        jwks_url="https://prod.idp.example/jwks.json",
+        public_key=prod_key,
+        algorithms=("HS256", "HS384"),
+        leeway=25.5,
+    )
+
+    # 2. Named profile with NO OIDC fields resolves to None (does not inherit ambient env)
+    minimal_cfg = load_config(
+        profile="minimal",
+        oidc_token="minimal-token",  # noqa: S106
+        config_file=cfg_path,
+    )
+    assert minimal_cfg.oidc_verification is None
+
+    # 3. Partial named profile does not mix ambient audience/public_key/algorithms
+    partial_cfg = load_config(
+        profile="partial",
+        oidc_token="partial-token",  # noqa: S106
+        config_file=cfg_path,
+    )
+    assert partial_cfg.oidc_verification == OIDCVerificationConfig(
+        issuer="https://partial.idp.example",
+        audience=None,
+        jwks_url=None,
+        public_key=None,
+        algorithms=None,
+        leeway=0.0,
+    )
+
+    # 4. Explicit oidc_verification takes highest precedence over named profile and ambient env
+    explicit_verification = OIDCVerificationConfig(
+        issuer="https://explicit.idp.example",
+        audience="explicit-aud",
+        algorithms=("ES256",),
+        leeway=5.0,
+    )
+    explicit_cfg = load_config(
+        profile="prod",
+        oidc_token="prod-token",  # noqa: S106
+        oidc_verification=explicit_verification,
+        config_file=cfg_path,
+    )
+    assert explicit_cfg.oidc_verification == explicit_verification
+
+    # 5. Unprofiled load retains OIDCVerificationConfig.from_env() fallback
+    unprofiled_cfg = load_config(
+        oidc_token="ambient-token",  # noqa: S106
+        config_file=cfg_path,
+    )
+    assert unprofiled_cfg.profile is None
+    assert unprofiled_cfg.oidc_verification == OIDCVerificationConfig(
+        issuer="https://staging.idp.example",
+        audience="staging-aud",
+        jwks_url="https://staging.idp.example/jwks.json",
+        public_key="ambient-staging-key",  # pragma: allowlist secret
+        algorithms=("RS256",),
+        leeway=0.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_sdk_async_sdk_and_clients_propagate_oidc_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ImednetSDK, AsyncImednetSDK, BaseClient, Client, and AsyncClient propagate oidc_verification."""
+    from imednet.core.async_client import AsyncClient
+    from imednet.core.client import Client
+
+    now = int(time.time())
+    ambient_secret = "ambient-global-secret"  # pragma: allowlist secret
+    custom_secret = "custom-constructor-secret"  # pragma: allowlist secret
+    override_secret = "override-constructor-secret"  # pragma: allowlist secret
+
+    monkeypatch.setenv("IMEDNET_OIDC_ISSUER", "https://ambient.idp.example")
+    monkeypatch.setenv("IMEDNET_OIDC_AUDIENCE", "ambient-aud")
+    monkeypatch.setenv("IMEDNET_OIDC_PUBLIC_KEY", ambient_secret)
+    monkeypatch.setenv("IMEDNET_OIDC_ALGORITHMS", "HS256")
+
+    custom_token = _make_hs256_jwt(
+        {
+            "sub": "custom-sub",
+            "iss": "https://custom.idp.example",
+            "aud": "custom-aud",
+            "exp": now + 600,
+        },
+        custom_secret,
+    )
+    override_token = _make_hs256_jwt(
+        {
+            "sub": "override-sub",
+            "iss": "https://override.idp.example",
+            "aud": "override-aud",
+            "exp": now + 600,
+        },
+        override_secret,
+    )
+
+    custom_verification = OIDCVerificationConfig(
+        issuer="https://custom.idp.example",
+        audience="custom-aud",
+        public_key=custom_secret,
+        algorithms=("HS256",),
+        leeway=12.0,
+    )
+    override_verification = OIDCVerificationConfig(
+        issuer="https://override.idp.example",
+        audience="override-aud",
+        public_key=override_secret,
+        algorithms=("HS256",),
+        leeway=20.0,
+    )
+    base_cfg = Config(
+        base_url="https://edc.example",
+        oidc_token=override_token,
+        oidc_verification=custom_verification,
+    )
+
+    # 1. ImednetSDK direct and config-override paths
+    with ImednetSDK(
+        base_url="https://edc.example",
+        oidc_token=custom_token,
+        oidc_verification=custom_verification,
+    ) as sdk:
+        assert sdk.config.oidc_verification == custom_verification
+        assert isinstance(sdk.auth, OIDCAuth)
+        assert sdk.auth.get_user_id() == "custom-sub"
+        assert sdk.auth.leeway == 12.0
+
+    with ImednetSDK(config=base_cfg, oidc_verification=override_verification) as sdk_override:
+        assert sdk_override.config.oidc_verification == override_verification
+        assert isinstance(sdk_override.auth, OIDCAuth)
+        assert sdk_override.auth.get_user_id() == "override-sub"
+        assert sdk_override.auth.leeway == 20.0
+
+    # 2. AsyncImednetSDK direct and config-override paths
+    async with AsyncImednetSDK(
+        base_url="https://edc.example",
+        oidc_token=custom_token,
+        oidc_verification=custom_verification,
+    ) as async_sdk:
+        assert async_sdk.config.oidc_verification == custom_verification
+        assert isinstance(async_sdk.auth, OIDCAuth)
+        assert async_sdk.auth.get_user_id() == "custom-sub"
+
+    async with AsyncImednetSDK(
+        config=base_cfg, oidc_verification=override_verification
+    ) as async_override:
+        assert async_override.config.oidc_verification == override_verification
+        assert isinstance(async_override.auth, OIDCAuth)
+        assert async_override.auth.get_user_id() == "override-sub"
+
+    # 3. BaseClient, Client, and AsyncClient direct and config-override paths
+    base_client = _DummyBaseClient(
+        base_url="https://edc.example",
+        oidc_token=custom_token,
+        oidc_verification=custom_verification,
+    )
+    try:
+        assert base_client.config.oidc_verification == custom_verification
+        assert isinstance(base_client.auth, OIDCAuth)
+        assert base_client.auth.get_user_id() == "custom-sub"
+    finally:
+        base_client._client.close()
+
+    base_override = _DummyBaseClient(config=base_cfg, oidc_verification=override_verification)
+    try:
+        assert base_override.config.oidc_verification == override_verification
+        assert isinstance(base_override.auth, OIDCAuth)
+        assert base_override.auth.get_user_id() == "override-sub"
+    finally:
+        base_override._client.close()
+
+    with Client(
+        base_url="https://edc.example",
+        oidc_token=custom_token,
+        oidc_verification=custom_verification,
+    ) as sync_client:
+        assert sync_client.config.oidc_verification == custom_verification
+
+    async with AsyncClient(
+        base_url="https://edc.example",
+        oidc_token=custom_token,
+        oidc_verification=custom_verification,
+    ) as async_client:
+        assert async_client.config.oidc_verification == custom_verification

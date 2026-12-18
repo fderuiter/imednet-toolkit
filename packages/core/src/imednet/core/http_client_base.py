@@ -17,7 +17,7 @@ import httpx
 
 from imednet.auth.credentials import CredentialSource
 from imednet.auth.strategy import AuthStrategy
-from imednet.config import Config
+from imednet.config import Config, OIDCVerificationConfig
 from imednet.constants import (
     CONTENT_TYPE_JSON,
     HEADER_ACCEPT,
@@ -208,6 +208,7 @@ class HTTPClientBase(BaseClient, ABC, Generic[ClientT, ExecutorT]):
         *,
         config: Config | None = None,
         oidc_token: str | None = None,
+        oidc_verification: OIDCVerificationConfig | None = None,
         strict_mode: bool | None = None,
         credential_source: CredentialSource | None = None,
     ) -> None:
@@ -224,6 +225,7 @@ class HTTPClientBase(BaseClient, ABC, Generic[ClientT, ExecutorT]):
             simulation_mode=simulation_mode,
             config=config,
             oidc_token=oidc_token,
+            oidc_verification=oidc_verification,
             strict_mode=strict_mode,
             credential_source=credential_source,
         )

@@ -176,7 +176,11 @@ In addition to core SDK settings (``base_url``, ``study_key``, ``timeout``,
 ``oidc``, or ``sim``), ``env_file``, custom ``api_key_env`` /
 ``security_key_env`` / ``oidc_token_env`` / ``oidc_public_key_env`` variable
 names, and OIDC verification fields (``oidc_issuer``, ``oidc_audience``,
-``oidc_jwks_url``, and ``oidc_algorithms``). Legacy plaintext ``api_key``,
+``oidc_jwks_url``, ``oidc_algorithms``, and ``oidc_leeway``). When a named
+profile is selected, ``load_config()`` resolves OIDC verification strictly from
+that profile (and its declared ``oidc_public_key_env`` variable) without
+inheriting ambient ``IMEDNET_OIDC_*`` environment variables; unprofiled loads
+retain ``OIDCVerificationConfig.from_env()`` fallback. Legacy plaintext ``api_key``,
 ``security_key``, and ``oidc_token`` fields are read-only and deprecated; store
 per-profile credentials in the OS keyring or encrypted local vault with
 ``imednet auth login --profile <name>``.

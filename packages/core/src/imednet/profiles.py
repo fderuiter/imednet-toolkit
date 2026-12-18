@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import stat
@@ -107,6 +108,7 @@ class ProfileConfig:
     oidc_jwks_url: str | None = None
     oidc_algorithms: tuple[str, ...] | None = None
     oidc_public_key_env: str | None = None
+    oidc_leeway: float | None = None
 
     def __repr__(self) -> str:
         """Return a safe representation with all credential fields masked."""
@@ -127,7 +129,8 @@ class ProfileConfig:
             f"oidc_issuer={self.oidc_issuer!r}, oidc_audience={self.oidc_audience!r}, "
             f"oidc_jwks_url={self.oidc_jwks_url!r}, "
             f"oidc_algorithms={self.oidc_algorithms!r}, "
-            f"oidc_public_key_env={self.oidc_public_key_env!r})"
+            f"oidc_public_key_env={self.oidc_public_key_env!r}, "
+            f"oidc_leeway={self.oidc_leeway!r})"
         )
 
     def to_redacted_dict(self, *, active: bool = False) -> dict[str, Any]:
@@ -160,6 +163,7 @@ class ProfileConfig:
                 list(self.oidc_algorithms) if self.oidc_algorithms is not None else None,
             ),
             ("oidc_public_key_env", self.oidc_public_key_env),
+            ("oidc_leeway", self.oidc_leeway),
         )
         for key, value in optional_meta:
             if value is not None:
@@ -246,6 +250,7 @@ def _clean_optional_float(
     key: str,
     *,
     context: str,
+    allow_zero: bool = False,
 ) -> float | None:
     raw = mapping.get(key)
     if raw is None:
@@ -253,7 +258,12 @@ def _clean_optional_float(
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ConfigurationError(f"{context} field {key!r} must be a number")
     val = float(raw)
-    if val <= 0:
+    if not math.isfinite(val):
+        raise ConfigurationError(f"{context} field {key!r} must be a finite number")
+    if allow_zero:
+        if val < 0:
+            raise ConfigurationError(f"{context} field {key!r} must be non-negative")
+    elif val <= 0:
         raise ConfigurationError(f"{context} field {key!r} must be positive")
     return val
 
@@ -343,6 +353,7 @@ def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
         oidc_jwks_url=_clean_optional_str(entry, "oidc_jwks_url", context=ctx),
         oidc_algorithms=_clean_optional_str_tuple(entry, "oidc_algorithms", context=ctx),
         oidc_public_key_env=_clean_optional_str(entry, "oidc_public_key_env", context=ctx),
+        oidc_leeway=_clean_optional_float(entry, "oidc_leeway", context=ctx, allow_zero=True),
     )
 
 
@@ -433,6 +444,7 @@ def _serialize_registry_toml(registry: ConfigRegistry) -> str:
             ("oidc_jwks_url", profile.oidc_jwks_url),
             ("oidc_algorithms", profile.oidc_algorithms),
             ("oidc_public_key_env", profile.oidc_public_key_env),
+            ("oidc_leeway", profile.oidc_leeway),
         )
         for field_name, field_val in fields:
             if field_val is not None:
@@ -493,7 +505,13 @@ def upsert_profile(
     cleaned_name = _validate_profile_name(profile.name)
     if profile.study_key is not None:
         _validate_study_key(profile.study_key, name="study_key")
-    normalized = replace(profile, name=cleaned_name)
+    validated_leeway = _clean_optional_float(
+        {"oidc_leeway": profile.oidc_leeway},
+        "oidc_leeway",
+        context=f"Profile {cleaned_name!r}",
+        allow_zero=True,
+    )
+    normalized = replace(profile, name=cleaned_name, oidc_leeway=validated_leeway)
     registry = load_config_registry(path)
     registry.profiles[cleaned_name] = normalized
     if activate:
