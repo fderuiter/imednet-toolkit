@@ -725,3 +725,277 @@ result_resolution_policy = "always"
     assert "cfg-secret-api-111" not in redacted
     assert "cfg-secret-sec-222" not in redacted
     assert redacted.count("********") >= 2
+
+
+def test_resolve_profile_config_falls_back_to_v2_vault_with_strict_profile_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_profile_config resolves profile-scoped v2 vault creds without leaking default/other profiles."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "multi_profile_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    for var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Populate default slot, uat slot (API key), prod slot (OIDC), and nothing for staging
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key).set_credentials(
+        Credentials(
+            api_key="vault-default-api",  # pragma: allowlist secret
+            security_key="vault-default-sec",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(
+            api_key="vault-uat-api-secret",  # pragma: allowlist secret
+            security_key="vault-uat-sec-secret",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        Credentials(oidc_token="vault-prod-oidc-secret")  # pragma: allowlist secret
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="STUDY-UAT-VAULT",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            auth_mode="oidc",
+            study_key="STUDY-PROD-VAULT",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="staging",
+            base_url="https://edc.staging.imednetapi.com",
+            study_key="STUDY-STAGING",
+        ),
+        path=cfg_path,
+    )
+
+    registry = load_profile_registry()
+    uat_spec = registry.get("uat")
+    prod_spec = registry.get("prod")
+    staging_spec = registry.get("staging")
+    assert uat_spec is not None and prod_spec is not None and staging_spec is not None
+
+    # 1. Named profile 'uat' resolves its own v2 vault slot and preserves metadata
+    uat_cfg = resolve_profile_config(uat_spec)
+    assert uat_cfg.api_key == "vault-uat-api-secret"  # pragma: allowlist secret
+    assert uat_cfg.security_key == "vault-uat-sec-secret"  # pragma: allowlist secret
+    assert uat_cfg.oidc_token is None
+    assert uat_cfg.profile == "uat"
+    assert uat_cfg.default_study_key == "STUDY-UAT-VAULT"
+
+    # Vault secrets loaded into active profile are redacted from CLI error output
+    redacted = redact_cli_secrets("Vault leak vault-uat-api-secret and vault-uat-sec-secret")
+    assert "vault-uat-api-secret" not in redacted
+    assert "vault-uat-sec-secret" not in redacted
+    assert redacted.count("********") >= 2
+
+    # 2. Named profile 'prod' resolves its own OIDC slot
+    prod_cfg = resolve_profile_config(prod_spec)
+    assert prod_cfg.oidc_token == "vault-prod-oidc-secret"  # noqa: S105
+    assert prod_cfg.api_key is None
+    assert prod_cfg.security_key is None
+    assert prod_cfg.profile == "prod"
+    assert prod_cfg.default_study_key == "STUDY-PROD-VAULT"
+
+    # 3. Named profile 'staging' with no stored credentials raises instead of leaking default/prod/uat
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        resolve_profile_config(staging_spec)
+
+    # 4. Synthetic unscoped 'default' profile without config.toml resolves the unscoped default slot
+    default_cfg = resolve_profile_config(
+        ProfileSpec(name="default", base_url="https://api.imednet.com", default_study="DEF-STUDY")
+    )
+    assert default_cfg.api_key == "vault-default-api"  # pragma: allowlist secret
+    assert default_cfg.security_key == "vault-default-sec"  # pragma: allowlist secret
+    assert default_cfg.profile == "default"
+    assert default_cfg.default_study_key == "DEF-STUDY"
+
+    # 5. Explicit [profiles.default] in config.toml is strictly isolated from the unscoped default slot
+    upsert_profile(ProfileConfig(name="default", base_url="https://api.imednet.com"), path=cfg_path)
+    named_default_spec = load_profile_registry().get("default")
+    assert named_default_spec is not None
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        resolve_profile_config(named_default_spec)
+
+
+def test_resolve_profile_config_falls_back_to_profile_scoped_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_profile_config resolves profile-scoped OS keyring credentials and isolates profiles."""
+    from imednet.auth.stores import KeyringCredentialStore
+
+    class _InMemoryKeyring:
+        def __init__(self) -> None:
+            self._data: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service: str, account: str) -> str | None:
+            return self._data.get((service, account))
+
+        def set_password(self, service: str, account: str, value: str) -> None:
+            self._data[(service, account)] = value
+
+        def delete_password(self, service: str, account: str) -> None:
+            self._data.pop((service, account), None)
+
+    backend = _InMemoryKeyring()
+    KeyringCredentialStore(backend=backend).set_credentials(
+        Credentials(
+            api_key="kr-default-api",  # pragma: allowlist secret
+            security_key="kr-default-sec",  # pragma: allowlist secret
+        )
+    )
+    KeyringCredentialStore(profile="uat", backend=backend).set_credentials(
+        Credentials(
+            api_key="kr-uat-api-secret",  # pragma: allowlist secret
+            security_key="kr-uat-sec-secret",  # pragma: allowlist secret
+        )
+    )
+
+    for var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        "imednet.config._resolve_persistent_store",
+        lambda profile=None: KeyringCredentialStore(profile=profile, backend=backend),
+    )
+
+    uat_spec = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        default_study="KR-STUDY",
+    )
+    cfg = resolve_profile_config(uat_spec)
+    assert cfg.api_key == "kr-uat-api-secret"  # pragma: allowlist secret
+    assert cfg.security_key == "kr-uat-sec-secret"  # pragma: allowlist secret
+    assert cfg.profile == "uat"
+    assert cfg.default_study_key == "KR-STUDY"
+
+    # Unconfigured named profile 'staging' never leaks the default keyring account
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        resolve_profile_config(ProfileSpec(name="staging", base_url="https://staging.imednet.com"))
+
+
+def test_resolve_profile_config_never_mixes_partial_credentials_across_tiers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial api_key/security_key from any higher tier never combines with lower tiers or vault."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    vault_path = tmp_path / "partial_tier_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(
+            api_key="vault-uat-api",  # pragma: allowlist secret
+            security_key="vault-uat-sec",  # pragma: allowlist secret
+        )
+    )
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    for var in ("IMEDNET_API_KEY", "IMEDNET_SECURITY_KEY", "IMEDNET_OIDC_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    uat_profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        auth_mode=AUTH_MODE_API_KEY,
+        default_study="UAT-STUDY",
+    )
+
+    # 1. Partial credential_source (api_key only) never mixes with vault security_key
+    partial_source = MemoryCredentialStore(
+        Credentials(api_key="source-only-api")  # pragma: allowlist secret
+    )
+    with pytest.raises(ConfigurationError, match="Security key is required"):
+        resolve_profile_config(uat_profile, credential_source=partial_source)
+
+    # 2. Partial env_file (api_key only) never mixes with os.environ or vault security_key
+    partial_env = tmp_path / "partial.env"
+    partial_env.write_text(
+        "IMEDNET_API_KEY=envfile-only-api\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "env-sec-must-not-mix")
+    envfile_profile = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        auth_mode=AUTH_MODE_API_KEY,
+        env_file=str(partial_env),
+    )
+    with pytest.raises(ConfigurationError, match="Security key is required"):
+        resolve_profile_config(envfile_profile)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    # 3. Partial os.environ (api_key only) never mixes with vault security_key
+    monkeypatch.setenv("IMEDNET_API_KEY", "env-only-api")
+    with pytest.raises(ConfigurationError, match="Security key is required"):
+        resolve_profile_config(uat_profile)
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+
+    # 4. Partial config.toml (api_key only) never mixes with vault security_key
+    cfg_path = tmp_path / "partial_config.toml"
+    cfg_path.write_text(
+        '[profiles.uat]\nbase_url = "https://uat.imednetapi.com"\n'
+        'api_key = "toml-only-api"\n',  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        toml_spec = load_profile_registry().get("uat")
+    assert toml_spec is not None
+    with (
+        pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"),
+        pytest.raises(ConfigurationError, match="Security key is required"),
+    ):
+        resolve_profile_config(toml_spec)
+
+
+def test_resolve_profile_config_populates_profile_and_default_study_in_live_and_sim_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both live and simulation branches populate Config.profile and Config.default_study_key."""
+    monkeypatch.setenv("IMEDNET_API_KEY", "live-api-key")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "live-sec-key")
+
+    spec = ProfileSpec(
+        name="uat",
+        base_url="https://uat.imednetapi.com",
+        default_study="STUDY-META-01",
+    )
+
+    live_cfg = resolve_profile_config(spec, simulation_override=False)
+    assert live_cfg.simulation_mode is False
+    assert live_cfg.profile == "uat"
+    assert live_cfg.default_study_key == "STUDY-META-01"
+
+    sim_cfg = resolve_profile_config(spec, simulation_override=True)
+    assert sim_cfg.simulation_mode is True
+    assert sim_cfg.profile == "uat"
+    assert sim_cfg.default_study_key == "STUDY-META-01"

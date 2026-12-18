@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
-from imednet.auth.credentials import Credentials, CredentialSource
+from imednet.auth.credentials import CredentialSource
 from imednet.config import Config, OIDCVerificationConfig, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.validation import ConfigurationError
@@ -615,6 +615,136 @@ def _resolve_oidc_verification(
     return None
 
 
+def _clean_credential_value(value: str | None) -> str | None:
+    """Return a stripped non-empty credential string, or ``None``."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _filter_credentials_for_auth_mode(
+    api_key: str | None,
+    security_key: str | None,
+    oidc_token: str | None,
+    *,
+    auth_mode: AuthMode | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Normalize credential strings and drop fields incompatible with *auth_mode*."""
+    clean_api = _clean_credential_value(api_key)
+    clean_sec = _clean_credential_value(security_key)
+    clean_oidc = _clean_credential_value(oidc_token)
+    if auth_mode == AUTH_MODE_OIDC:
+        return None, None, clean_oidc
+    if auth_mode == AUTH_MODE_API_KEY:
+        return clean_api, clean_sec, None
+    return clean_api, clean_sec, clean_oidc
+
+
+def _lookup_mapping_credentials(
+    mapping: Mapping[str, str],
+    *,
+    api_key_var: str,
+    security_key_var: str,
+    oidc_var: str,
+    auth_mode: AuthMode | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Read credentials from a single env-like mapping without cross-tier mixing."""
+    return _filter_credentials_for_auth_mode(
+        mapping.get(api_key_var),
+        mapping.get(security_key_var),
+        mapping.get(oidc_var),
+        auth_mode=auth_mode,
+    )
+
+
+def _resolve_persistent_store_profile(
+    profile: ProfileSpec,
+    *,
+    config_profile: ProfileConfig | None,
+) -> str | None:
+    """Return the CredentialStore profile scope for *profile*.
+
+    Named profiles always scope strictly to ``profile.name`` (never falling back
+    to the unscoped ``default`` slot). Only the synthetic unscoped ``default``
+    profile without a ``config.toml`` entry maps to ``None``.
+    """
+    if (
+        profile.name == DEFAULT_PROFILE_NAME
+        and config_profile is None
+        and profile.config_source_path is None
+    ):
+        return None
+    return profile.name
+
+
+def _resolve_profile_credentials(
+    profile: ProfileSpec,
+    *,
+    credential_source: CredentialSource | None,
+    env_file_values: Mapping[str, str],
+    fallback_dotenv: Mapping[str, str],
+    config_profile: ProfileConfig | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve profile credentials strictly one tier at a time without partial-key mixing."""
+    from imednet.config import _read_credential_source, _resolve_persistent_store
+
+    api_key_var = profile.api_key_env or "IMEDNET_API_KEY"
+    security_key_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
+    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
+
+    # Tier 1: explicit caller-owned CredentialSource
+    if credential_source is not None:
+        snapshot = _read_credential_source(credential_source)
+        tier_creds = _filter_credentials_for_auth_mode(
+            snapshot.api_key,
+            snapshot.security_key,
+            snapshot.oidc_token,
+            auth_mode=profile.auth_mode,
+        )
+        if any(tier_creds):
+            return tier_creds
+
+    # Tier 2: profile env_file -> os.environ -> CWD .env (strictly isolated per source)
+    env_tiers: tuple[Mapping[str, str], ...] = (
+        (env_file_values, os.environ) if profile.env_file else (os.environ, fallback_dotenv)
+    )
+    for mapping in env_tiers:
+        tier_creds = _lookup_mapping_credentials(
+            mapping,
+            api_key_var=api_key_var,
+            security_key_var=security_key_var,
+            oidc_var=oidc_var,
+            auth_mode=profile.auth_mode,
+        )
+        if any(tier_creds):
+            return tier_creds
+
+    # Tier 3: legacy plaintext credentials in config.toml profile table
+    if config_profile is not None:
+        tier_creds = _filter_credentials_for_auth_mode(
+            config_profile.api_key,
+            config_profile.security_key,
+            config_profile.oidc_token,
+            auth_mode=profile.auth_mode,
+        )
+        if any(tier_creds):
+            return tier_creds
+
+    # Tier 4: persistent profile-scoped CredentialStore (OS keyring or v2 encrypted vault)
+    store_profile = _resolve_persistent_store_profile(profile, config_profile=config_profile)
+    persistent_store = _resolve_persistent_store(profile=store_profile)
+    if persistent_store is not None:
+        stored = _read_credential_source(persistent_store)
+        return _filter_credentials_for_auth_mode(
+            stored.api_key,
+            stored.security_key,
+            stored.oidc_token,
+            auth_mode=profile.auth_mode,
+        )
+    return None, None, None
+
+
 def resolve_profile_config(
     profile: ProfileSpec,
     *,
@@ -644,7 +774,7 @@ def resolve_profile_config(
             result_resolution_policy=(
                 config_profile.result_resolution_policy if config_profile is not None else None
             ),
-            profile=profile.name if config_profile is not None else None,
+            profile=profile.name,
             default_study_key=profile.default_study,
             credential_source=credential_source,
         )
@@ -670,42 +800,12 @@ def resolve_profile_config(
     else:
         fallback_dotenv = _read_dotenv_file(None)
 
-    snapshot = Credentials()
-    if credential_source is not None:
-        raw_snap = credential_source.get_credentials()
-        if raw_snap is not None:
-            snapshot = raw_snap
-
-    api_key_var = profile.api_key_env or "IMEDNET_API_KEY"
-    security_key_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
-    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
-
-    api_key = (
-        snapshot.api_key
-        or _lookup_env_value(
-            api_key_var,
-            env_file_values=env_file_values,
-            fallback_dotenv=fallback_dotenv,
-        )
-        or (config_profile.api_key if config_profile is not None else None)
-    )
-    security_key = (
-        snapshot.security_key
-        or _lookup_env_value(
-            security_key_var,
-            env_file_values=env_file_values,
-            fallback_dotenv=fallback_dotenv,
-        )
-        or (config_profile.security_key if config_profile is not None else None)
-    )
-    oidc_token = (
-        snapshot.oidc_token
-        or _lookup_env_value(
-            oidc_var,
-            env_file_values=env_file_values,
-            fallback_dotenv=fallback_dotenv,
-        )
-        or (config_profile.oidc_token if config_profile is not None else None)
+    api_key, security_key, oidc_token = _resolve_profile_credentials(
+        profile,
+        credential_source=credential_source,
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+        config_profile=config_profile,
     )
     base_url = profile.base_url or _lookup_env_value(
         "IMEDNET_BASE_URL",
@@ -713,18 +813,15 @@ def resolve_profile_config(
         fallback_dotenv=fallback_dotenv,
     )
 
-    oidc_verification = _resolve_oidc_verification(
-        profile,
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
+    oidc_verification = (
+        None
+        if profile.auth_mode == AUTH_MODE_API_KEY
+        else _resolve_oidc_verification(
+            profile,
+            env_file_values=env_file_values,
+            fallback_dotenv=fallback_dotenv,
+        )
     )
-
-    if profile.auth_mode == AUTH_MODE_OIDC:
-        api_key = None
-        security_key = None
-    elif profile.auth_mode == AUTH_MODE_API_KEY:
-        oidc_token = None
-        oidc_verification = None
 
     set_active_profile_secrets(
         api_key,
@@ -750,7 +847,7 @@ def resolve_profile_config(
         result_resolution_policy=(
             config_profile.result_resolution_policy if config_profile is not None else None
         ),
-        profile=profile.name if config_profile is not None else None,
+        profile=profile.name,
         default_study_key=profile.default_study,
         simulation_mode=False,
     )
