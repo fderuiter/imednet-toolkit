@@ -304,7 +304,13 @@ Configuration requirements:
   and the canonical required status checks declared in `.github/required-status-checks.json`:
   `CI Gate` and `Semantic PR Title`. Run `python3 scripts/verify_branch_protection.py --exact` to
   verify that live branch protection on `main` matches the canonical check list with no stale or
-  extra required checks (omit `--exact` only during an active cutover transition).
+  extra required checks (omit `--exact` only during an active cutover transition). To reconcile
+  the live ruleset locally with a maintainer token (`GITHUB_TOKEN` or `GH_TOKEN` having repository
+  administration write access), preview planned additions and removals with
+  `python3 scripts/verify_branch_protection.py --dry-run`, execute step 1 of a zero-gap cutover
+  with `python3 scripts/verify_branch_protection.py --cutover-additive`, verify `CI Gate` on a
+  pull request and a `merge_group` run, and then apply exact parity with
+  `python3 scripts/verify_branch_protection.py --apply`.
 
 ## Conventions
 - DRY + SOLID. Line length 100.

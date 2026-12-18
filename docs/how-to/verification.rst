@@ -104,10 +104,16 @@ pure test-only diffs), conditional ``validate-package-consumption``,
 ``integration-sandbox``, and ``docs`` run behind ``ci-gate``, which blocks on
 any failed, cancelled, unexpectedly skipped, or missing required upstream job.
 When migrating the ``main`` branch ruleset from legacy individual check names
-to the single aggregate ``CI Gate``, add ``CI Gate`` alongside the existing
-required checks first, verify ``CI Gate`` on both a pull request and a
-``merge_group`` run, and only then retire the legacy individual contexts so
-required coverage stays continuously enforced during cutover.
+to the single aggregate ``CI Gate``, preview the planned changes with
+``python3 scripts/verify_branch_protection.py --dry-run``, run
+``python3 scripts/verify_branch_protection.py --cutover-additive`` to add
+``CI Gate`` alongside the existing required checks first, verify ``CI Gate`` on
+both a pull request and a ``merge_group`` run, and only then run
+``python3 scripts/verify_branch_protection.py --apply`` to retire the legacy
+individual contexts and restore exact parity with
+``.github/required-status-checks.json`` (verified with read-only
+``python3 scripts/verify_branch_protection.py --exact``) so required coverage
+stays continuously enforced during cutover.
 ``uvx hatch run quality:all`` runs the single strict ``lint:symilar-check``
 ``duplicate-code`` gate (with ``lint:pylint-sim`` and ``duplication:check`` kept as
 standalone aliases targeting the same ``--rcfile=pyproject.toml`` command).
