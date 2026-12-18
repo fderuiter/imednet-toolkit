@@ -68,31 +68,25 @@ def test_parse_dependency_name_edge_cases():
     assert parse_dependency_name("foo.bar-baz_qux") == "foo.bar-baz_qux"
 
 
-def test_is_ignored_path_exempts_agents_docs_examples_and_markdown():
-    assert is_ignored_path(".agents/skills/workflow-guide/agents/openai.yaml") is True
-    assert is_ignored_path(r".agents\skills\wizard\template.sh") is True
-    assert is_ignored_path("./.agents/skills.json") is True
+def test_is_ignored_path_exempts_docs_examples_and_markdown():
     assert is_ignored_path("docs/agents/issue-tracker.md") is True
     assert is_ignored_path("examples/demo.py") is True
     assert is_ignored_path("AGENTS.md") is True
-    assert is_ignored_path("scripts/setup_agent_harnesses.py") is False
+    assert is_ignored_path("scripts/check_root_files.py") is False
 
-    assert is_quality_ignored_path(".agents/skills/workflow-guide/agents/openai.yaml") is True
     assert is_quality_ignored_path("docs/agents/issue-tracker.md") is True
     assert is_quality_ignored_path("AGENTS.md") is True
     assert is_quality_ignored_path("examples/demo.py") is False
-    assert is_quality_ignored_path("scripts/setup_agent_harnesses.py") is False
+    assert is_quality_ignored_path("scripts/check_root_files.py") is False
 
 
-def test_plan_ci_impact_skips_packages_and_quality_for_docs_agents_and_markdown():
+def test_plan_ci_impact_skips_packages_and_quality_for_docs_and_markdown():
     packages = {
         "core": {"name": "imednet", "deps": []},
         "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
     }
     result = plan_ci_impact(
         [
-            ".agents/skills/triage/SKILL.md",
-            ".agents/skills/triage/agents/openai.yaml",
             "docs/how-to/verification.rst",
             "AGENTS.md",
         ],
@@ -127,7 +121,7 @@ def test_plan_ci_impact_falls_back_on_scripts_and_propagates_core_deps():
         "core": {"name": "imednet", "deps": []},
         "plugins-workflows": {"name": "imednet-workflows", "deps": ["imednet"]},
     }
-    fallback = plan_ci_impact(["scripts/setup_agent_harnesses.py"], packages)
+    fallback = plan_ci_impact(["scripts/check_root_files.py"], packages)
     assert set(fallback["test"]) == {"core", "plugins-workflows"}
     assert fallback["quality"] is True
     assert fallback["docs"] is True
@@ -499,7 +493,6 @@ def test_packaged_markdown_files_are_not_ignored_and_trigger_package_gates():
         "README.md",
         "AGENTS.md",
         "docs/agents/issue-tracker.md",
-        ".agents/skills/triage/SKILL.md",
     ):
         assert is_ignored_path(non_packaged_md) is True, non_packaged_md
         assert is_quality_ignored_path(non_packaged_md) is True, non_packaged_md
@@ -591,7 +584,6 @@ def test_plan_ci_impact_docs_flag_for_docs_sources_scripts_and_non_doc_paths():
         "tests/unit/test_client.py",
         "tests/unit/test_study_structure.py",
         "packages/plugins-tui/tests/test_app.py",
-        ".agents/skills/triage/SKILL.md",
     ):
         assert is_docs_impacting_path(non_doc_path) is False, non_doc_path
         assert plan_ci_impact([non_doc_path], packages)["docs"] is False, non_doc_path

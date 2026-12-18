@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-_QUALITY_IGNORED_PREFIXES = ("docs/", ".agents/")
+_QUALITY_IGNORED_PREFIXES = ("docs/",)
 _IGNORED_PREFIXES = (*_QUALITY_IGNORED_PREFIXES, "examples/")
 _DOCS_IMPACTING_PREFIXES = (
     "docs/",
