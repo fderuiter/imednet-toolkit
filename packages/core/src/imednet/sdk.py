@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, Any, Never, Self, TypeVar, cast
 
 from .auth.credentials import CredentialSource
 from .auth.strategy import AuthStrategy
-from .config import Config, ResultResolutionPolicy, load_config, merge_config_overrides
+from .config import (
+    Config,
+    OIDCVerificationConfig,
+    ResultResolutionPolicy,
+    load_config,
+    merge_config_overrides,
+)
 from .constants import DEFAULT_BACKOFF_FACTOR, DEFAULT_RETRIES
 from .core.context import (
     reset_strict_mode_context,
@@ -250,6 +256,7 @@ class _BaseSDK:
         strict_mode: bool | None,
         simulation_mode: bool | None,
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
+        oidc_verification: OIDCVerificationConfig | None = None,
         profile: str | None = None,
         default_study_key: str | None = None,
         auth: AuthStrategy | None,
@@ -274,6 +281,7 @@ class _BaseSDK:
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
                 result_resolution_policy=result_resolution_policy,
+                oidc_verification=oidc_verification,
                 profile=profile,
                 default_study_key=default_study_key,
                 credential_source=effective_source,
@@ -290,6 +298,7 @@ class _BaseSDK:
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
                 result_resolution_policy=result_resolution_policy,
+                oidc_verification=oidc_verification,
                 profile=profile,
                 default_study_key=default_study_key,
                 credential_source=effective_source,
@@ -521,6 +530,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
         *,
         config: Config | None = None,
         oidc_token: str | None = None,
+        oidc_verification: OIDCVerificationConfig | None = None,
         auth: AuthStrategy | None = None,
         credential_source: CredentialSource | None = None,
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
@@ -544,6 +554,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             transport: Custom HTTP transport or SimulationTransport.
             config: Pre-resolved configuration instance.
             oidc_token: Explicit OIDC bearer token.
+            oidc_verification: Optional immutable OIDC token verification configuration.
             auth: Explicit authentication strategy, used instead of default credentials.
             credential_source: Caller-owned credential source for client construction.
             result_resolution_policy: Optional policy governing automatic terminal ``resultUrl``
@@ -561,6 +572,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            oidc_verification=oidc_verification,
             profile=profile,
             default_study_key=default_study_key,
             auth=auth,
@@ -723,6 +735,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
         *,
         config: Config | None = None,
         oidc_token: str | None = None,
+        oidc_verification: OIDCVerificationConfig | None = None,
         auth: AuthStrategy | None = None,
         credential_source: CredentialSource | None = None,
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
@@ -740,6 +753,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            oidc_verification=oidc_verification,
             profile=profile,
             default_study_key=default_study_key,
             auth=auth,

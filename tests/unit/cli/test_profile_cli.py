@@ -302,3 +302,83 @@ def test_with_sdk_binds_profile_context_from_active_profile(
     assert _sample_cmd() == "uat-cli"
     assert observed == ["uat-cli"]
     assert get_profile_context() is None
+
+
+def test_profile_add_oidc_verification_flags_validation_and_preservation(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile add parses, validates, persists, and preserves all six OIDC verification flags."""
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    res_add = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod",
+            "--base-url",
+            "https://edc.prod.imednetapi.com",
+            "--oidc-issuer",
+            "https://prod.idp.example",
+            "--oidc-audience",
+            "imednet-prod",
+            "--oidc-jwks-url",
+            "https://prod.idp.example/.well-known/jwks.json",
+            "--oidc-algorithms",
+            "RS256, ES256",
+            "--oidc-public-key-env",
+            "PROD_OIDC_PUBLIC_KEY",
+            "--oidc-leeway",
+            "15.5",
+        ],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+
+    loaded = load_config_registry(cfg_path).get("prod")
+    assert loaded is not None
+    assert loaded.oidc_issuer == "https://prod.idp.example"
+    assert loaded.oidc_audience == "imednet-prod"
+    assert loaded.oidc_jwks_url == "https://prod.idp.example/.well-known/jwks.json"
+    assert loaded.oidc_algorithms == ("RS256", "ES256")
+    assert loaded.oidc_public_key_env == "PROD_OIDC_PUBLIC_KEY"
+    assert loaded.oidc_leeway == 15.5
+
+    # Show displays all six OIDC verification fields
+    res_show = runner.invoke(cli.app, ["profile", "show", "prod", "--format", "json"])
+    assert res_show.exit_code == 0, res_show.stderr
+    shown = json.loads(res_show.stdout)
+    assert shown["oidc_issuer"] == "https://prod.idp.example"
+    assert shown["oidc_audience"] == "imednet-prod"
+    assert shown["oidc_jwks_url"] == "https://prod.idp.example/.well-known/jwks.json"
+    assert shown["oidc_algorithms"] == ["RS256", "ES256"]
+    assert shown["oidc_public_key_env"] == "PROD_OIDC_PUBLIC_KEY"
+    assert shown["oidc_leeway"] == 15.5
+
+    # Updating an unrelated field preserves all existing oidc_* settings
+    res_update = runner.invoke(cli.app, ["profile", "add", "prod", "--timeout", "45"])
+    assert res_update.exit_code == 0, res_update.stderr
+    preserved = load_config_registry(cfg_path).get("prod")
+    assert preserved is not None
+    assert preserved.timeout == 45.0
+    assert preserved.oidc_issuer == "https://prod.idp.example"
+    assert preserved.oidc_audience == "imednet-prod"
+    assert preserved.oidc_jwks_url == "https://prod.idp.example/.well-known/jwks.json"
+    assert preserved.oidc_algorithms == ("RS256", "ES256")
+    assert preserved.oidc_public_key_env == "PROD_OIDC_PUBLIC_KEY"
+    assert preserved.oidc_leeway == 15.5
+
+    # Zero leeway is valid and updates only oidc_leeway
+    res_zero = runner.invoke(cli.app, ["profile", "add", "prod", "--oidc-leeway", "0"])
+    assert res_zero.exit_code == 0, res_zero.stderr
+    zeroed = load_config_registry(cfg_path).get("prod")
+    assert zeroed is not None
+    assert zeroed.oidc_leeway == 0.0
+    assert zeroed.oidc_issuer == "https://prod.idp.example"
+
+    # Invalid --oidc-leeway values are rejected cleanly
+    for invalid in ("-1", "nan", "inf", "-inf"):
+        res_bad = runner.invoke(cli.app, ["profile", "add", "prod", f"--oidc-leeway={invalid}"])
+        assert res_bad.exit_code == 1
+        assert "non-negative finite" in res_bad.stderr
