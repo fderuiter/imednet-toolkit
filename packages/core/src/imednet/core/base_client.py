@@ -19,7 +19,7 @@ from imednet.auth.api_key import ApiKeyAuth
 from imednet.auth.credentials import CredentialSource
 from imednet.auth.oidc import build_oidc_auth
 from imednet.auth.strategy import AuthStrategy
-from imednet.config import Config, load_config, merge_config_overrides
+from imednet.config import Config, OIDCVerificationConfig, load_config, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
 from imednet.core.retry import RetryConfig
 from imednet.utils import sanitize_base_url
@@ -51,6 +51,7 @@ class BaseClient:
         *,
         config: Config | None = None,
         oidc_token: str | None = None,
+        oidc_verification: OIDCVerificationConfig | None = None,
         strict_mode: bool | None = None,
         credential_source: CredentialSource | None = None,
     ) -> None:
@@ -68,6 +69,7 @@ class BaseClient:
             simulation_mode: Optional flag to enable offline simulation mode.
             config: Optional pre-resolved Config instance.
             oidc_token: Optional explicit OIDC bearer token.
+            oidc_verification: Optional immutable OIDC token verification configuration.
             strict_mode: Optional strict validation mode override.
             credential_source: Optional caller-owned credential source.
         """
@@ -88,6 +90,7 @@ class BaseClient:
                 timeout=numeric_timeout,
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
+                oidc_verification=oidc_verification,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=transport is not None,
@@ -101,6 +104,7 @@ class BaseClient:
                 timeout=numeric_timeout,
                 strict_mode=strict_mode,
                 simulation_mode=simulation_mode,
+                oidc_verification=oidc_verification,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=transport is not None,

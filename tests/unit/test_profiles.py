@@ -594,3 +594,66 @@ oidc_algorithms = "RS256, PS256"
     assert alias_prof.simulation_mode is True
     assert alias_prof.study_key == "ALIAS-STUDY"
     assert alias_prof.oidc_algorithms == ("RS256", "PS256")
+
+
+def test_profile_oidc_leeway_validation_and_round_trip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ProfileConfig.oidc_leeway validates non-negative finite numbers and round-trips in TOML."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    prof = ProfileConfig(
+        name="prod-oidc",
+        base_url="https://edc.prod.imednetapi.com",
+        oidc_token="secret-token-value",  # pragma: allowlist secret  # noqa: S106
+        oidc_issuer="https://prod.idp.example",
+        oidc_audience="imednet-prod",
+        oidc_jwks_url="https://prod.idp.example/.well-known/jwks.json",
+        oidc_algorithms=("RS256", "ES256"),
+        oidc_public_key_env="PROD_OIDC_PUBKEY",
+        oidc_leeway=12.5,
+    )
+    upsert_profile(prof, path=cfg_path)
+    loaded = load_config_registry(cfg_path).get("prod-oidc")
+    assert loaded is not None
+    assert loaded.oidc_leeway == 12.5
+    assert loaded.oidc_issuer == "https://prod.idp.example"
+    assert loaded.oidc_public_key_env == "PROD_OIDC_PUBKEY"
+
+    # repr and to_redacted_dict include oidc_leeway while masking secrets
+    rendered = repr(prof)
+    assert "secret-token-value" not in rendered
+    assert "oidc_leeway=12.5" in rendered
+    redacted = prof.to_redacted_dict()
+    assert redacted["oidc_token"] == "********"  # pragma: allowlist secret
+    assert redacted["oidc_leeway"] == 12.5
+
+    # Zero leeway is accepted and round-trips as 0.0
+    zero_prof = ProfileConfig(name="zero-leeway", oidc_leeway=0.0)
+    upsert_profile(zero_prof, path=cfg_path)
+    loaded_zero = load_config_registry(cfg_path).get("zero-leeway")
+    assert loaded_zero is not None
+    assert loaded_zero.oidc_leeway == 0.0
+
+    # TOML parser rejects negative, NaN, inf, -inf, boolean, and string values
+    bad_cases = (
+        ("oidc_leeway = -0.1", "non-negative"),
+        ("oidc_leeway = nan", "finite"),
+        ("oidc_leeway = inf", "finite"),
+        ("oidc_leeway = -inf", "finite"),
+        ("oidc_leeway = true", "must be a number"),
+        ('oidc_leeway = "10"', "must be a number"),
+    )
+    for idx, (raw_line, expected_msg) in enumerate(bad_cases):
+        bad_path = tmp_path / f"bad_leeway_{idx}.toml"
+        bad_path.write_text(f"[profiles.bad]\n{raw_line}\n", encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=expected_msg):
+            load_config_registry(bad_path)
+
+    # Programmatic upsert_profile rejects invalid oidc_leeway values
+    for invalid_val in (-1.0, float("nan"), float("inf"), float("-inf"), True):
+        bad_prof = ProfileConfig(name="bad-prog", oidc_leeway=invalid_val)  # type: ignore[arg-type]
+        with pytest.raises(ConfigurationError):
+            upsert_profile(bad_prof, path=cfg_path)
