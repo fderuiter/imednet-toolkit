@@ -420,31 +420,37 @@ jobs:
           merge-multiple: false
 
       - name: Verify Artifact Checksums and Stage Wheels
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
         run: |
           mkdir -p dist
-          shopt -s nullglob
-          artifact_dirs=(release-artifacts/dist-*)
-          if (( ${#artifact_dirs[@]} == 0 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
-            artifact_dirs=(release-artifacts)
-          fi
-          if (( ${#artifact_dirs[@]} == 0 )); then
-            echo "No built release artifacts found under release-artifacts/" >&2
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          if (( ${#RELEASE_PACKAGES[@]} == 0 )); then
+            echo "No release packages resolved from plan output." >&2
             exit 1
           fi
-          for dir in "${artifact_dirs[@]}"; do
+          for pkg in "${RELEASE_PACKAGES[@]}"; do
+            dir="release-artifacts/dist-$pkg"
+            if [[ ! -d "$dir" ]]; then
+              if (( ${#RELEASE_PACKAGES[@]} == 1 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+                dir="release-artifacts"
+              else
+                echo "Missing artifact directory for planned package '$pkg': $dir" >&2
+                exit 1
+              fi
+            fi
             (cd "$dir" && sha256sum --check --strict SHA256SUMS)
             cp "$dir"/*.whl dist/
           done
 
-      - name: Install Built Wheels
+      - name: Install and Verify Built Wheels
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
         run: |
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          if (( ${#wheels[@]} == 0 )); then
-            echo "No staged release wheels found in dist/" >&2
-            exit 1
-          fi
-          uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$PACKAGES_JSON" \
+            --target-package core
 
       - name: Run Sharded Wheel-Mode Core Tests
         env:
@@ -547,31 +553,38 @@ jobs:
           merge-multiple: false
 
       - name: Verify Artifact Checksums and Stage Wheels
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
         run: |
           mkdir -p dist
-          shopt -s nullglob
-          artifact_dirs=(release-artifacts/dist-*)
-          if (( ${#artifact_dirs[@]} == 0 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
-            artifact_dirs=(release-artifacts)
-          fi
-          if (( ${#artifact_dirs[@]} == 0 )); then
-            echo "No built release artifacts found under release-artifacts/" >&2
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          if (( ${#RELEASE_PACKAGES[@]} == 0 )); then
+            echo "No release packages resolved from plan output." >&2
             exit 1
           fi
-          for dir in "${artifact_dirs[@]}"; do
+          for pkg in "${RELEASE_PACKAGES[@]}"; do
+            dir="release-artifacts/dist-$pkg"
+            if [[ ! -d "$dir" ]]; then
+              if (( ${#RELEASE_PACKAGES[@]} == 1 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+                dir="release-artifacts"
+              else
+                echo "Missing artifact directory for planned package '$pkg': $dir" >&2
+                exit 1
+              fi
+            fi
             (cd "$dir" && sha256sum --check --strict SHA256SUMS)
             cp "$dir"/*.whl dist/
           done
 
-      - name: Install Built Wheels
+      - name: Install and Verify Built Wheels
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
+          PACKAGE: ${{ matrix.package }}
         run: |
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          if (( ${#wheels[@]} == 0 )); then
-            echo "No staged release wheels found in dist/" >&2
-            exit 1
-          fi
-          uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$PACKAGES_JSON" \
+            --target-package "$PACKAGE"
 
       - name: Run Wheel-Mode Tests
         env:
@@ -614,31 +627,36 @@ jobs:
           merge-multiple: false
 
       - name: Verify Artifact Checksums and Stage Wheels
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
         run: |
           mkdir -p dist
-          shopt -s nullglob
-          artifact_dirs=(release-artifacts/dist-*)
-          if (( ${#artifact_dirs[@]} == 0 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
-            artifact_dirs=(release-artifacts)
-          fi
-          if (( ${#artifact_dirs[@]} == 0 )); then
-            echo "No built release artifacts found under release-artifacts/" >&2
+          mapfile -t RELEASE_PACKAGES < <(jq -r '.[]' <<< "$PACKAGES_JSON")
+          if (( ${#RELEASE_PACKAGES[@]} == 0 )); then
+            echo "No release packages resolved from plan output." >&2
             exit 1
           fi
-          for dir in "${artifact_dirs[@]}"; do
+          for pkg in "${RELEASE_PACKAGES[@]}"; do
+            dir="release-artifacts/dist-$pkg"
+            if [[ ! -d "$dir" ]]; then
+              if (( ${#RELEASE_PACKAGES[@]} == 1 )) && [[ -f release-artifacts/SHA256SUMS ]]; then
+                dir="release-artifacts"
+              else
+                echo "Missing artifact directory for planned package '$pkg': $dir" >&2
+                exit 1
+              fi
+            fi
             (cd "$dir" && sha256sum --check --strict SHA256SUMS)
             cp "$dir"/*.whl dist/
           done
 
-      - name: Install Built Wheels
+      - name: Install and Verify Built Wheels
+        env:
+          PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
         run: |
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          if (( ${#wheels[@]} == 0 )); then
-            echo "No staged release wheels found in dist/" >&2
-            exit 1
-          fi
-          uv pip install --force-reinstall --no-cache --no-deps "${wheels[@]}"
+          python scripts/install_and_verify_wheels.py \
+            --wheel-dir dist \
+            --build-matrix "$PACKAGES_JSON"
 
       - name: Run Workspace Contract Tests
         env:
