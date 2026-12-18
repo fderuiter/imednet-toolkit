@@ -212,7 +212,7 @@ def _assert_guardrail_contract(
 ) -> None:
     dev_deps = project["dependency-groups"]["dev"]
     quality_pins = project["tool"]["imednet"]["quality-pins"]
-    required_pins = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor")
+    required_pins = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor", "uv")
     assert set(required_pins) <= set(quality_pins)
     for pin_name in required_pins:
         pin_val = quality_pins[pin_name]
@@ -3018,15 +3018,33 @@ def test_branch_protection_drift_workflow_is_read_only_and_scheduled() -> None:
 
 
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    expected_uv_version = project["tool"]["imednet"]["quality-pins"]["uv"]
+
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
     assert len(workflow_paths) == 12
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
+    setup_uv_sites: list[str] = []
     for wf_path in workflow_paths:
         wf_name = wf_path.name
         wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
         _assert_workflow_security_and_timeouts(wf_name, wf)
+
+        for job_id, job in wf["jobs"].items():
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                if uses.startswith("astral-sh/setup-uv@"):
+                    step_with = step.get("with", {})
+                    assert step_with.get("enable-cache") == "false", (
+                        f"{wf_name}:{job_id} setup-uv must set enable-cache: 'false'"
+                    )
+                    assert step_with.get("version") == expected_uv_version, (
+                        f"{wf_name}:{job_id} setup-uv must pin version {expected_uv_version!r}, "
+                        f"got {step_with.get('version')!r}"
+                    )
+                    setup_uv_sites.append(f"{wf_name}:{job_id}")
 
         actual_timeouts = {
             job_id: _assert_job_timeout_minutes(
@@ -3051,12 +3069,25 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     for action_path in sorted((ROOT / ".github/actions").glob("*/action.yml")):
         composite = yaml.safe_load(action_path.read_text(encoding="utf-8"))
         for step in composite.get("runs", {}).get("steps", []):
+            uses = str(step.get("uses", ""))
+            if uses.startswith("astral-sh/setup-uv@"):
+                step_with = step.get("with", {})
+                assert step_with.get("enable-cache") == "false", (
+                    f"{action_path.relative_to(ROOT)} setup-uv must set enable-cache: 'false'"
+                )
+                assert step_with.get("version") == expected_uv_version, (
+                    f"{action_path.relative_to(ROOT)} setup-uv must pin version "
+                    f"{expected_uv_version!r}, got {step_with.get('version')!r}"
+                )
+                setup_uv_sites.append(str(action_path.relative_to(ROOT)))
             if "run" in step:
                 script = str(step["run"])
                 assert not re.search(r"\buv\s+cache\s+prune\b[^\n]*--ci\b", script), (
                     f"{action_path.relative_to(ROOT)}:{step.get('name', 'unnamed')} "
                     "must not pass --ci to uv cache prune"
                 )
+
+    assert len(setup_uv_sites) == 5
 
     assert SETUP_WORKSPACE_ACTION_PATH.is_file()
     action = yaml.safe_load(SETUP_WORKSPACE_ACTION_PATH.read_text(encoding="utf-8"))
@@ -3069,6 +3100,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
             assert sha_action_re.match(uses), f"setup-workspace action step not SHA-pinned: {uses}"
             if uses.startswith("astral-sh/setup-uv@"):
                 assert step.get("with", {}).get("enable-cache") == "false"
+                assert step.get("with", {}).get("version") == expected_uv_version
             if uses.startswith(("actions/cache/restore@", "actions/cache/save@")):
                 cache_path = str(step.get("with", {}).get("path", "")).strip()
                 key = str(step.get("with", {}).get("key", ""))
