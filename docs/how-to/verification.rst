@@ -90,7 +90,7 @@ smoke fuzzing/performance checks; after ``plan``, ``quality``
 (``scripts/check_ruff_baseline.py``, ``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
 ``semgrep``, ``zizmor``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
 strict ``mypy``, and non-mutating ``imednet.models.engine --check`` plus
-``--typecheck``; skipped only on ``docs/``, ``.agents/``, or non-packaged
+``--typecheck``; skipped only on ``docs/`` or non-packaged
 ``*.md`` diffs), the fast Python 3.12 path (4 sharded ``test-core`` jobs +
 ``core-coverage`` >=90%, and impacted ``test-plugins``), ``build``,
 ``test-core-supported-python`` and ``test-supported-python`` (Python 3.13 and
@@ -99,7 +99,7 @@ fails on missing distributions and proves test imports resolve to installed
 ``site-packages``—for any change affecting packages, dependencies, Python
 configuration, or CI, and on ``merge_group`` runs, with explicit source-mode
 logging when ``build_matrix`` is empty; skipped on PRs only for
-docs/Markdown/``.agents/``-only, ``examples/``-only, ``tests/live/``-only, or
+docs/Markdown-only, ``examples/``-only, ``tests/live/``-only, or
 pure test-only diffs), conditional ``validate-package-consumption``,
 ``integration-sandbox``, and ``docs`` run behind ``ci-gate``, which blocks on
 any failed, cancelled, unexpectedly skipped, or missing required upstream job.

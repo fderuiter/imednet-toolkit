@@ -19,20 +19,10 @@
    - **Branch Protection Verification & Reconciliation:** Run read-only `python3 scripts/verify_branch_protection.py --exact` to verify `main` ruleset parity against `.github/required-status-checks.json`. Maintainers reconciling live ruleset `5921443` locally (with a `GITHUB_TOKEN`/`GH_TOKEN` having repository administration write access) can preview diffs with `python3 scripts/verify_branch_protection.py --dry-run`, add missing checks first with `python3 scripts/verify_branch_protection.py --cutover-additive`, and apply exact parity with `python3 scripts/verify_branch_protection.py --apply`.
 3. **Architecture:** Adhere to package layering in `docs/explanation/architecture.rst` and `tests/unit/architecture/import_rules.py`.
 
-## Cross-Harness Agent Skills Workflow
-
-All canonical skills live under `.agents/skills/` (`.agents/skills/README.md`, registered in `.agents/skills.json`) using harness-agnostic action vocabulary and 1:1 `disable-model-invocation` ↔ `agents/openai.yaml` (`policy.allow_implicit_invocation`) parity.
-
-- **Bootstrap:** Start by checking `.agents/skills/using-superpowers/SKILL.md` and your harness adapter (`using-superpowers/references/{codex,claude-code,antigravity}-tools.md`). For an interactive workflow map, see `/workflow-guide`.
-- **Claude Code local setup:** Run `python scripts/setup_agent_harnesses.py` once per checkout to create gitignored `.claude/skills` and `@AGENTS.md` `CLAUDE.md` bridges (never commit symlinks since `core.symlinks` may be `false` on Windows).
-- **Single-PR Flow:** `brainstorming` (+ `grilling` / `domain-modeling`) → `using-git-worktrees` → `writing-plans` → `subagent-driven-development` or `executing-plans` (+ `test-driven-development`) → `requesting-code-review` + `receiving-code-review` → `verification-before-completion` → `finishing-a-development-branch`.
-- **Multi-PR Epics & Triage:** Use `to-spec`, `to-tickets`, `wayfinder`, and `triage` backed by `docs/agents/{issue-tracker,triage-labels}.md`.
-- **Diagnostics & Utilities:** `systematic-debugging`, `improve-codebase-architecture` + `codebase-design`, `diagnosing-superpowers`, `writing-skills`, `research`, `prototype`, `resolving-merge-conflicts`, `wizard`, `handoff`, `wait-what`, `to-questionnaire`.
-
 ## Project Overrides & Governance Precedence
 
 - **Environment Setup:** Use `uv sync --locked --all-packages --all-extras` (never `poetry`, unpinned `pip`, or unlisted deps). On Windows PowerShell, use `pwsh` with `scripts/env.ps1` / `.venv`, and prefer Git Bash (`C:\Program Files\Git\bin\bash.exe`) over WSL `bash.exe`.
 - **Workspace & Root Hygiene:** Use native harness worktrees or `.worktrees/`; save ephemeral artifacts, questionnaires, and handoffs under `.scratch/` or OS temp, and emit verification reports and fuzzing corpora under gitignored `reports/verification/` and `.cache/verification/`—never repo root (`scripts/check_root_files.py`).
-- **Specs & Domain Model:** Store single-PR specs/plans in `docs/superpowers/{specs,plans}/` (excluded in `docs/conf.py`). Maintain `CONTEXT.md` + `docs/adr/` via `domain-modeling` and regenerate `docs/adr/index.rst` via `hatch run docs` (`docs/agents/domain.md`).
+- **Specs & Domain Model:** Store single-PR specs/plans in `docs/superpowers/{specs,plans}/` (excluded in `docs/conf.py`). Maintain `CONTEXT.md` + `docs/adr/` and regenerate `docs/adr/index.rst` via `hatch run docs` (`docs/agents/domain.md`).
 - **Triage Label Precedence:** `docs/agents/triage-labels.md` is authoritative for live GitHub labels and overrides legacy label spellings in frozen `docs/reference/{issue_management,triage_playbook}.rst` and `.github/ISSUE_TEMPLATE/*.yml`.
 - **PRs & Merging:** PR titles must satisfy Conventional Commits (`Semantic PR Title` CI check) and integrate via **Squash and merge** (`release-please`).

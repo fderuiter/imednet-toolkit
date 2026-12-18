@@ -90,14 +90,13 @@ def _extract_open_url_definition(path: Path) -> str:
     return match.group(1).strip()
 
 
-def test_wizard_open_url_shared_across_scripts_and_template() -> None:
-    """Verify all wizard scripts and the wizard template share the identical open_url implementation."""
+def test_wizard_open_url_shared_across_scripts() -> None:
+    """Verify all wizard scripts share the identical open_url implementation."""
     repo_root = Path(__file__).resolve().parents[2]
     script_paths = [
         repo_root / "scripts" / "wizards" / "setup-pypi-oidc.sh",
         repo_root / "scripts" / "wizards" / "setup-ci-live-testing.sh",
         repo_root / "scripts" / "wizards" / "setup-imednet-env.sh",
-        repo_root / ".agents" / "skills" / "wizard" / "template.sh",
     ]
 
     implementations = [_extract_open_url_definition(p) for p in script_paths]
