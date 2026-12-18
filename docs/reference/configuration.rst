@@ -169,14 +169,17 @@ or ``$XDG_CONFIG_HOME/imednet/config.toml``):
     simulation_mode = true
     study_key = "DEMO-STUDY"
 
-In addition to core SDK settings (``base_url``, ``api_key``, ``security_key``,
-``oidc_token``, ``study_key``, ``timeout``, ``strict_mode``, ``simulation_mode``,
-and ``result_resolution_policy``), ``config.toml`` supports TUI and environment
-metadata fields: ``environment`` (``PROD``, ``UAT``, ``STAGING``, or ``SIM``),
-``auth_mode`` (``api_key``, ``oidc``, or ``sim``), ``env_file``, custom
-``api_key_env`` / ``security_key_env`` / ``oidc_token_env`` / ``oidc_public_key_env``
-variable names, and OIDC verification fields (``oidc_issuer``, ``oidc_audience``,
-``oidc_jwks_url``, and ``oidc_algorithms``).
+In addition to core SDK settings (``base_url``, ``study_key``, ``timeout``,
+``strict_mode``, ``simulation_mode``, and ``result_resolution_policy``),
+``config.toml`` supports TUI and environment metadata fields: ``environment``
+(``PROD``, ``UAT``, ``STAGING``, or ``SIM``), ``auth_mode`` (``api_key``,
+``oidc``, or ``sim``), ``env_file``, custom ``api_key_env`` /
+``security_key_env`` / ``oidc_token_env`` / ``oidc_public_key_env`` variable
+names, and OIDC verification fields (``oidc_issuer``, ``oidc_audience``,
+``oidc_jwks_url``, and ``oidc_algorithms``). Legacy plaintext ``api_key``,
+``security_key``, and ``oidc_token`` fields are read-only and deprecated; store
+per-profile credentials in the OS keyring or encrypted local vault with
+``imednet auth login --profile <name>``.
 
 .. note::
 

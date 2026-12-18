@@ -13,6 +13,7 @@ import re
 import stat
 import tempfile
 import tomllib
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -307,12 +308,23 @@ def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
     environment = _clean_optional_str(entry, "environment", context=ctx) or _clean_optional_str(
         entry, "tier", context=ctx
     )
+    api_key = _clean_optional_str(entry, "api_key", context=ctx)
+    security_key = _clean_optional_str(entry, "security_key", context=ctx)
+    oidc_token = _clean_optional_str(entry, "oidc_token", context=ctx)
+    if api_key is not None or security_key is not None or oidc_token is not None:
+        warnings.warn(
+            f"Profile {cleaned_name!r} in config.toml contains deprecated plaintext "
+            "credentials; migrate to the persistent credential store with "
+            f"'imednet auth login --profile {cleaned_name}'.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
     return ProfileConfig(
         name=cleaned_name,
         base_url=_clean_optional_str(entry, "base_url", context=ctx),
-        api_key=_clean_optional_str(entry, "api_key", context=ctx),
-        security_key=_clean_optional_str(entry, "security_key", context=ctx),
-        oidc_token=_clean_optional_str(entry, "oidc_token", context=ctx),
+        api_key=api_key,
+        security_key=security_key,
+        oidc_token=oidc_token,
         study_key=study_key,
         timeout=_clean_optional_float(entry, "timeout", context=ctx),
         strict_mode=_clean_optional_bool(entry, "strict_mode", context=ctx),
@@ -405,9 +417,6 @@ def _serialize_registry_toml(registry: ConfigRegistry) -> str:
         lines.append(f"[profiles.{_format_toml_key(name)}]")
         fields: tuple[tuple[str, str | float | bool | tuple[str, ...] | None], ...] = (
             ("base_url", profile.base_url),
-            ("api_key", profile.api_key),
-            ("security_key", profile.security_key),
-            ("oidc_token", profile.oidc_token),
             ("study_key", profile.study_key),
             ("timeout", profile.timeout),
             ("strict_mode", profile.strict_mode),

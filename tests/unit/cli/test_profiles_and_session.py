@@ -680,8 +680,8 @@ def test_resolve_profile_config_uses_config_toml_credentials_and_redacts_secrets
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """config.toml credentials resolve via resolve_profile_config and are masked by redact_cli_secrets."""
-    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    """Legacy config.toml plaintext credentials resolve with deprecation warning and are masked."""
+    from imednet.profiles import CONFIG_FILE_ENV
 
     cfg_path = tmp_path / "config.toml"
     monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
@@ -690,27 +690,29 @@ def test_resolve_profile_config_uses_config_toml_credentials_and_redacts_secrets
     monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
     monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
 
-    upsert_profile(
-        ProfileConfig(
-            name="uat-keys",
-            base_url="https://edc.uat.imednetapi.com",
-            api_key="cfg-secret-api-111",  # pragma: allowlist secret
-            security_key="cfg-secret-sec-222",  # pragma: allowlist secret
-            study_key="UAT-STUDY",
-            timeout=45.0,
-            strict_mode=True,
-            result_resolution_policy="always",
-        ),
-        path=cfg_path,
+    cfg_path.write_text(
+        """
+[profiles.uat-keys]
+base_url = "https://edc.uat.imednetapi.com"
+api_key = "cfg-secret-api-111"  # pragma: allowlist secret
+security_key = "cfg-secret-sec-222"
+study_key = "UAT-STUDY"
+timeout = 45.0
+strict_mode = true
+result_resolution_policy = "always"
+""",
+        encoding="utf-8",
     )
 
-    reg = load_profile_registry()
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        reg = load_profile_registry()
     spec = reg.get("uat-keys")
     assert spec is not None
     assert "cfg-secret-api-111" not in repr(spec)
     assert "cfg-secret-sec-222" not in repr(spec)
 
-    cfg = resolve_profile_config(spec)
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        cfg = resolve_profile_config(spec)
     assert cfg.api_key == "cfg-secret-api-111"  # pragma: allowlist secret
     assert cfg.security_key == "cfg-secret-sec-222"  # pragma: allowlist secret
     assert cfg.timeout == 45.0
@@ -718,7 +720,8 @@ def test_resolve_profile_config_uses_config_toml_credentials_and_redacts_secrets
     assert cfg.result_resolution_policy.value == "always"
     assert cfg.default_study_key == "UAT-STUDY"
 
-    redacted = redact_cli_secrets("Error with cfg-secret-api-111 and cfg-secret-sec-222")
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        redacted = redact_cli_secrets("Error with cfg-secret-api-111 and cfg-secret-sec-222")
     assert "cfg-secret-api-111" not in redacted
     assert "cfg-secret-sec-222" not in redacted
     assert redacted.count("********") >= 2
