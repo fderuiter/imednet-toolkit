@@ -15,4 +15,4 @@ rules:
     # pre-commit-autoupdate.yml intentionally uses peter-evans/create-pull-request
     # for idempotent branch creation, commit pushing, and PR labeling.
     ignore:
-      - pre-commit-autoupdate.yml:43:15
+      - pre-commit-autoupdate.yml:68:15

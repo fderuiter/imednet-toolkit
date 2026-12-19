@@ -16,6 +16,7 @@ jobs:
     name: Autoupdate Pre-commit Hooks
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release-please
     permissions:
       contents: write # Push autoupdate hook revision commits to the PR branch
       pull-requests: write # Open and update the automated pre-commit autoupdate PR
@@ -39,10 +40,34 @@ jobs:
       - name: Autoupdate frozen pre-commit hooks
         run: uvx --from "pre-commit==4.7.0" pre-commit autoupdate --freeze
 
+      - name: Check GitHub App Credentials
+        id: check-app-creds
+        env:
+          APP_CLIENT_ID: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+        run: |
+          if [[ -n "${APP_CLIENT_ID//[[:space:]]/}" && -n "${APP_PRIVATE_KEY//[[:space:]]/}" ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mint GitHub App Token
+        id: app-token
+        if: ${{ steps.check-app-creds.outputs.configured == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
-          token: ${{ github.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
           commit-message: "ci(pre-commit): autoupdate frozen hook revisions"
           title: "ci(pre-commit): autoupdate frozen hook revisions"
           body: |

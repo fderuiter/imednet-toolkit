@@ -311,7 +311,10 @@ Changelogs and release notes per package are available on
 
 - Automated Release requires a GitHub App installed only on `imednet-toolkit` with read/write
   access to Contents, Issues, and Pull requests. Its short-lived token lets release PR updates
-  trigger CI. Restrict the `release-please` environment to the `main` branch and store
+  trigger CI. The same `RELEASE_PLEASE_CLIENT_ID` and `RELEASE_PLEASE_PRIVATE_KEY` secrets in the
+  `release-please` environment also enable automatic CI checks on
+  `.github/workflows/pre-commit-autoupdate.yml` PRs (falling back to `github.token` when unset).
+  Restrict the `release-please` environment to the `main` branch and store
   `RELEASE_PLEASE_CLIENT_ID` and `RELEASE_PLEASE_PRIVATE_KEY` there with
   `gh secret set --env release-please`. If token creation fails, correct the credentials or
   installation permissions and rerun the failed job. For initial setup, run:
