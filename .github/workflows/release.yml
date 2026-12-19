@@ -723,7 +723,7 @@ jobs:
           done
 
       - name: Validate Distribution Metadata with Twine
-        run: uvx --from "twine==7.0.0" twine check --strict dist/*
+        run: uv run --locked --inexact --only-group release twine check --strict dist/*
 
       - name: Validate Package Consumption and Clean-Room Sdist Rebuilds
         env:

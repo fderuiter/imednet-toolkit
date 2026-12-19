@@ -17,25 +17,6 @@ repos:
         args: ['--maxkb=1000']
       - id: check-case-conflict
 
-  # Fast Python linting and formatting via Ruff
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 2700fd5671c633760d912769c041bfcde2b9a01b  # frozen: v0.15.22
-    hooks:
-      # Run linter with safe auto-fix enabled
-      - id: ruff-check
-        args: [--fix, --exit-non-zero-on-fix]
-        exclude: ^sandbox/
-      # Run formatter
-      - id: ruff-format
-        exclude: ^sandbox/
-
-  # Fast typo detection honoring typos.toml
-  - repo: https://github.com/crate-ci/typos
-    rev: 8951ef9cb569c860bc8f3f18070fbfaf65cdb349  # frozen: v1.30.0
-    hooks:
-      - id: typos
-        args: [--force-exclude]
-
   # Credential leak prevention honoring .secrets.baseline
   - repo: https://github.com/Yelp/detect-secrets
     rev: 01886c8a910c64595c47f186ca1ffc0b77fa5458  # frozen: v1.5.0
@@ -43,9 +24,28 @@ repos:
       - id: detect-secrets
         args: ['--baseline', '.secrets.baseline']
 
-  # Local repository hygiene scripts
+  # Local repository linting, spelling, security, and hygiene hooks backed by uv.lock
   - repo: local
     hooks:
+      - id: ruff-check
+        name: Lint Python code (ruff check)
+        entry: uv run --locked --inexact --only-group dev ruff check --force-exclude
+        args: [--fix, --exit-non-zero-on-fix]
+        language: system
+        types_or: [python, pyi]
+        exclude: ^sandbox/
+      - id: ruff-format
+        name: Format Python code (ruff format)
+        entry: uv run --locked --inexact --only-group dev ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
+        exclude: ^sandbox/
+      - id: typos
+        name: Check spelling (typos)
+        entry: uv run --locked --inexact --only-group dev typos
+        args: [--force-exclude]
+        language: system
+        types: [text]
       - id: check-root-sanitization
         name: Sanitize Repository Root Directory
         entry: uv run --locked --inexact --no-default-groups --package imednet python scripts/check_root_files.py
@@ -60,7 +60,7 @@ repos:
         files: ^(packages/core/src/imednet/models/.*\.pyi?|(packages/core/src/imednet/resources/)?imednet\.postman_collection\.json)$
       - id: zizmor
         name: Audit GitHub Actions Workflows and Actions (zizmor)
-        entry: uvx --from zizmor==1.33.1 zizmor --persona=auditor --offline --no-progress --collect workflows actions -- .
+        entry: uv run --locked --inexact --only-group zizmor zizmor --persona=auditor --offline --no-progress --collect workflows actions -- .
         language: system
         pass_filenames: false
         files: ^\.github/(workflows/.*\.ya?ml|actions/.*/action\.ya?ml|zizmor\.ya?ml)$

@@ -210,22 +210,55 @@ def _assert_guardrail_contract(
     typos_cfg: dict,
     pipeline: dict,
 ) -> None:
-    dev_deps = project["dependency-groups"]["dev"]
+    dep_groups = project["dependency-groups"]
+    dev_deps = dep_groups["dev"]
+    assert project.get("tool", {}).get("uv", {}).get("default-groups") == ["dev"]
+
     quality_pins = project["tool"]["imednet"]["quality-pins"]
-    required_pins = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor", "uv")
-    assert set(required_pins) <= set(quality_pins)
-    for pin_name in required_pins:
-        pin_val = quality_pins[pin_name]
-        assert isinstance(pin_val, str) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", pin_val), (
-            f"Invalid quality pin for {pin_name}: {pin_val!r}"
+    uv_pin = quality_pins.get("uv")
+    assert isinstance(uv_pin, str) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", uv_pin), (
+        f"Invalid quality pin for uv: {uv_pin!r}"
+    )
+    migrated_tools = {"pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor"}
+    assert migrated_tools.isdisjoint(set(quality_pins)), (
+        f"Migrated tools must not remain in [tool.imednet.quality-pins]: "
+        f"{sorted(migrated_tools & set(quality_pins))}"
+    )
+
+    expected_tool_groups = {
+        "pre-commit": "pre-commit",
+        "audit": "pip-audit",
+        "vulture": "vulture",
+        "pylint": "pylint",
+        "zizmor": "zizmor",
+        "release": "twine",
+    }
+    for group_name, pkg_name in expected_tool_groups.items():
+        group_deps = dep_groups.get(group_name)
+        assert isinstance(group_deps, list) and group_deps, (
+            f"Missing non-default [dependency-groups].{group_name}"
+        )
+        pinned = next((d for d in group_deps if d.startswith(f"{pkg_name}==")), None)
+        assert pinned is not None, (
+            f"Missing exact {pkg_name}== pin in [dependency-groups].{group_name}"
+        )
+        assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", pinned.split("==", 1)[1]), (
+            f"Invalid {pkg_name} pin in [dependency-groups].{group_name}: {pinned!r}"
+        )
+        assert not any(d == pkg_name or d.startswith(f"{pkg_name}==") for d in dev_deps), (
+            f"Tool {pkg_name!r} must stay out of [dependency-groups].dev"
         )
 
-    pre_commit_version = quality_pins["pre-commit"]
-    semgrep_version = quality_pins["semgrep"]
-    vulture_version = quality_pins["vulture"]
-    pylint_version = quality_pins["pylint"]
-    zizmor_version = quality_pins["zizmor"]
-    pylint_pin = f"pylint=={pylint_version}"
+    semgrep_reqs_path = ROOT / ".github/requirements/semgrep-requirements.txt"
+    assert semgrep_reqs_path.is_file(), "Missing .github/requirements/semgrep-requirements.txt"
+    semgrep_lines = [
+        line.strip()
+        for line in semgrep_reqs_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(semgrep_lines) == 1 and re.fullmatch(
+        r"semgrep==\d+\.\d+(?:\.\d+)?", semgrep_lines[0]
+    ), f"Invalid semgrep-requirements.txt content: {semgrep_lines!r}"
 
     default_env = project["tool"]["hatch"]["envs"]["default"]
     assert default_env.get("detached") is True
@@ -251,9 +284,9 @@ def _assert_guardrail_contract(
     assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", typos_pin.split("==", 1)[1])
     assert "typos" not in dev_deps
 
-    dup_deps = project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
-    assert pylint_pin in dup_deps
-    assert "pylint" not in dup_deps
+    dup_env = project["tool"]["hatch"]["envs"]["duplication"]
+    assert dup_env.get("detached") is True
+    assert "dependencies" not in dup_env
 
     extend_words = typos_cfg.get("default", {}).get("extend-words", {})
     assert extend_words.get("VAS") == "VAS"
@@ -266,19 +299,12 @@ def _assert_guardrail_contract(
                 f"External pre-commit repo {repo.get('repo')} must be SHA-pinned, "
                 f"got {repo.get('rev')!r}"
             )
-
-    ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    assert [h["id"] for h in ruff_repo["hooks"]] == ["ruff-check", "ruff-format"]
-    ruff_check_hook = ruff_repo["hooks"][0]
-    assert ruff_check_hook.get("args") == ["--fix", "--exit-non-zero-on-fix"]
-    assert not any("UP038" in str(arg) for arg in ruff_check_hook.get("args", []))
-
-    typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
-    assert [h["id"] for h in typos_repo["hooks"]] == ["typos"]
-    typos_hook_args = typos_repo["hooks"][0].get("args")
-    assert typos_hook_args == ["--force-exclude"]
-    assert "--write-changes" not in typos_hook_args
-    assert "--diff" not in typos_hook_args
+            assert "ruff-pre-commit" not in str(repo.get("repo", "")), (
+                "ruff-pre-commit must be a local uv run --locked hook"
+            )
+            assert "crate-ci/typos" not in str(repo.get("repo", "")), (
+                "crate-ci/typos must be a local uv run --locked hook"
+            )
 
     secrets_repo = next(repo for repo in hooks["repos"] if "Yelp/detect-secrets" in repo["repo"])
     assert [h["id"] for h in secrets_repo["hooks"]] == ["detect-secrets"]
@@ -286,9 +312,37 @@ def _assert_guardrail_contract(
 
     local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
     local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
-    assert {"check-root-sanitization", "check-model-stubs", "zizmor", "mypy-scripts"} <= set(
-        local_hooks_by_id
+    assert {
+        "ruff-check",
+        "ruff-format",
+        "typos",
+        "check-root-sanitization",
+        "check-model-stubs",
+        "zizmor",
+        "mypy-scripts",
+    } <= set(local_hooks_by_id)
+
+    ruff_check_hook = local_hooks_by_id["ruff-check"]
+    assert (
+        ruff_check_hook["entry"]
+        == "uv run --locked --inexact --only-group dev ruff check --force-exclude"
     )
+    assert ruff_check_hook.get("args") == ["--fix", "--exit-non-zero-on-fix"]
+    assert not any("UP038" in str(arg) for arg in ruff_check_hook.get("args", []))
+
+    ruff_format_hook = local_hooks_by_id["ruff-format"]
+    assert (
+        ruff_format_hook["entry"]
+        == "uv run --locked --inexact --only-group dev ruff format --force-exclude"
+    )
+
+    typos_hook = local_hooks_by_id["typos"]
+    assert typos_hook["entry"] == "uv run --locked --inexact --only-group dev typos"
+    typos_hook_args = typos_hook.get("args")
+    assert typos_hook_args == ["--force-exclude"]
+    assert "--write-changes" not in typos_hook_args
+    assert "--diff" not in typos_hook_args
+
     root_hook = local_hooks_by_id["check-root-sanitization"]
     assert (
         root_hook["entry"]
@@ -311,10 +365,10 @@ def _assert_guardrail_contract(
     assert not hook_files_re.search("README.md")
 
     zizmor_hook = local_hooks_by_id["zizmor"]
-    assert f"zizmor=={zizmor_version}" in zizmor_hook["entry"]
-    assert "--persona=auditor" in zizmor_hook["entry"]
-    assert "--offline" in zizmor_hook["entry"]
-    assert "--collect workflows actions" in zizmor_hook["entry"]
+    assert (
+        zizmor_hook["entry"]
+        == "uv run --locked --inexact --only-group zizmor zizmor --persona=auditor --offline --no-progress --collect workflows actions -- ."
+    )
     assert zizmor_hook.get("pass_filenames") is False
     assert zizmor_hook.get("always_run") is not True
     zizmor_files_re = re.compile(str(zizmor_hook["files"]))
@@ -458,7 +512,7 @@ def _assert_guardrail_contract(
     assert "--diff" not in lint_scripts["typos-check"]
     assert (
         lint_scripts["secrets"]
-        == f'uvx --from "pre-commit=={pre_commit_version}" pre-commit run detect-secrets --all-files'  # pragma: allowlist secret
+        == "uv run --locked --inexact --only-group pre-commit pre-commit run detect-secrets --all-files"  # pragma: allowlist secret
     )
     assert "detect-secrets-hook" not in lint_scripts["secrets"]
     assert "run_secret_scan.py" not in lint_scripts["secrets"]
@@ -466,11 +520,11 @@ def _assert_guardrail_contract(
     assert "--ignore-vuln" not in lint_scripts["audit"]
     assert (
         lint_scripts["semgrep-check"]
-        == f'uvx --from "semgrep=={semgrep_version}" semgrep scan --config p/security-audit --metrics off --error {{args:packages scripts}}'
+        == "uv run --no-project --with-requirements .github/requirements/semgrep-requirements.txt semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}"
     )
     assert (
         lint_scripts["vulture-check"]
-        == f'uvx --from "vulture=={vulture_version}" vulture {{args:packages}} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**'
+        == "uv run --locked --inexact --only-group vulture vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**"
     )
     assert (
         lint_scripts["mypy-check"]
@@ -497,13 +551,13 @@ def _assert_guardrail_contract(
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]
 
     expected_pylint_cmd = (
+        "uv run --locked --inexact --only-group pylint "
         "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
     )
-    expected_lint_pylint_cmd = f'uvx --from "{pylint_pin}" {expected_pylint_cmd}'
-    assert lint_scripts["symilar-check"] == expected_lint_pylint_cmd
+    assert lint_scripts["symilar-check"] == expected_pylint_cmd
     assert "--fail-under" not in lint_scripts["symilar-check"]
     assert "--enable=similarities" not in lint_scripts["symilar-check"]
-    assert lint_scripts["pylint-sim"] == expected_lint_pylint_cmd
+    assert lint_scripts["pylint-sim"] == expected_pylint_cmd
 
     dup_scripts = project["tool"]["hatch"]["envs"]["duplication"]["scripts"]
     assert dup_scripts["check"] == expected_pylint_cmd
@@ -543,7 +597,7 @@ def _assert_guardrail_contract(
         s.get("run", "") for s in jobs["fast-checks"]["steps"] if "run" in s
     )
     assert (
-        f'uvx --from "pre-commit=={pre_commit_version}" '
+        "uv run --locked --inexact --only-group pre-commit "
         "pre-commit run --all-files --show-diff-on-failure"
     ) in fast_checks_runs
     assert "python scripts/run_fast_hygiene_checks.py" in fast_checks_runs
@@ -1282,27 +1336,21 @@ def test_ruff_versions_and_metadata_are_consistent():
     project, hooks, typos_cfg, pipeline = _load_guardrail_manifests()
     _assert_guardrail_contract(project, hooks, typos_cfg, pipeline)
 
-    pre_commit_raw = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     pinned_ruff = next(d for d in project["dependency-groups"]["dev"] if d.startswith("ruff=="))
-    ruff_version = pinned_ruff.split("==")[1]
-    ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    assert re.fullmatch(r"[0-9a-f]{40}", str(ruff_repo["rev"]))
-    assert re.search(
-        rf"^\s*rev:\s*{re.escape(str(ruff_repo['rev']))}\s+#\s*(?:frozen:\s*)?v{re.escape(ruff_version)}\b",
-        pre_commit_raw,
-        re.MULTILINE,
-    )
+    assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", pinned_ruff.split("==")[1])
     assert "dependencies" not in project["tool"]["hatch"]["envs"]["lint"]
 
     pinned_typos = next(d for d in project["dependency-groups"]["dev"] if d.startswith("typos=="))
-    typos_version = pinned_typos.split("==")[1]
-    typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
-    assert re.fullmatch(r"[0-9a-f]{40}", str(typos_repo["rev"]))
-    assert re.search(
-        rf"^\s*rev:\s*{re.escape(str(typos_repo['rev']))}\s+#\s*(?:frozen:\s*)?v{re.escape(typos_version)}\b",
-        pre_commit_raw,
-        re.MULTILINE,
-    )
+    assert re.fullmatch(r"\d+\.\d+(?:\.\d+)?", pinned_typos.split("==")[1])
+
+    external_repos = [repo["repo"] for repo in hooks["repos"] if repo.get("repo") != "local"]
+    assert not any("ruff-pre-commit" in r for r in external_repos)
+    assert not any("crate-ci/typos" in r for r in external_repos)
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
+    for hook_id in ("ruff-check", "ruff-format", "typos", "zizmor"):
+        assert hook_id in local_hooks_by_id
+        assert "uv run --locked" in local_hooks_by_id[hook_id]["entry"]
 
     manifests = sorted((ROOT / "packages").glob("*/pyproject.toml"))
     assert len(manifests) == 5
@@ -1580,13 +1628,23 @@ def test_ci_build_scopes_to_build_matrix_and_run_tests_propagates_exit_code_5(tm
 
 
 def _mutate_ruff_rev(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
-    ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    ruff_repo["rev"] = "v0.14.0"
+    hooks["repos"].append(
+        {
+            "repo": "https://github.com/astral-sh/ruff-pre-commit",
+            "rev": "0" * 40,
+            "hooks": [{"id": "ruff-check"}],
+        }
+    )
 
 
 def _mutate_typos_rev(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
-    typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
-    typos_repo["rev"] = "v1.29.0"
+    hooks["repos"].append(
+        {
+            "repo": "https://github.com/crate-ci/typos",
+            "rev": "0" * 40,
+            "hooks": [{"id": "typos"}],
+        }
+    )
 
 
 def _mutate_unpinned_dev_typos(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1597,20 +1655,23 @@ def _mutate_unpinned_dev_typos(project: dict, hooks: dict, typos_cfg: dict, pipe
 def _mutate_legacy_ruff_hook_id(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    ruff_repo["hooks"][0]["id"] = "ruff"
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    ruff_hook = next(h for h in local_repo["hooks"] if h["id"] == "ruff-check")
+    ruff_hook["id"] = "ruff"
 
 
 def _mutate_up038_ignore(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
-    ruff_repo = next(repo for repo in hooks["repos"] if "ruff-pre-commit" in repo["repo"])
-    ruff_repo["hooks"][0]["args"].append("--ignore=UP038")
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    ruff_hook = next(h for h in local_repo["hooks"] if h["id"] == "ruff-check")
+    ruff_hook["args"].append("--ignore=UP038")
 
 
 def _mutate_mutating_typos_hook(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    typos_repo = next(repo for repo in hooks["repos"] if "crate-ci/typos" in repo["repo"])
-    typos_repo["hooks"][0]["args"] = ["--write-changes"]
+    local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
+    typos_hook = next(h for h in local_repo["hooks"] if h["id"] == "typos")
+    typos_hook["args"] = ["--write-changes"]
 
 
 def _mutate_typos_diff_flag(project: dict, hooks: dict, typos_cfg: dict, pipeline: dict) -> None:
@@ -1852,13 +1913,15 @@ def _mutate_detect_secrets_rev(project: dict, hooks: dict, typos_cfg: dict, pipe
 def _mutate_unpinned_lint_pre_commit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["imednet"]["quality-pins"]["pre-commit"] = ""
+    project["dependency-groups"]["pre-commit"] = ["pre-commit"]
 
 
 def _mutate_lint_pre_commit_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["imednet"]["quality-pins"]["pre-commit"] = "4.6.0"
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["secrets"] = (
+        'uvx --from "pre-commit==4.6.0" pre-commit run detect-secrets --all-files'  # pragma: allowlist secret
+    )
 
 
 def _mutate_lint_secrets_raw_hook_directory(
@@ -1932,9 +1995,9 @@ def _mutate_semgrep_version_drift(
 def _mutate_semgrep_excludes_scripts(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    semgrep_version = project["tool"]["imednet"]["quality-pins"]["semgrep"]
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
-        f'uvx --from "semgrep=={semgrep_version}" semgrep scan --config p/security-audit --metrics off --error {{args:packages}}'
+        "uv run --no-project --with-requirements .github/requirements/semgrep-requirements.txt "
+        "semgrep scan --config p/security-audit --metrics off --error {args:packages}"
     )
 
 
@@ -1993,7 +2056,7 @@ def _mutate_blanket_scripts_s_ignore(
 def _mutate_unpinned_lint_pip_audit(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["imednet"]["quality-pins"]["pip-audit"] = ""
+    project["dependency-groups"]["audit"] = ["pip-audit"]
 
 
 def _mutate_ci_quality_duplicated_tool_pin(
@@ -2178,16 +2241,13 @@ def _mutate_ci_quality_reintroduces_similarities(
 def _mutate_pylint_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    project["tool"]["imednet"]["quality-pins"]["pylint"] = "4.1.3"
+    project["dependency-groups"]["pylint"] = ["pylint>=4.0"]
 
 
 def _mutate_duplication_pylint_version_drift(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
-    dup_deps = project["tool"]["hatch"]["envs"]["duplication"]["dependencies"]
-    project["tool"]["hatch"]["envs"]["duplication"]["dependencies"] = [
-        "pylint==4.1.3" if d.startswith("pylint==") else d for d in dup_deps
-    ]
+    project["tool"]["hatch"]["envs"]["duplication"]["dependencies"] = ["pylint==4.1.3"]
 
 
 def _mutate_plan_all_changed_files(
@@ -2417,6 +2477,11 @@ def _extract_quality_gate_tokens(
         if argv[:2] == ["uvx", "--from"] and len(argv) >= 4:
             gate_tokens.append((label, (argv[3],)))
             continue
+        if argv[:2] == ["uv", "run"] and "--only-group" in argv:
+            group_idx = argv.index("--only-group")
+            if group_idx + 2 < len(argv):
+                gate_tokens.append((label, (argv[group_idx + 2],)))
+                continue
         if "-m" in argv:
             mod_idx = argv.index("-m")
             module_name = argv[mod_idx + 1]
@@ -2435,9 +2500,8 @@ def _assert_verification_guides_parity(
     pipeline: dict,
     quality_gate_commands: list[tuple[str, list[str]]],
 ) -> None:
-    pre_commit_version = project["tool"]["imednet"]["quality-pins"]["pre-commit"]
     pinned_pre_commit_cmd = (
-        f'uvx --from "pre-commit=={pre_commit_version}" pre-commit run --all-files'
+        "uv run --locked --inexact --only-group pre-commit pre-commit run --all-files"
     )
 
     for doc_name, text in (
@@ -2445,7 +2509,7 @@ def _assert_verification_guides_parity(
         ("docs/how-to/verification.rst", verification_rst_text),
     ):
         assert pinned_pre_commit_cmd in text, (
-            f"{doc_name} must specify pinned pre-commit command {pinned_pre_commit_cmd!r}"
+            f"{doc_name} must specify locked pre-commit command {pinned_pre_commit_cmd!r}"
         )
         assert re.search(r"\buvx\s+pre-commit\b", text) is None, (
             f"{doc_name} must not specify unpinned 'uvx pre-commit'"
@@ -2567,10 +2631,9 @@ def _mutate_agents_unpinned_pre_commit(
     agents_text: str, verification_rst_text: str
 ) -> tuple[str, str]:
     return (
-        re.sub(
-            r'uvx --from "pre-commit==[^"]+" pre-commit run --all-files',
+        agents_text.replace(
+            "uv run --locked --inexact --only-group pre-commit pre-commit run --all-files",
             "uvx pre-commit run --all-files",
-            agents_text,
         ),
         verification_rst_text,
     )
@@ -2581,10 +2644,9 @@ def _mutate_verification_rst_unpinned_pre_commit(
 ) -> tuple[str, str]:
     return (
         agents_text,
-        re.sub(
-            r'uvx --from "pre-commit==[^"]+" pre-commit run --all-files',
+        verification_rst_text.replace(
+            "uv run --locked --inexact --only-group pre-commit pre-commit run --all-files",
             "uvx pre-commit run --all-files",
-            verification_rst_text,
         ),
     )
 
@@ -4421,8 +4483,11 @@ DEPENDABOT_MAX_OPEN_PRS: dict[str, int] = {
     "uv": 5,
     "github-actions": 2,
     "docker-compose": 2,
+    "pip": 2,
 }
-DEPENDABOT_UV_IGNORED_TOOLS: frozenset[str] = frozenset({"ruff", "typos"})
+DEPENDABOT_UV_MANAGED_TOOLS: frozenset[str] = frozenset({"ruff", "typos"})
+DEPENDABOT_PIP_ALLOWED_TOOLS: frozenset[str] = frozenset({"hatchling", "semgrep"})
+DEPENDABOT_PIP_REQUIRED_DIRS: frozenset[str] = frozenset({"/", "/.github/requirements"})
 DEPENDABOT_VALID_DAYS: frozenset[str] = frozenset(
     {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
 )
@@ -4493,7 +4558,27 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
             f"Dependabot must define a single {ecosystem!r} ecosystem entry, found {len(matches)}"
         )
         entry = matches[0]
-        assert entry.get("directory") == "/", f"{ecosystem!r} entry must target directory '/'"
+        if ecosystem == "pip":
+            raw_dirs = entry.get("directories")
+            assert isinstance(raw_dirs, list) and set(raw_dirs) == DEPENDABOT_PIP_REQUIRED_DIRS, (
+                f"'pip' entry must target directories {sorted(DEPENDABOT_PIP_REQUIRED_DIRS)!r}, "
+                f"got {raw_dirs!r}"
+            )
+            allow_rules = entry.get("allow")
+            assert isinstance(allow_rules, list) and allow_rules, (
+                "'pip' entry must define a non-empty allow list scoped to isolated constraints"
+            )
+            allowed_names = {
+                rule.get("dependency-name")
+                for rule in allow_rules
+                if isinstance(rule, dict) and isinstance(rule.get("dependency-name"), str)
+            }
+            assert allowed_names == DEPENDABOT_PIP_ALLOWED_TOOLS, (
+                f"'pip' allow list must match {sorted(DEPENDABOT_PIP_ALLOWED_TOOLS)!r}, "
+                f"got {sorted(allowed_names)!r}"
+            )
+        else:
+            assert entry.get("directory") == "/", f"{ecosystem!r} entry must target directory '/'"
 
         open_pr_limit = entry.get("open-pull-requests-limit")
         assert (
@@ -4526,28 +4611,16 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
 
 
 def _validate_dependabot_uv_ignores(ignores: object) -> None:
-    """Validate that the uv Dependabot entry ignores pre-commit-pinned lint tools."""
-    assert isinstance(ignores, list) and ignores, (
-        "'uv' entry must define a non-empty ignore list for pre-commit-pinned tools"
-    )
-    ignored_tools: set[str] = set()
+    """Validate that the uv Dependabot entry does not ignore ruff or typos."""
+    if ignores is None:
+        return
+    assert isinstance(ignores, list), "'uv' ignore block must be a list when present"
     for rule in ignores:
         assert isinstance(rule, dict), "'uv' ignore rules must be mappings"
         dep_name = rule.get("dependency-name")
-        assert isinstance(dep_name, str) and dep_name.strip(), (
-            f"'uv' ignore rule must define a non-empty dependency-name, got {dep_name!r}"
+        assert dep_name not in DEPENDABOT_UV_MANAGED_TOOLS, (
+            f"'uv' entry must not ignore {dep_name!r}; Dependabot manages ruff and typos directly"
         )
-        if dep_name in DEPENDABOT_UV_IGNORED_TOOLS:
-            assert "versions" not in rule and "update-types" not in rule, (
-                f"'uv' ignore rule for {dep_name!r} must ignore all updates without "
-                "restricting versions or update-types"
-            )
-            ignored_tools.add(dep_name)
-
-    missing = sorted(DEPENDABOT_UV_IGNORED_TOOLS - ignored_tools)
-    assert not missing, (
-        f"'uv' entry must ignore pre-commit-pinned tools {missing!r} to prevent pin drift"
-    )
 
 
 def test_dependabot_hardening_contract() -> None:
@@ -4641,39 +4714,47 @@ def test_dependabot_hardening_contract() -> None:
     with pytest.raises(AssertionError, match="major"):
         _validate_dependabot_hardening_contract(includes_major)
 
-    # Negative check: removing ignore block from uv entry fails
-    missing_uv_ignore = copy.deepcopy(config)
-    missing_uv_ignore["updates"][0].pop("ignore")
-    with pytest.raises(AssertionError, match="ignore"):
-        _validate_dependabot_hardening_contract(missing_uv_ignore)
-
-    # Negative check: removing ruff from uv ignore list fails
-    missing_ruff_ignore = copy.deepcopy(config)
-    missing_ruff_ignore["updates"][0]["ignore"] = [
-        rule
-        for rule in missing_ruff_ignore["updates"][0]["ignore"]
-        if rule.get("dependency-name") != "ruff"
-    ]
+    # Negative check: ignoring ruff in uv entry fails
+    ignored_ruff = copy.deepcopy(config)
+    ignored_ruff["updates"][0]["ignore"] = [{"dependency-name": "ruff"}]
     with pytest.raises(AssertionError, match="ruff"):
-        _validate_dependabot_hardening_contract(missing_ruff_ignore)
+        _validate_dependabot_hardening_contract(ignored_ruff)
 
-    # Negative check: removing typos from uv ignore list fails
-    missing_typos_ignore = copy.deepcopy(config)
-    missing_typos_ignore["updates"][0]["ignore"] = [
-        rule
-        for rule in missing_typos_ignore["updates"][0]["ignore"]
-        if rule.get("dependency-name") != "typos"
-    ]
+    # Negative check: ignoring typos in uv entry fails
+    ignored_typos = copy.deepcopy(config)
+    ignored_typos["updates"][0]["ignore"] = [{"dependency-name": "typos"}]
     with pytest.raises(AssertionError, match="typos"):
-        _validate_dependabot_hardening_contract(missing_typos_ignore)
+        _validate_dependabot_hardening_contract(ignored_typos)
 
-    # Negative check: narrowing an ignored tool rule to specific update-types fails
-    narrowed_ruff_ignore = copy.deepcopy(config)
-    for rule in narrowed_ruff_ignore["updates"][0]["ignore"]:
-        if rule.get("dependency-name") == "ruff":
-            rule["update-types"] = ["version-update:semver-patch"]
-    with pytest.raises(AssertionError, match="ruff"):
-        _validate_dependabot_hardening_contract(narrowed_ruff_ignore)
+    # Negative check: removing pip ecosystem fails
+    missing_pip = copy.deepcopy(config)
+    missing_pip["updates"] = [
+        entry for entry in missing_pip["updates"] if entry.get("package-ecosystem") != "pip"
+    ]
+    with pytest.raises(AssertionError, match="pip"):
+        _validate_dependabot_hardening_contract(missing_pip)
+
+    # Negative check: removing allow from pip entry fails
+    unscoped_pip = copy.deepcopy(config)
+    pip_entry = next(
+        entry for entry in unscoped_pip["updates"] if entry.get("package-ecosystem") == "pip"
+    )
+    pip_entry.pop("allow")
+    with pytest.raises(AssertionError, match="allow"):
+        _validate_dependabot_hardening_contract(unscoped_pip)
+
+    # Negative check: removing hatchling from pip allow list fails
+    missing_hatchling_allow = copy.deepcopy(config)
+    pip_entry = next(
+        entry
+        for entry in missing_hatchling_allow["updates"]
+        if entry.get("package-ecosystem") == "pip"
+    )
+    pip_entry["allow"] = [
+        rule for rule in pip_entry["allow"] if rule.get("dependency-name") != "hatchling"
+    ]
+    with pytest.raises(AssertionError, match="allow"):
+        _validate_dependabot_hardening_contract(missing_hatchling_allow)
 
 
 COMPOSE_PINNED_IMAGE_RE = re.compile(r"^[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}$")
