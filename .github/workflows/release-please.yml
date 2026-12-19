@@ -27,14 +27,15 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release-please
     # Grant contents and pull-requests write permissions so github.token can
     # serve as a fallback when optional GitHub App secrets are unset. When
     # RELEASE_PLEASE_CLIENT_ID and RELEASE_PLEASE_PRIVATE_KEY are configured,
     # the workflow mints a short-lived GitHub App installation token so
     # Release PR updates automatically trigger pull_request CI checks.
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write # Fallback token permission to push release commits, tags, and lockfile updates
+      pull-requests: write # Fallback token permission to open and update Release PRs
     outputs:
       paths_released: ${{ steps.recover-release.outputs.paths_released || steps.release.outputs.paths_released }}
       release_ref: ${{ steps.resolve-release-ref.outputs.release_ref || steps.recover-release.outputs.release_ref }}
@@ -248,9 +249,9 @@ jobs:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_ref != '' && needs.release-please.outputs.paths_released != '' }}
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # Attach release checksum manifests and update GitHub Releases
+      id-token: write # Mint OIDC tokens for PyPI Trusted Publishing
+      attestations: write # Generate build provenance attestations for release artifacts
     uses: ./.github/workflows/release.yml
     with:
       paths_released: ${{ needs.release-please.outputs.paths_released }}

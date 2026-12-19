@@ -310,6 +310,7 @@ def _assert_guardrail_contract(
 
     zizmor_hook = local_hooks_by_id["zizmor"]
     assert f"zizmor=={zizmor_version}" in zizmor_hook["entry"]
+    assert "--persona=auditor" in zizmor_hook["entry"]
     assert "--offline" in zizmor_hook["entry"]
     assert "--collect workflows actions" in zizmor_hook["entry"]
     assert zizmor_hook.get("pass_filenames") is False
@@ -1325,7 +1326,10 @@ def test_ci_quality_job_verifies_model_type_stubs():
     assert sum("imednet.models.engine --check" in cmd for cmd in rendered) == 1
     assert sum("imednet.models.engine --typecheck" in cmd for cmd in rendered) == 1
     assert (
-        sum("zizmor --offline --no-progress --collect workflows actions" in cmd for cmd in rendered)
+        sum(
+            "zizmor --persona=auditor --offline --no-progress --collect workflows actions" in cmd
+            for cmd in rendered
+        )
         == 1
     )
 

@@ -284,8 +284,9 @@ Configuration requirements:
   **optional**. When using `github.token`, Release PR updates do not automatically trigger
   `pull_request` CI checks until a maintainer reopens the PR or configures the optional GitHub App
   (granted `Contents`, `Issues`, and `Pull requests` read/write permissions on `imednet-toolkit`)
-  with `RELEASE_PLEASE_CLIENT_ID` (from the App's Client ID field) and `RELEASE_PLEASE_PRIVATE_KEY`
-  as repository secrets:
+  inside the dedicated `release-please` GitHub Actions environment (recommended: restrict deployment
+  branches to `main`) with `RELEASE_PLEASE_CLIENT_ID` (from the App's Client ID field) and
+  `RELEASE_PLEASE_PRIVATE_KEY` set via `gh secret set --env release-please`:
   ```bash
   bash scripts/wizards/setup-release-please-app.sh
   ```
