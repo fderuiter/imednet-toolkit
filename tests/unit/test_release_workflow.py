@@ -1324,9 +1324,23 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         s for s in verify_test_core["steps"] if s.get("uses") == "./.github/actions/setup-workspace"
     )
     assert verify_test_core_setup.get("with", {}).get("extra-groups") == "docs"
+    core_stage = next(
+        s
+        for s in verify_test_core["steps"]
+        if s.get("name") == "Verify Artifact Checksums and Stage Wheels"
+    )
+    assert core_stage.get("env", {}).get("PACKAGES_JSON") == "${{ needs.plan.outputs.packages }}"
+    core_install = next(
+        s for s in verify_test_core["steps"] if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert core_install.get("env", {}).get("PACKAGES_JSON") == "${{ needs.plan.outputs.packages }}"
+    assert "python scripts/install_and_verify_wheels.py" in core_install["run"]
+    assert "--wheel-dir dist" in core_install["run"]
+    assert '--build-matrix "$PACKAGES_JSON"' in core_install["run"]
+    assert "--target-package core" in core_install["run"]
     core_runs = "\n".join(s.get("run", "") for s in verify_test_core["steps"] if "run" in s)
     assert "sha256sum --check --strict SHA256SUMS" in core_runs
-    assert "uv pip install --force-reinstall --no-cache --no-deps" in core_runs
+    assert "uv pip install" not in core_runs
     assert "python scripts/run_package_tests.py --require-wheels core" in core_runs
     assert '--shard-index "$SHARD_INDEX"' in core_runs
     assert "--shard-total 4" in core_runs
@@ -1354,9 +1368,28 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         if s.get("uses") == "./.github/actions/setup-workspace"
     )
     assert verify_test_plugins_setup.get("with", {}).get("extra-groups") == "docs"
+    plugin_stage = next(
+        s
+        for s in verify_test_plugins["steps"]
+        if s.get("name") == "Verify Artifact Checksums and Stage Wheels"
+    )
+    assert plugin_stage.get("env", {}).get("PACKAGES_JSON") == "${{ needs.plan.outputs.packages }}"
+    plugin_install = next(
+        s
+        for s in verify_test_plugins["steps"]
+        if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert (
+        plugin_install.get("env", {}).get("PACKAGES_JSON") == "${{ needs.plan.outputs.packages }}"
+    )
+    assert plugin_install.get("env", {}).get("PACKAGE") == "${{ matrix.package }}"
+    assert "python scripts/install_and_verify_wheels.py" in plugin_install["run"]
+    assert "--wheel-dir dist" in plugin_install["run"]
+    assert '--build-matrix "$PACKAGES_JSON"' in plugin_install["run"]
+    assert '--target-package "$PACKAGE"' in plugin_install["run"]
     plugin_runs = "\n".join(s.get("run", "") for s in verify_test_plugins["steps"] if "run" in s)
     assert "sha256sum --check --strict SHA256SUMS" in plugin_runs
-    assert "uv pip install --force-reinstall --no-cache --no-deps" in plugin_runs
+    assert "uv pip install" not in plugin_runs
     assert 'python scripts/run_package_tests.py --require-wheels "$PACKAGE"' in plugin_runs
 
     verify_contracts = jobs["verify-contracts"]
@@ -1366,9 +1399,28 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
     )
     assert verify_contracts_setup.get("with", {}).get("use-cache") == "false"
     assert verify_contracts_setup.get("with", {}).get("extra-groups") == "docs"
+    contracts_stage = next(
+        s
+        for s in verify_contracts["steps"]
+        if s.get("name") == "Verify Artifact Checksums and Stage Wheels"
+    )
+    assert (
+        contracts_stage.get("env", {}).get("PACKAGES_JSON") == "${{ needs.plan.outputs.packages }}"
+    )
+    contracts_install = next(
+        s for s in verify_contracts["steps"] if s.get("name") == "Install and Verify Built Wheels"
+    )
+    assert (
+        contracts_install.get("env", {}).get("PACKAGES_JSON")
+        == "${{ needs.plan.outputs.packages }}"
+    )
+    assert "python scripts/install_and_verify_wheels.py" in contracts_install["run"]
+    assert "--wheel-dir dist" in contracts_install["run"]
+    assert '--build-matrix "$PACKAGES_JSON"' in contracts_install["run"]
+    assert "--target-package" not in contracts_install["run"]
     contracts_runs = "\n".join(s.get("run", "") for s in verify_contracts["steps"] if "run" in s)
     assert "sha256sum --check --strict SHA256SUMS" in contracts_runs
-    assert "uv pip install --force-reinstall --no-cache --no-deps" in contracts_runs
+    assert "uv pip install" not in contracts_runs
     assert "python scripts/run_package_tests.py --require-wheels --contracts" in contracts_runs
 
     consumption_runs = "\n".join(
@@ -3671,8 +3723,8 @@ def _write_artifact_bundle(target_dir: Path, dist_stem: str) -> None:
 
 
 @pytest.mark.skipif(
-    shutil.which("bash") is None or shutil.which("sha256sum") is None,
-    reason="Bash and sha256sum are required for wheel staging script verification",
+    shutil.which("bash") is None or shutil.which("jq") is None or shutil.which("sha256sum") is None,
+    reason="Bash, jq, and sha256sum are required for wheel staging script verification",
 )
 @pytest.mark.parametrize(
     "job_id",
@@ -3689,6 +3741,7 @@ def test_wheel_verification_staging_supports_nested_and_flat_layouts(
         for s in release_workflow["jobs"][job_id]["steps"]
         if s.get("name") == "Verify Artifact Checksums and Stage Wheels"
     )
+    assert stage_step.get("env", {}).get("PACKAGES_JSON") == "${{ needs.plan.outputs.packages }}"
     script = stage_step["run"]
 
     # Nested multi-package layout
@@ -3698,7 +3751,12 @@ def test_wheel_verification_staging_supports_nested_and_flat_layouts(
         nested_dir / "release-artifacts" / "dist-plugins-workflows",
         "imednet_workflows-0.4.0",
     )
-    subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=nested_dir, check=True)
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=nested_dir,
+        env={**os.environ, "PACKAGES_JSON": '["core", "plugins-workflows"]'},
+        check=True,
+    )
     assert {p.name for p in (nested_dir / "dist").iterdir()} == {
         "imednet-1.0.0-py3-none-any.whl",
         "imednet_workflows-0.4.0-py3-none-any.whl",
@@ -3707,7 +3765,12 @@ def test_wheel_verification_staging_supports_nested_and_flat_layouts(
     # Flat single-package layout (actions/download-artifact v8 single-match behavior)
     flat_dir = tmp_path / f"{job_id}_flat"
     _write_artifact_bundle(flat_dir / "release-artifacts", "imednet_workflows-0.4.0")
-    subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=flat_dir, check=True)
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=flat_dir,
+        env={**os.environ, "PACKAGES_JSON": '["plugins-workflows"]'},
+        check=True,
+    )
     assert {p.name for p in (flat_dir / "dist").iterdir()} == {
         "imednet_workflows-0.4.0-py3-none-any.whl",
     }
@@ -3719,13 +3782,14 @@ def test_wheel_verification_staging_supports_nested_and_flat_layouts(
     tampered = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script],
         cwd=flat_dir,
+        env={**os.environ, "PACKAGES_JSON": '["plugins-workflows"]'},
         capture_output=True,
         text=True,
         check=False,
     )
     assert tampered.returncode != 0
 
-    # Negative: flat layout without SHA256SUMS fails closed
+    # Negative: single-package flat layout without SHA256SUMS fails closed
     missing_dir = tmp_path / f"{job_id}_missing_sums"
     (missing_dir / "release-artifacts").mkdir(parents=True)
     (missing_dir / "release-artifacts" / "imednet_workflows-0.4.0-py3-none-any.whl").write_bytes(
@@ -3734,12 +3798,27 @@ def test_wheel_verification_staging_supports_nested_and_flat_layouts(
     missing = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script],
         cwd=missing_dir,
+        env={**os.environ, "PACKAGES_JSON": '["plugins-workflows"]'},
         capture_output=True,
         text=True,
         check=False,
     )
     assert missing.returncode != 0
-    assert "No built release artifacts found under release-artifacts/" in missing.stderr
+    assert "Missing artifact directory for planned package 'plugins-workflows'" in missing.stderr
+
+    # Negative: multi-package run with missing planned package fails closed even if flat SHA256SUMS exists
+    partial_dir = tmp_path / f"{job_id}_partial_multi"
+    _write_artifact_bundle(partial_dir / "release-artifacts", "imednet_workflows-0.4.0")
+    partial_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=partial_dir,
+        env={**os.environ, "PACKAGES_JSON": '["core", "plugins-workflows"]'},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert partial_res.returncode != 0
+    assert "Missing artifact directory for planned package 'core'" in partial_res.stderr
 
 
 @pytest.mark.skipif(
