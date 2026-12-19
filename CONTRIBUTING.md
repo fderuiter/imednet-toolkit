@@ -172,13 +172,17 @@ Releases are fully automated and driven by merged PR titles:
    hatch run docs
    ```
 3. Merge to `main` using **Squash and merge** so the PR title becomes the merged commit message.
-4. The `Automated Release` workflow runs `release-please` in manifest mode on `main` pushes and
+4. The `Automated Release` workflow runs `release-please` in manifest mode on eligible `main` pushes and
    opens/updates a Release PR with calculated semantic version and changelog updates for the package
    manifests under `packages/`.
 5. Maintainers trigger publication by approving and merging the bot-created Release PR.
 6. Do not run manual publish commands (`python -m build`, `twine upload`) from contributor branches.
 
 ### How releases work
+
+For release questions, share a public run link, package and failing step in
+[Discussion #2497](https://github.com/fderuiter/imednet-toolkit/discussions/2497).
+Remove sensitive data from logs and screenshots before posting.
 
 The repository uses [`release-please`](https://github.com/googleapis/release-please) in **manifest
 mode** (`release-please-config.json` + `.release-please-manifest.json`). Each workspace package
@@ -202,47 +206,78 @@ has an independent version and changelog:
 | `imednet-plugins-sinks` | `imednet-plugins-sinks-v<version>` | `imednet-plugins-sinks-v1.0.1` |
 | `imednet-tui` | `imednet-tui-v<version>` | `imednet-tui-v1.0.0` |
 
-**PyPI publishing:** the `Release` workflow in `.github/workflows/release.yml` splits PyPI
-publishing into companion-first jobs (`publish-companions`) followed by `publish-core`.
-Automated publishing runs from the merged release commit pushed to `main`.
-If Release Please finds the GitHub Releases already created after an earlier attempt,
-`scripts/release_plan.py` finds the version bumps by comparing the manifests before
-and after that push. The release job verifies that each matching GitHub tag points
-to the exact release commit before publishing. A push with no version bumps and no
-new GitHub Releases leaves publishing idle. Manual recovery is supported via `workflow_dispatch` on
-`main` (with an optional comma-separated `packages` input such as `plugins-tui` or
-`core,plugins-sinks`, defaulting to all configured workspace packages when omitted) or a release tag ref.
-Before signing SLSA build provenance attestations or uploading distributions, each publish job
-queries `https://pypi.org/pypi/<name>/<version>/json` and `https://pypi.org/pypi/<name>/json`
-(via `scripts/pypi_release_preflight.py --check-state`) to record `already_published` and
-`project_exists`, skipping attestation, PyPI upload, and checksum artifact upload when that version
-is already published on PyPI. Before uploading `imednet`, `publish-core` verifies that every
-companion distribution referenced by `packages/core/pyproject.toml` exists on PyPI so `core` never
-publishes ahead of missing companion dependencies. The post-publish `release-assets` job attaches
-`SHA256SUMS` to GitHub Releases without `--clobber` (skipping any release that already has a
-`SHA256SUMS` asset so published checksums remain immutable) and still attaches checksums for
-packages that succeeded if another publish job fails. The post-publish parity check covers the
-selected release packages, runs `pip install --dry-run` checks for documented `imednet[...]` extras,
-and runs the public quick start when the release includes the core SDK. The scheduled parity check
-covers the entire release manifest.
+#### From a change to a release PR
 
-```
-chore: release main commit (or manual workflow_dispatch)
-  → scripts/release_plan.py resolves bumped packages:
-      Step 1 (publish-companions):
-        plugins-workflows  → uploads imednet-workflows to PyPI
-        providers-airflow  → uploads apache-airflow-providers-imednet to PyPI
-        plugins-sinks      → uploads imednet-plugins-sinks to PyPI
-        plugins-tui        → uploads imednet-tui to PyPI
-      Step 2 (publish-core, gated on companions existing on PyPI):
-        core               → uploads imednet to PyPI
-```
+Use a Conventional Commit title and check the final squash message. For example,
+`fix(core): preserve empty fields during export` normally proposes a patch for a change
+under `packages/core/`. A new feature (`feat`) normally proposes a minor release. Flag a
+breaking change with `!` or a `BREAKING CHANGE:` footer and describe the migration. The
+[configuration](release-please-config.json) maps package paths and changelog sections.
+The [manifest](.release-please-manifest.json) tracks versions by path. Check the files
+changed as well as the title when reviewing which packages are included.
 
-Publishing uses pure PyPI Trusted Publishers (OIDC) via `pypa/gh-action-pypi-publish`. Zero
-long-lived PyPI API tokens are configured or used in GitHub Actions.
+[Automated Release](.github/workflows/release-please.yml) runs on eligible pushes to
+`main` and supports manual dispatch on `main`. Changes confined to docs, examples or
+Markdown generally skip the push trigger. Package READMEs and Markdown under package
+source directories are exceptions. A maintenance change can also run successfully
+without producing a release PR.
 
-**Pending Trusted Publisher recovery runbook:** PyPI rejects first-time OIDC uploads for brand-new
-projects with HTTP 400 (`Non-user identities cannot create new projects`). If `publish-companions`
+Release Please collects releasable changes into the bot's `chore: release main` PR.
+When the PR changes, the workflow runs `uv lock` and commits any lockfile diff. Wait
+for checks on the latest commit. Before merging, review the following items.
+
+- Match affected packages, version bumps, manifest entries and changelogs to the changes.
+- Check dependency bounds and `uv.lock`. Review migration notes for breaking changes.
+- Confirm required checks passed and the release is intended now. Merging this PR
+  authorizes the automated release. Leave it open to accumulate more changes.
+
+#### From a merged release PR to PyPI
+
+1. **Identify the release.** Release Please creates package tags and GitHub Releases.
+   Automated Release resolves the release commit and passes its SHA and released
+   paths to [Release](.github/workflows/release.yml). If a rerun finds existing
+   releases, [the planner](scripts/release_plan.py) compares the manifests before
+   and after the push. With no new releases or version bumps, publishing stays idle.
+2. **Check and build.** The plan checks package versions and GitHub Releases. For
+   the automatic handoff, each tag must resolve to the release SHA. The build creates
+   wheels, source distributions, SHA-256 checksums and CycloneDX software bills of
+   materials (SBOMs). Tests can include dependent packages beyond the publish list.
+3. **Verify artifacts.** The release gate checks workspace quality, applicable wheel
+   tests and coverage, contracts, metadata and clean-room source rebuilds. Investigate
+   a failed gate before retrying. Keep publication inside the workflow.
+4. **Publish companions first.** Each publish job checks PyPI for the version before
+   attesting provenance and the SBOM and uploading via [Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
+   Core checks that its companion dependencies exist on PyPI before uploading.
+   The `pypi` environment uses OpenID Connect (OIDC) for short-lived publishing
+   credentials. The release App key belongs only in `release-please`.
+5. **Confirm delivery.** Check the matching GitHub Releases for `SHA256SUMS` and
+   SBOMs, and confirm the intended versions on PyPI. The parity job checks selected
+   packages, exercises documented extras with a dry run and runs the public quick
+   start when core is included. Scheduled parity covers the full manifest.
+
+#### Verify authentication and recover a failed release
+
+Open the [Automated Release runs](https://github.com/fderuiter/imednet-toolkit/actions/workflows/release-please.yml)
+for the relevant commit. In **Release Please**, verify **Mint GitHub App Token** and
+**Run Release Please** both succeeded. A skipped **Publish Released Packages** is
+expected when the run only updates a PR. Verify publication separately for a release.
+
+| Symptom | Maintainer action |
+|---|---|
+| Credential check or token mint fails | Check both secret names, the App **Client ID**, the full matching PEM with line breaks, installation access and the three permissions below. Never print credentials in logs. |
+| Expected PR or checks are missing | Check the push filters, squash title, affected paths and existing release PR. Inspect the token step and checks on the latest lockfile commit. |
+| Version or tag mismatch | Compare the planned paths, manifest, package metadata and tag SHA with the release commit. Stop and investigate before retrying. Preserve published tags and assets. |
+| Some uploads succeeded | Check each package on PyPI and its GitHub Release assets. The workflow skips already published versions and preserves existing checksums. Verify missing assets separately because skipped uploads also skip checksum artifact creation. |
+
+Prefer rerunning the original failed run after correcting the cause. For manual
+publication recovery, open [Release](https://github.com/fderuiter/imednet-toolkit/actions/workflows/release.yml)
+and choose **Run workflow**. Select the matching release tag for one package, or
+verify the intended versions on `main` and supply comma-separated workspace names
+such as `core,plugins-sinks`. **An empty packages input on main selects all configured
+packages.** This can publish real distributions. Review the selected ref and package
+list before dispatch. Use Automated Release on `main` to reconcile release PRs and tags.
+
+A missing Pending Trusted Publisher can cause a first upload to fail with HTTP 400 (`Non-user identities cannot create new projects`). If `publish-companions`
 or `publish-core` fails on a new project (`project_exists=false`), the workflow prints the exact
 Pending Trusted Publisher fields. To recover:
 
@@ -256,13 +291,8 @@ Pending Trusted Publisher fields. To recover:
    - **Repository name:** `imednet-toolkit`
    - **Workflow name:** `release.yml`
    - **Environment name:** `pypi`
-3. Trigger `.github/workflows/release.yml` manually via `workflow_dispatch` on `main`. Already
-   published versions (such as `imednet` `2.1.0`) skip cleanly via `Check PyPI Publication State`,
-   while all pending companion distributions publish, attach `SHA256SUMS` assets, and pass
-   `Verify PyPI Parity & Quick Start`.
-
-**Changelog:** each package has its own `CHANGELOG.md` (e.g., `packages/core/CHANGELOG.md`).
-Release-please writes per-package changelogs automatically.
+3. Retry the failed run or use the scoped manual recovery above. Confirm the
+   selected distributions are on PyPI and inspect the parity job and release assets.
 
 **Version pinning:** to pin a specific release of each package:
 
@@ -277,25 +307,36 @@ pip install "imednet-tui==1.0.0"
 Changelogs and release notes per package are available on
 [GitHub Releases](https://github.com/fderuiter/imednet-toolkit/releases).
 
-Configuration requirements:
-- Automated Release PR creation, lockfile commits, and GitHub Release creation in
-  `.github/workflows/release-please.yml` work out of the box using `github.token` as a fallback
-  (and support manual `workflow_dispatch` on `main`). Configuring a repository-scoped GitHub App is
-  **optional**. When using `github.token`, Release PR updates do not automatically trigger
-  `pull_request` CI checks until a maintainer reopens the PR or configures the optional GitHub App
-  (granted `Contents`, `Issues`, and `Pull requests` read/write permissions on `imednet-toolkit`)
-  inside the dedicated `release-please` GitHub Actions environment (recommended: restrict deployment
-  branches to `main`) with `RELEASE_PLEASE_CLIENT_ID` (from the App's Client ID field) and
-  `RELEASE_PLEASE_PRIVATE_KEY` set via `gh secret set --env release-please`:
+#### Release credentials and maintenance
+
+- Automated Release requires a GitHub App installed only on `imednet-toolkit` with read/write
+  access to Contents, Issues, and Pull requests. Its short-lived token lets release PR updates
+  trigger CI. Restrict the `release-please` environment to the `main` branch and store
+  `RELEASE_PLEASE_CLIENT_ID` and `RELEASE_PLEASE_PRIVATE_KEY` there with
+  `gh secret set --env release-please`. If token creation fails, correct the credentials or
+  installation permissions and rerun the failed job. For initial setup, run:
   ```bash
   bash scripts/wizards/setup-release-please-app.sh
   ```
+- Keep the App private, disable webhooks and grant access only to this repository.
+  Review changes to release workflows and scripts before merging. Keep actions pinned
+  to full commit SHAs. The Release Please job uses read-only built-in permissions for
+  recovery checkout and the App installation token for writes. The publishing workflow
+  declares its own job permissions.
+- To [rotate a key](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps),
+  generate a new key on the same App, update the environment secret, verify a fresh
+  token mint, then revoke the previous key in the App settings. Remove temporary PEM
+  copies. If exposure is suspected, revoke the affected key promptly and review runs
+  and repository activity. Keep private keys and tokens out of issues and discussions.
 - Publishing requires PyPI Trusted Publishers (OIDC) configured for each package on PyPI (using
   Pending Trusted Publishers for brand-new projects; zero long-lived PyPI API tokens are used in CI).
   An interactive wizard is available to inspect live PyPI state and guide this multi-package setup:
   ```bash
   bash scripts/wizards/setup-pypi-oidc.sh
   ```
+
+#### Other repository settings
+
 - Live CI testing is an explicitly approved, manual workflow. It requires the `live-testing`
   GitHub environment and valid credentials; scheduled smoke testing has been retired:
   ```bash

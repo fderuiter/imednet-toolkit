@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v2.1.0...apache-airflow-providers-imednet-v2.2.0) (2026-12-19)
+
+
+### Features
+
+* **airflow:** resolve default study_key from connection at runtime ([#2418](https://github.com/fderuiter/imednet-toolkit/issues/2418)) ([c930e53](https://github.com/fderuiter/imednet-toolkit/commit/c930e53630991004c4e576731344e1b0ab0d3d13))
+* **auth:** add frozen OIDCVerificationConfig with isolated resolution ([#2415](https://github.com/fderuiter/imednet-toolkit/issues/2415)) ([d7dcb44](https://github.com/fderuiter/imednet-toolkit/commit/d7dcb44885d4c4204d41625ebdd329724a9a53a5))
+* validate SDTM domains and emit stderr export summaries ([#2409](https://github.com/fderuiter/imednet-toolkit/issues/2409)) ([0ee858a](https://github.com/fderuiter/imednet-toolkit/commit/0ee858a2c97ce4c7f2a3035b987cb1d207554137))
+
+
+### Bug Fixes
+
+* **airflow:** isolate Airflow connections from ambient environment variables ([#2404](https://github.com/fderuiter/imednet-toolkit/issues/2404)) ([fc54cfa](https://github.com/fderuiter/imednet-toolkit/commit/fc54cfac7d4abc56acc2ace6d7f9a96c62f50b33))
+* **airflow:** wire connection study_key into ImednetHook._config_from_connection ([#2446](https://github.com/fderuiter/imednet-toolkit/issues/2446)) ([b1f801c](https://github.com/fderuiter/imednet-toolkit/commit/b1f801c2a3eba96b4a6c84063eca95a6319e6e83))
+
 ## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v2.0.0...apache-airflow-providers-imednet-v2.1.0) (2026-12-14)
 
 
