@@ -19,6 +19,7 @@ dev = [
     "ruff==0.15.22",
     "typos==1.30.0",
     "pyyaml>=6.0.3,<7.0.0",
+    "types-PyYAML>=6.0.12,<7.0.0",
     "httpx[socks]>=0.28.1,<0.29.0",
     "pandas>=2.2.3,<3.0.0",
     "duckdb>=1.1.0,<2.0.0",
@@ -85,6 +86,7 @@ files = [
     "packages/plugins-tui/src/imednet_tui",
     "examples",
     "tests/typing/endpoint_contracts.py",
+    "scripts",
 ]
 exclude = '^(tests/(?!typing/endpoint_contracts\.py$).*|packages/.*/tests/.*|sandbox/.*)$'
 
@@ -132,6 +134,8 @@ module = [
     "jsonschema.*",
     "pyarrow",
     "pyarrow.*",
+    "playwright",
+    "playwright.*",
 ]
 ignore_missing_imports = true
 
@@ -412,7 +416,7 @@ fmt = "uv run --locked --all-packages --all-extras ruff format --check {args:.}"
 ruff-check = "uv run --locked --all-packages --all-extras ruff check {args:.}"
 model-stubs = "uv run --locked --all-packages --all-extras python -m imednet.models.engine --check"
 model-typecheck = "uv run --locked --all-packages --all-extras python -m imednet.models.engine --typecheck"
-mypy-check = "uv run --locked --all-packages --all-extras mypy {args:packages examples tests/typing/endpoint_contracts.py}"
+mypy-check = "uv run --locked --all-packages --all-extras mypy {args:packages examples tests/typing/endpoint_contracts.py scripts}"
 typos-check = "uv run --locked --all-packages --all-extras typos --force-exclude {args:.}"
 semgrep-check = 'uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}'
 audit = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py"

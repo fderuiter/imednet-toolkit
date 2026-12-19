@@ -29,6 +29,7 @@ Before proposing any code change, execute and pass all CI quality gates locally.
       hatch run lint:mypy-check packages/plugins-tui/src/imednet_tui
       hatch run lint:mypy-check examples
       hatch run lint:mypy-check tests/typing/endpoint_contracts.py
+      hatch run lint:mypy-check scripts
       hatch run verify-tests
 
 3. Fix every reported error before marking a task complete. Re-run until the entire sequence exits 0.

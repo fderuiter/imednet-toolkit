@@ -264,7 +264,8 @@ def _resolve_bound_expr(
         if spec is not None:
             with contextlib.suppress(Exception):
                 mod = importlib.import_module(spec[0])
-                return inspect.getattr_static(mod, spec[1], None)
+                resolved: object | None = inspect.getattr_static(mod, spec[1], None)
+                return resolved
     return None
 
 

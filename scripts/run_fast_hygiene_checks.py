@@ -55,10 +55,16 @@ def build_validate_docs_checks(repo_root: Path = ROOT) -> list[DocsCheck]:
 
     import scripts.validate_docs as vd
 
+    def _make_check(fn: Callable[..., object], root: Path) -> Callable[[], bool]:
+        def _run() -> bool:
+            return bool(fn(repo_root=root))
+
+        return _run
+
     checks: list[DocsCheck] = []
     for check_name in VALIDATE_DOCS_CHECKS:
-        check_fn = getattr(vd, check_name)
-        checks.append((check_name, lambda fn=check_fn, root=repo_root: bool(fn(repo_root=root))))
+        check_fn: Callable[..., object] = getattr(vd, check_name)
+        checks.append((check_name, _make_check(check_fn, repo_root)))
     return checks
 
 

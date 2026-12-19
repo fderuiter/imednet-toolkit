@@ -286,7 +286,9 @@ def _assert_guardrail_contract(
 
     local_repo = next(repo for repo in hooks["repos"] if repo["repo"] == "local")
     local_hooks_by_id = {h["id"]: h for h in local_repo["hooks"]}
-    assert {"check-root-sanitization", "check-model-stubs", "zizmor"} <= set(local_hooks_by_id)
+    assert {"check-root-sanitization", "check-model-stubs", "zizmor", "mypy-scripts"} <= set(
+        local_hooks_by_id
+    )
     root_hook = local_hooks_by_id["check-root-sanitization"]
     assert (
         root_hook["entry"]
@@ -324,6 +326,16 @@ def _assert_guardrail_contract(
     assert not zizmor_files_re.search("README.md")
     assert (ROOT / ".github/zizmor.yml").is_file()
     assert not (ROOT / "zizmor.yml").exists()
+
+    mypy_scripts_hook = local_hooks_by_id["mypy-scripts"]
+    assert "mypy scripts" in mypy_scripts_hook["entry"]
+    assert mypy_scripts_hook.get("pass_filenames") is False
+    assert mypy_scripts_hook.get("always_run") is not True
+    mypy_scripts_files_re = re.compile(str(mypy_scripts_hook["files"]))
+    assert mypy_scripts_files_re.search("scripts/run_quality_gates.py")
+    assert mypy_scripts_files_re.search("scripts/wizards/setup_wizard.py")
+    assert not mypy_scripts_files_re.search("packages/core/src/imednet/sdk.py")
+    assert not mypy_scripts_files_re.search("README.md")
 
     ruff_lint = project["tool"]["ruff"]["lint"]
     assert set(ruff_lint["select"]) == EXPECTED_RUFF_SELECT
@@ -462,7 +474,7 @@ def _assert_guardrail_contract(
     )
     assert (
         lint_scripts["mypy-check"]
-        == f"{locked_uv_prefix}mypy {{args:packages examples tests/typing/endpoint_contracts.py}}"
+        == f"{locked_uv_prefix}mypy {{args:packages examples tests/typing/endpoint_contracts.py scripts}}"
     )
     mypy_cfg = project["tool"]["mypy"]
     assert "mypy_path" not in mypy_cfg
@@ -470,6 +482,16 @@ def _assert_guardrail_contract(
     assert mypy_cfg.get("strict") is True
     assert mypy_cfg.get("warn_unused_ignores") is not False
     assert mypy_cfg.get("warn_redundant_casts") is not False
+    assert "scripts" in mypy_cfg.get("files", [])
+    assert any(d.startswith("types-PyYAML") for d in dev_deps)
+    assert not any(d.lower().startswith("playwright") for d in dev_deps)
+    ignored_import_modules = {
+        mod
+        for override in mypy_cfg.get("overrides", [])
+        if override.get("ignore_missing_imports") is True
+        for mod in override.get("module", [])
+    }
+    assert {"playwright", "playwright.*"} <= ignored_import_modules
     assert "{args:packages scripts}" in lint_scripts["semgrep-check"]
     for pkg_scoped_task in ("vulture-check", "pylint-sim", "symilar-check"):
         assert "{args:packages}" in lint_scripts[pkg_scoped_task]

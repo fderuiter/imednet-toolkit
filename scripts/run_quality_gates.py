@@ -151,6 +151,7 @@ def build_commands(
                     "packages",
                     "examples",
                     "tests/typing/endpoint_contracts.py",
+                    "scripts",
                 ],
             ),
             (
