@@ -9,6 +9,7 @@ Checks:
 4. No deprecated ``#gh-dark-mode-only`` or ``#gh-light-mode-only`` URL fragments.
 5. Every ``<img>`` tag has non-empty ``alt`` text and all local ``src`` / ``srcset``
    asset references resolve to existing files on disk.
+6. ``.github/SECURITY.md`` includes at least one ``https://`` reporting URL.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ DEFAULT_PROSE_FILES: tuple[str, ...] = (
     "CONTRIBUTING.md",
     ".github/SECURITY.md",
 )
+
+_SECURITY_POLICY_PATH = ".github/SECURITY.md"
 
 BANNED_AI_WORDS: tuple[str, ...] = (
     "delve",
@@ -76,6 +79,7 @@ _MD_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.*)$")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _URL_RE = re.compile(r"https?://\S+")
+_HTTPS_URL_RE = re.compile(r"https://[^\s)>\"']+")
 _DEPRECATED_GH_FRAGMENT_RE = re.compile(r"#gh-(?:dark|light)-mode-only\b", re.IGNORECASE)
 
 # Common Unicode emoji ranges (symbols, pictographs, dingbats, variation selectors).
@@ -180,6 +184,15 @@ def _check_markdown_prose_and_structure(path: Path, root: Path) -> list[str]:
     return errors
 
 
+def _check_security_policy_reporting_url(path: Path, root: Path) -> list[str]:
+    """Return an error if the security policy omits all ``https://`` reporting URLs."""
+    rel = path.relative_to(root).as_posix()
+    text = path.read_text(encoding="utf-8")
+    if not _HTTPS_URL_RE.search(text):
+        return [f"{rel}: Security policy must include at least one https:// reporting URL."]
+    return []
+
+
 def lint_repository(repo_root: Path | None = None) -> list[str]:
     """Run all README humanization and asset integrity checks on *repo_root*."""
     root = (repo_root or REPO_ROOT).resolve()
@@ -192,6 +205,8 @@ def lint_repository(repo_root: Path | None = None) -> list[str]:
             continue
         errors.extend(_check_typographic_dashes(file_path, root))
         errors.extend(_check_markdown_prose_and_structure(file_path, root))
+        if rel_path == _SECURITY_POLICY_PATH:
+            errors.extend(_check_security_policy_reporting_url(file_path, root))
 
     assets_dir = root / "docs" / "assets"
     if assets_dir.is_dir():
