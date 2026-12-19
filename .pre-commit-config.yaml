@@ -64,3 +64,9 @@ repos:
         language: system
         pass_filenames: false
         files: ^\.github/(workflows/.*\.ya?ml|actions/.*/action\.ya?ml|zizmor\.ya?ml)$
+      - id: mypy-scripts
+        name: Typecheck CI Scripts (mypy)
+        entry: uv run --locked --inexact --all-packages --all-extras mypy scripts
+        language: system
+        pass_filenames: false
+        files: ^scripts/.*\.py$

@@ -10,19 +10,27 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-try:
+if TYPE_CHECKING:
     from scripts.ci_plan import (
         PACKAGE_COVERAGE_TARGETS,
         select_package_tests,
         select_workspace_contract_tests,
     )
-except ModuleNotFoundError:
-    from ci_plan import (  # type: ignore[no-redef]
-        PACKAGE_COVERAGE_TARGETS,
-        select_package_tests,
-        select_workspace_contract_tests,
-    )
+else:
+    try:
+        from scripts.ci_plan import (
+            PACKAGE_COVERAGE_TARGETS,
+            select_package_tests,
+            select_workspace_contract_tests,
+        )
+    except ModuleNotFoundError:
+        from ci_plan import (
+            PACKAGE_COVERAGE_TARGETS,
+            select_package_tests,
+            select_workspace_contract_tests,
+        )
 
 CommandRunner = Callable[[Sequence[str], Path, Mapping[str, str]], int]
 

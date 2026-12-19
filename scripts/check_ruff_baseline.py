@@ -444,14 +444,16 @@ def _validate_ruff_config(
     else:
         line_length = raw_line_length
 
-    select_rules = (
-        set(lint_cfg.get("select", [])) if isinstance(lint_cfg.get("select"), list) else set()
+    raw_select = lint_cfg.get("select")
+    select_rules: set[str] = (
+        {r for r in raw_select if isinstance(r, str)} if isinstance(raw_select, list) else set()
     )
     if "C901" not in select_rules:
         errors.append("Missing required rule 'C901' in [tool.ruff.lint].select")
 
-    global_ignores = (
-        set(lint_cfg.get("ignore", [])) if isinstance(lint_cfg.get("ignore"), list) else set()
+    raw_ignore = lint_cfg.get("ignore")
+    global_ignores: set[str] = (
+        {r for r in raw_ignore if isinstance(r, str)} if isinstance(raw_ignore, list) else set()
     )
     forbidden_present = sorted(global_ignores & FORBIDDEN_GLOBAL_IGNORES)
     if forbidden_present:

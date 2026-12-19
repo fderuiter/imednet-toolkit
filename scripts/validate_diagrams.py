@@ -1,15 +1,18 @@
 """Script to validate mermaid diagram references."""
 
+from __future__ import annotations
+
 import ast
 import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 
 
-def get_code_symbols(search_dirs):
+def get_code_symbols(search_dirs: Iterable[str]) -> set[str]:
     """Extract code symbols from given directories."""
-    symbols = set()
+    symbols: set[str] = set()
     for directory in search_dirs:
         for root, _, files in os.walk(directory):
             for file in files:
@@ -31,7 +34,7 @@ def get_code_symbols(search_dirs):
     return symbols
 
 
-def get_facade_signatures():
+def get_facade_signatures() -> set[str]:
     """Return explicit facade signatures."""
     return {
         "subjects.list",
@@ -46,13 +49,13 @@ def get_facade_signatures():
     }
 
 
-def clean_label(label):
+def clean_label(label: str) -> str:
     """Clean the label by removing parentheses."""
     c = re.sub(r'\(.*?\)', '', label).strip()
     return c.replace('?', '').strip()
 
 
-def extract_acc_title(lines):
+def extract_acc_title(lines: Iterable[str]) -> str | None:
     """Extract non-empty accTitle value from Mermaid lines if present."""
     for line in lines:
         stripped = line.strip()
@@ -63,9 +66,9 @@ def extract_acc_title(lines):
     return None
 
 
-def extract_nodes_from_mermaid_lines(lines):
+def extract_nodes_from_mermaid_lines(lines: Iterable[str]) -> dict[str, str]:
     """Extract node ID -> label mappings while skipping accessibility directives."""
-    nodes = {}
+    nodes: dict[str, str] = {}
     in_acc_descr_block = False
     for line in lines:
         line_strip = line.strip()
@@ -134,10 +137,12 @@ def extract_nodes_from_mermaid_lines(lines):
     return nodes
 
 
-def collect_rst_mermaid_directives(docs_root):
+def collect_rst_mermaid_directives(
+    docs_root: str,
+) -> tuple[list[tuple[str, int, str]], list[tuple[str, int, list[str]]]]:
     """Collect external and inline ``.. mermaid::`` directives across docs/**/*.rst."""
-    external_refs = []
-    inline_blocks = []
+    external_refs: list[tuple[str, int, str]] = []
+    inline_blocks: list[tuple[str, int, list[str]]] = []
     directive_re = re.compile(r"^(\s*)\.\.\s+mermaid::(?:\s+(.*))?$")
 
     for root, dirs, files in os.walk(docs_root):
@@ -162,7 +167,7 @@ def collect_rst_mermaid_directives(docs_root):
                 start_line = idx + 1
                 idx += 1
 
-                block_lines = []
+                block_lines: list[str] = []
                 while idx < len(raw_lines):
                     cur = raw_lines[idx]
                     stripped = cur.strip()
@@ -187,7 +192,7 @@ def collect_rst_mermaid_directives(docs_root):
     return external_refs, inline_blocks
 
 
-def main():
+def main() -> None:
     """Run the diagram validation."""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     docs_root = os.path.join(base_dir, "docs")
@@ -209,7 +214,7 @@ def main():
     facade_sigs = get_facade_signatures()
     all_symbols = code_symbols | facade_sigs
 
-    errors = []
+    errors: list[str] = []
 
     for file in sorted(os.listdir(docs_dir)):
         if not file.endswith(".mmd"):

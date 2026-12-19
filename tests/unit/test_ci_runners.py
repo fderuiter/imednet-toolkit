@@ -64,6 +64,7 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         "packages",
         "examples",
         "tests/typing/endpoint_contracts.py",
+        "scripts",
     ]
     assert cmd_map["model-stubs-check"] == [
         "/usr/bin/python3",
