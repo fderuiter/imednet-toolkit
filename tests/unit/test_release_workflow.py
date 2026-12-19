@@ -544,9 +544,8 @@ def test_release_please_concurrency(release_please_workflow: dict) -> None:
 
 def test_release_please_permissions_and_app_token_scoping(
     release_please_workflow: dict,
-    tmp_path: Path,
 ) -> None:
-    """Verify fallback permissions, conditional GitHub App token minting with client-id, and main scoping."""
+    """Require App authentication for release writes on main."""
     raw_source = RELEASE_PLEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "secrets.GITHUB_TOKEN" not in raw_source
     assert "RELEASE_PLEASE_APP_ID" not in raw_source
@@ -554,10 +553,9 @@ def test_release_please_permissions_and_app_token_scoping(
     assert release_please_workflow.get("permissions") == {}
     job = release_please_workflow["jobs"]["release-please"]
     assert job["if"] == "${{ github.ref == 'refs/heads/main' }}"
-    assert job["permissions"] == {
-        "contents": "write",
-        "pull-requests": "write",
-    }
+    assert job["environment"] == "release-please"
+    assert job["permissions"] == {"contents": "read"}
+    assert "github.token" not in raw_source
 
     steps = job["steps"]
     for step in steps:
@@ -581,30 +579,26 @@ def test_release_please_permissions_and_app_token_scoping(
 
     if shutil.which("bash") is not None:
         for client_id, private_key, expected in (
-            ("Iv23liExampleClientId", "test-key-material", "configured=true"),
-            ("", "test-key-material", "configured=false"),
-            ("Iv23liExampleClientId", "", "configured=false"),
-            ("", "", "configured=false"),
-            ("   ", "test-key-material", "configured=false"),
+            ("Iv23liExampleClientId", "test-key-material", 0),
+            ("", "test-key-material", 1),
+            ("Iv23liExampleClientId", "", 1),
+            ("", "", 1),
+            ("   ", "test-key-material", 1),
         ):
-            out_file = tmp_path / "cred_check_out"
-            out_file.write_text("", encoding="utf-8")
-            subprocess.run(
+            result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", check_step["run"]],
-                env={
-                    **os.environ,
-                    "APP_CLIENT_ID": client_id,
-                    "APP_PRIVATE_KEY": private_key,
-                    "GITHUB_OUTPUT": str(out_file),
-                },
+                env={**os.environ, "APP_CLIENT_ID": client_id, "APP_PRIVATE_KEY": private_key},
                 capture_output=True,
                 text=True,
-                check=True,
+                check=False,
             )
-            assert out_file.read_text(encoding="utf-8").splitlines() == [expected]
+            assert result.returncode == expected
+            if expected:
+                assert "::error::" in result.stdout
+                assert "test-key-material" not in result.stdout + result.stderr
 
     token_step = next(s for s in steps if s.get("id") == "app-token")
-    assert token_step["if"] == "${{ steps.check-app-creds.outputs.configured == 'true' }}"
+    assert "if" not in token_step
     assert token_step["uses"].startswith("actions/create-github-app-token@")
     token_with = token_step["with"]
     assert "app-id" not in token_with
@@ -619,7 +613,7 @@ def test_release_please_permissions_and_app_token_scoping(
         "permission-pull-requests": "write",
     }
 
-    expected_token_expr = "${{ steps.app-token.outputs.token || github.token }}"
+    expected_token_expr = "${{ steps.app-token.outputs.token }}"
     release_step = next(s for s in steps if s.get("id") == "release")
     assert release_step["uses"].startswith("googleapis/release-please-action@")
     assert release_step["with"]["token"] == expected_token_expr
@@ -696,9 +690,7 @@ def test_release_please_lockfile_push_credential_redaction(
     lock_step = next(s for s in steps if s.get("name") == "Update uv lockfile")
     script = lock_step["run"]
 
-    assert lock_step["env"] == {
-        "RELEASE_TOKEN": "${{ steps.app-token.outputs.token || github.token }}"
-    }
+    assert lock_step["env"] == {"RELEASE_TOKEN": "${{ steps.app-token.outputs.token }}"}
     assert "GH_TOKEN" not in script
     assert "https://" not in script
     assert "@github.com" not in script
@@ -1118,18 +1110,28 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
 
     stage_vars = re.findall(r"^TOTAL_STAGES=(\d+)", wizard_text, flags=re.MULTILINE)
     stage_calls = re.findall(r'^\s*stage\s+"([^"]+)"', wizard_text, flags=re.MULTILINE)
-    assert stage_vars and int(stage_vars[-1]) == len(stage_calls) == 4
+    assert stage_vars and int(stage_vars[-1]) == len(stage_calls) == 5
 
     app_open_url = re.search(r"(open_url\(\)\s*\{[\s\S]*?\n\})", wizard_text)
     pypi_open_url = re.search(r"(open_url\(\)\s*\{[\s\S]*?\n\})", pypi_wizard_text)
     assert app_open_url is not None and pypi_open_url is not None
     assert app_open_url.group(1) == pypi_open_url.group(1)
 
+    assert "--env" in wizard_text
     stages_section = wizard_text.split("# STAGES:", maxsplit=1)[1]
-    assert "set_secret RELEASE_PLEASE_CLIENT_ID" in stages_section
+    assert "environments/release-please" in stages_section
+    assert (
+        'set_secret RELEASE_PLEASE_CLIENT_ID "$RELEASE_PLEASE_CLIENT_ID" release-please'
+        in stages_section
+    )
     assert "RELEASE_PLEASE_APP_ID" not in stages_section
-    assert "set_secret RELEASE_PLEASE_PRIVATE_KEY" in stages_section
-    assert "optional" in stages_section.lower()
+    assert (
+        'set_secret RELEASE_PLEASE_PRIVATE_KEY "$RELEASE_PLEASE_PRIVATE_KEY" release-please'
+        in stages_section
+    )
+    assert "gh secret set --env release-please RELEASE_PLEASE_CLIENT_ID" in stages_section
+    assert "gh secret set --env release-please RELEASE_PLEASE_PRIVATE_KEY" in stages_section
+    assert "Automated Release requires a GitHub App" in stages_section
     assert "write_env " not in stages_section
 
     if shutil.which("bash") is not None:
@@ -1145,8 +1147,10 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
     assert "RELEASE_PLEASE_CLIENT_ID" in contributing_text
     assert "RELEASE_PLEASE_APP_ID" not in contributing_text
     assert "RELEASE_PLEASE_PRIVATE_KEY" in contributing_text
+    assert "release-please" in contributing_text
+    assert "gh secret set --env release-please" in contributing_text
     assert "scripts/wizards/setup-release-please-app.sh" in contributing_text
-    assert "optional" in contributing_text.lower()
+    assert "Automated Release requires a GitHub App" in contributing_text
 
 
 def test_all_six_workspace_manifests_pin_hatchling_bounds() -> None:
@@ -2302,7 +2306,7 @@ def test_release_please_resolves_released_commit_sha_and_passes_release_ref(
     resolve_step = next(s for s in steps if s.get("id") == "resolve-release-ref")
     assert resolve_step["if"] == "${{ steps.release.outputs.releases_created == 'true' }}"
     assert resolve_step["env"] == {
-        "GH_TOKEN": "${{ steps.app-token.outputs.token || github.token }}",
+        "GH_TOKEN": "${{ steps.app-token.outputs.token }}",
         "PATHS_RELEASED": "${{ steps.release.outputs.paths_released }}",
         "RELEASE_OUTPUTS": "${{ toJSON(steps.release.outputs) }}",
     }
@@ -3084,7 +3088,7 @@ def test_release_please_enforces_core_latest_badge_and_migration_notes(
     enforce_step = next(s for s in steps if s.get("id") == "enforce-latest-release")
     assert enforce_step["if"] == "${{ steps.release.outputs.releases_created == 'true' }}"
     assert enforce_step["env"] == {
-        "GH_TOKEN": "${{ steps.app-token.outputs.token || github.token }}",
+        "GH_TOKEN": "${{ steps.app-token.outputs.token }}",
         "PATHS_RELEASED": "${{ steps.release.outputs.paths_released }}",
         "RELEASE_OUTPUTS": "${{ toJSON(steps.release.outputs) }}",
     }

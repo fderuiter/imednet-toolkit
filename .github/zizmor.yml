@@ -11,3 +11,8 @@ rules:
     # GITHUB_ENV/GITHUB_PATH writes elsewhere continue to fail.
     ignore:
       - action.yml:77:7
+  superfluous-actions:
+    # pre-commit-autoupdate.yml intentionally uses peter-evans/create-pull-request
+    # for idempotent branch creation, commit pushing, and PR labeling.
+    ignore:
+      - pre-commit-autoupdate.yml:43:15

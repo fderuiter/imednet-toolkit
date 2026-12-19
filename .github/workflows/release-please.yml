@@ -27,14 +27,9 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Grant contents and pull-requests write permissions so github.token can
-    # serve as a fallback when optional GitHub App secrets are unset. When
-    # RELEASE_PLEASE_CLIENT_ID and RELEASE_PLEASE_PRIVATE_KEY are configured,
-    # the workflow mints a short-lived GitHub App installation token so
-    # Release PR updates automatically trigger pull_request CI checks.
+    environment: release-please
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read # Check out commits for release recovery
     outputs:
       paths_released: ${{ steps.recover-release.outputs.paths_released || steps.release.outputs.paths_released }}
       release_ref: ${{ steps.resolve-release-ref.outputs.release_ref || steps.recover-release.outputs.release_ref }}
@@ -45,15 +40,13 @@ jobs:
           APP_CLIENT_ID: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
         run: |
-          if [[ -n "${APP_CLIENT_ID//[[:space:]]/}" && -n "${APP_PRIVATE_KEY//[[:space:]]/}" ]]; then
-            echo "configured=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          if [[ -z "${APP_CLIENT_ID//[[:space:]]/}" || -z "${APP_PRIVATE_KEY//[[:space:]]/}" ]]; then
+            echo "::error::Set RELEASE_PLEASE_CLIENT_ID and RELEASE_PLEASE_PRIVATE_KEY in the release-please environment."
+            exit 1
           fi
 
       - name: Mint GitHub App Token
         id: app-token
-        if: ${{ steps.check-app-creds.outputs.configured == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RELEASE_PLEASE_CLIENT_ID }}
@@ -68,13 +61,13 @@ jobs:
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          token: ${{ steps.app-token.outputs.token || github.token }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Resolve Released Commit SHA
         id: resolve-release-ref
         if: ${{ steps.release.outputs.releases_created == 'true' }}
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
           RELEASE_OUTPUTS: ${{ toJSON(steps.release.outputs) }}
         run: |
@@ -189,14 +182,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.resolve-release-ref.outputs.release_ref }}
-          token: ${{ steps.app-token.outputs.token || github.token }}
+          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
 
       - name: Enforce Core Latest Release & Migration Notes
         id: enforce-latest-release
         if: ${{ steps.release.outputs.releases_created == 'true' }}
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
           RELEASE_OUTPUTS: ${{ toJSON(steps.release.outputs) }}
         run: |
@@ -212,7 +205,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: release-please--branches--main
-          token: ${{ steps.app-token.outputs.token || github.token }}
+          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -226,7 +219,7 @@ jobs:
       - name: Update uv lockfile
         if: ${{ steps.release.outputs.prs_created == 'true' }}
         env:
-          RELEASE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          RELEASE_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           uv lock
           if ! git diff --quiet uv.lock; then
@@ -248,9 +241,9 @@ jobs:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_ref != '' && needs.release-please.outputs.paths_released != '' }}
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # Attach release checksum manifests and update GitHub Releases
+      id-token: write # Mint OIDC tokens for PyPI Trusted Publishing
+      attestations: write # Generate build provenance attestations for release artifacts
     uses: ./.github/workflows/release.yml
     with:
       paths_released: ${{ needs.release-please.outputs.paths_released }}

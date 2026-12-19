@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import time
 import types
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -21,8 +22,10 @@ from scripts.build_docs import (
     write_wheel_manifest,
 )
 from scripts.validate_docs import (
+    _MD_LINK_RE,
     RETIRED_GITHUB_LABELS,
     WORKSPACE_PACKAGE_IDS,
+    _extract_markdown_links,
     _find_stale_schema_cache_claims,
     _verify_api_reference_parity,
     _verify_core_html,
@@ -2387,3 +2390,47 @@ def test_check_hatch_run_commands_validates_declared_and_rejects_raw(
             assert f"{rel_path}:2" in captured
         finally:
             target_file.write_text(original, encoding="utf-8")
+
+
+def test_extract_markdown_links_handles_labels_targets_and_image_exclusions(
+    tmp_path: Path,
+) -> None:
+    """_extract_markdown_links supports standard links, code labels with brackets, angle targets, and skips images."""
+    md_file = tmp_path / "sample.md"
+    md_file.write_text(
+        "\n".join(
+            [
+                "# Sample",
+                'See [Docs](https://example.com/docs) and [Titled](https://example.com/titled "Title").',
+                "Code label: [`items[0]`](https://example.com/code) and [use `a[b]` here](https://example.com/multi).",
+                "Angle target: [Guide](<https://example.com/my guide>).",
+                "Images ignored: ![Logo](https://example.com/logo.png) and ![`img[0]`](https://example.com/img.png).",
+                "Autolink: <https://example.com/auto>.",
+                "```markdown",
+                "[Fenced](https://example.com/fenced)",
+                "```",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert _extract_markdown_links(md_file) == [
+        (2, "https://example.com/docs"),
+        (2, "https://example.com/titled"),
+        (3, "https://example.com/code"),
+        (3, "https://example.com/multi"),
+        (4, "https://example.com/my guide"),
+        (6, "https://example.com/auto"),
+    ]
+
+
+def test_md_link_regex_bounded_time_on_backtick_heavy_input() -> None:
+    """_MD_LINK_RE finishes in bounded linear time on unclosed brackets with repeated backticks."""
+    payload = "[" + "`" * 1000 + "!"
+    start = time.perf_counter()
+    match = _MD_LINK_RE.search(payload)
+    elapsed = time.perf_counter() - start
+
+    assert match is None
+    assert elapsed < 0.5

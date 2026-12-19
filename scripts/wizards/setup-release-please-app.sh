@@ -150,19 +150,28 @@ write_env() {
   printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
 }
 
-# set_secret NAME VALUE sets a GitHub Actions repo secret via gh. Falls back
-# to a warning (and records it) if gh is unavailable or unauthenticated.
+# set_secret NAME VALUE [ENV] sets a GitHub Actions repo or environment secret via gh.
+# Falls back to a warning (and records it) if gh is unavailable or unauthenticated.
 set_secret() {
-  local name="$1" value="$2"
+  local name="$1" value="$2" env="${3:-}"
+  local -a env_args=()
+  local target_desc="GitHub secret $name"
+  local manual_cmd="gh secret set $name"
+  if [[ -n "$env" ]]; then
+    env_args=(--env "$env")
+    target_desc="GitHub environment secret $name (env: $env)"
+    manual_cmd="gh secret set --env $env $name"
+  fi
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if printf '%s' "$value" | gh secret set "$name" >/dev/null 2>&1; then
+    if printf '%s' "$value" | gh secret set --repo fderuiter/imednet-toolkit "${env_args[@]}" "$name" >/dev/null 2>&1; then
       WRITTEN_SECRET+=("$name")
-      printf '  %s✓ set%s GitHub secret %s\n' "$GREEN" "$RESET" "$name"
+      printf '  %s✓ set%s %s\n' "$GREEN" "$RESET" "$target_desc"
       return
     fi
   fi
-  SKIPPED+=("GitHub secret $name (set it manually: gh secret set $name)")
-  warn "skipped GitHub secret $name: gh not ready; set it later"
+  SKIPPED+=("$target_desc (set it manually: $manual_cmd)")
+  warn "Could not set $target_desc. Check GitHub CLI access and environment settings."
+  return 1
 }
 
 # set_var NAME VALUE sets a GitHub Actions repo variable (non-secret).
@@ -181,7 +190,7 @@ set_var() {
 # finish clears, then shows a closing summary of everything configured.
 finish() {
   _clear
-  printf '\n%s%s  ✓ Setup complete%s\n' "$BOLD" "$GREEN" "$RESET"
+  printf '\n%s%s  Setup summary%s\n' "$BOLD" "$GREEN" "$RESET"
   (( ${#WRITTEN_ENV[@]} ))    && note "wrote ${#WRITTEN_ENV[@]} value(s) to $ENV_FILE: ${WRITTEN_ENV[*]}"
   (( ${#WRITTEN_SECRET[@]} )) && note "set ${#WRITTEN_SECRET[@]} GitHub secret(s): ${WRITTEN_SECRET[*]}"
   if (( ${#SKIPPED[@]} )); then
@@ -196,16 +205,14 @@ finish() {
 # Replace the example below. Set TOTAL_STAGES to match the stages you write.
 # ──────────────────────────────────────────────────────────────────────────
 
-TOTAL_STAGES=4
+TOTAL_STAGES=5
 
 banner "Release-Please GitHub App Credential Setup"
 
 # ── Stage 1: Register Repository-Scoped GitHub App ────────────────────────
 stage "GitHub App: Register Repository-Scoped App"
-say "This GitHub App is optional: Automated Release (.github/workflows/release-please.yml)"
-say "falls back to github.token when App secrets are unset. Configuring this App"
-say "mints a short-lived installation token so Release PR updates automatically"
-say "trigger pull_request CI checks."
+say "Automated Release requires a GitHub App to mint a short-lived installation token."
+say "Release PR updates made with this token trigger pull_request CI checks."
 open_url "https://github.com/settings/apps/new"
 step "Fill in the new GitHub App registration form:"
 step "  • GitHub App name:  imednet-toolkit-release-bot (or another unique name)"
@@ -219,19 +226,39 @@ step "Under 'Where can this GitHub App be installed?', choose 'Only on this acco
 step "Click 'Create GitHub App'."
 pause "Press Enter once the GitHub App is created..."
 
-# ── Stage 2: Store GitHub App Client ID Secret ────────────────────────────
-stage "GitHub Secret: RELEASE_PLEASE_CLIENT_ID"
+# ── Stage 2: Create release-please GitHub Environment ─────────────────────
+stage "GitHub Environment: release-please"
+say "Automated Release (.github/workflows/release-please.yml) scopes the GitHub App"
+say "secrets to the dedicated 'release-please' environment so deployment branch"
+say "policies can restrict credential access to 'main'."
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  if gh api "repos/fderuiter/imednet-toolkit/environments/release-please" >/dev/null 2>&1 ||
+     gh api --method PUT "repos/fderuiter/imednet-toolkit/environments/release-please" >/dev/null 2>&1; then
+    say "✓ Ensured GitHub environment 'release-please' exists."
+  else
+    warn "Could not create 'release-please' environment via gh api; create it in the browser."
+  fi
+else
+  SKIPPED+=("GitHub environment release-please (create it under Settings -> Environments)")
+fi
+open_url "https://github.com/fderuiter/imednet-toolkit/settings/environments"
+step "Confirm an environment named 'release-please' exists (or click 'New environment' to create it)."
+note "Restrict 'Deployment branches and tags' to 'Selected branches' -> 'main'."
+pause "Press Enter once the 'release-please' environment is ready..."
+
+# ── Stage 3: Store GitHub App Client ID Secret ────────────────────────────
+stage "GitHub Environment Secret: RELEASE_PLEASE_CLIENT_ID"
 say "On the GitHub App 'General' settings page, locate the 'Client ID' near the top."
 ask_secret RELEASE_PLEASE_CLIENT_ID "Paste the GitHub App Client ID:"
 if [[ -n "$RELEASE_PLEASE_CLIENT_ID" ]]; then
-  set_secret RELEASE_PLEASE_CLIENT_ID "$RELEASE_PLEASE_CLIENT_ID"
+  set_secret RELEASE_PLEASE_CLIENT_ID "$RELEASE_PLEASE_CLIENT_ID" release-please || true
 else
-  SKIPPED+=("GitHub secret RELEASE_PLEASE_CLIENT_ID (set it manually: gh secret set RELEASE_PLEASE_CLIENT_ID)")
-  warn "RELEASE_PLEASE_CLIENT_ID was left blank; Automated Release will fall back to github.token until set."
+  SKIPPED+=("GitHub environment secret RELEASE_PLEASE_CLIENT_ID (set it manually: gh secret set --env release-please RELEASE_PLEASE_CLIENT_ID)")
+  warn "RELEASE_PLEASE_CLIENT_ID was left blank; Automated Release requires this secret."
 fi
 
-# ── Stage 3: Generate & Store Private Key Secret ──────────────────────────
-stage "GitHub Secret: RELEASE_PLEASE_PRIVATE_KEY"
+# ── Stage 4: Generate & Store Private Key Secret ──────────────────────────
+stage "GitHub Environment Secret: RELEASE_PLEASE_PRIVATE_KEY"
 say "On the same GitHub App 'General' settings page, scroll to 'Private keys'."
 step "Click 'Generate a private key'. GitHub downloads a .pem file to your computer."
 ask PEM_FILE_PATH "Enter path to the downloaded .pem file (or leave blank to paste manually):"
@@ -259,19 +286,19 @@ if [[ -z "$RELEASE_PLEASE_PRIVATE_KEY" ]]; then
 fi
 
 if [[ -n "$RELEASE_PLEASE_PRIVATE_KEY" ]]; then
-  set_secret RELEASE_PLEASE_PRIVATE_KEY "$RELEASE_PLEASE_PRIVATE_KEY"
-  if [[ -n "$PEM_FILE_PATH" && -f "$PEM_FILE_PATH" ]]; then
+  if set_secret RELEASE_PLEASE_PRIVATE_KEY "$RELEASE_PLEASE_PRIVATE_KEY" release-please &&
+     [[ -n "$PEM_FILE_PATH" && -f "$PEM_FILE_PATH" ]]; then
     if confirm "Delete the local downloaded key file ($PEM_FILE_PATH) now?"; then
       rm -f "$PEM_FILE_PATH"
       say "✓ Removed local .pem file."
     fi
   fi
 else
-  SKIPPED+=("GitHub secret RELEASE_PLEASE_PRIVATE_KEY (set it manually: gh secret set RELEASE_PLEASE_PRIVATE_KEY < app-key.pem)")
-  warn "RELEASE_PLEASE_PRIVATE_KEY was empty; Automated Release will fall back to github.token until set."
+  SKIPPED+=("GitHub environment secret RELEASE_PLEASE_PRIVATE_KEY (set it manually: gh secret set --env release-please RELEASE_PLEASE_PRIVATE_KEY < app-key.pem)")
+  warn "RELEASE_PLEASE_PRIVATE_KEY was empty; Automated Release requires this secret."
 fi
 
-# ── Stage 4: Install GitHub App on Repository ─────────────────────────────
+# ── Stage 5: Install GitHub App on Repository ─────────────────────────────
 stage "GitHub App: Install on imednet-toolkit"
 say "Install the GitHub App on this repository only so installation tokens stay scoped."
 open_url "https://github.com/settings/apps"

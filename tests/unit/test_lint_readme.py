@@ -19,7 +19,8 @@ def _seed_minimal_repo(tmp_path: Path, readme_text: str) -> Path:
     (tmp_path / "README.md").write_text(readme_text, encoding="utf-8")
     (tmp_path / "CONTRIBUTING.md").write_text("# Contributing\n\nPlain prose.\n", encoding="utf-8")
     (tmp_path / ".github" / "SECURITY.md").write_text(
-        "# Security Policy\n\nReport issues privately.\n",
+        "# Security Policy\n\n"
+        "Report issues privately via https://github.com/example/repo/security/advisories/new.\n",
         encoding="utf-8",
     )
     return tmp_path
@@ -57,3 +58,20 @@ def test_lint_detects_dashes_banned_words_emoji_fragments_and_assets(tmp_path: P
     assert "missing non-empty alt text" in joined
     assert "Missing local asset referenced by srcset='docs/assets/missing.png'" in joined
     assert "docs/assets/bad.svg:1: Forbidden em dash" in joined
+
+
+def test_lint_requires_https_reporting_url_in_security_policy(tmp_path: Path) -> None:
+    """SECURITY.md must include at least one https:// reporting URL."""
+    root = _seed_minimal_repo(tmp_path, "# Overview\n\nPlain prose.\n")
+    (root / ".github" / "SECURITY.md").write_text(
+        "# Security Policy\n\nReport issues privately via Security -> Advisories.\n",
+        encoding="utf-8",
+    )
+
+    errors = lint_readme.lint_repository(root)
+    joined = "\n".join(errors)
+
+    assert (
+        ".github/SECURITY.md: Security policy must include at least one https:// reporting URL."
+        in joined
+    )
