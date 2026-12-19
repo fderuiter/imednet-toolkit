@@ -3011,7 +3011,7 @@ repos:
         _validate_pre_commit_sha_pinning(missing_comment_yaml)
 
 
-def test_pre_commit_autoupdate_workflow_is_hardened() -> None:
+def test_pre_commit_autoupdate_workflow_is_hardened(tmp_path: Path) -> None:
     """Verify scheduled pre-commit autoupdate workflow is SHA-pinned and least-privilege."""
     wf = yaml.load(
         PRE_COMMIT_AUTOUPDATE_WORKFLOW_PATH.read_text(encoding="utf-8"),
@@ -3023,6 +3023,7 @@ def test_pre_commit_autoupdate_workflow_is_hardened() -> None:
     assert wf.get("permissions") == {}
 
     job = wf["jobs"]["autoupdate"]
+    assert job["environment"] == "release-please"
     assert job["permissions"] == {
         "contents": "write",
         "pull-requests": "write",
@@ -3031,6 +3032,9 @@ def test_pre_commit_autoupdate_workflow_is_hardened() -> None:
     steps = job["steps"]
     action_uses = []
     for step in steps:
+        assert "continue-on-error" not in step, (
+            f"Step '{step.get('name')}' must not set continue-on-error"
+        )
         if "uses" in step:
             assert SHA_PINNED_ACTION_RE.match(step["uses"]), (
                 f"Action '{step['uses']}' must be pinned to a 40-char commit SHA"
@@ -3042,6 +3046,69 @@ def test_pre_commit_autoupdate_workflow_is_hardened() -> None:
     assert any(u.startswith("peter-evans/create-pull-request@") for u in action_uses)
     runs = "\n".join(s.get("run", "") for s in steps if "run" in s)
     assert "pre-commit autoupdate --freeze" in runs
+
+    check_idx = next(i for i, s in enumerate(steps) if s.get("id") == "check-app-creds")
+    token_idx = next(i for i, s in enumerate(steps) if s.get("id") == "app-token")
+    pr_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if s.get("uses", "").startswith("peter-evans/create-pull-request@")
+    )
+    assert check_idx < token_idx < pr_idx
+
+    check_step = steps[check_idx]
+    assert check_step["env"] == {
+        "APP_CLIENT_ID": "${{ secrets.RELEASE_PLEASE_CLIENT_ID }}",
+        "APP_PRIVATE_KEY": "${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}",
+    }
+    assert "${{" not in check_step["run"]
+
+    if shutil.which("bash") is not None:
+        for idx, (client_id, private_key, expected) in enumerate(
+            (
+                ("Iv23liExampleClientId", "test-key-material", "configured=true"),
+                ("", "test-key-material", "configured=false"),
+                ("Iv23liExampleClientId", "", "configured=false"),
+                ("", "", "configured=false"),
+                ("   ", "test-key-material", "configured=false"),
+                ("Iv23liExampleClientId", " \t\n ", "configured=false"),
+            )
+        ):
+            gh_output = tmp_path / f"github_output_{idx}"
+            gh_output.write_text("", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", check_step["run"]],
+                env={
+                    **os.environ,
+                    "APP_CLIENT_ID": client_id,
+                    "APP_PRIVATE_KEY": private_key,
+                    "GITHUB_OUTPUT": str(gh_output),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr
+            assert gh_output.read_text(encoding="utf-8").strip() == expected
+            assert "test-key-material" not in result.stdout + result.stderr
+
+    token_step = steps[token_idx]
+    assert token_step["if"] == "${{ steps.check-app-creds.outputs.configured == 'true' }}"
+    assert token_step["uses"].startswith("actions/create-github-app-token@")
+    token_with = token_step["with"]
+    assert "app-id" not in token_with
+    assert token_with["client-id"] == "${{ secrets.RELEASE_PLEASE_CLIENT_ID }}"
+    assert token_with["private-key"] == "${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}"
+    assert token_with["owner"] == "${{ github.repository_owner }}"
+    assert token_with["repositories"] == "${{ github.event.repository.name }}"
+    permission_inputs = {k: v for k, v in token_with.items() if k.startswith("permission-")}
+    assert permission_inputs == {
+        "permission-contents": "write",
+        "permission-pull-requests": "write",
+    }
+
+    pr_step = steps[pr_idx]
+    assert pr_step["with"]["token"] == "${{ steps.app-token.outputs.token || github.token }}"
 
 
 def test_release_please_config_orders_core_last_and_curates_changelog_sections() -> None:
