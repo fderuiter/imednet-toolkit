@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.1.0...imednet-workflows-v2.2.0) (2026-12-19)
+
+
+### Features
+
+* add StudyTarget and profile directory isolation ([#2411](https://github.com/fderuiter/imednet-toolkit/issues/2411)) ([c1ac701](https://github.com/fderuiter/imednet-toolkit/commit/c1ac7010818b70d73f4d0d4c2829aa95a2980c69))
+* isolate default audit lakehouse path and allow :memory: runs ([#2403](https://github.com/fderuiter/imednet-toolkit/issues/2403)) ([0f38822](https://github.com/fderuiter/imednet-toolkit/commit/0f388220b973b48e1726b09c3fb7eafb7da1935e))
+* validate SDTM domains and emit stderr export summaries ([#2409](https://github.com/fderuiter/imednet-toolkit/issues/2409)) ([0ee858a](https://github.com/fderuiter/imednet-toolkit/commit/0ee858a2c97ce4c7f2a3035b987cb1d207554137))
+* **workflows:** add async criteria streaming and unify criteria pipeline ([#2452](https://github.com/fderuiter/imednet-toolkit/issues/2452)) ([816c444](https://github.com/fderuiter/imednet-toolkit/commit/816c444e8858e63eb17a430533afc352a2e605bf))
+* **workflows:** add dedicated 0600 local key-ring with MultiFernet rotation ([#2410](https://github.com/fderuiter/imednet-toolkit/issues/2410)) ([6fdea73](https://github.com/fderuiter/imednet-toolkit/commit/6fdea73d41c313c8e8a058300885e3b1626151cf))
+
+
+### Bug Fixes
+
+* **deps:** pin cryptography lower bound and guard external dependency specifiers ([#2428](https://github.com/fderuiter/imednet-toolkit/issues/2428)) ([3913eaf](https://github.com/fderuiter/imednet-toolkit/commit/3913eaf9865a29cd48fbef9de206017156e75885))
+* **workflows:** pass variable labels for query ODM annotation PHI masking ([#2424](https://github.com/fderuiter/imednet-toolkit/issues/2424)) ([b474fad](https://github.com/fderuiter/imednet-toolkit/commit/b474fadafe9874f87867ab92e0f1f5953c4bdbc4))
+* **workflows:** propagate sdk.profile via SPI and shared store path helpers ([#2447](https://github.com/fderuiter/imednet-toolkit/issues/2447)) ([97c0032](https://github.com/fderuiter/imednet-toolkit/commit/97c00325aaf0558b545e2f7f40d069a02b84ba36))
+
 ## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.0.0...imednet-workflows-v2.1.0) (2026-12-14)
 
 

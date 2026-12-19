@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-tui-v1.1.1...imednet-tui-v1.2.0) (2026-12-19)
+
+
+### Features
+
+* **profiles:** unify CLI and TUI profiles on config.toml with legacy fallback ([#2449](https://github.com/fderuiter/imednet-toolkit/issues/2449)) ([e67e4ba](https://github.com/fderuiter/imednet-toolkit/commit/e67e4ba440dae2db30d150932baff5f61d042d07))
+* **tui:** add profile-aware SDK rebind, switcher modal, and shared session state ([#2407](https://github.com/fderuiter/imednet-toolkit/issues/2407)) ([b571623](https://github.com/fderuiter/imednet-toolkit/commit/b5716234a787dd43e1b12652f4a683542bab583c))
+
+
+### Bug Fixes
+
+* **cli:** isolate profile credential resolution and dynamic secret redaction ([#2414](https://github.com/fderuiter/imednet-toolkit/issues/2414)) ([1486c49](https://github.com/fderuiter/imednet-toolkit/commit/1486c49311ad70887189729677ef698586249eff))
+* **profiles:** add profile-scoped CredentialStore fallback to resolve_profile_config ([#2487](https://github.com/fderuiter/imednet-toolkit/issues/2487)) ([c707afa](https://github.com/fderuiter/imednet-toolkit/commit/c707afacaae5fc70af0fc9d1fce683d8c8d38ebb))
+* **tui:** gate command palette over modals and fix Studies search placeholder ([#2450](https://github.com/fderuiter/imednet-toolkit/issues/2450)) ([12cf20c](https://github.com/fderuiter/imednet-toolkit/commit/12cf20c3b79dc06ca21326c5e40829e8710e9c48))
+
 ## [1.1.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-tui-v1.1.0...imednet-tui-v1.1.1) (2026-12-14)
 
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.0.1...imednet-plugins-sinks-v2.1.0) (2026-12-19)
+
+
+### Features
+
+* validate SDTM domains and emit stderr export summaries ([#2409](https://github.com/fderuiter/imednet-toolkit/issues/2409)) ([0ee858a](https://github.com/fderuiter/imednet-toolkit/commit/0ee858a2c97ce4c7f2a3035b987cb1d207554137))
+
+
+### Bug Fixes
+
+* **sinks:** pass study-scoped sensitivity registry to raw warehouse post-processing ([#2448](https://github.com/fderuiter/imednet-toolkit/issues/2448)) ([5c30912](https://github.com/fderuiter/imednet-toolkit/commit/5c30912567c902f9c8164ae17ffb8b9178fa14bc))
+
+
+### Performance Improvements
+
+* defer SDTM lineage writes to session flush with incremental tombstones ([#2400](https://github.com/fderuiter/imednet-toolkit/issues/2400)) ([1ee11df](https://github.com/fderuiter/imednet-toolkit/commit/1ee11dfe794ff80957b058ce2f8a2c78715d5ec3))
+* expose dirty-subject prior DM key lookup on SdtmLineageSession ([#2401](https://github.com/fderuiter/imednet-toolkit/issues/2401)) ([00aef53](https://github.com/fderuiter/imednet-toolkit/commit/00aef53849d5b7f160ef261e581fff477709be2f))
+* **sinks:** consolidate watermark seeding into single multi-domain queries ([#2460](https://github.com/fderuiter/imednet-toolkit/issues/2460)) ([cc4efd3](https://github.com/fderuiter/imednet-toolkit/commit/cc4efd306484cab0471cac1c43542eac89494afb))
+
 ## [2.0.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.0.0...imednet-plugins-sinks-v2.0.1) (2026-12-14)
 
 

@@ -1,5 +1,47 @@
 # Changelog
 
+## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.1.0...imednet-v2.2.0) (2026-12-19)
+
+
+### Features
+
+* add StudyTarget and profile directory isolation ([#2411](https://github.com/fderuiter/imednet-toolkit/issues/2411)) ([c1ac701](https://github.com/fderuiter/imednet-toolkit/commit/c1ac7010818b70d73f4d0d4c2829aa95a2980c69))
+* add unified TOML profile registry and active study context ([#2416](https://github.com/fderuiter/imednet-toolkit/issues/2416)) ([4b89b93](https://github.com/fderuiter/imednet-toolkit/commit/4b89b936e47a1a30922e815bb45f3ffcb2e42c9f))
+* **auth:** add frozen OIDCVerificationConfig with isolated resolution ([#2415](https://github.com/fderuiter/imednet-toolkit/issues/2415)) ([d7dcb44](https://github.com/fderuiter/imednet-toolkit/commit/d7dcb44885d4c4204d41625ebdd329724a9a53a5))
+* **auth:** add pluggable CredentialStore with keyring and encrypted vault fallback ([#2408](https://github.com/fderuiter/imednet-toolkit/issues/2408)) ([eeb142d](https://github.com/fderuiter/imednet-toolkit/commit/eeb142dc0e981a059fc32c5cf3ed060cecc6a271))
+* **auth:** add pluggable CredentialStore with OS keyring and encrypted vault fallback ([#2405](https://github.com/fderuiter/imednet-toolkit/issues/2405)) ([fd6d2e1](https://github.com/fderuiter/imednet-toolkit/commit/fd6d2e1c18a5978f2af90a9aafa2c7ba474d2b86))
+* **auth:** add profile-scoped credential stores and v2 multi-profile vault ([#2485](https://github.com/fderuiter/imednet-toolkit/issues/2485)) ([110e3bd](https://github.com/fderuiter/imednet-toolkit/commit/110e3bd2101907cf050caa268c0e17a1e5db8ea8))
+* **profiles:** unify CLI and TUI profiles on config.toml with legacy fallback ([#2449](https://github.com/fderuiter/imednet-toolkit/issues/2449)) ([e67e4ba](https://github.com/fderuiter/imednet-toolkit/commit/e67e4ba440dae2db30d150932baff5f61d042d07))
+* **tui:** add profile-aware SDK rebind, switcher modal, and shared session state ([#2407](https://github.com/fderuiter/imednet-toolkit/issues/2407)) ([b571623](https://github.com/fderuiter/imednet-toolkit/commit/b5716234a787dd43e1b12652f4a683542bab583c))
+* validate SDTM domains and emit stderr export summaries ([#2409](https://github.com/fderuiter/imednet-toolkit/issues/2409)) ([0ee858a](https://github.com/fderuiter/imednet-toolkit/commit/0ee858a2c97ce4c7f2a3035b987cb1d207554137))
+
+
+### Bug Fixes
+
+* **airflow:** wire connection study_key into ImednetHook._config_from_connection ([#2446](https://github.com/fderuiter/imednet-toolkit/issues/2446)) ([b1f801c](https://github.com/fderuiter/imednet-toolkit/commit/b1f801c2a3eba96b4a6c84063eca95a6319e6e83))
+* allow empty study_key collections in resolve_study_key ([#2391](https://github.com/fderuiter/imednet-toolkit/issues/2391)) ([97c1087](https://github.com/fderuiter/imednet-toolkit/commit/97c108733d0cce745a897b24a20bc55fc0509de6))
+* **auth:** wire ProfileConfig OIDC verification into load_config with strict isolation ([#2488](https://github.com/fderuiter/imednet-toolkit/issues/2488)) ([0932fa9](https://github.com/fderuiter/imednet-toolkit/commit/0932fa9387e0d0f6a5de7a881fa701ce788969dc))
+* **cli:** isolate profile credential resolution and dynamic secret redaction ([#2414](https://github.com/fderuiter/imednet-toolkit/issues/2414)) ([1486c49](https://github.com/fderuiter/imednet-toolkit/commit/1486c49311ad70887189729677ef698586249eff))
+* **config:** use scoped dotenv fallback tier below profiles and credential store ([#2491](https://github.com/fderuiter/imednet-toolkit/issues/2491)) ([bad084c](https://github.com/fderuiter/imednet-toolkit/commit/bad084c7a6d5d1fd397c063f552a9a4635f8aec6))
+* **core:** improve offline example docs, jsonschema packaging, and CLI export hints ([#2412](https://github.com/fderuiter/imednet-toolkit/issues/2412)) ([ae91156](https://github.com/fderuiter/imednet-toolkit/commit/ae91156dff92792deac9547520378762f8685345))
+* **core:** omit removed nodes during Snapshot ODM emission ([#2425](https://github.com/fderuiter/imednet-toolkit/issues/2425)) ([9244736](https://github.com/fderuiter/imednet-toolkit/commit/924473606d29d7c00ef794ab788beac590a05b50))
+* **datadict:** support typed CDISC ODM 1.3.2 ItemData elements ([#2444](https://github.com/fderuiter/imednet-toolkit/issues/2444)) ([b99c719](https://github.com/fderuiter/imednet-toolkit/commit/b99c7193c1185e4c95a841922b85c89869cd0964))
+* dispose local SQLAlchemy engines in SQL exporters ([#2398](https://github.com/fderuiter/imednet-toolkit/issues/2398)) ([efc1d93](https://github.com/fderuiter/imednet-toolkit/commit/efc1d93c787858fdcc9fc1fb6984b878aa549f04))
+* **profiles:** add profile-scoped CredentialStore fallback to resolve_profile_config ([#2487](https://github.com/fderuiter/imednet-toolkit/issues/2487)) ([c707afa](https://github.com/fderuiter/imednet-toolkit/commit/c707afacaae5fc70af0fc9d1fce683d8c8d38ebb))
+* resolve ODM file_type from include_deleted and reject Snapshot conflict ([#2395](https://github.com/fderuiter/imednet-toolkit/issues/2395)) ([67012d2](https://github.com/fderuiter/imednet-toolkit/commit/67012d28714934fd7e9acca949544afe73b8e935))
+* scope CLI warnings to integrations and unify gate validation ([#2420](https://github.com/fderuiter/imednet-toolkit/issues/2420)) ([86f3527](https://github.com/fderuiter/imednet-toolkit/commit/86f352775e403fd6a362acc4f183513a0339eba9))
+* wire async variable refresh and share multi-form export helpers ([#2397](https://github.com/fderuiter/imednet-toolkit/issues/2397)) ([407c1d1](https://github.com/fderuiter/imednet-toolkit/commit/407c1d131c714c84aa05015756d4e333e5ec9186))
+* **workflows:** propagate sdk.profile via SPI and shared store path helpers ([#2447](https://github.com/fderuiter/imednet-toolkit/issues/2447)) ([97c0032](https://github.com/fderuiter/imednet-toolkit/commit/97c00325aaf0558b545e2f7f40d069a02b84ba36))
+
+
+### Performance Improvements
+
+* **core:** unify async export preflight metadata fetches ([#2451](https://github.com/fderuiter/imednet-toolkit/issues/2451)) ([55f0ff9](https://github.com/fderuiter/imednet-toolkit/commit/55f0ff941fae99b990143c198a97f770cbb8d677))
+* defer SDTM lineage writes to session flush with incremental tombstones ([#2400](https://github.com/fderuiter/imednet-toolkit/issues/2400)) ([1ee11df](https://github.com/fderuiter/imednet-toolkit/commit/1ee11dfe794ff80957b058ce2f8a2c78715d5ec3))
+* expose dirty-subject prior DM key lookup on SdtmLineageSession ([#2401](https://github.com/fderuiter/imednet-toolkit/issues/2401)) ([00aef53](https://github.com/fderuiter/imednet-toolkit/commit/00aef53849d5b7f160ef261e581fff477709be2f))
+* **integrations:** gather async tabular prefetch fetches concurrently ([#2445](https://github.com/fderuiter/imednet-toolkit/issues/2445)) ([93623ab](https://github.com/fderuiter/imednet-toolkit/commit/93623ab2f7be7f3f2925a2c1af8d5e2cc3229f2b))
+* pre-index queried variables by record ID in build_odm_archive ([#2396](https://github.com/fderuiter/imednet-toolkit/issues/2396)) ([1308107](https://github.com/fderuiter/imednet-toolkit/commit/1308107f34662cda9b44dd5663f3d7420c1fe5f4))
+
 ## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.0.0...imednet-v2.1.0) (2026-12-14)
 
 
