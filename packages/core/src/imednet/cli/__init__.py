@@ -484,24 +484,16 @@ def _read_dotenv_values() -> dict[str, str]:
     return {key: value for key, value in raw_values.items() if value is not None}
 
 
-def _preload_cli_dotenv() -> list[str]:
-    """Non-destructively load ``.env`` variables before CLI argument/env resolution.
-
-    Returns the list of environment variable names newly added to ``os.environ``
-    so :func:`app` can clean them up on exit without leaking state across calls.
-    """
-    added_keys: list[str] = []
+def _load_cli_dotenv_values() -> dict[str, str]:
+    """Safely read ``.env`` key/value pairs without mutating ``os.environ``."""
     try:
-        for key, value in _read_dotenv_values().items():
-            if key not in os.environ:
-                os.environ[key] = value
-                added_keys.append(key)
+        return _read_dotenv_values()
     except Exception as exc:
         _logger.debug(
-            "Skipping .env preload due to %s while reading environment file",
+            "Skipping .env load due to %s while reading environment file",
             type(exc).__name__,
         )
-    return added_keys
+        return {}
 
 
 def app(args: list[str] | None = None) -> None:
@@ -514,7 +506,6 @@ def app(args: list[str] | None = None) -> None:
     old_non_interactive = os.environ.get(NON_INTERACTIVE_ENV)
     old_simulation_mode = os.environ.get(SIMULATION_MODE_ENV)
     old_profile = os.environ.get(_PROFILE_ENV)
-    dotenv_added = _preload_cli_dotenv()
 
     integrations_logger = logging.getLogger("imednet.integrations")
     pkg_logger = logging.getLogger("imednet")
@@ -532,14 +523,23 @@ def app(args: list[str] | None = None) -> None:
     try:
         parser = _build_scoped_parser(args)
         parsed = parser.parse_args(args)
+        dotenv_values = _load_cli_dotenv_values()
 
-        effective_env_format = os.environ.get(OUTPUT_FORMAT_ENV)
+        effective_env_format = (
+            old_output_format
+            if old_output_format is not None
+            else dotenv_values.get(OUTPUT_FORMAT_ENV)
+        )
 
         if parsed.high_contrast and getattr(parsed, "command", None) != "tui":
             os.environ["IMEDNET_HIGH_CONTRAST"] = "1"
+        elif old_high_contrast is None and "IMEDNET_HIGH_CONTRAST" in dotenv_values:
+            os.environ["IMEDNET_HIGH_CONTRAST"] = dotenv_values["IMEDNET_HIGH_CONTRAST"]
 
         if getattr(parsed, "no_interactive", False):
             os.environ[NON_INTERACTIVE_ENV] = "1"
+        elif old_non_interactive is None and NON_INTERACTIVE_ENV in dotenv_values:
+            os.environ[NON_INTERACTIVE_ENV] = dotenv_values[NON_INTERACTIVE_ENV]
 
         if getattr(parsed, "simulation", False):
             os.environ[SIMULATION_MODE_ENV] = "1"
@@ -562,9 +562,11 @@ def app(args: list[str] | None = None) -> None:
         }:
             os.environ[OUTPUT_FORMAT_ENV] = effective_env_format.strip().lower()
 
+        from imednet.config import dotenv_fallback_context
+
         from .decorators import cli_execution_guard
 
-        with cli_execution_guard():
+        with dotenv_fallback_context(dotenv_values), cli_execution_guard():
             if hasattr(parsed, "func"):
                 parsed.func(parsed)
             else:
@@ -573,8 +575,6 @@ def app(args: list[str] | None = None) -> None:
     finally:
         if cli_log_handler is not None:
             integrations_logger.removeHandler(cli_log_handler)
-        for key in dotenv_added:
-            os.environ.pop(key, None)
         if old_high_contrast is not None:
             os.environ["IMEDNET_HIGH_CONTRAST"] = old_high_contrast
         else:

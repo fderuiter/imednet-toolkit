@@ -382,3 +382,258 @@ def test_profile_add_oidc_verification_flags_validation_and_preservation(
         res_bad = runner.invoke(cli.app, ["profile", "add", "prod", f"--oidc-leeway={invalid}"])
         assert res_bad.exit_code == 1
         assert "non-negative finite" in res_bad.stderr
+
+
+def test_cli_profile_and_store_beat_ambient_dotenv_without_env_leak(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--profile, IMEDNET_PROFILE, and CredentialStore take precedence over ambient .env files."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.config import Config, load_config
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "cli_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="UAT_STUDY",
+            timeout=12.0,
+        ),
+        activate=False,
+        path=cfg_path,
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(
+            api_key="uat-profile-api",  # pragma: allowlist secret
+            security_key="uat-profile-sec",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key).set_credentials(
+        Credentials(
+            api_key="store-default-api",  # pragma: allowlist secret
+            security_key="store-default-sec",  # pragma: allowlist secret
+        )
+    )
+
+    # Create a production .env in a parent directory and run from a nested child directory
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "IMEDNET_API_KEY=prod-dotenv-api",
+                "IMEDNET_SECURITY_KEY=prod-dotenv-sec",  # pragma: allowlist secret
+                "IMEDNET_BASE_URL=https://edc.prod.imednetapi.com",
+                "IMEDNET_STUDY_KEY=PROD_STUDY",
+                "IMEDNET_TIMEOUT=99",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    nested_dir = tmp_path / "subdir"
+    nested_dir.mkdir()
+    monkeypatch.chdir(nested_dir)
+
+    observed_configs: list[Config] = []
+
+    class _RecordingSDK:
+        def __init__(self, config: Config) -> None:
+            observed_configs.append(config)
+            self.config = config
+            self.profile = config.profile
+            self.studies = type("_Studies", (), {"list": lambda self: []})()
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("imednet.cli.utils.context.ImednetSDK", _RecordingSDK)
+
+    # 1. Explicit --profile uat ignores parent production .env
+    res_flag = runner.invoke(cli.app, ["--profile", "uat", "studies", "list", "--format", "json"])
+    assert res_flag.exit_code == 0, res_flag.stderr
+    assert observed_configs[-1].profile == "uat"
+    assert observed_configs[-1].api_key == "uat-profile-api"  # pragma: allowlist secret
+    assert observed_configs[-1].security_key == "uat-profile-sec"  # pragma: allowlist secret
+    assert observed_configs[-1].base_url == "https://edc.uat.imednetapi.com"
+    assert observed_configs[-1].default_study_key == "UAT_STUDY"
+    assert observed_configs[-1].timeout == 12.0
+
+    # 2. Shell IMEDNET_PROFILE=uat + explicit shell IMEDNET_TIMEOUT=60
+    monkeypatch.setenv(PROFILE_ENV, "uat")
+    monkeypatch.setenv("IMEDNET_TIMEOUT", "60")
+    res_env_profile = runner.invoke(cli.app, ["studies", "list", "--format", "json"])
+    assert res_env_profile.exit_code == 0, res_env_profile.stderr
+    assert observed_configs[-1].profile == "uat"
+    assert observed_configs[-1].api_key == "uat-profile-api"  # pragma: allowlist secret
+    assert observed_configs[-1].base_url == "https://edc.uat.imednetapi.com"
+    assert observed_configs[-1].timeout == 60.0
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.delenv("IMEDNET_TIMEOUT", raising=False)
+
+    # 3. Unprofiled CLI invocation with persistent CredentialStore beats ambient .env
+    res_store = runner.invoke(cli.app, ["studies", "list", "--format", "json"])
+    assert res_store.exit_code == 0, res_store.stderr
+    assert observed_configs[-1].profile is None
+    assert observed_configs[-1].api_key == "store-default-api"  # pragma: allowlist secret
+    assert observed_configs[-1].security_key == "store-default-sec"  # pragma: allowlist secret
+
+    # Zero .env keys leaked into os.environ after exit
+    assert "IMEDNET_API_KEY" not in os.environ
+    assert "IMEDNET_SECURITY_KEY" not in os.environ
+    assert "IMEDNET_BASE_URL" not in os.environ
+    assert "IMEDNET_STUDY_KEY" not in os.environ
+    assert load_config(require_credentials=False).api_key is None
+
+
+def test_cli_auth_status_reports_dotenv_distinct_from_env_profile_and_store(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """imednet auth status reports dotenv below environment, profile, and persistent stores."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "status_dotenv_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.chdir(tmp_path)
+
+    (tmp_path / ".env").write_text(
+        "IMEDNET_API_KEY=dotenv-api-secret\nIMEDNET_SECURITY_KEY=dotenv-sec-secret\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+
+    # 1. Only .env configured -> active_source == "dotenv"
+    res_dotenv = runner.invoke(cli.app, ["auth", "status", "--format", "json"])
+    assert res_dotenv.exit_code == 0, res_dotenv.stderr
+    dotenv_item = json.loads(res_dotenv.stdout)["items"][0]
+    assert dotenv_item["active_source"] == "dotenv"
+    assert dotenv_item["auth_mode"] == "api-key"
+    assert dotenv_item["env_api_key_set"] is False
+    assert dotenv_item["env_security_key_set"] is False
+    assert "dotenv-api-secret" not in res_dotenv.stdout
+
+    # 2. Named profile selected with no profile/store creds -> isolated from .env (active_source == "none")
+    upsert_profile(
+        ProfileConfig(name="uat", base_url="https://edc.uat.imednetapi.com"), path=cfg_path
+    )
+    res_isolated = runner.invoke(
+        cli.app, ["--profile", "uat", "auth", "status", "--format", "json"]
+    )
+    assert res_isolated.exit_code == 0, res_isolated.stderr
+    isolated_item = json.loads(res_isolated.stdout)["items"][0]
+    assert isolated_item["profile"] == "uat"
+    assert isolated_item["active_source"] == "none"
+
+    # 3. Persistent vault configured -> active_source == "vault" (beats .env)
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key).set_credentials(
+        Credentials(
+            api_key="vault-api-secret",  # pragma: allowlist secret
+            security_key="vault-sec-secret",  # pragma: allowlist secret
+        )
+    )
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    res_vault = runner.invoke(cli.app, ["auth", "status", "--format", "json"])
+    assert res_vault.exit_code == 0, res_vault.stderr
+    vault_item = json.loads(res_vault.stdout)["items"][0]
+    assert vault_item["active_source"] == "vault"
+    assert vault_item["auth_mode"] == "api-key"
+
+    # 4. Real shell env var beats vault and .env -> active_source == "environment"
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "shell-oidc-secret")
+    res_shell = runner.invoke(cli.app, ["auth", "status", "--format", "json"])
+    assert res_shell.exit_code == 0, res_shell.stderr
+    shell_item = json.loads(res_shell.stdout)["items"][0]
+    assert shell_item["active_source"] == "environment"
+    assert shell_item["auth_mode"] == "oidc"
+    assert shell_item["env_oidc_token_set"] is True
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+
+    # 5. Legacy config.toml profile credentials beat vault and .env -> active_source == "profile"
+    cfg_path.write_text(
+        'active_profile = "legacy"\n\n[profiles.legacy]\n'
+        'api_key = "legacy-api"\nsecurity_key = "legacy-sec"\n',  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        res_profile = runner.invoke(cli.app, ["auth", "status", "--format", "json"])
+    assert res_profile.exit_code == 0, res_profile.stderr
+    profile_item = json.loads(res_profile.stdout)["items"][0]
+    assert profile_item["active_source"] == "profile"
+    assert profile_item["auth_mode"] == "api-key"
+
+    assert "IMEDNET_API_KEY" not in os.environ
+    assert "IMEDNET_SECURITY_KEY" not in os.environ
+
+
+def test_cli_display_defaults_from_dotenv_respect_shell_and_flags(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CLI preserves IMEDNET_CLI_OUTPUT_FORMAT, IMEDNET_HIGH_CONTRAST, and IMEDNET_NON_INTERACTIVE from .env."""
+    _clear_env(monkeypatch)
+    monkeypatch.delenv("IMEDNET_HIGH_CONTRAST", raising=False)
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(tmp_path / "config.toml"))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.chdir(tmp_path)
+
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "IMEDNET_CLI_OUTPUT_FORMAT=json",
+                "IMEDNET_HIGH_CONTRAST=1",
+                "IMEDNET_NON_INTERACTIVE=1",
+                "IMEDNET_SIMULATION_MODE=true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    observed_display: dict[str, str | None] = {}
+
+    original_resolve = cli.auth.resolve_output_format
+
+    def _capture_resolve(explicit: str | None) -> str:
+        observed_display["high_contrast"] = os.environ.get("IMEDNET_HIGH_CONTRAST")
+        observed_display["non_interactive"] = os.environ.get("IMEDNET_NON_INTERACTIVE")
+        observed_display["output_format"] = os.environ.get("IMEDNET_CLI_OUTPUT_FORMAT")
+        observed_display["sim_in_environ"] = os.environ.get("IMEDNET_SIMULATION_MODE")
+        return original_resolve(explicit)
+
+    monkeypatch.setattr("imednet.cli.auth.resolve_output_format", _capture_resolve)
+
+    # Without flags or shell env, .env display defaults apply (and output is JSON)
+    res_default = runner.invoke(cli.app, ["auth", "status"])
+    assert res_default.exit_code == 0, res_default.stderr
+    assert json.loads(res_default.stdout)["resource"] == "auth"
+    assert observed_display == {
+        "high_contrast": "1",
+        "non_interactive": "1",
+        "output_format": "json",
+        "sim_in_environ": None,
+    }
+
+    # Zero leakage after exit
+    assert "IMEDNET_CLI_OUTPUT_FORMAT" not in os.environ
+    assert "IMEDNET_HIGH_CONTRAST" not in os.environ
+    assert "IMEDNET_NON_INTERACTIVE" not in os.environ
+    assert "IMEDNET_SIMULATION_MODE" not in os.environ

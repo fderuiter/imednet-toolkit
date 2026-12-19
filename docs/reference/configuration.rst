@@ -2,9 +2,10 @@ Configuration
 =============
 
 The SDK and CLI read settings from explicit arguments, caller credential sources,
-environment variables (including ``.env`` files loaded automatically by the CLI),
-named profiles stored in ``~/.imednet/config.toml``, and persistent credential stores
-(OS keyring or encrypted local vault via ``imednet auth login``).
+shell environment variables, named profiles stored in ``~/.imednet/config.toml``,
+persistent credential stores (OS keyring or encrypted local vault via
+``imednet auth login``), and scoped ``.env`` fallback files loaded automatically
+by the CLI.
 
 Environment Variables
 ---------------------
@@ -220,10 +221,11 @@ Configuration precedence (highest to lowest):
 
 1. Explicit arguments passed to ``load_config()``, ``ImednetSDK(...)``, or CLI flags.
 2. Caller-owned ``credential_source``.
-3. ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
+3. Shell ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
 4. Selected TOML profile and active study in ``config.toml``.
 5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted local vault via ``imednet auth login``).
-6. Built-in defaults.
+6. Scoped ``.env`` fallback loaded automatically by the CLI (ignored for credentials and ``base_url`` when a named profile is active).
+7. Built-in defaults.
 
 
 Using a .env File
@@ -240,8 +242,14 @@ Edit the file to add your keys::
     IMEDNET_SECURITY_KEY=your_security_key
     IMEDNET_BASE_URL=https://edc.prod.imednetapi.com
 
-The CLI loads this file automatically. Other scripts can call
-``dotenv.load_dotenv()`` to mimic this behaviour.
+The CLI loads this file automatically into a scoped lower-priority fallback tier
+below shell environment variables, named profiles (``--profile``,
+``IMEDNET_PROFILE``, or ``active_profile``), and persistent credential stores,
+without mutating ``os.environ``. Ambient ``.env`` credentials and
+``IMEDNET_BASE_URL`` values are ignored whenever a named profile is active, and
+``imednet auth status`` reports ``dotenv`` as a distinct source when ``.env``
+supplies credentials. Other scripts can call ``dotenv.load_dotenv()`` or
+:func:`imednet.config.dotenv_fallback_context` to mimic this behaviour.
 
 Alternatively, run the interactive setup wizard to configure your ``.env`` file:
 

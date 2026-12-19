@@ -128,16 +128,22 @@ def _extract_sdk_config_secrets(sdk: Any) -> list[str]:
 
 
 def _collect_cli_secret_values(*, sdk: Any = None) -> list[str]:
-    """Return active CLI secret values from environment, profile, SDK config, and runtime context."""
+    """Return active CLI secret values from environment, dotenv, profile, SDK config, and runtime context."""
+    from imednet.config import get_dotenv_context
+
     secret_values: list[str] = []
     env_vars: list[str] = list(_CLI_SECRET_ENV_VARS)
     for dynamic_var in sorted(_collect_profile_secret_env_vars()):
         if dynamic_var not in env_vars:
             env_vars.append(dynamic_var)
+    dotenv_values = get_dotenv_context()
     for env_var in env_vars:
         val = os.environ.get(env_var)
         if val:
             secret_values.append(val)
+        dotenv_val = dotenv_values.get(env_var)
+        if dotenv_val:
+            secret_values.append(dotenv_val)
     secret_values.extend(_CLI_RUNTIME_SECRETS.get())
     secret_values.extend(_CLI_ACTIVE_PROFILE_SECRETS.get())
     secret_values.extend(_collect_config_profile_secrets())

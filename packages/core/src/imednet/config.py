@@ -6,10 +6,13 @@ This module provides the core configuration object for the iMednet SDK.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from imednet.auth.credentials import Credentials, CredentialSource
@@ -23,10 +26,44 @@ __all__ = [
     "Config",
     "OIDCVerificationConfig",
     "ResultResolutionPolicy",
+    "dotenv_fallback_context",
+    "get_dotenv_context",
     "load_config",
     "parse_result_resolution_policy",
     "should_resolve_results",
 ]
+
+_EMPTY_DOTENV: Mapping[str, str] = MappingProxyType({})
+_DOTENV_FALLBACK_CTX: ContextVar[Mapping[str, str]] = ContextVar(
+    "imednet_dotenv_fallback",
+    default=_EMPTY_DOTENV,
+)
+
+
+def get_dotenv_context() -> Mapping[str, str]:
+    """Return the read-only scoped ``.env`` fallback mapping for the active context."""
+    return _DOTENV_FALLBACK_CTX.get()
+
+
+@contextmanager
+def dotenv_fallback_context(values: Mapping[str, str] | None) -> Iterator[None]:
+    """Bind parsed ``.env`` key/value pairs as a scoped fallback tier without mutating ``os.environ``."""
+    scoped: Mapping[str, str] = (
+        MappingProxyType(
+            {
+                key: value
+                for key, value in values.items()
+                if isinstance(key, str) and isinstance(value, str)
+            }
+        )
+        if values
+        else _EMPTY_DOTENV
+    )
+    token = _DOTENV_FALLBACK_CTX.set(scoped)
+    try:
+        yield
+    finally:
+        _DOTENV_FALLBACK_CTX.reset(token)
 
 
 class ResultResolutionPolicy(StrEnum):
@@ -146,15 +183,7 @@ class OIDCVerificationConfig:
         )
 
     @classmethod
-    def from_env(
-        cls,
-        env: Mapping[str, str] | None = None,
-    ) -> OIDCVerificationConfig | None:
-        """Parse ``IMEDNET_OIDC_*`` verification settings from *env* (default ``os.environ``).
-
-        Returns ``None`` when none of the OIDC verification variables are configured.
-        """
-        source = os.environ if env is None else env
+    def _from_mapping(cls, source: Mapping[str, str]) -> OIDCVerificationConfig | None:
         raw_public_key = source.get("IMEDNET_OIDC_PUBLIC_KEY")
         public_key = (
             raw_public_key if isinstance(raw_public_key, str) and raw_public_key.strip() else None
@@ -174,6 +203,28 @@ class OIDCVerificationConfig:
             public_key=public_key,
             algorithms=algorithms,
         )
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+    ) -> OIDCVerificationConfig | None:
+        """Parse ``IMEDNET_OIDC_*`` verification settings from *env* (default ``os.environ``).
+
+        When *env* is ``None``, real shell ``os.environ`` variables are inspected first and the
+        scoped ``.env`` fallback context is consulted only when no ``IMEDNET_OIDC_*`` settings are
+        present in ``os.environ``. Returns ``None`` when no OIDC verification variables are
+        configured.
+        """
+        if env is not None:
+            return cls._from_mapping(env)
+        from_shell = cls._from_mapping(os.environ)
+        if from_shell is not None:
+            return from_shell
+        dotenv_values = get_dotenv_context()
+        if dotenv_values:
+            return cls._from_mapping(dotenv_values)
+        return None
 
 
 @dataclass(frozen=True)
@@ -426,10 +477,11 @@ def load_config(
     Precedence order (highest to lowest):
     1. Explicit arguments passed to :func:`load_config`.
     2. Caller-owned ``credential_source`` (for credentials).
-    3. ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
+    3. Real shell ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
     4. Selected profile and active study from ``~/.imednet/config.toml``.
     5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted vault).
-    6. Built-in defaults.
+    6. Scoped ``.env`` fallback context (ignored for credentials and ``base_url`` when a named profile is selected).
+    7. Built-in defaults.
 
     Args:
         api_key: The API key for authentication. Defaults to IMEDNET_API_KEY environment variable.
@@ -461,10 +513,14 @@ def load_config(
         ConfigurationError: If required authentication parameters are missing, a requested profile
             is undefined, or credential loading fails.
     """
+    dotenv_values = get_dotenv_context()
+
     requested_profile = _normalize_optional_str(profile) or _normalize_optional_str(
         os.getenv(PROFILE_ENV)
     )
     registry = load_config_registry(config_file)
+    if requested_profile is None and registry.active_profile is None:
+        requested_profile = _normalize_optional_str(dotenv_values.get(PROFILE_ENV))
     resolved_profile_name: str | None = None
     selected_profile: ProfileConfig | None = None
     if requested_profile is not None or registry.active_profile is not None:
@@ -472,7 +528,7 @@ def load_config(
 
     credentials = _read_credential_source(credential_source)
 
-    # Tiers 1-3: explicit arguments -> credential_source -> IMEDNET_* env vars
+    # Tiers 1-3: explicit arguments -> credential_source -> real shell IMEDNET_* env vars
     higher_api_key = api_key if api_key is not None else credentials.api_key
     higher_security_key = security_key if security_key is not None else credentials.security_key
     higher_oidc_token = oidc_token if oidc_token is not None else credentials.oidc_token
@@ -506,6 +562,8 @@ def load_config(
     base_url = base_url if base_url is not None else os.getenv("IMEDNET_BASE_URL")
     if base_url is None and selected_profile is not None:
         base_url = selected_profile.base_url
+    if base_url is None and selected_profile is None:
+        base_url = dotenv_values.get("IMEDNET_BASE_URL")
 
     env_timeout_str = os.getenv("IMEDNET_TIMEOUT")
     if timeout is None and env_timeout_str is not None:
@@ -516,6 +574,13 @@ def load_config(
     if timeout is None and selected_profile is not None and selected_profile.timeout is not None:
         timeout = selected_profile.timeout
     if timeout is None:
+        dotenv_timeout_str = dotenv_values.get("IMEDNET_TIMEOUT")
+        if dotenv_timeout_str is not None:
+            try:
+                timeout = float(dotenv_timeout_str)
+            except (ValueError, TypeError):
+                timeout = 30.0
+    if timeout is None:
         timeout = 30.0
 
     if strict_mode is None:
@@ -524,6 +589,8 @@ def load_config(
             strict_mode = parse_bool(env_strict_mode, strict=False)
         elif selected_profile is not None and selected_profile.strict_mode is not None:
             strict_mode = selected_profile.strict_mode
+        elif (dotenv_strict_mode := dotenv_values.get("IMEDNET_STRICT_MODE")) is not None:
+            strict_mode = parse_bool(dotenv_strict_mode, strict=False)
         else:
             strict_mode = False
 
@@ -533,9 +600,8 @@ def load_config(
             simulation_mode = parse_bool(env_simulation_mode, strict=False)
         elif selected_profile is not None and selected_profile.simulation_mode is not None:
             simulation_mode = selected_profile.simulation_mode
-        else:
-            simulation_mode = False
 
+    # Tier 5: persistent CredentialStore (consulted before scoped .env fallback)
     if (
         require_credentials
         and not simulation_mode
@@ -551,11 +617,29 @@ def load_config(
             security_key = stored.security_key
             oidc_token = stored.oidc_token
 
+    # Tier 6: scoped .env fallback (never mixed with a selected named profile or higher-tier credentials)
+    has_resolved_credentials = (
+        oidc_token is not None or api_key is not None or security_key is not None
+    )
+    if selected_profile is None and not has_resolved_credentials:
+        if simulation_mode is None:
+            dotenv_simulation_mode = dotenv_values.get("IMEDNET_SIMULATION_MODE")
+            if dotenv_simulation_mode is not None:
+                simulation_mode = parse_bool(dotenv_simulation_mode, strict=False)
+        api_key = dotenv_values.get("IMEDNET_API_KEY")
+        security_key = dotenv_values.get("IMEDNET_SECURITY_KEY")
+        oidc_token = dotenv_values.get("IMEDNET_OIDC_TOKEN")
+
+    if simulation_mode is None:
+        simulation_mode = False
+
     raw_policy: ResultResolutionPolicy | str | None = result_resolution_policy
     if raw_policy is None:
         raw_policy = os.getenv("IMEDNET_RESULT_RESOLUTION_POLICY")
     if raw_policy is None and selected_profile is not None:
         raw_policy = selected_profile.result_resolution_policy
+    if raw_policy is None:
+        raw_policy = dotenv_values.get("IMEDNET_RESULT_RESOLUTION_POLICY")
     resolved_result_policy = parse_result_resolution_policy(raw_policy)
 
     resolved_study_key = _normalize_optional_str(default_study_key)
@@ -563,6 +647,8 @@ def load_config(
         resolved_study_key = _normalize_optional_str(os.getenv("IMEDNET_STUDY_KEY"))
     if resolved_study_key is None:
         resolved_study_key = registry.resolve_study_key(resolved_profile_name)
+    if resolved_study_key is None:
+        resolved_study_key = _normalize_optional_str(dotenv_values.get("IMEDNET_STUDY_KEY"))
 
     api_key, security_key, base_url, oidc_token = _finalize_credentials(
         api_key,
