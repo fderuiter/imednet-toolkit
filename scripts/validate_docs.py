@@ -690,7 +690,7 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
 _MD_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _MD_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.*?)\s*$")
 _MD_LINK_RE = re.compile(
-    r"""(?<!!)\[(?:[^\[\]]|`[^`]*`)*\]\(\s*([^)\s>]+|<[^>]+>)(?:\s+["'][^"']*["'])?\s*\)"""
+    r"""(?<!!)\[[^\[\]`]*(?:`[^`]*`[^\[\]`]*)*\]\(\s*([^)\s>]+|<[^>]+>)(?:\s+["'][^"']*["'])?\s*\)"""
 )
 _MD_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
 _INLINE_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
