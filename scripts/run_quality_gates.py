@@ -104,6 +104,7 @@ def build_commands(
                     "--from",
                     f"zizmor=={pins['zizmor']}",
                     "zizmor",
+                    "--persona=auditor",
                     "--offline",
                     "--no-progress",
                     "--collect",

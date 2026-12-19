@@ -46,6 +46,7 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         "--from",
         f"zizmor=={pins['zizmor']}",
         "zizmor",
+        "--persona=auditor",
         "--offline",
         "--no-progress",
         "--collect",

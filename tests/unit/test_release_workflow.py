@@ -554,6 +554,7 @@ def test_release_please_permissions_and_app_token_scoping(
     assert release_please_workflow.get("permissions") == {}
     job = release_please_workflow["jobs"]["release-please"]
     assert job["if"] == "${{ github.ref == 'refs/heads/main' }}"
+    assert job["environment"] == "release-please"
     assert job["permissions"] == {
         "contents": "write",
         "pull-requests": "write",
@@ -1118,17 +1119,27 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
 
     stage_vars = re.findall(r"^TOTAL_STAGES=(\d+)", wizard_text, flags=re.MULTILINE)
     stage_calls = re.findall(r'^\s*stage\s+"([^"]+)"', wizard_text, flags=re.MULTILINE)
-    assert stage_vars and int(stage_vars[-1]) == len(stage_calls) == 4
+    assert stage_vars and int(stage_vars[-1]) == len(stage_calls) == 5
 
     app_open_url = re.search(r"(open_url\(\)\s*\{[\s\S]*?\n\})", wizard_text)
     pypi_open_url = re.search(r"(open_url\(\)\s*\{[\s\S]*?\n\})", pypi_wizard_text)
     assert app_open_url is not None and pypi_open_url is not None
     assert app_open_url.group(1) == pypi_open_url.group(1)
 
+    assert "--env" in wizard_text
     stages_section = wizard_text.split("# STAGES:", maxsplit=1)[1]
-    assert "set_secret RELEASE_PLEASE_CLIENT_ID" in stages_section
+    assert "environments/release-please" in stages_section
+    assert (
+        'set_secret RELEASE_PLEASE_CLIENT_ID "$RELEASE_PLEASE_CLIENT_ID" release-please'
+        in stages_section
+    )
     assert "RELEASE_PLEASE_APP_ID" not in stages_section
-    assert "set_secret RELEASE_PLEASE_PRIVATE_KEY" in stages_section
+    assert (
+        'set_secret RELEASE_PLEASE_PRIVATE_KEY "$RELEASE_PLEASE_PRIVATE_KEY" release-please'
+        in stages_section
+    )
+    assert "gh secret set --env release-please RELEASE_PLEASE_CLIENT_ID" in stages_section
+    assert "gh secret set --env release-please RELEASE_PLEASE_PRIVATE_KEY" in stages_section
     assert "optional" in stages_section.lower()
     assert "write_env " not in stages_section
 
@@ -1145,6 +1156,8 @@ def test_release_please_app_setup_wizard_and_docs() -> None:
     assert "RELEASE_PLEASE_CLIENT_ID" in contributing_text
     assert "RELEASE_PLEASE_APP_ID" not in contributing_text
     assert "RELEASE_PLEASE_PRIVATE_KEY" in contributing_text
+    assert "release-please" in contributing_text
+    assert "gh secret set --env release-please" in contributing_text
     assert "scripts/wizards/setup-release-please-app.sh" in contributing_text
     assert "optional" in contributing_text.lower()
 
