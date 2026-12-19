@@ -839,6 +839,16 @@ def _assert_guardrail_contract(
         lic.strip() for lic in str(dep_review_with.get("deny-licenses", "")).split(",")
     }
     assert {"GPL-2.0", "GPL-3.0", "AGPL-3.0", "LGPL-2.1", "LGPL-3.0"} <= denied_licenses
+    allowed_license_purls = {
+        purl.strip()
+        for purl in str(dep_review_with.get("allow-dependencies-licenses", "")).split(",")
+        if purl.strip()
+    }
+    assert allowed_license_purls == {
+        "pkg:pypi/pylint",
+        "pkg:pypi/astroid",
+        "pkg:pypi/semgrep",
+    }
     assert dep_review_with.get("comment-summary-in-pr") == "never"
 
     build_steps = jobs["build"]["steps"]
