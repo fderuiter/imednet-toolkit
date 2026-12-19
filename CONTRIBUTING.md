@@ -278,15 +278,12 @@ Changelogs and release notes per package are available on
 [GitHub Releases](https://github.com/fderuiter/imednet-toolkit/releases).
 
 Configuration requirements:
-- Automated Release PR creation, lockfile commits, and GitHub Release creation in
-  `.github/workflows/release-please.yml` work out of the box using `github.token` as a fallback
-  (and support manual `workflow_dispatch` on `main`). Configuring a repository-scoped GitHub App is
-  **optional**. When using `github.token`, Release PR updates do not automatically trigger
-  `pull_request` CI checks until a maintainer reopens the PR or configures the optional GitHub App
-  (granted `Contents`, `Issues`, and `Pull requests` read/write permissions on `imednet-toolkit`)
-  inside the dedicated `release-please` GitHub Actions environment (recommended: restrict deployment
-  branches to `main`) with `RELEASE_PLEASE_CLIENT_ID` (from the App's Client ID field) and
-  `RELEASE_PLEASE_PRIVATE_KEY` set via `gh secret set --env release-please`:
+- Automated Release requires a GitHub App installed only on `imednet-toolkit` with read/write
+  access to Contents, Issues, and Pull requests. Its short-lived token lets release PR updates
+  trigger CI. Restrict the `release-please` environment to the `main` branch and store
+  `RELEASE_PLEASE_CLIENT_ID` and `RELEASE_PLEASE_PRIVATE_KEY` there with
+  `gh secret set --env release-please`. If token creation fails, correct the credentials or
+  installation permissions and rerun the failed job. For initial setup, run:
   ```bash
   bash scripts/wizards/setup-release-please-app.sh
   ```
