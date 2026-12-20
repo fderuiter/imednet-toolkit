@@ -724,3 +724,113 @@ def test_profile_oidc_leeway_validation_and_round_trip(
         bad_prof = ProfileConfig(name="bad-prog", oidc_leeway=invalid_val)  # type: ignore[arg-type]
         with pytest.raises(ConfigurationError):
             upsert_profile(bad_prof, path=cfg_path)
+
+
+def test_sync_sdk_context_manager_binds_and_resets_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """with ImednetSDK.from_profile(...) binds get_profile_context() and resets it on exit."""
+    from imednet.core.context import get_profile_context, profile_context
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(
+            name="uat-isolated",
+            simulation_mode=True,
+            study_key="STUDY_UAT",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+
+    assert get_profile_context() is None
+    with ImednetSDK.from_profile("uat-isolated") as sdk:
+        assert sdk.config.profile == "uat-isolated"
+        assert get_profile_context() == "uat-isolated"
+    assert get_profile_context() is None
+
+    with profile_context("prod"):
+        assert get_profile_context() == "prod"
+        with ImednetSDK.from_profile("uat-isolated"):
+            assert get_profile_context() == "uat-isolated"
+        assert get_profile_context() == "prod"
+    assert get_profile_context() is None
+
+
+@pytest.mark.asyncio
+async def test_async_sdk_context_manager_binds_and_resets_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """async with AsyncImednetSDK.from_profile(...) binds get_profile_context() and resets on exit."""
+    from imednet.core.context import get_profile_context, profile_context
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(
+            name="uat-isolated",
+            simulation_mode=True,
+            study_key="STUDY_UAT",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+
+    assert get_profile_context() is None
+    async with AsyncImednetSDK.from_profile("uat-isolated") as sdk:
+        assert sdk.config.profile == "uat-isolated"
+        assert get_profile_context() == "uat-isolated"
+    assert get_profile_context() is None
+
+    with profile_context("prod"):
+        async with AsyncImednetSDK.from_profile("uat-isolated"):
+            assert get_profile_context() == "uat-isolated"
+        assert get_profile_context() == "prod"
+    assert get_profile_context() is None
+
+
+@pytest.mark.asyncio
+async def test_nested_unprofiled_sdk_shadows_outer_profile_and_restores_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nested unprofiled SDKs, study_context, and sdk_governance_context shadow an outer profile."""
+    from imednet.core.context import (
+        get_profile_context,
+        profile_context,
+        sdk_governance_context,
+    )
+
+    _clear_imednet_env(monkeypatch)
+    unprofiled_sync = ImednetSDK(simulation_mode=True)
+    unprofiled_async = AsyncImednetSDK(simulation_mode=True)
+    assert unprofiled_sync.config.profile is None
+    assert unprofiled_async.config.profile is None
+
+    with profile_context("prod"):
+        assert get_profile_context() == "prod"
+
+        with unprofiled_sync:
+            assert get_profile_context() is None
+        assert get_profile_context() == "prod"
+
+        async with unprofiled_async:
+            assert get_profile_context() is None
+        assert get_profile_context() == "prod"
+
+        with unprofiled_sync.study_context("STUDY_UNPROFILED"):
+            assert get_profile_context() is None
+        assert get_profile_context() == "prod"
+
+        with sdk_governance_context(unprofiled_sync):
+            assert get_profile_context() is None
+        assert get_profile_context() == "prod"
+
+        wrapped = SimpleNamespace(_sync_sdk=unprofiled_sync)
+        with sdk_governance_context(wrapped):
+            assert get_profile_context() is None
+        assert get_profile_context() == "prod"
+
+    assert get_profile_context() is None

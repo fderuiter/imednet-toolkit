@@ -390,3 +390,166 @@ async def test_async_sdk_study_context_simulation_mode_and_isolation():
         assert get_study_context() is None
     finally:
         await sdk.aclose()
+
+
+def test_sdk_context_manager_reentrant_nesting_restores_governance_and_profile():
+    """Re-entrant and nested SDK context entries unwind in LIFO order, including on error."""
+    from imednet.config import Config
+    from imednet.core.context import get_profile_context
+
+    outer_client = MagicMock(spec=Client)
+    inner_client = MagicMock(spec=Client)
+    outer_sdk = ImednetSDK(
+        client=outer_client,
+        config=Config(
+            api_key="outer-api",  # pragma: allowlist secret
+            security_key="outer-sec",  # pragma: allowlist secret
+            base_url="https://outer.example.com",
+            strict_mode=True,
+            profile="prod",
+        ),
+    )
+    inner_sdk = ImednetSDK(
+        client=inner_client,
+        config=Config(
+            api_key="inner-api",  # pragma: allowlist secret
+            security_key="inner-sec",  # pragma: allowlist secret
+            base_url="https://inner.example.com",
+            strict_mode=False,
+            profile=None,
+        ),
+    )
+
+    assert get_profile_context() is None
+    with outer_sdk:
+        assert get_profile_context() == "prod"
+        assert get_base_url_context() == "https://outer.example.com"
+        assert get_security_key_context() == "outer-sec"
+        assert is_strict_mode() is True
+
+        # Re-entrant entry on the same SDK instance
+        with outer_sdk:
+            assert get_profile_context() == "prod"
+            with pytest.raises(RuntimeError, match="inner-boom"), inner_sdk:
+                assert get_profile_context() is None
+                assert get_base_url_context() == "https://inner.example.com"
+                assert get_security_key_context() == "inner-sec"
+                assert is_strict_mode() is False
+                raise RuntimeError("inner-boom")
+
+            assert get_profile_context() == "prod"
+            assert get_base_url_context() == "https://outer.example.com"
+            assert get_security_key_context() == "outer-sec"
+            assert is_strict_mode() is True
+
+        assert get_profile_context() == "prod"
+
+    assert get_profile_context() is None
+    assert get_base_url_context() is None
+    assert get_security_key_context() is None
+
+
+def test_sdk_enter_strict_mode_partial_failure_cleans_up_governance_context():
+    """If _enter_strict_mode fails after sdk_governance_context enters, all ContextVars unwind."""
+    from imednet.config import Config
+    from imednet.core.context import get_profile_context, profile_context
+
+    client_mock = MagicMock(spec=Client)
+    sdk = ImednetSDK(
+        client=client_mock,
+        config=Config(
+            api_key="fail-api",  # pragma: allowlist secret
+            security_key="fail-sec",  # pragma: allowlist secret
+            base_url="https://fail.example.com",
+            strict_mode=True,
+            profile="uat-fail",
+        ),
+    )
+
+    with profile_context("outer-prod"):
+        with patch("imednet.sdk.strict_mode_context", side_effect=RuntimeError("strict boom")):
+            with pytest.raises(RuntimeError, match="strict boom"):
+                sdk._enter_strict_mode()
+
+        assert get_profile_context() == "outer-prod"
+        assert get_base_url_context() is None
+        assert get_security_key_context() is None
+        assert sdk._context_stacks == []
+
+
+@pytest.mark.asyncio
+async def test_sdk_governance_context_preserves_outer_profile_for_endpoints_and_bare_clients():
+    """Endpoint instances and bare transport clients do not clear an active outer profile."""
+    from imednet.core.context import get_profile_context, profile_context, sdk_governance_context
+    from imednet.core.endpoint.edc_mixin import EdcAsyncListEndpoint, EdcSyncListEndpoint
+    from imednet.endpoints.jobs import JobsEndpoint
+    from imednet.endpoints.records import RecordsEndpoint
+    from imednet.endpoints.users import UsersEndpoint
+    from imednet.models.studies import Study
+
+    sync_client = Client(simulation_mode=True)
+    async_client = AsyncClient(simulation_mode=True)
+
+    class _DummyEdcSyncListEndpoint(EdcSyncListEndpoint[Study]):
+        PATH = "dummy"
+        MODEL = Study
+
+    class _DummyEdcAsyncListEndpoint(EdcAsyncListEndpoint[Study]):
+        PATH = "dummy"
+        MODEL = Study
+
+    targets = (
+        RecordsEndpoint(sync_client),
+        JobsEndpoint(sync_client),
+        UsersEndpoint(sync_client),
+        _DummyEdcSyncListEndpoint(sync_client),
+        _DummyEdcAsyncListEndpoint(async_client),
+        sync_client,
+        async_client,
+    )
+
+    try:
+        with profile_context("prod"):
+            for target in targets:
+                with sdk_governance_context(target):
+                    assert get_profile_context() == "prod"
+            assert get_profile_context() == "prod"
+    finally:
+        sync_client.close()
+        await async_client.aclose()
+
+
+def test_sdk_governance_context_mock_safety_and_cyclic_sync_sdk():
+    """Unconfigured mocks do not spawn child mocks or reset _active_profile; cycles are safe."""
+    from types import SimpleNamespace
+    from unittest.mock import NonCallableMock
+
+    from imednet.core.context import get_profile_context, profile_context, sdk_governance_context
+
+    plain_mock = MagicMock()
+    non_callable = NonCallableMock()
+    spec_mock = MagicMock(spec=ImednetSDK)
+
+    with profile_context("prod"):
+        for mock_obj in (plain_mock, non_callable, spec_mock):
+            with sdk_governance_context(mock_obj):
+                assert get_profile_context() == "prod"
+            mock_dict = object.__getattribute__(mock_obj, "__dict__")
+            mock_children = mock_dict.get("_mock_children") or {}
+            assert "profile" not in mock_dict
+            assert "profile" not in mock_children
+            assert "config" not in mock_dict
+            assert "config" not in mock_children
+
+        # Self-referential and cyclic _sync_sdk references must not recurse infinitely
+        from imednet.core.context import _has_sdk_profile_surface
+
+        self_ref = SimpleNamespace()
+        self_ref._sync_sdk = self_ref
+        with sdk_governance_context(self_ref):
+            assert get_profile_context() == "prod"
+
+        node_a = SimpleNamespace()
+        node_b = SimpleNamespace(_sync_sdk=node_a)
+        node_a._sync_sdk = node_b
+        assert _has_sdk_profile_surface(node_a) is False
