@@ -215,6 +215,111 @@ def test_resolve_credential_store_selection(
     assert explicit_vault.path == vault_path
 
 
+def test_resolve_credential_store_auto_prefers_explicit_vault_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto mode selects encrypted vault ahead of OS keyring on explicit args or active vault env."""
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    missing_vault = tmp_path / "missing.enc"
+    existing_vault = tmp_path / "existing.enc"
+    existing_vault.write_text("{}", encoding="utf-8")
+
+    # Explicit caller arguments override available OS keyring
+    by_path = resolve_credential_store("auto", vault_path=missing_vault)
+    assert isinstance(by_path, EncryptedFileCredentialStore)
+    assert by_path.path == missing_vault
+
+    by_key = resolve_credential_store("auto", vault_key="caller-key")  # pragma: allowlist secret
+    assert isinstance(by_key, EncryptedFileCredentialStore)
+
+    by_pass = resolve_credential_store(
+        "auto",
+        vault_passphrase="caller-pass",  # pragma: allowlist secret
+    )
+    assert isinstance(by_pass, EncryptedFileCredentialStore)
+
+    # Active env unlock material overrides available OS keyring
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(missing_vault))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", "env-key-value")
+    env_key_store = resolve_credential_store("auto")
+    assert isinstance(env_key_store, EncryptedFileCredentialStore)
+    assert env_key_store.path == missing_vault
+    monkeypatch.delenv("IMEDNET_VAULT_KEY")
+
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", "env-passphrase-value")
+    env_pass_store = resolve_credential_store("auto")
+    assert isinstance(env_pass_store, EncryptedFileCredentialStore)
+    monkeypatch.delenv("IMEDNET_VAULT_PASSPHRASE")
+
+    # Existing IMEDNET_VAULT_PATH file overrides available OS keyring
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(existing_vault))
+    env_existing_store = resolve_credential_store("auto")
+    assert isinstance(env_existing_store, EncryptedFileCredentialStore)
+    assert env_existing_store.path == existing_vault
+
+    # Non-existent IMEDNET_VAULT_PATH without unlock material keeps keyring-first selection
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(missing_vault))
+    assert isinstance(resolve_credential_store("auto"), KeyringCredentialStore)
+
+    # Explicit backend="keyring" and backend="none" still override vault arguments/env
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", "env-key-value")
+    assert isinstance(
+        resolve_credential_store("keyring", vault_path=existing_vault),
+        KeyringCredentialStore,
+    )
+    assert resolve_credential_store("none", vault_path=existing_vault) is None
+
+
+def test_resolve_credential_store_auto_explicit_vault_fails_fast_without_crypto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit vault intent in auto mode raises ConfigurationError when cryptography is missing."""
+    vault_path = tmp_path / "no_crypto.enc"
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    monkeypatch.setattr(
+        EncryptedFileCredentialStore, "is_available", classmethod(lambda cls: False)
+    )
+
+    with pytest.raises(ConfigurationError, match=r"imednet\[crypto\]"):
+        resolve_credential_store("auto", vault_path=vault_path)
+
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", "env-key-value")
+    with pytest.raises(ConfigurationError, match=r"imednet\[crypto\]"):
+        resolve_credential_store("auto")
+
+
+def test_load_config_auto_mode_reads_vault_when_keyring_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load_config() reads encrypted vault in auto mode when vault unlock material is set."""
+    vault_path = tmp_path / "auto_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    vault_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    vault_store.set_credentials(
+        Credentials(
+            api_key="vault-auto-api",  # pragma: allowlist secret
+            security_key="vault-auto-sec",  # pragma: allowlist secret
+        )
+    )
+
+    fake_kr = FakeKeyringBackend()
+    KeyringCredentialStore(backend=fake_kr).set_credentials(
+        Credentials(
+            api_key="keyring-other-api",  # pragma: allowlist secret
+            security_key="keyring-other-sec",  # pragma: allowlist secret
+        )
+    )
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    monkeypatch.setattr(KeyringCredentialStore, "_resolve_backend", lambda self: fake_kr)
+
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    cfg = load_config()
+    assert cfg.api_key == "vault-auto-api"  # pragma: allowlist secret
+    assert cfg.security_key == "vault-auto-sec"  # pragma: allowlist secret
+
+
 def test_load_config_four_tier_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Explicit args > caller CredentialSource > env vars > persistent CredentialStore."""
     vault_path = tmp_path / "precedence.enc"

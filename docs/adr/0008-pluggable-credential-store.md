@@ -22,10 +22,18 @@ Provide two optional persistent backends without adding new core runtime depende
    user config directory for headless Linux and container environments.
 
 Provide {py:func}`~imednet.auth.resolve_credential_store` (`IMEDNET_CREDENTIAL_BACKEND` in
-`auto | keyring | vault | none`) which selects the OS keyring when operational and falls back to the
-encrypted local vault when configured, present, or requested for writing. Backend lookup failures
-fail closed with a generic {py:class}`~imednet.errors.ConfigurationError` and `cause_type`,
-preserving ADR-0005 redaction guarantees.
+`auto | keyring | vault | none`). In `auto` mode, explicit vault intent is evaluated before OS
+keyring availability: passing `vault_path`, `vault_key`, or `vault_passphrase` directly, setting
+non-empty `IMEDNET_VAULT_KEY` or `IMEDNET_VAULT_PASSPHRASE`, or pointing `IMEDNET_VAULT_PATH` to an
+existing file on disk selects {py:class}`~imednet.auth.EncryptedFileCredentialStore` and fails fast
+with {py:class}`~imednet.errors.ConfigurationError` (with `imednet[crypto]` installation guidance)
+when `cryptography` is unavailable. When no explicit vault intent is active (including when
+`IMEDNET_VAULT_PATH` points to a non-existent file without unlock material), `auto` selects the OS
+keyring when operational and falls back to the encrypted local vault when present on disk or
+requested for writing (`for_write=True`). Explicit `keyring`, `vault`, and `none` values always
+override `auto` heuristics. Backend lookup failures fail closed with a generic
+{py:class}`~imednet.errors.ConfigurationError` and `cause_type`, preserving ADR-0005 redaction
+guarantees.
 
 Preserve ADR-0005 precedence in {py:func}`~imednet.config.load_config` with persistent stored
 credentials as the fourth and lowest-priority tier:

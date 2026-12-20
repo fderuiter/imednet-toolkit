@@ -511,3 +511,131 @@ def test_auth_login_interactive_passphrase_preserves_profile_scoping(
     assert uat_store.get_credentials() == Credentials(
         oidc_token="prompted-uat-oidc"  # pragma: allowlist secret
     )
+
+
+def test_auth_cli_auto_mode_vault_path_preserves_keyring_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth login/status/logout with --vault-path and default --backend auto targets vault without touching keyring."""
+    vault_path = tmp_path / "auto_cli_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    fake_kr = _FakeKeyring()
+    keyring_creds = Credentials(
+        api_key="keyring-existing-api",  # pragma: allowlist secret
+        security_key="keyring-existing-sec",  # pragma: allowlist secret
+    )
+    KeyringCredentialStore(backend=fake_kr).set_credentials(keyring_creds)
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    monkeypatch.setattr(KeyringCredentialStore, "_resolve_backend", lambda self: fake_kr)
+
+    # Login with --vault-path and default --backend auto
+    res_login = _run_cli(
+        [
+            "auth",
+            "login",
+            "--vault-path",
+            str(vault_path),
+            "--api-key",
+            "auto-vault-api-secret",
+            "--security-key",
+            "auto-vault-sec-secret",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_login.exit_code == 0, res_login.stderr
+    assert "auto-vault-api-secret" not in res_login.stdout
+    assert "auto-vault-sec-secret" not in res_login.stdout
+    login_item = json.loads(res_login.stdout)["items"][0]
+    assert login_item["backend"] == "vault"
+    assert login_item["vault_path"] == str(vault_path)
+    assert vault_path.exists()
+    assert KeyringCredentialStore(backend=fake_kr).get_credentials() == keyring_creds
+
+    # Status in JSON output reports resolved vault backend accurately
+    res_status_json = _run_cli(
+        [
+            "auth",
+            "status",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_status_json.exit_code == 0, res_status_json.stderr
+    assert "auto-vault-api-secret" not in res_status_json.stdout
+    assert "auto-vault-sec-secret" not in res_status_json.stdout
+    status_item = json.loads(res_status_json.stdout)["items"][0]
+    assert status_item["backend"] == "vault"
+    assert status_item["configured_backend"] == "auto"
+    assert status_item["active_source"] == "vault"
+    assert status_item["auth_mode"] == "api-key"
+    assert status_item["store_state"] == "configured"
+    assert status_item["vault_path"] == str(vault_path)
+
+    # Status in human output reports resolved vault backend accurately
+    res_status_text = _run_cli(
+        [
+            "auth",
+            "status",
+            "--vault-path",
+            str(vault_path),
+        ]
+    )
+    assert res_status_text.exit_code == 0, res_status_text.stderr
+    assert "Active credential source: vault (api-key)" in res_status_text.stdout
+    assert "Persistent backend:       vault (configured)" in res_status_text.stdout
+    assert "auto-vault-api-secret" not in res_status_text.stdout
+
+    # Status and logout with --vault-path alone (no IMEDNET_VAULT_KEY env var) still target vault
+    monkeypatch.delenv("IMEDNET_VAULT_KEY")
+    res_status_locked = _run_cli(
+        [
+            "auth",
+            "status",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_status_locked.exit_code == 0, res_status_locked.stderr
+    locked_item = json.loads(res_status_locked.stdout)["items"][0]
+    assert locked_item["backend"] == "vault"
+    assert locked_item["store_state"] == "locked"
+
+    # Logout with --vault-path and default --backend auto deletes only the vault file
+    res_logout = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_logout.exit_code == 0, res_logout.stderr
+    logout_item = json.loads(res_logout.stdout)["items"][0]
+    assert logout_item["backend"] == "vault"
+    assert logout_item["cleared"] is True
+    assert not vault_path.exists()
+    assert KeyringCredentialStore(backend=fake_kr).get_credentials() == keyring_creds
+
+
+def test_auth_cli_auto_mode_vault_path_fails_fast_without_crypto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth status --vault-path fails fast with imednet[crypto] guidance when cryptography is missing."""
+    vault_path = tmp_path / "missing_crypto.enc"
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    monkeypatch.setattr(
+        EncryptedFileCredentialStore, "is_available", classmethod(lambda cls: False)
+    )
+
+    res = _run_cli(["auth", "status", "--vault-path", str(vault_path)])
+    assert res.exit_code == 1
+    assert "imednet[crypto]" in res.stderr
