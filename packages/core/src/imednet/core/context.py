@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextvars
+import inspect
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, Literal, overload
@@ -255,16 +257,75 @@ def extract_sdk_profile(sdk: Any) -> str | None:
     return None
 
 
+_MISSING = object()
+
+
+def _has_profile_attr(obj: Any) -> bool:
+    """Return True if *obj* exposes a ``profile`` attribute without spawning child mocks."""
+    if obj is None:
+        return False
+    if isinstance(obj, NonCallableMock):
+        try:
+            obj_dict = object.__getattribute__(obj, "__dict__")
+        except AttributeError:
+            return False
+        return "profile" in obj_dict
+    return inspect.getattr_static(obj, "profile", _MISSING) is not _MISSING
+
+
+def _is_bare_client_or_endpoint(obj: Any) -> bool:
+    """Return True if *obj* is a bare transport client or an endpoint instance."""
+    base_client_mod = sys.modules.get("imednet.core.base_client")
+    if base_client_mod is not None:
+        base_client_cls = getattr(base_client_mod, "BaseClient", None)
+        if isinstance(base_client_cls, type) and isinstance(obj, base_client_cls):
+            return True
+    endpoint_mod = sys.modules.get("imednet.core.endpoint.abc")
+    if endpoint_mod is not None:
+        endpoint_cls = getattr(endpoint_mod, "EndpointABC", None)
+        if isinstance(endpoint_cls, type) and isinstance(obj, endpoint_cls):
+            return True
+    return False
+
+
+def _has_sdk_profile_surface(obj: Any, *, _seen: set[int] | None = None) -> bool:
+    """Return True if *obj* exposes an SDK profile surface (rather than an endpoint or bare client)."""
+    if obj is None or _is_bare_client_or_endpoint(obj):
+        return False
+    seen = _seen if _seen is not None else set()
+    obj_id = id(obj)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+
+    if _has_profile_attr(obj):
+        return True
+    cfg = _safe_context_attr(obj, "config")
+    if _has_profile_attr(cfg):
+        return True
+    wrapped_sync = _safe_context_attr(obj, "_sync_sdk")
+    if wrapped_sync is not None and wrapped_sync is not obj:
+        return _has_sdk_profile_surface(wrapped_sync, _seen=seen)
+    return False
+
+
 @contextmanager
 def sdk_governance_context(sdk: Any) -> Iterator[None]:
     """Bind normalized ``base_url``, ``security_key``, and ``profile`` context from *sdk*."""
     resolved_base = extract_sdk_base_url(sdk)
     resolved_sec = extract_sdk_security_key(sdk)
     resolved_profile = extract_sdk_profile(sdk)
-    token_base = set_base_url_context(resolved_base) if resolved_base is not None else None
-    token_sec = set_security_key_context(resolved_sec) if resolved_sec is not None else None
-    token_profile = set_profile_context(resolved_profile) if resolved_profile is not None else None
+    bind_profile = resolved_profile is not None or _has_sdk_profile_surface(sdk)
+    token_base: contextvars.Token[str | None] | None = None
+    token_sec: contextvars.Token[str | None] | None = None
+    token_profile: contextvars.Token[str | None] | None = None
     try:
+        if resolved_base is not None:
+            token_base = set_base_url_context(resolved_base)
+        if resolved_sec is not None:
+            token_sec = set_security_key_context(resolved_sec)
+        if bind_profile:
+            token_profile = set_profile_context(resolved_profile)
         yield
     finally:
         if token_profile is not None:

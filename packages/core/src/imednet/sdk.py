@@ -27,8 +27,7 @@ from .config import (
 )
 from .constants import DEFAULT_BACKOFF_FACTOR, DEFAULT_RETRIES
 from .core.context import (
-    reset_strict_mode_context,
-    set_strict_mode_context,
+    sdk_governance_context,
     strict_mode_context,
     study_context,
 )
@@ -81,8 +80,6 @@ class _StudyContextManager(
         self._stacks: list[ExitStack] = []
 
     def __enter__(self) -> _SDKType:
-        from .core.context import sdk_governance_context
-
         stack = ExitStack()
         try:
             stack.enter_context(sdk_governance_context(self._sdk))
@@ -242,7 +239,7 @@ class _BaseSDK:
     """
 
     config: Config
-    _strict_mode_tokens: list[Any]
+    _context_stacks: list[ExitStack]
 
     def _init_sdk_config(
         self,
@@ -362,42 +359,29 @@ class _BaseSDK:
             else DEFAULT_BASE_URL
         )
         self._base_url = sanitize_base_url(raw_base_url)
-        self._strict_mode_tokens = []
-        self._governance_tokens: list[tuple[Any, Any]] = []
+        self._context_stacks = []
         return resolved
 
     def _enter_strict_mode(self) -> None:
-        """Push this SDK's strict_mode and governance context onto the active task/thread context."""
-        from .core.context import (
-            extract_sdk_security_key,
-            set_base_url_context,
-            set_security_key_context,
-        )
-
-        strict_val = getattr(self.config, "strict_mode", None)
-        if isinstance(strict_val, bool):
-            self._strict_mode_tokens.append(set_strict_mode_context(strict_val))
-        token_base = None
-        if hasattr(self, "_base_url") and isinstance(self._base_url, str) and self._base_url:
-            token_base = set_base_url_context(self._base_url)
-        resolved_sec = extract_sdk_security_key(self)
-        token_sec = set_security_key_context(resolved_sec) if resolved_sec is not None else None
-        if not hasattr(self, "_governance_tokens"):
-            self._governance_tokens = []
-        self._governance_tokens.append((token_base, token_sec))
+        """Push this SDK's governance and strict_mode context onto the active task/thread context."""
+        stack = ExitStack()
+        try:
+            stack.enter_context(sdk_governance_context(self))
+            strict_val = getattr(getattr(self, "config", None), "strict_mode", None)
+            if isinstance(strict_val, bool):
+                stack.enter_context(strict_mode_context(strict_val))
+        except BaseException:
+            stack.close()
+            raise
+        if not hasattr(self, "_context_stacks"):
+            self._context_stacks = []
+        self._context_stacks.append(stack)
 
     def _exit_strict_mode(self) -> None:
-        """Pop the most recent strict_mode and governance tokens set by this SDK."""
-        from .core.context import reset_base_url_context, reset_security_key_context
-
-        if getattr(self, "_governance_tokens", None):
-            token_base, token_sec = self._governance_tokens.pop()
-            if token_sec is not None:
-                reset_security_key_context(token_sec)
-            if token_base is not None:
-                reset_base_url_context(token_base)
-        if getattr(self, "_strict_mode_tokens", None):
-            reset_strict_mode_context(self._strict_mode_tokens.pop())
+        """Pop and close the most recent governance and strict_mode context stack for this SDK."""
+        stacks = getattr(self, "_context_stacks", None)
+        if stacks:
+            stacks.pop().close()
 
     @staticmethod
     def _resolve_retry_config(
