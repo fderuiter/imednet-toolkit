@@ -37,7 +37,7 @@ dependencies = [
     "imednet>=2.0.0,<3.0.0",
     "pandas>=2.2.3,<3.0.0",
     "filelock>=4.2.1,<5.0.0",
-    "cryptography>=44.0.0"
+    "cryptography>=44.0.0,<52.0.0"
 ]
 
 [project.entry-points."imednet.workflows"]
