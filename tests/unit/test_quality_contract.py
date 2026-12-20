@@ -1216,9 +1216,11 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     )
     assert any(
         s.get("uses", "").startswith("actions/upload-pages-artifact@")
+        and "github.ref == 'refs/heads/main'" in " ".join(str(s.get("if", "")).split())
         and (
-            "github.event_name == 'workflow_dispatch' && "
-            "inputs.capture_assets != true && inputs.run_deep_fuzzing != true"
+            "(github.event_name == 'push' || github.event_name == 'schedule' || "
+            "(github.event_name == 'workflow_dispatch' && "
+            "inputs.capture_assets != true && inputs.run_deep_fuzzing != true))"
         )
         in " ".join(str(s.get("if", "")).split())
         and s.get("with", {}).get("path") == "docs/_build/html"
@@ -1336,7 +1338,7 @@ def test_ci_deploy_docs_gates_and_manual_dispatch():
     assert "!contains(needs.*.result, 'cancelled')" in cond
     assert "github.ref == 'refs/heads/main'" in cond
     assert (
-        "(github.event_name == 'push' || "
+        "(github.event_name == 'push' || github.event_name == 'schedule' || "
         "(github.event_name == 'workflow_dispatch' && "
         "inputs.capture_assets != true && inputs.run_deep_fuzzing != true))"
     ) in cond
