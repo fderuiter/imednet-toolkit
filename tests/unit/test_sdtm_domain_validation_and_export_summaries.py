@@ -260,40 +260,28 @@ def test_cli_export_allow_custom_sdtm_domain_flag_permits_custom_domain(
         ("duckdb", ["records_tbl", "out.duckdb"], "export_to_duckdb", "DuckDB", "records_tbl"),
         (
             "sql",
-            [
-                "records_tbl",
-                "postgresql://user:supersecret@localhost/db",  # pragma: allowlist secret
-                "--single-table",
-            ],
+            ["records_tbl", "--single-table"],
             "export_to_sql",
             "SQL",
             "table records_tbl",
         ),
         (
             "sql",
-            ["records_tbl", "sqlite:///:memory:"],
+            ["records_tbl"],
             "export_to_sql_by_form",
             "SQL",
             "SQLite per-form tables",
         ),
         (
             "sql",
-            [
-                "long_tbl",
-                "postgresql://user:supersecret@localhost/db",  # pragma: allowlist secret
-                "--long-format",
-            ],
+            ["long_tbl", "--long-format"],
             "export_to_long_sql",
             "SQL",
             "table long_tbl",
         ),
         (
             "mongodb",
-            [
-                "mongodb://user:supersecret@localhost:27017",  # pragma: allowlist secret
-                "clinical_db",
-                "records_col",
-            ],
+            ["clinical_db", "records_col"],
             "sinks.export_to_mongodb",
             "MongoDB",
             "clinical_db.records_col",
@@ -338,6 +326,16 @@ def test_cli_export_all_11_handlers_emit_stderr_summary_with_zero_stdout(
 
     monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
     monkeypatch.setattr("importlib.util.find_spec", lambda _name: object())
+    monkeypatch.setenv(
+        "IMEDNET_SQL_CONNECTION_STRING",
+        "sqlite:///:memory:"
+        if patch_target == "export_to_sql_by_form"
+        else "postgresql://user:supersecret@localhost/db",  # pragma: allowlist secret
+    )
+    monkeypatch.setenv(
+        "IMEDNET_MONGODB_URI",
+        "mongodb://user:supersecret@localhost:27017",  # pragma: allowlist secret
+    )
     monkeypatch.setenv("IMEDNET_NEO4J_PASSWORD", "neo4j-secret-pw")
     monkeypatch.setenv("IMEDNET_SNOWFLAKE_PASSWORD", "sf-secret-pw")
 
