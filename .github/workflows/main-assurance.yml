@@ -901,7 +901,7 @@ jobs:
       - name: Upload Pages Artifact
         if: >-
           github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
+          (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: docs/_build/html
@@ -1007,7 +1007,7 @@ jobs:
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
+      (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.capture_assets != true && inputs.run_deep_fuzzing != true))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
