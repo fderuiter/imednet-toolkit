@@ -230,6 +230,59 @@ def test_studies_use_persists_and_applies_to_subsequent_commands(
     assert isinstance(subjects_payload["items"], list)
 
 
+def test_cli_named_profile_without_study_key_does_not_inherit_top_level_active_study(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Study-scoped CLI commands with an active or --profile named profile do not inherit top-level active_study."""
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.chdir(tmp_path)
+
+    # Set top-level active_study in unprofiled mode
+    res_use_top = runner.invoke(cli.app, ["studies", "use", "PROD-STUDY-01"])
+    assert res_use_top.exit_code == 0, res_use_top.stderr
+    assert load_config_registry().active_study == "PROD-STUDY-01"
+
+    # Add a named profile without a study_key (not yet active)
+    res_add = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--simulation-mode"],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+    assert load_config_registry().active_study == "PROD-STUDY-01"
+
+    # Explicit --profile uat must not inherit PROD-STUDY-01 and must fail with missing study key
+    res_flag = runner.invoke(
+        cli.app,
+        ["--profile", "uat", "subjects", "list", "--format", "json"],
+    )
+    assert res_flag.exit_code != 0
+    assert "study key" in res_flag.stderr.lower() or "study_key" in res_flag.stderr.lower()
+    assert "PROD-STUDY-01" not in res_flag.stdout
+
+    # Activate uat (still without study_key) -> implicit active profile must not inherit PROD-STUDY-01
+    res_activate = runner.invoke(cli.app, ["profile", "use", "uat"])
+    assert res_activate.exit_code == 0, res_activate.stderr
+    assert load_config_registry().active_study == "PROD-STUDY-01"
+
+    res_active = runner.invoke(cli.app, ["subjects", "list", "--format", "json"])
+    assert res_active.exit_code != 0
+    assert "study key" in res_active.stderr.lower() or "study_key" in res_active.stderr.lower()
+    assert "PROD-STUDY-01" not in res_active.stdout
+
+    # Higher-precedence explicit study key and IMEDNET_STUDY_KEY still succeed under active uat profile
+    res_explicit = runner.invoke(cli.app, ["subjects", "list", "DEMO", "--format", "json"])
+    assert res_explicit.exit_code == 0, res_explicit.stderr
+    assert json.loads(res_explicit.stdout)["resource"] == "subjects"
+
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "DEMO")
+    res_env = runner.invoke(cli.app, ["subjects", "list", "--format", "json"])
+    assert res_env.exit_code == 0, res_env.stderr
+    assert json.loads(res_env.stdout)["resource"] == "subjects"
+
+
 def test_global_profile_and_validate_standards_profile_do_not_collide() -> None:
     """imednet --profile uat workflows validate-standards --profile drug parses both flags."""
     parser = cli._build_scoped_parser(

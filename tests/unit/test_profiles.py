@@ -341,6 +341,73 @@ def test_set_active_study_updates_profile_or_top_level(
     assert load_config().default_study_key == "STUDY_UAT_2"
 
 
+def test_named_profile_without_study_key_does_not_inherit_top_level_active_study(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Named profiles without study_key return None instead of falling back to top-level active_study."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # Persist a top-level active_study in unprofiled mode
+    reg, target = set_active_study("PROD-STUDY-01")
+    assert target is None
+    assert reg.active_study == "PROD-STUDY-01"
+
+    # Unprofiled resolution returns top-level active_study
+    assert load_config_registry().resolve_study_key() == "PROD-STUDY-01"
+    assert load_config(simulation_mode=True).default_study_key == "PROD-STUDY-01"
+
+    # Add a named profile without a study_key (inactive first)
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://uat.imednet.example",
+            simulation_mode=True,
+        ),
+        activate=False,
+    )
+
+    loaded_inactive = load_config_registry()
+    assert loaded_inactive.active_study == "PROD-STUDY-01"
+    assert loaded_inactive.resolve_study_key() == "PROD-STUDY-01"
+    assert loaded_inactive.resolve_study_key("uat") is None
+    assert loaded_inactive.resolve_study_key("unknown-profile") is None
+    assert load_config(profile="uat").default_study_key is None
+
+    with ImednetSDK.from_profile("uat", transport=create_simulation_transport()) as sdk_uat:
+        assert sdk_uat.profile == "uat"
+        assert sdk_uat.default_study_key is None
+        with pytest.raises(ConfigurationError):
+            sdk_uat.subjects._validate_study_key(None)
+        # Higher-precedence overrides still work
+        with sdk_uat.study_context("CTX-UAT"):
+            assert sdk_uat.subjects._validate_study_key(None) == "CTX-UAT"
+        assert sdk_uat.subjects._validate_study_key("EXPLICIT-UAT") == "EXPLICIT-UAT"
+
+    # Activate 'uat' (still without study_key) and verify top-level active_study is preserved but not inherited
+    set_active_profile("uat")
+    loaded_active = load_config_registry()
+    assert loaded_active.active_profile == "uat"
+    assert loaded_active.active_study == "PROD-STUDY-01"
+    assert loaded_active.resolve_study_key() is None
+    assert loaded_active.resolve_study_key("uat") is None
+    assert load_config().default_study_key is None
+
+    # Explicit default_study_key and IMEDNET_STUDY_KEY still take precedence over profile absence
+    assert load_config(default_study_key="EXPLICIT-STUDY").default_study_key == "EXPLICIT-STUDY"
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "ENV-STUDY")
+    assert load_config().default_study_key == "ENV-STUDY"
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+    # Removing the active profile restores unprofiled resolution from top-level active_study
+    remove_profile("uat")
+    loaded_unprofiled = load_config_registry()
+    assert loaded_unprofiled.active_profile is None
+    assert loaded_unprofiled.active_study == "PROD-STUDY-01"
+    assert loaded_unprofiled.resolve_study_key() == "PROD-STUDY-01"
+
+
 def test_airflow_hook_config_from_connection_overrides_local_profile(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
