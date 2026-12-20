@@ -217,16 +217,26 @@ class ConfigRegistry:
         return None, None
 
     def resolve_study_key(self, profile_name: str | None = None) -> str | None:
-        """Resolve the persisted study key for *profile_name* or top-level ``active_study``."""
+        """Resolve the persisted study key for *profile_name* or top-level ``active_study``.
+
+        Named profiles never inherit top-level ``active_study``: when *profile_name*
+        or ``active_profile`` is set, only that profile's ``study_key`` is returned
+        (or ``None`` when absent or unknown). Top-level ``active_study`` is reserved
+        strictly for unprofiled resolution when neither *profile_name* nor
+        ``active_profile`` is set.
+        """
         target = (
             profile_name.strip()
             if isinstance(profile_name, str) and profile_name.strip()
-            else self.active_profile
+            else (
+                self.active_profile.strip()
+                if isinstance(self.active_profile, str) and self.active_profile.strip()
+                else None
+            )
         )
-        if target and target in self.profiles:
-            prof_study = self.profiles[target].study_key
-            if prof_study:
-                return prof_study
+        if target:
+            profile = self.profiles.get(target)
+            return profile.study_key if profile and profile.study_key else None
         return self.active_study
 
 
