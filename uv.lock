@@ -483,10 +483,10 @@ workflows = [
 [package.metadata]
 requires-dist = [
     { name = "apache-airflow", specifier = ">=3.2.0,<4.0.0" },
-    { name = "apache-airflow-providers-amazon", marker = "extra == 'all'", specifier = ">=9.0.0" },
-    { name = "apache-airflow-providers-amazon", marker = "extra == 'amazon'", specifier = ">=9.0.0" },
-    { name = "apache-airflow-providers-openlineage", marker = "extra == 'all'", specifier = ">=2.0.0" },
-    { name = "apache-airflow-providers-openlineage", marker = "extra == 'openlineage'", specifier = ">=2.0.0" },
+    { name = "apache-airflow-providers-amazon", marker = "extra == 'all'", specifier = ">=9.0.0,<10.0.0" },
+    { name = "apache-airflow-providers-amazon", marker = "extra == 'amazon'", specifier = ">=9.0.0,<10.0.0" },
+    { name = "apache-airflow-providers-openlineage", marker = "extra == 'all'", specifier = ">=2.0.0,<3.0.0" },
+    { name = "apache-airflow-providers-openlineage", marker = "extra == 'openlineage'", specifier = ">=2.0.0,<3.0.0" },
     { name = "duckdb", marker = "extra == 'all'", specifier = ">=1.1.0,<2.0.0" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.1.0,<2.0.0" },
     { name = "duckdb", marker = "extra == 'export'", specifier = ">=1.1.0,<2.0.0" },
@@ -506,13 +506,13 @@ requires-dist = [
     { name = "openpyxl", marker = "extra == 'export'", specifier = ">=3.1,<4.0" },
     { name = "pandas", marker = "extra == 'all'", specifier = ">=2.2.3,<3.0.0" },
     { name = "pandas", marker = "extra == 'export'", specifier = ">=2.2.3,<3.0.0" },
-    { name = "pyarrow", marker = "extra == 'all'", specifier = ">=14.0.1" },
-    { name = "pyarrow", marker = "extra == 'export'", specifier = ">=14.0.1" },
-    { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1" },
+    { name = "pyarrow", marker = "extra == 'all'", specifier = ">=14.0.1,<25.0.0" },
+    { name = "pyarrow", marker = "extra == 'export'", specifier = ">=14.0.1,<25.0.0" },
+    { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1,<25.0.0" },
     { name = "pymongo", marker = "extra == 'all'", specifier = ">=4.0,<5.0" },
     { name = "pymongo", marker = "extra == 'mongodb'", specifier = ">=4.0,<5.0" },
-    { name = "snowflake-connector-python", marker = "extra == 'all'", specifier = ">=3.0.0" },
-    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.0.0" },
+    { name = "snowflake-connector-python", marker = "extra == 'all'", specifier = ">=3.0.0,<6.0.0" },
+    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.0.0,<6.0.0" },
     { name = "sqlalchemy", marker = "extra == 'all'", specifier = ">=2.0,<3.0" },
     { name = "sqlalchemy", marker = "extra == 'export'", specifier = ">=2.0,<3.0" },
 ]
@@ -1765,8 +1765,8 @@ tui = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=44.0.0" },
-    { name = "defusedxml", specifier = ">=0.7.1" },
+    { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=44.0.0,<52.0.0" },
+    { name = "defusedxml", specifier = ">=0.7.1,<1.0.0" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.1.0,<2.0.0" },
     { name = "duckdb", marker = "extra == 'export'", specifier = ">=1.1.0,<2.0.0" },
     { name = "httpx", specifier = ">=0.28.1,<0.29.0" },
@@ -1775,19 +1775,19 @@ requires-dist = [
     { name = "imednet-plugins-sinks", marker = "extra == 'snowflake'", editable = "packages/plugins-sinks" },
     { name = "imednet-tui", marker = "extra == 'tui'", editable = "packages/plugins-tui" },
     { name = "imednet-workflows", marker = "extra == 'export'", editable = "packages/plugins-workflows" },
-    { name = "jsonschema", specifier = ">=4.20.0" },
-    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0.0" },
+    { name = "jsonschema", specifier = ">=4.20.0,<5.0.0" },
+    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.0.0,<26.0.0" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=6.2.0,<7.0.0" },
     { name = "openpyxl", marker = "extra == 'export'", specifier = ">=3.1,<4.0" },
     { name = "pandas", marker = "extra == 'export'", specifier = ">=2.2.3,<3.0.0" },
-    { name = "pyarrow", marker = "extra == 'export'", specifier = ">=14.0.1" },
-    { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1" },
+    { name = "pyarrow", marker = "extra == 'export'", specifier = ">=14.0.1,<25.0.0" },
+    { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1,<25.0.0" },
     { name = "pydantic", specifier = ">=2.11.3,<3.0.0" },
     { name = "pygments", marker = "extra == 'cli'", specifier = ">=2.19.2,<3.0.0" },
     { name = "pymongo", marker = "extra == 'mongodb'", specifier = ">=4.0,<5.0" },
-    { name = "python-dotenv", marker = "extra == 'cli'", specifier = ">=1.2.2" },
+    { name = "python-dotenv", marker = "extra == 'cli'", specifier = ">=1.2.2,<2.0.0" },
     { name = "python-json-logger", marker = "extra == 'cli'", specifier = ">=2.0.7,<5.0.0" },
-    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.0.0" },
+    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.0.0,<6.0.0" },
     { name = "sqlalchemy", marker = "extra == 'export'", specifier = ">=2.0,<3.0" },
     { name = "tenacity", specifier = ">=9.1.2,<10.0.0" },
 ]
@@ -1824,12 +1824,12 @@ requires-dist = [
     { name = "imednet", editable = "packages/core" },
     { name = "neo4j", marker = "extra == 'all'", specifier = ">=6.2.0,<7.0.0" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=6.2.0,<7.0.0" },
-    { name = "pyarrow", marker = "extra == 'all'", specifier = ">=14.0.1" },
-    { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1" },
+    { name = "pyarrow", marker = "extra == 'all'", specifier = ">=14.0.1,<25.0.0" },
+    { name = "pyarrow", marker = "extra == 'snowflake'", specifier = ">=14.0.1,<25.0.0" },
     { name = "pymongo", marker = "extra == 'all'", specifier = ">=4.0,<5.0" },
     { name = "pymongo", marker = "extra == 'mongodb'", specifier = ">=4.0,<5.0" },
-    { name = "snowflake-connector-python", marker = "extra == 'all'", specifier = ">=3.0.0" },
-    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.0.0" },
+    { name = "snowflake-connector-python", marker = "extra == 'all'", specifier = ">=3.0.0,<6.0.0" },
+    { name = "snowflake-connector-python", marker = "extra == 'snowflake'", specifier = ">=3.0.0,<6.0.0" },
 ]
 provides-extras = ["neo4j", "mongodb", "snowflake", "all"]
 
@@ -1845,7 +1845,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "imednet", editable = "packages/core" },
-    { name = "textual", specifier = ">=0.86.0" },
+    { name = "textual", specifier = ">=0.86.0,<9.0.0" },
 ]
 
 [[package]]
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", specifier = ">=44.0.0" },
+    { name = "cryptography", specifier = ">=44.0.0,<52.0.0" },
     { name = "filelock", specifier = ">=4.2.1,<5.0.0" },
     { name = "imednet", editable = "packages/core" },
     { name = "pandas", specifier = ">=2.2.3,<3.0.0" },
