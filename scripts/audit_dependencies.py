@@ -14,7 +14,7 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-DEFAULT_PIP_AUDIT_SPEC = "pip-audit==2.10.1"
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT_SECONDS = 60
 LOCAL_SOURCE_KEYS = frozenset({"editable", "virtual", "directory", "path"})
 FALSY_ENV_VALUES = frozenset({"", "0", "false", "no"})
@@ -24,6 +24,29 @@ CommandRunner = Callable[[list[str], Path, Mapping[str, str]], subprocess.Comple
 
 class AuditDependencyError(RuntimeError):
     """Raised when lockfile verification, export, or audit coverage validation fails."""
+
+
+def load_default_pip_audit_spec(repo_root: Path = ROOT) -> str:
+    """Resolve the pinned ``pip-audit==...`` spec from ``[dependency-groups].audit``."""
+    pyproject_path = repo_root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        pyproject_path = ROOT / "pyproject.toml"
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise AuditDependencyError(f"Unable to parse {pyproject_path}: {exc}") from exc
+
+    dep_groups = data.get("dependency-groups")
+    audit_deps = dep_groups.get("audit") if isinstance(dep_groups, Mapping) else None
+    if isinstance(audit_deps, list):
+        for entry in audit_deps:
+            if isinstance(entry, str):
+                cleaned = entry.strip()
+                if cleaned.startswith("pip-audit==") and len(cleaned) > len("pip-audit=="):
+                    return cleaned
+    raise AuditDependencyError(
+        f"Missing pinned 'pip-audit==<version>' entry in [dependency-groups].audit ({pyproject_path})"
+    )
 
 
 def normalize_package_name(name: str) -> str:
@@ -220,7 +243,7 @@ def verify_audit_report(
 def audit_locked_dependencies(
     *,
     repo_root: Path,
-    pip_audit_spec: str = DEFAULT_PIP_AUDIT_SPEC,
+    pip_audit_spec: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     osv_url: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -253,7 +276,10 @@ def audit_locked_dependencies(
             "UV_NO_CONFIG must not be enabled during workspace dependency audits."
         )
 
-    cleaned_spec = pip_audit_spec.strip()
+    resolved_spec = (
+        load_default_pip_audit_spec(resolved_root) if pip_audit_spec is None else pip_audit_spec
+    )
+    cleaned_spec = resolved_spec.strip()
     if not cleaned_spec or "--ignore-vuln" in cleaned_spec:
         raise AuditDependencyError(f"Invalid pip-audit package specification: {pip_audit_spec!r}")
 
@@ -357,8 +383,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pip-audit-spec",
-        default=DEFAULT_PIP_AUDIT_SPEC,
-        help=f"Package spec passed to 'uvx --from' (default: {DEFAULT_PIP_AUDIT_SPEC}).",
+        default=None,
+        help="Package spec passed to 'uvx --from' (default: pinned entry from [dependency-groups].audit).",
     )
     parser.add_argument(
         "--timeout",

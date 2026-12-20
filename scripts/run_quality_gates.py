@@ -11,30 +11,64 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SEMGREP_REQUIREMENTS_REL = Path(".github/requirements/semgrep-requirements.txt")
+TOOL_DEPENDENCY_GROUPS: Mapping[str, tuple[str, str]] = {
+    "pre-commit": ("pre-commit", "pre-commit"),
+    "pip-audit": ("audit", "pip-audit"),
+    "vulture": ("vulture", "vulture"),
+    "pylint": ("pylint", "pylint"),
+    "zizmor": ("zizmor", "zizmor"),
+}
 REQUIRED_TOOL_PINS = ("pre-commit", "pip-audit", "semgrep", "vulture", "pylint", "zizmor")
 
 CommandRunner = Callable[[Sequence[str], Path], int]
 
 
 class QualityGateConfigError(RuntimeError):
-    """Raised when canonical tool pins cannot be resolved from pyproject.toml."""
+    """Raised when canonical tool pins cannot be resolved from pyproject.toml or requirements."""
 
 
-def load_tool_pins(pyproject_path: Path = ROOT / "pyproject.toml") -> dict[str, str]:
-    """Load canonical pinned verification tool versions from ``[tool.imednet.quality-pins]``."""
+def _parse_exact_pin(requirements: Sequence[object], package_name: str, source_label: str) -> str:
+    """Extract an exact ``package==version`` pin from a list of requirement strings."""
+    prefix = f"{package_name}=="
+    for entry in requirements:
+        if isinstance(entry, str):
+            cleaned = entry.split("#", 1)[0].strip()
+            if cleaned.startswith(prefix):
+                version = cleaned[len(prefix) :].strip()
+                if version:
+                    return version
+    raise QualityGateConfigError(f"Missing pinned version for '{package_name}' in {source_label}")
+
+
+def load_tool_pins(
+    pyproject_path: Path = ROOT / "pyproject.toml",
+    semgrep_requirements_path: Path | None = None,
+) -> dict[str, str]:
+    """Load canonical pinned verification tool versions from dependency-groups and semgrep reqs."""
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    quality_pins = data.get("tool", {}).get("imednet", {}).get("quality-pins")
-    if not isinstance(quality_pins, Mapping):
-        raise QualityGateConfigError("Missing [tool.imednet.quality-pins] table in pyproject.toml")
+    dep_groups = data.get("dependency-groups")
+    if not isinstance(dep_groups, Mapping):
+        raise QualityGateConfigError("Missing [dependency-groups] table in pyproject.toml")
 
     pins: dict[str, str] = {}
-    for tool_name in REQUIRED_TOOL_PINS:
-        raw_version = quality_pins.get(tool_name)
-        if not isinstance(raw_version, str) or not raw_version.strip():
+    for tool_name, (group_name, package_name) in TOOL_DEPENDENCY_GROUPS.items():
+        group_entries = dep_groups.get(group_name)
+        if not isinstance(group_entries, list):
             raise QualityGateConfigError(
-                f"Missing pinned version for '{tool_name}' in [tool.imednet.quality-pins]"
+                f"Missing [dependency-groups].{group_name} list in pyproject.toml"
             )
-        pins[tool_name] = raw_version.strip()
+        pins[tool_name] = _parse_exact_pin(
+            group_entries,
+            package_name,
+            f"[dependency-groups].{group_name}",
+        )
+
+    semgrep_path = semgrep_requirements_path or (pyproject_path.parent / SEMGREP_REQUIREMENTS_REL)
+    if not semgrep_path.is_file():
+        raise QualityGateConfigError(f"Missing semgrep requirements file: {semgrep_path}")
+    semgrep_lines = semgrep_path.read_text(encoding="utf-8").splitlines()
+    pins["semgrep"] = _parse_exact_pin(semgrep_lines, "semgrep", str(semgrep_path))
     return pins
 
 
@@ -51,9 +85,12 @@ def build_commands(
             (
                 "pre-commit",
                 [
-                    "uvx",
-                    "--from",
-                    f"pre-commit=={pins['pre-commit']}",
+                    "uv",
+                    "run",
+                    "--locked",
+                    "--inexact",
+                    "--only-group",
+                    "pre-commit",
                     "pre-commit",
                     "run",
                     "--all-files",
@@ -100,9 +137,12 @@ def build_commands(
             (
                 "zizmor",
                 [
-                    "uvx",
-                    "--from",
-                    f"zizmor=={pins['zizmor']}",
+                    "uv",
+                    "run",
+                    "--locked",
+                    "--inexact",
+                    "--only-group",
+                    "zizmor",
                     "zizmor",
                     "--persona=auditor",
                     "--offline",
@@ -117,9 +157,12 @@ def build_commands(
             (
                 "vulture",
                 [
-                    "uvx",
-                    "--from",
-                    f"vulture=={pins['vulture']}",
+                    "uv",
+                    "run",
+                    "--locked",
+                    "--inexact",
+                    "--only-group",
+                    "vulture",
                     "vulture",
                     "packages",
                     "vulture_whitelist.py",
@@ -132,9 +175,12 @@ def build_commands(
             (
                 "pylint-duplicate-code",
                 [
-                    "uvx",
-                    "--from",
-                    f"pylint=={pins['pylint']}",
+                    "uv",
+                    "run",
+                    "--locked",
+                    "--inexact",
+                    "--only-group",
+                    "pylint",
                     "pylint",
                     "--rcfile=pyproject.toml",
                     "--disable=all",

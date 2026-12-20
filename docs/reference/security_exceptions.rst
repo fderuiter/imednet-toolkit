@@ -135,8 +135,7 @@ MCP server or enable affected server features, and never installs Semgrep's
 transitive dependencies into workspace or Hatch environments. Do not use scanner
 tool environments to host services or deploy application code.
 
-Upgrade the ``semgrep==1.185.0`` pin in ``pyproject.toml``,
-``.github/workflows/ci.yml``, ``.github/workflows/main-assurance.yml``, and ``.github/workflows/release.yml`` when
+Upgrade the ``semgrep==1.185.0`` pin in ``.github/requirements/semgrep-requirements.txt`` (monitored by Dependabot) when
 upstream releases compatible constraints, and rerun the complete quality gate. Do not force incompatible transitive versions or
 add ``--ignore-vuln`` flags to workspace audits.
 

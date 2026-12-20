@@ -42,9 +42,12 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
     assert f"semgrep=={pins['semgrep']}" in cmd_map["semgrep"]
     assert cmd_map["semgrep"][-2:] == ["packages", "scripts"]
     assert cmd_map["zizmor"] == [
-        "uvx",
-        "--from",
-        f"zizmor=={pins['zizmor']}",
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "zizmor",
         "zizmor",
         "--persona=auditor",
         "--offline",
@@ -55,8 +58,24 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         "--",
         ".",
     ]
-    assert f"vulture=={pins['vulture']}" in cmd_map["vulture"]
-    assert f"pylint=={pins['pylint']}" in cmd_map["pylint-duplicate-code"]
+    assert cmd_map["vulture"][:7] == [
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "vulture",
+        "vulture",
+    ]
+    assert cmd_map["pylint-duplicate-code"][:7] == [
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "pylint",
+        "pylint",
+    ]
     assert cmd_map["mypy"] == [
         "/usr/bin/python3",
         "-m",
@@ -83,7 +102,15 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         pins, with_pre_commit=True, python_executable="/usr/bin/python3"
     )
     assert with_pc[0][0] == "pre-commit"
-    assert f"pre-commit=={pins['pre-commit']}" in with_pc[0][1]
+    assert with_pc[0][1][:7] == [
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "pre-commit",
+        "pre-commit",
+    ]
     assert "--show-diff-on-failure" in with_pc[0][1]
 
 
@@ -104,20 +131,25 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
 
     partial_toml = tmp_path / "partial.toml"
     partial_toml.write_text(
-        '[tool.imednet.quality-pins]\npre-commit = "4.7.0"\npip-audit = "2.10.1"\n',
+        '[dependency-groups]\npre-commit = ["pre-commit==4.7.0"]\naudit = ["pip-audit==2.10.1"]\n',
         encoding="utf-8",
     )
     assert run_quality_gates.main(["--pyproject", str(partial_toml)], runner=_fail_second) == 1
 
-    custom_toml = tmp_path / "custom.toml"
+    custom_dir = tmp_path / "custom"
+    (custom_dir / ".github" / "requirements").mkdir(parents=True)
+    custom_toml = custom_dir / "pyproject.toml"
     custom_toml.write_text(
-        '[tool.imednet.quality-pins]\n'
-        'pre-commit = "4.9.0"\n'
-        'pip-audit = "2.11.0"\n'
-        'semgrep = "1.190.0"\n'
-        'vulture = "2.17"\n'
-        'pylint = "4.2.0"\n'
-        'zizmor = "1.34.0"\n',
+        "[dependency-groups]\n"
+        'pre-commit = ["pre-commit==4.9.0"]\n'
+        'audit = ["pip-audit==2.11.0"]\n'
+        'vulture = ["vulture==2.17"]\n'
+        'pylint = ["pylint==4.2.0"]\n'
+        'zizmor = ["zizmor==1.34.0"]\n',
+        encoding="utf-8",
+    )
+    (custom_dir / ".github" / "requirements" / "semgrep-requirements.txt").write_text(
+        "semgrep==1.190.0\n",
         encoding="utf-8",
     )
     assert run_quality_gates.load_tool_pins(custom_toml) == {

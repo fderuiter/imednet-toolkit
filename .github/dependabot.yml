@@ -10,9 +10,6 @@ updates:
       timezone: "UTC"
     cooldown:
       default-days: 7
-    ignore:
-      - dependency-name: "ruff"
-      - dependency-name: "typos"
     groups:
       dependencies:
         applies-to: "version-updates"
@@ -51,6 +48,29 @@ updates:
       default-days: 7
     groups:
       containers:
+        applies-to: "version-updates"
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "pip"
+    directories:
+      - "/"
+      - "/.github/requirements"
+    open-pull-requests-limit: 2
+    schedule:
+      interval: "weekly"
+      day: "thursday"
+      time: "06:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-name: "hatchling"
+      - dependency-name: "semgrep"
+    groups:
+      tooling-constraints:
         applies-to: "version-updates"
         patterns:
           - "*"

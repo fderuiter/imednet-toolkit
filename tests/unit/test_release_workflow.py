@@ -1431,7 +1431,7 @@ def test_release_verify_stage_is_cache_free_and_blocks_publish_on_any_failure(
         s.get("run", "") for s in jobs["verify-consumption"]["steps"] if "run" in s
     )
     assert "sha256sum --check --strict SHA256SUMS" in consumption_runs
-    assert 'uvx --from "twine==' in consumption_runs and "twine check --strict" in consumption_runs
+    assert "uv run --locked --inexact --only-group release twine check --strict" in consumption_runs
     assert "scripts/validate_package_consumption.py --wheel-dir dist --require-prebuilt" in (
         consumption_runs
     )
@@ -2872,13 +2872,16 @@ def _validate_dependabot_config(config: dict) -> None:
     updates = config.get("updates")
     assert isinstance(updates, list) and updates, "Dependabot updates list must be non-empty"
 
-    root_pip_entries = [
+    unscoped_root_pip_entries = [
         entry
         for entry in updates
         if entry.get("package-ecosystem") == "pip"
         and (entry.get("directory") == "/" or "/" in (entry.get("directories") or []))
+        and not entry.get("allow")
     ]
-    assert not root_pip_entries, "Dependabot must not use package-ecosystem: 'pip' at root '/'"
+    assert not unscoped_root_pip_entries, (
+        "Dependabot must not use an unscoped package-ecosystem: 'pip' at root '/'"
+    )
 
     uv_entries = [entry for entry in updates if entry.get("package-ecosystem") == "uv"]
     assert len(uv_entries) == 1, "Dependabot must define a single 'uv' ecosystem entry"
@@ -2984,8 +2987,6 @@ def test_pre_commit_external_hooks_are_sha_pinned_and_rejects_mutable_tags() -> 
     external_urls = {repo["repo"] for repo in config["repos"] if repo.get("repo") != "local"}
     assert external_urls == {
         "https://github.com/pre-commit/pre-commit-hooks",
-        "https://github.com/astral-sh/ruff-pre-commit",
-        "https://github.com/crate-ci/typos",
         "https://github.com/Yelp/detect-secrets",
     }
 

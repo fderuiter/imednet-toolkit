@@ -49,6 +49,12 @@ docs = [
     "sphinxcontrib-mermaid>=0.9.2,<2.2.0",
     "sphinx-argparse>=0.5.0",
 ]
+pre-commit = ["pre-commit==4.7.0"]
+audit = ["pip-audit==2.10.1"]
+vulture = ["vulture==2.16"]
+pylint = ["pylint==4.1.4"]
+zizmor = ["zizmor==1.33.1"]
+release = ["twine==7.0.0"]
 
 [build-system]
 requires = ["hatchling>=1.27.0,<2.0.0"]
@@ -367,12 +373,6 @@ packages = []
 include = ["CHANGELOG.md"]
 
 [tool.imednet.quality-pins]
-pre-commit = "4.7.0"
-pip-audit = "2.10.1"
-semgrep = "1.185.0"
-vulture = "2.16"
-pylint = "4.1.4"
-zizmor = "1.33.1"
 uv = "0.13.17"
 
 [tool.hatch.envs.default]
@@ -418,12 +418,12 @@ model-stubs = "uv run --locked --all-packages --all-extras python -m imednet.mod
 model-typecheck = "uv run --locked --all-packages --all-extras python -m imednet.models.engine --typecheck"
 mypy-check = "uv run --locked --all-packages --all-extras mypy {args:packages examples tests/typing/endpoint_contracts.py scripts}"
 typos-check = "uv run --locked --all-packages --all-extras typos --force-exclude {args:.}"
-semgrep-check = 'uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}'
+semgrep-check = "uv run --no-project --with-requirements .github/requirements/semgrep-requirements.txt semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}"
 audit = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py"
-secrets = 'uvx --from "pre-commit==4.7.0" pre-commit run detect-secrets --all-files'  # pragma: allowlist secret
-vulture-check = 'uvx --from "vulture==2.16" vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**'
-pylint-sim = 'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}'
-symilar-check = 'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}'
+secrets = "uv run --locked --inexact --only-group pre-commit pre-commit run detect-secrets --all-files"  # pragma: allowlist secret
+vulture-check = "uv run --locked --inexact --only-group vulture vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**"
+pylint-sim = "uv run --locked --inexact --only-group pylint pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
+symilar-check = "uv run --locked --inexact --only-group pylint pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
 all = "uv run --locked --all-packages --all-extras python scripts/run_quality_gates.py --with-pre-commit"
 
 [tool.hatch.envs.lint.env-vars]
@@ -432,11 +432,9 @@ MYPY_CACHE_DIR = ".mypy_cache/lint"
 
 [tool.hatch.envs.duplication]
 detached = true
-installer = "uv"
-dependencies = ["pylint==4.1.4"]
 
 [tool.hatch.envs.duplication.scripts]
-check = "pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
+check = "uv run --locked --inexact --only-group pylint pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code {args:packages}"
 
 [tool.hatch.envs.quality]
 detached = true

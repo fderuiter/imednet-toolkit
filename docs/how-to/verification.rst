@@ -12,11 +12,11 @@ Verification Loop
 Before proposing any code change, execute and pass all CI quality gates locally.
 
 1. Read ``.github/workflows/ci.yml`` and ``.github/workflows/main-assurance.yml`` (the ``fast-checks``, ``quality``, and test jobs) to identify the authoritative lint, format, type-check, and test commands.
-2. Run the full gate in order (contributors must execute ``uvx --from "pre-commit==4.7.0" pre-commit run --all-files`` before opening pull requests):
+2. Run the full gate in order (contributors must execute ``uv run --locked --inexact --only-group pre-commit pre-commit run --all-files`` before opening pull requests):
 
    .. code-block:: bash
 
-      uvx --from "pre-commit==4.7.0" pre-commit run --all-files
+      uv run --locked --inexact --only-group pre-commit pre-commit run --all-files
       hatch run lint:fmt
       hatch run lint:ruff-check
       hatch run lint:typos-check
@@ -54,7 +54,7 @@ sdist archive inspection, clean-room sdist wheel rebuilds, tightened internal
 tag compatibility, PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
 optional-dependency smoke checks across all workspace packages and 21 extras;
 pass ``--wheel-dir <dir> --require-prebuilt`` alongside
-``uvx --from "twine==7.0.0" twine check --strict <dir>/*`` to enforce exact
+``uv run --locked --inexact --only-group release twine check --strict <dir>/*`` to enforce exact
 prebuilt distributions in parity with ``.github/workflows/release.yml``, or run
 ``python scripts/tighten_dependencies.py --verify-wheels <dir>`` and
 ``python scripts/validate_package_consumption.py --verify-release --wheel-dir <dir>``

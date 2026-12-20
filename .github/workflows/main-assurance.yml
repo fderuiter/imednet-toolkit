@@ -128,7 +128,7 @@ jobs:
             pre-commit-${{ runner.os }}-
 
       - name: Run pre-commit hooks
-        run: uvx --from "pre-commit==4.7.0" pre-commit run --all-files --show-diff-on-failure
+        run: uv run --locked --inexact --only-group pre-commit pre-commit run --all-files --show-diff-on-failure
 
       - name: Save pre-commit environments
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-pre-commit.outputs.cache-hit != 'true'

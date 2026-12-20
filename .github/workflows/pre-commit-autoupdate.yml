@@ -38,7 +38,7 @@ jobs:
           enable-cache: "false"
 
       - name: Autoupdate frozen pre-commit hooks
-        run: uvx --from "pre-commit==4.7.0" pre-commit autoupdate --freeze
+        run: uv run --locked --only-group pre-commit pre-commit autoupdate --freeze
 
       - name: Check GitHub App Credentials
         id: check-app-creds
