@@ -113,6 +113,12 @@ Environment Variables
    * - IMEDNET_NON_INTERACTIVE
      - Set to ``1`` / ``true`` to suppress interactive prompts and spinners in automated CI/CD shells.
      - ``false``
+   * - IMEDNET_SQL_CONNECTION_STRING
+     - Database connection string for ``imednet export sql`` when ``--connection-string-stdin`` is not used (preferred over passing the connection string as a positional CLI argument).
+     - None
+   * - IMEDNET_MONGODB_URI
+     - Connection URI for ``imednet export mongodb`` when ``--uri-stdin`` is not used (preferred over passing the URI as a positional CLI argument).
+     - None
    * - IMEDNET_NEO4J_PASSWORD
      - Password for ``imednet export neo4j`` when ``--password-stdin`` is not used (preferred over passing the password as a positional CLI argument).
      - None

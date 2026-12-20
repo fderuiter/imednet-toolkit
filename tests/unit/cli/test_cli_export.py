@@ -1230,6 +1230,322 @@ def test_cli_export_snowflake_password_resolution_precedence_and_guards(
     assert "********" in res_err.stderr
 
 
+def test_cli_export_sql_connection_string_resolution_precedence_and_guards(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SQL connection string precedence (--connection-string-stdin > env > getpass), deprecation, and guards."""
+    import io
+    import sys
+
+    from imednet.errors import ExportError
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    export_to_sql_mock = MagicMock(return_value=3)
+    monkeypatch.setattr(cli, "export_to_sql", export_to_sql_mock)
+    monkeypatch.delenv("IMEDNET_SQL_CONNECTION_STRING", raising=False)
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 1. --connection-string-stdin takes precedence over IMEDNET_SQL_CONNECTION_STRING
+    monkeypatch.setenv(
+        "IMEDNET_SQL_CONNECTION_STRING",
+        "postgresql://user:env-sql-pw@localhost/db",  # pragma: allowlist secret
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO("postgresql://user:stdin-sql-pw@localhost/db\n"),  # pragma: allowlist secret
+    )
+    res_stdin = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "sql",
+            "STUDY",
+            "records_tbl",
+            "--single-table",
+            "--connection-string-stdin",
+        ],
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    assert export_to_sql_mock.call_args.args == (
+        sdk,
+        "STUDY",
+        "records_tbl",
+        "postgresql://user:stdin-sql-pw@localhost/db",  # pragma: allowlist secret
+    )
+
+    # 2. IMEDNET_SQL_CONNECTION_STRING used with --study-key when positional and stdin are omitted
+    export_to_sql_mock.reset_mock()
+    res_env = runner.invoke(
+        cli.app,
+        ["export", "sql", "--study-key", "STUDY", "records_tbl", "--single-table"],
+    )
+    assert res_env.exit_code == 0, res_env.output
+    assert export_to_sql_mock.call_args.args == (
+        sdk,
+        "STUDY",
+        "records_tbl",
+        "postgresql://user:env-sql-pw@localhost/db",  # pragma: allowlist secret
+    )
+
+    # 3. getpass fallback when neither stdin nor env var is set
+    monkeypatch.delenv("IMEDNET_SQL_CONNECTION_STRING", raising=False)
+    export_to_sql_mock.reset_mock()
+    getpass_mock = MagicMock(
+        return_value="postgresql://user:prompt-sql-pw@localhost/db"  # pragma: allowlist secret
+    )
+    monkeypatch.setattr("getpass.getpass", getpass_mock)
+    res_prompt = runner.invoke(
+        cli.app,
+        ["export", "sql", "STUDY", "records_tbl", "--single-table"],
+    )
+    assert res_prompt.exit_code == 0, res_prompt.output
+    getpass_mock.assert_called_once()
+    assert export_to_sql_mock.call_args.args == (
+        sdk,
+        "STUDY",
+        "records_tbl",
+        "postgresql://user:prompt-sql-pw@localhost/db",  # pragma: allowlist secret
+    )
+
+    # 4. --no-interactive and IMEDNET_NON_INTERACTIVE=1 never invoke getpass and exit 2
+    getpass_mock.reset_mock()
+    res_no_int = runner.invoke(
+        cli.app,
+        ["export", "sql", "STUDY", "records_tbl", "--single-table", "--no-interactive"],
+    )
+    assert res_no_int.exit_code == 2
+    assert "IMEDNET_SQL_CONNECTION_STRING" in res_no_int.stderr
+    getpass_mock.assert_not_called()
+
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    res_env_no_int = runner.invoke(
+        cli.app,
+        ["export", "sql", "STUDY", "records_tbl", "--single-table"],
+    )
+    assert res_env_no_int.exit_code == 2
+    assert "--connection-string-stdin" in res_env_no_int.stderr
+    getpass_mock.assert_not_called()
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 5. Combining --connection-string-stdin with positional connection_string exits 2
+    res_conflict = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "sql",
+            "STUDY",
+            "records_tbl",
+            "postgresql://user:legacy-sql-pw@localhost/db",  # pragma: allowlist secret
+            "--connection-string-stdin",
+        ],
+    )
+    assert res_conflict.exit_code == 2
+    assert "Cannot combine --connection-string-stdin" in res_conflict.stderr
+
+    # 6. Deprecated positional connection_string with --study-key warns on stderr
+    export_to_sql_mock.reset_mock()
+    res_legacy = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "sql",
+            "--study-key",
+            "STUDY",
+            "records_tbl",
+            "postgresql://user:legacy-sql-pw@localhost/db",  # pragma: allowlist secret
+            "--single-table",
+        ],
+    )
+    assert res_legacy.exit_code == 0, res_legacy.output
+    assert "deprecated" in res_legacy.stderr.lower()
+    assert export_to_sql_mock.call_args.args == (
+        sdk,
+        "STUDY",
+        "records_tbl",
+        "postgresql://user:legacy-sql-pw@localhost/db",  # pragma: allowlist secret
+    )
+
+    # 7. Runtime error redacts both full connection string and embedded URL password
+    export_to_sql_mock.side_effect = ExportError(
+        "SQL connect failed for postgresql://user:sql-secret-999@localhost/db "  # pragma: allowlist secret
+        "(password sql-secret-999 rejected)"
+    )
+    res_err = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "sql",
+            "STUDY",
+            "records_tbl",
+            "postgresql://user:sql-secret-999@localhost/db",  # pragma: allowlist secret
+            "--single-table",
+        ],
+    )
+    assert res_err.exit_code == 1
+    assert (
+        "postgresql://user:sql-secret-999@localhost/db"  # pragma: allowlist secret
+        not in res_err.stderr
+    )
+    assert "sql-secret-999" not in res_err.stderr
+    assert "********" in res_err.stderr
+
+
+def test_cli_export_mongodb_uri_resolution_precedence_and_guards(
+    runner: CliRunner,
+    sdk: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MongoDB URI precedence (--uri-stdin > env > getpass), legacy forms, deprecation, and guards."""
+    import io
+    import sys
+
+    from imednet.errors import ExportError
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
+    monkeypatch.delenv("IMEDNET_MONGODB_URI", raising=False)
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 1. --uri-stdin takes precedence over IMEDNET_MONGODB_URI (canonical 3-arg form)
+    monkeypatch.setenv(
+        "IMEDNET_MONGODB_URI",
+        "mongodb://user:env-mongo-pw@localhost:27017",  # pragma: allowlist secret
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO("mongodb://user:stdin-mongo-pw@localhost:27017\n"),  # pragma: allowlist secret
+    )
+    res_stdin = runner.invoke(
+        cli.app,
+        ["export", "mongodb", "STUDY", "clinical_db", "records_col", "--uri-stdin"],
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    cfg_stdin = sdk.sinks.export_to_mongodb.call_args.kwargs["config"]
+    assert (
+        cfg_stdin.uri == "mongodb://user:stdin-mongo-pw@localhost:27017"  # pragma: allowlist secret
+    )
+    assert cfg_stdin.database == "clinical_db"
+    assert cfg_stdin.collection == "records_col"
+
+    # 2. IMEDNET_MONGODB_URI with --study-key flag and 2 positionals
+    sdk.sinks.export_to_mongodb.reset_mock()
+    res_env = runner.invoke(
+        cli.app,
+        ["export", "mongodb", "--study-key", "STUDY", "clinical_db", "records_col"],
+    )
+    assert res_env.exit_code == 0, res_env.output
+    cfg_env = sdk.sinks.export_to_mongodb.call_args.kwargs["config"]
+    assert cfg_env.uri == "mongodb://user:env-mongo-pw@localhost:27017"  # pragma: allowlist secret
+    assert cfg_env.database == "clinical_db"
+    assert cfg_env.collection == "records_col"
+
+    # 3. getpass fallback when neither stdin nor env var is set
+    monkeypatch.delenv("IMEDNET_MONGODB_URI", raising=False)
+    sdk.sinks.export_to_mongodb.reset_mock()
+    getpass_mock = MagicMock(
+        return_value="mongodb://user:prompt-mongo-pw@localhost:27017"  # pragma: allowlist secret
+    )
+    monkeypatch.setattr("getpass.getpass", getpass_mock)
+    res_prompt = runner.invoke(
+        cli.app,
+        ["export", "mongodb", "STUDY", "clinical_db", "records_col"],
+    )
+    assert res_prompt.exit_code == 0, res_prompt.output
+    getpass_mock.assert_called_once()
+    assert (
+        sdk.sinks.export_to_mongodb.call_args.kwargs["config"].uri
+        == "mongodb://user:prompt-mongo-pw@localhost:27017"  # pragma: allowlist secret
+    )
+
+    # 4. --no-interactive and IMEDNET_NON_INTERACTIVE=1 exit 2 without invoking getpass
+    getpass_mock.reset_mock()
+    res_no_int = runner.invoke(
+        cli.app,
+        ["export", "mongodb", "STUDY", "clinical_db", "records_col", "--no-interactive"],
+    )
+    assert res_no_int.exit_code == 2
+    assert "IMEDNET_MONGODB_URI" in res_no_int.stderr
+    getpass_mock.assert_not_called()
+
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    res_env_no_int = runner.invoke(
+        cli.app,
+        ["export", "mongodb", "STUDY", "clinical_db", "records_col"],
+    )
+    assert res_env_no_int.exit_code == 2
+    assert "--uri-stdin" in res_env_no_int.stderr
+    getpass_mock.assert_not_called()
+    monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
+
+    # 5. Combining --uri-stdin with positional URI exits 2
+    res_conflict = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "mongodb",
+            "STUDY",
+            "mongodb://user:legacy-mongo-pw@localhost:27017",  # pragma: allowlist secret
+            "clinical_db",
+            "records_col",
+            "--uri-stdin",
+        ],
+    )
+    assert res_conflict.exit_code == 2
+    assert "Cannot combine --uri-stdin" in res_conflict.stderr
+
+    # 6. Legacy 3-arg form with --study-key warns on stderr
+    sdk.sinks.export_to_mongodb.reset_mock()
+    res_legacy_flag = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "mongodb",
+            "--study-key",
+            "STUDY",
+            "mongodb://user:legacy-mongo-pw@localhost:27017",  # pragma: allowlist secret
+            "clinical_db",
+            "records_col",
+        ],
+    )
+    assert res_legacy_flag.exit_code == 0, res_legacy_flag.output
+    assert "deprecated" in res_legacy_flag.stderr.lower()
+    cfg_legacy = sdk.sinks.export_to_mongodb.call_args.kwargs["config"]
+    assert (
+        cfg_legacy.uri
+        == "mongodb://user:legacy-mongo-pw@localhost:27017"  # pragma: allowlist secret
+    )
+    assert cfg_legacy.database == "clinical_db"
+    assert cfg_legacy.collection == "records_col"
+
+    # 7. Legacy 4-arg form redacts both full URI and embedded URL password on error
+    sdk.sinks.export_to_mongodb.side_effect = ExportError(
+        "MongoDB auth failed for mongodb://user:mongo-secret-888@localhost:27017 "  # pragma: allowlist secret
+        "(password mongo-secret-888 rejected)"
+    )
+    res_err = runner.invoke(
+        cli.app,
+        [
+            "export",
+            "mongodb",
+            "STUDY",
+            "mongodb://user:mongo-secret-888@localhost:27017",  # pragma: allowlist secret
+            "clinical_db",
+            "records_col",
+        ],
+    )
+    assert res_err.exit_code == 1
+    assert (
+        "mongodb://user:mongo-secret-888@localhost:27017"  # pragma: allowlist secret
+        not in res_err.stderr
+    )
+    assert "mongo-secret-888" not in res_err.stderr
+    assert "********" in res_err.stderr
+
+
 @pytest.mark.parametrize(
     "subcommand",
     [

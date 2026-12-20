@@ -10,6 +10,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from ...endpoints.records import RecordsEndpoint
 from ...integrations._record_timestamp_bounds import (
@@ -36,56 +37,76 @@ from ..utils import (
     simulation_mode_context,
 )
 
+_SQL_ENV_VAR = "IMEDNET_SQL_CONNECTION_STRING"
+_MONGODB_ENV_VAR = "IMEDNET_MONGODB_URI"
 _NEO4J_ENV_VAR = "IMEDNET_NEO4J_PASSWORD"  # pragma: allowlist secret
 _SNOWFLAKE_ENV_VAR = "IMEDNET_SNOWFLAKE_PASSWORD"  # pragma: allowlist secret
 
 
-def _resolve_export_password(
+def _extract_uri_secrets(secret: str) -> tuple[str, ...]:
+    """Return the full secret string plus any parsed URL password component for redaction."""
+    secrets: list[str] = [secret]
+    try:
+        parsed = urlsplit(secret)
+    except ValueError:
+        return (secret,)
+    if parsed.password:
+        secrets.append(parsed.password)
+        unquoted = unquote(parsed.password)
+        if unquoted and unquoted != parsed.password:
+            secrets.append(unquoted)
+    return tuple(secrets)
+
+
+def _resolve_export_secret(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
     *,
-    positional_password: str | None,
+    positional_value: str | None,
     env_var: str,
     target_label: str,
+    credential_label: str = "password",
+    stdin_flag: str = "--password-stdin",
+    stdin_attr: str = "password_stdin",
 ) -> str:
-    """Resolve sink password via deprecated positional arg, stdin, env var, or getpass."""
-    use_stdin = bool(getattr(args, "password_stdin", False))
-    if use_stdin and positional_password is not None:
-        parser.error("Cannot combine --password-stdin with a positional password argument.")
+    """Resolve an export sink secret via deprecated positional arg, stdin, env var, or getpass."""
+    use_stdin = bool(getattr(args, stdin_attr, False))
+    if use_stdin and positional_value is not None:
+        parser.error(f"Cannot combine {stdin_flag} with a positional {credential_label} argument.")
 
-    if positional_password is not None:
+    if positional_value is not None:
         print_error(
-            f"Warning: Passing {target_label} password as a positional CLI argument is deprecated "
-            f"and exposes secrets in process listings; use --password-stdin or {env_var} instead."
+            f"Warning: Passing {target_label} {credential_label} as a positional CLI argument is deprecated "
+            f"and exposes secrets in process listings; use {stdin_flag} or {env_var} instead."
         )
-        return positional_password
+        return positional_value
 
     if use_stdin:
-        stdin_pw = sys.stdin.read().rstrip("\r\n")
-        if not stdin_pw:
+        stdin_value = sys.stdin.read().rstrip("\r\n")
+        if not stdin_value:
             parser.error(
-                f"No password provided on stdin for --password-stdin. "
-                f"Pipe the {target_label} password or set {env_var}."
+                f"No {credential_label} provided on stdin for {stdin_flag}. "
+                f"Pipe the {target_label} {credential_label} or set {env_var}."
             )
-        return stdin_pw
+        return stdin_value
 
-    env_pw = os.environ.get(env_var)
-    if env_pw:
-        return env_pw
+    env_value = os.environ.get(env_var)
+    if env_value:
+        return env_value
 
     if bool(getattr(args, "no_interactive", False)) or is_non_interactive():
         parser.error(
-            f"{target_label} password is required in non-interactive mode. "
-            f"Set {env_var} or pass --password-stdin."
+            f"{target_label} {credential_label} is required in non-interactive mode. "
+            f"Set {env_var} or pass {stdin_flag}."
         )
 
     try:
-        prompted = getpass.getpass(f"{target_label} password: ")
+        prompted = getpass.getpass(f"{target_label} {credential_label}: ")
     except EOFError:
         prompted = ""
     if not prompted:
         parser.error(
-            f"{target_label} password is required. Set {env_var} or pass --password-stdin."
+            f"{target_label} {credential_label} is required. Set {env_var} or pass {stdin_flag}."
         )
     return prompted
 
@@ -946,7 +967,21 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     sql_parser = sub.add_parser("sql", help="Export study records to a SQL table.")
     _add_export_study_args(sql_parser)
     sql_parser.add_argument("table", help="Destination table name.")
-    sql_parser.add_argument("connection_string", help="Database connection string.")
+    sql_parser.add_argument(
+        "connection_string",
+        nargs="?",
+        default=None,
+        help=(
+            "Deprecated positional SQL connection string. "
+            f"Prefer --connection-string-stdin or {_SQL_ENV_VAR}."
+        ),
+    )
+    sql_parser.add_argument(
+        "--connection-string-stdin",
+        action="store_true",
+        default=False,
+        help="Read the SQL connection string from stdin.",
+    )
     sql_parser.add_argument(
         "--single-table",
         action="store_true",
@@ -1027,13 +1062,39 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         _emit_export_summary(export_format="SQL", target=summary_target, record_count=count)
 
     def _dispatch_sql(args: argparse.Namespace) -> None:
+        table = args.table
+        positional_connection_string: str | None = args.connection_string
+        flag_study = getattr(args, "study_key_flag", None)
+        pos_study = getattr(args, "study_key", None)
+        if (
+            flag_study
+            and pos_study
+            and positional_connection_string is None
+            and pos_study != flag_study
+        ):
+            table, positional_connection_string = pos_study, args.table
+            args.study_key = None
+
         study_key = _resolve_export_study(sql_parser, args)
+        connection_string = _resolve_export_secret(
+            sql_parser,
+            args,
+            positional_value=positional_connection_string,
+            env_var=_SQL_ENV_VAR,
+            target_label="SQL",
+            credential_label="connection string",
+            stdin_flag="--connection-string-stdin",
+            stdin_attr="connection_string_stdin",
+        )
         stream_kwargs = _extract_streaming_kwargs(args)
-        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+        with (
+            cli_secret_context(*_extract_uri_secrets(connection_string)),
+            simulation_mode_context(bool(getattr(args, "simulation", False))),
+        ):
             export_sql(
                 study_key=study_key,
-                table=args.table,
-                connection_string=args.connection_string,
+                table=table,
+                connection_string=connection_string,
                 single_table=args.single_table,
                 long_format=args.long_format,
                 vars_=args.vars_,
@@ -1046,9 +1107,21 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     # mongodb
     m_parser = sub.add_parser("mongodb", help="Export study records to MongoDB document envelopes.")
     _add_export_study_args(m_parser)
-    m_parser.add_argument("uri", help="MongoDB connection URI.")
     m_parser.add_argument("database", help="MongoDB database name.")
     m_parser.add_argument("collection", help="MongoDB collection name.")
+    m_parser.add_argument(
+        "_legacy_collection",
+        nargs="?",
+        default=None,
+        metavar="collection",
+        help=argparse.SUPPRESS,
+    )
+    m_parser.add_argument(
+        "--uri-stdin",
+        action="store_true",
+        default=False,
+        help="Read the MongoDB connection URI from stdin.",
+    )
     m_parser.add_argument("--batch-size", type=int, default=500, help="Records per batch.")
     m_parser.add_argument(
         "--insert-only",
@@ -1094,14 +1167,41 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         )
 
     def _dispatch_mongodb(args: argparse.Namespace) -> None:
+        positional_uri: str | None = None
+        database = args.database
+        collection = args.collection
+        legacy_collection: str | None = getattr(args, "_legacy_collection", None)
+        flag_study = getattr(args, "study_key_flag", None)
+        pos_study = getattr(args, "study_key", None)
+        if legacy_collection is not None:
+            positional_uri = args.database
+            database = args.collection
+            collection = legacy_collection
+        elif flag_study and pos_study and pos_study != flag_study:
+            positional_uri = pos_study
+            args.study_key = None
+
         study_key = _resolve_export_study(m_parser, args)
+        uri = _resolve_export_secret(
+            m_parser,
+            args,
+            positional_value=positional_uri,
+            env_var=_MONGODB_ENV_VAR,
+            target_label="MongoDB",
+            credential_label="connection URI",
+            stdin_flag="--uri-stdin",
+            stdin_attr="uri_stdin",
+        )
         stream_kwargs = _extract_streaming_kwargs(args)
-        with simulation_mode_context(bool(getattr(args, "simulation", False))):
+        with (
+            cli_secret_context(*_extract_uri_secrets(uri)),
+            simulation_mode_context(bool(getattr(args, "simulation", False))),
+        ):
             export_mongodb(
                 study_key=study_key,
-                uri=args.uri,
-                database=args.database,
-                collection=args.collection,
+                uri=uri,
+                database=database,
+                collection=collection,
                 batch_size=args.batch_size,
                 upsert=args.upsert,
                 **stream_kwargs,
@@ -1187,10 +1287,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             args.study_key = None
 
         study_key = _resolve_export_study(n_parser, args)
-        password = _resolve_export_password(
+        password = _resolve_export_secret(
             n_parser,
             args,
-            positional_password=positional_password,
+            positional_value=positional_password,
             env_var=_NEO4J_ENV_VAR,
             target_label="Neo4j",
         )
@@ -1336,10 +1436,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             args.study_key = None
 
         study_key = _resolve_export_study(s_parser, args)
-        password = _resolve_export_password(
+        password = _resolve_export_secret(
             s_parser,
             args,
-            positional_password=positional_password,
+            positional_value=positional_password,
             env_var=_SNOWFLAKE_ENV_VAR,
             target_label="Snowflake",
         )
