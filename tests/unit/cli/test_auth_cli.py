@@ -639,3 +639,267 @@ def test_auth_cli_auto_mode_vault_path_fails_fast_without_crypto(
     res = _run_cli(["auth", "status", "--vault-path", str(vault_path)])
     assert res.exit_code == 1
     assert "imednet[crypto]" in res.stderr
+
+
+def test_auth_status_exits_one_on_missing_profile_dangling_active_and_malformed_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth status exits 1 with redacted stderr on missing --profile, dangling active_profile, and malformed config.toml."""
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_API_KEY", "ambient-secret-api-token")  # pragma: allowlist secret
+
+    # Missing --profile when config.toml defines another profile
+    cfg_path.write_text(
+        """
+[profiles.uat]
+base_url = "https://edc.uat.imednetapi.com"
+""",
+        encoding="utf-8",
+    )
+    res_missing = _run_cli(["auth", "status", "--profile", "does-not-exist"])
+    assert res_missing.exit_code == 1
+    assert "Configuration Error:" in res_missing.stderr
+    assert "does-not-exist" in res_missing.stderr
+    assert "ambient-secret-api-token" not in res_missing.stderr
+
+    # Dangling active_profile in config.toml
+    cfg_path.write_text(
+        """
+active_profile = "ghost-profile"
+
+[profiles.uat]
+base_url = "https://edc.uat.imednetapi.com"
+""",
+        encoding="utf-8",
+    )
+    res_dangling = _run_cli(["auth", "status"])
+    assert res_dangling.exit_code == 1
+    assert "Configuration Error:" in res_dangling.stderr
+    assert "ghost-profile" in res_dangling.stderr
+    assert "ambient-secret-api-token" not in res_dangling.stderr
+
+    # Malformed config.toml
+    cfg_path.write_text("[profiles.broken\nbase_url = ", encoding="utf-8")
+    res_malformed = _run_cli(["auth", "status"])
+    assert res_malformed.exit_code == 1
+    assert "Configuration Error:" in res_malformed.stderr
+    assert "Failed to read config file" in res_malformed.stderr
+    assert "ambient-secret-api-token" not in res_malformed.stderr
+
+
+def test_auth_status_exits_one_on_missing_env_file_with_redacted_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth status exits 1 with a redacted error when a profile's env_file does not exist."""
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    cfg_path = tmp_path / "config.toml"
+    secret_segment = "super-secret-env-path-token"  # pragma: allowlist secret
+    missing_env_file = tmp_path / f"{secret_segment}.env"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_API_KEY", secret_segment)
+
+    cfg_path.write_text(
+        f"""
+active_profile = "uat"
+
+[profiles.uat]
+base_url = "https://edc.uat.imednetapi.com"
+env_file = "{missing_env_file.as_posix()}"
+""",
+        encoding="utf-8",
+    )
+
+    res = _run_cli(["auth", "status"])
+    assert res.exit_code == 1
+    assert "Configuration Error:" in res.stderr
+    assert "env_file does not exist" in res.stderr
+    assert secret_segment not in res.stderr
+    assert "********" in res.stderr
+
+
+def test_auth_status_resolves_env_backed_api_key_partial_pair_and_oidc_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth status detects api_key_env+security_key_env and oidc_token_env, and rejects partial pairs."""
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+
+    cfg_path.write_text(
+        """
+[profiles.uat-api]
+api_key_env = "UAT_STATUS_API_KEY"  # pragma: allowlist secret
+security_key_env = "UAT_STATUS_SEC_KEY"  # pragma: allowlist secret
+
+[profiles.uat-partial-config]
+api_key_env = "UAT_STATUS_API_KEY"  # pragma: allowlist secret
+
+[profiles.uat-oidc]
+oidc_token_env = "UAT_STATUS_OIDC_TOKEN"  # pragma: allowlist secret
+""",
+        encoding="utf-8",
+    )
+
+    api_secret = "uat-env-api-secret-value"  # pragma: allowlist secret
+    sec_secret = "uat-env-sec-secret-value"  # pragma: allowlist secret
+    oidc_secret = "uat-env-oidc-secret-value"  # pragma: allowlist secret
+    monkeypatch.setenv("UAT_STATUS_API_KEY", api_secret)
+    monkeypatch.setenv("UAT_STATUS_SEC_KEY", sec_secret)
+    monkeypatch.setenv("UAT_STATUS_OIDC_TOKEN", oidc_secret)
+
+    # Full api_key_env + security_key_env (text & JSON)
+    res_api_text = _run_cli(["auth", "status", "--profile", "uat-api"])
+    assert res_api_text.exit_code == 0, res_api_text.stderr
+    assert "Active credential source: profile (api-key)" in res_api_text.stdout
+    assert "Active profile:           uat-api" in res_api_text.stdout
+    assert api_secret not in res_api_text.stdout
+    assert sec_secret not in res_api_text.stdout
+
+    res_api_json = _run_cli(["auth", "status", "--profile", "uat-api", "--format", "json"])
+    assert res_api_json.exit_code == 0, res_api_json.stderr
+    assert api_secret not in res_api_json.stdout
+    assert sec_secret not in res_api_json.stdout
+    api_item = json.loads(res_api_json.stdout)["items"][0]
+    assert api_item["active_source"] == "profile"
+    assert api_item["auth_mode"] == "api-key"
+    assert api_item["profile"] == "uat-api"
+
+    # Partial env pair: profile only sets api_key_env (no security_key_env)
+    res_partial_cfg = _run_cli(
+        ["auth", "status", "--profile", "uat-partial-config", "--format", "json"]
+    )
+    assert res_partial_cfg.exit_code == 0, res_partial_cfg.stderr
+    partial_cfg_item = json.loads(res_partial_cfg.stdout)["items"][0]
+    assert partial_cfg_item["active_source"] == "none"
+    assert partial_cfg_item["auth_mode"] == "unconfigured"
+
+    # Partial env pair: both *_env configured, but security_key_env is unset
+    monkeypatch.delenv("UAT_STATUS_SEC_KEY")
+    res_partial_env = _run_cli(["auth", "status", "--profile", "uat-api", "--format", "json"])
+    assert res_partial_env.exit_code == 0, res_partial_env.stderr
+    partial_env_item = json.loads(res_partial_env.stdout)["items"][0]
+    assert partial_env_item["active_source"] == "none"
+    assert partial_env_item["auth_mode"] == "unconfigured"
+
+    # oidc_token_env (text & JSON)
+    res_oidc_text = _run_cli(["auth", "status", "--profile", "uat-oidc"])
+    assert res_oidc_text.exit_code == 0, res_oidc_text.stderr
+    assert "Active credential source: profile (oidc)" in res_oidc_text.stdout
+    assert oidc_secret not in res_oidc_text.stdout
+
+    res_oidc_json = _run_cli(["auth", "status", "--profile", "uat-oidc", "--format", "json"])
+    assert res_oidc_json.exit_code == 0, res_oidc_json.stderr
+    assert oidc_secret not in res_oidc_json.stdout
+    oidc_item = json.loads(res_oidc_json.stdout)["items"][0]
+    assert oidc_item["active_source"] == "profile"
+    assert oidc_item["auth_mode"] == "oidc"
+
+
+def test_auth_status_resolves_env_file_profiles_without_mutating_os_environ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth status reads env_file (standard IMEDNET_* and custom *_env) and honors auth_mode without mutating os.environ."""
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    cfg_path = tmp_path / "config.toml"
+    std_env_file = tmp_path / "std.env"
+    custom_env_file = tmp_path / "custom.env"
+    dual_env_file = tmp_path / "dual.env"
+
+    std_api = "envfile-std-api-secret"  # pragma: allowlist secret
+    std_sec = "envfile-std-sec-secret"  # pragma: allowlist secret
+    custom_api = "envfile-custom-api-secret"  # pragma: allowlist secret
+    custom_sec = "envfile-custom-sec-secret"  # pragma: allowlist secret
+    dual_oidc = "envfile-dual-oidc-secret"  # pragma: allowlist secret
+
+    std_env_file.write_text(
+        f"IMEDNET_API_KEY={std_api}\nIMEDNET_SECURITY_KEY={std_sec}\n",
+        encoding="utf-8",
+    )
+    custom_env_file.write_text(
+        f"CUSTOM_API_KEY={custom_api}\nCUSTOM_SECURITY_KEY={custom_sec}\n",
+        encoding="utf-8",
+    )
+    dual_env_file.write_text(
+        f"IMEDNET_API_KEY={std_api}\nIMEDNET_SECURITY_KEY={std_sec}\nIMEDNET_OIDC_TOKEN={dual_oidc}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+
+    cfg_path.write_text(
+        f"""
+[profiles.std-file]
+env_file = "{std_env_file.as_posix()}"
+
+[profiles.custom-file]
+env_file = "{custom_env_file.as_posix()}"
+api_key_env = "CUSTOM_API_KEY"  # pragma: allowlist secret
+security_key_env = "CUSTOM_SECURITY_KEY"  # pragma: allowlist secret
+
+[profiles.dual-api-only]
+env_file = "{dual_env_file.as_posix()}"
+auth_mode = "api_key"
+
+[profiles.sim-mode]
+auth_mode = "sim"
+""",
+        encoding="utf-8",
+    )
+
+    # Standard IMEDNET_* keys in env_file (text & JSON), os.environ untouched
+    res_std_text = _run_cli(["auth", "status", "--profile", "std-file"])
+    assert res_std_text.exit_code == 0, res_std_text.stderr
+    assert "Active credential source: profile (api-key)" in res_std_text.stdout
+    assert std_api not in res_std_text.stdout
+    assert std_sec not in res_std_text.stdout
+    assert "IMEDNET_API_KEY" not in os.environ
+    assert "IMEDNET_SECURITY_KEY" not in os.environ
+
+    res_std_json = _run_cli(["auth", "status", "--profile", "std-file", "--format", "json"])
+    assert res_std_json.exit_code == 0, res_std_json.stderr
+    assert std_api not in res_std_json.stdout
+    assert std_sec not in res_std_json.stdout
+    std_item = json.loads(res_std_json.stdout)["items"][0]
+    assert std_item["active_source"] == "profile"
+    assert std_item["auth_mode"] == "api-key"
+    assert std_item["env_api_key_set"] is False
+    assert std_item["env_security_key_set"] is False
+    assert "IMEDNET_API_KEY" not in os.environ
+
+    # Custom *_env keys in env_file (JSON)
+    res_custom = _run_cli(["auth", "status", "--profile", "custom-file", "--format", "json"])
+    assert res_custom.exit_code == 0, res_custom.stderr
+    assert custom_api not in res_custom.stdout
+    assert custom_sec not in res_custom.stdout
+    custom_item = json.loads(res_custom.stdout)["items"][0]
+    assert custom_item["active_source"] == "profile"
+    assert custom_item["auth_mode"] == "api-key"
+    assert "CUSTOM_API_KEY" not in os.environ
+
+    # Explicit auth_mode = "api_key" overrides OIDC token present in env_file
+    res_dual = _run_cli(["auth", "status", "--profile", "dual-api-only", "--format", "json"])
+    assert res_dual.exit_code == 0, res_dual.stderr
+    assert dual_oidc not in res_dual.stdout
+    dual_item = json.loads(res_dual.stdout)["items"][0]
+    assert dual_item["active_source"] == "profile"
+    assert dual_item["auth_mode"] == "api-key"
+
+    # Explicit auth_mode = "sim" activates simulation mode
+    res_sim = _run_cli(["auth", "status", "--profile", "sim-mode", "--format", "json"])
+    assert res_sim.exit_code == 0, res_sim.stderr
+    sim_item = json.loads(res_sim.stdout)["items"][0]
+    assert sim_item["active_source"] == "simulation"
+    assert sim_item["auth_mode"] == "simulation"
+    assert sim_item["simulation_mode"] is True

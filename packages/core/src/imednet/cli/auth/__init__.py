@@ -7,6 +7,7 @@ import getpass
 import os
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from imednet.auth.credentials import Credentials, CredentialStore
@@ -48,7 +49,7 @@ def _prompt_secret(prompt: str) -> str:
 def _resolve_target_profile(
     args: argparse.Namespace,
     *,
-    ignore_registry_errors: bool = False,
+    strict_profile: bool = False,
 ) -> tuple[str | None, ProfileConfig | None]:
     """Resolve target profile from ``--profile``, ``IMEDNET_PROFILE``, or ``active_profile``."""
     raw_profile = getattr(args, "profile", None)
@@ -57,31 +58,138 @@ def _resolve_target_profile(
         env_profile = os.getenv(PROFILE_ENV, "").strip()
         requested_profile = env_profile or None
 
-    if requested_profile is not None:
-        validated = _validate_profile_name(requested_profile)
-        selected: ProfileConfig | None = None
-        try:
-            registry = load_config_registry()
-            selected = registry.get(validated)
-        except ConfigurationError:
-            if not ignore_registry_errors:
-                raise
-        return validated, selected
+    registry = load_config_registry()
+    registry_configured = registry.source_path is not None and registry.source_path.exists()
 
-    try:
-        registry = load_config_registry()
-    except ConfigurationError:
-        if ignore_registry_errors:
-            return None, None
-        raise
-    if registry.active_profile is not None:
+    if requested_profile is None and registry.active_profile is not None:
+        if strict_profile:
+            return registry.resolve_profile()
         return registry.active_profile, registry.get(registry.active_profile)
 
-    dotenv_profile = get_dotenv_context().get(PROFILE_ENV, "").strip()
-    if dotenv_profile:
-        validated = _validate_profile_name(dotenv_profile)
-        return validated, registry.get(validated)
-    return None, None
+    if requested_profile is None:
+        dotenv_profile = get_dotenv_context().get(PROFILE_ENV, "").strip()
+        requested_profile = dotenv_profile or None
+
+    if requested_profile is None:
+        return None, None
+
+    validated = _validate_profile_name(requested_profile)
+    if strict_profile and registry_configured:
+        return registry.resolve_profile(validated)
+    return validated, registry.get(validated)
+
+
+def _select_profile_auth_mode(
+    api_key: str | None,
+    security_key: str | None,
+    oidc_token: str | None,
+    *,
+    allow_oidc: bool,
+    allow_api_key: bool,
+) -> str | None:
+    """Return ``'oidc'``, ``'api-key'``, or ``None`` for a single credential tier."""
+    if allow_oidc and oidc_token:
+        return "oidc"
+    if allow_api_key and api_key and security_key:
+        return "api-key"
+    return None
+
+
+def _resolve_profile_status_auth(
+    selected_profile: ProfileConfig,
+) -> tuple[bool | None, str | None]:
+    """Resolve ``(simulation_mode, auth_mode)`` for *selected_profile* without mutating env."""
+    from ..utils.profiles import (
+        AUTH_MODE_API_KEY,
+        AUTH_MODE_OIDC,
+        AUTH_MODE_SIM,
+        _lookup_env_value,
+        _read_dotenv_file,
+        infer_auth_mode,
+    )
+
+    profile_simulation = selected_profile.simulation_mode
+    explicit_mode = (
+        infer_auth_mode(explicit=selected_profile.auth_mode)
+        if selected_profile.auth_mode is not None
+        else None
+    )
+
+    env_file_values: dict[str, str] = {}
+    if selected_profile.env_file:
+        env_path = Path(selected_profile.env_file).expanduser()
+        if not env_path.exists():
+            raise ConfigurationError(
+                f"Profile {selected_profile.name!r} env_file does not exist: '{env_path}'"
+            )
+        env_file_values = _read_dotenv_file(env_path)
+
+    if explicit_mode == AUTH_MODE_SIM:
+        if profile_simulation is None:
+            profile_simulation = True
+        return profile_simulation, None
+
+    allow_oidc = explicit_mode in (None, AUTH_MODE_OIDC)
+    allow_api_key = explicit_mode in (None, AUTH_MODE_API_KEY)
+
+    def _resolve_field(env_var: str | None, default_env_var: str) -> str | None:
+        if env_var:
+            return _lookup_env_value(
+                env_var,
+                env_file_values=env_file_values,
+                fallback_dotenv={},
+            )
+        if selected_profile.env_file:
+            raw_value = env_file_values.get(default_env_var)
+            if raw_value is not None and raw_value.strip():
+                return raw_value.strip()
+        return None
+
+    env_api = (
+        _resolve_field(selected_profile.api_key_env, "IMEDNET_API_KEY") if allow_api_key else None
+    )
+    env_sec = (
+        _resolve_field(selected_profile.security_key_env, "IMEDNET_SECURITY_KEY")
+        if allow_api_key
+        else None
+    )
+    env_oidc = (
+        _resolve_field(selected_profile.oidc_token_env, "IMEDNET_OIDC_TOKEN")
+        if allow_oidc
+        else None
+    )
+
+    if any((env_api, env_sec, env_oidc)):
+        return profile_simulation, _select_profile_auth_mode(
+            env_api,
+            env_sec,
+            env_oidc,
+            allow_oidc=allow_oidc,
+            allow_api_key=allow_api_key,
+        )
+
+    plain_api = (
+        selected_profile.api_key.strip() or None
+        if allow_api_key and selected_profile.api_key
+        else None
+    )
+    plain_sec = (
+        selected_profile.security_key.strip() or None
+        if allow_api_key and selected_profile.security_key
+        else None
+    )
+    plain_oidc = (
+        selected_profile.oidc_token.strip() or None
+        if allow_oidc and selected_profile.oidc_token
+        else None
+    )
+    return profile_simulation, _select_profile_auth_mode(
+        plain_api,
+        plain_sec,
+        plain_oidc,
+        allow_oidc=allow_oidc,
+        allow_api_key=allow_api_key,
+    )
 
 
 def _resolve_store_for_command(
@@ -287,11 +395,15 @@ def _cmd_status(args: argparse.Namespace) -> None:
         else default_vault_path()
     )
 
+    profile_simulation: bool | None = None
+    profile_auth_mode: str | None = None
     try:
         active_profile_name, selected_profile = _resolve_target_profile(
             args,
-            ignore_registry_errors=True,
+            strict_profile=True,
         )
+        if selected_profile is not None:
+            profile_simulation, profile_auth_mode = _resolve_profile_status_auth(selected_profile)
         store = _resolve_store_for_command(
             args,
             profile=active_profile_name,
@@ -341,15 +453,6 @@ def _cmd_status(args: argparse.Namespace) -> None:
                     store_auth_mode = "oidc"
                 elif snapshot.api_key and snapshot.security_key:
                     store_auth_mode = "api-key"
-
-    profile_simulation: bool | None = None
-    profile_auth_mode: str | None = None
-    if selected_profile is not None:
-        profile_simulation = selected_profile.simulation_mode
-        if selected_profile.oidc_token:
-            profile_auth_mode = "oidc"
-        elif selected_profile.api_key and selected_profile.security_key:
-            profile_auth_mode = "api-key"
 
     has_shell_credentials = has_env_oidc or (has_env_api and has_env_security)
     has_store_credentials = store_state == "configured" and store_auth_mode is not None
