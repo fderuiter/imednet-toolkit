@@ -58,6 +58,14 @@ def default_vault_path() -> Path:
     return Path.home() / ".config" / "imednet" / "credentials.enc"
 
 
+def _has_module_spec(module_name: str) -> bool:
+    """Return True when *module_name* can be located without importing it."""
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def _normalize_store_profile(profile: str | None) -> str | None:
     """Validate and normalize an optional profile name for credential store scoping."""
     if profile is None:
@@ -214,7 +222,7 @@ class KeyringCredentialStore:
         """Return True when the optional ``keyring`` extra and an OS backend are available."""
         if backend is not None:
             return True
-        if importlib.util.find_spec("keyring") is None:
+        if not _has_module_spec("keyring"):
             return False
         try:
             import keyring
@@ -335,7 +343,7 @@ class EncryptedFileCredentialStore:
     @classmethod
     def is_available(cls) -> bool:
         """Return True when the optional ``cryptography`` extra is installed."""
-        return importlib.util.find_spec("cryptography.fernet") is not None
+        return _has_module_spec("cryptography.fernet")
 
     def _effective_key(self) -> bytes | None:
         raw = self._key if self._key is not None else os.getenv(VAULT_KEY_ENV)

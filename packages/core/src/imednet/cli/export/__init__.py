@@ -43,6 +43,14 @@ _NEO4J_ENV_VAR = "IMEDNET_NEO4J_PASSWORD"  # pragma: allowlist secret
 _SNOWFLAKE_ENV_VAR = "IMEDNET_SNOWFLAKE_PASSWORD"  # pragma: allowlist secret
 
 
+def _has_module_spec(module_name: str) -> bool:
+    """Return True when *module_name* can be located without importing it."""
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def _extract_uri_secrets(secret: str) -> tuple[str, ...]:
     """Return the full secret string plus any parsed URL password component for redaction."""
     secrets: list[str] = [secret]
@@ -1376,10 +1384,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         idempotent: bool = True,
         **stream_kwargs: Any,
     ) -> None:
-        if (
-            importlib.util.find_spec("snowflake.connector") is None
-            or importlib.util.find_spec("pyarrow") is None
-        ):
+        if not _has_module_spec("snowflake.connector") or not _has_module_spec("pyarrow"):
             print_error(
                 "Error: snowflake-connector-python and pyarrow are required for Snowflake export. Install with \"pip install 'imednet[snowflake]'\""
             )
