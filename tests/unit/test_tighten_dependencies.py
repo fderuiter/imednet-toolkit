@@ -39,23 +39,25 @@ def _build_test_wheel(
 
 def test_compute_upper_bound():
     assert td.compute_upper_bound("0.8.0") == "<0.9.0"
-    assert td.compute_upper_bound("1.1.0") == "<1.2.0"
-    assert td.compute_upper_bound("1.2.3") == "<1.3.0"
-    assert td.compute_upper_bound("2.0.0") == "<2.1.0"
+    assert td.compute_upper_bound("1.1.0") == "<2.0.0"
+    assert td.compute_upper_bound("1.2.3") == "<2.0.0"
+    assert td.compute_upper_bound("2.0.0") == "<3.0.0"
+    assert td.compute_upper_bound("2.2.0") == "<3.0.0"
 
 
 def test_rewrite_spec():
     assert td.rewrite_spec(">=0.8.0,<1.0.0", "0.8.0") == ">=0.8.0,<0.9.0"
-    assert td.rewrite_spec(">=1.0.0,<2.0.0", "1.1.0") == ">=1.1.0,<1.2.0"
+    assert td.rewrite_spec(">=1.0.0,<2.0.0", "1.1.0") == ">=1.1.0,<2.0.0"
+    assert td.rewrite_spec(">=2.0.0,<3.0.0", "2.2.0") == ">=2.2.0,<3.0.0"
     assert td.rewrite_spec(">=0.5", "0.6.0") == ">=0.6.0,<0.7.0"
-    assert td.rewrite_spec("~=1.0.0", "1.1.0") == ">=1.1.0,<1.2.0"
-    assert td.rewrite_spec("==1.0.0", "1.1.0") == ">=1.1.0,<1.2.0"
+    assert td.rewrite_spec("~=1.0.0", "1.1.0") == ">=1.1.0,<2.0.0"
+    assert td.rewrite_spec("==1.0.0", "1.1.0") == ">=1.1.0,<2.0.0"
     assert td.rewrite_spec("", "0.8.0") == ">=0.8.0,<0.9.0"
-    assert td.rewrite_spec("   ", "1.1.0") == ">=1.1.0,<1.2.0"
+    assert td.rewrite_spec("   ", "1.1.0") == ">=1.1.0,<2.0.0"
     assert td.rewrite_spec(">=0.8.0,!=0.8.1,<1.0.0", "0.8.0") == ">=0.8.0,!=0.8.1,<0.9.0"
     assert (
         td.rewrite_spec(">=1.0.0, !=1.1.1, !=1.1.2, <2.0.0", "1.1.0")
-        == ">=1.1.0,!=1.1.1,!=1.1.2,<1.2.0"
+        == ">=1.1.0,!=1.1.1,!=1.1.2,<2.0.0"
     )
 
 
@@ -167,7 +169,7 @@ def test_rewrite_real_workspace_manifests_and_restore(tmp_path: Path) -> None:
         parsed = tomllib.loads(copied_tomls[ext_folder].read_text(encoding="utf-8"))
         orig_parsed = tomllib.loads(originals[ext_folder])
         assert parsed["project"]["version"] == orig_parsed["project"]["version"]
-        assert "imednet>=1.1.0,<1.2.0" in parsed["project"]["dependencies"]
+        assert "imednet>=1.1.0,<2.0.0" in parsed["project"]["dependencies"]
         assert "imednet>=1.0.0,<2.0.0" not in parsed["project"]["dependencies"]
 
     # External dependencies must remain completely untouched
@@ -199,27 +201,67 @@ def test_rewrite_real_workspace_manifests_and_restore(tmp_path: Path) -> None:
         orig_airflow_external
     )
     assert any(dep.startswith("apache-airflow>=") for dep in airflow_proj["dependencies"])
-    assert "imednet-workflows>=1.1.0,<1.2.0" in airflow_proj["dependencies"]
+    assert "imednet-workflows>=1.1.0,<2.0.0" in airflow_proj["dependencies"]
     for extra_name in ("export", "workflows", "all"):
         assert (
-            "imednet-workflows>=1.1.0,<1.2.0" in airflow_proj["optional-dependencies"][extra_name]
+            "imednet-workflows>=1.1.0,<2.0.0" in airflow_proj["optional-dependencies"][extra_name]
         )
         assert "imednet-workflows" not in airflow_proj["optional-dependencies"][extra_name]
     for extra_name in ("mongodb", "neo4j", "sinks", "snowflake", "all"):
         assert (
-            "imednet-plugins-sinks>=1.0.1,<1.1.0"
+            "imednet-plugins-sinks>=1.0.1,<2.0.0"
             in airflow_proj["optional-dependencies"][extra_name]
         )
 
     core_proj = tomllib.loads(copied_tomls["packages/core"].read_text("utf-8"))["project"]
     assert core_proj["name"] == "imednet"
-    assert "imednet-tui>=1.0.0,<1.1.0" in core_proj["optional-dependencies"]["tui"]
+    assert "imednet-tui>=1.0.0,<2.0.0" in core_proj["optional-dependencies"]["tui"]
 
     # --restore returns every manifest to its exact original contents and deletes backups
     td.main(["--restore", "--manifest", str(manifest_path)])
     for folder, dst_toml in copied_tomls.items():
         assert dst_toml.read_text(encoding="utf-8") == originals[folder]
         assert not dst_toml.with_suffix(".toml.bak").exists()
+
+
+def test_rewrite_real_workspace_manifests_2x_major_bounds(tmp_path: Path) -> None:
+    """Verify --rewrite emits SemVer major upper bounds for 2.x/1.x workspace manifests."""
+    manifest_versions = {
+        "packages/core": "2.2.0",
+        "packages/plugins-workflows": "2.2.0",
+        "packages/providers-airflow": "2.2.0",
+        "packages/plugins-sinks": "2.1.0",
+        "packages/plugins-tui": "1.2.0",
+    }
+    copied_tomls: dict[str, Path] = {}
+    for folder in manifest_versions:
+        src_toml = ROOT / folder / "pyproject.toml"
+        dst_toml = tmp_path / folder / "pyproject.toml"
+        dst_toml.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_toml, dst_toml)
+        copied_tomls[folder] = dst_toml
+
+    manifest_path = tmp_path / ".release-please-manifest.json"
+    manifest_path.write_text(json.dumps(manifest_versions), encoding="utf-8")
+
+    td.main(["--rewrite", "--manifest", str(manifest_path)])
+
+    for ext_folder in (
+        "packages/plugins-workflows",
+        "packages/plugins-sinks",
+        "packages/plugins-tui",
+        "packages/providers-airflow",
+    ):
+        parsed = tomllib.loads(copied_tomls[ext_folder].read_text(encoding="utf-8"))
+        assert "imednet>=2.2.0,<3.0.0" in parsed["project"]["dependencies"]
+
+    core_proj = tomllib.loads(copied_tomls["packages/core"].read_text(encoding="utf-8"))["project"]
+    for sink_extra in ("mongodb", "neo4j", "snowflake"):
+        assert (
+            "imednet-plugins-sinks>=2.1.0,<3.0.0" in core_proj["optional-dependencies"][sink_extra]
+        )
+    assert "imednet-workflows>=2.2.0,<3.0.0" in core_proj["optional-dependencies"]["export"]
+    assert "imednet-tui>=1.2.0,<2.0.0" in core_proj["optional-dependencies"]["tui"]
 
 
 def test_providers_airflow_built_wheel_emits_matching_imednet_workflows_bounds(
@@ -301,27 +343,28 @@ def test_verify_wheels_rejects_stale_unconstrained_and_conflicting_bounds(tmp_pa
         name="apache-airflow-providers-imednet",
         requires_dist=[
             "apache-airflow>=2.7.0",
-            "imednet<1.2.0,>=1.1.0",
-            "imednet-workflows!=1.1.1,<1.2.0,>=1.1.0",
-            "imednet-workflows!=1.1.1,>=1.1.0,<1.2.0 ; extra == 'export'",
+            "imednet<2.0.0,>=1.1.0",
+            "imednet-workflows!=1.1.1,<2.0.0,>=1.1.0",
+            "imednet-workflows!=1.1.1,>=1.1.0,<2.0.0 ; extra == 'export'",
         ],
     )
     td.verify_wheels([valid_dir], internal_pkgs, base_dir=manifest_dir)
     td.main(["--verify-wheels", str(valid_dir), "--manifest", str(manifest_path)])
 
     bad_cases = [
-        ("stale_lower", ["imednet>=1.0.0,<1.2.0"], "stale or mismatched internal bounds"),
-        ("stale_upper", ["imednet>=1.1.0,<2.0.0"], "stale or mismatched internal bounds"),
+        ("stale_lower", ["imednet>=1.0.0,<2.0.0"], "stale or mismatched internal bounds"),
+        ("stale_upper", ["imednet>=1.1.0,<1.2.0"], "stale or mismatched internal bounds"),
+        ("overshot_upper", ["imednet>=1.1.0,<3.0.0"], "stale or mismatched internal bounds"),
         (
             "unconstrained_extra",
-            ["imednet>=1.1.0,<1.2.0", "imednet-workflows ; extra == 'export'"],
+            ["imednet>=1.1.0,<2.0.0", "imednet-workflows ; extra == 'export'"],
             "unconstrained internal Requires-Dist",
         ),
         (
             "conflicting_exclusions",
             [
-                "imednet-workflows>=1.1.0,!=1.1.1,<1.2.0",
-                "imednet-workflows>=1.1.0,<1.2.0 ; extra == 'export'",
+                "imednet-workflows>=1.1.0,!=1.1.1,<2.0.0",
+                "imednet-workflows>=1.1.0,<2.0.0 ; extra == 'export'",
             ],
             "conflicting internal Requires-Dist bounds",
         ),

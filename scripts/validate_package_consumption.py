@@ -904,10 +904,23 @@ def _build_tagged_plugin_wheel(
 
         tag_manifest = src_root / ".release-please-manifest.json"
         if tag_manifest.is_file():
-            tag_internal = tighten_dependencies.get_internal_packages(tag_manifest)
-            target_pyproject = src_root / pkg_folder / "pyproject.toml"
-            if target_pyproject.is_file():
-                tighten_dependencies.tighten_file(target_pyproject, tag_internal)
+            tag_tightener_proc = subprocess.run(
+                [git_bin, "show", f"{tag}:scripts/tighten_dependencies.py"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tag_tightener_proc.returncode == 0:
+                tag_tightener = src_root / "scripts" / "tighten_dependencies.py"
+                tag_tightener.parent.mkdir(parents=True, exist_ok=True)
+                tag_tightener.write_text(tag_tightener_proc.stdout, encoding="utf-8")
+                run([sys.executable, str(tag_tightener), "--rewrite"], cwd=src_root)
+            else:
+                tag_internal = tighten_dependencies.get_internal_packages(tag_manifest)
+                target_pyproject = src_root / pkg_folder / "pyproject.toml"
+                if target_pyproject.is_file():
+                    tighten_dependencies.tighten_file(target_pyproject, tag_internal)
 
         pkg_dir = src_root / pkg_folder
         _build_single_wheel(uv_bin, pkg_dir, out_dir)
@@ -1071,7 +1084,9 @@ def verify_published_plugin_tags_against_core(
                 raise ConsumptionValidationError(
                     f"Published plugin tag '{plugin_tag}' ({pkg_name}) cannot install cleanly "
                     f"against HEAD imednet=={core_ver_str} (PyPI skips existing versions; bump "
-                    f"{pkg_folder} alongside minor core releases):\n{output.strip()}"
+                    f"{pkg_folder} alongside incompatible or major core releases, or publish a "
+                    f"transitional companion patch release if the tag still carries a legacy "
+                    f"single-minor core upper bound):\n{output.strip()}"
                 ) from exc
 
             clean_env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "MYPYPATH"}}

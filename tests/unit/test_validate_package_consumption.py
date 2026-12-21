@@ -264,12 +264,12 @@ def test_prepare_wheels_partial_wheel_dir_builds_only_missing_and_restores_manif
     assert built == ["plugins-sinks", "plugins-tui", "plugins-workflows", "providers-airflow"]
     assert "core" not in tightened_during_build
     # Internal lower and upper bounds were tightened before building missing packages
-    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["plugins-sinks"]
-    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["plugins-tui"]
-    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["plugins-workflows"]
-    assert "imednet>=1.1.0,<1.2.0" in tightened_during_build["providers-airflow"]
-    assert "imednet-workflows>=1.1.0,<1.2.0" in tightened_during_build["providers-airflow"]
-    assert "imednet-plugins-sinks>=1.0.1,<1.1.0" in tightened_during_build["providers-airflow"]
+    assert "imednet>=1.1.0,<2.0.0" in tightened_during_build["plugins-sinks"]
+    assert "imednet>=1.1.0,<2.0.0" in tightened_during_build["plugins-tui"]
+    assert "imednet>=1.1.0,<2.0.0" in tightened_during_build["plugins-workflows"]
+    assert "imednet>=1.1.0,<2.0.0" in tightened_during_build["providers-airflow"]
+    assert "imednet-workflows>=1.1.0,<2.0.0" in tightened_during_build["providers-airflow"]
+    assert "imednet-plugins-sinks>=1.0.1,<2.0.0" in tightened_during_build["providers-airflow"]
 
     # All manifests restored cleanly afterward
     for k, p in pyprojects.items():
@@ -964,7 +964,7 @@ def test_verify_wheel_spi_compatibility_resolves_head_and_rejects_incompatible_b
         )
 
 
-def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plugin_bump(
+def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_or_spi_break(
     tmp_path: Path,
 ) -> None:
     git_bin = vpc.shutil.which("git")
@@ -972,6 +972,198 @@ def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plug
     assert git_bin is not None and uv_bin is not None
 
     repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "config", "user.email", "test@example.com"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [git_bin, "config", "user.name", "Test"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    def _write_pkg(
+        folder: str,
+        dist_name: str,
+        import_pkg: str,
+        ver: str,
+        deps: list[str],
+        *,
+        spi_body: str = "class SpiToken:\n    pass\n",
+    ) -> Path:
+        pkg_dir = repo_dir / "packages" / folder
+        src_pkg = pkg_dir / "src" / import_pkg
+        src_pkg.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "README.md").write_text(f"# {dist_name}\n", encoding="utf-8")
+        (src_pkg / "py.typed").write_text("", encoding="utf-8")
+        if dist_name == "imednet":
+            spi_dir = src_pkg / "spi"
+            spi_dir.mkdir(exist_ok=True)
+            (src_pkg / "__init__.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
+            (spi_dir / "__init__.py").write_text(spi_body, encoding="utf-8")
+        else:
+            (src_pkg / "__init__.py").write_text(
+                "from imednet.spi import SpiToken\nTOKEN = SpiToken\n", encoding="utf-8"
+            )
+        (pkg_dir / "pyproject.toml").write_text(
+            "[build-system]\n"
+            'requires = ["hatchling"]\n'
+            'build-backend = "hatchling.build"\n\n'
+            "[project]\n"
+            f'name = "{dist_name}"\n'
+            f'version = "{ver}"\n'
+            'readme = "README.md"\n'
+            'license = "MIT"\n'
+            'requires-python = ">=3.12,<3.15"\n'
+            f"dependencies = {json.dumps(deps)}\n\n"
+            "[tool.hatch.build.targets.wheel]\n"
+            f'packages = ["src/{import_pkg}"]\n',
+            encoding="utf-8",
+        )
+        return pkg_dir
+
+    core_dir = _write_pkg("core", "imednet", "imednet", "2.1.0", [])
+    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "1.1.0", ["imednet>=2.0.0,<3.0.0"])
+    manifest_path = repo_dir / ".release-please-manifest.json"
+    manifest_path.write_text(
+        json.dumps({"packages/core": "2.1.0", "packages/plugins-tui": "1.1.0"}),
+        encoding="utf-8",
+    )
+    subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "commit", "-m", "chore: release 2.1.0"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([git_bin, "tag", "imednet-v2.1.0"], cwd=repo_dir, check=True)
+
+    _write_pkg("core", "imednet", "imednet", "2.2.0", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "2.2.0", "packages/plugins-tui": "1.1.0"}),
+        encoding="utf-8",
+    )
+    subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "commit", "-m", "chore: release 2.2.0"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([git_bin, "tag", "imednet-v2.2.0"], cwd=repo_dir, check=True)
+    subprocess.run([git_bin, "tag", "imednet-tui-v1.1.0"], cwd=repo_dir, check=True)
+
+    # 1. Patch bump of core (2.2.0 -> 2.2.1) without plugin bump succeeds
+    _write_pkg("core", "imednet", "imednet", "2.2.1", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "2.2.1", "packages/plugins-tui": "1.1.0"}),
+        encoding="utf-8",
+    )
+    patch_dist = tmp_path / "patch_dist"
+    patch_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, patch_dist)
+    patch_core_whl = next(patch_dist.glob("imednet-*.whl"))
+    vpc.verify_published_plugin_tags_against_core(
+        patch_core_whl,
+        repo_root=repo_dir,
+        manifest_path=manifest_path,
+        packages_dir=repo_dir / "packages",
+        uv_lock_path=tmp_path / "none.lock",
+    )
+
+    # 2. Minor bump of core (2.2.0 -> 2.3.0) with major-bounded plugin tag succeeds
+    _write_pkg("core", "imednet", "imednet", "2.3.0", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "2.3.0", "packages/plugins-tui": "1.1.0"}),
+        encoding="utf-8",
+    )
+    minor_dist = tmp_path / "minor_dist"
+    minor_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, minor_dist)
+    assert any(minor_dist.glob("imednet-*.whl"))
+    vpc.verify_release_distribution(
+        minor_dist,
+        package="core",
+        releasing_packages=["core"],
+        repo_root=repo_dir,
+        packages_dir=repo_dir / "packages",
+        manifest_path=manifest_path,
+        uv_lock_path=tmp_path / "none.lock",
+    )
+
+    # 3. Minor bump of core (2.2.0 -> 2.3.0) still fails if an imednet.spi symbol is removed
+    _write_pkg("core", "imednet", "imednet", "2.3.0", [], spi_body="# SpiToken removed\n")
+    broken_spi_dist = tmp_path / "broken_spi_dist"
+    broken_spi_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, broken_spi_dist)
+    with pytest.raises(
+        vpc.ConsumptionValidationError,
+        match="Published plugin tag 'imednet-tui-v1.1.0' fails imednet.spi compatibility against HEAD imednet==2.3.0",
+    ):
+        vpc.verify_release_distribution(
+            broken_spi_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+        )
+
+    # 4. Major bump of core (2.2.0 -> 3.0.0) while published plugin stays on <3.0.0 fails
+    _write_pkg("core", "imednet", "imednet", "3.0.0", [])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "3.0.0", "packages/plugins-tui": "1.1.0"}),
+        encoding="utf-8",
+    )
+    major_dist = tmp_path / "major_dist"
+    major_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, major_dist)
+    with pytest.raises(
+        vpc.ConsumptionValidationError,
+        match="Published plugin tag 'imednet-tui-v1.1.0'.*cannot install cleanly against HEAD imednet==3.0.0",
+    ):
+        vpc.verify_release_distribution(
+            major_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+        )
+
+    # 5. Bumping plugins-tui to 2.0.0 alongside major core 3.0.0 resolves the conflict
+    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "2.0.0", ["imednet>=3.0.0,<4.0.0"])
+    manifest_path.write_text(
+        json.dumps({"packages/core": "3.0.0", "packages/plugins-tui": "2.0.0"}),
+        encoding="utf-8",
+    )
+    vpc.verify_release_distribution(
+        major_dist,
+        package="core",
+        releasing_packages=["core", "plugins-tui"],
+        repo_root=repo_dir,
+        packages_dir=repo_dir / "packages",
+        manifest_path=manifest_path,
+        uv_lock_path=tmp_path / "none.lock",
+    )
+
+
+def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
+    tmp_path: Path,
+) -> None:
+    """Published tags carrying a legacy single-minor tightener still fail minor core bumps."""
+    git_bin = vpc.shutil.which("git")
+    uv_bin = vpc.shutil.which("uv")
+    assert git_bin is not None and uv_bin is not None
+
+    repo_dir = tmp_path / "legacy_repo"
     repo_dir.mkdir()
     subprocess.run([git_bin, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(
@@ -1019,68 +1211,47 @@ def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plug
         )
         return pkg_dir
 
-    core_dir = _write_pkg("core", "imednet", "imednet", "1.0.0", [])
-    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "1.0.0", ["imednet>=1.0.0,<2.0.0"])
+    # Commit a legacy scripts/tighten_dependencies.py that emits single-minor <2.3.0 bounds
+    legacy_script_src = (vpc.ROOT / "scripts" / "tighten_dependencies.py").read_text(
+        encoding="utf-8"
+    )
+    legacy_script_src = legacy_script_src.replace(
+        '    if major == 0:\n        return f"<0.{minor + 1}.0"\n    return f"<{major + 1}.0.0"',
+        '    return f"<{major}.{minor + 1}.0"',
+    )
+    legacy_script = repo_dir / "scripts" / "tighten_dependencies.py"
+    legacy_script.parent.mkdir(parents=True, exist_ok=True)
+    legacy_script.write_text(legacy_script_src, encoding="utf-8")
+
+    core_dir = _write_pkg("core", "imednet", "imednet", "2.2.0", [])
+    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "1.2.0", ["imednet>=2.0.0,<3.0.0"])
     manifest_path = repo_dir / ".release-please-manifest.json"
     manifest_path.write_text(
-        json.dumps({"packages/core": "1.0.0", "packages/plugins-tui": "1.0.0"}),
+        json.dumps({"packages/core": "2.2.0", "packages/plugins-tui": "1.2.0"}),
         encoding="utf-8",
     )
     subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(
-        [git_bin, "commit", "-m", "chore: release 1.0.0"],
+        [git_bin, "commit", "-m", "chore: release 2.2.0"],
         cwd=repo_dir,
         check=True,
         capture_output=True,
     )
-    subprocess.run([git_bin, "tag", "imednet-v1.0.0"], cwd=repo_dir, check=True)
+    subprocess.run([git_bin, "tag", "imednet-v2.2.0"], cwd=repo_dir, check=True)
+    subprocess.run([git_bin, "tag", "imednet-tui-v1.2.0"], cwd=repo_dir, check=True)
 
-    _write_pkg("core", "imednet", "imednet", "1.1.0", [])
+    # Minor core bump (2.2.0 -> 2.3.0) must still reject the legacy <2.3.0 tag
+    _write_pkg("core", "imednet", "imednet", "2.3.0", [])
     manifest_path.write_text(
-        json.dumps({"packages/core": "1.1.0", "packages/plugins-tui": "1.0.0"}),
+        json.dumps({"packages/core": "2.3.0", "packages/plugins-tui": "1.2.0"}),
         encoding="utf-8",
     )
-    subprocess.run([git_bin, "add", "."], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(
-        [git_bin, "commit", "-m", "chore: release 1.1.0"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run([git_bin, "tag", "imednet-v1.1.0"], cwd=repo_dir, check=True)
-    subprocess.run([git_bin, "tag", "imednet-tui-v1.0.0"], cwd=repo_dir, check=True)
-
-    # 1. Patch bump of core (1.1.0 -> 1.1.1) without plugin bump succeeds
-    _write_pkg("core", "imednet", "imednet", "1.1.1", [])
-    manifest_path.write_text(
-        json.dumps({"packages/core": "1.1.1", "packages/plugins-tui": "1.0.0"}),
-        encoding="utf-8",
-    )
-    patch_dist = tmp_path / "patch_dist"
-    patch_dist.mkdir()
-    vpc._build_single_wheel(uv_bin, core_dir, patch_dist)
-    patch_core_whl = next(patch_dist.glob("imednet-*.whl"))
-    vpc.verify_published_plugin_tags_against_core(
-        patch_core_whl,
-        repo_root=repo_dir,
-        manifest_path=manifest_path,
-        packages_dir=repo_dir / "packages",
-        uv_lock_path=tmp_path / "none.lock",
-    )
-
-    # 2. Minor bump of core (1.1.0 -> 1.2.0) while published plugin stays at 1.0.0 fails
-    _write_pkg("core", "imednet", "imednet", "1.2.0", [])
-    manifest_path.write_text(
-        json.dumps({"packages/core": "1.2.0", "packages/plugins-tui": "1.0.0"}),
-        encoding="utf-8",
-    )
-    minor_dist = tmp_path / "minor_dist"
+    minor_dist = tmp_path / "legacy_minor_dist"
     minor_dist.mkdir()
     vpc._build_single_wheel(uv_bin, core_dir, minor_dist)
-    assert any(minor_dist.glob("imednet-*.whl"))
     with pytest.raises(
         vpc.ConsumptionValidationError,
-        match="Published plugin tag 'imednet-tui-v1.0.0'.*cannot install cleanly against HEAD imednet==1.2.0",
+        match="Published plugin tag 'imednet-tui-v1.2.0'.*cannot install cleanly against HEAD imednet==2.3.0",
     ):
         vpc.verify_release_distribution(
             minor_dist,
@@ -1091,22 +1262,6 @@ def test_verify_published_plugin_tags_against_core_flags_minor_bump_without_plug
             manifest_path=manifest_path,
             uv_lock_path=tmp_path / "none.lock",
         )
-
-    # 3. Bumping plugins-tui to 1.1.0 alongside minor core 1.2.0 resolves the conflict
-    _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "1.1.0", ["imednet>=1.0.0,<2.0.0"])
-    manifest_path.write_text(
-        json.dumps({"packages/core": "1.2.0", "packages/plugins-tui": "1.1.0"}),
-        encoding="utf-8",
-    )
-    vpc.verify_release_distribution(
-        minor_dist,
-        package="core",
-        releasing_packages=["core", "plugins-tui"],
-        repo_root=repo_dir,
-        packages_dir=repo_dir / "packages",
-        manifest_path=manifest_path,
-        uv_lock_path=tmp_path / "none.lock",
-    )
 
 
 def test_build_helpers_and_clean_room_rebuild_pass_build_constraints(
