@@ -172,6 +172,7 @@ def verify_core_companions_on_pypi(
     retries: int = 6,
     retry_delay: float = 10.0,
     timeout: float = 30.0,
+    allow_unregistered: bool = False,
 ) -> list[str]:
     """Verify every companion distribution referenced by core extras exists on PyPI.
 
@@ -181,9 +182,13 @@ def verify_core_companions_on_pypi(
         retries: Maximum HTTP attempts per companion package.
         retry_delay: Delay in seconds between retries.
         timeout: HTTP request timeout in seconds.
+        allow_unregistered: When True, treat HTTP 404 companion responses as
+            non-blocking warnings while still failing on unexpected HTTP status
+            codes and network errors.
 
     Returns:
-        List of failure messages (empty when all referenced companions exist on PyPI).
+        List of failure messages (empty when all referenced companions exist on PyPI
+        or are allowed as unregistered HTTP 404 companions).
     """
     if retries < 1:
         raise ValueError(f"retries must be >= 1, got {retries}")
@@ -193,16 +198,20 @@ def verify_core_companions_on_pypi(
     companions = discover_core_companion_distributions(repo_root)
     base_url = pypi_base_url.rstrip("/")
     failures: list[str] = []
+    unregistered: list[str] = []
 
     for dist_name in companions:
         url = f"{base_url}/pypi/{urllib.parse.quote(dist_name, safe='')}/json"
         last_error: str | None = None
+        last_status: int | None = None
         for attempt in range(1, retries + 1):
             try:
                 status = _query_http_status(url, timeout=timeout)
             except urllib.error.URLError as exc:
+                last_status = None
                 last_error = f"{dist_name}: request error ({exc})"
             else:
+                last_status = status
                 if status == 200:
                     print(f"OK: core companion dependency '{dist_name}' exists on PyPI ({url})")
                     last_error = None
@@ -219,7 +228,24 @@ def verify_core_companions_on_pypi(
                     time.sleep(retry_delay)
 
         if last_error is not None:
-            failures.append(last_error)
+            if allow_unregistered and last_status == 404:
+                unregistered.append(dist_name)
+                print(
+                    f"WARNING: core companion dependency '{dist_name}' is not registered on PyPI "
+                    f"({url} returned HTTP 404); continuing core publish.",
+                    file=sys.stderr,
+                )
+            else:
+                failures.append(last_error)
+
+    if unregistered:
+        missing_list = ", ".join(unregistered)
+        print(
+            "::warning title=Unregistered core companion packages::"
+            f"Unregistered core companion distributions returned HTTP 404 on PyPI: {missing_list}. "
+            "Continuing core publish; register Pending Trusted Publishers via "
+            "'bash scripts/wizards/setup-pypi-oidc.sh' to publish companion packages."
+        )
 
     return failures
 
@@ -268,6 +294,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=10.0,
         help="Retry delay in seconds for --verify-core-companions (default: 10.0).",
     )
+    parser.add_argument(
+        "--allow-unregistered-companions",
+        action="store_true",
+        help=(
+            "Treat HTTP 404 companion responses as non-blocking warnings during "
+            "--verify-core-companions while still failing on unexpected HTTP statuses "
+            "and network errors."
+        ),
+    )
     return parser
 
 
@@ -299,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         pypi_base_url=base_url,
         retries=args.retries,
         retry_delay=args.retry_delay,
+        allow_unregistered=args.allow_unregistered_companions,
     )
     if failures:
         print(

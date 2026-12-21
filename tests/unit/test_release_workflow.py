@@ -422,12 +422,21 @@ def test_release_workflow_checkout_and_skip_conditions(release_workflow: dict) -
         release_workflow["jobs"]["publish-companions"]["if"]
         == "needs.plan.outputs.companion_packages != '[]'"
     )
+    assert release_workflow["jobs"]["publish-core"]["needs"] == [
+        "plan",
+        "build",
+        "verify",
+        "publish-companions",
+    ]
     publish_core_if = " ".join(str(release_workflow["jobs"]["publish-core"]["if"]).split())
-    assert "needs.plan.outputs.core_in_packages == 'true'" in publish_core_if
-    assert (
-        "(needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped')"
-        in publish_core_if
+    assert publish_core_if == (
+        "always() && !cancelled() && "
+        "needs.plan.result == 'success' && "
+        "needs.build.result == 'success' && "
+        "needs.verify.result == 'success' && "
+        "needs.plan.outputs.core_in_packages == 'true'"
     )
+    assert "needs.publish-companions.result" not in publish_core_if
 
 
 @pytest.mark.skipif(
@@ -1916,6 +1925,7 @@ def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upl
             companion_idx = step_names.index("Verify Core Companion Dependencies on PyPI")
             assert check_idx < companion_idx < attest_idx
             assert steps[companion_idx].get("if") == expected_gate
+            assert "--allow-unregistered-companions" in steps[companion_idx].get("run", "")
 
     steps = release_workflow["jobs"]["publish-companions"]["steps"]
     check_step = next(s for s in steps if s.get("name") == "Check PyPI Publication State")
@@ -2060,20 +2070,25 @@ def test_publish_pypi_existence_check_gates_attestation_publish_and_checksum_upl
         assert expected_text in diag_res.stderr
 
 
-def test_core_companion_preflight_blocks_when_companion_missing(tmp_path: Path) -> None:
-    """Verify core companion preflight discovers core optional companions and blocks missing PyPI projects."""
+def test_core_companion_preflight_blocks_when_companion_missing(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify core companion preflight handles strict 404 blocking, 404 warnings, and 500/network fail-closed."""
+    import urllib.error
+
     import pypi_release_preflight as preflight
 
     companions = preflight.discover_core_companion_distributions(ROOT)
     assert companions == ["imednet-plugins-sinks", "imednet-tui", "imednet-workflows"]
 
-    missing_box = {"missing": set()}
+    status_overrides: dict[str, int] = {}
 
     class _CompanionHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             parts = [p for p in self.path.split("/") if p]
             pkg_name = parts[1] if len(parts) >= 3 else ""
-            code = 404 if pkg_name in missing_box["missing"] else 200
+            code = status_overrides.get(pkg_name, 200)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -2095,16 +2110,88 @@ def test_core_companion_preflight_blocks_when_companion_missing(tmp_path: Path) 
             == []
         )
 
-        missing_box["missing"] = {"imednet-workflows", "imednet-plugins-sinks"}
+        # Default strict mode blocks HTTP 404 companions
+        status_overrides.clear()
+        status_overrides.update({"imednet-workflows": 404, "imednet-plugins-sinks": 404})
         failures = preflight.verify_core_companions_on_pypi(
             repo_root=ROOT, pypi_base_url=base_url, retries=1, retry_delay=0
         )
         assert len(failures) == 2
         assert any("imednet-workflows" in f and "404" in f for f in failures)
         assert any("imednet-plugins-sinks" in f and "404" in f for f in failures)
+
+        # --allow-unregistered-companions treats HTTP 404 as non-blocking warning annotation
+        capsys.readouterr()
+        rc = preflight.main(
+            [
+                "--verify-core-companions",
+                "--allow-unregistered-companions",
+                "--repo-root",
+                str(ROOT),
+                "--pypi-base-url",
+                base_url,
+                "--retries",
+                "1",
+                "--retry-delay",
+                "0",
+            ]
+        )
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "::warning" in captured.out
+        assert "imednet-plugins-sinks" in captured.out
+        assert "imednet-workflows" in captured.out
+        assert "scripts/wizards/setup-pypi-oidc.sh" in captured.out
+
+        # --allow-unregistered-companions still fails closed on HTTP 500
+        status_overrides.clear()
+        status_overrides.update({"imednet-workflows": 404, "imednet-plugins-sinks": 500})
+        capsys.readouterr()
+        rc_500 = preflight.main(
+            [
+                "--verify-core-companions",
+                "--allow-unregistered-companions",
+                "--repo-root",
+                str(ROOT),
+                "--pypi-base-url",
+                base_url,
+                "--retries",
+                "1",
+                "--retry-delay",
+                "0",
+            ]
+        )
+        assert rc_500 == 1
+        captured_500 = capsys.readouterr()
+        assert "imednet-plugins-sinks" in captured_500.err
+        assert "500" in captured_500.err
+        assert "::warning" in captured_500.out
+        assert "imednet-workflows" in captured_500.out
     finally:
         server.shutdown()
         server.server_close()
+
+    # --allow-unregistered-companions still fails closed on network errors
+    def _raise_url_error(url: str, *, timeout: float = 30.0) -> int:
+        raise urllib.error.URLError("connection timed out")
+
+    monkeypatch.setattr(preflight, "_query_http_status", _raise_url_error)
+    capsys.readouterr()
+    rc_net = preflight.main(
+        [
+            "--verify-core-companions",
+            "--allow-unregistered-companions",
+            "--repo-root",
+            str(ROOT),
+            "--retries",
+            "1",
+            "--retry-delay",
+            "0",
+        ]
+    )
+    assert rc_net == 1
+    captured_net = capsys.readouterr()
+    assert "connection timed out" in captured_net.err
 
 
 @pytest.mark.skipif(
@@ -2640,6 +2727,94 @@ def test_scoped_pypi_parity_checks_only_released_packages(
     assert smoked == expected_core
 
 
+@pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="Bash and jq are required for verify-pypi-parity step execution",
+)
+def test_verify_pypi_parity_step_flags_for_partial_and_full_publish(
+    release_workflow: dict,
+    tmp_path: Path,
+) -> None:
+    """Verify verify-pypi-parity step passes core-only + --skip-extras-check on companion failure and all packages on full success."""
+    parity_step = next(
+        s
+        for s in release_workflow["jobs"]["verify-pypi-parity"]["steps"]
+        if s.get("name") == "Verify PyPI Parity and Quick Start"
+    )
+    stub_repo = tmp_path / "stub_repo"
+    (stub_repo / "scripts").mkdir(parents=True)
+    args_log = tmp_path / "parity_args.json"
+    (stub_repo / "scripts" / "verify_pypi_parity.py").write_text(
+        f"""import json, sys
+with open({str(args_log)!r}, "w", encoding="utf-8") as fh:
+    json.dump(sys.argv[1:], fh)
+""",
+        encoding="utf-8",
+    )
+
+    def _run_step(
+        packages_json: str,
+        *,
+        core_result: str,
+        companions_result: str,
+    ) -> list[str]:
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", parity_step["run"]],
+            cwd=stub_repo,
+            env={
+                **os.environ,
+                "PACKAGES_JSON": packages_json,
+                "CORE_RESULT": core_result,
+                "COMPANIONS_RESULT": companions_result,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res.returncode == 0
+        return json.loads(args_log.read_text(encoding="utf-8"))
+
+    # Partial failure: publish-core succeeded, publish-companions failed -> core-only + --skip-extras-check
+    assert _run_step(
+        '["core", "plugins-sinks", "plugins-tui"]',
+        core_result="success",
+        companions_result="failure",
+    ) == ["--workspace-path", "packages/core", "--skip-extras-check"]
+
+    # Core-only release: publish-core succeeded, publish-companions skipped -> core-only + --skip-extras-check
+    assert _run_step(
+        '["core"]',
+        core_result="success",
+        companions_result="skipped",
+    ) == ["--workspace-path", "packages/core", "--skip-extras-check"]
+
+    # Full success: both succeeded -> all planned packages without --skip-extras-check
+    assert _run_step(
+        '["core", "plugins-sinks", "plugins-tui"]',
+        core_result="success",
+        companions_result="success",
+    ) == [
+        "--workspace-path",
+        "packages/core",
+        "--workspace-path",
+        "packages/plugins-sinks",
+        "--workspace-path",
+        "packages/plugins-tui",
+    ]
+
+    # Companion-only release: publish-core skipped, publish-companions succeeded -> all planned companions
+    assert _run_step(
+        '["plugins-sinks", "plugins-tui"]',
+        core_result="skipped",
+        companions_result="success",
+    ) == [
+        "--workspace-path",
+        "packages/plugins-sinks",
+        "--workspace-path",
+        "packages/plugins-tui",
+    ]
+
+
 def test_pypi_parity_workflows_and_script_contract(
     release_workflow: dict,
     pypi_parity_workflow: dict,
@@ -2677,19 +2852,24 @@ def test_pypi_parity_workflows_and_script_contract(
         "publish-core",
     ]
     parity_if = " ".join(str(release_workflow["jobs"]["verify-pypi-parity"]["if"]).split())
-    assert "needs.plan.outputs.packages != '[]'" in parity_if
-    assert (
-        "(needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped')"
-        in parity_if
+    assert parity_if == (
+        "always() && !cancelled() && "
+        "needs.plan.result == 'success' && "
+        "needs.plan.outputs.packages != '[]' && "
+        "( needs.publish-core.result == 'success' || "
+        "(needs.publish-companions.result == 'success' && needs.publish-core.result == 'skipped') )"
     )
-    assert (
-        "(needs.publish-core.result == 'success' || needs.publish-core.result == 'skipped')"
-        in parity_if
+
+    parity_step = next(
+        s
+        for s in release_workflow["jobs"]["verify-pypi-parity"]["steps"]
+        if s.get("name") == "Verify PyPI Parity and Quick Start"
     )
-    assert (
-        "(needs.publish-companions.result == 'success' || needs.publish-core.result == 'success')"
-        in parity_if
-    )
+    assert parity_step["env"] == {
+        "PACKAGES_JSON": "${{ needs.plan.outputs.packages }}",
+        "COMPANIONS_RESULT": "${{ needs.publish-companions.result }}",
+        "CORE_RESULT": "${{ needs.publish-core.result }}",
+    }
 
     # README quick start and documented extras extraction
     snippet = vpp.extract_readme_quick_start(ROOT / "README.md")
