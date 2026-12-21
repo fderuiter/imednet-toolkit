@@ -48,7 +48,9 @@ def compute_upper_bound(version_str: str) -> str:
     parts = version_str.split(".")
     major = int(parts[0])
     minor = int(parts[1])
-    return f"<{major}.{minor + 1}.0"
+    if major == 0:
+        return f"<0.{minor + 1}.0"
+    return f"<{major + 1}.0.0"
 
 
 def rewrite_spec(current_spec: str, pkg_version: str) -> str:

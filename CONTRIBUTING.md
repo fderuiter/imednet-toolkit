@@ -227,7 +227,13 @@ When the PR changes, the workflow runs `uv lock` and commits any lockfile diff. 
 for checks on the latest commit. Before merging, review the following items.
 
 - Match affected packages, version bumps, manifest entries and changelogs to the changes.
-- Check dependency bounds and `uv.lock`. Review migration notes for breaking changes.
+- Check dependency bounds and `uv.lock`. Review migration notes for breaking changes. Built release
+  wheels emit SemVer major upper bounds (`<{major + 1}.0.0` for `>=1.0.0`, `<0.{minor + 1}.0` for
+  `0.x`) for internal workspace dependencies so future minor `packages/core` releases do not require
+  companion bumps. Before `imednet 2.3.0` ships, publish a one-time transitional patch release of
+  the four companion packages (`imednet-plugins-sinks`, `imednet-tui`, `imednet-workflows`, and
+  `apache-airflow-providers-imednet`) so PyPI carries `<3.0.0` wheels instead of legacy `<2.3.0`
+  bounds.
 - Confirm required checks passed and the release is intended now. Merging this PR
   authorizes the automated release. Leave it open to accumulate more changes.
 

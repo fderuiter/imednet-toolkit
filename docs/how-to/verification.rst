@@ -50,8 +50,11 @@ and the typing targets), ``hatch run verify-tests`` (offline workspace tests and
 90% coverage), ``hatch run docs`` (strict documentation checks), and
 ``hatch run validate-package-consumption`` (isolated clean-venv wheel,
 sdist archive inspection, clean-room sdist wheel rebuilds, tightened internal
-``Requires-Dist`` bounds, ``imednet.spi`` AST lower-bound and published plugin
-tag compatibility, PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
+``Requires-Dist`` SemVer major bounds (``<{major + 1}.0.0`` for ``>=1.0.0``,
+``<0.{minor + 1}.0`` for ``0.x``), ``imednet.spi`` AST lower-bound and published
+plugin tag compatibility (rebuilding each unchanged tag with its tagged
+``scripts/tighten_dependencies.py`` so legacy ``2.2.0``-era ``<2.3.0`` tags are
+not masked before their one-time transitional companion patch release), PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
 optional-dependency smoke checks across all workspace packages and 21 extras;
 pass ``--wheel-dir <dir> --require-prebuilt`` alongside
 ``uv run --locked --inexact --only-group release twine check --strict <dir>/*`` to enforce exact
