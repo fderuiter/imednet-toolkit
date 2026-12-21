@@ -789,10 +789,24 @@ def test_validate_standards_cli_mask_phi_parity_and_form_name_domain_resolution(
     )
 
     masked = _invoke(
-        ["workflows", "validate-standards", "STUDY_WF_CLI", "--profile", "drug", "--mask-phi"]
+        [
+            "workflows",
+            "validate-standards",
+            "STUDY_WF_CLI",
+            "--standards-profile",
+            "drug",
+            "--mask-phi",
+        ]
     )
     unmasked = _invoke(
-        ["workflows", "validate-standards", "STUDY_WF_CLI", "--profile", "drug", "--no-mask-phi"]
+        [
+            "workflows",
+            "validate-standards",
+            "STUDY_WF_CLI",
+            "--standards-profile",
+            "drug",
+            "--no-mask-phi",
+        ]
     )
     assert masked.exit_code == unmasked.exit_code == 0
     assert "DM: 100.00" in masked.stdout
@@ -803,7 +817,7 @@ def test_validate_standards_cli_mask_phi_parity_and_form_name_domain_resolution(
             "workflows",
             "validate-standards",
             "STUDY_WF_CLI",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--mask-phi",
             "--format",
@@ -815,7 +829,7 @@ def test_validate_standards_cli_mask_phi_parity_and_form_name_domain_resolution(
             "workflows",
             "validate-standards",
             "STUDY_WF_CLI",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--no-mask-phi",
             "--format",

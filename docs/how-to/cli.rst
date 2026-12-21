@@ -359,9 +359,15 @@ subcommands, including SQLite per-``Form``, ``--single-table``, and
 
    imednet export csv STUDY ./ae_sdtm.csv --sdtm-domain AE --standards-profile drug \
        --min-standards-score 85 --simulation
-   imednet workflows validate-standards STUDY --profile drug --simulation
+   imednet workflows validate-standards STUDY --standards-profile drug --simulation
    imednet export parquet STUDY ./aligned_study.parquet --naming-convention snake_case
    imednet export json STUDY ./study_tree.json --hierarchical --use-labels
    IMEDNET_NEO4J_PASSWORD="$NEO4J_PASSWORD" imednet export neo4j STUDY bolt://localhost:7687 neo4j \
        --quality-gate --min-readiness-score 90 --standards-profile general
    imednet export parquet STUDY /secure/enclave/raw_study.parquet --no-mask-phi
+
+.. note::
+
+   Use ``--profile`` to select a named configuration profile from
+   ``~/.imednet/config.toml`` and ``--standards-profile`` to select a CDISC
+   standards profile.
