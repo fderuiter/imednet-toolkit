@@ -42,16 +42,16 @@ Environment Variables
      - Optional expected JWT ``iss`` claim enforced by ``OIDCAuth``.
      - None
    * - IMEDNET_CREDENTIAL_BACKEND
-     - Credential store backend for ``imednet auth`` commands and automatic credential fallback (``auto``, ``keyring``, ``vault``, or ``none``).
+     - Credential store backend for ``imednet auth`` commands and automatic credential fallback (``auto``, ``keyring``, ``vault``, or ``none``). In ``auto`` mode, explicit vault arguments (``--vault-path``, ``--vault-key``, ``--vault-passphrase``) or active vault environment variables (non-empty ``IMEDNET_VAULT_KEY`` or ``IMEDNET_VAULT_PASSPHRASE``, or ``IMEDNET_VAULT_PATH`` pointing to an existing file) select ``EncryptedFileCredentialStore`` ahead of the OS keyring and fail fast if ``imednet[crypto]`` is not installed; otherwise ``auto`` prefers the OS keyring when available and falls back to the encrypted vault when present on disk or writing. Explicit ``keyring``, ``vault``, or ``none`` overrides ``auto`` heuristics.
      - ``auto``
    * - IMEDNET_VAULT_PATH
-     - Filesystem path for ``EncryptedFileCredentialStore`` encrypted local credential vault.
+     - Filesystem path for ``EncryptedFileCredentialStore`` encrypted local credential vault. In ``auto`` mode, pointing this variable at an existing file selects the encrypted vault ahead of the OS keyring; a non-existent path without unlock material preserves keyring-first selection.
      - ``~/.config/imednet/credentials.enc``
    * - IMEDNET_VAULT_KEY
-     - Fernet encryption key used by ``EncryptedFileCredentialStore`` to encrypt and decrypt stored credentials at rest.
+     - Fernet encryption key used by ``EncryptedFileCredentialStore`` to encrypt and decrypt stored credentials at rest. When non-empty in ``auto`` mode, selects the encrypted vault ahead of the OS keyring.
      - None
    * - IMEDNET_VAULT_PASSPHRASE
-     - Passphrase used by ``EncryptedFileCredentialStore`` to derive a Fernet key via PBKDF2-HMAC-SHA256 when ``IMEDNET_VAULT_KEY`` is unset.
+     - Passphrase used by ``EncryptedFileCredentialStore`` to derive a Fernet key via PBKDF2-HMAC-SHA256 when ``IMEDNET_VAULT_KEY`` is unset. When non-empty in ``auto`` mode, selects the encrypted vault ahead of the OS keyring.
      - None
    * - IMEDNET_SIMULATION_MODE
      - Set to ``true`` / ``1`` (or pass ``--simulation``) to run offline against ``SimulationTransport``.

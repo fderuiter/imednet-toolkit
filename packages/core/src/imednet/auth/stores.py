@@ -526,6 +526,63 @@ class EncryptedFileCredentialStore:
         return f"EncryptedFileCredentialStore(path={str(self._path)!r}, credentials=<redacted>)"
 
 
+def _has_active_env_vault_intent() -> bool:
+    """Return True when vault env vars actively request or reference an existing vault."""
+    env_vault_path = os.getenv(VAULT_PATH_ENV, "").strip()
+    return (
+        bool(os.getenv(VAULT_KEY_ENV, "").strip())
+        or bool(os.getenv(VAULT_PASSPHRASE_ENV, ""))
+        or (bool(env_vault_path) and Path(env_vault_path).expanduser().is_file())
+    )
+
+
+def _resolve_auto_credential_store(
+    *,
+    vault_path: Path | str | None,
+    vault_key: str | bytes | None,
+    vault_passphrase: str | None,
+    service_name: str,
+    account: str,
+    normalized_profile: str | None,
+    for_write: bool,
+) -> CredentialStore | None:
+    """Resolve the credential store for ``auto`` mode with explicit vault intent priority."""
+    has_explicit_caller_vault_intent = (
+        vault_path is not None or vault_key is not None or vault_passphrase is not None
+    )
+    if has_explicit_caller_vault_intent or _has_active_env_vault_intent():
+        vault_store = EncryptedFileCredentialStore(
+            path=vault_path,
+            key=vault_key,
+            passphrase=vault_passphrase,
+            profile=normalized_profile,
+        )
+        if not vault_store.is_available():
+            raise ConfigurationError(
+                "Encrypted vault backend was requested via explicit vault options or environment "
+                "variables, but requires the optional crypto extra. "
+                "Install it with: pip install 'imednet[crypto]'"
+            )
+        return vault_store
+
+    if KeyringCredentialStore.is_available():
+        return KeyringCredentialStore(
+            service_name=service_name,
+            account=account,
+            profile=normalized_profile,
+        )
+
+    vault_store = EncryptedFileCredentialStore(
+        path=vault_path,
+        key=vault_key,
+        passphrase=vault_passphrase,
+        profile=normalized_profile,
+    )
+    if vault_store.is_available() and (for_write or vault_store.path.exists()):
+        return vault_store
+    return None
+
+
 def resolve_credential_store(
     backend: str | None = None,
     *,
@@ -539,8 +596,15 @@ def resolve_credential_store(
 ) -> CredentialStore | None:
     """Resolve the active persistent :class:`CredentialStore` backend.
 
-    Selects the native OS keyring when available and falls back to the encrypted
-    local vault when configured, present on disk, or requested for writing.
+    When *backend* resolves to ``auto``, explicit vault intent is evaluated before
+    OS keyring availability: passing ``vault_path``, ``vault_key``, or
+    ``vault_passphrase`` directly, setting non-empty ``IMEDNET_VAULT_KEY`` or
+    ``IMEDNET_VAULT_PASSPHRASE``, or pointing ``IMEDNET_VAULT_PATH`` to an
+    existing file on disk selects :class:`EncryptedFileCredentialStore` (failing
+    fast with :class:`ConfigurationError` if ``imednet[crypto]`` is unavailable).
+    Otherwise, ``auto`` selects the native OS keyring when available and falls
+    back to the encrypted local vault when present on disk or requested for
+    writing.
 
     Args:
         backend: Explicit backend override (``auto``, ``keyring``, ``vault``, ``none``).
@@ -551,15 +615,17 @@ def resolve_credential_store(
         service_name: Keyring service name.
         account: Keyring account name used when *profile* is ``None``.
         profile: Optional named profile to scope the credential store.
-        for_write: When True in ``auto`` mode, allow selecting the encrypted vault
-            even if the vault file does not yet exist.
+        for_write: When True in ``auto`` mode without explicit vault intent, allow
+            falling back to the encrypted vault even if the vault file does not
+            yet exist.
 
     Returns:
         A configured :class:`CredentialStore`, or ``None`` when disabled or unavailable.
 
     Raises:
         ConfigurationError: If an unknown backend name is supplied, *profile* is invalid,
-            or an explicitly requested backend is unavailable.
+            or an explicitly requested backend (including explicit vault intent in
+            ``auto`` mode) is unavailable.
     """
     normalized_profile = _normalize_store_profile(profile)
     raw_backend = backend if backend is not None else os.getenv(CREDENTIAL_BACKEND_ENV, "auto")
@@ -606,25 +672,12 @@ def resolve_credential_store(
             )
         return vault_store
 
-    # Auto mode: prefer OS keyring when available, then encrypted vault if present/configured.
-    if KeyringCredentialStore.is_available():
-        return KeyringCredentialStore(
-            service_name=service_name,
-            account=account,
-            profile=normalized_profile,
-        )
-
-    vault_store = EncryptedFileCredentialStore(
-        path=vault_path,
-        key=vault_key,
-        passphrase=vault_passphrase,
-        profile=normalized_profile,
+    return _resolve_auto_credential_store(
+        vault_path=vault_path,
+        vault_key=vault_key,
+        vault_passphrase=vault_passphrase,
+        service_name=service_name,
+        account=account,
+        normalized_profile=normalized_profile,
+        for_write=for_write,
     )
-    if vault_store.is_available() and (
-        for_write
-        or vault_store.path.exists()
-        or vault_store.has_unlock_material()
-        or vault_path is not None
-    ):
-        return vault_store
-    return None

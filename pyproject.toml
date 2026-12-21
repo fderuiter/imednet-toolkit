@@ -156,7 +156,7 @@ ignore_missing_imports = true
 "packages/core/src/imednet/models/triage.py*" = ["UP042"]
 # Legacy per-file exemptions in packages/*/src/ (ratcheted by scripts/check_ruff_baseline.py).
 "packages/core/src/imednet/auth/oidc.py" = ["C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"]
-"packages/core/src/imednet/auth/stores.py" = ["C901", "E501", "PLR0913"]
+"packages/core/src/imednet/auth/stores.py" = ["E501", "PLR0913"]
 "packages/core/src/imednet/cli/__init__.py" = ["SLF001", "C901", "E501", "PLR0912", "PLR0915"]
 "packages/core/src/imednet/cli/_redaction.py" = ["E501"]
 "packages/core/src/imednet/cli/auth/__init__.py" = ["C901", "PLR0912", "PLR0915"]
