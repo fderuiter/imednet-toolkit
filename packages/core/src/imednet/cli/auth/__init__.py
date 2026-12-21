@@ -7,6 +7,7 @@ import getpass
 import os
 import sys
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -332,41 +333,96 @@ def _cmd_login(args: argparse.Namespace) -> None:
 def _cmd_logout(args: argparse.Namespace) -> None:
     """Remove persisted credentials from the active credential store."""
     resolved_format = resolve_output_format(getattr(args, "output_format", None))
+    vault_key: str | None = getattr(args, "vault_key", None)
+    vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
+    all_profiles: bool = bool(getattr(args, "all_profiles", False))
 
-    try:
-        target_profile, _ = _resolve_target_profile(args)
-        store = _resolve_store_for_command(
-            args,
-            profile=target_profile,
-            for_write=False,
-        )
-        backend_name = _describe_store_backend(store)
-        if store is not None:
-            store.clear()
-        item: dict[str, Any] = {
-            "action": "logout",
-            "backend": backend_name,
-            "profile": target_profile,
-            "cleared": store is not None,
-        }
-        if isinstance(store, EncryptedFileCredentialStore):
-            item["vault_path"] = str(store.path)
+    with ExitStack() as secret_stack:
+        secret_stack.enter_context(cli_secret_context(vault_key, vault_passphrase))
+        try:
+            raw_profile = getattr(args, "profile", None)
+            explicit_profile = raw_profile.strip() or None if isinstance(raw_profile, str) else None
+            if all_profiles and explicit_profile is not None:
+                raise ConfigurationError("Cannot combine --all-profiles with --profile.")
 
-        if resolved_format == "json":
-            emit_json([item], "auth")
-            return
+            target_profile: str | None = None
+            if not all_profiles:
+                target_profile, _ = _resolve_target_profile(args)
 
-        if store is None:
-            write_stdout("No active persistent credential store configured; nothing to clear.")
-        else:
-            profile_suffix = f" for profile '{target_profile}'" if target_profile else ""
-            write_stdout(f"Cleared stored credentials{profile_suffix} from {backend_name} backend.")
-    except ConfigurationError as exc:
-        print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
-        sys.exit(1)
-    except Exception as exc:
-        print_error(f"Error: {redact_cli_secrets(str(exc))}")
-        sys.exit(1)
+            store = _resolve_store_for_command(
+                args,
+                profile=target_profile,
+                for_write=False,
+            )
+            backend_name = _describe_store_backend(store)
+
+            if all_profiles:
+                if isinstance(store, EncryptedFileCredentialStore):
+                    store.clear_all()
+                elif store is not None:
+                    raise ConfigurationError(
+                        "--all-profiles is only supported for the encrypted vault backend; "
+                        "pass --profile <name> to clear individual OS keyring entries."
+                    )
+            elif (
+                isinstance(store, EncryptedFileCredentialStore)
+                and store.path.exists()
+                and not store.has_unlock_material()
+            ):
+                if not supports_interactive_stdin():
+                    raise ConfigurationError(
+                        "Encrypted vault requires unlock material to clear stored credentials "
+                        "in non-interactive sessions. Pass --vault-key/--vault-passphrase, set "
+                        f"{VAULT_KEY_ENV}/{VAULT_PASSPHRASE_ENV}, or pass --all-profiles to "
+                        "delete the entire vault file."
+                    )
+                passphrase = _prompt_secret("Vault passphrase: ")
+                secret_stack.enter_context(cli_secret_context(passphrase))
+                if not passphrase:
+                    raise ConfigurationError("Vault passphrase cannot be empty.")
+                store = EncryptedFileCredentialStore(
+                    path=store.path,
+                    passphrase=passphrase,
+                    profile=target_profile,
+                )
+                store.clear()
+            elif store is not None:
+                store.clear()
+
+            scope = "all-profiles" if all_profiles else ("profile" if target_profile else "default")
+            item: dict[str, Any] = {
+                "action": "logout",
+                "backend": backend_name,
+                "profile": target_profile,
+                "all_profiles": all_profiles,
+                "scope": scope,
+                "cleared": store is not None,
+            }
+            if isinstance(store, EncryptedFileCredentialStore):
+                item["vault_path"] = str(store.path)
+
+            if resolved_format == "json":
+                emit_json([item], "auth")
+                return
+
+            if store is None:
+                write_stdout("No active persistent credential store configured; nothing to clear.")
+            elif all_profiles:
+                write_stdout(
+                    f"Cleared all stored credentials (default and all profiles) from "
+                    f"{backend_name} backend."
+                )
+            else:
+                profile_suffix = f" for profile '{target_profile}'" if target_profile else ""
+                write_stdout(
+                    f"Cleared stored credentials{profile_suffix} from {backend_name} backend."
+                )
+        except ConfigurationError as exc:
+            print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+        except Exception as exc:
+            print_error(f"Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
 
 
 def _cmd_status(args: argparse.Namespace) -> None:
@@ -589,6 +645,25 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "--vault-path",
         default=None,
         help="Override path for the encrypted local credential vault.",
+    )
+    logout_parser.add_argument(
+        "--vault-key",
+        default=None,
+        help=f"Fernet key for unlocking the local vault (or set {VAULT_KEY_ENV}).",
+    )
+    logout_parser.add_argument(
+        "--vault-passphrase",
+        default=None,
+        help=f"Passphrase for unlocking the local vault (or set {VAULT_PASSPHRASE_ENV}).",
+    )
+    logout_parser.add_argument(
+        "--all-profiles",
+        action="store_true",
+        default=False,
+        help=(
+            "Delete the entire encrypted vault file (default slot and all named profiles) "
+            "without decryption."
+        ),
     )
     add_output_format(logout_parser)
     logout_parser.set_defaults(func=_cmd_logout)
