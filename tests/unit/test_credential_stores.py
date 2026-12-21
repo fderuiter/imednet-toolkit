@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import stat
@@ -685,3 +686,51 @@ def test_load_config_strict_profile_isolation_and_no_partial_key_mixing(
         pytest.raises(ConfigurationError, match="Security key is required"),
     ):
         load_config(profile="prod")
+
+
+@pytest.mark.parametrize(
+    "probe_error",
+    [
+        ModuleNotFoundError("No module named 'cryptography'"),
+        ValueError("cryptography.__spec__ is None"),
+    ],
+)
+def test_vault_probe_handles_missing_parent_package_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe_error: Exception,
+) -> None:
+    """Dotted find_spec errors for cryptography.fernet degrade cleanly to unavailable."""
+    original_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str, package: str | None = None) -> Any:
+        if name == "cryptography.fernet":
+            raise probe_error
+        return original_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert EncryptedFileCredentialStore.is_available() is False
+    assert resolve_credential_store("auto", for_write=False) is None
+
+    with pytest.raises(ConfigurationError, match=r"imednet\[crypto\]"):
+        resolve_credential_store("vault")
+
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        load_config()
+
+    from imednet.config import dotenv_fallback_context
+
+    with dotenv_fallback_context(
+        {
+            "IMEDNET_API_KEY": "dotenv-fallback-api",  # pragma: allowlist secret
+            "IMEDNET_SECURITY_KEY": "dotenv-fallback-sec",  # pragma: allowlist secret
+        }
+    ):
+        cfg = load_config()
+    assert cfg.api_key == "dotenv-fallback-api"  # pragma: allowlist secret
+    assert cfg.security_key == "dotenv-fallback-sec"  # pragma: allowlist secret

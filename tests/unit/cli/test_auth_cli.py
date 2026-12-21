@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -903,3 +904,31 @@ auth_mode = "sim"
     assert sim_item["active_source"] == "simulation"
     assert sim_item["auth_mode"] == "simulation"
     assert sim_item["simulation_mode"] is True
+
+
+def test_auth_status_and_logout_succeed_without_cryptography(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """imednet auth status and logout exit 0 when cryptography is absent."""
+    original_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str, package: str | None = None) -> object | None:
+        if name == "cryptography.fernet":
+            raise ModuleNotFoundError("No module named 'cryptography'")
+        return original_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+
+    res_status = _run_cli(["auth", "status"])
+    assert res_status.exit_code == 0, res_status.stderr
+
+    res_status_json = _run_cli(["auth", "status", "--format", "json"])
+    assert res_status_json.exit_code == 0, res_status_json.stderr
+    status_payload = json.loads(res_status_json.stdout)
+    assert status_payload["items"][0]["active_source"] == "none"
+
+    res_logout = _run_cli(["auth", "logout"])
+    assert res_logout.exit_code == 0, res_logout.stderr
