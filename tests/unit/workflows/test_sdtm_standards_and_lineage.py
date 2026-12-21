@@ -63,7 +63,7 @@ def test_five_profiles_registered_and_empty_study_scores_zero(
                 "workflows",
                 "validate-standards",
                 "EMPTY_STUDY",
-                "--profile",
+                "--standards-profile",
                 "drug",
                 "--format",
                 "json",

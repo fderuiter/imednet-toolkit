@@ -284,16 +284,52 @@ def test_cli_named_profile_without_study_key_does_not_inherit_top_level_active_s
 
 
 def test_global_profile_and_validate_standards_profile_do_not_collide() -> None:
-    """imednet --profile uat workflows validate-standards --profile drug parses both flags."""
-    parser = cli._build_scoped_parser(
-        ["--profile", "uat", "workflows", "validate-standards", "--profile", "drug", "STUDY_001"]
-    )
-    parsed = parser.parse_args(
-        ["--profile", "uat", "workflows", "validate-standards", "--profile", "drug", "STUDY_001"]
-    )
+    """imednet --profile uat workflows validate-standards --standards-profile drug parses both flags."""
+    argv = [
+        "--profile",
+        "uat",
+        "workflows",
+        "validate-standards",
+        "--standards-profile",
+        "drug",
+        "STUDY_001",
+    ]
+    parser = cli._build_scoped_parser(argv)
+    parsed = parser.parse_args(argv)
     assert parsed.profile == "uat"
     assert parsed.standards_profile == "drug"
     assert parsed.study_key == "STUDY_001"
+
+
+def test_validate_standards_accepts_global_profile_after_subcommand() -> None:
+    """imednet workflows validate-standards --profile uat --standards-profile drug parses both flags."""
+    argv = [
+        "workflows",
+        "validate-standards",
+        "--profile",
+        "uat",
+        "--standards-profile",
+        "drug",
+        "STUDY_001",
+    ]
+    parser = cli._build_scoped_parser(argv)
+    parsed = parser.parse_args(argv)
+    assert parsed.profile == "uat"
+    assert parsed.standards_profile == "drug"
+    assert parsed.study_key == "STUDY_001"
+
+    argv_default_standards = [
+        "workflows",
+        "validate-standards",
+        "--profile",
+        "uat",
+        "STUDY_001",
+    ]
+    parser_default = cli._build_scoped_parser(argv_default_standards)
+    parsed_default = parser_default.parse_args(argv_default_standards)
+    assert parsed_default.profile == "uat"
+    assert parsed_default.standards_profile == "general"
+    assert parsed_default.study_key == "STUDY_001"
 
 
 def test_cli_dotenv_single_load_cleanup_and_stdlib_fallback(

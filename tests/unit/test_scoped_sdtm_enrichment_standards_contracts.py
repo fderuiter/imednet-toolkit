@@ -227,7 +227,7 @@ def test_validate_standards_cli_scores_unredacted_records_applies_lookups_and_ma
             "workflows",
             "validate-standards",
             "STUDY_AUDIT",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--mask-phi",
             "--format",
@@ -240,7 +240,7 @@ def test_validate_standards_cli_scores_unredacted_records_applies_lookups_and_ma
             "workflows",
             "validate-standards",
             "STUDY_AUDIT",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--no-mask-phi",
             "--format",
@@ -288,7 +288,7 @@ def test_validate_standards_cli_scores_unredacted_records_applies_lookups_and_ma
             "workflows",
             "validate-standards",
             "STUDY_AUDIT",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--mask-phi",
             "--format",
@@ -301,7 +301,7 @@ def test_validate_standards_cli_scores_unredacted_records_applies_lookups_and_ma
             "workflows",
             "validate-standards",
             "STUDY_AUDIT",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--no-mask-phi",
             "--format",
@@ -314,7 +314,7 @@ def test_validate_standards_cli_scores_unredacted_records_applies_lookups_and_ma
             "workflows",
             "validate-standards",
             "STUDY_AUDIT",
-            "--profile",
+            "--standards-profile",
             "drug",
             "--mask-phi",
         ],
@@ -366,7 +366,14 @@ def test_validate_standards_cli_scores_unredacted_records_applies_lookups_and_ma
     ]
     edge_masked_text = runner.invoke(
         root_cli.app,
-        ["workflows", "validate-standards", "STUDY_AUDIT", "--profile", "drug", "--mask-phi"],
+        [
+            "workflows",
+            "validate-standards",
+            "STUDY_AUDIT",
+            "--standards-profile",
+            "drug",
+            "--mask-phi",
+        ],
     )
     assert edge_masked_text.exit_code == 1
     assert "patient.leak@hospital.example" not in edge_masked_text.stdout

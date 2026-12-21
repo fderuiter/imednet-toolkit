@@ -1923,7 +1923,6 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
     )
     add_study_key_args(validate_std_parser)
     validate_std_parser.add_argument(
-        "--profile",
         "--standards-profile",
         dest="standards_profile",
         choices=tuple(PROFILE_REGISTRY.list_profiles()),

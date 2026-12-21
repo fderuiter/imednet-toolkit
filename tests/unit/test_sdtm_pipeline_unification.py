@@ -855,13 +855,13 @@ def test_cli_validate_standards_simulation_succeeds_for_all_five_profiles(
     profile_name: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """AC 5: validate-standards STUDY --profile <name> --simulation exits 0 for all 5 profiles."""
+    """AC 5: validate-standards STUDY --standards-profile <name> --simulation exits 0 for all 5 profiles."""
     cli_mod.app(
         [
             "workflows",
             "validate-standards",
             "STUDY",
-            "--profile",
+            "--standards-profile",
             profile_name,
             "--simulation",
             "--format",
@@ -1736,7 +1736,7 @@ def test_cli_export_ae_with_drug_profile_and_validate_standards_exit_codes(
                 "workflows",
                 "validate-standards",
                 study_key,
-                "--profile",
+                "--standards-profile",
                 profile_name,
                 "--domain",
                 "AE",
@@ -1764,7 +1764,7 @@ def test_cli_export_ae_with_drug_profile_and_validate_standards_exit_codes(
     )
     monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: unready_sdk)
     with pytest.raises(SystemExit) as exc_info:
-        cli_mod.app(["workflows", "validate-standards", study_key, "--profile", "drug"])
+        cli_mod.app(["workflows", "validate-standards", study_key, "--standards-profile", "drug"])
     assert exc_info.value.code == 1
     capsys.readouterr()
 
