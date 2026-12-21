@@ -608,8 +608,9 @@ def test_auth_cli_auto_mode_vault_path_preserves_keyring_entries(
     assert locked_item["backend"] == "vault"
     assert locked_item["store_state"] == "locked"
 
-    # Logout with --vault-path and default --backend auto deletes only the vault file
-    res_logout = _run_cli(
+    # Non-interactive logout without unlock material fails closed and preserves vault + keyring
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    res_logout_locked = _run_cli(
         [
             "auth",
             "logout",
@@ -619,7 +620,27 @@ def test_auth_cli_auto_mode_vault_path_preserves_keyring_entries(
             "json",
         ]
     )
+    assert res_logout_locked.exit_code == 1
+    assert "Configuration Error:" in res_logout_locked.stderr
+    assert "--all-profiles" in res_logout_locked.stderr
+    assert vault_path.exists()
+    assert KeyringCredentialStore(backend=fake_kr).get_credentials() == keyring_creds
+
+    # Logout with --vault-path and --vault-key in default --backend auto deletes only the vault file
+    res_logout = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--vault-path",
+            str(vault_path),
+            "--vault-key",
+            fernet_key,
+            "--format",
+            "json",
+        ]
+    )
     assert res_logout.exit_code == 0, res_logout.stderr
+    assert fernet_key not in res_logout.stdout
     logout_item = json.loads(res_logout.stdout)["items"][0]
     assert logout_item["backend"] == "vault"
     assert logout_item["cleared"] is True
@@ -932,3 +953,388 @@ def test_auth_status_and_logout_succeed_without_cryptography(
 
     res_logout = _run_cli(["auth", "logout"])
     assert res_logout.exit_code == 0, res_logout.stderr
+
+
+def test_auth_logout_interactive_passphrase_clears_single_profile_and_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interactive TTY logout prompts once for the passphrase and clears only the targeted slot."""
+    vault_path = tmp_path / "tty_logout.enc"
+    vault_pass = "tty-logout-vault-passphrase"  # pragma: allowlist secret
+    default_creds = Credentials(
+        api_key="tty-def-api",  # pragma: allowlist secret
+        security_key="tty-def-sec",  # pragma: allowlist secret
+    )
+    uat_creds = Credentials(
+        api_key="tty-uat-api",  # pragma: allowlist secret
+        security_key="tty-uat-sec",  # pragma: allowlist secret
+    )
+    prod_creds = Credentials(oidc_token="tty-prod-oidc")  # pragma: allowlist secret
+
+    EncryptedFileCredentialStore(path=vault_path, passphrase=vault_pass).set_credentials(
+        default_creds
+    )
+    EncryptedFileCredentialStore(
+        path=vault_path, passphrase=vault_pass, profile="uat"
+    ).set_credentials(uat_creds)
+    EncryptedFileCredentialStore(
+        path=vault_path, passphrase=vault_pass, profile="prod"
+    ).set_credentials(prod_creds)
+
+    prompt_calls: list[str] = []
+
+    def fake_getpass(prompt: str) -> str:
+        prompt_calls.append(prompt)
+        return vault_pass
+
+    monkeypatch.setattr("imednet.cli.auth.supports_interactive_stdin", lambda: True)
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", fake_getpass)
+
+    # Profile-scoped interactive logout clears only 'uat'
+    res_uat = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+        ]
+    )
+    assert res_uat.exit_code == 0, res_uat.stderr
+    assert len(prompt_calls) == 1
+    assert "for profile 'uat'" in res_uat.stdout
+    assert vault_pass not in res_uat.stdout
+    assert vault_pass not in res_uat.stderr
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, passphrase=vault_pass, profile="uat"
+        ).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(path=vault_path, passphrase=vault_pass).get_credentials()
+        == default_creds
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, passphrase=vault_pass, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+    # Unscoped interactive logout clears only 'default' and keeps 'prod' intact
+    prompt_calls.clear()
+    res_default = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_default.exit_code == 0, res_default.stderr
+    assert len(prompt_calls) == 1
+    assert vault_pass not in res_default.stdout
+    item = json.loads(res_default.stdout)["items"][0]
+    assert item["cleared"] is True
+    assert item["scope"] == "default"
+    assert item["all_profiles"] is False
+    assert (
+        EncryptedFileCredentialStore(path=vault_path, passphrase=vault_pass).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, passphrase=vault_pass, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+
+def test_auth_logout_non_interactive_locked_vault_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-interactive logout without unlock material fails closed and keeps all vault slots."""
+    vault_path = tmp_path / "locked_logout.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    uat_creds = Credentials(oidc_token="locked-uat-oidc")  # pragma: allowlist secret
+    prod_creds = Credentials(oidc_token="locked-prod-oidc")  # pragma: allowlist secret
+
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        uat_creds
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+
+    for extra_args in ([], ["--profile", "uat"]):
+        res = _run_cli(
+            [
+                "auth",
+                "logout",
+                *extra_args,
+                "--backend",
+                "vault",
+                "--vault-path",
+                str(vault_path),
+            ]
+        )
+        assert res.exit_code == 1
+        assert "Configuration Error:" in res.stderr
+        assert "--vault-key" in res.stderr
+        assert "--vault-passphrase" in res.stderr
+        assert "--all-profiles" in res.stderr
+
+    assert vault_path.exists()
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="uat"
+        ).get_credentials()
+        == uat_creds
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+
+def test_auth_logout_cli_unlock_flags_and_secret_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--vault-key and --vault-passphrase unlock targeted clears and redact secrets on errors."""
+    key_vault = tmp_path / "key_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    uat_creds = Credentials(oidc_token="flag-uat-oidc")  # pragma: allowlist secret
+    prod_creds = Credentials(oidc_token="flag-prod-oidc")  # pragma: allowlist secret
+
+    EncryptedFileCredentialStore(path=key_vault, key=fernet_key, profile="uat").set_credentials(
+        uat_creds
+    )
+    EncryptedFileCredentialStore(path=key_vault, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+
+    # Clear uat with --vault-key
+    res_key = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(key_vault),
+            "--vault-key",
+            fernet_key,
+        ]
+    )
+    assert res_key.exit_code == 0, res_key.stderr
+    assert fernet_key not in res_key.stdout
+    assert (
+        EncryptedFileCredentialStore(
+            path=key_vault, key=fernet_key, profile="uat"
+        ).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=key_vault, key=fernet_key, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+    # Clear uat with --vault-passphrase
+    pass_vault = tmp_path / "pass_vault.enc"
+    vault_pass = "cli-flag-vault-passphrase"  # pragma: allowlist secret
+    EncryptedFileCredentialStore(
+        path=pass_vault, passphrase=vault_pass, profile="uat"
+    ).set_credentials(uat_creds)
+    EncryptedFileCredentialStore(
+        path=pass_vault, passphrase=vault_pass, profile="prod"
+    ).set_credentials(prod_creds)
+
+    res_pass = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(pass_vault),
+            "--vault-passphrase",
+            vault_pass,
+        ]
+    )
+    assert res_pass.exit_code == 0, res_pass.stderr
+    assert vault_pass not in res_pass.stdout
+    assert (
+        EncryptedFileCredentialStore(
+            path=pass_vault, passphrase=vault_pass, profile="uat"
+        ).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=pass_vault, passphrase=vault_pass, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+    # Error redaction for --vault-key, --vault-passphrase, and prompted passphrase
+    leaked_key = "super-secret-cli-vault-key-999"  # pragma: allowlist secret
+    leaked_pass = "super-secret-cli-vault-pass-888"  # pragma: allowlist secret
+    prompted_pass = "super-secret-prompted-pass-777"  # pragma: allowlist secret
+
+    def _boom_clear(self: EncryptedFileCredentialStore) -> None:
+        raise RuntimeError(f"failed with {self._key or self._passphrase}")
+
+    monkeypatch.setattr(EncryptedFileCredentialStore, "clear", _boom_clear)
+
+    res_err_key = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(key_vault),
+            "--vault-key",
+            leaked_key,
+        ]
+    )
+    assert res_err_key.exit_code == 1
+    assert leaked_key not in res_err_key.stderr
+    assert "********" in res_err_key.stderr
+
+    res_err_pass = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(pass_vault),
+            "--vault-passphrase",
+            leaked_pass,
+        ]
+    )
+    assert res_err_pass.exit_code == 1
+    assert leaked_pass not in res_err_pass.stderr
+    assert "********" in res_err_pass.stderr
+
+    monkeypatch.setattr("imednet.cli.auth.supports_interactive_stdin", lambda: True)
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", lambda _prompt: prompted_pass)
+    res_err_prompt = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(pass_vault),
+        ]
+    )
+    assert res_err_prompt.exit_code == 1
+    assert prompted_pass not in res_err_prompt.stderr
+    assert "********" in res_err_prompt.stderr
+
+
+def test_auth_logout_all_profiles_resets_vault_and_rejects_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--all-profiles deletes the whole vault without unlock material and rejects --profile/keyring."""
+    vault_path = tmp_path / "all_profiles_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    uat_creds = Credentials(oidc_token="all-uat-oidc")  # pragma: allowlist secret
+    prod_creds = Credentials(oidc_token="all-prod-oidc")  # pragma: allowlist secret
+
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        uat_creds
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+
+    # Rejects conflicting --profile flag without touching the vault
+    res_conflict = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--all-profiles",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+        ]
+    )
+    assert res_conflict.exit_code == 1
+    assert "Cannot combine --all-profiles with --profile" in res_conflict.stderr
+    assert vault_path.exists()
+
+    # Rejects --all-profiles on OS keyring backend
+    fake_kr = _FakeKeyring()
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    monkeypatch.setattr(KeyringCredentialStore, "_resolve_backend", lambda self: fake_kr)
+    res_keyring = _run_cli(["auth", "logout", "--all-profiles", "--backend", "keyring"])
+    assert res_keyring.exit_code == 1
+    assert "encrypted vault backend" in res_keyring.stderr
+
+    # Deletes entire vault without unlock material (JSON output)
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    res_json = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--all-profiles",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_json.exit_code == 0, res_json.stderr
+    item = json.loads(res_json.stdout)["items"][0]
+    assert item["cleared"] is True
+    assert item["all_profiles"] is True
+    assert item["scope"] == "all-profiles"
+    assert item["profile"] is None
+    assert item["vault_path"] == str(vault_path)
+    assert not vault_path.exists()
+
+    # Deletes entire vault without unlock material (text output)
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+    assert vault_path.exists()
+    res_text = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--all-profiles",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+        ]
+    )
+    assert res_text.exit_code == 0, res_text.stderr
+    assert "Cleared all stored credentials" in res_text.stdout
+    assert not vault_path.exists()

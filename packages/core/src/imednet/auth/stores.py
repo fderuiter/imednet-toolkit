@@ -504,9 +504,12 @@ class EncryptedFileCredentialStore:
         """Remove this profile's credentials and delete the vault file only when empty."""
         if not self._path.exists():
             return
-        if self._profile is None and not self.has_unlock_material():
-            self._path.unlink(missing_ok=True)
-            return
+        if not self.has_unlock_material():
+            raise ConfigurationError(
+                "Encrypted credential vault requires a key or passphrase to clear "
+                f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV}, or use clear_all() "
+                "to delete the entire vault file)."
+            )
         default_creds, profiles = self._decrypt_vault_payload()
         if self._profile is None:
             default_creds = None
@@ -516,6 +519,10 @@ class EncryptedFileCredentialStore:
             self._path.unlink(missing_ok=True)
             return
         self._write_vault_payload(default_creds, profiles)
+
+    def clear_all(self) -> None:
+        """Delete the entire encrypted vault file without requiring decryption."""
+        self._path.unlink(missing_ok=True)
 
     def file_mode_octal(self) -> str | None:
         """Return POSIX permission bits (e.g. ``'0600'``) if the vault file exists."""

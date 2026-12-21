@@ -143,8 +143,14 @@ def test_encrypted_file_store_fernet_key_crud_and_permissions(tmp_path: Path) ->
     with pytest.raises(InvalidToken):
         wrong_store.get_credentials()
 
-    # Clear removes file idempotently without needing key
-    EncryptedFileCredentialStore(path=vault_path).clear()
+    # Clear without unlock material fails closed and preserves the vault file
+    with pytest.raises(ConfigurationError):
+        EncryptedFileCredentialStore(path=vault_path).clear()
+    assert vault_path.exists()
+    assert store.get_credentials() == creds
+
+    # Keyed clear removes the vault file once empty and is idempotent
+    store.clear()
     assert not vault_path.exists()
     EncryptedFileCredentialStore(path=vault_path).clear()
 
@@ -578,6 +584,55 @@ def test_encrypted_vault_v2_profile_isolation_clear_and_permissions(tmp_path: Pa
     for bad_profile in ("", "../bad", "a/b"):
         with pytest.raises(ConfigurationError):
             EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile=bad_profile)
+
+
+def test_encrypted_vault_v2_unscoped_clear_requires_unlock_and_clear_all_resets(
+    tmp_path: Path,
+) -> None:
+    """Unscoped clear() fails closed without unlock material; clear_all() resets idempotently."""
+    vault_path = tmp_path / "reset_dir" / "credentials.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    default_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    uat_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+    prod_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod")
+
+    default_creds = Credentials(
+        api_key="reset-def-api",  # pragma: allowlist secret
+        security_key="reset-def-sec",  # pragma: allowlist secret
+    )
+    uat_creds = Credentials(
+        api_key="reset-uat-api",  # pragma: allowlist secret
+        security_key="reset-uat-sec",  # pragma: allowlist secret
+    )
+    prod_creds = Credentials(oidc_token="reset-prod-oidc")  # pragma: allowlist secret
+
+    default_store.set_credentials(default_creds)
+    uat_store.set_credentials(uat_creds)
+    prod_store.set_credentials(prod_creds)
+
+    # Unscoped clear without unlock material fails closed and keeps all slots intact
+    with pytest.raises(ConfigurationError, match="clear_all"):
+        EncryptedFileCredentialStore(path=vault_path, profile=None).clear()
+    assert vault_path.exists()
+    assert default_store.get_credentials() == default_creds
+    assert uat_store.get_credentials() == uat_creds
+    assert prod_store.get_credentials() == prod_creds
+
+    # Unscoped clear with unlock material clears only default and preserves named profiles
+    default_store.clear()
+    assert vault_path.exists()
+    assert default_store.get_credentials() is None
+    assert uat_store.get_credentials() == uat_creds
+    assert prod_store.get_credentials() == prod_creds
+    if os.name == "posix":
+        assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(vault_path.parent.stat().st_mode) == 0o700
+
+    # Explicit clear_all() unlinks the whole vault without unlock material and is idempotent
+    EncryptedFileCredentialStore(path=vault_path).clear_all()
+    assert not vault_path.exists()
+    EncryptedFileCredentialStore(path=vault_path).clear_all()
 
 
 def test_encrypted_vault_v1_compatibility_non_leakage_and_migration(tmp_path: Path) -> None:
