@@ -3832,7 +3832,7 @@ def test_generate_sbom_is_deterministic_and_validates_cyclonedx_structure(tmp_pa
 def test_release_workflow_sbom_generation_attestation_and_permissions(
     release_workflow: dict,
 ) -> None:
-    """Verify release.yml generates CycloneDX SBOMs, SHA-pins actions/attest-sbom, and preserves least-privilege."""
+    """Verify release.yml generates CycloneDX SBOMs, SHA-pins actions/attest, and preserves least-privilege."""
     assert release_workflow.get("permissions") == {}
     jobs = release_workflow["jobs"]
 
@@ -3861,7 +3861,7 @@ def test_release_workflow_sbom_generation_attestation_and_permissions(
     assert 'cp "$dir"/*.whl "$dir"/*.tar.gz dist/' in consumption_stage["run"]
     assert ".cdx.json" not in consumption_stage["run"]
 
-    # Both publish jobs preserve exact permissions, SHA-pin actions/attest-sbom behind already_published gate,
+    # Both publish jobs preserve exact permissions, SHA-pin actions/attest behind already_published gate,
     # keep dist/ clean for PyPI, and upload SBOM alongside SHA256SUMS with 90-day retention
     expected_gate = "steps.pypi-check.outputs.already_published != 'true'"
     for job_id in ("publish-companions", "publish-core"):
@@ -3887,9 +3887,9 @@ def test_release_workflow_sbom_generation_attestation_and_permissions(
 
         attest_sbom_step = steps[attest_sbom_idx]
         assert attest_sbom_step.get("if") == expected_gate
-        assert attest_sbom_step["uses"].startswith("actions/attest-sbom@")
+        assert attest_sbom_step["uses"].startswith("actions/attest@")
         assert SHA_PINNED_ACTION_RE.match(attest_sbom_step["uses"]), (
-            f"{job_id}: actions/attest-sbom must be pinned to a 40-char commit SHA"
+            f"{job_id}: actions/attest must be pinned to a 40-char commit SHA"
         )
         assert attest_sbom_step["with"] == {
             "subject-path": "dist/*",
