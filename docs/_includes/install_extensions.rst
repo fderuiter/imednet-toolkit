@@ -1,5 +1,9 @@
 .. code-block:: bash
 
+   # Install optional credential storage backends for imednet auth login
+   pip install "imednet[keyring]"
+   pip install "imednet[crypto]"
+
    # Install all tabular export dependencies
    pip install "imednet[export]"
 

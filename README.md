@@ -111,10 +111,12 @@ DEMO-STUDY: 1 subjects, 3 records
 > pip install -e ./packages/core -e ./packages/plugins-workflows -e ./packages/plugins-sinks -e ./packages/providers-airflow -e ./packages/plugins-tui
 > ```
 
-Install optional core extras for CLI tooling, local analytics, or warehouse exports:
+Install optional core extras for CLI tooling, credential storage, local analytics, or warehouse exports:
 
 ```bash
 pip install "imednet[cli]"
+pip install "imednet[keyring]"
+pip install "imednet[crypto]"
 pip install "imednet[duckdb]"
 pip install "imednet[export]"
 pip install "imednet[mongodb]"
@@ -227,9 +229,10 @@ imednet --no-interactive records list
 imednet tui --profile demo
 ```
 
-For live environments, store credentials securely in the OS keyring or encrypted local vault with `imednet auth`:
+For live environments, install an optional credential backend (`pip install "imednet[keyring]"` for the OS keyring or `pip install "imednet[crypto]"` for an encrypted local vault) before storing credentials with `imednet auth`:
 
 ```bash
+pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
 imednet auth login
 imednet auth status
 ```

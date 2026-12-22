@@ -242,6 +242,18 @@ def _cmd_login(args: argparse.Namespace) -> None:
     with cli_secret_context(api_key, security_key, oidc_token, vault_key, vault_passphrase):
         try:
             target_profile, _ = _resolve_target_profile(args)
+            store = _resolve_store_for_command(
+                args,
+                profile=target_profile,
+                for_write=True,
+            )
+            if store is None:
+                raise ConfigurationError(
+                    "No persistent credential backend is available. Install "
+                    "'imednet[keyring]' for OS keyring support or 'imednet[crypto]' "
+                    "for encrypted vault fallback."
+                )
+
             if auth_mode is None:
                 auth_mode = "oidc" if oidc_token is not None else "api-key"
 
@@ -261,18 +273,6 @@ def _cmd_login(args: argparse.Namespace) -> None:
                 creds = Credentials(api_key=api_key, security_key=security_key)
 
             with cli_secret_context(creds.api_key, creds.security_key, creds.oidc_token):
-                store = _resolve_store_for_command(
-                    args,
-                    profile=target_profile,
-                    for_write=True,
-                )
-                if store is None:
-                    raise ConfigurationError(
-                        "No persistent credential backend is available. Install "
-                        "'imednet[keyring]' for OS keyring support or 'imednet[crypto]' "
-                        "for encrypted vault fallback."
-                    )
-
                 if (
                     isinstance(store, EncryptedFileCredentialStore)
                     and not store.has_unlock_material()

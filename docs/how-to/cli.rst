@@ -18,8 +18,9 @@ Profiles, authentication, and active studies
 --------------------------------------------
 
 Manage named environment profiles in ``~/.imednet/config.toml``, store persistent
-credentials in your OS keyring or encrypted local vault, and persist your active
-``Study`` key once so subsequent CLI and TUI commands inherit the same context:
+credentials in your OS keyring (``pip install "imednet[keyring]"``) or encrypted local
+vault (``pip install "imednet[crypto]"``), and persist your active ``Study`` key once
+so subsequent CLI and TUI commands inherit the same context:
 
 .. code-block:: bash
 
@@ -28,7 +29,8 @@ credentials in your OS keyring or encrypted local vault, and persist your active
    imednet profile list
    imednet profile show demo
 
-   # Persist live credentials (OS keyring or encrypted vault) and check status
+   # Install a credential backend, then persist live credentials and check status
+   pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
    imednet auth login
    imednet auth status
 

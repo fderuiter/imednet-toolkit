@@ -2948,7 +2948,16 @@ def test_pypi_parity_workflows_and_script_contract(
     assert "ImednetSDK(simulation_mode=True)" in snippet.code
     assert snippet.expected_output == "DEMO-STUDY: 1 subjects, 3 records"
     documented_extras = vpp.extract_documented_core_extras(ROOT / "README.md")
-    assert documented_extras == ["cli", "duckdb", "export", "mongodb", "neo4j", "snowflake"]
+    assert documented_extras == [
+        "cli",
+        "crypto",
+        "duckdb",
+        "export",
+        "keyring",
+        "mongodb",
+        "neo4j",
+        "snowflake",
+    ]
 
     # Manifest distribution loading
     distributions = vpp.load_expected_distributions(MANIFEST_PATH, RELEASE_PLEASE_CONFIG_PATH)

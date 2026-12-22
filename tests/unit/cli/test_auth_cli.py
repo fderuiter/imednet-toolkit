@@ -1338,3 +1338,67 @@ def test_auth_logout_all_profiles_resets_vault_and_rejects_conflicts(
     assert res_text.exit_code == 0, res_text.stderr
     assert "Cleared all stored credentials" in res_text.stdout
     assert not vault_path.exists()
+
+
+@pytest.mark.parametrize("auth_mode", ["api-key", "oidc"])
+def test_auth_login_fails_before_prompting_when_no_backend_available(
+    auth_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """imednet auth login fails fast before prompting when no persistent backend is installed."""
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+    monkeypatch.setattr(
+        EncryptedFileCredentialStore, "is_available", classmethod(lambda cls: False)
+    )
+    monkeypatch.setattr("imednet.cli.auth.supports_interactive_stdin", lambda: True)
+
+    prompt_mock = MagicMock(side_effect=AssertionError("_prompt_secret should not be called"))
+    getpass_mock = MagicMock(side_effect=AssertionError("getpass.getpass should not be called"))
+    monkeypatch.setattr("imednet.cli.auth._prompt_secret", prompt_mock)
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", getpass_mock)
+
+    res = _run_cli(["auth", "login", "--auth-mode", auth_mode])
+    assert res.exit_code == 1
+    assert "Configuration Error:" in res.stderr
+    assert "No persistent credential backend is available" in res.stderr
+    assert "imednet[keyring]" in res.stderr
+    assert "imednet[crypto]" in res.stderr
+    prompt_mock.assert_not_called()
+    getpass_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_extra"),
+    [
+        ("keyring", "imednet[keyring]"),
+        ("vault", "imednet[crypto]"),
+    ],
+)
+@pytest.mark.parametrize("auth_mode", ["api-key", "oidc"])
+def test_auth_login_explicit_unavailable_backend_fails_before_prompting(
+    backend: str,
+    expected_extra: str,
+    auth_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit --backend keyring or --backend vault fails before prompting when unavailable."""
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+    monkeypatch.setattr(
+        EncryptedFileCredentialStore, "is_available", classmethod(lambda cls: False)
+    )
+    monkeypatch.setattr("imednet.cli.auth.supports_interactive_stdin", lambda: True)
+
+    prompt_mock = MagicMock(side_effect=AssertionError("_prompt_secret should not be called"))
+    getpass_mock = MagicMock(side_effect=AssertionError("getpass.getpass should not be called"))
+    monkeypatch.setattr("imednet.cli.auth._prompt_secret", prompt_mock)
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", getpass_mock)
+
+    res = _run_cli(["auth", "login", "--backend", backend, "--auth-mode", auth_mode])
+    assert res.exit_code == 1
+    assert "Configuration Error:" in res.stderr
+    assert expected_extra in res.stderr
+    prompt_mock.assert_not_called()
+    getpass_mock.assert_not_called()
