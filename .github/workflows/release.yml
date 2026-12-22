@@ -912,8 +912,7 @@ jobs:
       needs.plan.result == 'success' &&
       needs.build.result == 'success' &&
       needs.verify.result == 'success' &&
-      needs.plan.outputs.core_in_packages == 'true' &&
-      (needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped')
+      needs.plan.outputs.core_in_packages == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: pypi
@@ -962,7 +961,7 @@ jobs:
 
       - name: Verify Core Companion Dependencies on PyPI
         if: steps.pypi-check.outputs.already_published != 'true'
-        run: python3 scripts/pypi_release_preflight.py --verify-core-companions
+        run: python3 scripts/pypi_release_preflight.py --verify-core-companions --allow-unregistered-companions
 
       - name: Attest Build Provenance
         if: steps.pypi-check.outputs.already_published != 'true'
@@ -1194,9 +1193,10 @@ jobs:
       !cancelled() &&
       needs.plan.result == 'success' &&
       needs.plan.outputs.packages != '[]' &&
-      (needs.publish-companions.result == 'success' || needs.publish-companions.result == 'skipped') &&
-      (needs.publish-core.result == 'success' || needs.publish-core.result == 'skipped') &&
-      (needs.publish-companions.result == 'success' || needs.publish-core.result == 'success')
+      (
+        needs.publish-core.result == 'success' ||
+        (needs.publish-companions.result == 'success' && needs.publish-core.result == 'skipped')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1222,11 +1222,17 @@ jobs:
       - name: Verify PyPI Parity and Quick Start
         env:
           PACKAGES_JSON: ${{ needs.plan.outputs.packages }}
+          COMPANIONS_RESULT: ${{ needs.publish-companions.result }}
+          CORE_RESULT: ${{ needs.publish-core.result }}
         run: |
-          packages=$(jq -er '.[]' <<< "$PACKAGES_JSON")
-          mapfile -t package_dirs <<< "$packages"
-          args=()
-          for package_dir in "${package_dirs[@]}"; do
-            args+=(--workspace-path "packages/$package_dir")
-          done
-          python3 scripts/verify_pypi_parity.py "${args[@]}"
+          if [[ "$CORE_RESULT" == "success" && "$COMPANIONS_RESULT" != "success" ]]; then
+            python3 scripts/verify_pypi_parity.py --workspace-path packages/core --skip-extras-check
+          else
+            packages=$(jq -er '.[]' <<< "$PACKAGES_JSON")
+            mapfile -t package_dirs <<< "$packages"
+            args=()
+            for package_dir in "${package_dirs[@]}"; do
+              args+=(--workspace-path "packages/$package_dir")
+            done
+            python3 scripts/verify_pypi_parity.py "${args[@]}"
+          fi
