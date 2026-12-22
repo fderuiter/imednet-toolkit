@@ -1402,3 +1402,415 @@ def test_auth_login_explicit_unavailable_backend_fails_before_prompting(
     assert expected_extra in res.stderr
     prompt_mock.assert_not_called()
     getpass_mock.assert_not_called()
+
+
+def test_auth_login_non_interactive_env_var_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-interactive auth login reads IMEDNET_API_KEY, IMEDNET_SECURITY_KEY, and IMEDNET_OIDC_TOKEN."""
+    vault_path = tmp_path / "env_login.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    monkeypatch.setenv("IMEDNET_API_KEY", "env-login-api-secret")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "env-login-sec-secret")
+
+    res_api = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--format",
+            "json",
+        ]
+    )
+    assert res_api.exit_code == 0, res_api.stderr
+    assert res_api.stderr == ""
+    assert "env-login-api-secret" not in res_api.stdout
+    assert "env-login-sec-secret" not in res_api.stdout
+    api_item = json.loads(res_api.stdout)["items"][0]
+    assert api_item["auth_mode"] == "api-key"
+    assert api_item["stored"] is True
+    assert EncryptedFileCredentialStore(path=vault_path, key=fernet_key).get_credentials() == (
+        Credentials(
+            api_key="env-login-api-secret",  # pragma: allowlist secret
+            security_key="env-login-sec-secret",  # pragma: allowlist secret
+        )
+    )
+
+    # Explicit --auth-mode oidc reads IMEDNET_OIDC_TOKEN even when API key env vars are set
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "env-login-oidc-secret")
+    res_oidc_explicit = _run_cli(
+        [
+            "auth",
+            "login",
+            "--auth-mode",
+            "oidc",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--profile",
+            "oidc-explicit",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_oidc_explicit.exit_code == 0, res_oidc_explicit.stderr
+    assert res_oidc_explicit.stderr == ""
+    assert "env-login-oidc-secret" not in res_oidc_explicit.stdout
+    assert json.loads(res_oidc_explicit.stdout)["items"][0]["auth_mode"] == "oidc"
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="oidc-explicit"
+    ).get_credentials() == Credentials(
+        oidc_token="env-login-oidc-secret"  # pragma: allowlist secret
+    )
+
+    # Inferred OIDC mode when only IMEDNET_OIDC_TOKEN is set
+    monkeypatch.delenv("IMEDNET_API_KEY")
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY")
+    res_oidc_inferred = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--profile",
+            "oidc-inferred",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_oidc_inferred.exit_code == 0, res_oidc_inferred.stderr
+    assert res_oidc_inferred.stderr == ""
+    assert json.loads(res_oidc_inferred.stdout)["items"][0]["auth_mode"] == "oidc"
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="oidc-inferred"
+    ).get_credentials() == Credentials(
+        oidc_token="env-login-oidc-secret"  # pragma: allowlist secret
+    )
+
+
+def test_auth_login_stdin_flags_and_vault_unlock_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth login supports --*-stdin for API, security, OIDC, vault key, and vault passphrase."""
+    vault_path = tmp_path / "stdin_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    # 1. --oidc-token-stdin infers oidc mode with no deprecation warning
+    monkeypatch.setattr("sys.stdin", io.StringIO("stdin-oidc-token-value\n"))
+    res_oidc = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--profile",
+            "oidc-stdin",
+            "--oidc-token-stdin",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_oidc.exit_code == 0, res_oidc.stderr
+    assert res_oidc.stderr == ""
+    assert "stdin-oidc-token-value" not in res_oidc.stdout
+    assert json.loads(res_oidc.stdout)["items"][0]["auth_mode"] == "oidc"
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="oidc-stdin"
+    ).get_credentials() == Credentials(
+        oidc_token="stdin-oidc-token-value"  # pragma: allowlist secret
+    )
+
+    # 2. --api-key-stdin combined with IMEDNET_SECURITY_KEY
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "env-sec-for-stdin")
+    monkeypatch.setattr("sys.stdin", io.StringIO("stdin-api-key-value\r\n"))
+    res_api = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--profile",
+            "api-stdin",
+            "--api-key-stdin",
+        ]
+    )
+    assert res_api.exit_code == 0, res_api.stderr
+    assert res_api.stderr == ""
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="api-stdin"
+    ).get_credentials() == Credentials(
+        api_key="stdin-api-key-value",  # pragma: allowlist secret
+        security_key="env-sec-for-stdin",  # pragma: allowlist secret
+    )
+
+    # 3. --security-key-stdin combined with IMEDNET_API_KEY
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY")
+    monkeypatch.setenv("IMEDNET_API_KEY", "env-api-for-stdin")
+    monkeypatch.setattr("sys.stdin", io.StringIO("stdin-sec-key-value\n"))
+    res_sec = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--profile",
+            "sec-stdin",
+            "--security-key-stdin",
+        ]
+    )
+    assert res_sec.exit_code == 0, res_sec.stderr
+    assert res_sec.stderr == ""
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="sec-stdin"
+    ).get_credentials() == Credentials(
+        api_key="env-api-for-stdin",  # pragma: allowlist secret
+        security_key="stdin-sec-key-value",  # pragma: allowlist secret
+    )
+
+    # 4. --vault-key-stdin resolved before store selection (auto backend selects vault)
+    key_vault = tmp_path / "vault_key_stdin.enc"
+    monkeypatch.delenv("IMEDNET_VAULT_KEY")
+    monkeypatch.setenv("IMEDNET_API_KEY", "vk-stdin-api")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "vk-stdin-sec")
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{fernet_key}\n"))
+    res_vk = _run_cli(
+        [
+            "auth",
+            "login",
+            "--vault-path",
+            str(key_vault),
+            "--vault-key-stdin",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_vk.exit_code == 0, res_vk.stderr
+    assert res_vk.stderr == ""
+    assert fernet_key not in res_vk.stdout
+    assert json.loads(res_vk.stdout)["items"][0]["backend"] == "vault"
+    assert EncryptedFileCredentialStore(path=key_vault, key=fernet_key).get_credentials() == (
+        Credentials(
+            api_key="vk-stdin-api",  # pragma: allowlist secret
+            security_key="vk-stdin-sec",  # pragma: allowlist secret
+        )
+    )
+
+    # 5. --vault-passphrase-stdin resolved before store selection
+    pass_vault = tmp_path / "vault_pass_stdin.enc"
+    vault_pass = "stdin-vault-passphrase-123"  # pragma: allowlist secret
+    monkeypatch.delenv("IMEDNET_API_KEY")
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY")
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "vp-stdin-oidc")
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{vault_pass}\n"))
+    res_vp = _run_cli(
+        [
+            "auth",
+            "login",
+            "--vault-path",
+            str(pass_vault),
+            "--vault-passphrase-stdin",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_vp.exit_code == 0, res_vp.stderr
+    assert res_vp.stderr == ""
+    assert vault_pass not in res_vp.stdout
+    assert json.loads(res_vp.stdout)["items"][0]["backend"] == "vault"
+    assert EncryptedFileCredentialStore(
+        path=pass_vault, passphrase=vault_pass
+    ).get_credentials() == Credentials(oidc_token="vp-stdin-oidc")  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize(
+    ("flag_name", "stdin_flag"),
+    [
+        ("--api-key", "--api-key-stdin"),
+        ("--security-key", "--security-key-stdin"),
+        ("--oidc-token", "--oidc-token-stdin"),
+        ("--vault-key", "--vault-key-stdin"),
+        ("--vault-passphrase", "--vault-passphrase-stdin"),
+    ],
+)
+def test_auth_login_rejects_conflicting_flag_and_stdin(
+    flag_name: str,
+    stdin_flag: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """auth login rejects combining any plaintext secret flag with its --*-stdin counterpart."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("stdin-value\n"))
+    res = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(tmp_path / "conflict.enc"),
+            flag_name,
+            "flag-secret-value",
+            stdin_flag,
+        ]
+    )
+    assert res.exit_code == 1
+    assert "Configuration Error:" in res.stderr
+    assert f"Cannot combine {flag_name} with {stdin_flag}" in res.stderr
+    assert "flag-secret-value" not in res.stderr
+
+
+def test_auth_login_rejects_multiple_stdin_flags_and_empty_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth login rejects multiple --*-stdin flags and empty stdin payloads."""
+    vault_path = tmp_path / "stdin_errors.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    res_multi = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--api-key-stdin",
+            "--security-key-stdin",
+        ]
+    )
+    assert res_multi.exit_code == 1
+    assert "Configuration Error:" in res_multi.stderr
+    assert "Cannot combine multiple stdin secret flags" in res_multi.stderr
+
+    res_multi_vault = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--vault-key-stdin",
+            "--oidc-token-stdin",
+        ]
+    )
+    assert res_multi_vault.exit_code == 1
+    assert "Cannot combine multiple stdin secret flags" in res_multi_vault.stderr
+
+    for stdin_flag, stdin_payload in (
+        ("--oidc-token-stdin", ""),
+        ("--api-key-stdin", "   \n"),
+        ("--vault-key-stdin", "\r\n"),
+        ("--vault-passphrase-stdin", ""),
+    ):
+        monkeypatch.setattr("sys.stdin", io.StringIO(stdin_payload))
+        res_empty = _run_cli(
+            [
+                "auth",
+                "login",
+                "--backend",
+                "vault",
+                "--vault-path",
+                str(vault_path),
+                stdin_flag,
+            ]
+        )
+        assert res_empty.exit_code == 1
+        assert "Configuration Error:" in res_empty.stderr
+        assert stdin_flag in res_empty.stderr
+
+
+def test_auth_login_plaintext_warnings_and_stdin_secret_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plaintext secret flags emit stderr deprecation warnings; stdin secrets are redacted on errors."""
+    vault_path = tmp_path / "warn_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    res_warn = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            f"--vault-key={fernet_key}",
+            "--api-key",
+            "warn-api-secret",
+            "--security-key",
+            "warn-sec-secret",
+            "--format",
+            "json",
+        ]
+    )
+    assert res_warn.exit_code == 0, res_warn.stderr
+    assert "Warning:" in res_warn.stderr
+    assert "--vault-key" in res_warn.stderr
+    assert "--api-key" in res_warn.stderr
+    assert "--security-key" in res_warn.stderr
+    assert "warn-api-secret" not in res_warn.stderr
+    assert "warn-sec-secret" not in res_warn.stderr
+    assert fernet_key not in res_warn.stderr
+    assert json.loads(res_warn.stdout)["items"][0]["stored"] is True
+
+    # Stdin secrets are registered in cli_secret_context and redacted if store write fails
+    leaked_stdin_oidc = "super-secret-stdin-oidc-999"  # pragma: allowlist secret
+    leaked_stdin_vault_pass = "super-secret-stdin-vpass-888"  # pragma: allowlist secret
+
+    def _boom_set(self: EncryptedFileCredentialStore, creds: Credentials) -> None:
+        raise RuntimeError(f"write failed for {creds.oidc_token} / {self._passphrase}")
+
+    monkeypatch.setattr(EncryptedFileCredentialStore, "set_credentials", _boom_set)
+
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{leaked_stdin_oidc}\n"))
+    res_err_oidc = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--oidc-token-stdin",
+        ]
+    )
+    assert res_err_oidc.exit_code == 1
+    assert leaked_stdin_oidc not in res_err_oidc.stderr
+    assert "********" in res_err_oidc.stderr
+
+    monkeypatch.delenv("IMEDNET_VAULT_KEY")
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "env-oidc-token")
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{leaked_stdin_vault_pass}\n"))
+    res_err_vpass = _run_cli(
+        [
+            "auth",
+            "login",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--vault-passphrase-stdin",
+        ]
+    )
+    assert res_err_vpass.exit_code == 1
+    assert leaked_stdin_vault_pass not in res_err_vpass.stderr
+    assert "********" in res_err_vpass.stderr

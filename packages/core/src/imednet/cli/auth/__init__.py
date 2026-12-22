@@ -6,8 +6,9 @@ import argparse
 import getpass
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,73 @@ from ..utils.output import emit_json, print_error, write_stdout
 from ..utils.terminal import SIMULATION_MODE_ENV, supports_interactive_stdin
 
 
+@dataclass(frozen=True)
+class _SecretInputSpec:
+    """Metadata describing one CLI secret flag, stdin option, env var, and prompt."""
+
+    flag_attr: str
+    flag_name: str
+    stdin_attr: str
+    stdin_flag: str
+    label: str
+    env_var: str | None = None
+    hint_env_var: str | None = None
+    prompt: str | None = None
+
+
+_API_KEY_SPEC = _SecretInputSpec(
+    flag_attr="api_key",
+    flag_name="--api-key",
+    stdin_attr="api_key_stdin",
+    stdin_flag="--api-key-stdin",
+    label="API key",
+    env_var="IMEDNET_API_KEY",
+    prompt="iMednet API Key: ",
+)
+_SECURITY_KEY_SPEC = _SecretInputSpec(
+    flag_attr="security_key",
+    flag_name="--security-key",
+    stdin_attr="security_key_stdin",
+    stdin_flag="--security-key-stdin",
+    label="security key",
+    env_var="IMEDNET_SECURITY_KEY",
+    prompt="iMednet Security Key: ",
+)
+_OIDC_TOKEN_SPEC = _SecretInputSpec(
+    flag_attr="oidc_token",
+    flag_name="--oidc-token",
+    stdin_attr="oidc_token_stdin",
+    stdin_flag="--oidc-token-stdin",
+    label="OIDC token",
+    env_var="IMEDNET_OIDC_TOKEN",
+    prompt="OIDC Bearer Token: ",
+)
+_VAULT_KEY_SPEC = _SecretInputSpec(
+    flag_attr="vault_key",
+    flag_name="--vault-key",
+    stdin_attr="vault_key_stdin",
+    stdin_flag="--vault-key-stdin",
+    label="vault key",
+    hint_env_var=VAULT_KEY_ENV,
+)
+_VAULT_PASSPHRASE_SPEC = _SecretInputSpec(
+    flag_attr="vault_passphrase",
+    flag_name="--vault-passphrase",
+    stdin_attr="vault_passphrase_stdin",
+    stdin_flag="--vault-passphrase-stdin",
+    label="vault passphrase",
+    hint_env_var=VAULT_PASSPHRASE_ENV,
+)
+
+_LOGIN_SECRET_FLAG_SPECS: tuple[_SecretInputSpec, ...] = (
+    _API_KEY_SPEC,
+    _SECURITY_KEY_SPEC,
+    _OIDC_TOKEN_SPEC,
+    _VAULT_KEY_SPEC,
+    _VAULT_PASSPHRASE_SPEC,
+)
+
+
 def _prompt_secret(prompt: str) -> str:
     """Prompt for a masked secret value on an interactive TTY."""
     if not supports_interactive_stdin():
@@ -45,6 +113,73 @@ def _prompt_secret(prompt: str) -> str:
             "environment variables in non-interactive sessions."
         )
     return getpass.getpass(prompt).strip()
+
+
+def _validate_secret_stdin_args(
+    args: argparse.Namespace,
+    specs: Sequence[_SecretInputSpec],
+) -> None:
+    """Reject conflicting flag/stdin pairs and multiple ``--*-stdin`` flags."""
+    enabled_stdin_flags: list[str] = []
+    for spec in specs:
+        use_stdin = bool(getattr(args, spec.stdin_attr, False))
+        raw_flag = getattr(args, spec.flag_attr, None)
+        if use_stdin and raw_flag is not None:
+            raise ConfigurationError(f"Cannot combine {spec.flag_name} with {spec.stdin_flag}.")
+        if use_stdin:
+            enabled_stdin_flags.append(spec.stdin_flag)
+
+    if len(enabled_stdin_flags) > 1:
+        flags_list = ", ".join(enabled_stdin_flags)
+        raise ConfigurationError(
+            f"Cannot combine multiple stdin secret flags ({flags_list}); "
+            "standard input provides only one stream."
+        )
+
+
+def _resolve_cli_secret(
+    args: argparse.Namespace,
+    spec: _SecretInputSpec,
+) -> str | None:
+    """Resolve one CLI secret from a flag, ``--*-stdin``, env var, or TTY prompt."""
+    raw_flag: str | None = getattr(args, spec.flag_attr, None)
+    use_stdin = bool(getattr(args, spec.stdin_attr, False))
+    if use_stdin and raw_flag is not None:
+        raise ConfigurationError(f"Cannot combine {spec.flag_name} with {spec.stdin_flag}.")
+
+    effective_hint_env = spec.hint_env_var if spec.hint_env_var is not None else spec.env_var
+    if raw_flag is not None:
+        alternatives = (
+            f"{spec.stdin_flag} or {effective_hint_env}" if effective_hint_env else spec.stdin_flag
+        )
+        print_error(
+            f"Warning: Passing {spec.label} via {spec.flag_name} is deprecated and exposes "
+            f"secrets in process listings; use {alternatives} instead."
+        )
+        return raw_flag
+
+    if use_stdin:
+        stdin_value = sys.stdin.read().rstrip("\r\n")
+        if not stdin_value.strip():
+            hint = (
+                f"Pipe the {spec.label} or set {effective_hint_env}."
+                if effective_hint_env
+                else f"Pipe the {spec.label} on stdin."
+            )
+            raise ConfigurationError(
+                f"No {spec.label} provided on stdin for {spec.stdin_flag}. {hint}"
+            )
+        return stdin_value
+
+    if spec.env_var is not None:
+        env_value = os.environ.get(spec.env_var, "").strip()
+        if env_value:
+            return env_value
+
+    if spec.prompt is not None:
+        return _prompt_secret(spec.prompt)
+
+    return None
 
 
 def _resolve_target_profile(
@@ -198,13 +333,19 @@ def _resolve_store_for_command(
     *,
     profile: str | None = None,
     for_write: bool = False,
+    vault_key: str | None = None,
+    vault_passphrase: str | None = None,
 ) -> CredentialStore | None:
     """Resolve a persistent credential store from CLI flags and environment."""
     return resolve_credential_store(
         backend=getattr(args, "backend", None),
         vault_path=getattr(args, "vault_path", None),
-        vault_key=getattr(args, "vault_key", None),
-        vault_passphrase=getattr(args, "vault_passphrase", None),
+        vault_key=vault_key if vault_key is not None else getattr(args, "vault_key", None),
+        vault_passphrase=(
+            vault_passphrase
+            if vault_passphrase is not None
+            else getattr(args, "vault_passphrase", None)
+        ),
         profile=profile,
         for_write=for_write,
     )
@@ -229,23 +370,62 @@ def _describe_store_backend(store: CredentialStore | None) -> str:
     return "none"
 
 
+def _infer_login_auth_mode(args: argparse.Namespace) -> str:
+    """Infer login auth mode from explicit flag, credential flags, or environment."""
+    auth_mode: str | None = getattr(args, "auth_mode", None)
+    if auth_mode is not None:
+        return auth_mode
+    if getattr(args, "oidc_token", None) is not None or bool(
+        getattr(args, "oidc_token_stdin", False)
+    ):
+        return "oidc"
+    if (
+        getattr(args, "api_key", None) is not None
+        or getattr(args, "security_key", None) is not None
+        or bool(getattr(args, "api_key_stdin", False))
+        or bool(getattr(args, "security_key_stdin", False))
+    ):
+        return "api-key"
+    if _is_env_configured("IMEDNET_OIDC_TOKEN") and not (
+        _is_env_configured("IMEDNET_API_KEY") or _is_env_configured("IMEDNET_SECURITY_KEY")
+    ):
+        return "oidc"
+    return "api-key"
+
+
 def _cmd_login(args: argparse.Namespace) -> None:
     """Persist API key/security key or OIDC token into the active credential store."""
     resolved_format = resolve_output_format(getattr(args, "output_format", None))
-    auth_mode: str | None = getattr(args, "auth_mode", None)
-    api_key: str | None = getattr(args, "api_key", None)
-    security_key: str | None = getattr(args, "security_key", None)
-    oidc_token: str | None = getattr(args, "oidc_token", None)
-    vault_key: str | None = getattr(args, "vault_key", None)
-    vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
+    raw_api_key: str | None = getattr(args, "api_key", None)
+    raw_security_key: str | None = getattr(args, "security_key", None)
+    raw_oidc_token: str | None = getattr(args, "oidc_token", None)
+    raw_vault_key: str | None = getattr(args, "vault_key", None)
+    raw_vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
 
-    with cli_secret_context(api_key, security_key, oidc_token, vault_key, vault_passphrase):
+    with ExitStack() as secret_stack:
+        secret_stack.enter_context(
+            cli_secret_context(
+                raw_api_key,
+                raw_security_key,
+                raw_oidc_token,
+                raw_vault_key,
+                raw_vault_passphrase,
+            )
+        )
         try:
+            _validate_secret_stdin_args(args, _LOGIN_SECRET_FLAG_SPECS)
+
+            vault_key = _resolve_cli_secret(args, _VAULT_KEY_SPEC)
+            vault_passphrase = _resolve_cli_secret(args, _VAULT_PASSPHRASE_SPEC)
+            secret_stack.enter_context(cli_secret_context(vault_key, vault_passphrase))
+
             target_profile, _ = _resolve_target_profile(args)
             store = _resolve_store_for_command(
                 args,
                 profile=target_profile,
                 for_write=True,
+                vault_key=vault_key,
+                vault_passphrase=vault_passphrase,
             )
             if store is None:
                 raise ConfigurationError(
@@ -254,74 +434,68 @@ def _cmd_login(args: argparse.Namespace) -> None:
                     "for encrypted vault fallback."
                 )
 
-            if auth_mode is None:
-                auth_mode = "oidc" if oidc_token is not None else "api-key"
-
+            auth_mode = _infer_login_auth_mode(args)
             if auth_mode == "oidc":
-                if not oidc_token:
-                    oidc_token = _prompt_secret("OIDC Bearer Token: ")
+                oidc_token = _resolve_cli_secret(args, _OIDC_TOKEN_SPEC)
                 if not oidc_token:
                     raise ConfigurationError("OIDC token cannot be empty.")
                 creds = Credentials(oidc_token=oidc_token)
             else:
-                if not api_key:
-                    api_key = _prompt_secret("iMednet API Key: ")
-                if not security_key:
-                    security_key = _prompt_secret("iMednet Security Key: ")
+                api_key = _resolve_cli_secret(args, _API_KEY_SPEC)
+                security_key = _resolve_cli_secret(args, _SECURITY_KEY_SPEC)
                 if not api_key or not security_key:
                     raise ConfigurationError("Both API key and security key are required.")
                 creds = Credentials(api_key=api_key, security_key=security_key)
 
-            with cli_secret_context(creds.api_key, creds.security_key, creds.oidc_token):
-                if (
-                    isinstance(store, EncryptedFileCredentialStore)
-                    and not store.has_unlock_material()
-                ):
-                    if not supports_interactive_stdin():
-                        raise ConfigurationError(
-                            "Encrypted vault requires a key or passphrase in non-interactive "
-                            f"sessions. Set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV}."
-                        )
-                    passphrase = _prompt_secret("Vault passphrase: ")
-                    confirm = _prompt_secret("Confirm vault passphrase: ")
-                    if not passphrase:
-                        raise ConfigurationError("Vault passphrase cannot be empty.")
-                    if passphrase != confirm:
-                        raise ConfigurationError("Vault passphrases do not match.")
-                    with cli_secret_context(passphrase):
-                        store = EncryptedFileCredentialStore(
-                            path=store.path,
-                            passphrase=passphrase,
-                            profile=target_profile,
-                        )
-                        store.set_credentials(creds)
-                else:
-                    store.set_credentials(creds)
-
-                backend_name = _describe_store_backend(store)
-                item: dict[str, Any] = {
-                    "action": "login",
-                    "backend": backend_name,
-                    "auth_mode": auth_mode,
-                    "profile": target_profile,
-                    "stored": True,
-                }
-                if isinstance(store, EncryptedFileCredentialStore):
-                    item["vault_path"] = str(store.path)
-                    item["permissions"] = store.file_mode_octal()
-
-                if resolved_format == "json":
-                    emit_json([item], "auth")
-                    return
-
-                profile_suffix = f" for profile '{target_profile}'" if target_profile else ""
-                if isinstance(store, EncryptedFileCredentialStore):
-                    write_stdout(
-                        f"Credentials saved{profile_suffix} to encrypted vault "
-                        f"({store.path}, mode {item['permissions']})."
+            secret_stack.enter_context(
+                cli_secret_context(creds.api_key, creds.security_key, creds.oidc_token)
+            )
+            if isinstance(store, EncryptedFileCredentialStore) and not store.has_unlock_material():
+                if not supports_interactive_stdin():
+                    raise ConfigurationError(
+                        "Encrypted vault requires a key or passphrase in non-interactive "
+                        f"sessions. Set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV}."
                     )
-                else:
-                    write_stdout(f"Credentials saved{profile_suffix} to {backend_name} backend.")
+                passphrase = _prompt_secret("Vault passphrase: ")
+                confirm = _prompt_secret("Confirm vault passphrase: ")
+                secret_stack.enter_context(cli_secret_context(passphrase, confirm))
+                if not passphrase:
+                    raise ConfigurationError("Vault passphrase cannot be empty.")
+                if passphrase != confirm:
+                    raise ConfigurationError("Vault passphrases do not match.")
+                store = EncryptedFileCredentialStore(
+                    path=store.path,
+                    passphrase=passphrase,
+                    profile=target_profile,
+                )
+                store.set_credentials(creds)
+            else:
+                store.set_credentials(creds)
+
+            backend_name = _describe_store_backend(store)
+            item: dict[str, Any] = {
+                "action": "login",
+                "backend": backend_name,
+                "auth_mode": auth_mode,
+                "profile": target_profile,
+                "stored": True,
+            }
+            if isinstance(store, EncryptedFileCredentialStore):
+                item["vault_path"] = str(store.path)
+                item["permissions"] = store.file_mode_octal()
+
+            if resolved_format == "json":
+                emit_json([item], "auth")
+                return
+
+            profile_suffix = f" for profile '{target_profile}'" if target_profile else ""
+            if isinstance(store, EncryptedFileCredentialStore):
+                write_stdout(
+                    f"Credentials saved{profile_suffix} to encrypted vault "
+                    f"({store.path}, mode {item['permissions']})."
+                )
+            else:
+                write_stdout(f"Credentials saved{profile_suffix} to {backend_name} backend.")
         except ConfigurationError as exc:
             print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
@@ -608,11 +782,46 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "--auth-mode",
         choices=("api-key", "oidc"),
         default=None,
-        help="Authentication mode to store (default: api-key, or oidc if --oidc-token is passed).",
+        help=(
+            "Authentication mode to store (default: api-key, or oidc if --oidc-token "
+            "or --oidc-token-stdin is passed)."
+        ),
     )
-    login_parser.add_argument("--api-key", default=None, help="iMednet API key.")
-    login_parser.add_argument("--security-key", default=None, help="iMednet security key.")
-    login_parser.add_argument("--oidc-token", default=None, help="OIDC bearer token.")
+    login_parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Deprecated: iMednet API key. Prefer --api-key-stdin or IMEDNET_API_KEY.",
+    )
+    login_parser.add_argument(
+        "--api-key-stdin",
+        action="store_true",
+        default=False,
+        help="Read the iMednet API key from standard input.",
+    )
+    login_parser.add_argument(
+        "--security-key",
+        default=None,
+        help=(
+            "Deprecated: iMednet security key. Prefer --security-key-stdin or IMEDNET_SECURITY_KEY."
+        ),
+    )
+    login_parser.add_argument(
+        "--security-key-stdin",
+        action="store_true",
+        default=False,
+        help="Read the iMednet security key from standard input.",
+    )
+    login_parser.add_argument(
+        "--oidc-token",
+        default=None,
+        help="Deprecated: OIDC bearer token. Prefer --oidc-token-stdin or IMEDNET_OIDC_TOKEN.",
+    )
+    login_parser.add_argument(
+        "--oidc-token-stdin",
+        action="store_true",
+        default=False,
+        help="Read the OIDC bearer token from standard input.",
+    )
     login_parser.add_argument(
         "--vault-path",
         default=None,
@@ -621,12 +830,30 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     login_parser.add_argument(
         "--vault-key",
         default=None,
-        help=f"Fernet key for encrypting the local vault (or set {VAULT_KEY_ENV}).",
+        help=(
+            "Deprecated: Fernet key for encrypting the local vault. "
+            f"Prefer --vault-key-stdin or {VAULT_KEY_ENV}."
+        ),
+    )
+    login_parser.add_argument(
+        "--vault-key-stdin",
+        action="store_true",
+        default=False,
+        help="Read the local vault Fernet key from standard input.",
     )
     login_parser.add_argument(
         "--vault-passphrase",
         default=None,
-        help=f"Passphrase for encrypting the local vault (or set {VAULT_PASSPHRASE_ENV}).",
+        help=(
+            "Deprecated: Passphrase for encrypting the local vault. "
+            f"Prefer --vault-passphrase-stdin or {VAULT_PASSPHRASE_ENV}."
+        ),
+    )
+    login_parser.add_argument(
+        "--vault-passphrase-stdin",
+        action="store_true",
+        default=False,
+        help="Read the local vault passphrase from standard input.",
     )
     add_output_format(login_parser)
     login_parser.set_defaults(func=_cmd_login)
