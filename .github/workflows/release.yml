@@ -1,21 +1,20 @@
 name: Release
 
 on:
-  workflow_call:
-    inputs:
-      paths_released:
-        description: "JSON array of workspace paths released by release-please (e.g., [\"packages/core\"])"
-        required: true
-        type: string
-      release_ref:
-        description: "Optional Git commit SHA or ref created by release-please to check out across release jobs"
-        required: false
-        type: string
-        default: ""
   workflow_dispatch:
     inputs:
       packages:
         description: "Optional comma-separated workspace package directories to release on main (e.g., plugins-tui or core,plugins-sinks); leave empty for all configured packages"
+        required: false
+        type: string
+        default: ""
+      paths_released:
+        description: "Optional JSON array of workspace paths released by release-please (e.g., [\"packages/core\"])"
+        required: false
+        type: string
+        default: ""
+      release_ref:
+        description: "Optional Git commit SHA or ref created by release-please to check out across release jobs"
         required: false
         type: string
         default: ""
@@ -33,18 +32,10 @@ jobs:
   plan:
     name: Plan Release Execution
     if: |
-      (github.repository == 'fderuiter/imednet-toolkit' || !github.event.repository.fork) && (
-        (
-          github.event_name != 'workflow_dispatch' &&
-          github.ref == 'refs/heads/main' &&
-          inputs.paths_released != ''
-        ) ||
-        (
-          github.event_name == 'workflow_dispatch' && (
-            github.ref == 'refs/heads/main' ||
-            startsWith(github.ref, 'refs/tags/')
-          )
-        )
+      (github.repository == 'fderuiter/imednet-toolkit' || !github.event.repository.fork) &&
+      github.event_name == 'workflow_dispatch' && (
+        github.ref == 'refs/heads/main' ||
+        (startsWith(github.ref, 'refs/tags/') && inputs.paths_released == '')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -75,10 +66,12 @@ jobs:
           DISPATCH_PACKAGES: ${{ inputs.packages }}
           PATHS_RELEASED: ${{ inputs.paths_released }}
         run: |
-          if [[ "$GITHUB_REF" == "refs/heads/main" && (
-            "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" || -n "${PATHS_RELEASED:-}"
-          ) ]]; then
-            PACKAGES=$(python3 scripts/release_plan.py --paths-released "${PATHS_RELEASED:-}")
+          if [[ -n "${PATHS_RELEASED:-}" && "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "paths_released is only supported on refs/heads/main, got $GITHUB_REF" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == "refs/heads/main" && -n "${PATHS_RELEASED:-}" ]]; then
+            PACKAGES=$(python3 scripts/release_plan.py --paths-released "${PATHS_RELEASED}")
           else
             PACKAGES=$(python3 scripts/release_plan.py --dispatch-ref "$GITHUB_REF" \
               --dispatch-packages="${DISPATCH_PACKAGES:-}")

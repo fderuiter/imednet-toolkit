@@ -455,6 +455,13 @@ constraint-dependencies = [
     "apache-airflow-providers-smtp>=3.2.2",
     "filelock>=4.3.0",
 ]
+# Sphinx <=9.1.x (the last line supporting Python 3.12) caps docutils<0.23, while
+# docutils<0.23.1 is affected by CVE-2026-144963 (GHSA-c3cf-rq9c-2hg9) and
+# CVE-2026-144966 (GHSA-v94f-35v7-v735). Override docutils in the workspace lockfile
+# until Sphinx supports Python 3.12+ with docutils>=0.23.1 or Python 3.12 is dropped.
+override-dependencies = [
+    "docutils>=0.23.1",
+]
 
 [tool.uv.workspace]
 members = ["packages/*"]
