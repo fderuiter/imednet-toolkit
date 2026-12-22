@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import importlib.util
 import json
 import os
@@ -43,19 +44,32 @@ __all__ = [
 ]
 
 
+def _default_vault_dir() -> Path:
+    """Return the dedicated default ``imednet`` vault directory."""
+    if sys.platform == "win32":
+        appdata = os.getenv("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "imednet"
+    xdg_config = os.getenv("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        return Path(xdg_config).expanduser() / "imednet"
+    return Path.home() / ".config" / "imednet"
+
+
+def _is_default_vault_dir(parent: Path) -> bool:
+    """Return True when *parent* matches the dedicated default ``imednet`` vault directory."""
+    try:
+        return parent.resolve() == _default_vault_dir().resolve()
+    except OSError:
+        return False
+
+
 def default_vault_path() -> Path:
     """Return the default path for the encrypted local credential vault."""
     env_path = os.getenv(VAULT_PATH_ENV, "").strip()
     if env_path:
         return Path(env_path).expanduser()
-    if sys.platform == "win32":
-        appdata = os.getenv("APPDATA", "").strip()
-        if appdata:
-            return Path(appdata) / "imednet" / "credentials.enc"
-    xdg_config = os.getenv("XDG_CONFIG_HOME", "").strip()
-    if xdg_config:
-        return Path(xdg_config).expanduser() / "imednet" / "credentials.enc"
-    return Path.home() / ".config" / "imednet" / "credentials.enc"
+    return _default_vault_dir() / "credentials.enc"
 
 
 def _has_module_spec(module_name: str) -> bool:
@@ -456,9 +470,11 @@ class EncryptedFileCredentialStore:
         serialized = json.dumps(envelope, separators=(",", ":")) + "\n"
 
         parent = self._path.parent
+        parent_existed = parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            os.chmod(parent, 0o700)
+        if os.name == "posix" and (not parent_existed or _is_default_vault_dir(parent)):
+            with contextlib.suppress(OSError):
+                os.chmod(parent, 0o700)
 
         tmp_name = f".{self._path.name}.{secrets.token_hex(8)}.tmp"
         tmp_path = parent / tmp_name

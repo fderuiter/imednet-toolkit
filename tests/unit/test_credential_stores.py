@@ -789,3 +789,147 @@ def test_vault_probe_handles_missing_parent_package_errors(
         cfg = load_config()
     assert cfg.api_key == "dotenv-fallback-api"  # pragma: allowlist secret
     assert cfg.security_key == "dotenv-fallback-sec"  # pragma: allowlist secret
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics")
+def test_encrypted_file_store_preserves_preexisting_shared_parent_permissions(
+    tmp_path: Path,
+) -> None:
+    """Writing and clearing a vault keeps pre-existing 0755 parent permissions and 0600 file mode."""
+    shared_dir = tmp_path / "shared_parent"
+    shared_dir.mkdir(mode=0o755)
+    os.chmod(shared_dir, 0o755)
+    vault_path = shared_dir / "credentials.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    default_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    uat_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+
+    default_creds = Credentials(
+        api_key="shared-def-api",  # pragma: allowlist secret
+        security_key="shared-def-sec",  # pragma: allowlist secret
+    )
+    uat_creds = Credentials(
+        api_key="shared-uat-api",  # pragma: allowlist secret
+        security_key="shared-uat-sec",  # pragma: allowlist secret
+    )
+
+    default_store.set_credentials(default_creds)
+    uat_store.set_credentials(uat_creds)
+
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+
+    # Clearing one profile rewrites the vault while preserving shared parent permissions
+    uat_store.clear()
+    assert vault_path.exists()
+    assert default_store.get_credentials() == default_creds
+    assert uat_store.get_credentials() is None
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+
+    # Clearing the last remaining slot unlinks the vault without altering parent permissions
+    default_store.clear()
+    assert not vault_path.exists()
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics")
+def test_encrypted_file_store_suppresses_parent_chmod_oserror_but_not_file_chmod(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PermissionError/OSError on parent chmod does not fail writes or clears; file chmod stays fatal."""
+    # Use the dedicated default imednet vault directory so parent os.chmod is attempted on every write
+    default_dir = tmp_path / "xdg" / "imednet"
+    default_dir.mkdir(parents=True, mode=0o755)
+    os.chmod(default_dir, 0o755)
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    default_store = EncryptedFileCredentialStore(key=fernet_key)
+    uat_store = EncryptedFileCredentialStore(key=fernet_key, profile="uat")
+    vault_path = default_store.path
+    assert vault_path.parent.resolve() == default_dir.resolve()
+
+    real_chmod = os.chmod
+    parent_chmod_attempts = 0
+
+    def chmod_denying_parent(path: os.PathLike[str] | str | int, mode: int) -> None:
+        nonlocal parent_chmod_attempts
+        if isinstance(path, (str, os.PathLike)) and Path(path).resolve() == default_dir.resolve():
+            parent_chmod_attempts += 1
+            raise PermissionError(1, "Operation not permitted", str(path))
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", chmod_denying_parent)
+
+    default_creds = Credentials(
+        api_key="nonowned-def-api",  # pragma: allowlist secret
+        security_key="nonowned-def-sec",  # pragma: allowlist secret
+    )
+    uat_creds = Credentials(
+        api_key="nonowned-uat-api",  # pragma: allowlist secret
+        security_key="nonowned-uat-sec",  # pragma: allowlist secret
+    )
+
+    default_store.set_credentials(default_creds)
+    uat_store.set_credentials(uat_creds)
+    assert parent_chmod_attempts == 2
+    assert default_store.get_credentials() == default_creds
+    assert uat_store.get_credentials() == uat_creds
+    assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(default_dir.stat().st_mode) == 0o755
+
+    # Clearing one profile rewrites the vault and still suppresses parent PermissionError
+    uat_store.clear()
+    assert parent_chmod_attempts == 3
+    assert default_store.get_credentials() == default_creds
+    assert uat_store.get_credentials() is None
+    assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+
+    # Vault file chmod failure remains fatal so credentials are never written with lax permissions
+    def chmod_denying_file(path: os.PathLike[str] | str | int, mode: int) -> None:
+        if isinstance(path, (str, os.PathLike)) and Path(path).resolve() != default_dir.resolve():
+            raise PermissionError(1, "Operation not permitted", str(path))
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", chmod_denying_file)
+    with pytest.raises(PermissionError):
+        uat_store.set_credentials(uat_creds)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics")
+def test_encrypted_file_store_secures_new_subdirs_and_default_vault_dir(
+    tmp_path: Path,
+) -> None:
+    """Newly created subdirectories and the dedicated default imednet dir receive 0700 permissions."""
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    # 1. Newly created custom subdirectory gets 0700 parent and 0600 file
+    new_subdir_vault = tmp_path / "brand_new" / "nested" / "credentials.enc"
+    custom_store = EncryptedFileCredentialStore(path=new_subdir_vault, key=fernet_key)
+    custom_store.set_credentials(
+        Credentials(
+            api_key="new-dir-api",  # pragma: allowlist secret
+            security_key="new-dir-sec",  # pragma: allowlist secret
+        )
+    )
+    assert stat.S_IMODE(new_subdir_vault.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(new_subdir_vault.stat().st_mode) == 0o600
+
+    # 2. Dedicated default imednet vault directory gets 0700 even if pre-existing with 0755
+    default_dir = tmp_path / "xdg" / "imednet"
+    default_dir.mkdir(parents=True, mode=0o755)
+    os.chmod(default_dir, 0o755)
+    assert stat.S_IMODE(default_dir.stat().st_mode) == 0o755
+
+    default_store = EncryptedFileCredentialStore(key=fernet_key)
+    assert default_store.path.parent.resolve() == default_dir.resolve()
+    default_store.set_credentials(
+        Credentials(
+            api_key="default-dir-api",  # pragma: allowlist secret
+            security_key="default-dir-sec",  # pragma: allowlist secret
+        )
+    )
+    assert stat.S_IMODE(default_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(default_store.path.stat().st_mode) == 0o600
