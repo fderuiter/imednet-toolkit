@@ -42,14 +42,16 @@ CLI Profiles, Authentication, and TUI
 -------------------------------------
 
 You can also manage named profiles in ``~/.imednet/config.toml``, store credentials
-securely with ``imednet auth``, and set a default ``Study`` for both the CLI and TUI:
+securely with ``imednet auth`` (requires ``pip install "imednet[keyring]"`` or
+``pip install "imednet[crypto]"``), and set a default ``Study`` for both the CLI and TUI:
 
 .. code-block:: bash
 
    # Create and activate an offline simulation profile with a default study
    imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
 
-   # Or store live credentials in the OS keyring / encrypted local vault
+   # Or install a credential backend and store live credentials
+   pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
    imednet auth login
    imednet auth status
 

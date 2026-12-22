@@ -3,7 +3,8 @@ Configuration
 
 The SDK and CLI read settings from explicit arguments, caller credential sources,
 shell environment variables, named profiles stored in ``~/.imednet/config.toml``,
-persistent credential stores (OS keyring or encrypted local vault via
+persistent credential stores (OS keyring via ``pip install "imednet[keyring]"`` or
+encrypted local vault via ``pip install "imednet[crypto]"`` with
 ``imednet auth login``), and scoped ``.env`` fallback files loaded automatically
 by the CLI.
 
@@ -188,7 +189,8 @@ profile is selected, ``load_config()`` resolves OIDC verification strictly from
 that profile (and its declared ``oidc_public_key_env`` variable) without
 inheriting ambient ``IMEDNET_OIDC_*`` environment variables; unprofiled loads
 retain ``OIDCVerificationConfig.from_env()`` fallback. Legacy plaintext ``api_key``,
-``security_key``, and ``oidc_token`` fields are read-only and deprecated; store
+``security_key``, and ``oidc_token`` fields are read-only and deprecated; install
+``pip install "imednet[keyring]"`` or ``pip install "imednet[crypto]"`` and store
 per-profile credentials in the OS keyring or encrypted local vault with
 ``imednet auth login --profile <name>``.
 
@@ -199,7 +201,8 @@ per-profile credentials in the OS keyring or encrypted local vault with
    read-only to ``profiles.toml`` with a deprecation warning while enforcing strict
    plaintext-secret rejection on legacy ``profiles.toml`` files.
 
-Manage profiles, credentials, and active studies from the CLI, then launch the TUI
+Manage profiles, credentials (after installing ``pip install "imednet[keyring]"`` or
+``pip install "imednet[crypto]"``), and active studies from the CLI, then launch the TUI
 directly against the same profile:
 
 .. code-block:: bash
@@ -208,6 +211,7 @@ directly against the same profile:
     imednet profile add uat --base-url https://edc.uat.imednetapi.com --study-key STUDY_001
     imednet profile list
     imednet profile show demo
+    pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
     imednet auth login
     imednet studies use STUDY_002
     imednet --profile prod studies list
@@ -229,7 +233,7 @@ Configuration precedence (highest to lowest):
 2. Caller-owned ``credential_source``.
 3. Shell ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
 4. Selected TOML profile and active study in ``config.toml``.
-5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted local vault via ``imednet auth login``).
+5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring via ``pip install "imednet[keyring]"`` or encrypted local vault via ``pip install "imednet[crypto]"`` with ``imednet auth login``).
 6. Scoped ``.env`` fallback loaded automatically by the CLI (ignored for credentials and ``base_url`` when a named profile is active).
 7. Built-in defaults.
 
