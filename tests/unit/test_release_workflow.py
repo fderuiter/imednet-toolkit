@@ -63,18 +63,24 @@ def determine_packages_script(release_workflow: dict) -> str:
 
 
 def test_release_workflow_triggers_and_concurrency(release_workflow: dict) -> None:
-    """Verify release.yml triggers only on workflow_call and workflow_dispatch with workflow-wide concurrency."""
+    """Verify release.yml triggers only on workflow_dispatch with workflow-wide concurrency."""
     on_cfg = release_workflow["on"]
     assert "push" not in on_cfg
-    assert "workflow_call" in on_cfg
-    paths_input = on_cfg["workflow_call"]["inputs"]["paths_released"]
-    assert paths_input["required"] == "true"
+    assert "workflow_call" not in on_cfg
+    assert list(on_cfg) == ["workflow_dispatch"]
+    dispatch_inputs = on_cfg["workflow_dispatch"]["inputs"]
+    packages_input = dispatch_inputs["packages"]
+    assert packages_input["required"] == "false"
+    assert packages_input["type"] == "string"
+    assert packages_input["default"] == ""
+    paths_input = dispatch_inputs["paths_released"]
+    assert paths_input["required"] == "false"
     assert paths_input["type"] == "string"
-    release_ref_input = on_cfg["workflow_call"]["inputs"]["release_ref"]
+    assert paths_input["default"] == ""
+    release_ref_input = dispatch_inputs["release_ref"]
     assert release_ref_input["required"] == "false"
     assert release_ref_input["type"] == "string"
     assert release_ref_input["default"] == ""
-    assert "workflow_dispatch" in on_cfg
 
     concurrency = release_workflow.get("concurrency")
     assert concurrency == {
@@ -121,64 +127,66 @@ def _eval_release_plan_if(
     repository: str = "fderuiter/imednet-toolkit",
     is_fork: bool = False,
     ref: str = "refs/heads/main",
-    event_name: str = "workflow_call",
-    paths_released: str = '["packages/core"]',
+    event_name: str = "workflow_dispatch",
+    paths_released: str = "",
 ) -> bool:
     """Evaluate the boolean guard in release.yml jobs.plan.if against simulated event contexts."""
     repo_ok = repository == "fderuiter/imednet-toolkit" or not is_fork
     assert "github.repository == 'fderuiter/imednet-toolkit'" in expr
     assert "!github.event.repository.fork" in expr
-    assert "github.event_name != 'workflow_dispatch'" in expr
+    assert "github.event_name != 'workflow_dispatch'" not in expr
     assert "github.event_name == 'workflow_dispatch'" in expr
     assert "github.ref == 'refs/heads/main'" in expr
-    assert "inputs.paths_released != ''" in expr
+    assert "inputs.paths_released == ''" in expr
     assert "chore: release main" not in expr
     assert "head_commit.message" not in expr
     assert "startsWith(github.ref, 'refs/tags/')" in expr
     is_release_tag = ref.startswith("refs/tags/")
-    is_allowed_workflow_call = (
-        event_name != "workflow_dispatch" and ref == "refs/heads/main" and paths_released != ""
-    )
     is_allowed_dispatch = event_name == "workflow_dispatch" and (
-        ref == "refs/heads/main" or is_release_tag
+        ref == "refs/heads/main" or (is_release_tag and paths_released == "")
     )
-    return repo_ok and (is_allowed_workflow_call or is_allowed_dispatch)
+    return repo_ok and is_allowed_dispatch
 
 
-def test_release_plan_guard_restricts_workflow_call_and_workflow_dispatch(
+def test_release_plan_guard_restricts_workflow_dispatch_refs_and_paths_released(
     release_workflow: dict,
 ) -> None:
-    """Verify plan.if allows workflow_call on main with paths_released and workflow_dispatch on main/release tags."""
+    """Verify plan.if allows workflow_dispatch on main (with/without paths_released) and tags without paths_released."""
     plan_if = " ".join(str(release_workflow["jobs"]["plan"]["if"]).split())
-    # In GitHub Actions, workflow_call from release-please.yml inherits caller event_name ('push')
     assert _eval_release_plan_if(
         plan_if,
         ref="refs/heads/main",
-        event_name="push",
+        event_name="workflow_dispatch",
         paths_released='["packages/core"]',
     )
     assert _eval_release_plan_if(
         plan_if,
         ref="refs/heads/main",
-        event_name="workflow_call",
+        event_name="workflow_dispatch",
         paths_released='["packages/core","packages/plugins-tui"]',
     )
     assert not _eval_release_plan_if(
         plan_if,
         ref="refs/heads/main",
         event_name="push",
-        paths_released="",
+        paths_released='["packages/core"]',
+    )
+    assert not _eval_release_plan_if(
+        plan_if,
+        ref="refs/heads/main",
+        event_name="workflow_call",
+        paths_released='["packages/core"]',
     )
     assert not _eval_release_plan_if(
         plan_if,
         ref="refs/tags/imednet-tui-v1.0.0",
-        event_name="push",
+        event_name="workflow_dispatch",
         paths_released='["packages/plugins-tui"]',
     )
     assert not _eval_release_plan_if(
         plan_if,
         ref="refs/tags/v1.2.0",
-        event_name="workflow_call",
+        event_name="workflow_dispatch",
         paths_released='["packages/core"]',
     )
     assert _eval_release_plan_if(
@@ -199,6 +207,12 @@ def test_release_plan_guard_restricts_workflow_call_and_workflow_dispatch(
     assert not _eval_release_plan_if(
         plan_if, ref="refs/heads/feature-branch", event_name="workflow_dispatch", paths_released=""
     )
+    assert not _eval_release_plan_if(
+        plan_if,
+        ref="refs/heads/feature-branch",
+        event_name="workflow_dispatch",
+        paths_released='["packages/core"]',
+    )
     assert _eval_release_plan_if(
         plan_if,
         ref="refs/tags/future-distribution-v1.0.0",
@@ -218,7 +232,7 @@ def test_release_plan_guard_restricts_workflow_call_and_workflow_dispatch(
         repository="fork-owner/imednet-toolkit",
         is_fork=True,
         ref="refs/heads/main",
-        event_name="workflow_call",
+        event_name="workflow_dispatch",
         paths_released='["packages/core"]',
     )
 
@@ -321,7 +335,7 @@ def test_main_branch_empty_paths_released_emits_empty_array(
         tmp_path,
         cwd=ROOT,
         paths_released="[]",
-        event_name="push",
+        event_name="workflow_dispatch",
     )
     assert packages == []
 
@@ -343,41 +357,43 @@ def test_main_branch_empty_paths_released_emits_empty_array(
         ),
     ],
 )
-def test_main_branch_workflow_call_maps_paths_released_to_active_packages(
+def test_main_branch_workflow_dispatch_maps_paths_released_to_active_packages(
     determine_packages_script: str,
     tmp_path: Path,
     paths_released: str,
     expected_packages: list[str],
 ) -> None:
-    """Verify refs/heads/main maps workflow_call paths_released directly to active workspace packages."""
+    """Verify refs/heads/main maps workflow_dispatch paths_released directly to active workspace packages."""
     packages = _run_determine_packages(
         determine_packages_script,
         "refs/heads/main",
         tmp_path,
         cwd=ROOT,
         paths_released=paths_released,
-        event_name="push",
+        event_name="workflow_dispatch",
     )
     assert packages == expected_packages
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")
 @pytest.mark.parametrize(
-    "invalid_paths_released",
+    "github_ref,invalid_paths_released",
     [
-        "",
-        "{invalid-json",
-        '["packages/unknown"]',
-        '["packages/plugins-streamlit"]',
-        '["."]',
+        ("refs/heads/main", "   "),
+        ("refs/heads/main", "{invalid-json"),
+        ("refs/heads/main", '["packages/unknown"]'),
+        ("refs/heads/main", '["packages/plugins-streamlit"]'),
+        ("refs/heads/main", '["."]'),
+        ("refs/tags/imednet-v1.2.0", '["packages/core"]'),
     ],
 )
-def test_main_branch_workflow_call_rejects_invalid_paths_released(
+def test_workflow_dispatch_rejects_invalid_paths_released(
     determine_packages_script: str,
     tmp_path: Path,
+    github_ref: str,
     invalid_paths_released: str,
 ) -> None:
-    """Verify invalid or unknown paths_released values fail closed in plan."""
+    """Verify invalid, unknown, or non-main paths_released values fail closed in plan."""
     output_file = tmp_path / "github_output"
     output_file.write_text("", encoding="utf-8")
     python_bin_dir = str(Path(sys.executable).resolve().parent)
@@ -387,8 +403,8 @@ def test_main_branch_workflow_call_rejects_invalid_paths_released(
         env={
             **os.environ,
             "PATH": f"{python_bin_dir}:{os.environ.get('PATH', '')}",
-            "GITHUB_REF": "refs/heads/main",
-            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": github_ref,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
             "PATHS_RELEASED": invalid_paths_released,
             "GITHUB_OUTPUT": str(output_file),
         },
@@ -553,8 +569,9 @@ def test_release_please_concurrency(release_please_workflow: dict) -> None:
 
 def test_release_please_permissions_and_app_token_scoping(
     release_please_workflow: dict,
+    tmp_path: Path,
 ) -> None:
-    """Require App authentication for release writes on main."""
+    """Require App authentication for release writes on main and least-privilege workflow_dispatch handoff."""
     raw_source = RELEASE_PLEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "secrets.GITHUB_TOKEN" not in raw_source
     assert "RELEASE_PLEASE_APP_ID" not in raw_source
@@ -564,7 +581,7 @@ def test_release_please_permissions_and_app_token_scoping(
     assert job["if"] == "${{ github.ref == 'refs/heads/main' }}"
     assert job["environment"] == "release-please"
     assert job["permissions"] == {"contents": "read"}
-    assert "github.token" not in raw_source
+    assert "github.token" not in str(job)
 
     steps = job["steps"]
     for step in steps:
@@ -648,19 +665,74 @@ def test_release_please_permissions_and_app_token_scoping(
     assert release_job["if"] == (
         "${{ needs.release-please.outputs.release_ref != '' && needs.release-please.outputs.paths_released != '' }}"
     )
-    assert release_job["uses"] == "./.github/workflows/release.yml"
-    assert release_job["with"] == {
-        "paths_released": "${{ needs.release-please.outputs.paths_released }}",
-        "release_ref": "${{ needs.release-please.outputs.release_ref }}",
-    }
-    assert release_job["permissions"] == {
-        "contents": "write",
-        "id-token": "write",
-        "attestations": "write",
-    }
+    assert release_job["runs-on"] == "ubuntu-latest"
+    assert release_job["timeout-minutes"] == "5"
+    assert "uses" not in release_job
+    assert "with" not in release_job
+    assert release_job["permissions"] == {"actions": "write"}
+    assert "id-token" not in release_job["permissions"]
+    assert "attestations" not in release_job["permissions"]
+    assert "contents" not in release_job["permissions"]
     assert "secrets" not in release_job
     assert "app-token" not in str(job["outputs"])
     assert "app-token" not in str(release_job)
+
+    release_steps = release_job["steps"]
+    assert len(release_steps) == 1
+    dispatch_step = release_steps[0]
+    assert dispatch_step["id"] == "dispatch-release"
+    assert dispatch_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PATHS_RELEASED": "${{ needs.release-please.outputs.paths_released }}",
+        "RELEASE_REF": "${{ needs.release-please.outputs.release_ref }}",
+    }
+    assert "${{" not in dispatch_step["run"]
+    assert "gh workflow run release.yml" in dispatch_step["run"]
+
+    if shutil.which("bash") is not None:
+        bin_dir = tmp_path / "dispatch_gh_bin"
+        bin_dir.mkdir()
+        captured_args = tmp_path / "gh_args.json"
+        stub_gh = bin_dir / "gh"
+        stub_gh.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, sys
+with open({str(captured_args)!r}, "w", encoding="utf-8") as fh:
+    json.dump({{"argv": sys.argv[1:], "gh_token": os.environ.get("GH_TOKEN")}}, fh)
+""",
+            encoding="utf-8",
+        )
+        stub_gh.chmod(0o755)
+        fake_sha = "0" * 40
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", dispatch_step["run"]],
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "ephemeral-github-token",
+                "GITHUB_REPOSITORY": "fderuiter/imednet-toolkit",
+                "PATHS_RELEASED": '["packages/core","packages/plugins-tui"]',
+                "RELEASE_REF": fake_sha,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        recorded = json.loads(captured_args.read_text(encoding="utf-8"))
+        assert recorded["gh_token"] == "ephemeral-github-token"
+        assert recorded["argv"] == [
+            "workflow",
+            "run",
+            "release.yml",
+            "--repo",
+            "fderuiter/imednet-toolkit",
+            "--ref",
+            "main",
+            "-f",
+            'paths_released=["packages/core","packages/plugins-tui"]',
+            "-f",
+            f"release_ref={fake_sha}",
+        ]
 
 
 def test_release_please_setup_uv_matches_main_workflow(

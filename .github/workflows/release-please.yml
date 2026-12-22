@@ -240,11 +240,20 @@ jobs:
     name: Publish Released Packages
     needs: release-please
     if: ${{ needs.release-please.outputs.release_ref != '' && needs.release-please.outputs.paths_released != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: write # Attach release checksum manifests and update GitHub Releases
-      id-token: write # Mint OIDC tokens for PyPI Trusted Publishing
-      attestations: write # Generate build provenance attestations for release artifacts
-    uses: ./.github/workflows/release.yml
-    with:
-      paths_released: ${{ needs.release-please.outputs.paths_released }}
-      release_ref: ${{ needs.release-please.outputs.release_ref }}
+      actions: write # Dispatch standalone release.yml workflow for top-level PyPI OIDC
+    steps:
+      - name: Dispatch Release Workflow
+        id: dispatch-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+          RELEASE_REF: ${{ needs.release-please.outputs.release_ref }}
+        run: |
+          gh workflow run release.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f "paths_released=${PATHS_RELEASED}" \
+            -f "release_ref=${RELEASE_REF}"
