@@ -4967,3 +4967,150 @@ class TestPluginSinksSdtmAndNamingConventionParity:
         ):
             with pytest.raises(ExportConfigurationError, match="invalid characters"):
                 _build_convention_cypher(*bad_args)
+
+
+class TestSinkConfigReprRedaction:
+    """Verify repr() and str() credential redaction on Neo4j and MongoDB sink configs."""
+
+    def test_neo4j_sink_config_repr_and_str_redact_auth_and_uri_credentials(self) -> None:
+        """Neo4jSinkConfig omits auth, masks URI userinfo, and omits repr=False fields."""
+        from dataclasses import replace
+
+        uri = "bolt://uri_user:uri_secret@graph.example.com:7687"  # pragma: allowlist secret
+        auth = ("neo4j_user", "auth_secret")  # pragma: allowlist secret
+        cfg = Neo4jSinkConfig(
+            study_key="STUDY1",
+            uri=uri,
+            auth=auth,
+            database="clinical",
+            batch_size=250,
+            tracer=object(),
+            state_provider=object(),
+            schema=object(),
+        )
+
+        for rendered in (repr(cfg), str(cfg)):
+            assert rendered.startswith("Neo4jSinkConfig(")
+            assert "auth_secret" not in rendered
+            assert "neo4j_user" not in rendered
+            assert "auth=" not in rendered
+            assert "uri_user" not in rendered
+            assert "uri_secret" not in rendered
+            assert "uri='bolt://***@graph.example.com:7687'" in rendered
+            assert "study_key='STUDY1'" in rendered
+            assert "database='clinical'" in rendered
+            assert "batch_size=250" in rendered
+            assert "tracer=" not in rendered
+            assert "state_provider=" not in rendered
+            assert "schema=" not in rendered
+
+        assert cfg.uri == uri
+        assert cfg.auth == auth
+        updated = replace(cfg, database="other")
+        assert updated.auth == auth
+        assert updated.database == "other"
+        assert updated != cfg
+
+    def test_neo4j_sink_config_repr_preserves_plain_uri_and_handles_non_string_uri(self) -> None:
+        """Neo4jSinkConfig leaves userinfo-free URIs intact and tolerates non-string uri values."""
+        cfg = Neo4jSinkConfig(
+            study_key="STUDY1",
+            uri="neo4j+s://bolt.example.com:7687",
+            auth=("neo4j_user", "auth_secret"),  # pragma: allowlist secret
+        )
+
+        for rendered in (repr(cfg), str(cfg)):
+            assert "uri='neo4j+s://bolt.example.com:7687'" in rendered
+            assert "***@" not in rendered
+            assert "auth_secret" not in rendered
+            assert "auth=" not in rendered
+
+        cfg.uri = None  # type: ignore[assignment]
+        for rendered in (repr(cfg), str(cfg)):
+            assert "uri=None" in rendered
+            assert "auth_secret" not in rendered
+
+        cfg.uri = 12345  # type: ignore[assignment]
+        for rendered in (repr(cfg), str(cfg)):
+            assert "uri=12345" in rendered
+            assert "auth_secret" not in rendered
+
+    def test_mongodb_sink_config_repr_and_str_redact_uri_credentials(self) -> None:
+        """MongoDbSinkConfig masks URI userinfo and omits inherited repr=False fields."""
+        from dataclasses import replace
+
+        from imednet_sinks import MongoDbSinkConfig
+
+        uri = "mongodb+srv://mongo_user:mongo_secret@cluster.example.com:27017/imednet?retryWrites=true"  # pragma: allowlist secret
+        cfg = MongoDbSinkConfig(
+            study_key="STUDY1",
+            uri=uri,
+            database="imednet",
+            collection="records",
+            batch_size=500,
+            tracer=object(),
+            state_provider=object(),
+            schema=object(),
+        )
+
+        for rendered in (repr(cfg), str(cfg)):
+            assert rendered.startswith("MongoDbSinkConfig(")
+            assert "mongo_user" not in rendered
+            assert "mongo_secret" not in rendered
+            assert (
+                "uri='mongodb+srv://***@cluster.example.com:27017/imednet?retryWrites=true'"
+                in rendered
+            )
+            assert "study_key='STUDY1'" in rendered
+            assert "database='imednet'" in rendered
+            assert "collection='records'" in rendered
+            assert "batch_size=500" in rendered
+            assert "tracer=" not in rendered
+            assert "state_provider=" not in rendered
+            assert "schema=" not in rendered
+
+        assert cfg.uri == uri
+        updated = replace(cfg, collection="other")
+        assert updated.uri == uri
+        assert updated.collection == "other"
+        assert updated != cfg
+
+    def test_mongodb_sink_config_repr_preserves_plain_uri_and_handles_non_string_uri(self) -> None:
+        """MongoDbSinkConfig leaves userinfo-free URIs intact and tolerates non-string uri values."""
+        from imednet_sinks import MongoDbSinkConfig
+
+        cfg = MongoDbSinkConfig(
+            study_key="STUDY1",
+            uri="mongodb://localhost:27017/imednet",
+            database="imednet",
+            collection="records",
+        )
+
+        for rendered in (repr(cfg), str(cfg)):
+            assert "uri='mongodb://localhost:27017/imednet'" in rendered
+            assert "***@" not in rendered
+
+        cfg.uri = None  # type: ignore[assignment]
+        for rendered in (repr(cfg), str(cfg)):
+            assert "uri=None" in rendered
+
+        cfg.uri = 12345  # type: ignore[assignment]
+        for rendered in (repr(cfg), str(cfg)):
+            assert "uri=12345" in rendered
+
+    def test_sink_config_repr_handles_self_reference(self) -> None:
+        """Self-referential extra dicts do not raise RecursionError in repr()."""
+        from imednet_sinks import MongoDbSinkConfig
+
+        cfg = MongoDbSinkConfig(
+            study_key="STUDY1",
+            uri="mongodb://user:secret@localhost:27017/imednet",  # pragma: allowlist secret
+            database="imednet",
+            collection="records",
+        )
+        cfg.extra["self"] = cfg
+
+        rendered = repr(cfg)
+        assert "secret" not in rendered
+        assert "uri='mongodb://***@localhost:27017/imednet'" in rendered
+        assert "..." in rendered

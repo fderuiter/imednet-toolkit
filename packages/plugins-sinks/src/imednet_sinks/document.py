@@ -125,6 +125,8 @@ from imednet.spi.sinks import (
 )
 from imednet.spi.utils import is_async_facade
 
+from ._repr import format_uri_sink_config_repr
+
 logger = logging.getLogger(__name__)
 _WATERMARK_SEED_DOMAIN_CHUNK_SIZE = 100
 
@@ -137,6 +139,10 @@ class MongoDbSinkConfig(SinkConfig):
     database: str = ""
     collection: str = ""
     ledger_path: str | Path | None = None
+
+    def __repr__(self) -> str:
+        """Return a safe representation with URI credentials redacted."""
+        return format_uri_sink_config_repr(self)
 
     def __post_init__(self) -> None:
         """Validate MongoDB config properties after initialization."""
