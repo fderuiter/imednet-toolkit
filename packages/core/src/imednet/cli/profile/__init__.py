@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import sys
+from contextlib import ExitStack
 
 from imednet.auth.credentials import Credentials
 from imednet.auth.stores import EncryptedFileCredentialStore, resolve_credential_store
@@ -19,9 +20,37 @@ from imednet.profiles import (
     upsert_profile,
 )
 
+from ..auth import _resolve_cli_secret, _SecretInputSpec, _validate_secret_stdin_args
 from ..decorators import cli_secret_context, redact_cli_secrets, validate_cli_path_segment
 from ..utils.args import add_output_format, resolve_output_format
 from ..utils.output import display_list, print_error
+
+_PROFILE_API_KEY_SPEC = _SecretInputSpec(
+    flag_attr="api_key",
+    flag_name="--api-key",
+    stdin_attr="api_key_stdin",
+    stdin_flag="--api-key-stdin",
+    label="API key",
+)
+_PROFILE_SECURITY_KEY_SPEC = _SecretInputSpec(
+    flag_attr="security_key",
+    flag_name="--security-key",
+    stdin_attr="security_key_stdin",
+    stdin_flag="--security-key-stdin",
+    label="security key",
+)
+_PROFILE_OIDC_TOKEN_SPEC = _SecretInputSpec(
+    flag_attr="oidc_token",
+    flag_name="--oidc-token",
+    stdin_attr="oidc_token_stdin",
+    stdin_flag="--oidc-token-stdin",
+    label="OIDC token",
+)
+_PROFILE_ADD_SECRET_FLAG_SPECS: tuple[_SecretInputSpec, ...] = (
+    _PROFILE_API_KEY_SPEC,
+    _PROFILE_SECURITY_KEY_SPEC,
+    _PROFILE_OIDC_TOKEN_SPEC,
+)
 
 
 def _handle_list(args: argparse.Namespace) -> None:
@@ -92,15 +121,17 @@ def _handle_show(args: argparse.Namespace) -> None:
 
 def _store_profile_credentials(
     profile_name: str,
+    credentials: Credentials,
     *,
-    api_key: str | None,
-    security_key: str | None,
-    oidc_token: str | None,
+    backend: str | None = None,
+    vault_path: str | None = None,
 ) -> None:
     """Persist secret flags in the profile-scoped CredentialStore instead of config.toml."""
-    cleaned_api = api_key.strip() if isinstance(api_key, str) else ""
-    cleaned_sec = security_key.strip() if isinstance(security_key, str) else ""
-    cleaned_oidc = oidc_token.strip() if isinstance(oidc_token, str) else ""
+    cleaned_api = credentials.api_key.strip() if isinstance(credentials.api_key, str) else ""
+    cleaned_sec = (
+        credentials.security_key.strip() if isinstance(credentials.security_key, str) else ""
+    )
+    cleaned_oidc = credentials.oidc_token.strip() if isinstance(credentials.oidc_token, str) else ""
     if not cleaned_api and not cleaned_sec and not cleaned_oidc:
         return
     if not cleaned_oidc and (bool(cleaned_api) != bool(cleaned_sec)):
@@ -108,7 +139,12 @@ def _store_profile_credentials(
             "Both --api-key and --security-key are required to store API key credentials. "
             f"Run 'imednet auth login --profile {profile_name}' to configure credentials."
         )
-    store = resolve_credential_store(profile=profile_name, for_write=True)
+    store = resolve_credential_store(
+        backend=backend,
+        vault_path=vault_path,
+        profile=profile_name,
+        for_write=True,
+    )
     if store is None or (
         isinstance(store, EncryptedFileCredentialStore) and not store.has_unlock_material()
     ):
@@ -213,12 +249,21 @@ def _handle_add(args: argparse.Namespace) -> None:
             print_error(f"Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
 
-    api_key: str | None = getattr(args, "api_key", None)
-    security_key: str | None = getattr(args, "security_key", None)
-    oidc_token: str | None = getattr(args, "oidc_token", None)
+    raw_api_key: str | None = getattr(args, "api_key", None)
+    raw_security_key: str | None = getattr(args, "security_key", None)
+    raw_oidc_token: str | None = getattr(args, "oidc_token", None)
 
-    with cli_secret_context(api_key, security_key, oidc_token):
+    with ExitStack() as secret_stack:
+        secret_stack.enter_context(
+            cli_secret_context(raw_api_key, raw_security_key, raw_oidc_token)
+        )
         try:
+            _validate_secret_stdin_args(args, _PROFILE_ADD_SECRET_FLAG_SPECS)
+            api_key = _resolve_cli_secret(args, _PROFILE_API_KEY_SPEC)
+            security_key = _resolve_cli_secret(args, _PROFILE_SECURITY_KEY_SPEC)
+            oidc_token = _resolve_cli_secret(args, _PROFILE_OIDC_TOKEN_SPEC)
+            secret_stack.enter_context(cli_secret_context(api_key, security_key, oidc_token))
+
             registry = load_config_registry()
             existing = registry.get(name)
             (
@@ -274,9 +319,13 @@ def _handle_add(args: argparse.Namespace) -> None:
             )
             _store_profile_credentials(
                 name,
-                api_key=api_key,
-                security_key=security_key,
-                oidc_token=oidc_token,
+                Credentials(
+                    api_key=api_key,
+                    security_key=security_key,
+                    oidc_token=oidc_token,
+                ),
+                backend=getattr(args, "backend", None),
+                vault_path=getattr(args, "vault_path", None),
             )
             updated = upsert_profile(profile, activate=bool(getattr(args, "use", False)))
         except ConfigurationError as exc:
@@ -334,12 +383,59 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     add_parser.add_argument(
         "--base-url", dest="base_url", default=None, help="iMednet API base URL."
     )
-    add_parser.add_argument("--api-key", dest="api_key", default=None, help="iMednet API key.")
     add_parser.add_argument(
-        "--security-key", dest="security_key", default=None, help="iMednet security key."
+        "--api-key",
+        dest="api_key",
+        default=None,
+        help="Deprecated: iMednet API key. Prefer --api-key-stdin or 'imednet auth login'.",
     )
     add_parser.add_argument(
-        "--oidc-token", dest="oidc_token", default=None, help="OIDC bearer token."
+        "--api-key-stdin",
+        dest="api_key_stdin",
+        action="store_true",
+        default=False,
+        help="Read the iMednet API key from standard input.",
+    )
+    add_parser.add_argument(
+        "--security-key",
+        dest="security_key",
+        default=None,
+        help=(
+            "Deprecated: iMednet security key. Prefer --security-key-stdin or 'imednet auth login'."
+        ),
+    )
+    add_parser.add_argument(
+        "--security-key-stdin",
+        dest="security_key_stdin",
+        action="store_true",
+        default=False,
+        help="Read the iMednet security key from standard input.",
+    )
+    add_parser.add_argument(
+        "--oidc-token",
+        dest="oidc_token",
+        default=None,
+        help="Deprecated: OIDC bearer token. Prefer --oidc-token-stdin or 'imednet auth login'.",
+    )
+    add_parser.add_argument(
+        "--oidc-token-stdin",
+        dest="oidc_token_stdin",
+        action="store_true",
+        default=False,
+        help="Read the OIDC bearer token from standard input.",
+    )
+    add_parser.add_argument(
+        "--backend",
+        dest="backend",
+        choices=("auto", "keyring", "vault"),
+        default=None,
+        help="Credential store backend (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
+    )
+    add_parser.add_argument(
+        "--vault-path",
+        dest="vault_path",
+        default=None,
+        help="Override path for the encrypted local credential vault.",
     )
     add_parser.add_argument(
         "--oidc-issuer",

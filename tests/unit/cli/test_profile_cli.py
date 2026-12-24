@@ -726,3 +726,211 @@ def test_cli_display_defaults_from_dotenv_respect_shell_and_flags(
     assert "IMEDNET_HIGH_CONTRAST" not in os.environ
     assert "IMEDNET_NON_INTERACTIVE" not in os.environ
     assert "IMEDNET_SIMULATION_MODE" not in os.environ
+
+
+def test_profile_add_stdin_flags_and_backend_vault_path_overrides(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile add supports --*-stdin flags along with --backend and --vault-path overrides."""
+    import io
+
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    custom_vault = tmp_path / "custom_profile_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    # Set env backend to 'none' to verify CLI --backend vault overrides it
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("profile-stdin-oidc-secret\n"))
+    res_oidc = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "uat",
+            "--base-url",
+            "https://edc.uat.imednetapi.com",
+            "--oidc-token-stdin",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(custom_vault),
+        ],
+    )
+    assert res_oidc.exit_code == 0, res_oidc.stderr
+    assert res_oidc.stderr == ""
+    assert "profile-stdin-oidc-secret" not in res_oidc.stdout
+    assert "profile-stdin-oidc-secret" not in cfg_path.read_text(encoding="utf-8")
+    assert EncryptedFileCredentialStore(
+        path=custom_vault, key=fernet_key, profile="uat"
+    ).get_credentials() == Credentials(
+        oidc_token="profile-stdin-oidc-secret"  # pragma: allowlist secret
+    )
+
+    # --api-key-stdin with plaintext --security-key warns only for --security-key
+    monkeypatch.setattr("sys.stdin", io.StringIO("profile-stdin-api-secret\r\n"))
+    res_api = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod",
+            "--base-url",
+            "https://edc.prod.imednetapi.com",
+            "--api-key-stdin",
+            "--security-key",
+            "profile-flag-sec-secret",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(custom_vault),
+        ],
+    )
+    assert res_api.exit_code == 0, res_api.stderr
+    assert "--security-key" in res_api.stderr
+    assert "--api-key " not in res_api.stderr
+    assert "profile-stdin-api-secret" not in res_api.stderr
+    assert "profile-flag-sec-secret" not in res_api.stderr
+    assert EncryptedFileCredentialStore(
+        path=custom_vault, key=fernet_key, profile="prod"
+    ).get_credentials() == Credentials(
+        api_key="profile-stdin-api-secret",  # pragma: allowlist secret
+        security_key="profile-flag-sec-secret",  # pragma: allowlist secret
+    )
+
+
+def test_profile_add_plaintext_warnings_conflicts_empty_stdin_and_redaction(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile add warns on plaintext flags, rejects invalid stdin combinations, and redacts errors."""
+    import io
+
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.errors.validation import ConfigurationError
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "warn_profile.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    res_warn = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "warned",
+            "--oidc-token",
+            "plaintext-profile-oidc",
+        ],
+    )
+    assert res_warn.exit_code == 0, res_warn.stderr
+    assert "Warning:" in res_warn.stderr
+    assert "--oidc-token" in res_warn.stderr
+    assert "--oidc-token-stdin" in res_warn.stderr
+    assert "plaintext-profile-oidc" not in res_warn.stderr
+
+    # Conflicting flag + stdin pair
+    for flag_name, stdin_flag in (
+        ("--api-key", "--api-key-stdin"),
+        ("--security-key", "--security-key-stdin"),
+        ("--oidc-token", "--oidc-token-stdin"),
+    ):
+        monkeypatch.setattr("sys.stdin", io.StringIO("stdin-val\n"))
+        res_conflict = runner.invoke(
+            cli.app,
+            ["profile", "add", "bad", flag_name, "flag-val", stdin_flag],
+        )
+        assert res_conflict.exit_code == 1
+        assert f"Cannot combine {flag_name} with {stdin_flag}" in res_conflict.stderr
+
+    # Multiple stdin flags
+    res_multi = runner.invoke(
+        cli.app,
+        ["profile", "add", "bad", "--api-key-stdin", "--security-key-stdin"],
+    )
+    assert res_multi.exit_code == 1
+    assert "Cannot combine multiple stdin secret flags" in res_multi.stderr
+
+    # Empty stdin
+    monkeypatch.setattr("sys.stdin", io.StringIO("   \n"))
+    res_empty = runner.invoke(
+        cli.app,
+        ["profile", "add", "bad", "--oidc-token-stdin"],
+    )
+    assert res_empty.exit_code == 1
+    assert "--oidc-token-stdin" in res_empty.stderr
+
+    # Stdin secret is redacted if credential storage raises ConfigurationError
+    leaked_stdin_secret = "super-secret-profile-stdin-777"  # pragma: allowlist secret
+
+    def _boom_set(self: EncryptedFileCredentialStore, creds: Credentials) -> None:
+        raise ConfigurationError(f"cannot persist {creds.oidc_token}")
+
+    monkeypatch.setattr(EncryptedFileCredentialStore, "set_credentials", _boom_set)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{leaked_stdin_secret}\n"))
+    res_redact = runner.invoke(
+        cli.app,
+        ["profile", "add", "redact-me", "--oidc-token-stdin"],
+    )
+    assert res_redact.exit_code == 1
+    assert leaked_stdin_secret not in res_redact.stderr
+    assert "********" in res_redact.stderr
+
+
+def test_profile_add_does_not_auto_read_ambient_credential_env_vars(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Non-secret profile add updates never read ambient IMEDNET_* credential env vars."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "ambient_check.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_API_KEY", "ambient-api-secret")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "ambient-sec-secret")
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "ambient-oidc-secret")
+
+    # 1. Succeeds even when credential backend is 'none'
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    res_none = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--base-url", "https://edc.uat.imednetapi.com"],
+    )
+    assert res_none.exit_code == 0, res_none.stderr
+    assert res_none.stderr == ""
+
+    # 2. Does not store ambient env secrets when updating metadata with an unlocked vault configured
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    res_update = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--timeout", "30"],
+    )
+    assert res_update.exit_code == 0, res_update.stderr
+    assert res_update.stderr == ""
+    assert not vault_path.exists()
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="uat"
+        ).get_credentials()
+        is None
+    )
