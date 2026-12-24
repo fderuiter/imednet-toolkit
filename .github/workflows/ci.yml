@@ -255,8 +255,6 @@ jobs:
         with:
           path: .mypy_cache
           key: mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
-          restore-keys: |
-            mypy-${{ runner.os }}-py3.12-
 
       - name: Run Workspace Quality & Security Gates
         run: |
@@ -739,8 +737,6 @@ jobs:
         with:
           path: .mypy_cache/docs
           key: mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
-          restore-keys: |
-            mypy-docs-${{ runner.os }}-py3.12-
 
       - name: Build and Validate Documentation
         env:
