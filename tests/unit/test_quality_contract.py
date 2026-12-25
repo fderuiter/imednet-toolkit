@@ -4498,7 +4498,19 @@ DEPENDABOT_MAX_OPEN_PRS: dict[str, int] = {
     "docker-compose": 2,
     "pip": 2,
 }
-DEPENDABOT_UV_MANAGED_TOOLS: frozenset[str] = frozenset({"ruff", "typos"})
+DEPENDABOT_UV_QUALITY_TOOLS: frozenset[str] = frozenset(
+    {
+        "ruff",
+        "typos",
+        "pylint",
+        "mypy",
+        "vulture",
+        "zizmor",
+        "pre-commit",
+        "pip-audit",
+    }
+)
+DEPENDABOT_UV_MANAGED_TOOLS: frozenset[str] = DEPENDABOT_UV_QUALITY_TOOLS
 DEPENDABOT_PIP_ALLOWED_TOOLS: frozenset[str] = frozenset({"hatchling", "semgrep"})
 DEPENDABOT_PIP_REQUIRED_DIRS: frozenset[str] = frozenset({"/", "/.github/requirements"})
 DEPENDABOT_VALID_DAYS: frozenset[str] = frozenset(
@@ -4525,6 +4537,53 @@ def _validate_dependabot_schedule(ecosystem: str, schedule: object) -> tuple[str
     return (day, time_value)
 
 
+def _validate_dependabot_uv_groups(groups: dict[object, object]) -> None:
+    """Validate that uv Dependabot groups partition runtime deps from quality tools."""
+    dependencies = groups.get("dependencies")
+    assert isinstance(dependencies, dict), "'uv' entry must define a 'dependencies' group"
+    assert dependencies.get("patterns") == ["*"], (
+        "'uv' group 'dependencies' must match patterns ['*']"
+    )
+    assert dependencies.get("dependency-type") != "development", (
+        "'uv' group 'dependencies' must not split by dependency-type: 'development'"
+    )
+    exclude_patterns = dependencies.get("exclude-patterns")
+    assert isinstance(exclude_patterns, list) and all(
+        isinstance(pattern, str) for pattern in exclude_patterns
+    ), "'uv' group 'dependencies' must define string exclude-patterns for quality tools"
+    missing_excluded = sorted(DEPENDABOT_UV_QUALITY_TOOLS - set(exclude_patterns))
+    assert not missing_excluded, (
+        f"'uv' group 'dependencies' exclude-patterns is missing quality tools: {missing_excluded!r}"
+    )
+    assert set(exclude_patterns) == DEPENDABOT_UV_QUALITY_TOOLS and len(exclude_patterns) == len(
+        DEPENDABOT_UV_QUALITY_TOOLS
+    ), (
+        "'uv' group 'dependencies' exclude-patterns must match "
+        f"{sorted(DEPENDABOT_UV_QUALITY_TOOLS)!r}, got {exclude_patterns!r}"
+    )
+
+    linters = groups.get("linters-and-quality-tools")
+    assert isinstance(linters, dict), "'uv' entry must define a 'linters-and-quality-tools' group"
+    assert linters.get("dependency-type") != "development", (
+        "'uv' group 'linters-and-quality-tools' must not use dependency-type: 'development'"
+    )
+    linter_patterns = linters.get("patterns")
+    assert isinstance(linter_patterns, list) and all(
+        isinstance(pattern, str) for pattern in linter_patterns
+    ), "'uv' group 'linters-and-quality-tools' must define string patterns for quality tools"
+    missing_linter_patterns = sorted(DEPENDABOT_UV_QUALITY_TOOLS - set(linter_patterns))
+    assert not missing_linter_patterns, (
+        "'uv' group 'linters-and-quality-tools' patterns is missing quality tools: "
+        f"{missing_linter_patterns!r}"
+    )
+    assert set(linter_patterns) == DEPENDABOT_UV_QUALITY_TOOLS and len(linter_patterns) == len(
+        DEPENDABOT_UV_QUALITY_TOOLS
+    ), (
+        "'uv' group 'linters-and-quality-tools' patterns must match "
+        f"{sorted(DEPENDABOT_UV_QUALITY_TOOLS)!r}, got {linter_patterns!r}"
+    )
+
+
 def _validate_dependabot_groups(ecosystem: str, groups: object) -> None:
     """Validate Dependabot routine update groups exclude major and security updates."""
     assert isinstance(groups, dict) and groups, (
@@ -4547,6 +4606,8 @@ def _validate_dependabot_groups(ecosystem: str, groups: object) -> None:
             f"{ecosystem!r} group {group_name!r} must restrict update-types to "
             f"['minor', 'patch'], got {update_types!r}"
         )
+    if ecosystem == "uv":
+        _validate_dependabot_uv_groups(groups)
 
 
 def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
@@ -4624,7 +4685,7 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
 
 
 def _validate_dependabot_uv_ignores(ignores: object) -> None:
-    """Validate that the uv Dependabot entry does not ignore ruff or typos."""
+    """Validate that the uv Dependabot entry does not ignore managed quality tools."""
     if ignores is None:
         return
     assert isinstance(ignores, list), "'uv' ignore block must be a list when present"
@@ -4632,7 +4693,7 @@ def _validate_dependabot_uv_ignores(ignores: object) -> None:
         assert isinstance(rule, dict), "'uv' ignore rules must be mappings"
         dep_name = rule.get("dependency-name")
         assert dep_name not in DEPENDABOT_UV_MANAGED_TOOLS, (
-            f"'uv' entry must not ignore {dep_name!r}; Dependabot manages ruff and typos directly"
+            f"'uv' entry must not ignore {dep_name!r}; Dependabot manages quality tools directly"
         )
 
 
@@ -4727,17 +4788,69 @@ def test_dependabot_hardening_contract() -> None:
     with pytest.raises(AssertionError, match="major"):
         _validate_dependabot_hardening_contract(includes_major)
 
-    # Negative check: ignoring ruff in uv entry fails
-    ignored_ruff = copy.deepcopy(config)
-    ignored_ruff["updates"][0]["ignore"] = [{"dependency-name": "ruff"}]
-    with pytest.raises(AssertionError, match="ruff"):
-        _validate_dependabot_hardening_contract(ignored_ruff)
+    # Negative check: ignoring any managed quality tool in uv entry fails
+    for tool in sorted(DEPENDABOT_UV_QUALITY_TOOLS):
+        ignored_tool = copy.deepcopy(config)
+        ignored_tool["updates"][0]["ignore"] = [{"dependency-name": tool}]
+        with pytest.raises(AssertionError, match=re.escape(tool)):
+            _validate_dependabot_hardening_contract(ignored_tool)
 
-    # Negative check: ignoring typos in uv entry fails
-    ignored_typos = copy.deepcopy(config)
-    ignored_typos["updates"][0]["ignore"] = [{"dependency-name": "typos"}]
-    with pytest.raises(AssertionError, match="typos"):
-        _validate_dependabot_hardening_contract(ignored_typos)
+    # Negative check: missing exclude-patterns or dropping any quality tool from dependencies fails
+    missing_exclude = copy.deepcopy(config)
+    missing_exclude["updates"][0]["groups"]["dependencies"].pop("exclude-patterns")
+    with pytest.raises(AssertionError, match="exclude-patterns"):
+        _validate_dependabot_hardening_contract(missing_exclude)
+
+    for tool in sorted(DEPENDABOT_UV_QUALITY_TOOLS):
+        dropped_exclude = copy.deepcopy(config)
+        dropped_exclude["updates"][0]["groups"]["dependencies"]["exclude-patterns"] = [
+            pattern
+            for pattern in dropped_exclude["updates"][0]["groups"]["dependencies"][
+                "exclude-patterns"
+            ]
+            if pattern != tool
+        ]
+        with pytest.raises(AssertionError, match=re.escape(tool)):
+            _validate_dependabot_hardening_contract(dropped_exclude)
+
+    # Negative check: missing linters-and-quality-tools group or dropping any tool from it fails
+    missing_linter_group = copy.deepcopy(config)
+    missing_linter_group["updates"][0]["groups"].pop("linters-and-quality-tools")
+    with pytest.raises(AssertionError, match="linters-and-quality-tools"):
+        _validate_dependabot_hardening_contract(missing_linter_group)
+
+    for tool in sorted(DEPENDABOT_UV_QUALITY_TOOLS):
+        dropped_linter_pattern = copy.deepcopy(config)
+        dropped_linter_pattern["updates"][0]["groups"]["linters-and-quality-tools"]["patterns"] = [
+            pattern
+            for pattern in dropped_linter_pattern["updates"][0]["groups"][
+                "linters-and-quality-tools"
+            ]["patterns"]
+            if pattern != tool
+        ]
+        with pytest.raises(AssertionError, match=re.escape(tool)):
+            _validate_dependabot_hardening_contract(dropped_linter_pattern)
+
+    # Negative check: linters-and-quality-tools must keep applies-to and exclude major updates
+    missing_linter_applies_to = copy.deepcopy(config)
+    missing_linter_applies_to["updates"][0]["groups"]["linters-and-quality-tools"].pop("applies-to")
+    with pytest.raises(AssertionError, match="applies-to"):
+        _validate_dependabot_hardening_contract(missing_linter_applies_to)
+
+    linter_major = copy.deepcopy(config)
+    linter_major["updates"][0]["groups"]["linters-and-quality-tools"]["update-types"] = [
+        "major",
+        "minor",
+        "patch",
+    ]
+    with pytest.raises(AssertionError, match="major"):
+        _validate_dependabot_hardening_contract(linter_major)
+
+    # Negative check: dependency-type: development is rejected on uv groups
+    dev_type_split = copy.deepcopy(config)
+    dev_type_split["updates"][0]["groups"]["dependencies"]["dependency-type"] = "development"
+    with pytest.raises(AssertionError, match="dependency-type"):
+        _validate_dependabot_hardening_contract(dev_type_split)
 
     # Negative check: removing pip ecosystem fails
     missing_pip = copy.deepcopy(config)
