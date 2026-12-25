@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.3.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.2.0...imednet-v2.3.0) (2026-12-25)
+
+
+### Features
+
+* **cli:** add secure credential inputs and redaction for SQL and MongoDB exports ([#2505](https://github.com/fderuiter/imednet-toolkit/issues/2505)) ([a0bb824](https://github.com/fderuiter/imednet-toolkit/commit/a0bb824bf32c79aaae25b83bd742e7986f9d3d7f))
+
+
+### Bug Fixes
+
+* **auth:** guard dotted find_spec probes against missing parent packages ([#2515](https://github.com/fderuiter/imednet-toolkit/issues/2515)) ([3538193](https://github.com/fderuiter/imednet-toolkit/commit/3538193fd46fa350bc92cefa0324694978044d4d))
+* **auth:** prefer explicit vault intent in auto credential store resolution ([#2509](https://github.com/fderuiter/imednet-toolkit/issues/2509)) ([a7d6404](https://github.com/fderuiter/imednet-toolkit/commit/a7d64047a9080de22d50d6b971de03713b191560))
+* **auth:** require unlock for v2 vault clear and add logout unlock controls ([#2516](https://github.com/fderuiter/imednet-toolkit/issues/2516)) ([b2ce210](https://github.com/fderuiter/imednet-toolkit/commit/b2ce210c8069fe0d518f415cea6c26bd7c36f1b8))
+* **auth:** restrict vault parent directory chmod to new or default directories ([#2521](https://github.com/fderuiter/imednet-toolkit/issues/2521)) ([9e8dbe2](https://github.com/fderuiter/imednet-toolkit/commit/9e8dbe248e6ba845501cec860dac71a8de3f3982))
+* **auth:** surface profile errors and resolve env-backed profiles in auth status ([#2510](https://github.com/fderuiter/imednet-toolkit/issues/2510)) ([f0cc518](https://github.com/fderuiter/imednet-toolkit/commit/f0cc518cd30dfdcd9a10654135c26215bb1fdfb9))
+* **cli:** add stdin secret flags, env fallback, and warnings to auth login and profile add ([#2522](https://github.com/fderuiter/imednet-toolkit/issues/2522)) ([04944b7](https://github.com/fderuiter/imednet-toolkit/commit/04944b71c0c28dd2eae88788c023d3c4643f7cd5))
+* **cli:** validate credential backend before secret prompts in auth login ([#2520](https://github.com/fderuiter/imednet-toolkit/issues/2520)) ([727c63f](https://github.com/fderuiter/imednet-toolkit/commit/727c63f5ba6f3b1df74cd991275bcfc1e8bd816f))
+* **profiles:** enforce strict profile-scoped study key resolution ([#2507](https://github.com/fderuiter/imednet-toolkit/issues/2507)) ([3101406](https://github.com/fderuiter/imednet-toolkit/commit/310140635e0d16965e7caaed472d0385185e25ff))
+* **sdk:** unify SDK context entry via ExitStack and SDK-aware profile binding ([#2508](https://github.com/fderuiter/imednet-toolkit/issues/2508)) ([3053bf6](https://github.com/fderuiter/imednet-toolkit/commit/3053bf67e5069cd6881cf0d09b298acd3494cbe5))
+
 ## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.1.0...imednet-v2.2.0) (2026-12-19)
 
 
