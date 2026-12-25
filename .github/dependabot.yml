@@ -15,6 +15,29 @@ updates:
         applies-to: "version-updates"
         patterns:
           - "*"
+        exclude-patterns:
+          - "ruff"
+          - "typos"
+          - "pylint"
+          - "mypy"
+          - "vulture"
+          - "zizmor"
+          - "pre-commit"
+          - "pip-audit"
+        update-types:
+          - "minor"
+          - "patch"
+      linters-and-quality-tools:
+        applies-to: "version-updates"
+        patterns:
+          - "ruff"
+          - "typos"
+          - "pylint"
+          - "mypy"
+          - "vulture"
+          - "zizmor"
+          - "pre-commit"
+          - "pip-audit"
         update-types:
           - "minor"
           - "patch"
