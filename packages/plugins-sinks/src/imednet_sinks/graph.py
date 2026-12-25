@@ -72,7 +72,7 @@ import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -116,6 +116,8 @@ from imednet.spi.sinks import (
 )
 from imednet.spi.utils import is_async_facade
 
+from ._repr import format_uri_sink_config_repr
+
 _CYPHER_PROP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 logger = logging.getLogger(__name__)
@@ -138,10 +140,14 @@ class Neo4jSinkConfig(SinkConfig):
     """
 
     uri: str = ""
-    auth: tuple[str, str] = ("", "")
+    auth: tuple[str, str] = field(default=("", ""), repr=False)
     database: str = "neo4j"
     modified_since: datetime | str | None = None
     ledger_path: str | Path | None = None
+
+    def __repr__(self) -> str:
+        """Return a safe representation with credentials redacted."""
+        return format_uri_sink_config_repr(self)
 
     def __post_init__(self) -> None:
         """Validate Neo4j config properties after initialization."""
