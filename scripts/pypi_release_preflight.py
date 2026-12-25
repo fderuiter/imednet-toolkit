@@ -43,6 +43,11 @@ def _query_http_status(url: str, *, timeout: float = 30.0) -> int:
         return int(exc.code)
 
 
+def query_http_status(url: str, *, timeout: float = 30.0) -> int:
+    """Return the HTTP status code for a validated http(s) PyPI JSON metadata URL."""
+    return _query_http_status(url, timeout=timeout)
+
+
 def check_publication_state(
     package_dir: str,
     *,

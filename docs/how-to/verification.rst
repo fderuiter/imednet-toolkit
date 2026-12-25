@@ -52,9 +52,20 @@ and the typing targets), ``hatch run verify-tests`` (offline workspace tests and
 sdist archive inspection, clean-room sdist wheel rebuilds, tightened internal
 ``Requires-Dist`` SemVer major bounds (``<{major + 1}.0.0`` for ``>=1.0.0``,
 ``<0.{minor + 1}.0`` for ``0.x``), ``imednet.spi`` AST lower-bound and published
-plugin tag compatibility (rebuilding each unchanged tag with its tagged
-``scripts/tighten_dependencies.py`` so legacy ``2.2.0``-era ``<2.3.0`` tags are
-not masked before their one-time transitional companion patch release), PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
+plugin tag compatibility (on minor or major ``core`` version bumps,
+``verify_published_plugin_tags_against_core`` queries PyPI
+``/pypi/{name}/{version}/json`` using the shared
+``scripts/pypi_release_preflight.py`` HTTP status helper and
+``--pypi-base-url`` / ``PYPI_BASE_URL``: HTTP 200 rebuilds each unchanged tag
+with its tagged ``scripts/tighten_dependencies.py``, verifies ``imednet.spi``
+AST imports, and installs/imports it against ``HEAD`` ``core`` so published
+legacy ``<2.3.0`` tags are not masked; HTTP 404 still enforces ``imednet.spi``
+AST compatibility against ``HEAD`` ``core``, logs an explicit warning, and
+skips historical wheel installation; non-200/404 statuses and network errors
+fail closed with ``ConsumptionValidationError``. Ordinary PRs without a
+minor/major ``core`` bump issue no PyPI network calls, and unit tests in
+``tests/unit/test_validate_package_consumption.py`` stay completely offline via
+an injectable ``pypi_status_checker`` or local ``http.server`` fixture), PEP 561 ``py.typed`` / ``mypy --strict`` consumer typing, and
 optional-dependency smoke checks across all workspace packages and 21 extras;
 pass ``--wheel-dir <dir> --require-prebuilt`` alongside
 ``uv run --locked --inexact --only-group release twine check --strict <dir>/*`` to enforce exact
