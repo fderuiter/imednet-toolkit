@@ -13,6 +13,8 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import urllib.error
+import urllib.parse
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -21,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import tighten_dependencies
+    from scripts import pypi_release_preflight, tighten_dependencies
 except ImportError:
+    import pypi_release_preflight  # type: ignore[no-redef,import-not-found]
     import tighten_dependencies  # type: ignore[no-redef,import-not-found]
 
 ROOT = Path(__file__).parent.parent.resolve()
@@ -933,6 +936,66 @@ def _build_tagged_plugin_wheel(
         return built
 
 
+def _resolve_pypi_base_url(pypi_base_url: str | None) -> str:
+    """Resolve the effective PyPI base URL from argument, environment, or default."""
+    return (
+        pypi_base_url
+        or os.environ.get("PYPI_BASE_URL")
+        or pypi_release_preflight.DEFAULT_PYPI_BASE_URL
+    )
+
+
+def _extract_tagged_plugin_spi_imports(
+    tag: str,
+    pkg_folder: str,
+    repo_root: Path,
+) -> list[tuple[str, str, str | None, bool]]:
+    """Extract ``imednet.spi`` AST imports directly from *pkg_folder* at git *tag*."""
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise ConsumptionValidationError("Required tool 'git' was not found on PATH.")
+
+    archive_proc = subprocess.run(
+        [git_bin, "archive", tag, f"{pkg_folder}/src"],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if archive_proc.returncode != 0:
+        archive_proc = subprocess.run(
+            [git_bin, "archive", tag, pkg_folder],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+    if archive_proc.returncode != 0:
+        stderr = (
+            archive_proc.stderr.decode("utf-8", errors="replace") if archive_proc.stderr else ""
+        )
+        raise ConsumptionValidationError(
+            f"Unable to read '{pkg_folder}' from git tag '{tag}': {stderr.strip()}"
+        )
+
+    collected: list[tuple[str, str, str | None, bool]] = []
+    saw_python_module = False
+    with tarfile.open(fileobj=io.BytesIO(archive_proc.stdout)) as tf:
+        for member in sorted(tf.getmembers(), key=lambda m: m.name):
+            if not member.isfile() or not member.name.endswith(".py"):
+                continue
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                continue
+            saw_python_module = True
+            source = extracted.read().decode("utf-8")
+            collected.extend(extract_spi_imports_from_source(source, f"{tag}:{member.name}"))
+
+    if not saw_python_module:
+        raise ConsumptionValidationError(
+            f"Git tag '{tag}' contains no Python modules under '{pkg_folder}'."
+        )
+    return collected
+
+
 def verify_published_plugin_tags_against_core(
     core_wheel: Path,
     *,
@@ -940,8 +1003,10 @@ def verify_published_plugin_tags_against_core(
     manifest_path: Path = MANIFEST_PATH,
     packages_dir: Path = PACKAGES_DIR,
     uv_lock_path: Path = UV_LOCK_PATH,
+    pypi_base_url: str | None = None,
+    pypi_status_checker: Callable[[str], int] | None = None,
 ) -> None:
-    """Verify unchanged published plugin tags install and import cleanly against ``HEAD`` ``core``."""
+    """Verify unchanged companion plugin tags against ``HEAD`` ``core`` with PyPI publication checks."""
     if not manifest_path.is_file():
         return
     git_tags = _list_git_tags(repo_root)
@@ -973,7 +1038,7 @@ def verify_published_plugin_tags_against_core(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     discovered = discover_workspace_import_packages(packages_dir)
 
-    unchanged_published: list[tuple[str, str, str, str]] = []
+    unchanged_published: list[tuple[str, str, str, str, str]] = []
     git_bin = shutil.which("git")
     for pkg_path, pkg_name, import_pkg in discovered:
         if pkg_name == "imednet":
@@ -999,16 +1064,69 @@ def verify_published_plugin_tags_against_core(
                 if tag_manifest_data.get("packages/core") == core_ver_str:
                     continue
 
-        unchanged_published.append((pkg_folder, pkg_name, import_pkg, plugin_tag))
+        unchanged_published.append(
+            (pkg_folder, pkg_name, import_pkg, str(manifest_ver), plugin_tag)
+        )
 
     if not unchanged_published:
         return
 
-    uv_bin = _resolve_uv()
+    effective_pypi_base_url = _resolve_pypi_base_url(pypi_base_url).rstrip("/")
+    status_checker = (
+        pypi_status_checker
+        if pypi_status_checker is not None
+        else pypi_release_preflight.query_http_status
+    )
+
+    uv_bin: str | None = None
     head_core_sources = load_core_sources_from_wheel(core_wheel)
     resolve_head_exports = build_spi_export_resolver(head_core_sources)
 
-    for pkg_folder, pkg_name, import_pkg, plugin_tag in unchanged_published:
+    for pkg_folder, pkg_name, import_pkg, manifest_ver, plugin_tag in unchanged_published:
+        quoted_name = urllib.parse.quote(pkg_name, safe="")
+        quoted_version = urllib.parse.quote(manifest_ver, safe="")
+        release_url = f"{effective_pypi_base_url}/pypi/{quoted_name}/{quoted_version}/json"
+        try:
+            pypi_status = status_checker(release_url)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise ConsumptionValidationError(
+                f"Failed to verify PyPI publication status for plugin tag '{plugin_tag}' "
+                f"({pkg_name}=={manifest_ver}) at {release_url}: {exc}"
+            ) from exc
+
+        if pypi_status == 404:
+            spi_imports = _extract_tagged_plugin_spi_imports(plugin_tag, pkg_folder, repo_root)
+            for location, mod_name, sym_name, is_attr_lookup in spi_imports:
+                err = _check_spi_reference(
+                    location,
+                    mod_name,
+                    sym_name,
+                    resolve_head_exports,
+                    allow_parent_symbol_fallback=is_attr_lookup,
+                )
+                if err is not None:
+                    raise ConsumptionValidationError(
+                        f"Unpublished plugin tag '{plugin_tag}' fails imednet.spi compatibility "
+                        f"against HEAD imednet=={core_ver_str}: {err}"
+                    )
+            print(
+                f"WARNING: plugin tag '{plugin_tag}' ({pkg_name}=={manifest_ver}) is not "
+                f"published on PyPI ({release_url} returned HTTP 404); verified "
+                f"{len(spi_imports)} imednet.spi AST import reference(s) against HEAD "
+                f"imednet=={core_ver_str} and skipping historical wheel installation.",
+                file=sys.stderr,
+            )
+            continue
+
+        if pypi_status != 200:
+            raise ConsumptionValidationError(
+                f"Unexpected HTTP status {pypi_status} from PyPI metadata endpoint {release_url} "
+                f"while verifying plugin tag '{plugin_tag}' ({pkg_name}=={manifest_ver})."
+            )
+
+        if uv_bin is None:
+            uv_bin = _resolve_uv()
+
         print(
             f"Verifying published plugin tag '{plugin_tag}' compatibility against "
             f"HEAD imednet=={core_ver_str}..."
@@ -1106,6 +1224,8 @@ def verify_release_distribution(
     packages_dir: Path = PACKAGES_DIR,
     manifest_path: Path = MANIFEST_PATH,
     uv_lock_path: Path = UV_LOCK_PATH,
+    pypi_base_url: str | None = None,
+    pypi_status_checker: Callable[[str], int] | None = None,
 ) -> None:
     """Validate built release wheel metadata, ``Requires-Dist`` bounds, and tag/SPI compatibility."""
     wheels = sorted(wheel_dir.glob("*.whl"))
@@ -1142,6 +1262,8 @@ def verify_release_distribution(
                 manifest_path=manifest_path,
                 packages_dir=packages_dir,
                 uv_lock_path=uv_lock_path,
+                pypi_base_url=pypi_base_url,
+                pypi_status_checker=pypi_status_checker,
             )
 
 
@@ -2653,6 +2775,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional JSON array or comma-separated list of workspace packages in the release plan.",
     )
+    parser.add_argument(
+        "--pypi-base-url",
+        type=str,
+        default=None,
+        help="PyPI base URL for companion publication checks (defaults to PYPI_BASE_URL env var or https://pypi.org).",
+    )
     return parser.parse_args(argv)
 
 
@@ -2687,6 +2815,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 packages_dir=PACKAGES_DIR,
                 manifest_path=MANIFEST_PATH,
                 uv_lock_path=UV_LOCK_PATH,
+                pypi_base_url=args.pypi_base_url,
             )
         except Exception as e:
             print(f"FAILED release compatibility validation: {e}", file=sys.stderr)
@@ -2727,6 +2856,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     manifest_path=MANIFEST_PATH,
                     packages_dir=PACKAGES_DIR,
                     uv_lock_path=UV_LOCK_PATH,
+                    pypi_base_url=args.pypi_base_url,
                 )
             verify_sdists(sdist_dir, PACKAGES_DIR)
             verify_sdist_clean_room_rebuilds(

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import http.server
 import io
 import json
 import subprocess
 import sys
 import tarfile
+import threading
+import urllib.error
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -1058,7 +1061,7 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
     subprocess.run([git_bin, "tag", "imednet-v2.2.0"], cwd=repo_dir, check=True)
     subprocess.run([git_bin, "tag", "imednet-tui-v1.1.0"], cwd=repo_dir, check=True)
 
-    # 1. Patch bump of core (2.2.0 -> 2.2.1) without plugin bump succeeds
+    # 1. Patch bump of core (2.2.0 -> 2.2.1) without plugin bump succeeds without querying PyPI
     _write_pkg("core", "imednet", "imednet", "2.2.1", [])
     manifest_path.write_text(
         json.dumps({"packages/core": "2.2.1", "packages/plugins-tui": "1.1.0"}),
@@ -1068,15 +1071,18 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
     patch_dist.mkdir()
     vpc._build_single_wheel(uv_bin, core_dir, patch_dist)
     patch_core_whl = next(patch_dist.glob("imednet-*.whl"))
+    patch_queries: list[str] = []
     vpc.verify_published_plugin_tags_against_core(
         patch_core_whl,
         repo_root=repo_dir,
         manifest_path=manifest_path,
         packages_dir=repo_dir / "packages",
         uv_lock_path=tmp_path / "none.lock",
+        pypi_status_checker=lambda url: (patch_queries.append(url), 200)[1],
     )
+    assert patch_queries == []
 
-    # 2. Minor bump of core (2.2.0 -> 2.3.0) with major-bounded plugin tag succeeds
+    # 2. Minor bump of core (2.2.0 -> 2.3.0) with major-bounded published (HTTP 200) plugin tag succeeds
     _write_pkg("core", "imednet", "imednet", "2.3.0", [])
     manifest_path.write_text(
         json.dumps({"packages/core": "2.3.0", "packages/plugins-tui": "1.1.0"}),
@@ -1086,6 +1092,7 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
     minor_dist.mkdir()
     vpc._build_single_wheel(uv_bin, core_dir, minor_dist)
     assert any(minor_dist.glob("imednet-*.whl"))
+    published_queries: list[str] = []
     vpc.verify_release_distribution(
         minor_dist,
         package="core",
@@ -1094,7 +1101,9 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
         packages_dir=repo_dir / "packages",
         manifest_path=manifest_path,
         uv_lock_path=tmp_path / "none.lock",
+        pypi_status_checker=lambda url: (published_queries.append(url), 200)[1],
     )
+    assert published_queries == ["https://pypi.org/pypi/imednet-tui/1.1.0/json"]
 
     # 3. Minor bump of core (2.2.0 -> 2.3.0) still fails if an imednet.spi symbol is removed
     _write_pkg("core", "imednet", "imednet", "2.3.0", [], spi_body="# SpiToken removed\n")
@@ -1113,9 +1122,10 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
             packages_dir=repo_dir / "packages",
             manifest_path=manifest_path,
             uv_lock_path=tmp_path / "none.lock",
+            pypi_status_checker=lambda _url: 200,
         )
 
-    # 4. Major bump of core (2.2.0 -> 3.0.0) while published plugin stays on <3.0.0 fails
+    # 4. Major bump of core (2.2.0 -> 3.0.0) while published (HTTP 200) plugin stays on <3.0.0 fails
     _write_pkg("core", "imednet", "imednet", "3.0.0", [])
     manifest_path.write_text(
         json.dumps({"packages/core": "3.0.0", "packages/plugins-tui": "1.1.0"}),
@@ -1136,14 +1146,16 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
             packages_dir=repo_dir / "packages",
             manifest_path=manifest_path,
             uv_lock_path=tmp_path / "none.lock",
+            pypi_status_checker=lambda _url: 200,
         )
 
-    # 5. Bumping plugins-tui to 2.0.0 alongside major core 3.0.0 resolves the conflict
+    # 5. Bumping plugins-tui to 2.0.0 alongside major core 3.0.0 resolves the conflict without PyPI calls
     _write_pkg("plugins-tui", "imednet-tui", "imednet_tui", "2.0.0", ["imednet>=3.0.0,<4.0.0"])
     manifest_path.write_text(
         json.dumps({"packages/core": "3.0.0", "packages/plugins-tui": "2.0.0"}),
         encoding="utf-8",
     )
+    co_bumped_queries: list[str] = []
     vpc.verify_release_distribution(
         major_dist,
         package="core",
@@ -1152,13 +1164,17 @@ def test_verify_published_plugin_tags_against_core_allows_minor_and_flags_major_
         packages_dir=repo_dir / "packages",
         manifest_path=manifest_path,
         uv_lock_path=tmp_path / "none.lock",
+        pypi_status_checker=lambda url: (co_bumped_queries.append(url), 200)[1],
     )
+    assert co_bumped_queries == []
 
 
 def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Published tags carrying a legacy single-minor tightener still fail minor core bumps."""
+    """Published legacy <2.3.0 tags fail, unpublished 404 tags still check SPI, and errors fail closed."""
     git_bin = vpc.shutil.which("git")
     uv_bin = vpc.shutil.which("uv")
     assert git_bin is not None and uv_bin is not None
@@ -1179,7 +1195,15 @@ def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
         capture_output=True,
     )
 
-    def _write_pkg(folder: str, dist_name: str, import_pkg: str, ver: str, deps: list[str]) -> Path:
+    def _write_pkg(
+        folder: str,
+        dist_name: str,
+        import_pkg: str,
+        ver: str,
+        deps: list[str],
+        *,
+        spi_body: str = "class SpiToken:\n    pass\n",
+    ) -> Path:
         pkg_dir = repo_dir / "packages" / folder
         src_pkg = pkg_dir / "src" / import_pkg
         src_pkg.mkdir(parents=True, exist_ok=True)
@@ -1189,7 +1213,7 @@ def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
             spi_dir = src_pkg / "spi"
             spi_dir.mkdir(exist_ok=True)
             (src_pkg / "__init__.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
-            (spi_dir / "__init__.py").write_text("class SpiToken:\n    pass\n", encoding="utf-8")
+            (spi_dir / "__init__.py").write_text(spi_body, encoding="utf-8")
         else:
             (src_pkg / "__init__.py").write_text(
                 "from imednet.spi import SpiToken\nTOKEN = SpiToken\n", encoding="utf-8"
@@ -1240,7 +1264,7 @@ def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
     subprocess.run([git_bin, "tag", "imednet-v2.2.0"], cwd=repo_dir, check=True)
     subprocess.run([git_bin, "tag", "imednet-tui-v1.2.0"], cwd=repo_dir, check=True)
 
-    # Minor core bump (2.2.0 -> 2.3.0) must still reject the legacy <2.3.0 tag
+    # Minor core bump (2.2.0 -> 2.3.0)
     _write_pkg("core", "imednet", "imednet", "2.3.0", [])
     manifest_path.write_text(
         json.dumps({"packages/core": "2.3.0", "packages/plugins-tui": "1.2.0"}),
@@ -1249,6 +1273,8 @@ def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
     minor_dist = tmp_path / "legacy_minor_dist"
     minor_dist.mkdir()
     vpc._build_single_wheel(uv_bin, core_dir, minor_dist)
+
+    # 1. PyPI HTTP 200: must still reject the legacy <2.3.0 tag via historical wheel install
     with pytest.raises(
         vpc.ConsumptionValidationError,
         match="Published plugin tag 'imednet-tui-v1.2.0'.*cannot install cleanly against HEAD imednet==2.3.0",
@@ -1261,7 +1287,156 @@ def test_verify_published_plugin_tags_does_not_mask_legacy_single_minor_tag(
             packages_dir=repo_dir / "packages",
             manifest_path=manifest_path,
             uv_lock_path=tmp_path / "none.lock",
+            pypi_status_checker=lambda _url: 200,
         )
+
+    # 2. PyPI HTTP 404: skips historical wheel install with explicit warning when SPI is compatible
+    capsys.readouterr()
+    vpc.verify_release_distribution(
+        minor_dist,
+        package="core",
+        releasing_packages=["core"],
+        repo_root=repo_dir,
+        packages_dir=repo_dir / "packages",
+        manifest_path=manifest_path,
+        uv_lock_path=tmp_path / "none.lock",
+        pypi_status_checker=lambda _url: 404,
+    )
+    captured = capsys.readouterr()
+    assert "WARNING:" in captured.err
+    assert "imednet-tui-v1.2.0" in captured.err
+    assert "HTTP 404" in captured.err
+    assert "skipping historical wheel installation" in captured.err
+
+    # 3. PyPI HTTP 404 + broken imednet.spi symbol: must still fail SPI compatibility check
+    _write_pkg("core", "imednet", "imednet", "2.3.0", [], spi_body="# SpiToken removed\n")
+    broken_spi_dist = tmp_path / "legacy_broken_spi_dist"
+    broken_spi_dist.mkdir()
+    vpc._build_single_wheel(uv_bin, core_dir, broken_spi_dist)
+    with pytest.raises(
+        vpc.ConsumptionValidationError,
+        match="Unpublished plugin tag 'imednet-tui-v1.2.0' fails imednet.spi compatibility against HEAD imednet==2.3.0",
+    ):
+        vpc.verify_release_distribution(
+            broken_spi_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+            pypi_status_checker=lambda _url: 404,
+        )
+
+    # 4. PyPI HTTP 503: fails closed
+    with pytest.raises(
+        vpc.ConsumptionValidationError,
+        match="Unexpected HTTP status 503 from PyPI metadata endpoint",
+    ):
+        vpc.verify_release_distribution(
+            minor_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+            pypi_status_checker=lambda _url: 503,
+        )
+
+    # 5. Network error (URLError): fails closed
+    def _raise_network_error(_url: str) -> int:
+        raise urllib.error.URLError("DNS resolution failed")
+
+    with pytest.raises(
+        vpc.ConsumptionValidationError,
+        match="Failed to verify PyPI publication status.*DNS resolution failed",
+    ):
+        vpc.verify_release_distribution(
+            minor_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+            pypi_status_checker=_raise_network_error,
+        )
+
+    # 6. End-to-end offline HTTP server via PYPI_BASE_URL and --pypi-base-url
+    recorded_requests: list[tuple[str, str | None]] = []
+    response_code = {"status": 404}
+
+    class _PyPIHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            recorded_requests.append((self.path, self.headers.get("User-Agent")))
+            self.send_response(response_code["status"])
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PyPIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        parsed_args = vpc.parse_args(["--pypi-base-url", base_url])
+        assert parsed_args.pypi_base_url == base_url
+
+        # Uses PYPI_BASE_URL env var when pypi_base_url argument is omitted
+        monkeypatch.setenv("PYPI_BASE_URL", base_url)
+        vpc.verify_release_distribution(
+            minor_dist,
+            package="core",
+            releasing_packages=["core"],
+            repo_root=repo_dir,
+            packages_dir=repo_dir / "packages",
+            manifest_path=manifest_path,
+            uv_lock_path=tmp_path / "none.lock",
+        )
+        assert recorded_requests == [
+            ("/pypi/imednet-tui/1.2.0/json", vpc.pypi_release_preflight.USER_AGENT)
+        ]
+
+        # HTTP 500 from local server fails closed
+        response_code["status"] = 500
+        with pytest.raises(
+            vpc.ConsumptionValidationError,
+            match="Unexpected HTTP status 500 from PyPI metadata endpoint",
+        ):
+            vpc.verify_release_distribution(
+                minor_dist,
+                package="core",
+                releasing_packages=["core"],
+                repo_root=repo_dir,
+                packages_dir=repo_dir / "packages",
+                manifest_path=manifest_path,
+                uv_lock_path=tmp_path / "none.lock",
+                pypi_base_url=base_url,
+            )
+
+        # Invalid URL scheme fails closed via shared scheme validation
+        with pytest.raises(
+            vpc.ConsumptionValidationError,
+            match="PyPI metadata URL must be an http\\(s\\) URL",
+        ):
+            vpc.verify_release_distribution(
+                minor_dist,
+                package="core",
+                releasing_packages=["core"],
+                repo_root=repo_dir,
+                packages_dir=repo_dir / "packages",
+                manifest_path=manifest_path,
+                uv_lock_path=tmp_path / "none.lock",
+                pypi_base_url="file:///etc/passwd",
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_build_helpers_and_clean_room_rebuild_pass_build_constraints(
