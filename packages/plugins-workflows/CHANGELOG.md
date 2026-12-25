@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.2.0...imednet-workflows-v2.2.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **workflows:** remove --profile alias from validate-standards ([#2511](https://github.com/fderuiter/imednet-toolkit/issues/2511)) ([85ec9d6](https://github.com/fderuiter/imednet-toolkit/commit/85ec9d66f4eb212c843feb811c593b2aea0cd867))
+
 ## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.1.0...imednet-workflows-v2.2.0) (2026-12-19)
 
 

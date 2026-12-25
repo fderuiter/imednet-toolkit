@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.1](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.1.0...imednet-plugins-sinks-v2.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **sinks:** redact credentials in Neo4j and MongoDB sink config repr ([#2525](https://github.com/fderuiter/imednet-toolkit/issues/2525)) ([35b08d1](https://github.com/fderuiter/imednet-toolkit/commit/35b08d1d643711d8cc90d292389340339c4b2969))
+
 ## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.0.1...imednet-plugins-sinks-v2.1.0) (2026-12-19)
 
 
