@@ -1219,7 +1219,7 @@ jobs:
           CORE_RESULT: ${{ needs.publish-core.result }}
         run: |
           if [[ "$CORE_RESULT" == "success" && "$COMPANIONS_RESULT" != "success" ]]; then
-            python3 scripts/verify_pypi_parity.py --workspace-path packages/core --skip-extras-check
+            python3 scripts/verify_pypi_parity.py --workspace-path packages/core --core-extras-only
           else
             packages=$(jq -er '.[]' <<< "$PACKAGES_JSON")
             mapfile -t package_dirs <<< "$packages"

@@ -36,4 +36,4 @@ jobs:
           enable-cache: "false"
 
       - name: Verify PyPI Parity and Quick Start
-        run: python3 scripts/verify_pypi_parity.py
+        run: python3 scripts/verify_pypi_parity.py --workspace-path packages/core --core-extras-only

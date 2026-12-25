@@ -2807,7 +2807,7 @@ def test_verify_pypi_parity_step_flags_for_partial_and_full_publish(
     release_workflow: dict,
     tmp_path: Path,
 ) -> None:
-    """Verify verify-pypi-parity step passes core-only + --skip-extras-check on companion failure and all packages on full success."""
+    """Verify verify-pypi-parity step passes core-only + --core-extras-only on companion failure and all packages on full success."""
     parity_step = next(
         s
         for s in release_workflow["jobs"]["verify-pypi-parity"]["steps"]
@@ -2846,21 +2846,21 @@ with open({str(args_log)!r}, "w", encoding="utf-8") as fh:
         assert res.returncode == 0
         return json.loads(args_log.read_text(encoding="utf-8"))
 
-    # Partial failure: publish-core succeeded, publish-companions failed -> core-only + --skip-extras-check
+    # Partial failure: publish-core succeeded, publish-companions failed -> core-only + --core-extras-only
     assert _run_step(
         '["core", "plugins-sinks", "plugins-tui"]',
         core_result="success",
         companions_result="failure",
-    ) == ["--workspace-path", "packages/core", "--skip-extras-check"]
+    ) == ["--workspace-path", "packages/core", "--core-extras-only"]
 
-    # Core-only release: publish-core succeeded, publish-companions skipped -> core-only + --skip-extras-check
+    # Core-only release: publish-core succeeded, publish-companions skipped -> core-only + --core-extras-only
     assert _run_step(
         '["core"]',
         core_result="success",
         companions_result="skipped",
-    ) == ["--workspace-path", "packages/core", "--skip-extras-check"]
+    ) == ["--workspace-path", "packages/core", "--core-extras-only"]
 
-    # Full success: both succeeded -> all planned packages without --skip-extras-check
+    # Full success: both succeeded -> all planned packages without --core-extras-only or --skip-extras-check
     assert _run_step(
         '["core", "plugins-sinks", "plugins-tui"]',
         core_result="success",
@@ -2942,6 +2942,21 @@ def test_pypi_parity_workflows_and_script_contract(
         "COMPANIONS_RESULT": "${{ needs.publish-companions.result }}",
         "CORE_RESULT": "${{ needs.publish-core.result }}",
     }
+    assert (
+        "python3 scripts/verify_pypi_parity.py --workspace-path packages/core --core-extras-only"
+        in parity_step["run"]
+    )
+    assert "--skip-extras-check" not in parity_step["run"]
+
+    scheduled_parity_step = next(
+        s
+        for s in pypi_parity_workflow["jobs"]["verify-pypi-parity"]["steps"]
+        if s.get("name") == "Verify PyPI Parity and Quick Start"
+    )
+    assert (
+        scheduled_parity_step["run"].strip()
+        == "python3 scripts/verify_pypi_parity.py --workspace-path packages/core --core-extras-only"
+    )
 
     # README quick start and documented extras extraction
     snippet = vpp.extract_readme_quick_start(ROOT / "README.md")
@@ -2958,6 +2973,7 @@ def test_pypi_parity_workflows_and_script_contract(
         "neo4j",
         "snowflake",
     ]
+    assert vpp.extract_standalone_core_extras() == ["cli", "crypto", "duckdb", "keyring"]
 
     # Manifest distribution loading
     distributions = vpp.load_expected_distributions(MANIFEST_PATH, RELEASE_PLEASE_CONFIG_PATH)
@@ -3123,8 +3139,156 @@ report_path.write_text(
         assert len(pip_failures) == 1
         assert "imednet[export]" in pip_failures[0]
         assert "imednet-workflows" in pip_failures[0]
+
+        # --core-extras-only excludes companion-backed extras (export, mongodb, neo4j, snowflake, tui)
+        # so companion failure on 'export' does not fail standalone core extras verification
+        assert (
+            vpp.verify_documented_extras_dry_run(
+                "2.1.0",
+                core_extras_only=True,
+                pip_command=pip_cmd,
+            )
+            == []
+        )
     finally:
         os.environ.pop("STUB_PIP_MODE", None)
+
+
+def test_verify_pypi_parity_core_extras_only_flag_and_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify --core-extras-only filters to standalone core extras and forwards via main()."""
+    import verify_pypi_parity as vpp
+
+    seen_reqs: list[str] = []
+    stub_pip = tmp_path / "stub_pip.py"
+    req_log = tmp_path / "reqs.json"
+    stub_pip.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+req = args[-1]
+report_path = Path(args[args.index("--report") + 1])
+log_path = Path({str(req_log)!r})
+items = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
+items.append(req)
+log_path.write_text(json.dumps(items), encoding="utf-8")
+report_path.write_text(
+    json.dumps({{"install": [{{"metadata": {{"name": "imednet", "version": "2.2.0"}}}}]}}),
+    encoding="utf-8",
+)
+""",
+        encoding="utf-8",
+    )
+
+    assert (
+        vpp.verify_documented_extras_dry_run(
+            "2.2.0",
+            core_extras_only=True,
+            pip_command=[sys.executable, str(stub_pip)],
+        )
+        == []
+    )
+    seen_reqs = json.loads(req_log.read_text(encoding="utf-8"))
+    assert seen_reqs == [
+        "imednet[cli]",
+        "imednet[crypto]",
+        "imednet[duckdb]",
+        "imednet[keyring]",
+    ]
+
+    # Passing only companion extras with core_extras_only=True fails closed
+    with pytest.raises(ValueError, match="No standalone core extras remained"):
+        vpp.verify_documented_extras_dry_run(
+            "2.2.0",
+            extras=["export", "mongodb", "neo4j", "snowflake", "tui"],
+            core_extras_only=True,
+            pip_command=[sys.executable, str(stub_pip)],
+        )
+
+    # CLI flag --core-extras-only forwards core_extras_only=True into verify_documented_extras_dry_run
+    captured_kwargs: list[dict[str, object]] = []
+    monkeypatch.setattr(vpp, "verify_pypi_parity", lambda distributions, **kwargs: [])
+    monkeypatch.setattr(
+        vpp,
+        "verify_documented_extras_dry_run",
+        lambda version, **kwargs: captured_kwargs.append(kwargs) or [],
+    )
+    monkeypatch.setattr(vpp, "run_quick_start_smoke_test", lambda version, **kwargs: "ok")
+
+    assert vpp.main(["--workspace-path", "packages/core", "--core-extras-only"]) == 0
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["core_extras_only"] is True
+
+
+def test_run_quick_start_smoke_test_runs_cli_commands_with_isolated_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify run_quick_start_smoke_test runs offline CLI quickstart commands with isolated HOME/XDG_CONFIG_HOME."""
+    import verify_pypi_parity as vpp
+
+    cli_calls: list[tuple[list[str], dict[str, str], Path]] = []
+    fail_on_cmd: list[str] = []
+
+    def fake_which(name: str) -> str | None:
+        return "/usr/bin/uv" if name == "uv" else shutil.which(name)
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        assert cwd is not None
+        if cmd[:2] == ["/usr/bin/uv", "venv"]:
+            venv_dir = Path(cmd[2])
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (venv_dir / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+            (venv_dir / "bin" / "imednet").write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["/usr/bin/uv", "pip", "install"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0].endswith("/python"):
+            return subprocess.CompletedProcess(cmd, 0, "DEMO-STUDY: 1 subjects, 3 records\n", "")
+        if cmd[0].endswith("/imednet"):
+            assert env is not None
+            cli_calls.append((cmd[1:], env, cwd))
+            if fail_on_cmd and cmd[1:] == fail_on_cmd:
+                return subprocess.CompletedProcess(cmd, 2, "", "No such command")
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(vpp.shutil, "which", fake_which)
+    monkeypatch.setattr(vpp.subprocess, "run", fake_run)
+    monkeypatch.setenv("IMEDNET_API_KEY", "should-be-stripped")
+
+    output = vpp.run_quick_start_smoke_test("2.2.0", readme_path=ROOT / "README.md")
+    assert output == "DEMO-STUDY: 1 subjects, 3 records"
+    assert [args for args, _, _ in cli_calls] == [
+        ["profile", "add", "demo", "--simulation-mode", "--study-key", "DEMO-STUDY", "--use"],
+        ["studies", "use", "DEMO-STUDY"],
+        ["--no-interactive", "studies", "list"],
+        ["auth", "status"],
+    ]
+    for _, env, cwd in cli_calls:
+        assert env["HOME"] == str(cwd)
+        assert env["XDG_CONFIG_HOME"] == str(cwd)
+        assert "IMEDNET_API_KEY" not in env
+
+    # Non-zero CLI exit code fails smoke test
+    cli_calls.clear()
+    fail_on_cmd[:] = ["auth", "status"]
+    with pytest.raises(
+        RuntimeError, match=r"CLI quick start command 'imednet auth status' exited with code 2"
+    ):
+        vpp.run_quick_start_smoke_test("2.2.0", readme_path=ROOT / "README.md")
 
 
 def _validate_dependabot_config(config: dict) -> None:
