@@ -39,7 +39,7 @@ dev = [
     "python-dotenv>=1.2.2",
     "python-json-logger>=2.0.7,<5.0.0",
     "pygments>=2.19.2,<3.0.0",
-    "mypy>=1.15.0,<2.5.0",
+    "mypy>=1.15.0,<2.6.0",
 ]
 docs = [
     "furo<2026.0.0",
