@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,9 +23,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST_PATH = ROOT / ".release-please-manifest.json"
 DEFAULT_CONFIG_PATH = ROOT / "release-please-config.json"
+DEFAULT_CORE_PYPROJECT_PATH = ROOT / "packages" / "core" / "pyproject.toml"
 DEFAULT_README_PATH = ROOT / "README.md"
 DEFAULT_PYPI_BASE_URL = "https://pypi.org"
 USER_AGENT = "imednet-toolkit-pypi-parity"
+
+CLI_QUICK_START_COMMANDS: tuple[tuple[str, ...], ...] = (
+    ("profile", "add", "demo", "--simulation-mode", "--study-key", "DEMO-STUDY", "--use"),
+    ("studies", "use", "DEMO-STUDY"),
+    ("--no-interactive", "studies", "list"),
+    ("auth", "status"),
+)
+
+_REQUIREMENT_NAME_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
 
 _QUICK_START_SECTION_RE = re.compile(
     r"^##\s+Quick Start\b.*?(?=^##\s+|\Z)", re.MULTILINE | re.DOTALL
@@ -204,6 +215,53 @@ def extract_documented_core_extras(readme_path: Path = DEFAULT_README_PATH) -> l
     return extras
 
 
+def _normalize_dist_name(name: str) -> str:
+    return name.strip().lower().replace("_", "-")
+
+
+def extract_standalone_core_extras(
+    core_pyproject_path: Path = DEFAULT_CORE_PYPROJECT_PATH,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+) -> list[str]:
+    """Return extras from packages/core/pyproject.toml that do not depend on companion packages."""
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    packages_cfg = config.get("packages")
+    if not isinstance(packages_cfg, dict):
+        raise ValueError(f"Missing 'packages' mapping in {config_path}")
+
+    companion_names = {
+        _normalize_dist_name(pkg_name)
+        for pkg_cfg in packages_cfg.values()
+        if isinstance(pkg_cfg, dict)
+        and isinstance((pkg_name := pkg_cfg.get("package-name")), str)
+        and _normalize_dist_name(pkg_name) != "imednet"
+    }
+
+    pyproject = tomllib.loads(core_pyproject_path.read_text(encoding="utf-8"))
+    project = pyproject.get("project")
+    optional_deps = project.get("optional-dependencies") if isinstance(project, dict) else None
+    if not isinstance(optional_deps, dict) or not optional_deps:
+        raise ValueError(f"Missing [project.optional-dependencies] in {core_pyproject_path}")
+
+    standalone: list[str] = []
+    for extra, deps in optional_deps.items():
+        if not isinstance(extra, str) or not isinstance(deps, list):
+            continue
+        dep_names: set[str] = set()
+        for dep in deps:
+            if not isinstance(dep, str):
+                continue
+            match = _REQUIREMENT_NAME_RE.match(dep)
+            if match is not None:
+                dep_names.add(_normalize_dist_name(match.group(1)))
+        if dep_names.isdisjoint(companion_names):
+            standalone.append(extra)
+
+    if not standalone:
+        raise ValueError(f"Could not locate standalone core extras in {core_pyproject_path}")
+    return sorted(standalone)
+
+
 def _version_sort_key(version: str) -> tuple[int, ...]:
     """Convert a version string into a comparable numeric tuple."""
     parts = [int(part) for part in re.findall(r"\d+", version)]
@@ -244,6 +302,9 @@ def verify_documented_extras_dry_run(
     *,
     readme_path: Path = DEFAULT_README_PATH,
     extras: Sequence[str] | None = None,
+    core_extras_only: bool = False,
+    core_pyproject_path: Path = DEFAULT_CORE_PYPROJECT_PATH,
+    config_path: Path = DEFAULT_CONFIG_PATH,
     python_executable: str = sys.executable,
     pip_command: Sequence[str] | None = None,
     index_url: str | None = None,
@@ -253,11 +314,23 @@ def verify_documented_extras_dry_run(
     """Run ``pip install --dry-run`` for documented ``imednet[...]`` extras.
 
     Fails if resolution fails or backtracks ``imednet`` to a version older than
-    ``core_version``.
+    ``core_version``. When ``core_extras_only`` is True, filters to standalone
+    extras defined in ``packages/core/pyproject.toml`` that do not depend on
+    companion workspace packages.
     """
     target_extras = (
         list(extras) if extras is not None else extract_documented_core_extras(readme_path)
     )
+    if core_extras_only:
+        standalone_extras = set(
+            extract_standalone_core_extras(
+                core_pyproject_path=core_pyproject_path,
+                config_path=config_path,
+            )
+        )
+        target_extras = [extra for extra in target_extras if extra in standalone_extras]
+        if not target_extras:
+            raise ValueError("No standalone core extras remained after --core-extras-only filter.")
     pip_cmd = (
         list(pip_command) if pip_command is not None else _resolve_pip_command(python_executable)
     )
@@ -377,6 +450,19 @@ def _venv_python_path(venv_dir: Path) -> Path:
     raise FileNotFoundError(f"Could not locate Python executable inside venv: {venv_dir}")
 
 
+def _venv_cli_path(venv_dir: Path, script_name: str = "imednet") -> Path:
+    unix_cli = venv_dir / "bin" / script_name
+    if unix_cli.exists():
+        return unix_cli
+    for win_name in (f"{script_name}.exe", script_name):
+        win_cli = venv_dir / "Scripts" / win_name
+        if win_cli.exists():
+            return win_cli
+    raise FileNotFoundError(
+        f"Could not locate {script_name!r} CLI executable inside venv: {venv_dir}"
+    )
+
+
 def run_quick_start_smoke_test(
     core_version: str,
     *,
@@ -467,6 +553,29 @@ def run_quick_start_smoke_test(
             )
 
         print(f"OK: README quick start smoke test passed for {requirement}: {actual_output}")
+
+        venv_cli = _venv_cli_path(venv_dir)
+        cli_env = {k: v for k, v in clean_env.items() if not k.startswith("IMEDNET_")}
+        cli_env["HOME"] = str(tmp_dir)
+        cli_env["XDG_CONFIG_HOME"] = str(tmp_dir)
+
+        for cli_args in CLI_QUICK_START_COMMANDS:
+            cli_proc = subprocess.run(
+                [str(venv_cli), *cli_args],
+                cwd=tmp_dir,
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cli_proc.returncode != 0:
+                rendered = " ".join(("imednet", *cli_args))
+                raise RuntimeError(
+                    f"CLI quick start command '{rendered}' exited with code "
+                    f"{cli_proc.returncode}:\n{cli_proc.stdout}\n{cli_proc.stderr}"
+                )
+
+        print(f"OK: CLI quick start smoke test passed for {requirement}")
         return actual_output
 
 
@@ -544,6 +653,14 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip pip install --dry-run checks for documented imednet[...] extras.",
     )
+    parser.add_argument(
+        "--core-extras-only",
+        action="store_true",
+        help=(
+            "Restrict pip install --dry-run extras checks to standalone core extras "
+            "that do not depend on companion workspace packages."
+        ),
+    )
     return parser
 
 
@@ -587,6 +704,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extras_failures = verify_documented_extras_dry_run(
                     core_dist.version,
                     readme_path=args.readme_path,
+                    core_extras_only=args.core_extras_only,
+                    config_path=args.config_path,
                     index_url=args.index_url,
                     find_links=args.find_links,
                     no_index=args.no_index,
