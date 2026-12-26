@@ -2439,3 +2439,52 @@ def test_md_link_regex_bounded_time_on_backtick_heavy_input() -> None:
 
     assert match is None
     assert elapsed < 0.5
+
+
+def test_qualify_builtin_type_xrefs_prevents_attribute_collision() -> None:
+    """qualify_builtin_type_xrefs qualifies builtin py:class xrefs while preserving other xrefs."""
+    pytest.importorskip("sphinx")
+    from docutils import nodes
+    from sphinx import addnodes
+
+    _load_docs_conf()
+    import api_reference
+
+    doctree = nodes.document("", nodes.Element())
+    builtin_type_xref = addnodes.pending_xref(
+        "",
+        nodes.emphasis("", "type"),
+        refdomain="py",
+        reftype="class",
+        reftarget="type",
+        refspecific=True,
+    )
+    attr_type_xref = addnodes.pending_xref(
+        "",
+        nodes.literal("", "type"),
+        refdomain="py",
+        reftype="attr",
+        reftarget="type",
+        refspecific=True,
+    )
+    custom_class_xref = addnodes.pending_xref(
+        "",
+        nodes.emphasis("", "Study"),
+        refdomain="py",
+        reftype="class",
+        reftarget="Study",
+        refspecific=True,
+    )
+    doctree += [builtin_type_xref, attr_type_xref, custom_class_xref]
+
+    api_reference.qualify_builtin_type_xrefs(None, doctree)
+
+    assert builtin_type_xref["reftarget"] == "builtins.type"
+    assert "refspecific" not in builtin_type_xref
+    assert builtin_type_xref.astext() == "type"
+
+    assert attr_type_xref["reftarget"] == "type"
+    assert attr_type_xref["refspecific"] is True
+
+    assert custom_class_xref["reftarget"] == "Study"
+    assert custom_class_xref["refspecific"] is True
