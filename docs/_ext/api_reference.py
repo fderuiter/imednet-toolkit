@@ -1578,12 +1578,17 @@ def clear_caches() -> None:
     _get_module_attr_docs.cache_clear()
 
 
-def setup(app: Any) -> dict[str, Any]:
-    """Register native API reference documenters and AST/typehint hooks."""
-    clear_caches()
+def _register_api_documenters(app: Any, _config: Any) -> None:
+    """Register custom autodocumenter subclasses after Sphinx 9+ deferred directive setup."""
     app.add_autodocumenter(ApiFunctionDocumenter, override=True)
     app.add_autodocumenter(ApiMethodDocumenter, override=True)
     app.add_autodocumenter(ApiClassDocumenter, override=True)
+
+
+def setup(app: Any) -> dict[str, Any]:
+    """Register native API reference documenters and AST/typehint hooks."""
+    clear_caches()
+    app.connect("config-inited", _register_api_documenters, priority=600)
     app.connect("autodoc-before-process-signature", before_process_signature_hook, priority=350)
     app.connect("autodoc-process-signature", sanitize_recorded_typehints, priority=700)
     app.connect("autodoc-process-docstring", emit_structured_class_members, priority=600)

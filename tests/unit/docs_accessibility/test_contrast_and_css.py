@@ -4,7 +4,6 @@ import json
 import re
 
 import pytest
-from docs.conf import html_theme_options
 from tests.unit.docs_accessibility._helpers import (
     REPO_ROOT,
     blend_tint,
@@ -12,10 +11,17 @@ from tests.unit.docs_accessibility._helpers import (
 )
 
 
+def _load_html_theme_options() -> dict[str, dict[str, str]]:
+    pytest.importorskip("sphinx")
+    from docs.conf import html_theme_options
+
+    return html_theme_options
+
+
 @pytest.mark.unit
 def test_light_mode_brand_button_contrast() -> None:
     """Active brand buttons in light mode must provide at least 4.5:1 contrast."""
-    light_vars = html_theme_options.get("light_css_variables", {})
+    light_vars = _load_html_theme_options().get("light_css_variables", {})
     btn_text = light_vars.get("color-brand-btn-text") or light_vars.get("color-brand-button-text")
     brand_primary = light_vars.get("color-brand-primary")
 
@@ -29,7 +35,7 @@ def test_light_mode_brand_button_contrast() -> None:
 @pytest.mark.unit
 def test_dark_mode_brand_button_contrast() -> None:
     """Active brand buttons in dark mode must provide at least 4.5:1 contrast."""
-    dark_vars = html_theme_options.get("dark_css_variables", {})
+    dark_vars = _load_html_theme_options().get("dark_css_variables", {})
     btn_text = dark_vars.get("color-brand-btn-text") or dark_vars.get("color-brand-button-text")
     brand_primary = dark_vars.get("color-brand-primary")
 
@@ -43,7 +49,7 @@ def test_dark_mode_brand_button_contrast() -> None:
 @pytest.mark.unit
 def test_light_mode_status_badge_contrast() -> None:
     """Status badge colors in light mode must provide at least 4.5:1 contrast on white and card containers."""
-    light_vars = html_theme_options.get("light_css_variables", {})
+    light_vars = _load_html_theme_options().get("light_css_variables", {})
     white_bg = "#ffffff"
 
     for token_name, tint_hex in [
@@ -71,7 +77,7 @@ def test_light_mode_status_badge_contrast() -> None:
 @pytest.mark.unit
 def test_dark_mode_status_badge_contrast() -> None:
     """Status badge colors in dark mode must provide at least 4.5:1 contrast on card containers."""
-    dark_vars = html_theme_options.get("dark_css_variables", {})
+    dark_vars = _load_html_theme_options().get("dark_css_variables", {})
     card_bg = "#1a1c1e"  # Furo dark mode background-secondary
 
     for token_name, tint_hex in [
@@ -125,6 +131,7 @@ def test_custom_css_rules_and_overrides() -> None:
 @pytest.mark.unit
 def test_interactive_cells_contrast() -> None:
     """Verify interactive code cells meet WCAG AA (>= 4.5:1) in both themes."""
+    html_theme_options = _load_html_theme_options()
     light_vars = html_theme_options.get("light_css_variables", {})
     dark_vars = html_theme_options.get("dark_css_variables", {})
 
@@ -177,6 +184,7 @@ def test_interactive_cells_token_bindings() -> None:
 @pytest.mark.unit
 def test_high_contrast_and_mermaid_conf_tokens() -> None:
     """Verify prefers-contrast: more tokens reach >= 7:1 and Mermaid themeVariables avoid var()."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
 
     hc = docs_conf.high_contrast_css_variables
@@ -319,10 +327,11 @@ def test_thebe_cascade_focus_and_forced_colors_css() -> None:
 @pytest.mark.unit
 def test_sidebar_search_placeholder_contrast_and_css_contracts() -> None:
     """Verify sidebar search placeholder tokens meet WCAG AA/AAA contrast and custom.css contracts."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
 
-    light_vars = html_theme_options.get("light_css_variables", {})
-    dark_vars = html_theme_options.get("dark_css_variables", {})
+    light_vars = docs_conf.html_theme_options.get("light_css_variables", {})
+    dark_vars = docs_conf.html_theme_options.get("dark_css_variables", {})
     hc_vars = docs_conf.high_contrast_css_variables
 
     light_placeholder = light_vars.get("color-sidebar-search-placeholder")
@@ -408,10 +417,11 @@ def test_sidebar_search_placeholder_contrast_and_css_contracts() -> None:
 @pytest.mark.unit
 def test_control_border_token_contrast_and_css_bindings() -> None:
     """Verify --color-control-border meets WCAG 2.2 SC 1.4.11 (>= 3:1 default, >= 7:1 HC) and CSS bindings."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
 
-    light_vars = html_theme_options.get("light_css_variables", {})
-    dark_vars = html_theme_options.get("dark_css_variables", {})
+    light_vars = docs_conf.html_theme_options.get("light_css_variables", {})
+    dark_vars = docs_conf.html_theme_options.get("dark_css_variables", {})
 
     light_border = light_vars.get("color-control-border")
     dark_border = dark_vars.get("color-control-border")
