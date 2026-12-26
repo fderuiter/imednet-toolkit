@@ -1063,6 +1063,26 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
         "mypy-docs-${{ runner.os }}-py3.13-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
     )
     assert restore_mypy_step.get("with", {}).get("key") == expected_docs_mypy_key
+    assert "restore-keys" not in restore_mypy_step.get("with", {})
+
+    ci_docs_steps = ci_docs_job["steps"]
+    ci_build_docs_idx = next(
+        idx
+        for idx, s in enumerate(ci_docs_steps)
+        if s.get("name") == "Build and Validate Documentation"
+    )
+    ci_restore_mypy_steps = [
+        (idx, s)
+        for idx, s in enumerate(ci_docs_steps)
+        if s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == ".mypy_cache/docs"
+    ]
+    assert len(ci_restore_mypy_steps) == 1
+    ci_restore_mypy_idx, ci_restore_mypy_step = ci_restore_mypy_steps[0]
+    assert ci_restore_mypy_step.get("name") == "Restore Docs Mypy Cache"
+    assert ci_restore_mypy_step.get("with", {}).get("key") == expected_docs_mypy_key
+    assert "restore-keys" not in ci_restore_mypy_step.get("with", {})
+    assert ci_restore_mypy_idx < ci_build_docs_idx
 
     save_mypy_steps = [
         (idx, s)
@@ -3289,11 +3309,31 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     mypy_restore = next(s for s in assurance_quality_steps if s.get("name") == "Restore Mypy Cache")
     mypy_save = next(s for s in assurance_quality_steps if s.get("name") == "Save Mypy Cache")
     expected_mypy_key = "mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
+    assert mypy_restore.get("uses", "").startswith("actions/cache/restore@")
     assert mypy_restore["with"]["path"] == ".mypy_cache"
     assert mypy_restore["with"]["key"] == expected_mypy_key
+    assert "restore-keys" not in mypy_restore.get("with", {})
     assert mypy_save["with"]["path"] == ".mypy_cache"
     assert mypy_save["with"]["key"] == expected_mypy_key
     assert f"steps.{mypy_restore['id']}.outputs.cache-hit != 'true'" in str(mypy_save.get("if", ""))
+
+    ci_mypy_restore_steps = [
+        (idx, s)
+        for idx, s in enumerate(ci_quality_steps)
+        if s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == ".mypy_cache"
+    ]
+    assert len(ci_mypy_restore_steps) == 1
+    ci_mypy_restore_idx, ci_mypy_restore = ci_mypy_restore_steps[0]
+    ci_quality_run_idx = next(
+        idx
+        for idx, s in enumerate(ci_quality_steps)
+        if s.get("name") == "Run Workspace Quality & Security Gates"
+    )
+    assert ci_mypy_restore.get("name") == "Restore Mypy Cache"
+    assert ci_mypy_restore.get("with", {}).get("key") == expected_mypy_key
+    assert "restore-keys" not in ci_mypy_restore.get("with", {})
+    assert ci_mypy_restore_idx < ci_quality_run_idx
 
     test_core_steps = assurance_wf["jobs"]["test-core"]["steps"]
     test_core_setup = next(s for s in test_core_steps if s.get("uses") == SETUP_WORKSPACE_USES)
