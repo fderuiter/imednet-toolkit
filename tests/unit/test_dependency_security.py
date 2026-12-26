@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -191,11 +192,19 @@ def test_audit_dependencies_fails_on_vulnerable_marker_gated_entries_on_py311_li
         cwd: Path,
         env: audit_dependencies.Mapping[str, str],
     ) -> subprocess.CompletedProcess[str]:
-        if cmd[0] == "uv":
+        if cmd[:2] in (["uv", "lock"], ["uv", "export"]):
             return audit_dependencies._default_runner(cmd, cwd, env)
 
-        assert cmd[0] == "uvx"
-        assert "--locked" in cmd
+        assert cmd[:7] == [
+            "uv",
+            "run",
+            "--locked",
+            "--inexact",
+            "--only-group",
+            "audit",
+            "pip-audit",
+        ]
+        assert "--locked" in cmd[7:]
         assert "-s" in cmd and "osv" in cmd
         assert "--ignore-vuln" not in cmd
 
@@ -242,13 +251,18 @@ def test_audit_dependencies_fails_on_vulnerable_marker_gated_entries_on_py311_li
     assert not (ROOT / "pylock.toml").exists()
 
     if os.name != "nt":
+        real_uv = shutil.which("uv", path=clean_env.get("PATH"))
+        assert real_uv is not None
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        uvx_shim = bin_dir / "uvx"
+        uv_shim = bin_dir / "uv"
         shim_code = (
             f"#!{sys.executable}\n"
-            "import json, sys, tomllib\n"
+            "import json, subprocess, sys, tomllib\n"
             "from pathlib import Path\n"
+            "if len(sys.argv) > 1 and sys.argv[1] in {'lock', 'export'}:\n"
+            f"    raise SystemExit(subprocess.run([{real_uv!r}, *sys.argv[1:]], check=False).returncode)\n"
+            "assert sys.argv[1:7] == ['run', '--locked', '--inexact', '--only-group', 'audit', 'pip-audit'], sys.argv\n"
             "assert '--ignore-vuln' not in sys.argv\n"
             "pylock = tomllib.loads((Path(sys.argv[-1]) / 'pylock.toml').read_text(encoding='utf-8'))\n"
             "deps = []\n"
@@ -258,8 +272,8 @@ def test_audit_dependencies_fails_on_vulnerable_marker_gated_entries_on_py311_li
             "print(json.dumps({'dependencies': deps, 'fixes': []}))\n"
             "raise SystemExit(1)\n"
         )
-        uvx_shim.write_text(shim_code, encoding="utf-8")
-        uvx_shim.chmod(uvx_shim.stat().st_mode | stat.S_IXUSR)
+        uv_shim.write_text(shim_code, encoding="utf-8")
+        uv_shim.chmod(uv_shim.stat().st_mode | stat.S_IXUSR)
 
         sub_env = {
             **clean_env,
@@ -590,3 +604,112 @@ def test_audit_dependencies_error_paths_and_edge_cases(
     assert (
         "pip-audit exited non-zero without findings: unexpected failure" in capsys.readouterr().err
     )
+
+
+def test_audit_dependencies_locked_group_default_and_uvx_override(
+    tmp_path: Path,
+) -> None:
+    """Default and pinned-spec runs use locked audit group; non-default specs fall back to uvx."""
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+    clean_json = json.dumps(
+        {"dependencies": [{"name": "pkg", "version": "1.0.0", "vulns": []}], "fixes": []}
+    )
+    observed_audit_cmds: list[list[str]] = []
+
+    def _capture_runner(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["uv", "lock"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["uv", "export"]:
+            Path(cmd[cmd.index("--output-file") + 1]).write_text(
+                'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        observed_audit_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, clean_json, "")
+
+    default_spec = audit_dependencies.load_default_pip_audit_spec(ROOT)
+
+    # 1. Default invocation without --pip-audit-spec uses locked audit group (even when tmp repo lacks pyproject.toml).
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo)],
+            env=clean_env,
+            runner=_capture_runner,
+        )
+        == 0
+    )
+    assert observed_audit_cmds[-1][:7] == [
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "audit",
+        "pip-audit",
+    ]
+    assert observed_audit_cmds[-1][7:-1] == [
+        "--locked",
+        "-s",
+        "osv",
+        "--timeout",
+        str(audit_dependencies.DEFAULT_TIMEOUT_SECONDS),
+        "-f",
+        "json",
+    ]
+
+    # 2. Passing --pip-audit-spec equal to the pinned default still routes through the locked audit group.
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo), "--pip-audit-spec", f"  {default_spec}  "],
+            env=clean_env,
+            runner=_capture_runner,
+        )
+        == 0
+    )
+    assert observed_audit_cmds[-1][:7] == [
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "audit",
+        "pip-audit",
+    ]
+
+    # 3. Passing a non-default --pip-audit-spec falls back to uvx --from.
+    override_spec = "pip-audit==2.9.0"
+    assert override_spec != default_spec
+    assert (
+        audit_dependencies.main(
+            ["--repo-root", str(repo), "--pip-audit-spec", override_spec],
+            env=clean_env,
+            runner=_capture_runner,
+        )
+        == 0
+    )
+    assert observed_audit_cmds[-1][:4] == [
+        "uvx",
+        "--from",
+        override_spec,
+        "pip-audit",
+    ]
+    assert observed_audit_cmds[-1][4:-1] == [
+        "--locked",
+        "-s",
+        "osv",
+        "--timeout",
+        str(audit_dependencies.DEFAULT_TIMEOUT_SECONDS),
+        "-f",
+        "json",
+    ]

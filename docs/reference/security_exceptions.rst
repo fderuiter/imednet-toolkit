@@ -7,7 +7,7 @@ Run ``uv run python scripts/audit_dependencies.py`` (invoked locally by
 gate in ``.github/workflows/release.yml``) to export ``uv.lock`` via
 ``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``
 into an OS temporary directory and audit every external package with
-``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv --timeout 60 -f json``.
+``uv run --locked --inexact --only-group audit pip-audit --locked -s osv --timeout 60 -f json``.
 Filelock must resolve to version 4.2.1 or newer; no workspace advisory is ignored.
 Workspace development, documentation, and all five published distributions
 require Python ``>=3.12,<3.15`` (CPython 3.12, 3.13, and 3.14).
@@ -63,7 +63,7 @@ optional extra, and PEP 508 platform/Python marker with zero ignored advisories:
 Under the hood, ``scripts/audit_dependencies.py`` runs ``uv lock --check``,
 exports ``uv.lock`` to PEP 751 ``pylock.toml`` inside an ephemeral temporary
 directory via ``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``,
-executes ``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv --timeout 60 -f json``,
+executes ``uv run --locked --inexact --only-group audit pip-audit --locked -s osv --timeout 60 -f json``,
 and verifies that 100% of external ``(name, version)`` entries in ``uv.lock``
 —including marker-gated dependencies such as ``atheris`` (Python >=3.12 non-Windows),
 ``pyyaml-ft`` (Python 3.13), ``colorama`` (Windows), and ``httpx2-jsfetch``

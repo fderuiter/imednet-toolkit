@@ -18,6 +18,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT_SECONDS = 60
 LOCAL_SOURCE_KEYS = frozenset({"editable", "virtual", "directory", "path"})
 FALSY_ENV_VALUES = frozenset({"", "0", "false", "no"})
+LOCKED_AUDIT_CMD_PREFIX: tuple[str, ...] = (
+    "uv",
+    "run",
+    "--locked",
+    "--inexact",
+    "--only-group",
+    "audit",
+    "pip-audit",
+)
 
 CommandRunner = Callable[[list[str], Path, Mapping[str, str]], subprocess.CompletedProcess[str]]
 
@@ -240,6 +249,63 @@ def verify_audit_report(
     return vulnerability_messages
 
 
+def build_pip_audit_command(
+    *,
+    repo_root: Path,
+    target_dir: Path,
+    pip_audit_spec: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    osv_url: str | None = None,
+) -> list[str]:
+    """Build the ``pip-audit`` command using the locked ``audit`` group by default.
+
+    Args:
+        repo_root: Repository root containing ``pyproject.toml`` and ``uv.lock``.
+        target_dir: Directory containing the exported PEP 751 ``pylock.toml``.
+        pip_audit_spec: Optional ``pip-audit`` package specification override. When omitted
+            or matching the pinned entry in ``[dependency-groups].audit``, executes via
+            ``uv run --locked --inexact --only-group audit``; otherwise falls back to
+            ``uvx --from``.
+        timeout: Socket timeout in seconds passed to ``pip-audit --timeout``.
+        osv_url: Optional OSV query endpoint override passed to ``pip-audit --osv-url``.
+
+    Returns:
+        Argument vector to execute ``pip-audit`` in JSON output mode.
+
+    Raises:
+        AuditDependencyError: If ``pip_audit_spec`` is invalid or ``timeout`` is non-positive.
+    """
+    default_spec = load_default_pip_audit_spec(repo_root)
+    resolved_spec = default_spec if pip_audit_spec is None else pip_audit_spec
+    cleaned_spec = resolved_spec.strip()
+    if not cleaned_spec or "--ignore-vuln" in cleaned_spec:
+        raise AuditDependencyError(f"Invalid pip-audit package specification: {pip_audit_spec!r}")
+
+    if timeout <= 0:
+        raise AuditDependencyError(f"Timeout must be positive, got {timeout}.")
+
+    if cleaned_spec == default_spec:
+        audit_cmd = list(LOCKED_AUDIT_CMD_PREFIX)
+    else:
+        audit_cmd = ["uvx", "--from", cleaned_spec, "pip-audit"]
+
+    audit_cmd.extend(
+        [
+            "--locked",
+            "-s",
+            "osv",
+            "--timeout",
+            str(timeout),
+            "-f",
+            "json",
+        ]
+    )
+    if osv_url:
+        audit_cmd.extend(["--osv-url", osv_url])
+    audit_cmd.append(str(target_dir))
+    return audit_cmd
+
+
 def audit_locked_dependencies(
     *,
     repo_root: Path,
@@ -253,7 +319,9 @@ def audit_locked_dependencies(
 
     Args:
         repo_root: Repository root containing ``pyproject.toml`` and ``uv.lock``.
-        pip_audit_spec: Package specification passed to ``uvx --from`` for ``pip-audit``.
+        pip_audit_spec: Optional ``pip-audit`` package specification override. When omitted
+            or matching the pinned entry in ``[dependency-groups].audit``, runs from the
+            locked ``audit`` dependency group; otherwise falls back to ``uvx --from``.
         timeout: Socket timeout in seconds passed to ``pip-audit --timeout``.
         osv_url: Optional OSV query endpoint override passed to ``pip-audit --osv-url``.
         env: Optional environment mapping override.
@@ -276,15 +344,14 @@ def audit_locked_dependencies(
             "UV_NO_CONFIG must not be enabled during workspace dependency audits."
         )
 
-    resolved_spec = (
-        load_default_pip_audit_spec(resolved_root) if pip_audit_spec is None else pip_audit_spec
+    # Validate pip-audit specification and timeout before invoking subprocesses.
+    build_pip_audit_command(
+        repo_root=resolved_root,
+        target_dir=resolved_root,
+        pip_audit_spec=pip_audit_spec,
+        timeout=timeout,
+        osv_url=osv_url,
     )
-    cleaned_spec = resolved_spec.strip()
-    if not cleaned_spec or "--ignore-vuln" in cleaned_spec:
-        raise AuditDependencyError(f"Invalid pip-audit package specification: {pip_audit_spec!r}")
-
-    if timeout <= 0:
-        raise AuditDependencyError(f"Timeout must be positive, got {timeout}.")
 
     expected_packages = collect_locked_external_packages(resolved_root / "uv.lock")
     exec_cmd = runner or _default_runner
@@ -319,22 +386,13 @@ def audit_locked_dependencies(
         if not pylock_path.is_file():
             raise AuditDependencyError(f"uv export did not write {pylock_path}")
 
-        audit_cmd = [
-            "uvx",
-            "--from",
-            cleaned_spec,
-            "pip-audit",
-            "--locked",
-            "-s",
-            "osv",
-            "--timeout",
-            str(timeout),
-            "-f",
-            "json",
-        ]
-        if osv_url:
-            audit_cmd.extend(["--osv-url", osv_url])
-        audit_cmd.append(str(temp_path))
+        audit_cmd = build_pip_audit_command(
+            repo_root=resolved_root,
+            target_dir=temp_path,
+            pip_audit_spec=pip_audit_spec,
+            timeout=timeout,
+            osv_url=osv_url,
+        )
 
         audit_res = exec_cmd(audit_cmd, resolved_root, active_env)
 
@@ -372,7 +430,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Verify uv.lock consistency, export PEP 751 pylock.toml into an OS temporary "
-            "directory, and audit 100% of external packages via uvx pip-audit --locked -s osv."
+            "directory, and audit 100% of external packages via the locked audit dependency "
+            "group (uv run --locked --inexact --only-group audit pip-audit --locked -s osv)."
         )
     )
     parser.add_argument(
@@ -384,7 +443,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pip-audit-spec",
         default=None,
-        help="Package spec passed to 'uvx --from' (default: pinned entry from [dependency-groups].audit).",
+        help=(
+            "Optional pip-audit package spec override executed via 'uvx --from' when different "
+            "from the pinned entry in [dependency-groups].audit (default: run from the locked "
+            "'audit' dependency group)."
+        ),
     )
     parser.add_argument(
         "--timeout",

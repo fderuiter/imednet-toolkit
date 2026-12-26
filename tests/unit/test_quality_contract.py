@@ -250,6 +250,22 @@ def _assert_guardrail_contract(
             f"Tool {pkg_name!r} must stay out of [dependency-groups].dev"
         )
 
+    from scripts import audit_dependencies
+
+    default_audit_cmd = audit_dependencies.build_pip_audit_command(
+        repo_root=ROOT,
+        target_dir=ROOT,
+    )
+    assert default_audit_cmd[:7] == [
+        "uv",
+        "run",
+        "--locked",
+        "--inexact",
+        "--only-group",
+        "audit",
+        "pip-audit",
+    ]
+
     semgrep_reqs_path = ROOT / ".github/requirements/semgrep-requirements.txt"
     assert semgrep_reqs_path.is_file(), "Missing .github/requirements/semgrep-requirements.txt"
     semgrep_lines = [

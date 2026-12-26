@@ -113,8 +113,6 @@ def build_commands(
                 [
                     python_executable,
                     "scripts/audit_dependencies.py",
-                    "--pip-audit-spec",
-                    f"pip-audit=={pins['pip-audit']}",
                 ],
             ),
             (
