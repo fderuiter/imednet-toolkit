@@ -1060,7 +1060,7 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     restore_mypy_id = restore_mypy_step.get("id")
     assert restore_mypy_id
     expected_docs_mypy_key = (
-        "mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
+        "mypy-docs-${{ runner.os }}-py3.13-${{ hashFiles('uv.lock', 'pyproject.toml') }}"
     )
     assert restore_mypy_step.get("with", {}).get("key") == expected_docs_mypy_key
 

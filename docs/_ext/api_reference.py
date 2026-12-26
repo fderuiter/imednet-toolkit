@@ -1578,15 +1578,48 @@ def clear_caches() -> None:
     _get_module_attr_docs.cache_clear()
 
 
-def setup(app: Any) -> dict[str, Any]:
-    """Register native API reference documenters and AST/typehint hooks."""
-    clear_caches()
+_PYTHON_BUILTIN_TYPES: frozenset[str] = frozenset(
+    name
+    for name, value in vars(builtins).items()
+    if isinstance(value, type) and not name.startswith("_")
+)
+
+
+def qualify_builtin_type_xrefs(_app: Any, doctree: Any) -> None:
+    """Qualify unqualified builtin class pending_xref targets as ``builtins.<name>``.
+
+    Sphinx 9+ falls back from ``py:class`` to ``py:data`` and ``py:attr`` when
+    resolving ``refspecific`` type annotations (such as ``type[T]``), causing
+    unqualified builtin class names like ``type`` to collide with model/field
+    attributes named ``.type`` and emit ``[ref.python]`` ambiguity warnings.
+    """
+    from sphinx import addnodes
+
+    for node in doctree.findall(addnodes.pending_xref):
+        if node.get("refdomain") != "py" or node.get("reftype") != "class":
+            continue
+        target = node.get("reftarget")
+        if isinstance(target, str) and target in _PYTHON_BUILTIN_TYPES:
+            node["reftarget"] = f"builtins.{target}"
+            if "refspecific" in node:
+                del node["refspecific"]
+
+
+def _register_api_documenters(app: Any, _config: Any) -> None:
+    """Register custom autodocumenter subclasses after Sphinx 9+ deferred directive setup."""
     app.add_autodocumenter(ApiFunctionDocumenter, override=True)
     app.add_autodocumenter(ApiMethodDocumenter, override=True)
     app.add_autodocumenter(ApiClassDocumenter, override=True)
+
+
+def setup(app: Any) -> dict[str, Any]:
+    """Register native API reference documenters and AST/typehint hooks."""
+    clear_caches()
+    app.connect("config-inited", _register_api_documenters, priority=600)
     app.connect("autodoc-before-process-signature", before_process_signature_hook, priority=350)
     app.connect("autodoc-process-signature", sanitize_recorded_typehints, priority=700)
     app.connect("autodoc-process-docstring", emit_structured_class_members, priority=600)
+    app.connect("doctree-read", qualify_builtin_type_xrefs)
     app.connect("missing-reference", resolve_protocol_alias_reference, priority=600)
     return {
         "version": "1.0.0",

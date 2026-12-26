@@ -26,14 +26,16 @@ from scripts.validate_showcases import (
     validate_showcase_mock_data_schemas,
     validate_staged_wheels,
 )
-from sphinx.config import Config
-from sphinx.directives.code import LiteralIncludeReader
 
 
 def _extract_with_sphinx(
     tmp_path: Path, filename: str, content: str, options: dict[str, Any]
 ) -> tuple[str, bool, str]:
     """Helper to extract slice using Sphinx's LiteralIncludeReader for differential testing."""
+    pytest.importorskip("sphinx")
+    from sphinx.config import Config
+    from sphinx.directives.code import LiteralIncludeReader
+
     target_file = tmp_path / filename
     target_file.write_text(content, encoding="utf-8")
     cfg = Config({}, {})
@@ -1550,6 +1552,7 @@ def test_deprecated_workspace_symbol_and_attribute_rejected(
 
 def test_docs_conf_doctest_setup_fails_on_deprecated_async_poll_job() -> None:
     """Verify docs/conf.py doctest_global_setup turns workspace DeprecationWarning into errors."""
+    pytest.importorskip("sphinx")
     import importlib.util
     import subprocess
     import sys

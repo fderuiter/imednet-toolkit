@@ -707,6 +707,7 @@ def validate_ast_evaluator_narrative_coverage(
 
 def _load_docs_conf_module():
     """Load docs/conf.py as an isolated module for Sphinx xref unit testing."""
+    pytest.importorskip("sphinx")
     conf_path = DOCS_DIR / "conf.py"
     spec = importlib.util.spec_from_file_location("_test_docs_conf", conf_path)
     assert spec is not None and spec.loader is not None
