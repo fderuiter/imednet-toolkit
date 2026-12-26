@@ -88,7 +88,7 @@ for the full-workspace formatting, Ruff, non-mutating ``typos --force-exclude``,
 ``imednet.models.engine`` ``--check`` and ``--typecheck``, strict ``mypy``, and
 universal ``uv.lock`` dependency audit (``scripts/audit_dependencies.py``, which
 exports PEP 751 ``pylock.toml`` and runs
-``uvx --from "pip-audit==2.10.1" pip-audit --locked -s osv`` across every external
+``uv run --locked --inexact --only-group audit pip-audit --locked -s osv`` across every external
 package and platform/Python marker with zero ignored advisories) alongside the
 package-scoped ``uvx``-isolated ``semgrep``, ``vulture`` dead-code, and
 ``pylint`` similarity gates. In CI (``.github/workflows/ci.yml`` for pull requests and ``merge_group``, and

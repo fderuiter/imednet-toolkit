@@ -36,8 +36,6 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
     assert cmd_map["audit-dependencies"] == [
         "/usr/bin/python3",
         "scripts/audit_dependencies.py",
-        "--pip-audit-spec",
-        f"pip-audit=={pins['pip-audit']}",
     ]
     assert f"semgrep=={pins['semgrep']}" in cmd_map["semgrep"]
     assert cmd_map["semgrep"][-2:] == ["packages", "scripts"]
